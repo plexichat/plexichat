@@ -16,6 +16,7 @@ from src.api.schemas.common import (
     SuccessResponse,
 )
 from .utils import check_host_restriction, require_admin_permission
+from src.core.telemetry.scrubbing import redact_secrets
 import utils.logger as logger
 
 router = APIRouter()
@@ -80,9 +81,13 @@ async def get_tickets(
             TicketResponse(
                 id=str(t.id),
                 user_id=str(t.user_id),
-                username=t.username,
-                content=t.content,
-                category=t.category,
+                # These are stored, user-supplied free-text fields. Write-time
+                # scrubbing cannot clean rows written before it landed, so
+                # redact on read to keep a historical credential from leaking
+                # to an authorized reviewer.
+                username=redact_secrets(t.username),
+                content=redact_secrets(t.content),
+                category=redact_secrets(t.category),
                 rating=t.rating,
                 status=t.status,
                 created_at=t.created_at,
@@ -124,9 +129,9 @@ async def get_ticket(ticket_id: SnowflakeIDParam, request: Request):
     return TicketResponse(
         id=str(ticket.id),
         user_id=str(ticket.user_id),
-        username=ticket.username,
-        content=ticket.content,
-        category=ticket.category,
+        username=redact_secrets(ticket.username),
+        content=redact_secrets(ticket.content),
+        category=redact_secrets(ticket.category),
         rating=ticket.rating,
         status=ticket.status,
         created_at=ticket.created_at,
@@ -197,8 +202,8 @@ async def get_ticket_notes(ticket_id: SnowflakeIDParam, request: Request):
             id=str(n.id),
             ticket_id=str(n.ticket_id),
             admin_id=str(n.admin_id),
-            admin_username=n.admin_username,
-            content=n.content,
+            admin_username=redact_secrets(n.admin_username),
+            content=redact_secrets(n.content),
             created_at=n.created_at,
         )
         for n in notes
