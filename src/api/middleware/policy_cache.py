@@ -84,6 +84,16 @@ def _build_policy() -> StaticPolicy:
         f"{prefix}/auth/register",
         f"{prefix}/auth/verify-email",
         f"{prefix}/auth/resend-verification",
+        # Anonymous WebAuthn login-entry routes. Neither consumes a session:
+        # the options endpoint takes a username and the authenticate endpoint
+        # takes a challenge id + credential, and both carry strict decorator
+        # limits (10/min and 5/min). Without this entry AuthenticationMiddleware
+        # resolved any attached bearer token / cookie and set request.state.user,
+        # so the rate-limit decorator keyed the brute-force bucket on that
+        # account instead of the client IP. A caller holding several throwaway
+        # accounts could rotate tokens and get a fresh budget per account.
+        f"{prefix}/auth/passkeys/options/authenticate",
+        f"{prefix}/auth/passkeys/authenticate",
         # Anonymous 2FA challenge (login completion): consumes only a body
         # challenge_token + code, never a session. Without this entry
         # AuthenticationMiddleware resolved any attached bearer token /
