@@ -21,6 +21,11 @@ from ._shared import (
     _prune_presence,
 )
 
+# ``_extract_mentions`` runs once per workbook comment body. Compile the
+# literal mention pattern once at import instead of paying ``re``'s internal
+# cache lookup on every call.
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]{2,32})")
+
 
 class SumManagerBase(SumManagerProtocol):
     def __init__(
@@ -226,7 +231,7 @@ class SumManagerBase(SumManagerProtocol):
     @staticmethod
     def _extract_mentions(body: Optional[str]) -> List[str]:
         """Pull ``@username`` tokens from comment text (2-32 char usernames)."""
-        return re.findall(r"@([A-Za-z0-9_.-]{2,32})", str(body or ""))
+        return _MENTION_RE.findall(str(body or ""))
 
     def _notify_comment_mentions(
         self,
