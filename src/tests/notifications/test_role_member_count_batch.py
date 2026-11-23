@@ -137,3 +137,53 @@ def test_all_member_roles_cover_many_ids_are_chunked():
     assert len(verdicts) == len(ids)
     for call in db.bulk_member_counts:
         assert len(call) - 2 <= helpers_mod._ROLE_MEMBER_COUNT_CHUNK
+
+
+@pytest.mark.notifications
+def test_bulk_verdicts_match_legacy_per_role_helper():
+    """Batching widens nothing: each verdict equals the scalar resolver's."""
+    from src.core.notifications.manager import helpers as helpers_mod
+
+    ids = [11, 12, 13, 14]
+    # 11 covers every other member, 12 covers none, 13 covers some, 14 is
+    # unknown. A missing group must read as coverage 0 (the scalar COUNT's 0).
+    covered = {11: TOTAL_OTHER_MEMBERS, 12: 0, 13: 4}
+    db = _CountingDB({}, covered_by_role=covered)
+    bulk = helpers_mod.role_covers_all_members_bulk(db, ids, SERVER, AUTHOR)
+    for rid in ids:
+        assert bulk[rid] == helpers_mod.role_covers_all_members(
+            db, rid, SERVER, AUTHOR
+        )
+
+
+@pytest.mark.notifications
+def test_bulk_failure_falls_back_to_fail_closed_per_role_path():
+    """An unsupported backend keeps the exact legacy verdict, not a grant."""
+    ids = [21, 22]
+    db = _CountingDB(
+        {rid: {"id": rid, "server_id": SERVER, "mentionable": True} for rid in ids},
+        covered_by_role={21: TOTAL_OTHER_MEMBERS, 22: 0},
+    )
+    db.fail_bulk = True
+    result = _Harness(db).validate_mentions(
+        AUTHOR, _role_mentions(*ids), server_id=SERVER, channel_id=5
+    )
+    # 21 covers everyone and cannot clear the mass-mention gate (servers are
+    # not wired), so its mention is rejected; 22 covers nobody and stays valid.
+    assert result[0].valid is False
+    assert result[1].valid is True
+    # The legacy per-role count path actually ran (no dropped verdict).
+    assert len(db.per_role_member_counts) == 2
+
+
+@pytest.mark.notifications
+def test_bulk_helper_skips_non_integer_ids_without_cross_talk():
+    """A bool or malformed id is never bound; valid ids keep their verdict."""
+    from src.core.notifications.manager import helpers as helpers_mod
+
+    db = _CountingDB({}, covered_by_role={31: TOTAL_OTHER_MEMBERS})
+    bulk = helpers_mod.role_covers_all_members_bulk(
+        db, [31, "31", True, "not-an-int", None], SERVER, AUTHOR
+    )
+    assert bulk == {31: True}
+    assert set(db.bulk_member_counts[0][:-2]) == {31}
