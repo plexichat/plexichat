@@ -194,6 +194,12 @@ class BlacklistManager(BaseManager):
 
         normalized = self._normalize(username)
 
+        # ``username.lower().strip()`` is loop-invariant: the loop walks the
+        # derived plan, so the checked username cannot change between rows.
+        # Compute it at most once (and only when a literal row needs it) rather
+        # than re-normalising the same constant on every comparison.
+        username_lower_strip: Optional[str] = None
+
         # Patterns come from the short-lived derived plan: one bounded DB read
         # and one normalisation/compile per pattern instead of per check.
         for entry in self._get_plan():
@@ -212,7 +218,9 @@ class BlacklistManager(BaseManager):
                 # Exact-match only (case-insensitive), including normalized matching
                 if entry.normalized and entry.normalized == normalized:
                     return True, reason
-                if entry.raw == username.lower().strip():
+                if username_lower_strip is None:
+                    username_lower_strip = username.lower().strip()
+                if entry.raw == username_lower_strip:
                     return True, reason
 
         # Similarity check if old_username is provided (for forced changes)
