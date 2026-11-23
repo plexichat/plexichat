@@ -22,6 +22,7 @@ from .utils import (
 from . import _summary_cache
 from ._summary_cache import get_or_compute
 from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core import applications
 import utils.logger as logger
 
@@ -404,9 +405,14 @@ async def get_cross_worker_tuning_audit(
                         # acting admin's snowflake and is emitted as a string.
                         "id": row["id"],
                         "admin_id": str(row["admin_id"]),
-                        "username": row.get("username") or f"admin#{row['admin_id']}",
-                        "details": row.get("details"),
-                        "ip_address": row.get("ip_address"),
+                        # This feed reads the same admin_audit_log as the
+                        # /audit endpoints: apply the same read-time scrubbing
+                        # so a historically-unredacted row cannot leak a secret.
+                        "username": redact_secrets(
+                            row.get("username") or f"admin#{row['admin_id']}"
+                        ),
+                        "details": redact_secrets(row.get("details")),
+                        "ip_address": redact_secrets(row.get("ip_address")),
                         "status": row.get("status"),
                         "created_at": row["created_at"],
                     }
@@ -416,9 +422,9 @@ async def get_cross_worker_tuning_audit(
                     {
                         "id": row[0],
                         "admin_id": str(row[1]),
-                        "username": row[2] or f"admin#{row[1]}",
-                        "details": row[3],
-                        "ip_address": row[4],
+                        "username": redact_secrets(row[2] or f"admin#{row[1]}"),
+                        "details": redact_secrets(row[3]),
+                        "ip_address": redact_secrets(row[4]),
                         "status": row[5],
                         "created_at": row[6],
                     }
