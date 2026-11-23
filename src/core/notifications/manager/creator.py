@@ -3,7 +3,7 @@ from typing import Callable, Iterable, Optional, List, Dict, cast
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.events.types import EventType
-from src.utils.encryption import encrypt_data
+from src.utils.encryption import decrypt_data, encrypt_data
 from ..models import (
     MentionType,
     Notification,
@@ -864,8 +864,6 @@ class NotificationCreatorMixin(NotificationProtocol):
             notif_preview = data[9]
             if data[10]:
                 try:
-                    from src.utils.encryption import decrypt_data
-
                     notif_preview = decrypt_data(
                         data[10], context=f"notification:{data[0]}"
                     )
