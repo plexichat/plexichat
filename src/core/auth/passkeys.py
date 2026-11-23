@@ -20,6 +20,7 @@ from src.utils.encryption import EncryptionManager
 from src.core.base import timestamp_ms, generate_id
 
 from ._lazy import _get_auth_manager
+from .tokens import is_expired
 
 
 def generate_passkey_registration_options(
@@ -418,7 +419,13 @@ class PasskeyManager:
         if not challenge_row:
             raise ValueError("Invalid or expired challenge")
 
-        if challenge_row["expires_at"] < self._get_timestamp():
+        # Fail closed on the stored expiry exactly like verify_email/reset_password:
+        # a raw ``<`` comparison treats a corrupt, units-mismatched (seconds
+        # instead of ms), non-numeric, or out-of-range (beyond the year-2100
+        # ceiling) expiry as "not yet expired", keeping a short-lived ceremony
+        # challenge live indefinitely (or raising a 500 on a non-numeric value).
+        # Route it through ``is_expired`` (bounded, fail-closed parse) instead.
+        if is_expired(challenge_row["expires_at"], self._get_timestamp()):
             raise ValueError("Challenge expired")
 
         if challenge_row["user_id"] != user_id:
@@ -641,7 +648,10 @@ class PasskeyManager:
         if not challenge_row:
             raise ValueError("Invalid or expired challenge")
 
-        if challenge_row["expires_at"] < self._get_timestamp():
+        # Fail closed on the stored expiry (same bounded ``is_expired`` gate as
+        # registration): a corrupt/out-of-range expiry must not leave an auth
+        # ceremony challenge live, and a non-numeric value must deny cleanly.
+        if is_expired(challenge_row["expires_at"], self._get_timestamp()):
             raise ValueError("Challenge expired")
 
         challenge = challenge_row["challenge"]
