@@ -43,6 +43,12 @@ _UNSAFE_PREVIEW_CHARS = re.compile(
 # so behaviour is identical to the previous re.sub() call.
 _WHITESPACE_RUN_RE = re.compile(r"\s{2,}")
 
+# Bound the ``role_id IN (...)`` of the bulk all-member-role count below. A
+# message can pack many distinct role mentions; chunking keeps every statement
+# under the backend bind-variable cap (mirrors ``_ROLE_MEMBER_CHUNK`` in the
+# notification creator's ``get_role_members_bulk``).
+_ROLE_MEMBER_COUNT_CHUNK = 500
+
 
 def sanitize_notification_content(content: Optional[str]) -> str:
     """Return a single-line preview free of control/format characters.
@@ -240,6 +246,110 @@ def role_covers_all_members(
         return int(total["n"]) > 0 and int(covered["n"]) >= int(total["n"])
     except (TypeError, ValueError):
         return True
+
+
+def role_covers_all_members_bulk(
+    db,
+    role_ids,
+    server_id: SnowflakeID,
+    exclude_user_id: Optional[SnowflakeID] = None,
+) -> Dict[int, bool]:
+    """Set-based twin of :func:`role_covers_all_members` for one validation pass.
+
+    Mention validation used to resolve the "role covers every other member"
+    verdict once per distinct ROLE mention, each time issuing the same two
+    ``srv_members`` / ``srv_member_roles`` count statements with only the bound
+    role id changing -- an N+1 on the same join that ``get_role_members_bulk``
+    removed from the fan-out, on a different surface. This resolves every
+    distinct role id with one shared total count plus bounded ``IN`` chunks,
+    returning a ``role_id -> verdict`` map.
+
+    Security: the ``role_id IN (...)`` set is built exclusively from the ids
+    the caller already decided to hydrate, so a role the caller did not ask
+    for can never influence the result. Ids are strictly coerced to int (a
+    bool or a non-integer value is skipped, exactly as the per-row binder
+    could not match such a value), deduplicated, and used as the map key, so
+    no role can pick up another role's verdict. The join, server filter and
+    author exclusion are byte-for-byte the per-role query's, widened only to
+    ``IN``; a role with no matching rows gets coverage zero, matching the
+    scalar ``COUNT``'s 0 row.
+
+    Fail closed: any backend or data anomaly returns an empty map so the
+    caller falls back to the exact per-role helper (including its
+    unverifiable-audience -> True verdict). The map is empty on failure, never
+    a synthesized grant.
+    """
+    unique: List[int] = []
+    seen = set()
+    for rid in role_ids:
+        if isinstance(rid, bool):
+            continue
+        try:
+            key = int(rid)
+        except (TypeError, ValueError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            unique.append(key)
+    if not unique:
+        return {}
+
+    try:
+        if exclude_user_id is None:
+            total_row = db.fetch_one(
+                "SELECT COUNT(*) AS n FROM srv_members WHERE server_id = ?",
+                (server_id,),
+            )
+        else:
+            total_row = db.fetch_one(
+                "SELECT COUNT(*) AS n FROM srv_members "
+                "WHERE server_id = ? AND user_id != ?",
+                (server_id, exclude_user_id),
+            )
+        if not total_row or "n" not in total_row:
+            return {}
+        total = int(total_row["n"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    except Exception:
+        return {}
+
+    verdicts: Dict[int, bool] = {}
+    for start in range(0, len(unique), _ROLE_MEMBER_COUNT_CHUNK):
+        chunk = unique[start : start + _ROLE_MEMBER_COUNT_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        if exclude_user_id is None:
+            sql = (
+                "SELECT mr.role_id, COUNT(DISTINCT m.user_id) AS n "
+                "FROM srv_member_roles mr "
+                "JOIN srv_members m ON mr.member_id = m.id "
+                f"WHERE mr.role_id IN ({placeholders}) AND m.server_id = ? "
+                "GROUP BY mr.role_id"
+            )
+            params: tuple = (*chunk, server_id)
+        else:
+            sql = (
+                "SELECT mr.role_id, COUNT(DISTINCT m.user_id) AS n "
+                "FROM srv_member_roles mr "
+                "JOIN srv_members m ON mr.member_id = m.id "
+                f"WHERE mr.role_id IN ({placeholders}) AND m.server_id = ? "
+                "AND m.user_id != ? "
+                "GROUP BY mr.role_id"
+            )
+            params = (*chunk, server_id, exclude_user_id)
+        try:
+            rows = db.fetch_all(sql, params) or []
+        except Exception:
+            return {}
+        covered: Dict[int, int] = {}
+        for row in rows:
+            try:
+                covered[int(row["role_id"])] = int(row["n"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        for rid in chunk:
+            verdicts[rid] = total > 0 and covered.get(rid, 0) >= total
+    return verdicts
 
 
 def channel_exists(db, channel_id: SnowflakeID) -> bool:

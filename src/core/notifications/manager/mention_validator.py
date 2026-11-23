@@ -11,6 +11,7 @@ from .helpers import (
     channel_exists,
     has_mention_everyone_permission,
     role_covers_all_members,
+    role_covers_all_members_bulk,
 )
 
 
@@ -109,6 +110,12 @@ class MentionValidationMixin(NotificationProtocol):
             if server_id is None:
                 # No server scope: nothing can be proven to cover its members.
                 return False
+            # Serve the page-wide verdict first. The map is keyed by the same
+            # strict-int id the per-role helper would have bound, so a
+            # malformed id simply misses and takes the legacy path below.
+            key = _strict_id(role_id)
+            if key is not None and key in bulk_member_counts:
+                return bulk_member_counts[key]
             if role_id not in all_member_roles:
                 # Exclude the author: create_notifications always skips the
                 # author when fanning a role mention out, so a role held by
@@ -145,6 +152,34 @@ class MentionValidationMixin(NotificationProtocol):
             return bool(
                 role.get("is_default") or _is_all_member_role(mention.target_id)
             )
+
+        # ROLE-member-count hydration N+1: a message naming N distinct roles
+        # used to call ``role_covers_all_members`` once per role -- two
+        # ``srv_members`` count statements each, with only the bound role id
+        # changing. Resolve every distinct, strict-int role id with ONE bounded
+        # pass first, keyed by the id actually counted, then reuse the verdict
+        # in both the mass-mention probe below and the per-mention loop. An
+        # empty map (unsupported backend / malformed data) falls back to the
+        # exact per-role helper, which keeps its fail-closed verdict.
+        bulk_member_counts: Dict[int, bool] = {}
+        if server_id is not None:
+            count_ids: List[int] = []
+            count_seen = set()
+            for mention in mentions:
+                if mention.mention_type != MentionType.ROLE:
+                    continue
+                key = _strict_id(mention.target_id)
+                if key is None or key in count_seen:
+                    continue
+                count_seen.add(key)
+                count_ids.append(key)
+            if count_ids:
+                try:
+                    bulk_member_counts = role_covers_all_members_bulk(
+                        self._db, count_ids, server_id, user_id
+                    )
+                except Exception:
+                    bulk_member_counts = {}
 
         # SECURITY: an explicit ``@everyone``/``@here``, a mention of the
         # CURRENT channel (``<#this-channel>``), a mention of the server's
