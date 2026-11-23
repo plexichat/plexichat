@@ -33,6 +33,29 @@ class PasswordMixin(AuthManagerProtocol):
             (user_id,),
         )
 
+    def _revoke_oauth_tokens(self, user_id: int) -> None:
+        """Consume every live OAuth grant (access + refresh) for this user.
+
+        An OAuth token is a long-lived bearer credential: ``verify_access_token``
+        and ``refresh_token`` validate only the token row's hash/revoked/expiry
+        and never re-check the user's password or session state. Leaving those
+        rows live after a password change/reset would let a party holding a
+        token minted under the old credential keep acting as the user for the
+        rest of the token lifetime -- a stale credential surviving the exact
+        event meant to re-secure the account.
+
+        Fail closed: callers invoke this BEFORE writing the new password hash.
+        If the revocation write raises, the credential change aborts instead of
+        silently leaving valid grants behind. The conditional ``revoked = 0``
+        keeps the write bounded/idempotent; a later failure can only revoke
+        needlessly, which is safe.
+        """
+        self._db.execute(
+            "UPDATE app_oauth_tokens SET revoked = 1 "
+            "WHERE user_id = ? AND revoked = 0",
+            (user_id,),
+        )
+
     def verify_user_password(self, user_id: int, password: str) -> bool:
         """Verify a user's password without creating a session.
 
@@ -75,6 +98,9 @@ class PasswordMixin(AuthManagerProtocol):
         pwd_val = validate_pwd(new)
         if not pwd_val.valid:
             raise WeakPasswordError(f"Weak: {pwd_val.issues}", pwd_val.issues)
+        # Retire OAuth grants BEFORE the hash write so a failed revoke aborts
+        # the change rather than leaving a stale bearer credential live.
+        self._revoke_oauth_tokens(user_id)
         self._db.execute(
             "UPDATE auth_users SET password_hash = ? WHERE id = ?",
             (self.crypto.hash_password(new), user_id),
@@ -255,6 +281,9 @@ class PasswordMixin(AuthManagerProtocol):
             "AND used = 0 AND id != ?",
             (rec["user_id"], rec["id"]),
         )
+        # The reset is a credential transition: consume every live OAuth grant
+        # before the hash write (fail closed if the revoke cannot be written).
+        self._revoke_oauth_tokens(rec["user_id"])
         self._db.execute(
             "UPDATE auth_users SET password_hash = ? WHERE id = ?",
             (self.crypto.hash_password(new_password), rec["user_id"]),
