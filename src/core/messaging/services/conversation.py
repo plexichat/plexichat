@@ -271,6 +271,14 @@ class ConversationService(BaseService):
             conv_type = conv_type.lower()
         else:
             conv_type = getattr(conv_type, "value", conv_type)
+
+        # A DM is strictly two-party. The single-add path rejects DMs outright;
+        # the batch path must not become a back door that appends a third member
+        # (who would then read/send in a conversation they were never invited
+        # to). Fail closed on any DM-type row before the bulk insert.
+        if conv_type == ConversationType.DM.value:
+            raise ConversationTypeError("Cannot add participants to DM")
+
         if conv_type != ConversationType.GROUP.value:
             return
 

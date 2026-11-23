@@ -14,7 +14,10 @@ conversations, which are GROUP rows backed by a ``server_id`` and are not DMs.
 
 import pytest
 
-from src.core.messaging.exceptions import ConversationAccessDeniedError
+from src.core.messaging.exceptions import (
+    ConversationAccessDeniedError,
+    ConversationTypeError,
+)
 from src.core.messaging.models import ParticipantRole
 
 
@@ -120,3 +123,25 @@ class TestGroupDMBatchAddPrivacy:
 
         messaging_manager.add_participant_to_conversations(newcomer.id, [conv.id])
         assert newcomer.id in messaging_manager.get_participant_ids(conv.id)
+
+    def test_batch_add_rejects_third_party_into_dm(
+        self, db, messaging_manager, three_users
+    ):
+        """A DM is strictly two-party; the batch path must not append a third.
+
+        ``add_participant`` rejects DMs outright, but the batch add used to hand
+        every id to ``enforce_conversation_dm_privacy``, which skipped DM-type
+        rows entirely. A public batch-add call with a DM id therefore appended
+        an uninvited member who could then read/send in that DM without either
+        original party's consent. Non-vacuous: fails on the unfixed code with
+        "DID NOT RAISE" and the outsider present in the roster.
+        """
+        u1, u2, outsider = three_users
+        dm = messaging_manager.create_dm(u1.id, u2.id)
+        before = set(messaging_manager.get_participant_ids(dm.id))
+        assert before == {u1.id, u2.id}
+
+        with pytest.raises(ConversationTypeError):
+            messaging_manager.add_participant_to_conversations(outsider.id, [dm.id])
+
+        assert set(messaging_manager.get_participant_ids(dm.id)) == before

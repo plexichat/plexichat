@@ -106,6 +106,7 @@ GATES = {
         "get_participant_ids",
         "server_id",
         "ConversationType.GROUP.value",
+        "ConversationType.DM.value",
         "enforce_group_dm_privacy",
     ),
 }
