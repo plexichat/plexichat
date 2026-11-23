@@ -84,6 +84,15 @@ def _build_policy() -> StaticPolicy:
         f"{prefix}/auth/register",
         f"{prefix}/auth/verify-email",
         f"{prefix}/auth/resend-verification",
+        # Anonymous password-reset routes. They carry strict per-IP caps in
+        # DEFAULT_ROUTE_LIMITS just like login/register/resend. Leaving them out
+        # made AuthenticationMiddleware resolve a supplied bearer token / cookie
+        # and set request.state.user, so the rate limiter keyed the route bucket
+        # on that user_id instead of the trusted IP. A caller with several
+        # throwaway/unverified accounts could rotate tokens and get a fresh
+        # 3/hour bucket per account, bypassing the cap from a single source.
+        f"{prefix}/auth/password-reset/request",
+        f"{prefix}/auth/password-reset/confirm",
         f"{prefix}/status",
         f"{prefix}/health",
         f"{prefix}/capabilities",
