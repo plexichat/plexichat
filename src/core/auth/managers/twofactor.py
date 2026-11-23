@@ -1,5 +1,6 @@
 import hmac
 import json
+import os
 import sys
 import threading
 import time
@@ -85,6 +86,20 @@ _TWOFA_ATTEMPTS: "OrderedDict[int, List[float]]" = OrderedDict()
 _TWOFA_ATTEMPTS_META: "Dict[int, Tuple[float, float, int]]" = {}
 _TWOFA_ATTEMPTS_BYTES = 0
 _TWOFA_ATTEMPTS_LOCK = threading.Lock()
+
+
+def _require_fail_closed() -> bool:
+    """Whether the deployment forbids a per-worker limiter degrade.
+
+    ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is the hard, deployment-wide switch. The
+    core rate-limit backends, the shared ``check_rate_limit`` helper, the
+    applications limiter, the antispam counter and the push/2FA route guards
+    all treat it as meaning a limiter whose shared store cannot answer must
+    deny, never fall back to a per-process budget that every worker duplicates.
+    Honour it here too: this TOTP guessing limiter shares the same abuse
+    corridor when it degrades to the in-process LRU under ``--scale backend=N``.
+    """
+    return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
 
 
 def _twofa_attempts_bytes(user_id: Any, stamps: List[float]) -> int:
@@ -265,6 +280,19 @@ class TwoFactorMixin(AuthManagerProtocol):
                     "2FA attempt limiter: cache backend error — failing closed"
                 )
                 raise TwoFactorInvalidError("Too many attempts; try again later")
+
+        # No usable shared store: the in-process LRU below would give every
+        # worker its own full TOTP-guessing budget, multiplying the configured
+        # attempt limit by the worker count under --scale backend=N. In a
+        # deployment that arms PLEXICHAT_REQUIRE_FAIL_CLOSED a limiter fault must
+        # deny; only an unhardened deployment keeps the legacy local fallback.
+        if _require_fail_closed():
+            logger.critical(
+                "2FA attempt limiter shared store unavailable with "
+                "PLEXICHAT_REQUIRE_FAIL_CLOSED set; denying user %s",
+                user_id,
+            )
+            raise TwoFactorInvalidError("Too many attempts; try again later")
 
         # No cache backend configured: bounded in-process sliding window.
         now = time.monotonic()
