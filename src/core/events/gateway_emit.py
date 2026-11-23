@@ -21,6 +21,11 @@ import sys
 import utils.logger as logger
 
 from .recipient_cache import RecipientResolutionCache
+# Reuse the router's stable, WeakKeyDictionary-pinned identity helper. Folding
+# raw ``id()`` into a memo key does not pin the object, so a replaced/re-setup
+# audience source can inherit another source's cached verdict after its address
+# is recycled -- the same defect the router guards fixed in N1485.
+from .router import _stable_identity
 from .snowflakes import stringify_snowflake_ids
 from .types import EventType
 
@@ -47,9 +52,11 @@ def _module_is_live(module: Any) -> bool:
 # Shared, bounded cache of fully resolved channel-event audiences. A burst of
 # typing / reaction / read-receipt frames for one channel reuses a single
 # resolution instead of re-walking every member's channels.view permission on
-# every emit. The key includes the complete resolution identity and the
-# audience-source module identities (see resolve_channel_event_recipients), so
-# no audience can be served another audience's recipients.
+# every emit. The key includes the complete resolution identity and stable,
+# non-recycled identity tokens for the audience sources (see
+# resolve_channel_event_recipients), so no audience can be served another
+# audience's recipients -- including after a source is replaced and its old
+# address is recycled.
 _channel_recipient_cache = RecipientResolutionCache()
 
 
@@ -443,10 +450,12 @@ def resolve_channel_event_recipients(
     The actor is always excluded (their client already applied the action).
 
     The result is memoized in a bounded, short-TTL cache keyed by the *complete*
-    resolution identity: channel, guild, actor, exclusions, the identity of the
-    audience-source modules and the threads module, and the server's RBAC epoch.
-    Every input that can change the audience is in the key -- including the
-    epoch that a permission revoke bumps -- so a stale ``channels.view`` verdict
+    resolution identity: channel, guild, actor, exclusions, stable identity
+    tokens for the audience-source modules and the threads module, and the
+    server's RBAC epoch. The tokens pin each source for its whole lifetime, so
+    a recycled address cannot replay another source's audience. Every input
+    that can change the audience is in the key -- including the epoch that a
+    permission revoke bumps -- so a stale ``channels.view`` verdict
     is unreachable on the very next emit and a different scope or a re-setup of
     the audience sources can never reuse another audience's recipients. Intent
     filtering remains at dispatch time and is unaffected.
@@ -463,9 +472,10 @@ def resolve_channel_event_recipients(
     if actor is not None:
         exclude.add(actor)
 
-    # Fetch the audience sources once: the cheap lookups are also folded into
-    # the cache key (by identity) so swapping a source guarantees a fresh
-    # resolution rather than replaying a stale audience.
+    # Fetch the audience sources once: each is folded into the cache key by a
+    # stable, non-recycled identity token (not its raw address) so swapping a
+    # source guarantees a fresh resolution rather than replaying a stale
+    # audience after the old object's address is recycled.
     try:
         import src.api as api
 
@@ -502,10 +512,10 @@ def resolve_channel_event_recipients(
         _coerce_scope_id(guild_id),
         actor,
         tuple(sorted(exclude)),
-        id(servers),
-        id(messaging),
-        id(relationships),
-        id(sys.modules.get("src.core.threads")),
+        _stable_identity(servers),
+        _stable_identity(messaging),
+        _stable_identity(relationships),
+        _stable_identity(sys.modules.get("src.core.threads")),
         rbac_epoch,
     )
     cached = _channel_recipient_cache.get(cache_parts) if use_cache else None

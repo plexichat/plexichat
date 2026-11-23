@@ -140,6 +140,7 @@ def setup(
     """
     global _manager, _setup_complete
 
+    from .gateway_emit import clear_channel_recipient_cache
     from .manager import EventManager
     from .router import clear_router_audience_caches
 
@@ -147,6 +148,7 @@ def setup(
     # a verdict resolved under the previous wiring can never be replayed after
     # an address recycle (the memo keys also carry stable identity tokens).
     clear_router_audience_caches()
+    clear_channel_recipient_cache()
 
     _manager = EventManager(
         relationships_module=relationships_module,
