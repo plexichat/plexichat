@@ -498,6 +498,17 @@ def lock_user(
         "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
         (user_id,),
     )
+    # Bot tokens are another long-lived bearer credential minted by the target
+    # and delegated from their authority. _verify_bot_token enforces the owner's
+    # live account state from the DB, but retire the bot rows here as well so
+    # the disable is authoritative at both layers and a re-enable cannot be
+    # skipped by a stale verdict. Run before the lock write (fail closed): a
+    # failed revoke aborts the disable instead of leaving a "locked" account
+    # holding live bot credentials. The disabled=0 guard keeps it idempotent.
+    db.execute(
+        "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
+        (user_id,),
+    )
     db.execute(
         "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
         (locked_until, user_id),

@@ -304,9 +304,26 @@ class VerificationMixin(AuthManagerProtocol):
         # Fail closed when the owner row is missing or its permission payload
         # is not a well-formed map (a dangling owner must not authenticate).
         owner_row = self._db.fetch_one(
-            "SELECT permissions FROM auth_users WHERE id = ?", (row["owner_id"],)
+            "SELECT permissions, account_locked, deletion_status "
+            "FROM auth_users WHERE id = ?",
+            (row["owner_id"],),
         )
         if not owner_row:
+            raise TokenInvalidError("Invalid Bot")
+        # A bot token is a bearer credential DELEGATED by its human owner: it
+        # carries the owner's user_id and exercises the owner's authority. The
+        # owner's account state must therefore gate the credential itself, not
+        # just interactive login. Without this, banning/suspending an owner
+        # (``account_locked = 1``) or freezing their account for deletion left
+        # every bot token they minted usable on EVERY worker: the bot's own row
+        # stayed enabled and only the bot's stored permission map was checked
+        # against the owner's CURRENT permissions. Enforce the owner state from
+        # the authoritative DB row on every cold verification, so a ban is a
+        # cross-worker revocation and fail-closed on missing/unknown state.
+        if bool(owner_row.get("account_locked")):
+            raise TokenInvalidError("Invalid Bot")
+        deletion_status = str(owner_row.get("deletion_status") or "active").lower()
+        if deletion_status not in ("active", "none", ""):
             raise TokenInvalidError("Invalid Bot")
         owner_perms = permissions_from_json(owner_row["permissions"])
         bot_perms = permissions_from_json(row["permissions"])
