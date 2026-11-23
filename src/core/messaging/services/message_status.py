@@ -616,24 +616,64 @@ class MessageStatusService(BaseService):
         msg_rows = self._message_repo.get_batch_by_ids(message_ids)
         msg_conv_map = {row["id"]: row["conversation_id"] for row in msg_rows}
 
-        # Cache for channel settings
-        channel_settings_cache = {}  # {conv_id: bool}
-        servers_mod = self._get_servers_module()
+        # Resolve the public-read-receipt flag for every conversation in ONE
+        # bounded bulk call. The old loop called
+        # ``servers.get_channel(conv, user_id)`` once per distinct conversation
+        # purely to read this single boolean. That helper re-checks server
+        # membership and ``channels.view`` on every call, so a page/search
+        # spanning N conversations paid N redundant authorisation/DB probes.
+        #
+        # The conversation ids come only from message rows already fetched for
+        # this caller (``get_batch_by_ids`` above applies the fail-closed
+        # participation gate), so the read stays owner-scoped to conversations
+        # the caller can already see. The repository helper enforces the rest:
+        # strict-int ids (bool/str never laundered via int()), fail-closed
+        # ``True`` defaults for DMs / missing / undecodable rows, and bounded
+        # ``IN`` chunks. Normalising to int at this boundary keeps the bulk API
+        # strict while accepting the string snowflakes some backends return.
+        conversation_ids: List[int] = []
+        seen_convs = set()
+        for raw in dict.fromkeys(msg_conv_map.values()):
+            if isinstance(raw, bool):
+                continue
+            try:
+                cid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if cid in seen_convs:
+                continue
+            seen_convs.add(cid)
+            conversation_ids.append(cid)
+        receipts_by_conv: Dict[int, bool] = {}
+        if len(conversation_ids) == 1:
+            # A single conversation is not an N+1: the channel-view reader has
+            # already resolved and cached that channel for this caller, so one
+            # cached lookup is cheaper than a fresh DB round trip for one bool.
+            # The bounded bulk path below handles the multi-conversation case
+            # that used to pay one lookup per conversation.
+            cid = conversation_ids[0]
+            servers_mod = self._get_servers_module()
+            if servers_mod:
+                try:
+                    channel = servers_mod.get_channel(cid, user_id)
+                    if channel is not None:
+                        receipts_by_conv[cid] = bool(
+                            getattr(channel, "read_receipts_enabled", True)
+                        )
+                except Exception:
+                    receipts_by_conv[cid] = True
+        elif conversation_ids:
+            receipts_by_conv = self._repo.get_read_receipts_enabled(conversation_ids)
 
         result: Dict[SnowflakeID, Dict[str, Any]] = {}
         for mid in message_ids:
             conv_id = msg_conv_map.get(mid)
             receipts_enabled = True
-            if conv_id and servers_mod:
-                if conv_id not in channel_settings_cache:
-                    try:
-                        channel = servers_mod.get_channel(conv_id, user_id)
-                        channel_settings_cache[conv_id] = getattr(
-                            channel, "read_receipts_enabled", True
-                        )
-                    except Exception:
-                        channel_settings_cache[conv_id] = True
-                receipts_enabled = channel_settings_cache[conv_id]
+            if conv_id:
+                try:
+                    receipts_enabled = receipts_by_conv.get(int(conv_id), True)
+                except (TypeError, ValueError):
+                    receipts_enabled = True
 
             stats = counts_map.get(mid, {"delivery_count": 0, "read_count": 0})
 
