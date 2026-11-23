@@ -143,7 +143,13 @@ async def generate_qr(
             content=image_bytes,
             media_type=content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
+                # ``data`` is caller-supplied and routinely carries secrets
+                # (TOTP otpauth:// URIs, one-time login links, invite codes).
+                # A public/max-age policy lets a shared proxy or CDN store the
+                # rendered image and serve it to a different user of that
+                # cache, and leaves the secret at rest in cache storage. Fail
+                # closed: never let this response be stored by a shared cache.
+                "Cache-Control": "no-store",
                 "Access-Control-Allow-Origin": "*",
             },
         )
