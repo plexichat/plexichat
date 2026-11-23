@@ -26,14 +26,28 @@ pytestmark = [pytest.mark.security, pytest.mark.unit]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TARGET = "src/core/database/cache/rate_limit.py"
 
-# The fail-closed namespace registry must include the invite guess budget.
-_FAIL_CLOSED_REGISTRY = '_FAIL_CLOSED_KEY_PREFIXES = ("invites:redeem-guess:",)'
+# The fail-closed namespace registry must include the invite guess budget and
+# the admin OTP guess budgets (account-wide, per-challenge and disable flow).
+_FAIL_CLOSED_REGISTRY = (
+    "_FAIL_CLOSED_KEY_PREFIXES = (\n"
+    '    "invites:redeem-guess:",\n'
+    '    "admin_otp:",\n'
+    '    "admin_otp_account:",\n'
+)
 
 # The fault branch must gate the global fail-open config read on the namespace
-# check, so a config-only change cannot re-enable online invite-code guessing.
+# check (and the deployment-wide hard switch), so a config-only change cannot
+# re-enable online invite-code or admin-OTP guessing.
 _NAMESPACE_GATE = (
     "        fail_open = not key.startswith(_FAIL_CLOSED_KEY_PREFIXES)\n"
-    "        if fail_open:\n"
+    "        if fail_open and _require_fail_closed():\n"
+    "            fail_open = False\n"
+)
+
+# A wholly unavailable shared store must deny for fail-closed namespaces too,
+# instead of splitting their budget into one dict per worker process.
+_UNAVAILABLE_GATE = (
+    "        if _require_fail_closed() or key.startswith(_FAIL_CLOSED_KEY_PREFIXES):\n"
 )
 
 
@@ -52,9 +66,10 @@ _PINS: tuple[Pin, ...] = (
         marker=_FAIL_CLOSED_REGISTRY,
         why=(
             "the invite redemption guess keys share the "
-            "'invites:redeem-guess:' prefix; that namespace must be registered "
-            "as fail-closed or the global fail_open_on_backend_error override "
-            "can reopen online brute force of invite codes with a config line"
+            "'invites:redeem-guess:' prefix and admin OTP guesses share the "
+            "'admin_otp:' family; those namespaces must be registered as "
+            "fail-closed or the global fail_open_on_backend_error override "
+            "can reopen online brute force with a config line"
         ),
     ),
     Pin(
@@ -63,8 +78,19 @@ _PINS: tuple[Pin, ...] = (
         marker=_NAMESPACE_GATE,
         why=(
             "the fault branch must consult the fail-closed namespace registry "
-            "before reading the global override; an ungated config read would "
-            "let the override weaken the invite guess budget"
+            "and the hard require-fail-closed switch before reading the global "
+            "override; an ungated config read would let the override weaken "
+            "the invite and admin OTP guess budgets"
+        ),
+    ),
+    Pin(
+        key="fail-closed-namespaces-deny-when-store-unavailable",
+        path=_TARGET,
+        marker=_UNAVAILABLE_GATE,
+        why=(
+            "a wholly unavailable shared store must deny for bearer-credential "
+            "namespaces; the per-process dict fallback would multiply each "
+            "budget by the worker count"
         ),
     ),
 )
@@ -110,7 +136,7 @@ def _evaluate(pin: Pin, reader) -> tuple[bool, str]:
 def test_pin_registry_is_well_formed() -> None:
     keys = [pin.key for pin in _PINS]
     assert keys and len(keys) == len(set(keys)), "duplicate or empty pin keys"
-    assert len(keys) == 2
+    assert len(keys) == 3
     for pin in _PINS:
         assert pin.marker, f"empty marker for {pin.key!r}"
         assert pin.path.startswith("src/"), f"bad path for {pin.key!r}"

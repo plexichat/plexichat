@@ -46,13 +46,35 @@ return current
 # global ``rate_limiting.fail_open_on_backend_error`` escape hatch for ordinary
 # product limiters. Without this, that single config line would silently reopen
 # online brute force of invite codes with no code change to the invite route.
-_FAIL_CLOSED_KEY_PREFIXES = ("invites:redeem-guess:",)
+#
+# Admin 2FA is the same class of guard. ``_check_otp_attempt_limit`` charges
+# ``admin_otp:<challenge fingerprint>``, the account-wide budget uses
+# ``admin_otp_account:<admin id>``, and the disable flow uses
+# ``disable:<admin id>`` (a future rename should keep the ``admin_otp`` family).
+# Failing open here would lift the only bound on admin TOTP/backup-code
+# guessing during a Valkey fault, and falling back to a per-process dict when
+# the store is wholly unavailable would multiply that budget by worker count.
+_FAIL_CLOSED_KEY_PREFIXES = (
+    "invites:redeem-guess:",
+    "admin_otp:",
+    "admin_otp_account:",
+    "admin_otp_disable:",
+    "disable:",
+)
 # Stash share-link tokens are bearer credentials with an OPTIONAL password: a
 # guessed token plus unlimited password guesses turns a faulted limiter + the
 # global fail-open override into a content-disclosure primitive. The per-link
 # guess budget (``stash:share-link-verify:``) is therefore unconditional
 # fail-closed, exactly like the invite-code guess budget above.
 _FAIL_CLOSED_KEY_PREFIXES += ("stash:share-link-verify:",)
+# Stash download tickets are bearer credentials too: whoever holds one can
+# fetch the item's bytes, and redeeming it is the credential-check half. The
+# redeem route charges its per-source and instance-wide guess budgets under
+# this namespace (and even documents that check_rate_limit fails closed on a
+# fault). If it inherited the global fail-open override, a Valkey fault plus
+# that config line would allow unlimited online guessing of ticket codes --
+# a content-disclosure primitive. Keep the whole family fail-closed.
+_FAIL_CLOSED_KEY_PREFIXES += ("stash:download-ticket-redeem-guess:",)
 
 
 def _require_fail_closed() -> bool:
@@ -80,11 +102,12 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     Returns:
         Tuple of (allowed: bool, remaining: int).
 
-    On a limiter backend fault, keys under ``_FAIL_CLOSED_KEY_PREFIXES`` always
-    deny; other keys honour the operator-wide ``fail_open_on_backend_error``
-    override (legacy behaviour) ONLY when ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is
-    unset. When that hard switch is set, both a backend fault and a wholly
-    unavailable shared store deny instead of degrading to a per-process budget.
+    On a limiter backend fault OR a wholly unavailable shared store, keys under
+    ``_FAIL_CLOSED_KEY_PREFIXES`` always deny; other keys honour the operator-wide
+    ``fail_open_on_backend_error`` override (legacy behaviour) ONLY when
+    ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is unset. When that hard switch is set,
+    both a backend fault and a wholly unavailable shared store deny for every
+    key instead of degrading to a per-process budget.
     """
     # A negative window makes the timestamp filter `ts > now - window`
     # select nothing (disabling the limiter), and an enormous limit does the
@@ -96,13 +119,14 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
 
     client = get_client()
     if not client or not is_available():
-        if _require_fail_closed():
-            # A configured shared limiter that cannot answer must deny in
-            # production. Falling back to the in-process dict here would give
-            # every worker its own full budget under ``--scale backend=N``.
+        if _require_fail_closed() or key.startswith(_FAIL_CLOSED_KEY_PREFIXES):
+            # A shared limiter that cannot answer must deny for bearer-credential
+            # budgets, and for every budget when the deployment-wide hard switch
+            # is set. The in-process dict would give each worker its own full
+            # budget under ``--scale backend=N`` (and the fail-open config would
+            # otherwise drop the budget entirely on a backend error).
             logger.critical(
-                "rate-limit shared store unavailable with "
-                "PLEXICHAT_REQUIRE_FAIL_CLOSED set; denying %s",
+                "rate-limit shared store unavailable for fail-closed key %s; denying",
                 key,
             )
             return False, 0

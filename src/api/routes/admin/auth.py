@@ -26,6 +26,31 @@ import utils.logger as logger
 router = APIRouter()
 
 
+# The admin OTP core deliberately returns fine-grained errors (reused TOTP code,
+# reused backup code, missing secret, ...) so operators and regression tests can
+# tell the branches apart. Echoing them verbatim to an unauthenticated caller is
+# a factor-state oracle: "Code already used" confirms a presented code was once
+# valid. The user-facing 2FA route already answers every code failure uniformly;
+# do the same here at the trust boundary. The detailed string stays available
+# internally for logs and tests.
+_ADMIN_OTP_PUBLIC_ERROR = "Invalid OTP code"
+_ADMIN_OTP_DISABLE_PUBLIC_ERROR = "Invalid OTP or password"
+_ADMIN_OTP_THROTTLE_ERROR = "Too many OTP attempts; try again later"
+
+
+def _otp_failure(error: str | None) -> HTTPException:
+    """Public, uniform HTTP failure for every admin OTP verification error."""
+    if error and "Too many OTP attempts" in error:
+        return HTTPException(
+            status_code=429,
+            detail={"error": {"code": 429, "message": _ADMIN_OTP_THROTTLE_ERROR}},
+        )
+    return HTTPException(
+        status_code=401,
+        detail={"error": {"code": 401, "message": _ADMIN_OTP_PUBLIC_ERROR}},
+    )
+
+
 @router.post(
     "/login",
     response_model=AdminLoginResponse,
@@ -143,10 +168,7 @@ async def verify_otp(request: Request, otp_data: OTPVerifyRequest):
             else admin.verify_otp(admin_id, otp_data.code, otp_data.challenge_token)
         )
         if not result.success:
-            raise HTTPException(
-                status_code=401,
-                detail={"error": {"code": 401, "message": result.error}},
-            )
+            raise _otp_failure(result.error)
 
         response = AdminLoginResponse(status="success", token=result.token)
         if result.requires_password_change:
@@ -378,9 +400,13 @@ async def admin_disable_otp(request: Request, body: AdminOTPDisableRequest):
 
     success, message = admin.disable_otp(admin_id, body.current_password, body.code)
     if not success:
+        # Same uniform public message whether the TOTP/backup factor was
+        # invalid, already consumed, or the password was wrong.
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": message}},
+            detail={
+                "error": {"code": 400, "message": _ADMIN_OTP_DISABLE_PUBLIC_ERROR}
+            },
         )
     return SuccessResponse(success=True, message="OTP disabled successfully")
 
