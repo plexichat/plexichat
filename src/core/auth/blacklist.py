@@ -35,6 +35,31 @@ except ImportError:  # pragma: no cover - fallback when re2 isn't installed
 _PLAN_TTL_SECONDS = 1.0
 _MAX_CACHED_PATTERNS = 1024
 
+# Leetspeak / confusable fold map used by ``_normalize`` on the registration and
+# profile-update paths. It is a pure invariant: build it once at import instead
+# of emitting a ``BUILD_MAP`` plus one ``MAP_ADD`` per entry on every call. The
+# mapping is unchanged, so a leetspeak-obfuscated banned term still folds to the
+# same string and is still rejected (fail closed). Never mutated at runtime.
+_CONFUSABLES = {
+    "@": "a",
+    "4": "a",
+    "8": "b",
+    "(": "c",
+    "3": "e",
+    "6": "g",
+    "1": "i",
+    "!": "i",
+    "|": "i",
+    "0": "o",
+    "$": "s",
+    "5": "s",
+    "7": "t",
+    "+": "t",
+    "\\": "v",
+    "vv": "w",
+    "2": "z",
+}
+
 # The admin routes write the table with a raw DB handle rather than through
 # this manager. Track live managers weakly so those writes can invalidate this
 # process's plans immediately; other nodes still converge via the TTL above.
@@ -255,30 +280,11 @@ class BlacklistManager(BaseManager):
         # 2. NFKD normalization (separate accents)
         text = unicodedata.normalize("NFKD", text)
 
-        # 3. Custom leetspeak mapping
-        confusables = {
-            "@": "a",
-            "4": "a",
-            "8": "b",
-            "(": "c",
-            "3": "e",
-            "6": "g",
-            "1": "i",
-            "!": "i",
-            "|": "i",
-            "0": "o",
-            "$": "s",
-            "5": "s",
-            "7": "t",
-            "+": "t",
-            "\\": "v",
-            "vv": "w",
-            "2": "z",
-        }
-
+        # 3. Custom leetspeak mapping (module-level invariant, see
+        #    ``_CONFUSABLES``) -- no per-call dict rebuild on this path.
         result = []
         for char in text:
-            result.append(confusables.get(char, char))
+            result.append(_CONFUSABLES.get(char, char))
 
         # 4. Remove non-alphanumeric to catch "b.a.d"
         text = "".join(result)
