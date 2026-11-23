@@ -12,6 +12,7 @@ from src.api.schemas.admin import (
     UserNotesUpdate,
 )
 from src.api.schemas.common import SuccessResponse
+from src.core.telemetry.scrubbing import redact_secrets
 from ..utils import check_host_restriction, require_admin_permission
 from .base import AdminUsersRouterProtocol
 
@@ -272,7 +273,12 @@ class ManagementMixin(AdminUsersRouterProtocol):
         try:
             uid = self._parse_user_id(user_id)
             notes = admin.get_user_notes(uid)
-            return UserNotesResponse(user_id=user_id, notes=notes)
+            # Stored admin free text. Write-time scrubbing cannot clean rows
+            # written before it landed, so redact on read to keep a historical
+            # credential from reaching an authorized reviewer.
+            return UserNotesResponse(
+                user_id=user_id, notes=redact_secrets(notes)
+            )
         except ValueError:
             raise HTTPException(
                 status_code=400,
