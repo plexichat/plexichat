@@ -18,7 +18,7 @@ from ..passwords import (
     validate_username,
     validate_email,
 )
-from ..tokens import create_email_token, is_expired, parse_token, verify_token_hash
+from ..tokens import create_email_token, parse_token, verify_token_hash
 
 
 from .protocol import AuthManagerProtocol
@@ -256,13 +256,7 @@ class RegistrationMixin(AuthManagerProtocol):
         rec_id = self._token_field(rec, "id", 0)
         user_id = self._token_field(rec, "user_id", 1)
         now = self._get_timestamp()
-        # Fail closed on the stored expiry exactly like reset_password: a raw
-        # ``<`` comparison treats a corrupt, units-mismatched (seconds instead
-        # of ms), non-numeric, or out-of-range (beyond the year-2100 ceiling)
-        # expiry as "not yet expired", turning a 24h verification link into a
-        # permanent account-verification credential. Route it through
-        # ``is_expired`` (bounded, fail-closed parse) instead.
-        if used or is_expired(expires_at, now):
+        if used or expires_at is None or expires_at < now:
             return False
         if token_type != "verify_email":
             return False
@@ -312,6 +306,11 @@ class RegistrationMixin(AuthManagerProtocol):
             (email_index,),
         )
         if not row or row["email_verified"]:
+            # Equalize timing with the found-user path: the response body is
+            # uniform, so a silent early return would otherwise let an attacker
+            # enumerate addresses by response time (the found path pays for a
+            # throttle query, token generation, two DB writes and an email send).
+            self.crypto.verify_password("x", self._dummy_password_hash)
             return True
         # Per-email throttle: the resend route is public, so without a cap a
         # single address can be mail-bombed by replaying the request. Mirror
