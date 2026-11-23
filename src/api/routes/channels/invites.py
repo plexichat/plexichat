@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import time
 from collections import OrderedDict
 from threading import RLock
@@ -155,7 +156,19 @@ def _invite_redeem_guess_key(user_id, ip_address: Optional[str]) -> str:
     into the rate-limit store. Unknown/missing IPs fall back to a single shared
     bucket rather than becoming an unlimited path.
     """
-    canonical = canonicalize_ip_address(ip_address) or "unknown"
+    canonical = canonicalize_ip_address(ip_address)
+    if not canonical:
+        canonical = "unknown"
+    else:
+        # ``canonicalize_ip_address`` returns unparseable input verbatim (so
+        # other callers can attribute it). The guess key must never inherit
+        # that: a caller-influenced malformed source would otherwise mint its
+        # own fresh per-source budget. Fold every non-IP value into the single
+        # shared "unknown" floor, exactly as the download-ticket key does.
+        try:
+            ipaddress.ip_address(canonical)
+        except ValueError:
+            canonical = "unknown"
     return f"invites:redeem-guess:ip:{canonical}:user:{user_id}"
 
 
