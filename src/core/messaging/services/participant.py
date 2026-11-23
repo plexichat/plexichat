@@ -189,6 +189,26 @@ class ParticipantService(BaseService):
         """Check if user is a participant (with caching and server membership check)."""
         cache_key = (conversation_id, user_id)
 
+        # Fail closed on a tombstoned conversation. Deleting a server channel
+        # marks its linked conversation ``deleted = 1`` but deliberately leaves
+        # the per-member participant rows, and the channel view gate's reverse
+        # lookup (get_channel_by_conversation) filters ``deleted = 0``. The
+        # linked conversation id therefore arrives here looking like a DM, and
+        # either the stale direct-participant row OR the server-membership
+        # fallback (still true for a current member) would grant access to a
+        # deleted channel's history. Check liveness BEFORE the cache so a grant
+        # cached while the channel was alive cannot outlive its deletion.
+        try:
+            _conv = self._repo._fetch_one(
+                "SELECT deleted FROM msg_conversations WHERE id = ?",
+                (conversation_id,),
+            )
+        except Exception:
+            _conv = None
+        if _conv is not None and bool(_conv.get("deleted")):
+            self._cache_set(cache_key, False)
+            return False
+
         # Check cache first
         cached = self._cache_get(cache_key)
         if cached is not None:

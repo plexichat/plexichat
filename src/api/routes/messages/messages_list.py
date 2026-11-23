@@ -48,6 +48,34 @@ def _channel_messages_not_found() -> HTTPException:
     )
 
 
+def _is_tombstoned_conversation(cid: SnowflakeID, servers_mod: Any) -> bool:
+    """True only when the conversation row explicitly carries ``deleted = 1``.
+
+    A deleted server channel's reverse lookup filters ``deleted = 0``, so its
+    linked conversation-id alias looks like a genuine DM to the probes in
+    ``_require_channel_messages_view``. This guarded probe lets that gate deny
+    the alias before the cached message page is served. It only reports an
+    explicit tombstone and stays silent when the store is unavailable, so an
+    unwired/uninitialized deployment (where no channel table exists) still
+    treats genuine DMs as DMs.
+    """
+    try:
+        db = api.get_db()
+    except Exception:
+        db = None
+    if db is None:
+        db = getattr(servers_mod, "_db", None)
+    if db is None:
+        return False
+    try:
+        row = db.fetch_one(
+            "SELECT deleted FROM msg_conversations WHERE id = ?", (int(cid),)
+        )
+    except Exception:
+        return False
+    return bool(row and row.get("deleted"))
+
+
 def _require_channel_messages_view(
     cid: SnowflakeID, user_id: SnowflakeID, servers_mod: Any
 ) -> None:
@@ -110,6 +138,14 @@ def _require_channel_messages_view(
                 raise
             except Exception:
                 raise _channel_messages_not_found()
+    # A deleted server channel's linked conversation is tombstoned but its
+    # reverse lookup filters ``deleted = 0``, so the alias looks like a DM to
+    # every probe above. Deny an explicitly tombstoned conversation before the
+    # cached message page can be served; the service layer's participation gate
+    # also denies it, but the warm in-process/@cached bodies can return without
+    # ever calling that gate.
+    if _is_tombstoned_conversation(cid, servers_mod):
+        raise _channel_messages_not_found()
     # No server channel backs this id: a genuine DM/group conversation whose
     # access is gated by messaging participation.
 
