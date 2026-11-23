@@ -17,6 +17,7 @@ three tiers, all of which stay correct under ``--scale backend=N``:
 
 import fnmatch
 import hashlib
+import os
 import re
 import threading
 import unicodedata
@@ -358,6 +359,18 @@ def reset_local_windows() -> None:
         _SHARED_COUNTER_SWEEP_AT = 0.0
 
 
+def _deployment_requires_fail_closed() -> bool:
+    """Whether the deployment forbids any per-worker limiter degrade.
+
+    ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is the hard, deployment-wide switch: the
+    core rate-limit backends, the shared ``check_rate_limit`` helper and the
+    push/2FA guards all treat it as meaning a limiter fault must deny. Match
+    the limiter fixes (any non-empty value arms it) so a limiter can never be
+    talked into minting a per-worker budget on a hardened deployment.
+    """
+    return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
+
+
 def _warn_valkey_down(detail: Any, tier: str) -> None:
     """Log the counter-store degradation exactly once until process restart."""
     global _VALKEY_DOWN_WARNED
@@ -421,10 +434,26 @@ class AtomicWindowCounter:
                     _warn_valkey_down(
                         f"{degraded_detail}; shared SQL counters failed: {e}", tier
                     )
-                # A DB failure must not crash the DM send path; the local tier
-                # keeps the pre-existing behaviour (no new fail-open).
+                # A DB failure must not crash the DM send path; the fallback
+                # tier below keeps pre-existing behaviour, except that the
+                # hard switch makes it deny (see there).
+        # Last resort is a bounded PROCESS-LOCAL dict. That tier gives every
+        # worker its own full budget, so under --scale backend=N the effective
+        # rate/duplicate limit is multiplied by the worker count -- precisely
+        # the multi-worker bypass PLEXICHAT_REQUIRE_FAIL_CLOSED exists to keep
+        # shut. When the hard switch is set a limiter fault must DENY; only a
+        # deployment that has not armed it keeps the legacy single-instance
+        # fallback. (The shared Valkey and SQL tiers above are unaffected:
+        # they stay correct across workers and are still preferred.)
         if degraded_detail is not None:
             _warn_valkey_down(degraded_detail, tier)
+        if _deployment_requires_fail_closed():
+            logger.critical(
+                "DM spam counter shared stores unavailable with "
+                "PLEXICHAT_REQUIRE_FAIL_CLOSED set; denying %s",
+                key,
+            )
+            return False
         return self._record_local(key, now_s, window_s, limit)
 
     @staticmethod
