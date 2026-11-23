@@ -24,6 +24,7 @@ from dataclasses import dataclass
 # ``src.core.security.hardening.text`` import path local (it has no dependency
 # on the application package).
 from src.core.security.hardening.text import CONTROL_CHARACTERS
+from src.core.telemetry.scrubbing import redact_secrets
 
 if TYPE_CHECKING:
     pass
@@ -79,6 +80,29 @@ class AdminLogEntry:
     user_agent: Optional[str] = None
     status: str = "success"
     metadata: Optional[Dict[str, Any]] = None
+
+
+def _scrub_entry(entry: AdminLogEntry) -> AdminLogEntry:
+    """Return a copy with credentials redacted from every free-text field.
+
+    ``details``/``metadata`` come from the admin action request (a ban reason,
+    an approval note, a federation peer id, a request-supplied dict) and the
+    identity fields come from headers. The read side of these audit rows runs
+    ``redact_secrets``, but a credential pasted into an action used to reach the
+    file log and the database row verbatim. Scrub at the write boundary so both
+    sinks persist only redacted text; benign diagnostics pass through unchanged.
+    """
+    return AdminLogEntry(
+        admin_id=entry.admin_id,
+        action=redact_secrets(entry.action),
+        target_type=redact_secrets(entry.target_type),
+        target_id=redact_secrets(entry.target_id),
+        details=redact_secrets(entry.details),
+        ip_address=redact_secrets(entry.ip_address),
+        user_agent=redact_secrets(entry.user_agent),
+        status=redact_secrets(entry.status),
+        metadata=redact_secrets(entry.metadata),
+    )
 
 
 class AdminLogger:
@@ -150,6 +174,11 @@ class AdminLogger:
             True if logging succeeded, False otherwise
         """
         success = True
+
+        # Admin action fields are user-controlled free text. Scrub credentials
+        # before EITHER sink so a pasted token cannot land verbatim in the file
+        # log or the database audit row (the readers already redact on read).
+        entry = _scrub_entry(entry)
 
         # Log to file
         if log_to_file and self.file_logger:
