@@ -268,6 +268,12 @@ CREATE INDEX IF NOT EXISTS idx_auth_user_notes_user ON auth_user_notes(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_user_notes_target ON auth_user_notes(target_user_id);
 
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_token ON auth_sessions(token_hash);
+-- Every live-session read filters by user_id with a revoked predicate (session
+-- cap, session list, bulk hydration). With no index on user_id these all
+-- full-scan auth_sessions; the composite serves the count as a covering index
+-- and turns the rest into a narrow seek. Migration 015 adds it to existing DBs.
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_revoked
+    ON auth_sessions(user_id, revoked);
 CREATE INDEX IF NOT EXISTS idx_auth_bots_owner ON auth_bots(owner_id);
 CREATE INDEX IF NOT EXISTS idx_auth_devices_user ON auth_devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_audit_user ON auth_audit_log(user_id);

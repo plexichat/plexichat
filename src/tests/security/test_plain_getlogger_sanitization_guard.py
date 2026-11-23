@@ -473,6 +473,10 @@ DOCUMENTED_LOGGERS: tuple[DocumentedLogger, ...] = (
         _R_MIGRATIONS,
     ),
     _s("src/core/migrations/migrations/014_webhook_listing_indexes.py", _R_MIGRATIONS),
+    _s(
+        "src/core/migrations/migrations/015_session_user_revoked_index.py",
+        _R_MIGRATIONS,
+    ),
     _s("src/core/migrations/runner.py", _R_MIGRATIONS),
     _s("src/core/migrations/tracker.py", _R_MIGRATIONS),
     _s("src/core/migrations/validator.py", _R_MIGRATIONS),
