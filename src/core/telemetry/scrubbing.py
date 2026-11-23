@@ -78,12 +78,12 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # redacted line keeps its key spelling. The bracket run is bounded and greedy
 # with no nested quantifier, so the scan stays linear-time.
 _INLINE_SECRET_RE = re.compile(
-    r"\b(((?:[A-Za-z][A-Za-z0-9]*[_-])?"
+    r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
     r"(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"
     r"api[_-]?key|apikey|authorization|cookie|session(?:[_-]?id)?|"
     r"credential|private[_-]?key|passphrase|client[_-]?secret|"
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
-    r"encryption[_-]?key|signing[_-]?key))\b[\]]*)"
+    r"encryption[_-]?key|signing[_-]?key)\b[\]]*)"
     r"[\"']?\s*[:=]\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,

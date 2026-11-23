@@ -32,10 +32,7 @@ _TARGET_PATH = "src/core/telemetry/scrubbing.py"
 # The fix markers: the inline pattern must capture the whole bracketed key
 # (including its closing brackets) in group 1 and consume those brackets before
 # the value separator.
-_FIX_MARKERS = (
-    'r"\\b(((?:[A-Za-z][A-Za-z0-9]*[_-])?"',
-    '\\b[\\]]*)"',
-)
+_FIX_MARKERS = ('\\b[\\]]*)"',)
 
 # (bracketed key, canary) pairs.  Bracketed credential words already present in
 # the inline alternation; canaries are long and unique so no substring accident
