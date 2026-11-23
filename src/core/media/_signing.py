@@ -12,6 +12,7 @@ from typing import Optional, Tuple
 from .models import StorageBackend, SignedUrl
 from .exceptions import MediaError, SignatureInvalidError, SignatureExpiredError
 from .security import UrlSigner
+from .security.signing import MAX_SIGNED_URL_EXPIRY_SECONDS
 
 # This module logs through a plain ``logging.getLogger(__name__)`` logger, not
 # ``AppLogger``, so it never receives the on-disk ``SanitizingFilter``. The
@@ -118,8 +119,14 @@ class _SigningMixin:
 
         if file.storage_backend == StorageBackend.S3:
             if hasattr(storage, "generate_presigned_url"):
+                # Bound the native presign lifetime too: an unbounded
+                # ``expires_in`` would mint a direct-to-S3 bearer credential
+                # valid for years. Only clamp downwards so a negative value
+                # still produces an already-expired URL.
+                requested_expiry = expires_in or 3600
+                expiry_seconds = min(requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
                 url = storage.generate_presigned_url(
-                    file.storage_path, expires_in or 3600, params=params
+                    file.storage_path, expiry_seconds, params=params
                 )
                 if not url:
                     raise RuntimeError(
@@ -127,7 +134,7 @@ class _SigningMixin:
                     )
                 return SignedUrl(
                     url=url,
-                    expires_at=int(time.time() * 1000) + ((expires_in or 3600) * 1000),
+                    expires_at=int(time.time() * 1000) + (expiry_seconds * 1000),
                     signature="native",
                     file_id=file_id,
                 )

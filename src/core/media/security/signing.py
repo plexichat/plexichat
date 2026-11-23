@@ -15,6 +15,15 @@ from ...database.cache.request_local import coalesced_cache_get
 from ..models import SignedUrl
 from ..exceptions import SigningError, SignatureExpiredError, SignatureInvalidError
 
+# Hard ceiling on the lifetime of any signed media URL, in seconds (24h).
+# ``expires_in`` is supplied by callers, so an unbounded value could mint a
+# credential valid for years. That is especially dangerous for uid-less
+# (public) assets, which the serving route honours on the signature alone with
+# no per-file access re-check -- a long-lived URL becomes a near-permanent
+# bearer credential. Clamp the effective lifetime to this ceiling; negative
+# values are left untouched so callers can still mint an already-expired URL.
+MAX_SIGNED_URL_EXPIRY_SECONDS = 86400
+
 
 class UrlSigner:
     """URL signing with HMAC-SHA256 and expiration."""
@@ -31,7 +40,8 @@ class UrlSigner:
             raise SigningError("Secret key is required")
 
         self._secret_key = secret_key.encode("utf-8")
-        self._default_expiry = default_expiry
+        # Even a misconfigured, oversized default cannot outlive the ceiling.
+        self._default_expiry = min(default_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
 
     def sign_url(
         self,
@@ -92,6 +102,10 @@ class UrlSigner:
     ) -> SignedUrl:
         """Compute a signed URL without the per-request coalescing layer."""
         expiry_seconds = expires_in or self._default_expiry
+        # A caller-supplied lifetime must never exceed the hard ceiling. Only
+        # clamp downwards: negative values intentionally produce expired URLs.
+        if expiry_seconds > MAX_SIGNED_URL_EXPIRY_SECONDS:
+            expiry_seconds = MAX_SIGNED_URL_EXPIRY_SECONDS
         now_ms = int(time.time() * 1000)
         expires_at = now_ms + (expiry_seconds * 1000)
 
