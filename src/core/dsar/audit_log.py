@@ -116,9 +116,36 @@ class DSARLog:
         directory = os.path.dirname(self.file_path)
         if directory and not os.path.exists(directory):
             try:
-                os.makedirs(directory, exist_ok=True)
+                # A directory we create is private from the start. An existing
+                # one is left untouched: an operator may have pointed the log
+                # at a shared/system directory and chmod'ing that would be
+                # destructive.
+                os.makedirs(directory, mode=0o700, exist_ok=True)
             except Exception as e:
                 logger.error(f"Failed to create audit log directory {directory}: {e}")
+
+    def _open_log_append(self):
+        """Open the DSAR log for append+read with private permissions.
+
+        ``open(path, "a+")`` uses the process umask (0644 under the common
+        022), exposing DSAR PII -- user ids, identifier hashes and export
+        artifact storage paths -- to every local user. Pre-create the file
+        with an explicit 0600 so there is never a world-readable window,
+        tighten a pre-existing log the same way, and refuse a symlink planted
+        at the configured path. The returned handle keeps the ``"a+"``
+        semantics (read + append) the chain-walk code relies on.
+        """
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.file_path, flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:  # pragma: no cover - POSIX uses fchmod
+                os.chmod(self.file_path, 0o600)
+            return os.fdopen(fd, "a+")
+        except Exception:
+            os.close(fd)
+            raise
 
     def _read_last_hash_from_handle(self, file_handle) -> str:
         """Read the last hash from an already-open file handle.
@@ -226,7 +253,7 @@ class DSARLog:
                     lock_token = None
                 if lock_acquired:
                     try:
-                        with open(self.file_path, "a+") as f:
+                        with self._open_log_append() as f:
                             prev_hash = self._read_last_hash_from_handle(f)
                             entry["prev_hash"] = prev_hash
 
@@ -289,7 +316,7 @@ class DSARLog:
                     "before next export."
                 )
 
-        with open(self.file_path, "a+") as f:
+        with self._open_log_append() as f:
             if fcntl:
                 fcntl.flock(f, fcntl.LOCK_EX)
 
@@ -324,7 +351,7 @@ class DSARLog:
         directory = os.path.dirname(self.lock_path)
         if directory and not os.path.exists(directory):
             try:
-                os.makedirs(directory, exist_ok=True)
+                os.makedirs(directory, mode=0o700, exist_ok=True)
             except OSError as mkdir_error:
                 logger.debug(f"dsar log directory already usable: {mkdir_error}")
         if not os.path.exists(self.lock_path):
