@@ -24,7 +24,7 @@ _HELPER_DEF = "    def _api_token_owner_active(row: Dict[str, Any]) -> bool:"
 _LOCKED_DENY = "        if bool(locked):\n            return False"
 _INTROSPECT_CHECK = "        if not self._api_token_owner_active(row):\n            return verdict"
 _RECHECK_CHECK = (
-    "        if not self._api_token_owner_active(dict(row)):\n            return False"
+    "        if not self._api_token_owner_active(dict(owner or {})):\n            return False"
 )
 _JOIN = "LEFT JOIN auth_users u ON u.id = t.created_by"
 

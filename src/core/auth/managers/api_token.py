@@ -705,7 +705,7 @@ class ApiTokenMixin(AuthManagerProtocol):
         plain cache hit would replay a dead credential for the rest of the TTL.
         Re-read the authoritative ``revoked`` flag by primary key on every hit
         and fail closed when the row is gone, revoked, or unreadable. The owner
-        account's live state is joined into the same query: a ban/disable is an
+        account's live state is re-read alongside it: a ban/disable is an
         account-level revocation and must deny a warm verdict on this worker
         too, not just a token-row revoke. Rotation leaves the old row revoked
         (no in-place secret mutation), so this single check also denies a
@@ -716,11 +716,7 @@ class ApiTokenMixin(AuthManagerProtocol):
             return False
         try:
             row = self._db.fetch_one(
-                "SELECT t.revoked, u.account_locked AS owner_account_locked, "
-                "u.deletion_status AS owner_deletion_status "
-                "FROM auth_api_access_tokens t "
-                "LEFT JOIN auth_users u ON u.id = t.created_by "
-                "WHERE t.id = ?",
+                "SELECT revoked FROM auth_api_access_tokens WHERE id = ?",
                 (token_id,),
             )
         except Exception as exc:
@@ -728,7 +724,23 @@ class ApiTokenMixin(AuthManagerProtocol):
             return False
         if not row or row["revoked"]:
             return False
-        if not self._api_token_owner_active(dict(row)):
+        # A warm verdict is also bound to the owner's account state, which a
+        # disable changes without touching the token row. Read it from the DB
+        # here so a sibling worker cannot keep a banned owner authenticated
+        # until its local cache TTL expires. Fail closed on a read error.
+        try:
+            owner = self._db.fetch_one(
+                "SELECT u.account_locked AS owner_account_locked, "
+                "u.deletion_status AS owner_deletion_status "
+                "FROM auth_users u "
+                "WHERE u.id = (SELECT created_by FROM auth_api_access_tokens "
+                "WHERE id = ?)",
+                (token_id,),
+            )
+        except Exception as exc:
+            logger.debug(f"api token verify: owner recheck failed: {exc}")
+            return False
+        if not self._api_token_owner_active(dict(owner or {})):
             return False
         return True
 
