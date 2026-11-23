@@ -11,6 +11,7 @@ import utils.logger as logger
 from src.utils.encryption import generate_snowflake_id
 
 from src.core.security.hardening import HardeningViolation
+from src.core.auth.tokens import is_expired
 
 from ..models import OAuth2Token, OAuth2AuthorizationCode
 from ..validation import require_exact_redirect_match, require_oauth_redirect_url
@@ -464,7 +465,11 @@ class OAuth2Flow:
         if code_record["used"]:
             raise InvalidGrantError("Authorization code already used")
 
-        if code_record["expires_at"] < self._current_time():
+        # Route the stored expiry through the bounded, fail-closed gate used by
+        # the email-verification, passkey-challenge and OAuth-state paths. A raw
+        # ``<`` comparison treated a corrupt, non-numeric or post-2100 expiry as
+        # still live (permanent code) or raised TypeError (a 500).
+        if is_expired(code_record["expires_at"], self._current_time()):
             raise AuthorizationCodeExpiredError()
 
         if not verify_token_hash(parsed["secret"], code_record["code_hash"]):
@@ -654,7 +659,10 @@ class OAuth2Flow:
         if not verify_token_hash(parsed["secret"], token_record["access_token_hash"]):
             raise InvalidGrantError("Invalid access token")
 
-        if token_record["expires_at"] < self._current_time():
+        # Same bounded, fail-closed expiry gate as the authorization-code path
+        # above: a corrupt/out-of-range stored expiry must deny, not grant a
+        # permanent credential or escape as a TypeError (500).
+        if is_expired(token_record["expires_at"], self._current_time()):
             raise TokenExpiredError()
 
         try:
