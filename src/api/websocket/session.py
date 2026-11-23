@@ -2,6 +2,7 @@
 Session management - Manages gateway sessions and connections.
 """
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Any
 import math
@@ -244,12 +245,17 @@ class Session:
         Keeping the measurement lets hydration seed the size cache in a single
         pass instead of serializing the buffer twice.
         """
-        kept: List[Dict[str, Any]] = []
-        sizes: List[int] = []
+        # A deque keeps the eviction loop O(1) per step.  With plain lists,
+        # ``kept.pop(0)`` / ``sizes.pop(0)`` shifted every surviving entry on
+        # each eviction, making a wide hydration O(n^2) in the event count.
+        # Convert back to lists at the boundary so callers keep the exact same
+        # return type and FIFO order.
+        kept: deque = deque()
+        sizes: deque = deque()
         total = 0
         limit = max(1, int(max_events))
         if not isinstance(events, (list, tuple)):
-            return kept, sizes
+            return list(kept), list(sizes)
         for event in events:
             if not isinstance(event, dict):
                 continue
@@ -263,14 +269,14 @@ class Session:
             while kept and (
                 len(kept) >= limit or total + size > MAX_SESSION_REPLAY_BYTES
             ):
-                kept.pop(0)
-                total -= sizes.pop(0)
+                kept.popleft()
+                total -= sizes.popleft()
             if total + size > MAX_SESSION_REPLAY_BYTES:
                 continue
             kept.append(event)
             sizes.append(size)
             total += size
-        return kept, sizes
+        return list(kept), list(sizes)
 
     @staticmethod
     def sanitize_replay_events(events: object, max_events: int) -> List[Dict[str, Any]]:
