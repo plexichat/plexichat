@@ -89,10 +89,10 @@ def _evaluate(source: str) -> tuple[bool, str]:
         return False, str(exc)
     if _IMPORT not in source:
         return False, "verify_email module no longer imports is_expired from ..tokens"
-    if _GATE not in segment:
-        return False, f"verify_email lost the bounded expiry gate {_GATE!r}"
     if _RAW_COMPARE in segment:
         return False, "verify_email reintroduced the raw 'expires_at < now' comparison"
+    if _GATE not in segment:
+        return False, f"verify_email lost the bounded expiry gate {_GATE!r}"
     return True, "verify_email fails closed on a corrupt/out-of-range expiry"
 
 
