@@ -371,14 +371,22 @@ class ThreadMessagingMixin(ThreadProtocol):
 
         removed = 0
         affected_thread_ids: List[int] = []
+        # O(1) membership set for the de-duplication below. The parallel list
+        # stays the single source of truth for the ordered recount loop (and
+        # the log line), so this is a pure acceleration: a message linked into
+        # N threads used to cost O(N^2) ``int(...) not in list`` comparisons,
+        # now it is O(N) with the exact same order and de-dup semantics.
+        seen_thread_ids: set[int] = set()
         for link in links:
             self._db.execute(
                 "DELETE FROM thread_messages WHERE id = ?",
                 (link["id"],),
             )
             removed += 1
-            if int(link["thread_id"]) not in affected_thread_ids:
-                affected_thread_ids.append(int(link["thread_id"]))
+            thread_id = int(link["thread_id"])
+            if thread_id not in seen_thread_ids:
+                seen_thread_ids.add(thread_id)
+                affected_thread_ids.append(thread_id)
 
         for thread_id in affected_thread_ids:
             self._db.execute(
