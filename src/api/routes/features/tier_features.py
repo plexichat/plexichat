@@ -259,6 +259,15 @@ async def get_user_features(
 
     Returns feature flags, badges, and tier information.
     """
+    # ``user_id`` is a client-supplied path segment. Range-check it at the
+    # request boundary, BEFORE the DB-backed scope gate and the features-module
+    # check below: a malformed id is bad input regardless of whether the
+    # permission lookup succeeds or the module is wired. Validating after those
+    # fail-closed gates let a 403/500 mask this route's 400 and made the status
+    # depend on DB/module state (an absent-id oracle). Authentication itself
+    # already happened in the ``get_admin_access`` dependency above.
+    uid = _feature_user_id(user_id)
+
     _check_admin(current_user)
 
     # Reading another account's tier/badges/feature flags is user data, not a
@@ -294,8 +303,6 @@ async def get_user_features(
         )
 
     try:
-        uid = _feature_user_id(user_id)
-
         if not _user_exists(uid):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
