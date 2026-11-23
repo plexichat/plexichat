@@ -60,11 +60,34 @@ class SqliteEngine(BaseEngine):
         self._pool_config = config.get("connection_pool", {})
 
     def _create_single_connection(self) -> sqlite3.Connection:
-        db_path = self.config.get("path", "data/database.db")
+        db_path = str(self.config.get("path", "data/database.db"))
 
         db_dir = os.path.dirname(db_path)
-        if db_dir and not os.path.exists(db_dir):
-            os.makedirs(db_dir)
+        if db_dir and not os.path.isdir(db_dir):
+            # A directory we create is private from the start. An existing one
+            # is left untouched: an operator may have configured the DB in a
+            # shared/system directory and chmod'ing that would be destructive.
+            os.makedirs(db_dir, mode=0o700)
+
+        # SQLite creates the DB and its WAL/SHM sidecars with the process
+        # umask. Under the common 022 that yields world-readable 0644 files
+        # holding every password hash, session token and private message.
+        # Pre-create each artifact with an explicit 0600 so there is never a
+        # world-readable window (a chmod after connect would be too late);
+        # tighten a pre-existing DB the same way. O_NOFOLLOW refuses a symlink
+        # planted at a configured path. In-memory/URI databases have no plain
+        # path file and are left to SQLite.
+        if db_path != ":memory:" and not db_path.startswith("file:"):
+            for artifact in (db_path, db_path + "-wal", db_path + "-shm"):
+                create_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(artifact, create_flags, 0o600)
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+                if not hasattr(os, "fchmod"):  # pragma: no cover - POSIX uses fchmod
+                    os.chmod(artifact, 0o600)
 
         conn = sqlite3.connect(
             db_path,
