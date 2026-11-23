@@ -162,26 +162,38 @@ class DSARLog:
             if size == 0:
                 return "0" * 64
 
-            # Read the tail in one bounded chunk instead of one byte at a time.
-            # The old backward scan issued one read() syscall per character of
-            # the last entry (hundreds on every append) and dominated the
-            # generate hot path, where two audit events are written per export.
-            # Audit entries are small; 64 KiB is well beyond a single line, and
-            # the final line in the chunk is always complete (the file ends in
-            # a newline). If a line somehow exceeded the chunk, the last line
-            # is still the correct tail entry.
-            tail_size = min(size, 64 * 1024)
-            file_handle.seek(size - tail_size)
-            tail = file_handle.read(tail_size)
-            last_line = ""
-            for line in reversed(tail.splitlines()):
-                if line.strip():
-                    last_line = line
+            # Walk backwards in bounded chunks instead of reading a single
+            # fixed-size tail. A fixed 64 KiB window silently truncates any
+            # entry whose JSON line is larger than the window: the partial
+            # line fails to parse, falls back to the genesis hash and breaks
+            # the HMAC chain on the very next append. Chunked backward
+            # scanning stays linear in the length of the final line, handles
+            # an entry larger than one chunk, and keeps the common small-entry
+            # case to a single read(). Fail-closed semantics are unchanged.
+            chunk_size = 64 * 1024
+            pos = size
+            parts = []
+            while pos > 0:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                file_handle.seek(pos)
+                chunk = file_handle.read(read_size)
+                # The byte-wise scan only stopped at a newline that had
+                # content after it, so the final byte (index size-1) is
+                # never a stop point. Restrict the search to indices
+                # < size-1 to preserve byte-identical output.
+                search_hi = min(read_size, size - 1 - pos)
+                idx = chunk.rfind("\n", 0, search_hi) if search_hi > 0 else -1
+                if idx != -1:
+                    parts.append(chunk[idx + 1 :])
                     break
-            if not last_line:
+                parts.append(chunk)
+
+            tail = parts[-1] + "".join(reversed(parts[:-1]))
+            if not tail:
                 return "0" * 64
 
-            return json.loads(last_line).get("checksum", "0" * 64)
+            return json.loads(tail).get("checksum", "0" * 64)
         except Exception as e:
             logger.error(f"Error reading last hash from open handle: {e}")
             return "0" * 64
