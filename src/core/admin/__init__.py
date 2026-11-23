@@ -409,8 +409,17 @@ def force_password_change(
     # on a super_admin (position 100) and evict a superior account. Fail closed
     # when the ids cannot be coerced or the hierarchy lookup errors.
     try:
-        actor_id = int(acting_admin_id)
-        target_id = int(target_admin_id)
+        # Both ids are resource identifiers: funnel them through the shared
+        # ASCII-only snowflake gate rather than ``int()``. Direct core callers
+        # (self-test paths, internal tools) bypass the route's parse_id, and
+        # bare ``int()`` accepted bools, separators, homoglyphs and negatives
+        # as a *different* id before the hierarchy check could see them.
+        from src.core.security.hardening import parse_id
+
+        actor_id = parse_id(acting_admin_id, "acting admin ID")
+        target_id = parse_id(target_admin_id, "target admin ID")
+        if actor_id == target_id:
+            return False, "Use change_password() to rotate your own credentials"
         manageable = can_manage_admin(db, actor_id, target_id)
     except (TypeError, ValueError):
         return False, "Invalid admin ID"
