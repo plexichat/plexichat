@@ -75,6 +75,12 @@ CREATE INDEX IF NOT EXISTS idx_srv_channels_server ON srv_channels(server_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_category ON srv_channels(category_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_conversation ON srv_channels(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_deleted ON srv_channels(deleted);
+-- The channel list scopes by server_id + deleted and orders by position on
+-- every guild/channel view (get_channels/_get_channels_cached). The
+-- single-column indexes leave a temporary B-tree for that sort; this composite
+-- serves the filter and the order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_srv_channels_server_deleted_position
+    ON srv_channels(server_id, deleted, position);
 
 -- Roles table
 CREATE TABLE IF NOT EXISTS srv_roles (
