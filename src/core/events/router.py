@@ -2,13 +2,52 @@
 Event routing - Logic for determining which users receive which events.
 """
 
-from typing import Callable, Dict, Mapping, Optional, List, Set
+import itertools
+import threading
+import weakref
+from typing import Any, Callable, Dict, Mapping, Optional, List, Set
 
 import utils.logger as logger
 
 from .recipient_cache import RecipientResolutionCache
 from .types import EventType, GatewayIntent
 from .models import Event
+
+
+# Stable, non-recycled identity for the audience sources that guard the
+# router's memoized verdicts (who may receive a private DM/presence event).
+# Folding ``id(source)`` / ``id(self)`` into the memo key is unsafe: those
+# integers do not keep the object alive, so once a router or one of its source
+# managers is collected CPython may hand its address to a brand-new object.
+# Every other input in these keys (channel id, acting user id, subject id,
+# RBAC epoch) can be identical across that swap, so the recycled address would
+# replay another source's audience -- a stale authorization verdict with no
+# per-recipient re-check at this layer. A monotonic token pinned to each live
+# object (WeakKeyDictionary) keeps distinct objects distinct for their whole
+# lifetime and releases the token on collection. Non-weakrefable doubles get a
+# fresh token on every call, which always misses the memo (fail closed for
+# freshness) rather than risking a recycled-address hit.
+_IDENTITY_TOKENS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_IDENTITY_LOCK = threading.Lock()
+_IDENTITY_COUNTER = itertools.count(1)
+
+
+def _stable_identity(value: Any) -> Any:
+    """Return a stable, never-reused identity component for ``value``."""
+    if value is None:
+        return ("none",)
+    try:
+        with _IDENTITY_LOCK:
+            token = _IDENTITY_TOKENS.get(value)
+            if token is None:
+                token = next(_IDENTITY_COUNTER)
+                _IDENTITY_TOKENS[value] = token
+            return ("token", token)
+    except TypeError:
+        # Unhashable / non-weakrefable double: no stable identity is possible,
+        # so force a miss (a fresh token each call) instead of caching a verdict
+        # that could be replayed after the address is recycled.
+        return ("unstable", next(_IDENTITY_COUNTER))
 
 
 # Presence updates are the highest-frequency scoped event: every status tick
@@ -64,6 +103,18 @@ def clear_dm_participant_cache() -> None:
 def get_dm_participant_cache_stats() -> Dict[str, int]:
     """Expose hit/miss/size counters for observability and regression tests."""
     return _dm_participant_cache.stats()
+
+
+def clear_router_audience_caches() -> None:
+    """Drop every memoized router audience (called on module re-setup).
+
+    Stable identity tokens already make a fresh router/source miss the memo,
+    but a setup boundary is a cheap, explicit chance to release every retained
+    audience at once instead of leaving them to the TTL/LRU eviction. Bounds
+    and fail-closed behaviour of the underlying caches are unchanged.
+    """
+    _dm_participant_cache.clear()
+    _presence_audience_cache.clear()
 
 
 # Hard ceiling on the number of recipients one event may resolve to. The
@@ -389,9 +440,9 @@ class EventRouter:
         cache_key = (
             _scope_id(channel_id),
             _scope_id(acting_user_id),
-            id(self._messaging),
-            id(self._relationships),
-            id(self),
+            _stable_identity(self._messaging),
+            _stable_identity(self._relationships),
+            _stable_identity(self),
         )
         cached = _dm_participant_cache.get(cache_key)
         if cached is not None:
@@ -507,9 +558,9 @@ class EventRouter:
         """
         cache_key = (
             _scope_id(user_id),
-            id(self._relationships),
-            id(self._servers),
-            id(self),
+            _stable_identity(self._relationships),
+            _stable_identity(self._servers),
+            _stable_identity(self),
         )
         cached = _presence_audience_cache.get(cache_key)
         if cached is not None:

@@ -141,6 +141,12 @@ def setup(
     global _manager, _setup_complete
 
     from .manager import EventManager
+    from .router import clear_router_audience_caches
+
+    # A re-setup wires fresh routers/sources. Retire every memoized audience so
+    # a verdict resolved under the previous wiring can never be replayed after
+    # an address recycle (the memo keys also carry stable identity tokens).
+    clear_router_audience_caches()
 
     _manager = EventManager(
         relationships_module=relationships_module,
