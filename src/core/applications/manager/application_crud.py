@@ -54,6 +54,25 @@ _APP_META_CACHE_MAX_BYTES = 256 * 1024
 _APP_CACHE_INIT_LOCK = threading.Lock()
 
 
+def _owns_application(app: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+    Every owner-only operation in this mixin used a loose ``app.owner_id !=
+    user_id`` comparison against the ``app_applications.owner_id`` column. A
+    malformed-but-coercible value there (a float id such as ``100.0``, or
+    ``True``) compares equal to a non-owner's id, so a stranger is treated as
+    the owner and may rewrite redirect URIs, rotate the client secret, or
+    delete the application. The sibling private-bot-profile gate already
+    requires a genuine integer; apply the same rule here and fail closed when
+    the row cannot attest to an integer owner. ``type()`` (not ``isinstance``)
+    also rejects ``bool``, which is an ``int`` subclass.
+    """
+    owner_id = getattr(app, "owner_id", None)
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 # One statement re-checks the per-user application cap at the instant of the
 # insert. The old flow ran a separate ``SELECT COUNT(*)`` for
 # ``max_applications_per_user`` and only then issued a separate bare ``INSERT``;
@@ -276,7 +295,7 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         # Internal callers omit ``user_id`` and keep unrestricted access.
         # This check runs on cache hits too: caching the shared row never
         # bypasses authorization, which stays a per-caller decision.
-        if user_id is not None and app.owner_id != user_id:
+        if user_id is not None and not _owns_application(app, user_id):
             raise ApplicationAccessDeniedError("You do not own this application")
 
         # Hand out an independent copy: callers must not be able to mutate the
@@ -344,7 +363,7 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         if not app:
             raise ApplicationNotFoundError("Application not found")
 
-        if app.owner_id != user_id:
+        if not _owns_application(app, user_id):
             raise ApplicationAccessDeniedError("You do not own this application")
 
         if redirect_uris is not None:
@@ -435,7 +454,7 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         if not app:
             raise ApplicationNotFoundError("Application not found")
 
-        if app.owner_id != user_id:
+        if not _owns_application(app, user_id):
             raise ApplicationAccessDeniedError(
                 "Only the owner can delete the application"
             )
@@ -467,7 +486,7 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         if not app:
             raise ApplicationNotFoundError("Application not found")
 
-        if app.owner_id != user_id:
+        if not _owns_application(app, user_id):
             raise ApplicationAccessDeniedError("You do not own this application")
 
         client_secret, secret_hash = generate_client_secret()
@@ -509,7 +528,7 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         if not app:
             raise ApplicationNotFoundError("Application not found")
 
-        if app.owner_id != user_id:
+        if not _owns_application(app, user_id):
             raise ApplicationAccessDeniedError("You do not own this application")
 
         if app.bot_id:
