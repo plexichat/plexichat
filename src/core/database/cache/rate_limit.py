@@ -5,6 +5,7 @@ Provides check_rate_limit and reset_rate_limit functions
 with Valkey primary and in-memory fallback.
 """
 
+import os
 import threading
 import time
 from collections import OrderedDict
@@ -48,6 +49,20 @@ return current
 _FAIL_CLOSED_KEY_PREFIXES = ("invites:redeem-guess:",)
 
 
+def _require_fail_closed() -> bool:
+    """Whether production requires limiter faults to deny.
+
+    The core rate-limit backends (``ValkeyStorage`` / ``DatabaseStorage``) and
+    the push/2FA guards already treat ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` as a
+    hard, deployment-wide switch that forbids any silent degrade of a limiter.
+    Honour it here too: without it a Valkey outage either drops every feature
+    limiter onto a per-process dict (budget multiplied by the worker count) or
+    honours ``fail_open_on_backend_error`` for ordinary keys, reopening the
+    abuse corridor the switch exists to keep shut.
+    """
+    return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
+
+
 def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
     """Check if a rate limit has been exceeded.
 
@@ -61,7 +76,9 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
 
     On a limiter backend fault, keys under ``_FAIL_CLOSED_KEY_PREFIXES`` always
     deny; other keys honour the operator-wide ``fail_open_on_backend_error``
-    override (legacy behaviour).
+    override (legacy behaviour) ONLY when ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is
+    unset. When that hard switch is set, both a backend fault and a wholly
+    unavailable shared store deny instead of degrading to a per-process budget.
     """
     # A negative window makes the timestamp filter `ts > now - window`
     # select nothing (disabling the limiter), and an enormous limit does the
@@ -73,6 +90,16 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
 
     client = get_client()
     if not client or not is_available():
+        if _require_fail_closed():
+            # A configured shared limiter that cannot answer must deny in
+            # production. Falling back to the in-process dict here would give
+            # every worker its own full budget under ``--scale backend=N``.
+            logger.critical(
+                "rate-limit shared store unavailable with "
+                "PLEXICHAT_REQUIRE_FAIL_CLOSED set; denying %s",
+                key,
+            )
+            return False, 0
         global _mem_rate_limits
         full_key = f"ratelimit:{key}"
         now = time.time()
@@ -121,11 +148,13 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     except ValkeyOperationError as e:
         logger.warning(f"Rate limit check failed for {key}: {e}")
         # A limiter backend error must not silently reopen an abuse corridor.
-        # Security-critical namespaces NEVER fail open: an operator enabling the
-        # global override for ordinary limits cannot reopen invite-code brute
-        # force with a config-only change. Only legacy, non-critical keys even
-        # consult that override.
+        # Security-critical namespaces NEVER fail open, and the deployment-wide
+        # PLEXICHAT_REQUIRE_FAIL_CLOSED switch forbids it for every key. Only
+        # legacy, non-critical keys on deployments without the hard switch even
+        # consult the global override.
         fail_open = not key.startswith(_FAIL_CLOSED_KEY_PREFIXES)
+        if fail_open and _require_fail_closed():
+            fail_open = False
         if fail_open:
             try:
                 import utils.config as _config
