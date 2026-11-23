@@ -46,12 +46,50 @@ class AccessControlMixin(SearchManagerBase):
         )
         return member is not None
 
+    def _tombstoned_conversation_ids(self, ids: Iterable[int]) -> set:
+        """Subset of ``ids`` whose conversation row is explicitly ``deleted = 1``.
+
+        Deleting a server channel tombstones its linked ``msg_conversations``
+        row but deliberately leaves the per-member ``msg_participants`` rows
+        and the search index intact. A stale participant grant (or a warm
+        result page) would otherwise keep the deleted channel's messages
+        searchable through its conversation-id alias. Any id whose liveness
+        cannot be *proven* live is treated as tombstoned so an unproven
+        conversation can never authorize a search.
+        """
+        tombstoned: set = set()
+        for chunk in self._chunks(ids):
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = self._db.fetch_all(
+                    "SELECT id FROM msg_conversations "
+                    f"WHERE deleted = 1 AND id IN ({placeholders})",
+                    tuple(chunk),
+                )
+            except Exception:
+                # Liveness could not be established -> fail closed for this
+                # chunk rather than trusting a stale participation row.
+                tombstoned.update(chunk)
+                continue
+            for row in rows:
+                try:
+                    tombstoned.add(int(row["id"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return tombstoned
+
     def _can_access_conversation(self, user_id: int, conversation_id: int) -> bool:
         row = self._db.fetch_one(
             "SELECT 1 FROM msg_participants WHERE conversation_id = ? AND user_id = ?",
             (conversation_id, user_id),
         )
-        return row is not None
+        if row is None:
+            return False
+        # A leftover participant row alone must not authorize a deleted
+        # channel's conversation-id alias.
+        return conversation_id not in self._tombstoned_conversation_ids(
+            [conversation_id]
+        )
 
     def _can_access_channel(self, user_id: int, channel_id: int) -> bool:
         # A missing server/permission dependency is not proof of access.
@@ -101,6 +139,10 @@ class AccessControlMixin(SearchManagerBase):
                 for row in rows
                 if type(row["conversation_id"]) is int
             }
+            # Drop explicitly tombstoned conversations from the allow set:
+            # the msg_participants rows survive channel deletion, so a stale
+            # grant would otherwise keep the deleted channel searchable.
+            allowed.difference_update(self._tombstoned_conversation_ids(allowed))
             for cid in chunk:
                 result[cid] = cid in allowed
         return result
@@ -182,7 +224,12 @@ class AccessControlMixin(SearchManagerBase):
                 (channel_id,),
             )
             if channel and self._can_access_channel(user_id, channel_id):
-                return [channel["conversation_id"]]
+                conv_id = channel["conversation_id"]
+                if conv_id is not None and conv_id in self._tombstoned_conversation_ids(
+                    [conv_id]
+                ):
+                    return []
+                return [conv_id]
             return []
 
         conversations = []
@@ -222,7 +269,15 @@ class AccessControlMixin(SearchManagerBase):
                 channel_to_conv[cid] for cid, allowed in readable.items() if allowed
             )
 
-        return list(set(conversations))
+        # Filter tombstoned conversations in one bounded pass: the general
+        # path seeds candidates from leftover msg_participants rows (and from
+        # channel rows that survive deletion), so a deleted channel's alias
+        # must be removed before it can scope a search.
+        conversations = list(set(conversations))
+        if conversations:
+            tombstoned = self._tombstoned_conversation_ids(conversations)
+            conversations = [c for c in conversations if c not in tombstoned]
+        return conversations
 
     def _verify_results_visible(
         self,
