@@ -20,6 +20,12 @@ MAX_SNAPSHOT_CELLS = 200_000
 MAX_CSV_ROWS = 10_000
 MAX_CSV_COLUMNS = 100
 
+# CSV import classifies every non-empty cell with this ASCII-only numeric
+# pattern in a tight rows x columns loop (up to MAX_CSV_ROWS * MAX_CSV_COLUMNS
+# calls per import). Compile it once at import instead of re-submitting the same
+# literal to re.match on every cell.
+_CSV_NUMBER_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?\Z")
+
 # An XLSX upload is a ZIP archive, so the request-size bound says nothing
 # about what ``openpyxl`` has to parse: a few hundred kilobytes of deflate
 # stream can declare gigabytes of worksheet XML (a zip bomb) and burn minutes
@@ -236,7 +242,7 @@ def _classify_csv_value(
     # client's CSV classifier: an ASCII ``\d`` would also match the digits of
     # other scripts (and ``float`` reads them), typing an Arabic-Indic numeral
     # as a number here and as text there.
-    if re.match(r"^-?[0-9]+(\.[0-9]+)?\Z", text.strip()):
+    if _CSV_NUMBER_RE.match(text.strip()):
         return {
             "row": row_index,
             "column": column_index,
