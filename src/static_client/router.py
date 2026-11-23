@@ -58,6 +58,27 @@ _HASHED_FILE_HINTS = (
     "messages-",
 )
 
+# A hash-like filename segment is the cache key for immutable assets. Build
+# tools emit ``base-<hash>.ext`` / ``base.<hash>.ext`` (e.g. the 8-char Vite
+# content hash). Requiring one keeps the one-year ``immutable`` directive tied
+# to content: a stable URL that can change must stay revalidatable, or a browser
+# / shared cache will keep serving stale (possibly attacker-influenced) bytes
+# forever after the underlying file changes.
+_HASH_SEGMENT_RE = re.compile(r"^[0-9A-Za-z_-]{8,64}$")
+
+
+def _filename_has_hash_segment(name: str) -> bool:
+    """Return True if *name* carries a hash-like segment after its base name.
+
+    Fails closed: absent or ambiguous hashes are treated as non-hashed, so the
+    caller falls back to a short, revalidatable cache policy.
+    """
+    stem = Path(name).stem
+    parts = re.split(r"[._-]", stem)
+    if len(parts) < 2:
+        return False
+    return any(_HASH_SEGMENT_RE.match(part) for part in parts[1:])
+
 # Paths the static client treats as its own (prefix match)
 _STATIC_PREFIXES = (
     "/assets/",
@@ -618,10 +639,19 @@ class StaticClientMiddleware:
                 cache_control=self._cfg.cache_control.html,
                 is_html=True,
             )
+        # Immutable caching is only safe when the URL is content-keyed. An
+        # extension/prefix alone (``app.js``, ``/assets/logo.svg``) is a stable
+        # URL whose bytes may change in place or across an upgrade that reuses
+        # the name; marking that ``immutable`` pins stale content in browsers
+        # and shared caches for a year. Require a real hash-like filename
+        # segment before emitting the long-lived cache directive.
         if (
-            ext in _HASHED_EXTS
-            or any(name.startswith(h) for h in _HASHED_FILE_HINTS)
-            or "/assets/" in path_str
+            (
+                ext in _HASHED_EXTS
+                or any(name.startswith(h) for h in _HASHED_FILE_HINTS)
+                or "/assets/" in path_str
+            )
+            and _filename_has_hash_segment(name)
         ):
             return _ResolvedFile(
                 file_path=file_path,
