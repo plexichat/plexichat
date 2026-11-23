@@ -125,6 +125,25 @@ class TicketMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Ticket session no longer valid")
 
+        # A gateway ticket is a bearer credential DELEGATED by its owner's
+        # auth session, so the owner's live account state must gate it, not
+        # just the session row. The admin status-toggle disable writes
+        # ``account_locked = 1`` directly to auth_users without revoking
+        # auth_sessions (unlike lock_user/force-logout), so the session checks
+        # above alone leave a minted ticket usable on EVERY worker after the
+        # disable. Read the owner state from the authoritative row the verifier
+        # already joined, making the disable cross-worker. Fail closed on a
+        # missing/unknown state; the deletion check also covers any status
+        # beyond the plain "frozen" fast-fail above.
+        if bool(srow.get("account_locked")):
+            raise TokenInvalidError("Ticket owner disabled")
+        if str(srow.get("deletion_status") or "active").lower() not in (
+            "active",
+            "none",
+            "",
+        ):
+            raise TokenInvalidError("Ticket owner disabled")
+
         # A gateway ticket is a short-lived bearer *derived from* an auth
         # session, and it is the only credential the gateway handshake ever
         # sees. With token binding enabled the handshake must carry the same

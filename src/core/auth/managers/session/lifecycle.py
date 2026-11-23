@@ -531,6 +531,21 @@ class LifecycleMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Ticket session no longer valid")
 
+        # Mirror of TicketMixin._verify_ws_ticket's owner-state gate, kept in
+        # sync so a future MRO reorder or a direct caller of this exported
+        # mixin cannot bypass it. A gateway ticket is delegated from the
+        # owner's auth session; a status-toggle disable sets account_locked=1
+        # without revoking that session, so the session-row checks above are
+        # not enough. Fail closed on a locked/being-deleted/unknown owner.
+        if bool(srow.get("account_locked")):
+            raise TokenInvalidError("Ticket owner disabled")
+        if str(srow.get("deletion_status") or "active").lower() not in (
+            "active",
+            "none",
+            "",
+        ):
+            raise TokenInvalidError("Ticket owner disabled")
+
         # A gateway ticket is a short-lived bearer derived from an auth
         # session, and it is the only credential the gateway handshake ever
         # sees. With token binding enabled the handshake must carry the same
