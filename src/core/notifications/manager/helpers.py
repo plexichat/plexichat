@@ -34,6 +34,15 @@ _UNSAFE_PREVIEW_CHARS = re.compile(
     "\ufeff]"  # BOM
 )
 
+# Collapse runs of two or more whitespace characters in the single-line
+# preview. ``sanitize_notification_content`` runs on every notification read
+# and write (each row in row_to_notification, every truncate_content call on
+# creation, and direct automod callers), so paying ``re``'s internal cache
+# lookup for the same literal pattern on each call was pure repeated work.
+# Compiled once at import; pattern text, flags and replacement are unchanged,
+# so behaviour is identical to the previous re.sub() call.
+_WHITESPACE_RUN_RE = re.compile(r"\s{2,}")
+
 
 def sanitize_notification_content(content: Optional[str]) -> str:
     """Return a single-line preview free of control/format characters.
@@ -44,7 +53,7 @@ def sanitize_notification_content(content: Optional[str]) -> str:
     if not content:
         return ""
     cleaned = _UNSAFE_PREVIEW_CHARS.sub(" ", str(content))
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
+    return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
 
 
 def row_to_notification(row: Dict[str, Any]) -> Notification:
