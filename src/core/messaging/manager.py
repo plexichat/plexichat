@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import utils.config as config
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
+from src.core.security.hardening import parse_id
 
 from .models import (
     Message,
@@ -358,6 +359,20 @@ class MessagingManager(BaseManager):
         participant_id: SnowflakeID,
     ) -> bool:
         """Remove a participant from a group conversation."""
+        # SECURITY: canonicalize every id to a strict int before any lookup or
+        # authorization comparison. SQLite binds a coercible non-int (e.g.
+        # ``"123"``) to the INTEGER columns, so a target id that *names the
+        # actor* compared unequal to the int actor id in the self-removal
+        # guard below. That let an owner "kick" themselves through this path,
+        # which (unlike leave_conversation) neither transfers ownership nor
+        # deletes a last-member group -- leaving owner_id pointing at a
+        # non-participant with no OWNER-role participant left (an orphan no one
+        # can delete or rename). Reject anything that is not a plain snowflake
+        # integer instead of letting SQLite's affinity decide.
+        user_id = parse_id(user_id, "user_id")
+        conversation_id = parse_id(conversation_id, "conversation_id")
+        participant_id = parse_id(participant_id, "participant_id")
+
         conv = self.get_conversation(conversation_id, user_id)
         if not conv:
             raise ConversationNotFoundError("Conversation not found")
@@ -417,6 +432,15 @@ class MessagingManager(BaseManager):
         role: ParticipantRole,
     ) -> Participant:
         """Update a participant's role."""
+        # SECURITY: same strict-id canonicalization as remove_participant. A
+        # coercible non-int target id that names the actor compared unequal to
+        # the int actor id and bypassed the "Cannot change own role" guard,
+        # letting an owner demote themselves and strand the group with a stale
+        # owner_id and no OWNER-role participant. Fail closed on non-ints.
+        user_id = parse_id(user_id, "user_id")
+        conversation_id = parse_id(conversation_id, "conversation_id")
+        participant_id = parse_id(participant_id, "participant_id")
+
         conv = self.get_conversation(conversation_id, user_id)
         if not conv:
             raise ConversationNotFoundError("Conversation not found")
