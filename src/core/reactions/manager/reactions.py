@@ -623,10 +623,25 @@ class ReactionOpsMixin(ReactionProtocol):
         query uses).  It runs on *every* batch call, including cache hits, so a
         revoked membership hides its messages even while a warm aggregation
         body still exists.  Only the expensive aggregation is cached.
+
+        Deleting a server channel tombstones its linked ``msg_conversations``
+        row (``deleted = 1``) and its ``srv_channels`` row, but deliberately
+        leaves the per-member ``msg_participants`` rows and the reaction rows
+        intact.  The raw participant/member predicates below would therefore
+        keep authorizing a deleted channel's conversation-id alias.  Fail
+        closed by excluding explicitly tombstoned conversations before either
+        grant is considered, and by requiring the channel branch to reference
+        a live (non-deleted) channel.  A conversation whose liveness cannot be
+        established as tombstoned keeps its historical behaviour, mirroring the
+        other read-surface gates.
         """
         placeholders = ",".join("?" * len(message_ids))
         query = f"""SELECT m.id FROM msg_messages m
                     WHERE m.id IN ({placeholders})
+                      AND NOT EXISTS (
+                        SELECT 1 FROM msg_conversations mc
+                        WHERE mc.id = m.conversation_id AND mc.deleted = 1
+                      )
                       AND (
                         m.conversation_id IN (
                             SELECT p.conversation_id FROM msg_participants p
@@ -635,7 +650,7 @@ class ReactionOpsMixin(ReactionProtocol):
                         OR m.conversation_id IN (
                             SELECT sc.conversation_id FROM srv_channels sc
                             JOIN srv_members sm ON sc.server_id = sm.server_id
-                            WHERE sm.user_id = ?
+                            WHERE sm.user_id = ? AND sc.deleted = 0
                         )
                       )"""
         rows = self._db.fetch_all(query, (*message_ids, user_id, user_id))
