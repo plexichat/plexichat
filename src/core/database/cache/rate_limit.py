@@ -76,6 +76,17 @@ _FAIL_CLOSED_KEY_PREFIXES += ("stash:share-link-verify:",)
 # a content-disclosure primitive. Keep the whole family fail-closed.
 _FAIL_CLOSED_KEY_PREFIXES += ("stash:download-ticket-redeem-guess:",)
 
+# The account-scoped admin PASSWORD guessing budget is the guard that survives
+# an attacker rotating source IPs (the per-IP ``admin_login:`` bucket is fresh
+# for each address). ``_check_admin_password_budget`` documents that limiter
+# faults deny, but a Valkey fault does not raise through ``check_rate_limit``
+# for an unregistered namespace -- it inherits the global
+# ``fail_open_on_backend_error`` override and hands back an allowance. One
+# config line plus a limiter outage would otherwise lift the only bound on
+# online admin password guessing, and the admin login route has no per-route
+# ``@rate_limit`` to fall back on. Keep it fail-closed like the 2FA namespaces.
+_FAIL_CLOSED_KEY_PREFIXES += ("admin_login_account:",)
+
 
 def _require_fail_closed() -> bool:
     """Whether production requires limiter faults to deny.
