@@ -47,6 +47,12 @@ return current
 # product limiters. Without this, that single config line would silently reopen
 # online brute force of invite codes with no code change to the invite route.
 _FAIL_CLOSED_KEY_PREFIXES = ("invites:redeem-guess:",)
+# Stash share-link tokens are bearer credentials with an OPTIONAL password: a
+# guessed token plus unlimited password guesses turns a faulted limiter + the
+# global fail-open override into a content-disclosure primitive. The per-link
+# guess budget (``stash:share-link-verify:``) is therefore unconditional
+# fail-closed, exactly like the invite-code guess budget above.
+_FAIL_CLOSED_KEY_PREFIXES += ("stash:share-link-verify:",)
 
 
 def _require_fail_closed() -> bool:
