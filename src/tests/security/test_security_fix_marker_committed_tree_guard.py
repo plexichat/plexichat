@@ -1450,7 +1450,12 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
     CommittedFixMarker(
         key="70cd4627-presence-audience-eviction-on-relationship-change",
         path="src/core/relationships/manager/helpers.py",
-        marker="from src.core.events.router import clear_presence_audience_cache",
+        marker=(
+            "        from src.core.events.router import (\n"
+            "            clear_presence_audience_cache,\n"
+            "            clear_dm_participant_cache,\n"
+            "        )"
+        ),
         why=(
             "70cd4627: relationship changes eagerly evict the EventRouter "
             "presence-audience cache; a stale staged copy drops the evict so a "

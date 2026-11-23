@@ -181,8 +181,13 @@ _REVERTS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "no-dm-participant-import",
-        "from src.core.events.router import clear_presence_audience_cache, clear_dm_participant_cache",
-        "from src.core.events.router import clear_presence_audience_cache",
+        "        from src.core.events.router import (\n"
+        "            clear_presence_audience_cache,\n"
+        "            clear_dm_participant_cache,\n"
+        "        )\n",
+        "        from src.core.events.router import (\n"
+        "            clear_presence_audience_cache,\n"
+        "        )\n",
     ),
     (
         "no-channel-recipient-import",
