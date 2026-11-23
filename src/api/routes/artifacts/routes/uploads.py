@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import utils.config as config
 import utils.logger as logger
@@ -15,7 +15,7 @@ from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.artifacts import ArtifactResponse, ConvertUploadRequest
 from src.api.schemas.common import ErrorResponse
 from src.core.artifacts.models import ArtifactType
-from src.core.security.hardening import bounded_int
+from src.core.security.hardening import HardeningViolation, bounded_int, parse_id
 
 from ..validation import parse_snowflake_id
 from ...artifacts_helpers import (
@@ -31,6 +31,21 @@ from ...artifacts_helpers import (
 )
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
+
+
+def _scope_id(value: Any, field: str) -> Optional[int]:
+    """Bind a caller-supplied convert-upload scope id through the strict snowflake gate.
+
+    A bare ``int()`` laundered ``True``->1, ``5.9``->5, ``"٤٢"``->42,
+    ``"1_2"``->12 and out-of-range/negative tokens into a *different* id before
+    ``_require_server_permission`` / ``_validate_artifact_scope`` used it for an
+    authorization decision. The ConvertUploadRequest schema rejects those on
+    the normal HTTP path, but a directly constructed body or internal caller
+    bypasses it; ``parse_id`` keeps the ASCII-only, 1..2**63-1 rule here too.
+    """
+    if value is None:
+        return None
+    return parse_id(value, field)
 
 
 @router.post(
@@ -54,11 +69,15 @@ async def _convert_upload_impl(
     # _authorize_scope and authors the converted row as the owner.
     require_user_token(current_user)
     try:
-        conversation_id = (
-            int(body.conversation_id) if body.conversation_id is not None else None
-        )
-        channel_id = int(body.channel_id) if body.channel_id is not None else None
-        server_id = int(body.server_id) if body.server_id is not None else None
+        try:
+            conversation_id = _scope_id(body.conversation_id, "conversation_id")
+            channel_id = _scope_id(body.channel_id, "channel_id")
+            server_id = _scope_id(body.server_id, "server_id")
+        except (HardeningViolation, TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"error": {"code": 400, "message": "Invalid artifact scope id"}},
+            ) from exc
 
         db = api.get_db()
         if db is None:
