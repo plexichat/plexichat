@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 
+from src.core.security.hardening import parse_id
+
 from .base import PushManagerBase
 from .async_fanout import (
     DEFAULT_CONCURRENCY,
@@ -168,19 +170,22 @@ def _notification_server_id(data: Optional[Dict[str, Any]]) -> Optional[int]:
     global row silently discards a per-server ``mobile_push=False`` opt-out:
     the device still gets a ping the user explicitly turned off for that
     server. Non-notification push callers omit ``server_id`` and keep the
-    historical global-only behaviour. Unknown/malformed values degrade to a
-    global lookup rather than raising out of the delivery path.
+    historical global-only behaviour.
+
+    The scope id is envelope metadata, so it must cross the same strict
+    snowflake gate as an HTTP id. A bare ``int()`` accepted PEP-515
+    separators (``"1_2"``->12), Unicode decimal homoglyphs (``"٤٢"``->42),
+    booleans, fractions and out-of-range tokens, handing the settings DB
+    lookup a *different* server id than the payload named and consulting the
+    wrong opt-out row. Malformed ids now raise, and both ``send_push`` and
+    ``send_push_async`` fail closed (no device push) on a lookup failure.
     """
     if not data:
         return None
     raw = data.get("server_id")
     if raw is None:
         return None
-    try:
-        server_id = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return server_id if server_id > 0 else None
+    return parse_id(raw, "server_id")
 
 
 def _bounded_unique_users(user_ids, limit: int):
