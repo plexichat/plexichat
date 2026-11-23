@@ -25,6 +25,11 @@ NSFW_PATTERNS = [
     r"\badult\s*content\b",
 ]
 
+# Spoiler detection runs on every message in validate_content(). The pattern is
+# a literal constant, so compile it once at import instead of paying re's cache
+# lookup on each call. The flags and pattern text are unchanged, so behaviour is
+# identical to the previous re.search() call.
+_SPOILER_PATTERN = re.compile(r"\|\|.+?\|\|")
 
 # The combined profanity + custom-word regex is rebuilt from the *word set*,
 # never from the message: validating two messages for the same user compiled
@@ -205,8 +210,8 @@ class ContentFilterService(BaseService):
             if validation_result.sanitized_value:
                 sanitized = validation_result.sanitized_value
 
-        # Check for spoiler tags (single regex check)
-        has_spoilers = bool(re.search(r"\|\|.+?\|\|", sanitized))
+        # Check for spoiler tags (single regex check, precompiled)
+        has_spoilers = bool(_SPOILER_PATTERN.search(sanitized))
 
         # Check for NSFW indicators (pre-compiled patterns)
         for pattern in self._nsfw_patterns:
