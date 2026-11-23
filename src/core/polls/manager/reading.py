@@ -29,6 +29,13 @@ def _coerce_poll_ids(ids) -> List[int]:
     except TypeError as exc:
         raise ValueError("poll_ids must be a sequence") from exc
     parsed: List[int] = []
+    # O(1) membership set for the de-duplication below. ``parsed`` stays the
+    # single source of truth for the first-seen order the batched lookups and
+    # their chunking rely on; the set is only an accelerator. A page whose
+    # serializer supplies N distinct poll ids used to cost O(N^2) comparisons
+    # here -- the message-list response path is exactly where such a list is
+    # rebuilt per call and can be large.
+    seen: set[int] = set()
     for value in raw:
         if isinstance(value, bool) or (
             isinstance(value, float) and not value.is_integer()
@@ -38,7 +45,8 @@ def _coerce_poll_ids(ids) -> List[int]:
             poll_id = parse_id(value, "poll_id")
         except (HardeningViolation, ValueError) as exc:
             raise ValueError(str(exc)) from exc
-        if poll_id not in parsed:
+        if poll_id not in seen:
+            seen.add(poll_id)
             parsed.append(poll_id)
     return parsed
 
