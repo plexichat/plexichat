@@ -5,6 +5,7 @@ These are stateless utility functions used by handlers for permission logic.
 """
 
 import json
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 from src.core.security.hardening import HardeningViolation
@@ -27,6 +28,122 @@ MAX_PERMISSION_KEY_LENGTH = 64
 #: fresh shallow copy so timeout restrictions and overrides still mutate only
 #: their own result, never the shared template or another member's verdict.
 _ALL_PERMISSIONS = {perm: True for perm in SERVER_PERMISSIONS}
+
+
+#: Every server's ``@everyone`` role is seeded from the same snapshot
+#: (``json.dumps(DEFAULT_EVERYONE_PERMISSIONS)``), and bulk permission hydration
+#: resolves a whole page of those roles in one request. ``json.loads`` used to
+#: decode that identical config blob once per role. Memoize by the FULL stored
+#: string: it encodes every input to the parse, so a changed grant produces a
+#: new key and can never observe stale permissions. The cache is bounded and
+#: skips oversized keys, so a forged row cannot pin it with a huge string.
+MAX_ROLE_PERMISSION_CACHE_ENTRIES = 64
+_MAX_ROLE_PERMISSION_CACHE_KEY_BYTES = 64 * 1024
+
+
+class _RolePermissionDecodeCache:
+    """Bounded LRU of ``stored permissions JSON -> parsed permissions``."""
+
+    def __init__(self, max_entries: int = MAX_ROLE_PERMISSION_CACHE_ENTRIES) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._entries: "OrderedDict[str, Any]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, key: str) -> tuple[bool, Any]:
+        """Return ``(hit, value)`` so a cached failure is distinguishable."""
+        if key in self._entries:
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return True, self._entries[key]
+        self._misses += 1
+        return False, None
+
+    def put(self, key: str, value: Any) -> None:
+        self._entries[key] = value
+        if len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "size": len(self._entries),
+            "max_entries": self._max_entries,
+            "hits": self._hits,
+            "misses": self._misses,
+        }
+
+
+_ROLE_PERMISSION_CACHE = _RolePermissionDecodeCache()
+
+
+#: A channel override's ``allow``/``deny`` column is also one JSON blob per row,
+#: and the bulk channel-view resolver (role/@everyone notification fan-out)
+#: hands the *same* channel override rows to every member of a page. Decoding
+#: those identical strings inside ``apply_channel_overrides`` therefore paid one
+#: full parse per recipient. Use a second bounded cache with the same rules:
+#: key by the full stored string (a changed grant is a different key), skip
+#: oversized keys, and cache a malformed blob's fail-closed ``{}`` too.
+MAX_OVERRIDE_PERMISSION_CACHE_ENTRIES = 64
+_OVERRIDE_PERMISSION_CACHE = _RolePermissionDecodeCache(
+    MAX_OVERRIDE_PERMISSION_CACHE_ENTRIES
+)
+
+
+def _parse_role_permissions(raw: str) -> Any:
+    """Decode one stored role-permissions string, sharing work across rows.
+
+    The result is treated as immutable by the only caller below: it only reads
+    keys/items, never mutates the decoded mapping. An unreadable blob still
+    decodes to ``{}`` and is cached that way, so a corrupt row keeps failing
+    closed without being re-parsed for every role that carries it.
+    """
+    use_cache = len(raw) <= _MAX_ROLE_PERMISSION_CACHE_KEY_BYTES
+    if use_cache:
+        hit, cached = _ROLE_PERMISSION_CACHE.get(raw)
+        if hit:
+            return cached
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        parsed = {}
+    if use_cache:
+        _ROLE_PERMISSION_CACHE.put(raw, parsed)
+    return parsed
+
+
+def _parse_override_permissions(raw: Any) -> Any:
+    """Decode one channel-override allow/deny value, sharing work across members.
+
+    Non-string values (callers may already hold a dict from a JSON cache) pass
+    through untouched. Strings are decoded through a bounded cache exactly like
+    role permission blobs: the result is read-only to the caller below, and a
+    corrupt blob decodes to ``{}`` and is cached that way so it keeps failing
+    closed without being re-parsed for every member that carries it.
+    """
+    if not isinstance(raw, str):
+        return raw
+    use_cache = len(raw) <= _MAX_ROLE_PERMISSION_CACHE_KEY_BYTES
+    if use_cache:
+        hit, cached = _OVERRIDE_PERMISSION_CACHE.get(raw)
+        if hit:
+            return cached
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        parsed = {}
+    if use_cache:
+        _OVERRIDE_PERMISSION_CACHE.put(raw, parsed)
+    return parsed
+
+
+def override_permission_decode_cache_stats() -> Dict[str, int]:
+    """Hit/miss counters and size, for observability and regression tests."""
+    return _OVERRIDE_PERMISSION_CACHE.stats()
+
+
+def role_permission_decode_cache_stats() -> Dict[str, int]:
+    """Hit/miss counters and size, for observability and regression tests."""
+    return _ROLE_PERMISSION_CACHE.stats()
 
 
 def validate_permission_dict(permissions: Optional[Dict[str, Any]]) -> None:
@@ -118,10 +235,7 @@ def calculate_base_permissions(
     for role in roles:
         role_perms = role.get("permissions", {})
         if isinstance(role_perms, str):
-            try:
-                role_perms = json.loads(role_perms)
-            except (json.JSONDecodeError, TypeError):
-                role_perms = {}
+            role_perms = _parse_role_permissions(role_perms)
 
         if not role_perms:
             continue
@@ -178,20 +292,12 @@ def apply_channel_overrides(
     # win conflicts and within a single override allow still beats deny,
     # preserving the stored allow/deny semantics of a lone overwrite.
     for override in role_overrides:
-        allow = override.get("allow", {})
-        deny = override.get("deny", {})
-
-        if isinstance(allow, str):
-            try:
-                allow = json.loads(allow)
-            except (json.JSONDecodeError, TypeError):
-                allow = {}
-
-        if isinstance(deny, str):
-            try:
-                deny = json.loads(deny)
-            except (json.JSONDecodeError, TypeError):
-                deny = {}
+        # The same channel override rows are applied to every member in a bulk
+        # resolution, so their allow/deny blobs are decoded once and reused
+        # rather than once per recipient. The decoded mapping is only iterated
+        # below, never mutated, so sharing it is safe.
+        allow = _parse_override_permissions(override.get("allow", {}))
+        deny = _parse_override_permissions(override.get("deny", {}))
 
         for perm, value in deny.items():
             if value:
@@ -203,20 +309,8 @@ def apply_channel_overrides(
 
     # Apply member override last
     if member_override:
-        allow = member_override.get("allow", {})
-        deny = member_override.get("deny", {})
-
-        if isinstance(allow, str):
-            try:
-                allow = json.loads(allow)
-            except (json.JSONDecodeError, TypeError):
-                allow = {}
-
-        if isinstance(deny, str):
-            try:
-                deny = json.loads(deny)
-            except (json.JSONDecodeError, TypeError):
-                deny = {}
+        allow = _parse_override_permissions(member_override.get("allow", {}))
+        deny = _parse_override_permissions(member_override.get("deny", {}))
 
         # Deny first
         for perm, value in deny.items():
