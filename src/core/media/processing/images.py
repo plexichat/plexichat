@@ -22,6 +22,12 @@ from src.core.avatars.manager.upload_guard import (
     check_image_decode_limits,
 )
 
+# Hoisted out of ImageProcessor.get_metadata's per-EXIF-tag loop. TAGS is an
+# immutable Pillow lookup table with no project-module dependencies, so binding
+# it once at import time removes one import dispatch per tag with no behavior
+# change and no circular-import surface.
+from PIL.ExifTags import TAGS
+
 
 # Default security limits
 DEFAULT_MAX_IMAGE_DIMENSION = 16384  # 16K pixels max width/height
@@ -235,8 +241,6 @@ class ImageProcessor:
                     exif_data = {}
                     for tag_id, value in raw_exif.items():
                         try:
-                            from PIL.ExifTags import TAGS
-
                             tag = TAGS.get(tag_id, tag_id)
                             if isinstance(value, bytes):
                                 continue
