@@ -318,8 +318,28 @@ def _download_to_stream(
 ) -> int:
     """Stream *url* into *out_fp*. Returns total bytes written.
 
-    Raises :class:`FetchError` on HTTP error or oversize.
+    Raises :class:`FetchError` on HTTP error, an unsafe URL or oversize.
     """
+    # SECURITY (SSRF): ``url`` is read verbatim from the GitLab release API
+    # response (see ``list_release_assets_for_version``), so a compromised
+    # release feed can point it straight at loopback or the cloud metadata
+    # service. Redirects are already re-screened by ``_follow_safe_redirects``,
+    # but the *initial* target used to be fetched with no check at all. Run the
+    # shared outbound gate first -- http(s) scheme, no credentials/backslash
+    # authority, DNS resolution with private/loopback/link-local/metadata
+    # rejection -- so an unsafe asset URL fails closed before any request is
+    # issued. The gate resolves once and returns the approved address; this
+    # fetcher disables auto-follow and re-screens every 3xx hop (matching the
+    # documented no-redirect controlled-fetch pattern).
+    try:
+        parse_outbound_url(url, "static client asset URL")
+    except Exception as exc:
+        # Never echo the target or its resolved IP into logs or the error.
+        logger.warning("Refusing static-client asset URL that fails the SSRF gate")
+        raise FetchError(
+            "Refusing static-client asset URL that fails the SSRF gate"
+        ) from exc
+
     try:
         first = requests.get(
             url,
