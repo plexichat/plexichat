@@ -53,6 +53,23 @@ from src.core.artifacts.transcription.provider import (
     get_transcription_provider,
     TranscriptionResult,
 )
+from src.core.security.hardening.numbers import parse_id
+
+
+def _strict_media_file_id(raw: Any) -> Optional[int]:
+    """Strictly parse an untrusted artifact-payload media file id.
+
+    Artifact payloads are user-editable, so ``recording_file_id`` and
+    ``recording_file_ids`` cross a trust boundary here on their way to a media
+    DB lookup. Bare ``int()`` launders coercible values (``True``->1,
+    ``1.9``->1, ``"1_0"``->10, unicode digits, negatives, oversized) into
+    genuine ids that reach that lookup, enabling cross-row reads. Reject
+    anything that is not a strict snowflake id.
+    """
+    try:
+        return parse_id(raw, field="recording_file_id")
+    except (ValueError, TypeError):
+        return None
 
 
 def _transcription_config() -> Dict[str, Any]:
@@ -115,7 +132,10 @@ def _resolve_azure_recording_ref(
         media = api.get_media()
         if media is None or not hasattr(media, "sign_url"):
             return None
-        signed = media.sign_url(int(file_id))
+        strict_file_id = _strict_media_file_id(file_id)
+        if strict_file_id is None:
+            return None
+        signed = media.sign_url(strict_file_id)
         signed_url = getattr(signed, "url", None)
         if not isinstance(signed_url, str) or not signed_url:
             return None
@@ -206,7 +226,10 @@ def _resolve_recording_ref(
         # fail open into a provider error; the worker will skip this call.
         return None, None
 
-    temporary_path = _materialize_media_file(int(file_id))
+    strict_file_id = _strict_media_file_id(file_id)
+    if strict_file_id is None:
+        return None, None
+    temporary_path = _materialize_media_file(strict_file_id)
     if temporary_path is None:
         return None, None
     return temporary_path, temporary_path
@@ -232,7 +255,7 @@ def _materialize_media_file(file_id: int) -> Optional[str]:
         try:
             get_stream = getattr(media, "get_file_stream", None)
             if callable(get_stream):
-                raw_stream_result = get_stream(int(file_id))
+                raw_stream_result = get_stream(file_id)
                 if (
                     not isinstance(raw_stream_result, (tuple, list))
                     or len(raw_stream_result) != 3
@@ -270,7 +293,7 @@ def _materialize_media_file(file_id: int) -> Optional[str]:
         get_data = getattr(media, "get_file_data", None)
         if not callable(get_data):
             return None
-        raw_data_result = get_data(int(file_id))
+        raw_data_result = get_data(file_id)
         if not isinstance(raw_data_result, (tuple, list)) or len(raw_data_result) != 2:
             raise TypeError("media.get_file_data returned an invalid result")
         data_result = cast(Tuple[Any, Any], raw_data_result)
@@ -319,10 +342,9 @@ def _recording_segment_file_ids(call_payload: Dict[str, Any]) -> List[int]:
         return []
     ids: List[int] = []
     for raw in raw_ids:
-        try:
-            ids.append(int(raw))
-        except (TypeError, ValueError):
-            continue
+        strict = _strict_media_file_id(raw)
+        if strict is not None:
+            ids.append(strict)
     return ids
 
 
