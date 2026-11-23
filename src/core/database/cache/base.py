@@ -146,6 +146,22 @@ def _approx_cache_size(value: Any) -> int:
         return 1024
 
 
+def _cache_key_size(key: Any) -> int:
+    """Approximate bytes retained for a cache key, counted toward the byte cap.
+
+    Keys live in ``_mem_cache`` for exactly as long as their values, so a
+    value-only byte counter is not a memory bound: a handful of entries with
+    very large (often request-derived) keys could pin far more memory than
+    ``_MEM_CACHE_MAX_BYTES`` advertises while the entry cap stayed silent.
+    Strings are measured in UTF-8 bytes; other key types fall back to repr.
+    """
+    if isinstance(key, str):
+        return len(key.encode("utf-8", "ignore")) + 64
+    if isinstance(key, (bytes, bytearray)):
+        return len(key) + 64
+    return len(repr(key)) + 64
+
+
 # A full key-set comparison used to run on *every* cache write to detect direct
 # external mutation of ``_mem_cache``. Comparing two ~1000-key ``dict_keys``
 # views is O(n) and allocates a temporary set (~30us at the entry cap), and it
@@ -184,7 +200,7 @@ def _reconcile_sizes_locked() -> None:
     _mem_cache_sizes.clear()
     _mem_cache_total_bytes = 0
     for key, (_, value) in _mem_cache.items():
-        size = _approx_cache_size(value)
+        size = _approx_cache_size(value) + _cache_key_size(key)
         _mem_cache_sizes[key] = size
         _mem_cache_total_bytes += size
 
@@ -240,12 +256,14 @@ def mem_cache_set(key: str, value: Any, ttl: int) -> None:
     """Set a value in the in-memory cache with TTL, within the entry/byte caps."""
     global _mem_cache_total_bytes
 
-    size = _approx_cache_size(value)
+    size = _approx_cache_size(value) + _cache_key_size(key)
     with _mem_cache_lock:
         _reconcile_sizes_locked()
 
-        # A single oversized value must not evict the entire tier or exceed
-        # the byte ceiling on its own. Drop any prior copy of the key first.
+        # A single oversized key+value must not evict the entire tier or
+        # exceed the byte ceiling on its own. Drop any prior copy of the key
+        # first. An oversized entry is simply not cached (callers recompute
+        # from the authoritative source), so the byte cap stays hard.
         old = _mem_cache.pop(key, None)
         if old is not None:
             _mem_cache_total_bytes -= _mem_cache_sizes.pop(key, 0)

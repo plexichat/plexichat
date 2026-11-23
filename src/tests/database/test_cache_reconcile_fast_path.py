@@ -80,7 +80,10 @@ class TestReconcileFastPath:
         assert counting.comparisons <= 3
         assert len(_mem_cache) == 856
         assert len(base._mem_cache_sizes) == len(_mem_cache)
-        expected = sum(base._approx_cache_size(v[1]) for v in _mem_cache.values())
+        expected = sum(
+            base._approx_cache_size(v[1]) + base._cache_key_size(k)
+            for k, v in _mem_cache.items()
+        )
         assert base._mem_cache_total_bytes == expected
 
     def test_external_clear_is_detected_immediately(self):
@@ -93,7 +96,9 @@ class TestReconcileFastPath:
 
         mem_cache_set("fresh", "c", 60)
         assert list(base._mem_cache_sizes) == ["fresh"]
-        assert base._mem_cache_total_bytes == base._approx_cache_size("c")
+        assert base._mem_cache_total_bytes == (
+            base._approx_cache_size("c") + base._cache_key_size("fresh")
+        )
 
     def test_same_length_key_swap_is_reconciled(self):
         mem_cache_set("original", "a", 60)
@@ -106,7 +111,10 @@ class TestReconcileFastPath:
         for i in range(256):
             mem_cache_set(f"probe:{i}", i, 60)
 
-        expected = sum(base._approx_cache_size(v[1]) for v in _mem_cache.values())
+        expected = sum(
+            base._approx_cache_size(v[1]) + base._cache_key_size(k)
+            for k, v in _mem_cache.items()
+        )
         assert base._mem_cache_total_bytes == expected
         assert "replacement" in base._mem_cache_sizes
         assert "original" not in base._mem_cache_sizes
