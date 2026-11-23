@@ -161,6 +161,41 @@ def _coerce_str(value: Any, default: str) -> str:
     return value if isinstance(value, str) else default
 
 
+# Referrer-Policy values that cannot disclose a URL's path/query (which on the
+# SPA carry invite codes, password-reset tokens and session identifiers) to a
+# cross-origin destination via the ``Referer`` header. This mirrors the API
+# perimeter's canonical set in ``security_header_policy._REFERRER_SAFE``.
+#
+# The static-client middleware is installed OUTSIDE ``SecurityHeadersMiddleware``
+# and short-circuits it for every handled path, so the API's fail-closed header
+# stamper never touches an SPA response. This read is the ONLY boundary for the
+# Referrer-Policy on token-bearing pages (``/app.html?invite=CODE``,
+# ``/reset-password?token=...``), which load third-party fonts/images. Anything
+# weaker (``unsafe-url``, ``no-referrer-when-downgrade``,
+# ``origin-when-cross-origin``), empty, or comma-joined collapses to the strict
+# canonical value so an operator typo cannot silently leak credentials.
+_REFERRER_POLICY_DEFAULT = "strict-origin-when-cross-origin"
+_RESTRICTIVE_REFERRER_POLICIES = frozenset(
+    {
+        "no-referrer",
+        "origin",
+        "same-origin",
+        "strict-origin",
+        _REFERRER_POLICY_DEFAULT,
+    }
+)
+
+
+def _coerce_referrer_policy(
+    value: Any, default: str = _REFERRER_POLICY_DEFAULT
+) -> str:
+    if isinstance(value, str):
+        candidate = value.strip().lower()
+        if candidate in _RESTRICTIVE_REFERRER_POLICIES:
+            return candidate
+    return default
+
+
 def get_static_client_config() -> StaticClientConfig:
     """Load :class:`StaticClientConfig` from the central config store.
 
@@ -245,9 +280,7 @@ def get_static_client_config() -> StaticClientConfig:
                 sec_raw.get("x_content_type_options"), "nosniff"
             ),
             x_frame_options=_coerce_str(sec_raw.get("x_frame_options"), "SAMEORIGIN"),
-            referrer_policy=_coerce_str(
-                sec_raw.get("referrer_policy"), "strict-origin-when-cross-origin"
-            ),
+            referrer_policy=_coerce_referrer_policy(sec_raw.get("referrer_policy")),
             permissions_policy=_coerce_str(
                 sec_raw.get("permissions_policy"),
                 "geolocation=(), microphone=(self), camera=()",
