@@ -17,6 +17,7 @@ from .utils import (
 from typing import Optional, List
 from pydantic import BaseModel, Field
 from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 import json
 import time
 
@@ -985,14 +986,16 @@ async def get_approval_comments(
     )
 
     # The echoed approval id, each comment's own snowflake id, and its author
-    # admin id must all be strings for the same 2^53 reason.
+    # admin id must all be strings for the same 2^53 reason.  Comments are
+    # attacker-supplied free text stored verbatim; scrub on read so a historical
+    # row with a pasted credential cannot leak to an authorized reviewer.
     return {
         "approval_id": str(approval_id),
         "comments": [
             {
                 "id": str(c["id"]),
                 "admin_id": str(c["admin_id"]) if c["admin_id"] is not None else None,
-                "comment": c["comment"],
+                "comment": redact_secrets(c["comment"]),
                 "created_at": c["created_at"],
             }
             for c in comments
