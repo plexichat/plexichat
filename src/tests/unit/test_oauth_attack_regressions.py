@@ -256,9 +256,10 @@ def _pinned_jwks(key, *, kid=_TEST_KID):
             self.key = k.public_key()
 
     class _Client:
-        def __init__(self, url):
+        def __init__(self, url, **kwargs):
             assert isinstance(url, str) and url.startswith("https://")
             self.url = url
+            self.kwargs = kwargs
 
         def get_signing_key_from_jwt(self, token):
             presented = _jwt.get_unverified_header(token).get("kid")

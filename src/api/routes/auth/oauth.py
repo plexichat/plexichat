@@ -4,6 +4,7 @@ import hmac as hmac_module
 import json as _json
 import re
 import secrets as _secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlencode
@@ -239,6 +240,53 @@ _MICROSOFT_ISSUER_RE = re.compile(
 )
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
+# --------------------------- JWKS key/caching layer ---------------------------
+#
+# PyJWKClient owns both the bounded JWK-set TTL cache and the unknown-key
+# refresh cooldown. Constructing one per verification (as the first version of
+# this gate did) throws both away: every login refetches the pinned JWKS and an
+# unknown ``kid`` forces another fetch on every request. Keep ONE bounded client
+# per pinned provider so refreshes are throttled, cached keys expire (a revoked
+# key cannot be reused indefinitely), and arbitrary kids cannot drive unbounded
+# outbound requests. The per-key LRU tier is deliberately OFF: it has no TTL
+# and would let a revoked key live until eviction.
+_JWKS_CACHE_LIFESPAN_SECONDS = 300
+_JWKS_REFRESH_COOLDOWN_SECONDS = 30
+_JWKS_FETCH_TIMEOUT_SECONDS = 10
+
+_OIDC_JWKS_CLIENTS: Dict[Tuple[str, Any], Any] = {}
+_OIDC_JWKS_CLIENTS_LOCK = threading.Lock()
+
+
+def _get_oidc_jwks_client(provider: str) -> Any:
+    """Return the cached, bounded JWKS client for ``provider``, or None.
+
+    The client class is part of the cache key so a test that patches
+    ``_jwt.PyJWKClient`` gets its own isolated client rather than reusing a real
+    one; in production there is a single class and one client per provider.
+    Returns None (fail closed) when the provider has no pin or PyJWT is absent.
+    """
+    jwks_url = OIDC_JWKS_URLS.get(provider)
+    if not jwks_url or _jwt is None:
+        return None
+    client_cls = _jwt.PyJWKClient
+    cache_key = (provider, client_cls)
+    with _OIDC_JWKS_CLIENTS_LOCK:
+        client = _OIDC_JWKS_CLIENTS.get(cache_key)
+        if client is None:
+            # Fail closed if a pin is ever changed to a non-HTTPS URL.
+            require_https_url(jwks_url, "OIDC JWKS URL")
+            client = client_cls(
+                jwks_url,
+                cache_keys=False,  # LRU tier has no TTL -> revoked-key reuse
+                cache_jwk_set=True,  # bounded JWK-set cache with a TTL
+                lifespan=_JWKS_CACHE_LIFESPAN_SECONDS,
+                cooldown_duration=_JWKS_REFRESH_COOLDOWN_SECONDS,
+                timeout=_JWKS_FETCH_TIMEOUT_SECONDS,
+            )
+            _OIDC_JWKS_CLIENTS[cache_key] = client
+        return client
+
 
 def _id_token_segment(segment: str) -> Dict[str, Any]:
     """Decode one bounded base64url JSON segment of an ID token."""
@@ -314,14 +362,12 @@ def _verify_id_token_signature(
         logger.warning(f"Rejected id_token with key-injection header for {provider}")
         raise refusal
 
-    jwks_url = OIDC_JWKS_URLS.get(provider)
-    if not jwks_url or _jwt is None:
-        # No pinned key source (or no verifier library) => cannot authenticate.
-        raise refusal
-
     try:
-        require_https_url(jwks_url, "OIDC JWKS URL")
-        signing_key = _jwt.PyJWKClient(jwks_url).get_signing_key_from_jwt(id_token)
+        client = _get_oidc_jwks_client(provider)
+        if client is None:
+            # No pinned key source (or no verifier library) => cannot authenticate.
+            raise refusal
+        signing_key = client.get_signing_key_from_jwt(id_token)
         # Verify the SIGNATURE ONLY. Claim checks (iss/aud/exp/sub/...) and the
         # nonce binding run in _validate_id_token_claims / the callback AFTER
         # this gate, so disable them here to avoid duplicate/contradictory
