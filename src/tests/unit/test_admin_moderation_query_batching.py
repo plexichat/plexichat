@@ -30,6 +30,7 @@ class _CountingDB:
     def __init__(self, row):
         self.row = row
         self.fetch_calls = []
+        self.execute_calls = []
 
     def fetch_one(self, sql, params=()):
         self.fetch_calls.append((sql, tuple(params)))
@@ -38,6 +39,13 @@ class _CountingDB:
     def fetch_all(self, sql, params=()):
         self.fetch_calls.append((sql, tuple(params)))
         return []
+
+    def execute(self, sql, params=()):
+        # ``_ensure_can_target_admin`` now also issues a write-time CAS. Keep
+        # the lookup assertions about ``fetch_calls`` unchanged while giving
+        # the guard a successful, rowcount-reporting write.
+        self.execute_calls.append((sql, tuple(params)))
+        return SimpleNamespace(rowcount=1)
 
 
 def _row(exists=1, current=100, target=50, tuple_row=False):

@@ -79,6 +79,7 @@ def _filename_has_hash_segment(name: str) -> bool:
         return False
     return any(_HASH_SEGMENT_RE.match(part) for part in parts[1:])
 
+
 # Paths the static client treats as its own (prefix match)
 _STATIC_PREFIXES = (
     "/assets/",
@@ -646,13 +647,10 @@ class StaticClientMiddleware:
         # and shared caches for a year. Require a real hash-like filename
         # segment before emitting the long-lived cache directive.
         if (
-            (
-                ext in _HASHED_EXTS
-                or any(name.startswith(h) for h in _HASHED_FILE_HINTS)
-                or "/assets/" in path_str
-            )
-            and _filename_has_hash_segment(name)
-        ):
+            ext in _HASHED_EXTS
+            or any(name.startswith(h) for h in _HASHED_FILE_HINTS)
+            or "/assets/" in path_str
+        ) and _filename_has_hash_segment(name):
             return _ResolvedFile(
                 file_path=file_path,
                 cache_control=self._cfg.cache_control.hashed_assets,

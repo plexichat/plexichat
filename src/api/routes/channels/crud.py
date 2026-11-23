@@ -305,6 +305,7 @@ class ChannelCRUDMixin(ChannelBase):
 
         try:
             try:
+
                 def _update_channel_sync():
                     import src.api as api_module
 

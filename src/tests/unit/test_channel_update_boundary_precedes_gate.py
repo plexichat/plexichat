@@ -58,9 +58,7 @@ def test_malformed_channel_id_rejected_before_module_gate(monkeypatch, raw_id):
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
-            ChannelCRUDMixin()._update_channel(
-                raw_id, ChannelUpdateRequest(), _token()
-            )
+            ChannelCRUDMixin()._update_channel(raw_id, ChannelUpdateRequest(), _token())
         )
 
     assert exc.value.status_code == 400
@@ -76,9 +74,7 @@ def test_out_of_range_body_field_rejected_before_module_gate(monkeypatch):
     body = ChannelUpdateRequest.model_construct(name="a" * 5000)
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(
-            ChannelCRUDMixin()._update_channel("123", body, _token())
-        )
+        asyncio.run(ChannelCRUDMixin()._update_channel("123", body, _token()))
 
     assert exc.value.status_code == 400
     assert gate_calls == [], "servers-module gate consulted before body validation"

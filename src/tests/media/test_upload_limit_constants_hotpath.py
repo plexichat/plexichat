@@ -77,7 +77,9 @@ def _default_int_conversions(callable_, *args):
 
 def test_default_upload_limits_are_not_reparsed_per_upload():
     """The common default path performs zero ``int()`` conversions."""
-    with patch.object(rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()):
+    with patch.object(
+        rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()
+    ):
         manager = _StubManager({"rate_limit": {"enabled": True}})
         conversions = _default_int_conversions(
             lambda: manager._check_rate_limit(user_id=42, file_size=1024)
@@ -87,7 +89,9 @@ def test_default_upload_limits_are_not_reparsed_per_upload():
 
 def test_default_thumbnail_limit_is_not_reparsed_per_request():
     """Both thumbnail helpers avoid re-parsing the literal default."""
-    with patch.object(rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()):
+    with patch.object(
+        rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()
+    ):
         manager = _StubManager({"image_processing": {}})
         conversions = _default_int_conversions(manager._check_thumbnail_rate_limit, 42)
         assert conversions == []
@@ -125,7 +129,9 @@ def test_explicit_string_limit_is_still_coerced():
 def test_malformed_config_still_fails_closed():
     """A present-but-unparseable limit still raises (never widens the guard)."""
     config = {"rate_limit": {"enabled": True, "uploads_per_minute": None}}
-    with patch.object(rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()):
+    with patch.object(
+        rl.ratelimit, "get_manager", return_value=_FakeRateLimitManager()
+    ):
         manager = _StubManager(config)
         with pytest.raises(TypeError):
             manager._check_rate_limit(user_id=42, file_size=1024)

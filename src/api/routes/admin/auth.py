@@ -123,9 +123,7 @@ async def admin_login(request: Request, login_data: AdminLoginRequest):
                 )
             raise HTTPException(
                 status_code=401,
-                detail={
-                    "error": {"code": 401, "message": _ADMIN_LOGIN_PUBLIC_ERROR}
-                },
+                detail={"error": {"code": 401, "message": _ADMIN_LOGIN_PUBLIC_ERROR}},
             )
         if result.token:
             response = AdminLoginResponse(status="success", token=result.token)
@@ -431,9 +429,7 @@ async def admin_disable_otp(request: Request, body: AdminOTPDisableRequest):
         # invalid, already consumed, or the password was wrong.
         raise HTTPException(
             status_code=400,
-            detail={
-                "error": {"code": 400, "message": _ADMIN_OTP_DISABLE_PUBLIC_ERROR}
-            },
+            detail={"error": {"code": 400, "message": _ADMIN_OTP_DISABLE_PUBLIC_ERROR}},
         )
     return SuccessResponse(success=True, message="OTP disabled successfully")
 

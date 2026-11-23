@@ -244,6 +244,52 @@ def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
                 }
             },
         )
+    # Re-assert the same decision as the write executes. Folding the CAS into
+    # the gate itself keeps callers (and test doubles) on a single hook and
+    # makes a promotion landing between the read and the ban/unban a 409.
+    _assert_admin_target_hierarchy_at_write(db, admin_id, target_user_id)
+
+
+# Write-time re-assertion of the decision ``_ensure_can_target_admin`` samples
+# up front. That gate reads both positions in a separate, autocommitted query;
+# a target promoted (or an actor demoted) in that window would still be banned
+# or unbanned by an actor who no longer outranks it. The predicate below is
+# evaluated by the database *as the CAS write executes*, so a stale grant
+# matches zero rows. Non-admin targets stay unrestricted, mirroring the gate's
+# early return; fixed SQL text with every external value bound as a parameter.
+_POSITION_SQL = (
+    "(SELECT COALESCE(MAX(r.position), 0) "
+    "FROM admin_roles r "
+    "JOIN admin_role_assignments a ON r.id = a.role_id "
+    "WHERE a.admin_id = ?)"
+)
+
+
+def _assert_admin_target_hierarchy_at_write(db, actor_id: int, target_id: int) -> None:
+    """Fail closed with 409 if the target's rank rose after the read gate.
+
+    A no-op ``UPDATE`` is used as the compare-and-swap because every driver
+    reports matched-row counts for ``UPDATE`` (unlike ``SELECT``). ``auth_users``
+    is used rather than ``admin_users`` so ordinary (non-admin) targets -- which
+    the pre-check deliberately leaves ungated -- still match the row.
+    """
+    cursor = db.execute(
+        "UPDATE auth_users SET id = id WHERE id = ? "
+        "AND (NOT EXISTS (SELECT 1 FROM admin_users au WHERE au.id = ?) "
+        f"OR {_POSITION_SQL} > {_POSITION_SQL})",
+        (target_id, target_id, actor_id, target_id),
+    )
+    rowcount = getattr(cursor, "rowcount", None)
+    if isinstance(rowcount, int) and rowcount <= 0:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": 409,
+                    "message": "Admin hierarchy changed concurrently, retry",
+                }
+            },
+        )
 
 
 def _get_reports_module():
@@ -910,7 +956,16 @@ async def unblock_user(user_id: SnowflakeIDParam, request: Request):
     admin_id = require_admin_permission(request, "admin.moderation.bans")
     from src.core import admin
 
-    target_id = int(user_id)
+    # Same strict ASCII snowflake gate as block_user: a directly constructed
+    # call (or internal caller) bypassing FastAPI's SnowflakeIDParam validation
+    # must not launder a coercible token into a different target id.
+    try:
+        target_id = parse_id(user_id, "user_id")
+    except (HardeningViolation, TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request data"}},
+        )
     _ensure_can_target_admin(admin_id, target_id)
     if not admin.unblock_user(target_id):
         raise HTTPException(

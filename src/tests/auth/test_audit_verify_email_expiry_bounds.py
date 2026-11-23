@@ -50,7 +50,7 @@ def _fresh_token(auth_manager, email_sender, user, email):
 def test_out_of_range_expiry_is_rejected(
     db, auth_manager, email_sender, corrupt_expiry
 ):
-    manager = auth_manager._get_manager()
+    _ = auth_manager._get_manager()
     user, email = _register(auth_manager)
     token = _fresh_token(auth_manager, email_sender, user, email)
     tid = parse_token(token)["id"]

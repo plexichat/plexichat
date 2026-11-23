@@ -22,10 +22,10 @@ _TARGET = "src/core/auth/managers/api_token.py"
 
 _HELPER_DEF = "    def _api_token_owner_active(row: Dict[str, Any]) -> bool:"
 _LOCKED_DENY = "        if bool(locked):\n            return False"
-_INTROSPECT_CHECK = "        if not self._api_token_owner_active(row):\n            return verdict"
-_RECHECK_CHECK = (
-    "        if not self._api_token_owner_active(dict(owner or {})):\n            return False"
+_INTROSPECT_CHECK = (
+    "        if not self._api_token_owner_active(row):\n            return verdict"
 )
+_RECHECK_CHECK = "        if not self._api_token_owner_active(dict(owner or {})):\n            return False"
 _JOIN = "LEFT JOIN auth_users u ON u.id = t.created_by"
 
 _MARKERS = {
@@ -37,7 +37,11 @@ _MARKERS = {
 
 # Each synthetic revert must be caught by the production evaluator.
 _REVERTS = (
-    ("no-locked-deny", _LOCKED_DENY, "        if bool(locked):\n            return True"),
+    (
+        "no-locked-deny",
+        _LOCKED_DENY,
+        "        if bool(locked):\n            return True",
+    ),
     ("no-introspect-check", _INTROSPECT_CHECK, "        pass  # owner check removed\n"),
     ("no-recheck-check", _RECHECK_CHECK, "        pass  # owner recheck removed\n"),
     ("no-owner-join", _JOIN, "-- owner join removed"),

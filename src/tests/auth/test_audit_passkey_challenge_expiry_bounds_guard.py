@@ -66,7 +66,11 @@ def _committed(commit: str, path: str) -> str:
 def _method_segment(source: str, name: str) -> str:
     tree = ast.parse(source)
     cls = next(
-        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "PasskeyManager"),
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "PasskeyManager"
+        ),
         None,
     )
     assert cls is not None, "PasskeyManager missing from committed blob"
@@ -88,7 +92,10 @@ def _evaluate(source: str) -> tuple[bool, str]:
         return False, str(exc)
     if _IMPORT not in source:
         return False, "passkeys module no longer imports is_expired from .tokens"
-    for name, segment in (("verify_registration", reg), ("verify_authentication", auth)):
+    for name, segment in (
+        ("verify_registration", reg),
+        ("verify_authentication", auth),
+    ):
         if _GATE not in segment:
             return False, f"{name} lost the bounded expiry gate {_GATE!r}"
         if _RAW_COMPARE in segment:
@@ -118,7 +125,8 @@ def test_guard_is_non_vacuous(commit_sha: str) -> None:
     # Reintroducing the raw comparison *alongside* the gate must be rejected too.
     raw_alongside = source.replace(
         _GATE,
-        f"if {_RAW_COMPARE}:\n            raise ValueError('Challenge expired')\n        " + _GATE,
+        f"if {_RAW_COMPARE}:\n            raise ValueError('Challenge expired')\n        "
+        + _GATE,
         1,
     )
     assert raw_alongside != source

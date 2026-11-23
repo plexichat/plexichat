@@ -151,9 +151,7 @@ def test_bulk_verdicts_match_legacy_per_role_helper():
     db = _CountingDB({}, covered_by_role=covered)
     bulk = helpers_mod.role_covers_all_members_bulk(db, ids, SERVER, AUTHOR)
     for rid in ids:
-        assert bulk[rid] == helpers_mod.role_covers_all_members(
-            db, rid, SERVER, AUTHOR
-        )
+        assert bulk[rid] == helpers_mod.role_covers_all_members(db, rid, SERVER, AUTHOR)
 
 
 @pytest.mark.notifications

@@ -48,9 +48,7 @@ def test_lock_user_drops_stale_cached_account_state(db, auth_manager):
     assert admin_users.lock_user(db, user.id) is True
 
     # Non-vacuity: the authoritative row really changed.
-    row = db.fetch_one(
-        "SELECT account_locked FROM auth_users WHERE id = ?", (user.id,)
-    )
+    row = db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (user.id,))
     assert int(row["account_locked"]) == 1
 
     # The next read must see the revocation, not the pre-lock cached verdict.
@@ -65,16 +63,16 @@ def test_unlock_user_drops_stale_cached_account_state(db, auth_manager):
     assert auth_manager.get_user(user.id).account_locked is True
 
     assert admin_users.unlock_user(db, user.id) is True
-    row = db.fetch_one(
-        "SELECT account_locked FROM auth_users WHERE id = ?", (user.id,)
-    )
+    row = db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (user.id,))
     assert int(row["account_locked"]) == 0
 
     # A just-unlocked account must no longer read as locked from cache.
     assert auth_manager.get_user(user.id).account_locked is False
 
 
-def test_lock_user_via_admin_facade_uses_same_choked_path(db, auth_manager, monkeypatch):
+def test_lock_user_via_admin_facade_uses_same_choked_path(
+    db, auth_manager, monkeypatch
+):
     """The route calls the facade, so the fix must live in the core write."""
     user = _make_user(auth_manager, "facade")
     assert auth_manager.get_user(user.id).account_locked is False

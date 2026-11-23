@@ -83,7 +83,11 @@ def _auth_for(tokens: dict[str, TokenInfo]):
 
 
 def _rate_limit_config():
-    from src.core.ratelimit.models import BucketType, RateLimitAlgorithm, RateLimitConfig
+    from src.core.ratelimit.models import (
+        BucketType,
+        RateLimitAlgorithm,
+        RateLimitConfig,
+    )
 
     return RateLimitConfig(
         requests=5,
@@ -152,7 +156,6 @@ async def test_valid_bearer_token_on_passkey_authenticate_does_not_resolve_user(
     """A token attached to an anonymous login route must not set state.user."""
     policy_cache.clear_static_policy_cache()
     tokens = {"tok-a": _token(101)}
-
 
     async def _probe(ratelimit):
         return await _drive(PATH, "tok-a", tokens, ratelimit)

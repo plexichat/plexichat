@@ -186,9 +186,7 @@ _RESTRICTIVE_REFERRER_POLICIES = frozenset(
 )
 
 
-def _coerce_referrer_policy(
-    value: Any, default: str = _REFERRER_POLICY_DEFAULT
-) -> str:
+def _coerce_referrer_policy(value: Any, default: str = _REFERRER_POLICY_DEFAULT) -> str:
     if isinstance(value, str):
         candidate = value.strip().lower()
         if candidate in _RESTRICTIVE_REFERRER_POLICIES:

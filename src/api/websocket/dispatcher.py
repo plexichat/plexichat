@@ -96,6 +96,7 @@ def _live_channel_exists(servers: Any, channel_id: int) -> bool:
     _live_channel_exists_cache.set(key, exists)
     return exists
 
+
 #: ``SECURITY_ALERT`` actions that actually revoke the principal's sessions.
 #: These events arrive from sibling workers over the trusted Valkey event bus
 #: (never from a gateway client) and must therefore close the receiving

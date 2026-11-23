@@ -75,7 +75,5 @@ def test_static_html_response_emits_restrictive_referrer_policy(monkeypatch):
     resolved = _ResolvedFile(
         file_path=Path("app.html"), cache_control="no-store, max-age=0", is_html=True
     )
-    headers = dict(
-        StaticClientMiddleware._build_headers(middleware, resolved, 10, {})
-    )
+    headers = dict(StaticClientMiddleware._build_headers(middleware, resolved, 10, {}))
     assert headers[b"referrer-policy"].decode("latin-1") == STRICT

@@ -27,9 +27,7 @@ def _manager(monkeypatch, owner_id):
         channel_id=30,
         thread_type=None,
     )
-    monkeypatch.setattr(
-        permissions_mod, "_get_thread_internal", lambda *a, **k: thread
-    )
+    monkeypatch.setattr(permissions_mod, "_get_thread_internal", lambda *a, **k: thread)
     # Isolate the ownership branch: visibility is granted, and no servers
     # module is wired, so a non-owner can only ever be granted by the gate
     # under test itself (not by a permission fallback).

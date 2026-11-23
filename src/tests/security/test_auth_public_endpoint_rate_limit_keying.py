@@ -25,12 +25,10 @@ Run with::
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from starlette.requests import Request
 
 from src.api.middleware import policy_cache
 from src.core.auth.models import AccountType, TokenInfo

@@ -63,9 +63,7 @@ class TestDisabledAccountApiToken:
         worker_b = _worker_cache()
         monkeypatch.setattr(api_token_mod, "_API_TOKEN_VERIFY_CACHE", worker_b)
         assert (
-            mgr.verify_api_access_token(
-                token.token, ip_address=_IP, user_agent=_UA
-            )
+            mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)
             is True
         )
         assert len(worker_b) == 1, "non-vacuity: worker B must hold a warm verdict"
@@ -76,22 +74,20 @@ class TestDisabledAccountApiToken:
             "SELECT account_locked FROM auth_users WHERE id = ?", (user_id,)
         )
         assert row and row["account_locked"] == 1, "account must really be disabled"
-        assert len(worker_b) == 1, "disable must not eagerly clear a sibling worker's cache"
+        assert len(worker_b) == 1, (
+            "disable must not eagerly clear a sibling worker's cache"
+        )
 
         # A warm verdict on the sibling worker must fail closed: the ban is a
         # DB fact every worker must observe, not a local cache eviction.
         assert (
-            mgr.verify_api_access_token(
-                token.token, ip_address=_IP, user_agent=_UA
-            )
+            mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)
             is False
         )
 
         # A cold verifier (another worker with an empty cache) must deny too.
         monkeypatch.setattr(api_token_mod, "_API_TOKEN_VERIFY_CACHE", _worker_cache())
         assert (
-            mgr.verify_api_access_token(
-                token.token, ip_address=_IP, user_agent=_UA
-            )
+            mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)
             is False
         )

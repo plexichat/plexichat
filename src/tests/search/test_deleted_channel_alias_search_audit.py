@@ -97,9 +97,7 @@ def test_deleted_channel_alias_denied_in_global_search(ctx):
 def test_deleted_channel_alias_denied_in_global_unfiltered_search(ctx):
     # Non-vacuity: the indexed secret is discoverable in an unfiltered search
     # while the channel is alive (participant rows + channel permission).
-    before = ctx.search.search_messages_page(
-        user_id=ctx.member.id, query=ctx.token
-    )
+    before = ctx.search.search_messages_page(user_id=ctx.member.id, query=ctx.token)
     assert any(ctx.body in (getattr(r, "content", "") or "") for r in before.results)
 
     assert ctx.servers.delete_channel(ctx.owner.id, ctx.channel.id) is True
@@ -107,7 +105,5 @@ def test_deleted_channel_alias_denied_in_global_unfiltered_search(ctx):
     # The general resolver seeds candidates from leftover participant rows;
     # after deletion the tombstoned alias must drop out of the accessible set
     # so no page (warm or cold) can surface the deleted channel's messages.
-    after = ctx.search.search_messages_page(
-        user_id=ctx.member.id, query=ctx.token
-    )
+    after = ctx.search.search_messages_page(user_id=ctx.member.id, query=ctx.token)
     assert not any(ctx.body in (getattr(r, "content", "") or "") for r in after.results)

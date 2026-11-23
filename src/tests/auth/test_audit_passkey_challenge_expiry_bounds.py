@@ -89,6 +89,4 @@ def test_verify_authentication_rejects_corrupt_expiry(db, corrupt_expiry):
     # the (empty) response and rejects it; the old raw '<' would sail past the
     # expiry gate and surface that different error instead.
     with pytest.raises(ValueError, match="Challenge expired"):
-        passkey_manager.verify_authentication(
-            challenge_id=cid, credential_response={}
-        )
+        passkey_manager.verify_authentication(challenge_id=cid, credential_response={})

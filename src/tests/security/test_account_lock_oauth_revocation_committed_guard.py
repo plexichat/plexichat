@@ -21,9 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _TARGET = "src/core/admin/users.py"
 
 # Distinctive blocks that only exist in the repaired blob.
-_REVOKE_LINE = (
-    '        "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",\n'
-)
+_REVOKE_LINE = '        "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",\n'
 _FAIL_CLOSED_COMMENT = (
     "    # run the revoke BEFORE the lock write so a failed revoke aborts the disable\n"
 )
@@ -88,8 +86,7 @@ def _evaluate(source: str) -> tuple[bool, str]:
         return False, "lock_user missing"
     fn_src = ast.unparse(fn)
     if not all(
-        s in fn_src
-        for s in ("app_oauth_tokens", "revoked = 1", "WHERE user_id = ?")
+        s in fn_src for s in ("app_oauth_tokens", "revoked = 1", "WHERE user_id = ?")
     ):
         return False, "lock_user does not revoke live OAuth grants by user_id"
     revoke_idx = fn_src.find("app_oauth_tokens")
@@ -97,7 +94,10 @@ def _evaluate(source: str) -> tuple[bool, str]:
     if revoke_idx < 0 or lock_idx < 0:
         return False, "lock_user missing revoke or lock write"
     if revoke_idx > lock_idx:
-        return False, "lock_user writes the lock before revoking grants (not fail-closed)"
+        return (
+            False,
+            "lock_user writes the lock before revoking grants (not fail-closed)",
+        )
     return True, "lock_user revokes grants before the lock write"
 
 

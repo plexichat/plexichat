@@ -21,6 +21,7 @@ import sys
 import utils.logger as logger
 
 from .recipient_cache import RecipientResolutionCache
+
 # Reuse the router's stable, WeakKeyDictionary-pinned identity helper. Folding
 # raw ``id()`` into a memo key does not pin the object, so a replaced/re-setup
 # audience source can inherit another source's cached verdict after its address

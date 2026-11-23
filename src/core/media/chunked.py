@@ -351,12 +351,7 @@ class ChunkedUploadManager:
         # is never a world-readable window and a symlink planted at the spool
         # path is refused. fchmod pins the mode even under an unusual umask.
         try:
-            flags = (
-                os.O_WRONLY
-                | os.O_CREAT
-                | os.O_EXCL
-                | getattr(os, "O_NOFOLLOW", 0)
-            )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(temp_path, flags, 0o600)
             try:
                 if hasattr(os, "fchmod"):

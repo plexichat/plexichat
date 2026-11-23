@@ -66,7 +66,11 @@ def _committed(commit: str, path: str) -> str:
 def _method_segment(source: str, name: str) -> str:
     tree = ast.parse(source)
     cls = next(
-        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OAuthStateManager"),
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "OAuthStateManager"
+        ),
         None,
     )
     assert cls is not None, "OAuthStateManager missing from committed blob"
@@ -91,7 +95,10 @@ def _evaluate(source: str) -> tuple[bool, str]:
         return False, f"verify_state lost the bounded expiry gate {_GATE!r}"
     if _RAW_COMPARE in verify:
         return False, "verify_state reintroduced the raw '<' expiry comparison"
-    return True, "oauth state verification fails closed on a corrupt/out-of-range expiry"
+    return (
+        True,
+        "oauth state verification fails closed on a corrupt/out-of-range expiry",
+    )
 
 
 def test_oauth_state_expiry_gate_pinned_at_head(commit_sha: str) -> None:
@@ -112,7 +119,8 @@ def test_guard_is_non_vacuous(commit_sha: str) -> None:
     # Reintroducing the raw comparison alongside the gate must be rejected too.
     raw_alongside = source.replace(
         _GATE,
-        f"if {_RAW_COMPARE}:\n            return False, None, 'State token expired'\n        " + _GATE,
+        f"if {_RAW_COMPARE}:\n            return False, None, 'State token expired'\n        "
+        + _GATE,
         1,
     )
     assert raw_alongside != source

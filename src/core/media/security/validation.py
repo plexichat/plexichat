@@ -121,7 +121,6 @@ _SVG_SAFE_DATA_PREFIXES = (
 )
 
 
-
 # Magic byte signatures for common file types
 MAGIC_SIGNATURES = {
     # Images

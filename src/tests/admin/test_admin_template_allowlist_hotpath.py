@@ -26,15 +26,15 @@ def test_template_allowlist_is_a_module_level_frozenset():
     """The invariant allowlist lives at module scope, not inside the hot fn."""
     allowed = admin_utils._ADMIN_ALLOWED_TEMPLATES
     assert isinstance(allowed, frozenset)
-    assert allowed == frozenset(
-        {"login.html", "dashboard.html", "migrations.html"}
-    )
+    assert allowed == frozenset({"login.html", "dashboard.html", "migrations.html"})
 
 
 def test_load_admin_template_does_not_rebuild_frozensets_per_call():
     """A rejected template name performs zero ``frozenset()`` constructions."""
     # Warm up imports / lazy state so they cannot pollute the count.
-    assert admin_utils.load_admin_template("../secrets.html") == "<h1>Access Denied</h1>"
+    assert (
+        admin_utils.load_admin_template("../secrets.html") == "<h1>Access Denied</h1>"
+    )
 
     real_frozenset = builtins.frozenset
     calls = []
@@ -49,7 +49,9 @@ def test_load_admin_template_does_not_rebuild_frozensets_per_call():
             for name in ("../secrets.html", "nope.html", 123)
         ]
     assert all(r == "<h1>Access Denied</h1>" for r in results)
-    assert calls == [], f"per-call frozenset() construction in hot path: {len(calls)} calls"
+    assert calls == [], (
+        f"per-call frozenset() construction in hot path: {len(calls)} calls"
+    )
 
 
 def test_template_allowlist_still_fails_closed():

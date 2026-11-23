@@ -32,12 +32,12 @@ _TARGET_PATH = "src/core/telemetry/scrubbing.py"
 
 # The fix marker: one optional qualifier segment is consumed before the
 # credential word so compound keys are redacted as a whole.
-_FIX_MARKER = "r\"\\b((?:[A-Za-z][A-Za-z0-9]*[_-])?\""
+_FIX_MARKER = 'r"\\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"'
 
 # (key, canary) pairs.  The canaries are unique and long enough that a
 # substring accident cannot make an assertion pass vacuously.
 _CREDENTIALS = (
-    ("reset_token", "RESETCANARY9f3a2b7c4d5e" ),
+    ("reset_token", "RESETCANARY9f3a2b7c4d5e"),
     ("verification_token", "VERIFYCANARY1a2b3c4d5e6f"),
     ("session_token", "SESSTOKCANARY7g8h9i0j1k2l"),
     ("webhook_secret", "WHSECRETCANARY3m4n5o6p7q8r"),
@@ -50,9 +50,7 @@ def test_compound_credential_key_is_redacted_in_free_text(key, canary):
 
     clean = redact_secrets(text)
 
-    assert canary not in clean, (
-        f"{key} value survived the shared scrubber: {clean}"
-    )
+    assert canary not in clean, f"{key} value survived the shared scrubber: {clean}"
     assert f"{key}={REDACTED}" in clean, clean
 
 
@@ -115,7 +113,5 @@ def test_fix_marker_present_in_committed_tree():
 
 def test_fix_marker_check_is_non_vacuous():
     """A reverted blob (old \\b-anchored pattern) must be flagged."""
-    reverted = (
-        'r"\\b(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"\n'
-    )
+    reverted = 'r"\\b(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"\n'
     assert _FIX_MARKER not in reverted
