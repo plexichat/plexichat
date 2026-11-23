@@ -24,10 +24,15 @@ class BookmarkService:
 
     MAX_BOOKMARKS_PER_USER = 200
     # Enforce the same ceiling on reads as on writes: a single listing must
-    # never be able to dump more rows than a user is allowed to create, and
-    # every row triggers a per-message enrichment query.
+    # never be able to dump more rows than a user is allowed to create. The
+    # message enrichment and channel read-gate fan-outs are bounded per page,
+    # but the serialized response still grows with the row count.
     MAX_LIST_LIMIT = 200
     MAX_LABEL_LENGTH = 100
+    # Ceiling on distinct conversations resolved for one listing. A page is
+    # already capped at MAX_LIST_LIMIT rows, so this is defense in depth
+    # against a caller handing in a larger set of normalized rows.
+    MAX_BULK_READ_CONVERSATIONS = 500
 
     def __init__(self, db, messaging_module=None):
         self._db = db
@@ -426,6 +431,49 @@ class BookmarkService:
         )
         return True
 
+    def _bulk_conversation_read_allowed(self, user_id: int, conversation_ids) -> dict:
+        """Resolve ``messages.read`` once per distinct conversation in a page.
+
+        ``get_bookmarks`` used to call :meth:`_conversation_read_allowed` once
+        per returned row. Each call resolves the backing channel and runs a
+        permission check -- a DB/cache round trip per row -- so a 200-row page
+        of bookmarks in one channel paid 200 identical lookups (a classic N+1).
+
+        This resolves the whole page in one bounded, deduplicated pass. Ids
+        are strictly coerced to int (a bool or a non-numeric value is never
+        bound or trusted), the verdict map is keyed by the int id actually
+        checked so no row can pick up another conversation's answer, and any
+        lookup failure denies that conversation (fail closed). The verdicts
+        are computed for ``user_id`` only: the rows were already scoped to that
+        owner by the bookmark-page query, so no other credential's decision is
+        ever consulted.
+        """
+        verdicts: Dict[int, bool] = {}
+        ordered: List[int] = []
+        seen = set()
+        for raw in conversation_ids:
+            if isinstance(raw, bool):
+                continue
+            try:
+                conv_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if conv_id in seen:
+                continue
+            seen.add(conv_id)
+            ordered.append(conv_id)
+            if len(ordered) >= self.MAX_BULK_READ_CONVERSATIONS:
+                break
+        for conv_id in ordered:
+            try:
+                verdicts[conv_id] = bool(
+                    self._conversation_read_allowed(user_id, conv_id)
+                )
+            except Exception as read_error:
+                logger.debug(f"bookmark conversation read gate failed: {read_error}")
+                verdicts[conv_id] = False
+        return verdicts
+
     def get_bookmarks(
         self,
         user_id: int,
@@ -513,6 +561,13 @@ class BookmarkService:
             except Exception as enrich_error:
                 logger.debug(f"bookmark bulk enrichment failed: {enrich_error}")
 
+        # Resolve the channel read gate for the whole page at once instead of
+        # once per row. The verdicts are keyed by strict int conversation id and
+        # scoped to this owner; an unresolvable id is denied below (fail closed).
+        read_verdicts = self._bulk_conversation_read_allowed(
+            user_id, [data["conversation_id"] for data in normalized]
+        )
+
         results = []
         for data in normalized:
             try:
@@ -535,9 +590,16 @@ class BookmarkService:
                 # The bulk resolver's gate is participation-only; a server
                 # member denied messages.read on the backing channel must not
                 # receive this row's content from an unfiltered listing either.
-                if not self._conversation_read_allowed(
-                    user_id, data["conversation_id"]
-                ):
+                # Use the page-wide verdict map (one check per distinct
+                # conversation) rather than re-resolving it for every row.
+                raw_conv = data["conversation_id"]
+                if isinstance(raw_conv, bool):
+                    continue
+                try:
+                    conv_key = int(raw_conv)
+                except (TypeError, ValueError):
+                    continue
+                if not read_verdicts.get(conv_key, False):
                     continue
                 data["content_preview"] = (msg.content or "")[:200]
                 data["author_id"] = msg.author_id
