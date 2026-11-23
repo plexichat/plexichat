@@ -64,12 +64,22 @@ _KEY_TOKENS = re.compile(r"[^a-z0-9]+")
 _CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 
+# A credential word is often qualified by a short prefix joined with ``_`` or
+# ``-``: ``reset_token`` / ``verification_token`` (password-reset and email
+# verification), ``session_token``, ``webhook_secret``. The old leading ``\b``
+# only matched a credential word at a token boundary, so those compound names
+# slipped through while plain ``token=`` / ``secret=`` were redacted -- the
+# exact credential classes written to the DSAR/telemetry audit files. Consume
+# one optional qualifier segment before the credential word (and keep it in
+# group 1 so the redacted line stays readable); the qualifier is a single
+# alphanumeric word so the scan stays linear-time.
 _INLINE_SECRET_RE = re.compile(
-    r"\b(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"
+    r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
+    r"(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"
     r"api[_-]?key|apikey|authorization|cookie|session(?:[_-]?id)?|"
     r"credential|private[_-]?key|passphrase|client[_-]?secret|"
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
-    r"encryption[_-]?key|signing[_-]?key)\b[\"']?\s*[:=]\s*(?!\[REDACTED\])"
+    r"encryption[_-]?key|signing[_-]?key))\b[\"']?\s*[:=]\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,
 )
