@@ -370,21 +370,38 @@ class DeletionLog:
             size = file_handle.tell()
             if size == 0:
                 return "0" * 64
+            # Walk backwards in bounded chunks instead of prepending one byte
+            # at a time (``buffer = char + buffer``). The old scan copied the
+            # whole accumulated line on every iteration -- O(n^2) in the last
+            # entry's length -- and issued one read() syscall per character.
+            # Chunked backward scanning is linear in the length of the final
+            # line (the only part that matters) and still handles a single
+            # entry larger than one chunk, so an oversized metadata field can
+            # never yield a wrong prev_hash and break the HMAC chain. Normal
+            # small entries are read in a single call.
+            chunk_size = 64 * 1024
             pos = size
-            buffer = ""
+            parts = []
             while pos > 0:
-                pos -= 1
+                read_size = min(chunk_size, pos)
+                pos -= read_size
                 file_handle.seek(pos)
-                char = file_handle.read(1)
-                if char == "\n" and buffer:
+                chunk = file_handle.read(read_size)
+                # The byte-wise scan only stopped at a newline that had
+                # content after it, so the final byte (index size-1) is never
+                # a stop point. Restrict the search to indices < size-1.
+                search_hi = min(read_size, size - 1 - pos)
+                idx = chunk.rfind("\n", 0, search_hi) if search_hi > 0 else -1
+                if idx != -1:
+                    parts.append(chunk[idx + 1 :])
                     break
-                buffer = char + buffer
+                parts.append(chunk)
 
-            if not buffer:
+            tail = parts[-1] + "".join(reversed(parts[:-1]))
+            if not tail:
                 return "0" * 64
 
-            last_line = json.loads(buffer)
-            return last_line.get("checksum", "0" * 64)
+            return json.loads(tail).get("checksum", "0" * 64)
         except Exception as e:
             logger.error(f"Error reading last hash from audit log (handle): {e}")
             return "0" * 64
