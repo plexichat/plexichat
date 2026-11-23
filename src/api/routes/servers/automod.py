@@ -55,6 +55,91 @@ def _viewer_can_read_violation_body(
     return True
 
 
+# A full page of violations used to pay 2 * N ``has_permission`` lookups (view
+# plus read for every row). Each resolves the owner, the membership, the roles
+# and the channel overrides. Resolve every distinct channel on the page with
+# ONE bounded ``get_permissions_batch`` call instead and let the very same
+# fail-closed gate above read its verdict from that map. The map is keyed only
+# by channel ids taken from this authorized page, so a viewer can never pick up
+# another channel's verdict.
+_VIOLATION_BODY_BATCH_CHUNK = 500
+
+
+class _ViolationBodyGate:
+    """Expose pre-resolved body verdicts through ``has_permission``.
+
+    Only the two content-bearing permissions are served from the batch map;
+    everything else delegates to the real servers module. A channel missing
+    from the map (malformed id, or a verdict the batch could not prove) fails
+    CLOSED so the serializer strips the body rather than guessing.
+    """
+
+    def __init__(self, servers_mod, verdicts):
+        self._servers_mod = servers_mod
+        self._verdicts = verdicts
+
+    def has_permission(self, user_id, server_id, permission, channel_id=None):
+        if permission in _VIOLATION_BODY_PERMISSIONS:
+            try:
+                verdict = self._verdicts.get(int(channel_id))
+            except (TypeError, ValueError):
+                verdict = None
+            if not isinstance(verdict, dict):
+                return False
+            return bool(verdict.get(permission, False))
+        return self._servers_mod.has_permission(
+            user_id, server_id, permission, channel_id
+        )
+
+
+def _batch_violation_body_gate(servers_mod, viewer_id, server_id, violations):
+    """Resolve the page's body-view verdicts once, keyed by channel id.
+
+    Bounded chunks stay under the DB bind ceiling even if a caller supplies a
+    page larger than the route's limit. When the bulk resolver is missing or
+    fails, the original per-entry gate is returned unchanged: it is itself
+    fail closed, and preserving it keeps authorization identical for alternate
+    servers modules and transient store outages.
+    """
+    role_handler = getattr(servers_mod, "role_handler", None)
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if batch is None:
+        return servers_mod
+
+    channel_ids = []
+    seen = set()
+    for violation in violations or []:
+        raw = getattr(violation, "channel_id", None)
+        if not raw:
+            continue
+        # Strict snowflake parsing: bool, float-ish and non-ASCII tokens must
+        # never be laundered into a different channel id and bound in the IN
+        # list. A skipped id leaves the body redacted (the gate fails closed).
+        try:
+            cid = parse_id(raw, "channel_id")
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        channel_ids.append(cid)
+
+    verdicts = {}
+    for start in range(0, len(channel_ids), _VIOLATION_BODY_BATCH_CHUNK):
+        chunk = channel_ids[start : start + _VIOLATION_BODY_BATCH_CHUNK]
+        try:
+            resolved = batch(viewer_id, server_id, chunk) or {}
+        except Exception as exc:
+            logger.debug(f"automod violation body gate batch failed: {exc}")
+            return servers_mod
+        for cid, perms in resolved.items():
+            try:
+                verdicts[int(cid)] = perms
+            except (TypeError, ValueError):
+                continue
+    return _ViolationBodyGate(servers_mod, verdicts)
+
+
 def _violation_response(violation, *, viewer_id, servers_mod, server_id):
     """Serialize a violation, redacting the body when the viewer cannot read it."""
     can_read = _viewer_can_read_violation_body(
@@ -360,11 +445,17 @@ async def get_server_automod_violations(
             sid, user_id=target_user_id, limit=limit, before_id=before_id
         )
 
+        # Resolve the whole page's body-view gate in one bounded call; the
+        # serializer below still applies the same per-channel, fail-closed
+        # decision to every violation.
+        body_gate = _batch_violation_body_gate(
+            servers_mod, current_user.user_id, sid, violations
+        )
         return [
             _violation_response(
                 v,
                 viewer_id=current_user.user_id,
-                servers_mod=servers_mod,
+                servers_mod=body_gate,
                 server_id=sid,
             )
             for v in violations
