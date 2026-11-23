@@ -8,6 +8,7 @@ import threading
 
 import utils.logger as logger
 
+from src.core.bounded_lru import BoundedLRU
 from src.core.events.models import Event
 from src.core.events.snowflakes import stringify_snowflake_ids
 
@@ -45,6 +46,55 @@ _SCOPE_UNSET = object()
 #: Sentinel distinguishing an absent replay-scope marker from a present-but-
 #: malformed one (both fail closed, but only the latter is logged as tampering).
 _MISSING = object()
+
+
+# The LIVE fan-out gate re-checks EVERY recipient's current channel access
+# (``_live_dispatch_authorized``). For a server channel that re-check opens with
+# ``channel_exists(channel_id)`` -- a membership-agnostic ``SELECT 1`` whose
+# answer is identical for every recipient of one event. Without a memo a
+# 200-socket MESSAGE_CREATE fan-out issues 200 identical existence probes even
+# though only the trailing ``get_channel(channel_id, user_id)`` view gate is
+# viewer-specific. Memoize the invariant probe per (audience source, channel)
+# for a short window so a burst pays one query; the per-user view gate and all
+# fail-closed denial arms still run on every recipient. Bounded by the shared
+# LRU primitive so a stream of distinct channel ids cannot grow it without
+# limit, and TTL-bounded so a verdict can never linger across a long-lived
+# worker. A raising probe is never cached -- it propagates to the existing
+# fallback arm so an unavailable store cannot synthesize a grant or a denial.
+_LIVE_CHANNEL_EXISTS_MAX_ENTRIES = 512
+_LIVE_CHANNEL_EXISTS_MAX_BYTES = 64 * 1024
+_LIVE_CHANNEL_EXISTS_TTL_SECONDS = 5.0
+
+_live_channel_exists_cache = BoundedLRU(
+    max_entries=_LIVE_CHANNEL_EXISTS_MAX_ENTRIES,
+    max_bytes=_LIVE_CHANNEL_EXISTS_MAX_BYTES,
+    ttl_seconds=_LIVE_CHANNEL_EXISTS_TTL_SECONDS,
+)
+
+
+def clear_live_dispatch_channel_exists_cache() -> None:
+    """Drop all memoized live-dispatch channel-existence verdicts.
+
+    Callers that replace the audience source (module re-setup, test fake) or
+    that want an unconditional fresh probe can flush the small namespace.
+    """
+    _live_channel_exists_cache.clear()
+
+
+def _live_channel_exists(servers: Any, channel_id: int) -> bool:
+    """Membership-agnostic existence probe, memoized across one fan-out burst.
+
+    ``servers`` participates in the key by identity so one audience source can
+    never inherit another's verdict. Only successful verdicts are cached; an
+    exception propagates to the caller's existing fail-closed fallback arm.
+    """
+    key = (id(servers), channel_id)
+    cached = _live_channel_exists_cache.get(key)
+    if cached is not None:
+        return cached
+    exists = bool(servers.channel_exists(channel_id))
+    _live_channel_exists_cache.set(key, exists)
+    return exists
 
 #: ``SECURITY_ALERT`` actions that actually revoke the principal's sessions.
 #: These events arrive from sibling workers over the trusted Valkey event bus
@@ -918,7 +968,12 @@ class GatewayDispatcher:
             channel_exists = getattr(servers, "channel_exists", None)
             if callable(channel_exists):
                 try:
-                    if not channel_exists(channel_id):
+                    # Recipient-invariant DB probe: memoized across the whole
+                    # fan-out so the burst pays one SELECT 1, not one per socket.
+                    # The per-user get_channel view gate below still runs for
+                    # every recipient; failures are never cached (fall through
+                    # to the original fallback arm below).
+                    if not _live_channel_exists(servers, channel_id):
                         return True
                 except Exception:
                     return True
