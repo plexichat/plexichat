@@ -337,6 +337,18 @@ class WebhookDeliverer:
                 logger.debug(
                     "Could not disable follow_redirects on injected webhook client"
                 )
+        # Proxy environment variables are a second way to defeat the IP pin.
+        # With trust_env on, httpx sends the pinned request to HTTP_PROXY/
+        # HTTPS_PROXY instead of connecting to the validated address: the TCP
+        # connection lands on an authority the SSRF gate never vetted (and an
+        # HTTP proxy can answer the request without ever forwarding it). Turn
+        # env trust off on injected clients too so a seam cannot reintroduce
+        # the bypass; mirrors the Web Push transport's trust_env = False.
+        if self._client is not None and hasattr(self._client, "trust_env"):
+            try:
+                self._client.trust_env = False
+            except Exception:  # best effort: non-httpx seams may be read-only
+                logger.debug("Could not disable trust_env on injected webhook client")
 
     def _session(self) -> Any:
         """Return the HTTP client used for delivery."""
@@ -346,9 +358,11 @@ class WebhookDeliverer:
             raise WebhookDeliveryError("httpx is not installed")
         with self._session_lock:
             if self._client is None:
-                # Explicit rather than implicit: redirects are ours alone.
+                # Explicit rather than implicit: redirects are ours alone, and
+                # the environment is never allowed to route the pinned
+                # connection through a proxy (see the trust_env note above).
                 self._client = httpx.Client(
-                    timeout=self._timeout, follow_redirects=False
+                    timeout=self._timeout, follow_redirects=False, trust_env=False
                 )
             return self._client
 
