@@ -213,9 +213,11 @@ class QueryParser:
                 suggestions.append(f"{filter_name}:")
 
         if partial_lower.startswith("has:"):
-            prefix = partial[4:]
+            # ``partial[4:]`` and HAS_VALUES do not change across the loop, so
+            # normalize the prefix once per call instead of once per has-value.
+            prefix_lower = partial[4:].lower()
             for has_val in HAS_VALUES:
-                if has_val.startswith(prefix.lower()):
+                if has_val.startswith(prefix_lower):
                     suggestions.append(f"has:{has_val}")
 
         return suggestions
