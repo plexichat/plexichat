@@ -1,6 +1,8 @@
 from typing import Optional, List, Any
 
 import utils.logger as logger
+from src.core.security.hardening import parse_id
+
 from ..models import ThreadMember, ThreadType
 from ..exceptions import (
     ThreadNotFoundError,
@@ -162,14 +164,33 @@ class ThreadMembershipMixin(ThreadProtocol):
         return member
 
     def leave_thread(self, user_id: int, thread_id: int) -> bool:
+        # SECURITY: canonicalize every id through the strict snowflake gate
+        # before any lookup or authorization comparison. The actor id is
+        # caller-supplied and may arrive as a coercible non-int (e.g. the
+        # decimal string ``"123"`` from an event payload or a directly built
+        # core call). Under a loose ``==`` that string compared unequal to the
+        # int ``thread.owner_id``, skipping the "owner cannot leave" guard;
+        # the DELETE below still bound the string to the INTEGER column and
+        # removed the owner's own membership, orphaning the thread (owner_id
+        # pointing at a non-member nobody can manage or delete). parse_id
+        # rejects non-int-shaped tokens and yields a genuine int so the guard
+        # below can no longer be skirted by SQLite's type affinity.
+        user_id = parse_id(user_id, "user_id")
+        thread_id = parse_id(thread_id, "thread_id")
+
         thread = _get_thread_internal(self._db, thread_id, self._encrypt_thread_names)
         if not thread:
             raise ThreadNotFoundError(f"Thread {thread_id} not found")
 
+        # The owner id is authoritative (DB-sourced); canonicalize it too so a
+        # coercible encoding in the row cannot make it compare unequal to the
+        # now-canonical actor id. A malformed owner id fails closed (raises).
+        owner_id = parse_id(thread.owner_id, "thread owner id")
+
         if not self._is_member(user_id, thread_id):
             raise ThreadMemberNotFoundError("Not a member of this thread")
 
-        if user_id == thread.owner_id:
+        if user_id == owner_id:
             raise PermissionDeniedError(
                 "Thread owner cannot leave their own thread", "threads.manage"
             )
@@ -267,14 +288,25 @@ class ThreadMembershipMixin(ThreadProtocol):
         return member
 
     def remove_member(self, user_id: int, thread_id: int, member_user_id: int) -> bool:
+        # Same strict-id canonicalization as leave_thread. Here the *target*
+        # (member_user_id) is caller-supplied; a coercible string naming the
+        # owner compared unequal to the int owner id and bypassed the
+        # "cannot remove thread owner" guard, letting a moderator strip the
+        # owner and orphan the thread. Fail closed on non-int-shaped ids.
+        user_id = parse_id(user_id, "user_id")
+        thread_id = parse_id(thread_id, "thread_id")
+        member_user_id = parse_id(member_user_id, "member_user_id")
+
         thread = _get_thread_internal(self._db, thread_id, self._encrypt_thread_names)
         if not thread:
             raise ThreadNotFoundError(f"Thread {thread_id} not found")
 
+        owner_id = parse_id(thread.owner_id, "thread owner id")
+
         if not self._is_member(member_user_id, thread_id):
             raise ThreadMemberNotFoundError("User is not a member")
 
-        if member_user_id == thread.owner_id:
+        if member_user_id == owner_id:
             raise PermissionDeniedError("Cannot remove thread owner", "threads.manage")
 
         if user_id != member_user_id:
