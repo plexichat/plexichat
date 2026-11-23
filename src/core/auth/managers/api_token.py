@@ -586,6 +586,32 @@ class ApiTokenMixin(AuthManagerProtocol):
             "denied_count_total": int(summary.get("denied_count_total") or 0),
         }
 
+    @staticmethod
+    def _api_token_owner_active(row: Dict[str, Any]) -> bool:
+        """Deny a bearer whose owning account is locked/disabled/being deleted.
+
+        Verification otherwise validates only the token row, so an admin
+        lock/suspend / status-disable (``account_locked = 1``) or a deletion in
+        progress (``deletion_status`` frozen/purged) leaves the token working
+        on every worker. The disable must be enforced from an authoritative
+        layer all workers read -- clearing only a process-local verdict cache
+        cannot revoke a credential cross-worker. The owner state is joined into
+        the query the verifier already issues, so this adds no second round
+        trip on the hot path.
+
+        A token with no matching owner row keeps its historical behaviour:
+        those are system/legacy credentials minted with a ``created_by``
+        placeholder and no real account whose state could be enforced. Any
+        malformed/unknown state fails closed.
+        """
+        locked = row.get("owner_account_locked")
+        status = row.get("owner_deletion_status")
+        if locked is None and status is None:
+            return True
+        if bool(locked):
+            return False
+        return str(status or "active") in ("active", "none", "")
+
     def _introspect_api_access_token(
         self, token: str, ip_address: Optional[str]
     ) -> Dict[str, Any]:
@@ -612,7 +638,11 @@ class ApiTokenMixin(AuthManagerProtocol):
         legacy_index = self.crypto.legacy_fast_blind_index(token, "api_access_token")
 
         row = self._db.fetch_one(
-            "SELECT * FROM auth_api_access_tokens WHERE token_index = ? OR (token_index = ? AND ? != '')",
+            "SELECT t.*, u.account_locked AS owner_account_locked, "
+            "u.deletion_status AS owner_deletion_status "
+            "FROM auth_api_access_tokens t "
+            "LEFT JOIN auth_users u ON u.id = t.created_by "
+            "WHERE t.token_index = ? OR (t.token_index = ? AND ? != '')",
             (token_index, legacy_index, legacy_index),
         )
         if not row or row["revoked"]:
@@ -641,6 +671,13 @@ class ApiTokenMixin(AuthManagerProtocol):
         if not hmac.compare_digest(token, stored_token):
             return verdict
 
+        # Account-level revocation: a locked/disabled/deleted owner cannot
+        # authenticate with a token minted while the account was good. This is
+        # checked from the authoritative DB row, so a warm verdict on any
+        # worker cannot keep the credential alive after the disable.
+        if not self._api_token_owner_active(row):
+            return verdict
+
         scopes = self.list_api_access_token_scopes(int(row["id"]))
         verdict.update(
             {
@@ -667,22 +704,31 @@ class ApiTokenMixin(AuthManagerProtocol):
         peer therefore cannot evict our warm ``authentic=True`` verdict, and a
         plain cache hit would replay a dead credential for the rest of the TTL.
         Re-read the authoritative ``revoked`` flag by primary key on every hit
-        and fail closed when the row is gone, revoked, or unreadable. Rotation
-        leaves the old row revoked (no in-place secret mutation), so this single
-        check also denies a rotated-away secret with no grace window.
+        and fail closed when the row is gone, revoked, or unreadable. The owner
+        account's live state is joined into the same query: a ban/disable is an
+        account-level revocation and must deny a warm verdict on this worker
+        too, not just a token-row revoke. Rotation leaves the old row revoked
+        (no in-place secret mutation), so this single check also denies a
+        rotated-away secret with no grace window.
         """
         token_id = verdict.get("token_id")
         if not isinstance(token_id, int):
             return False
         try:
             row = self._db.fetch_one(
-                "SELECT revoked FROM auth_api_access_tokens WHERE id = ?",
+                "SELECT t.revoked, u.account_locked AS owner_account_locked, "
+                "u.deletion_status AS owner_deletion_status "
+                "FROM auth_api_access_tokens t "
+                "LEFT JOIN auth_users u ON u.id = t.created_by "
+                "WHERE t.id = ?",
                 (token_id,),
             )
         except Exception as exc:
             logger.debug(f"api token verify: authoritative recheck failed: {exc}")
             return False
         if not row or row["revoked"]:
+            return False
+        if not self._api_token_owner_active(dict(row)):
             return False
         return True
 
