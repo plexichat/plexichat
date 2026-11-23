@@ -15,6 +15,15 @@ from ..limits import (
 )
 from ..models import Rule, RuleMatch, RuleType, ViolationSeverity, coerce_severity
 
+# Characters that may touch a keyword without breaking a whole-word match.
+# Pure invariant: build it once at import instead of re-running ``set(...)``
+# on every ``_contains_whole_word`` call (once per keyword per scanned message).
+# Membership semantics are unchanged, so a non-word character still delimits
+# a match and the boundary check keeps failing closed.
+_WHOLE_WORD_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+
 
 class KeywordRule(BaseRule):
     """Rule that checks for blocked keywords."""
@@ -123,19 +132,17 @@ class KeywordRule(BaseRule):
 
     def _contains_whole_word(self, text: str, word: str) -> bool:
         """Check if text contains word as a whole word."""
-        word_chars = set(
-            "abcdefghijklmnopqrstuvwxyz" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "0123456789_"
-        )
-
         start = 0
         while True:
             pos = text.find(word, start)
             if pos == -1:
                 return False
 
-            before_ok = pos == 0 or text[pos - 1] not in word_chars
+            before_ok = pos == 0 or text[pos - 1] not in _WHOLE_WORD_CHARS
             after_pos = pos + len(word)
-            after_ok = after_pos >= len(text) or text[after_pos] not in word_chars
+            after_ok = (
+                after_pos >= len(text) or text[after_pos] not in _WHOLE_WORD_CHARS
+            )
 
             if before_ok and after_ok:
                 return True
