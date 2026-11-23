@@ -1,7 +1,7 @@
 """Role CRUD: creation, lookup, update, deletion and hierarchy moves."""
 
 import json
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 
 from src.core.base import SnowflakeID
 from src.core.security.hardening import HardeningViolation
@@ -24,6 +24,27 @@ from ...permission_utils import (
 )
 from .authz import role_edit_decision
 from .protocol import RoleHandlerProtocol
+
+
+def _is_genuine_owner(server: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` owner id from an authoritative row proves ownership.
+
+    ``assign_role`` refuses to treat a malformed ``srv_servers.owner_id`` as
+    proof of ownership (``type(fresh_owner_id) is not int`` -> fail closed). The
+    role-CRUD paths must apply the same rule: a loose ``server.owner_id ==
+    user_id`` let a malformed-but-coercible value (a float id such as ``100.0``,
+    or ``True``) compare equal to a non-owner's id and hand them owner-level
+    authority -- bypassing the rank ceiling on ``update_role``/``delete_role``/
+    ``move_role`` and the @everyone-role protection. A row that cannot attest to
+    a genuine integer owner grants nothing.
+    """
+    if server is None:
+        return False
+    owner_id = server.owner_id
+    # type() (not isinstance) also rejects bool, which is an int subclass.
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
 
 
 # One statement re-checks the per-server role cap at the instant of the insert.
@@ -114,7 +135,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Hierarchy on creation: a non-owner cannot create a role at or above
         # their own highest role, so clamp the new role below it.
         server_row = self.manager.get_server(server_id, user_id)
-        is_owner = server_row is not None and server_row.owner_id == user_id
+        is_owner = _is_genuine_owner(server_row, user_id)
         if not is_owner:
             user_roles = self.manager._get_member_role_rows(server_id, user_id)
             user_highest = get_highest_role_position(user_roles)
@@ -224,7 +245,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Check hierarchy
         user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
         server = self.manager.get_server(role.server_id, user_id)
-        is_owner = server is not None and server.owner_id == user_id
+        is_owner = _is_genuine_owner(server, user_id)
 
         # Every member holds the default (@everyone) role, so rewriting its
         # permission bits hands the capability to the whole server. The
@@ -418,7 +439,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Check hierarchy
         user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
         server = self.manager.get_server(role.server_id, user_id)
-        is_owner = server is not None and server.owner_id == user_id
+        is_owner = _is_genuine_owner(server, user_id)
 
         if not can_manage_role(user_roles, {"position": role.position}, is_owner):
             raise RoleHierarchyError(
@@ -493,7 +514,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Check hierarchy
         user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
         server = self.manager.get_server(role.server_id, user_id)
-        is_owner = server is not None and server.owner_id == user_id
+        is_owner = _is_genuine_owner(server, user_id)
 
         if not can_manage_role(user_roles, {"position": role.position}, is_owner):
             raise RoleHierarchyError("Cannot move a role at or above your highest role")
