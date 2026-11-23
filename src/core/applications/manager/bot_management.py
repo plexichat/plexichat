@@ -554,7 +554,15 @@ class BotManagementMixin(ApplicationManagerProtocol):
         app = self.get_application(application_id)
         if not app:
             raise ApplicationNotFoundError("Application not found")
-        if app.owner_id != user_id:
+        # SECURITY: only a genuine integer id from the authoritative
+        # app_applications.owner_id row may attest to ownership of this bot
+        # profile. A loose ``app.owner_id != user_id`` let a malformed-but-
+        # coercible value (a float id such as ``100.0``, or ``True``) compare
+        # equal to a non-owner's id and grant them owner-level write authority
+        # (description, links, tags, visibility). ``type()`` (not ``isinstance``)
+        # also rejects ``bool``, which is an ``int`` subclass.
+        app_owner_id = getattr(app, "owner_id", None)
+        if type(app_owner_id) is not int or app_owner_id != int(user_id):
             raise ApplicationAccessDeniedError("You do not own this application")
 
         description = validate_application_description(description)
