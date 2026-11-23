@@ -515,7 +515,17 @@ def lock_user(
     )
     if auth_module:
         auth_module.logout_all(user_id)
-    invalidate_pattern("token_verify:*")
+    # The lock is a privilege revocation, not just a session kill. Besides the
+    # cached TokenInfo (``token_verify:*``), the auth manager memoises the entire
+    # auth_users row -- account_locked AND the permission map -- under
+    # ``user_data:{uid}`` (60s) and ``user_by_username:*`` (300s). Authentication
+    # gates consult that cached User (e.g. the OAuth login account-state check),
+    # so clearing only the verdict namespace left a warm ``account_locked=False``
+    # snapshot that could mint a fresh session for a locked account. Use the
+    # single choke point so every derived view of the mutated row is dropped.
+    from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+    invalidate_privilege_caches()
     return True
 
 
@@ -525,7 +535,11 @@ def unlock_user(db: Any, user_id: int) -> bool:
         "UPDATE auth_users SET account_locked = 0, locked_until = NULL WHERE id = ?",
         (user_id,),
     )
-    invalidate_pattern("token_verify:*")
+    # Mirror the lock write: a just-unlocked account must not keep reading as
+    # locked from the long-lived user-data / username caches.
+    from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+    invalidate_privilege_caches()
     return True
 
 
