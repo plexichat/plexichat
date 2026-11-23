@@ -228,6 +228,18 @@ class TranscriptExportService(BaseService):
         file_path: Optional[str] = None
         export_id: Optional[str] = None
         now = time.time()
+        # Bound the process-local registry on the WRITE path. Records carry a
+        # ``temporary_storage_hours`` expiry, but eviction used to run only from
+        # get_export_status/get_export_file_path -- a caller that created
+        # exports and never polled them (a bulk exporter, or an attacker
+        # churning accounts) grew ``_exports`` forever: the TTL was recorded
+        # but never enforced, so stale metadata and disk-file references pinned
+        # the worker's memory for its whole lifetime. Reclaiming expired
+        # entries before each insert makes the TTL a real bound. It is safe for
+        # correctness: only expired records are dropped (a live one is still
+        # served from the on-disk record/memory), and every failure path here
+        # remains fail-closed.
+        self._cleanup_expired()
         try:
             # AUTHORIZATION FIRST: a non-participant must never consume
             # rate-limit budget nor produce any artifact on disk, even when
