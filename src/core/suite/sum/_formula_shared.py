@@ -5,6 +5,7 @@ import decimal
 import functools
 import math
 import re
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 """Bounded formula evaluator for PlexiSum.
@@ -444,11 +445,16 @@ def _scalarize(value: Any) -> Any:
     if not isinstance(value, (list, tuple)):
         return value
     cells: List[Any] = []
-    stack = list(value)
+    # A deque keeps the front-pop / front-push walk O(1) per cell.  A plain
+    # list with pop(0) / ``[0:0] = ...`` shifts every remaining cell on each
+    # step, turning a wide nested range into an O(n^2) flatten on every
+    # scalarized formula operand.  extendleft(reversed(...)) preserves the
+    # original depth-first, left-to-right cell order of the old splices.
+    stack = deque(value)
     while stack:
-        item = stack.pop(0)
+        item = stack.popleft()
         if isinstance(item, (list, tuple)):
-            stack[0:0] = list(item)
+            stack.extendleft(reversed(item))
         else:
             cells.append(item)
     for cell in cells:
@@ -481,11 +487,13 @@ def _to_number(value: Any) -> float:
         # ``_to_number`` as a list and raised a bare #VALUE!, hiding the error
         # cell a lookup or a comparison should have propagated.
         cells: List[Any] = []
-        stack = list(value)
+        # Same O(1) deque walk as _scalarize: pop(0)/[0:0] on a list shifted
+        # the whole work list per cell and made this coerce path quadratic.
+        stack = deque(value)
         while stack:
-            item = stack.pop(0)
+            item = stack.popleft()
             if isinstance(item, (list, tuple)):
-                stack[0:0] = list(item)
+                stack.extendleft(reversed(item))
             else:
                 cells.append(item)
         for cell in cells:
