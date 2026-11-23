@@ -657,6 +657,11 @@ class ScheduledEventManager:
         instances: List[ScheduledEvent] = []
         duration = (event.end_time - event.start_time) if event.end_time else 3600000
 
+        # All instances of one fan-out share a single request timestamp:
+        # created_at/updated_at are bookkeeping fields, not security state,
+        # so re-reading the clock per row only scaled syscall cost.
+        now = self._get_timestamp()
+
         for i, dt in enumerate(rule):
             if i == 0:
                 continue
@@ -667,7 +672,6 @@ class ScheduledEventManager:
             end_ms = start_ms + duration
 
             instance_id = self._generate_id()
-            now = self._get_timestamp()
 
             self._db.execute(
                 """INSERT INTO srv_scheduled_events 
