@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
-from src.core.database import cache_set, cache_delete
+from src.core.database import cache_set, cache_delete, get_valkey_client as get_client
 from src.utils.encryption import (
     encrypt_message,
     blind_index,
@@ -771,8 +771,6 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         cache_delete(f"msg:obj:{message_id}")
 
         try:
-            from src.core.database import get_valkey_client as get_client
-
             client = get_client()
             if client:
                 client.delete(f"recent_messages:{msg_row['conversation_id']}")
@@ -896,8 +894,6 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                 cache_delete(f"msg:obj:{message_id}")
 
                 try:
-                    from src.core.database import get_valkey_client as get_client
-
                     client = get_client()
                     if client:
                         client.delete(f"recent_messages:{msg_row['conversation_id']}")
