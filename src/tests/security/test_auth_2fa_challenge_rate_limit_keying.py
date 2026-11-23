@@ -149,20 +149,26 @@ async def test_bearer_token_on_2fa_challenge_does_not_resolve_a_user():
 async def test_rotating_accounts_cannot_multiply_the_2fa_challenge_budget(
     setup_ratelimit,
 ):
-    """Six challenges from one IP must hit one bucket, not two per-account ones."""
+    """Twelve challenges from one IP must hit one bucket, not two per-account ones.
+
+    The route cap is 5/min with burst 2, so a single bucket holds 7 requests:
+    12 requests (6 per account) all fit under two per-account buckets on the
+    unfixed tree, but must exceed one shared IP bucket after the fix.
+    """
     policy_cache.clear_static_policy_cache()
     tokens = {"tok-a": _token(101), "tok-b": _token(202)}
 
     results = []
-    for i in range(6):
-        token = "tok-a" if i < 3 else "tok-b"
+    for i in range(12):
+        token = "tok-a" if i < 6 else "tok-b"
         results.append(await _drive(PATH, token, tokens))
 
     statuses = [status for _user_set, status in results]
-    # Unfixed: two distinct user_ids each get a fresh bucket -> all six allowed.
-    # Fixed: one shared IP bucket -> the cap binds within these six requests.
-    assert statuses[:3] == [200, 200, 200]
-    assert 429 in statuses[3:], (
+    # Unfixed: two distinct user_ids each get a fresh 7-request bucket -> all
+    # twelve allowed. Fixed: one shared 7-request IP bucket -> 429 from the
+    # eighth request onward.
+    assert statuses[:6] == [200] * 6
+    assert 429 in statuses[6:], (
         f"rotating two account tokens from one IP yielded statuses {statuses}; "
         "the strict per-IP 2FA challenge cap was bypassed"
     )
