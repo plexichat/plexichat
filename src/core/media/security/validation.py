@@ -44,6 +44,84 @@ from src.core.media.security.settings import FileSecuritySettings
 MAX_SVG_ELEMENTS = 10_000
 
 
+# SVG allow-lists consulted on every SVG upload. They are pure invariants, so
+# build them once at import time instead of re-running ``frozenset(...)`` on
+# every ``_sanitize_svg`` call. Membership/prefix checks are unchanged, so a
+# disallowed element or unsafe URI still fails closed.
+_SVG_ALLOWED_ELEMENTS = frozenset(
+    {
+        "svg",
+        "g",
+        "defs",
+        "symbol",
+        "use",
+        "title",
+        "desc",
+        "metadata",
+        "style",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "path",
+        "text",
+        "tspan",
+        "textPath",
+        "marker",
+        "mask",
+        "clipPath",
+        "linearGradient",
+        "radialGradient",
+        "stop",
+        "pattern",
+        "image",
+        "view",
+        "switch",
+        "animate",
+        "animateTransform",
+        "animateMotion",
+        "set",
+        "mpath",
+        "feBlend",
+        "feColorMatrix",
+        "feComponentTransfer",
+        "feComposite",
+        "feConvolveMatrix",
+        "feDiffuseLighting",
+        "feDisplacementMap",
+        "feDistantLight",
+        "feFlood",
+        "feFuncA",
+        "feFuncB",
+        "feFuncG",
+        "feFuncR",
+        "feGaussianBlur",
+        "feImage",
+        "feMerge",
+        "feMergeNode",
+        "feMorphology",
+        "feOffset",
+        "fePointLight",
+        "feSpecularLighting",
+        "feSpotLight",
+        "feTile",
+        "feTurbulence",
+    }
+)
+_SVG_URI_ATTRS = frozenset({"href", "xlink:href", "src", "action", "formaction"})
+_SVG_SAFE_URI_SCHEMES = frozenset({"", "#", "http", "https"})
+_SVG_SAFE_DATA_PREFIXES = (
+    "data:image/png;",
+    "data:image/jpeg;",
+    "data:image/gif;",
+    "data:image/webp;",
+    "data:image/svg+xml;",
+)
+
+
+
 # Magic byte signatures for common file types
 MAGIC_SIGNATURES = {
     # Images
@@ -451,92 +529,14 @@ class FileValidator:
     @staticmethod
     def _sanitize_svg(file_data: bytes) -> tuple:
         """Parse + allow-list SVG ``file_data``. Returns (ok, reason)."""
-        # Allow-list of structural SVG elements. Anything outside
-        # this set is refused (script, foreignObject, iframe, etc.).
-        # Note: <style> is allowed but its content is sanitized for CSS-based XSS.
-        _ALLOWED_ELEMENTS = frozenset(
-            {
-                "svg",
-                "g",
-                "defs",
-                "symbol",
-                "use",
-                "title",
-                "desc",
-                "metadata",
-                "style",
-                "rect",
-                "circle",
-                "ellipse",
-                "line",
-                "polyline",
-                "polygon",
-                "path",
-                "text",
-                "tspan",
-                "textPath",
-                "marker",
-                "mask",
-                "clipPath",
-                "linearGradient",
-                "radialGradient",
-                "stop",
-                "pattern",
-                "image",
-                "view",
-                "switch",
-                "animate",
-                "animateTransform",
-                "animateMotion",
-                "set",
-                "mpath",
-                "feBlend",
-                "feColorMatrix",
-                "feComponentTransfer",
-                "feComposite",
-                "feConvolveMatrix",
-                "feDiffuseLighting",
-                "feDisplacementMap",
-                "feDistantLight",
-                "feFlood",
-                "feFuncA",
-                "feFuncB",
-                "feFuncG",
-                "feFuncR",
-                "feGaussianBlur",
-                "feImage",
-                "feMerge",
-                "feMergeNode",
-                "feMorphology",
-                "feOffset",
-                "fePointLight",
-                "feSpecularLighting",
-                "feSpotLight",
-                "feTile",
-                "feTurbulence",
-            }
-        )
-
-        # Attribute keys that may legitimately carry a URI on a safe
-        # element. Each one is also subject to a scheme allow-list:
-        # we never let attackers inject javascript:, vbscript:, data:
-        # text/html, file:, ftp:, gopher:, ws:, wss:, etc.
-        # Only http:, https:, and # (fragment) are allowed.
-        _URI_ATTRS = frozenset({"href", "xlink:href", "src", "action", "formaction"})
-        _SAFE_URI_SCHEMES = frozenset({"", "#", "http", "https"})
-        _SAFE_DATA_PREFIXES = (
-            "data:image/png;",
-            "data:image/jpeg;",
-            "data:image/gif;",
-            "data:image/webp;",
-            "data:image/svg+xml;",
-        )
+        # Allow-lists are module-level constants (built once at import time),
+        # not rebuilt with frozenset(...) on each SVG upload.
 
         def _check_uri(value: str) -> bool:
             v = value.strip().lower()
             if not v:
                 return True
-            for prefix in _SAFE_DATA_PREFIXES:
+            for prefix in _SVG_SAFE_DATA_PREFIXES:
                 if v.startswith(prefix):
                     return True
             # Strip and inspect the scheme; reject javascript:, vbscript:,
@@ -676,7 +676,7 @@ class FileValidator:
                     local = tag.split("}", 1)[1].lower()
                 else:
                     local = (tag or "").lower()
-                if local not in _ALLOWED_ELEMENTS:
+                if local not in _SVG_ALLOWED_ELEMENTS:
                     return (
                         False,
                         f"disallowed_element:{local!r}",
@@ -693,7 +693,7 @@ class FileValidator:
                         lower_key = lower_key.split("}", 1)[1]
                     if lower_key.startswith("on"):
                         return False, f"event_handler_attr:{lower_key!r}"
-                    if lower_key in _URI_ATTRS and isinstance(attr_val, str):
+                    if lower_key in _SVG_URI_ATTRS and isinstance(attr_val, str):
                         if not _check_uri(attr_val):
                             return (
                                 False,
@@ -720,7 +720,7 @@ class FileValidator:
                         # Normalise both ElementTree ``{ns}local`` and the
                         # ``xlink:href`` lexical form used in SVG source.
                         target = target.split("}", 1)[-1].split(":", 1)[-1]
-                        if target.startswith("on") or target in _URI_ATTRS:
+                        if target.startswith("on") or target in _SVG_URI_ATTRS:
                             return (
                                 False,
                                 f"unsafe_animation_target:{raw_target!r}",
