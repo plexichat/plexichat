@@ -75,11 +75,12 @@ def normalise_resource_id(value: object) -> Optional[int]:
 def normalise_ip_address(value: object) -> Optional[str]:
     """Return a bounded, canonical IP principal.
 
-    Non-string or empty inputs yield ``None`` (no IP bucket). Oversized
-    values collapse onto :data:`INVALID_IP_PRINCIPAL` rather than producing a
-    fresh hashed bucket, so header rotation cannot grow the keyspace. Control
-    characters are rejected outright. Parseable addresses are canonicalized so
-    every textual spelling of one host shares a single rate-limit bucket.
+    Non-string or empty inputs yield ``None`` (no IP bucket). Oversized,
+    control-character-bearing, and unparseable values all collapse onto
+    :data:`INVALID_IP_PRINCIPAL` rather than producing a caller-chosen bucket,
+    so rotating a malformed source cannot mint a fresh brute-force budget.
+    Parseable addresses are canonicalized so every textual spelling of one
+    host shares a single rate-limit bucket.
     """
     if not isinstance(value, str):
         return None
@@ -93,9 +94,12 @@ def normalise_ip_address(value: object) -> Optional[str]:
     try:
         parsed = ipaddress.ip_address(candidate)
     except ValueError:
-        # Unparseable but bounded input stays attributable and limited
-        # verbatim; none of the checks above are weakened.
-        return candidate
+        # A bounded but unparseable source must not select its own bucket:
+        # every per-IP brute-force cap (login/2FA/password-reset) is keyed
+        # through this helper, so a caller-chosen malformed string would mint
+        # a fresh budget on every guess. Re-validation failed above -- fold the
+        # non-IP into the single shared "invalid-ip" floor.
+        return INVALID_IP_PRINCIPAL
     # An IPv4 peer may surface as ::ffff:a.b.c.d from a dual-stack socket but
     # as a.b.c.d in X-Forwarded-For; fold the mapped form so both spellings
     # share one budget.
