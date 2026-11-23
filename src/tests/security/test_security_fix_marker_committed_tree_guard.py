@@ -1392,6 +1392,23 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "claim and reopens adjacent-code replay"
         ),
     ),
+    # The DELETE /@me account-deletion step-up verifies a 6-digit TOTP code just
+    # like complete_2fa / confirm_2fa / disable_2fa, so it must charge the same
+    # shared, fail-closed guessing budget. A stale staged copy of deletion.py
+    # drops the call and reopens unlimited brute force of the second factor
+    # through the deletion route (which carries no per-route @rate_limit).
+    CommittedFixMarker(
+        key="totp-stepup-deletion-guess-budget",
+        path="src/core/auth/managers/deletion.py",
+        marker="self._check_and_record_2fa_attempt(user_id)",
+        why=(
+            "deletion step-up verifies a 6-digit TOTP code with no guessing "
+            "budget of its own; the shared fail-closed limiter is the only "
+            "brute-force guard. A stale staged copy of deletion.py drops the "
+            "call and lets a session+password holder guess the second factor "
+            "without limit through DELETE /@me"
+        ),
+    ),
     # --- Stale-staged MM audit: committed fixes dropped by staged (index) copies ---
     # These three files are MM in a peer's working tree. Their staged blobs are
     # pre-fix while HEAD carries the fix; their working-tree copies re-add it.

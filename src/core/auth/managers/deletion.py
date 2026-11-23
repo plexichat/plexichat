@@ -34,6 +34,16 @@ class DeletionMixin(AuthManagerProtocol):
             if not totp_code:
                 raise TwoFactorInvalidError("2FA code required")
 
+            # This is a 6-digit TOTP step-up just like complete_2fa /
+            # confirm_2fa / disable_2fa, so it must charge the same shared,
+            # account-scoped guessing budget. Without it the deletion step-up
+            # was the only TOTP-verifying entry point with no brute-force
+            # guard at all: a caller holding a valid session and the account
+            # password could guess the second factor without limit. The
+            # limiter is fail-closed -- it raises TwoFactorInvalidError on a
+            # backend fault rather than letting verification proceed.
+            self._check_and_record_2fa_attempt(user_id)
+
             # The secret is stored by ``setup_2fa`` via
             # ``totp_module.encrypt_totp_secret`` (no AAD context); decrypt it
             # through the same helper. Passing ``context=str(user_id)`` here

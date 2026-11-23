@@ -80,6 +80,9 @@ class AuthManagerProtocol:
         ip: Optional[str],
         ua: Optional[str],
     ) -> TwoFactorChallenge: ...
+    def _check_and_record_2fa_attempt(
+        self, user_id: int, max_attempts: int = 5, window_seconds: int = 300
+    ) -> None: ...
     def register(
         self,
         username: str,
