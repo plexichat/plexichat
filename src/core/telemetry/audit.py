@@ -162,12 +162,39 @@ class AuditChain:
         )
         self.durable = bool(durable)
         self._thread_lock = threading.RLock()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._local_key_path().parent.mkdir(parents=True, exist_ok=True)
+        # A directory we create is private from the start. An existing one is
+        # left untouched: an operator may have pointed the trail at a shared
+        # directory and chmod'ing that would be destructive. ``mode`` only
+        # applies to the leaf we create, never to pre-existing parents.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._local_key_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._key_error: Optional[str] = None
         self._chain_keys, self._current_key_id = self._resolve_keys(
             chain_key, chain_key_id, chain_keys
         )
+
+    def _open_log_append(self):
+        """Open the audit log for append+read with private permissions.
+
+        ``open(path, "a")`` uses the process umask (0644 under the common 022),
+        exposing privileged-action PII -- actor ids, target ids and payload
+        details -- to every local user. Pre-create the file with an explicit
+        0600 so there is never a world-readable window, tighten a pre-existing
+        log the same way, and refuse a symlink planted at the configured path.
+        The returned handle keeps the text ``"a"`` semantics the writer relies
+        on (UTF-8, append-only).
+        """
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(self.path), flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:  # pragma: no cover - POSIX uses fchmod
+                os.chmod(self.path, 0o600)
+            return os.fdopen(fd, "a", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
 
     # ------------------------------------------------------------------
     # Chain key management
@@ -416,7 +443,7 @@ class AuditChain:
 
             # Append-only: the audit file is never opened in "w"/"r+" mode and
             # this class exposes no delete/update API.
-            with open(self.path, "a", encoding="utf-8") as handle:
+            with self._open_log_append() as handle:
                 handle.write(line + "\n")
                 handle.flush()
                 if self.durable:
