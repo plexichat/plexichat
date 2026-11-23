@@ -482,6 +482,22 @@ def lock_user(
     locked_until = (
         int(time.time() + duration_seconds) if duration_seconds is not None else None
     )
+    # An account lock/ban/suspend must retire ALL of the target's live
+    # credentials, not just sessions. OAuth grants (``app_oauth_tokens``) are
+    # long-lived bearer credentials: verify_access_token()/refresh_token()
+    # validate only the token row's hash, revoked flag and expiry and never
+    # re-check ``account_locked``. A grant minted before the lock would keep
+    # working on EVERY worker for its full lifetime unless the authoritative
+    # row is consumed -- there is no cross-worker cache to invalidate here.
+    # Consume every live grant by user_id; the ``revoked = 0`` guard keeps the
+    # write idempotent. This is the account-disable revocation trigger, distinct
+    # from the password change/reset path covered in PasswordMixin. Fail closed:
+    # run the revoke BEFORE the lock write so a failed revoke aborts the disable
+    # instead of leaving a "locked" account holding live bearer credentials.
+    db.execute(
+        "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+        (user_id,),
+    )
     db.execute(
         "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
         (locked_until, user_id),
