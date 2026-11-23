@@ -37,6 +37,13 @@ MAX_METADATA_STRING_LENGTH = 10_000
 # are bounded at 500 ids; anything deeper is simply read in more rounds.
 _COLLECTION_GRANT_LOOKUP_CHUNK = 500
 
+# Same bound for expanding the collection *tree* during listing visibility.
+# Every granted root is expanded together in one chunked BFS, so a viewer with
+# N grants costs O(depth) reads instead of N reads; the hard cap stops a
+# pathological/cyclic tree from becoming an unbounded query or a huge IN list.
+_COLLECTION_TREE_LOOKUP_CHUNK = 500
+_MAX_VISIBLE_COLLECTIONS = 10_000
+
 # DNS names are validated syntactically here; the actual resolution/fetch is the
 # link-preview/thumbnail boundary's job. Single-label names, localhost and any
 # non-global IP literal are rejected so a stored link cannot point a future
@@ -483,6 +490,43 @@ class StashManagerBase(StashManagerProtocol):
             frontier = next_frontier
         return result
 
+    def _collection_descendants_bulk(self, root_ids: List[int]) -> set:
+        """Return every collection in the subtrees rooted at ``root_ids``.
+
+        BEFORE: ``_collection_granted_item_ids`` called ``_collection_descendants``
+        once per grant, so a viewer with N collection grants issued N (or
+        N*depth) ``stash_collections`` reads to build the listing's visibility
+        clause.  AFTER: all granted roots are expanded in a single chunked BFS,
+        so the cost is one read per tree level regardless of grant count.  The
+        frontier is de-duplicated and cycle-guarded, every child id is strictly
+        parsed, and a hard cap fails closed rather than silently truncating the
+        visible set (which would make granted items vanish from the listing).
+        """
+        result: set = set()
+        frontier = [int(cid) for cid in root_ids]
+        while frontier:
+            pending = [cid for cid in dict.fromkeys(frontier) if cid not in result]
+            if not pending:
+                break
+            if len(result) + len(pending) > _MAX_VISIBLE_COLLECTIONS:
+                raise StashValidationError("Too many visible collections")
+            result.update(pending)
+            next_frontier: List[int] = []
+            for start in range(0, len(pending), _COLLECTION_TREE_LOOKUP_CHUNK):
+                chunk = pending[start : start + _COLLECTION_TREE_LOOKUP_CHUNK]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    "SELECT id FROM stash_collections "
+                    f"WHERE parent_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    child = int(row["id"])
+                    if child not in result and child not in next_frontier:
+                        next_frontier.append(child)
+            frontier = next_frontier
+        return result
+
     def _collection_granted_item_ids(self, user_id: int) -> List[int]:
         """Return item ids visible through an inherited collection grant."""
         now = int(time.time() * 1000)
@@ -494,19 +538,37 @@ class StashManagerBase(StashManagerProtocol):
         )
         if not grant_rows:
             return []
-        visible_collections: set = set()
+        # Owner scoping: only grants whose subject_id is this viewer were read
+        # by the query above.  Strict-int parsing rejects malformed/typed ids
+        # instead of laundering them into a different collection (fail closed).
+        root_ids: List[int] = []
         for row in grant_rows:
-            visible_collections.update(
-                self._collection_descendants(int(row["collection_id"]))
-            )
+            raw = row.get("collection_id")
+            if type(raw) is not int and not (
+                isinstance(raw, str) and raw.isascii() and raw.isdigit()
+            ):
+                raise StashValidationError("Malformed collection grant")
+            cid = int(raw)
+            if cid <= 0 or cid >= 1 << 64:
+                raise StashValidationError("Malformed collection grant")
+            root_ids.append(cid)
+        visible_collections = self._collection_descendants_bulk(root_ids)
         if not visible_collections:
             return []
-        placeholders = ", ".join("?" for _ in visible_collections)
-        item_rows = self._db.fetch_all(
-            f"SELECT id FROM stash_items WHERE deleted = 0 AND collection_id IN ({placeholders})",
-            tuple(visible_collections),
-        )
-        return [int(row["id"]) for row in item_rows]
+        # The IN-list is emitted in bounded chunks so a large visible tree can
+        # never exceed SQLite's bind-variable cap or drop the remainder.
+        item_ids: List[int] = []
+        ordered = sorted(visible_collections)
+        for start in range(0, len(ordered), _COLLECTION_TREE_LOOKUP_CHUNK):
+            chunk = ordered[start : start + _COLLECTION_TREE_LOOKUP_CHUNK]
+            placeholders = ", ".join("?" for _ in chunk)
+            item_rows = self._db.fetch_all(
+                "SELECT id FROM stash_items WHERE deleted = 0 "
+                f"AND collection_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            item_ids.extend(int(row["id"]) for row in item_rows)
+        return item_ids
 
     def _authorize(
         self,
