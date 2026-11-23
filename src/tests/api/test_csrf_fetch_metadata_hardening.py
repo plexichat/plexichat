@@ -1,11 +1,10 @@
 """Regression tests for CSRF handling of Sec-Fetch-Site fetch metadata.
 
-Only ``same-origin`` is an exact-origin signal a cross-origin page cannot
-forge. ``same-site`` still admits any sibling subdomain under the same
-registrable domain, and ``none`` is emitted for initiator-less navigations and
-non-fetch contexts. Treating either as implicitly trusted let a credentialed
-mutating request skip the ``X-Plexichat-Request`` marker and the Origin/Referer
-allowlist -- a real CSRF hole. These cases must keep requiring both checks.
+Fetch metadata may only DENY (``cross-site``), never GRANT trust: it is a
+client-supplied header, so even ``same-origin`` can be forged and must not
+waive the ``X-Plexichat-Request`` marker. ``same-site`` admits any sibling
+subdomain, and ``none`` is emitted for initiator-less/non-fetch contexts. All
+of these must keep requiring both the marker and the Origin/Referer allowlist.
 """
 
 import asyncio
@@ -110,9 +109,10 @@ class TestFetchMetadataCsrf:
         assert scope["state"]["auth_error"] == "CSRF validation failed"
         fake_auth.verify_token.assert_not_called()
 
-    def test_exact_same_origin_remains_trusted_without_marker(self):
-        # Documents the one value deliberately left as an unforgeable signal:
-        # an exact same-origin request cannot be produced by a cross-origin page.
+    def test_same_origin_header_alone_cannot_skip_marker(self):
+        # Fetch metadata is a client-supplied header: it may only DENY
+        # (cross-site), never GRANT trust. A forged "same-origin" value must
+        # still carry the marker, so the marker requirement is not overridable.
         scope, fake_auth = _run([(b"sec-fetch-site", b"same-origin")])
-        assert "auth_error" not in scope["state"]
-        fake_auth.verify_token.assert_called_once()
+        assert scope["state"]["auth_error"] == "CSRF validation failed"
+        fake_auth.verify_token.assert_not_called()

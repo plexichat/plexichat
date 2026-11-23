@@ -425,32 +425,36 @@ class AuthenticationMiddleware:
                 # if a CORS misconfiguration let the marker header through.
                 # Non-browser clients omit Sec-Fetch-Site entirely; for those,
                 # the marker-header requirement still applies.
-                sec_fetch_site = request.headers.get("Sec-Fetch-Site")
-                if sec_fetch_site == "cross-site":
+                # Fetch metadata is just a client-supplied HTTP header at this
+                # boundary. It may only DENY (``cross-site``); it must never
+                # GRANT trust, because any caller that can set headers (a
+                # header-injecting proxy/extension or permissive forwarder) can
+                # forge ``Sec-Fetch-Site: same-origin``. Treating that forged
+                # value as proof let a cookie-authenticated mutation skip the
+                # ``X-Plexichat-Request`` marker and the Origin/Referer gate.
+                # Duplicated values are ambiguous (``get`` returns only the
+                # first), so fail closed on those too.
+                sec_fetch_sites = request.headers.getlist("Sec-Fetch-Site")
+                if len(sec_fetch_sites) > 1:
                     csrf_ok = False
-                elif sec_fetch_site == "same-origin":
-                    # Only an EXACT same-origin request is safe to trust on the
-                    # browser-set fetch-metadata signal alone: a cross-origin
-                    # page cannot make its own request carry this value, and
-                    # the header cannot be overwritten by web content.
-                    csrf_ok = True
                 else:
-                    # ``same-site`` is NOT a CSRF boundary: any sibling
-                    # subdomain under the same registrable domain (a shared
-                    # CDN, user-content host, or sibling app) can send a
-                    # credentialed request classified as same-site. ``none``
-                    # is no stronger — it is emitted for initiator-less
-                    # navigations and non-fetch contexts that a browser
-                    # extension or a header-stripping proxy can produce.
-                    # Missing/unknown values are equally unproven. For all of
-                    # these, require BOTH the marker header AND an Origin/
-                    # Referer that matches the configured CORS allowlist —
-                    # the marker alone is a static, guessable constant, so a
-                    # CORS misconfiguration or header-injecting plugin would
-                    # otherwise complete a cross-site write.
-                    csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
-                    if csrf_ok and not self._origin_allowed(request):
+                    sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
+                    if sec_fetch_site == "cross-site":
                         csrf_ok = False
+                    else:
+                        # The marker is ALWAYS required, so it cannot be
+                        # overridden by spoofing fetch metadata. ``same-site``
+                        # is not a CSRF boundary (any sibling subdomain), and
+                        # ``none``/unknown/missing values are unproven, so
+                        # those additionally require an exact Origin/Referer
+                        # allowlist match.
+                        csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
+                        if (
+                            csrf_ok
+                            and sec_fetch_site != "same-origin"
+                            and not self._origin_allowed(request)
+                        ):
+                            csrf_ok = False
                 cookie_token = request.cookies.get("plexichat_token")
                 if cookie_token:
                     mutating = scope.get("method") in ("POST", "PUT", "PATCH", "DELETE")

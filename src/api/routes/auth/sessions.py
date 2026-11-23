@@ -36,7 +36,12 @@ from src.core.auth.gateway_revocation import close_user_gateway_connections
 
 def _cookie_csrf_allowed(request: Request) -> bool:
     """Fail-closed cookie-CSRF policy for the session-rotation endpoint."""
-    sec_fetch_site = request.headers.get("Sec-Fetch-Site")
+    # Duplicated fetch metadata is ambiguous (``get`` returns only the first
+    # value) and is a known header-smuggling vector: fail closed on it.
+    sec_fetch_sites = request.headers.getlist("Sec-Fetch-Site")
+    if len(sec_fetch_sites) > 1:
+        return False
+    sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
     if sec_fetch_site == "cross-site":
         return False
     if sec_fetch_site == "same-origin":
