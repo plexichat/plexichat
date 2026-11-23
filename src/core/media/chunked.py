@@ -210,7 +210,11 @@ class ChunkedUploadManager:
         media_config = config.get("media", {})
         temp_dir = media_config.get("temp_dir", tempfile.gettempdir())
         upload_temp = os.path.join(temp_dir, "chunked_uploads")
-        os.makedirs(upload_temp, exist_ok=True)
+        # A spool directory we create is private from the start. An existing
+        # one is left untouched -- an operator may have pointed the spool at a
+        # shared directory and chmod'ing that would be destructive. ``mode``
+        # only applies to the leaf we create, never to pre-existing parents.
+        os.makedirs(upload_temp, mode=0o700, exist_ok=True)
         return upload_temp
 
     def _confine_temp_path(self, temp_path: Optional[str]) -> str:
@@ -340,11 +344,32 @@ class ChunkedUploadManager:
         # Create temp file
         temp_path = safe_join(self._temp_dir, f"{session_id}.tmp")
 
-        # Pre-allocate file
+        # Pre-allocate file. ``open(path, "wb")`` uses the process umask
+        # (0644 under the common 022), which left every in-progress upload --
+        # private user media, documents, avatars -- world-readable in the
+        # spool directory. O_EXCL|O_NOFOLLOW with an explicit 0600 means there
+        # is never a world-readable window and a symlink planted at the spool
+        # path is refused. fchmod pins the mode even under an unusual umask.
         try:
-            with open(temp_path, "wb") as f:
-                f.seek(total_size - 1)
-                f.write(b"\0")
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(temp_path, flags, 0o600)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:  # pragma: no cover - POSIX uses fchmod
+                    os.chmod(temp_path, 0o600)
+                handle = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle:
+                handle.seek(total_size - 1)
+                handle.write(b"\0")
         except Exception as e:
             logger.error(f"Failed to create temp file: {e}")
             return None
