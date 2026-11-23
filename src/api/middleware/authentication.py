@@ -434,7 +434,13 @@ class AuthenticationMiddleware:
                 # ``X-Plexichat-Request`` marker and the Origin/Referer gate.
                 # Duplicated values are ambiguous (``get`` returns only the
                 # first), so fail closed on those too.
-                sec_fetch_sites = request.headers.getlist("Sec-Fetch-Site")
+                _hdr = request.headers
+                _getlist = getattr(_hdr, "getlist", None)
+                if _getlist is not None:
+                    sec_fetch_sites = list(_getlist("Sec-Fetch-Site"))
+                else:
+                    _single = _hdr.get("Sec-Fetch-Site")
+                    sec_fetch_sites = [_single] if _single else []
                 if len(sec_fetch_sites) > 1:
                     csrf_ok = False
                 else:

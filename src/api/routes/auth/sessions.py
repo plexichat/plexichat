@@ -38,7 +38,14 @@ def _cookie_csrf_allowed(request: Request) -> bool:
     """Fail-closed cookie-CSRF policy for the session-rotation endpoint."""
     # Duplicated fetch metadata is ambiguous (``get`` returns only the first
     # value) and is a known header-smuggling vector: fail closed on it.
-    sec_fetch_sites = request.headers.getlist("Sec-Fetch-Site")
+    # Fall back to a single lookup for plain header mappings (unit tests).
+    headers = request.headers
+    getlist = getattr(headers, "getlist", None)
+    if getlist is not None:
+        sec_fetch_sites = list(getlist("Sec-Fetch-Site"))
+    else:
+        value = headers.get("Sec-Fetch-Site")
+        sec_fetch_sites = [value] if value else []
     if len(sec_fetch_sites) > 1:
         return False
     sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
