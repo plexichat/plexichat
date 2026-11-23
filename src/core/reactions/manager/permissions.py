@@ -262,6 +262,13 @@ class ReactionPermissionsMixin(ReactionProtocol):
         msg = self._get_message(message_id)
         if not msg:
             return False
+        # A deleted server channel's conversation (or channel-id alias) is
+        # tombstoned while its per-member participant rows, server memberships
+        # and reaction rows survive. Probe the tombstone BEFORE the grant below
+        # so a stale participation/membership pair cannot authorize a reaction
+        # read from a deleted channel, including from a warm response cache.
+        if self._conversation_is_tombstoned(msg["conversation_id"]):
+            return False
         return self._is_participant(msg["conversation_id"], user_id)
 
     def get_participant_ids(self, conversation_id: SnowflakeID) -> List[SnowflakeID]:
@@ -367,6 +374,40 @@ class ReactionPermissionsMixin(ReactionProtocol):
                 )
 
         return participant_ids
+
+    def _conversation_is_tombstoned(self, conversation_id: SnowflakeID) -> bool:
+        """True when an explicit channel/conversation tombstone is present.
+
+        Deleting a server channel tombstones both its ``msg_conversations`` row
+        and its ``srv_channels`` row but deliberately leaves the per-member
+        ``msg_participants`` rows, the ``srv_members`` rows and the message /
+        reaction rows intact. The grants in :meth:`_is_participant` would
+        therefore keep authorizing the deleted channel's conversation-id alias
+        (and the channel-id alias used when no conversation link was recorded).
+
+        Only an explicit tombstone denies; a conversation with no tombstone
+        keeps its historical behaviour. A liveness probe that cannot be
+        evaluated fails closed so an unproven alias can never authorize a
+        reaction read or write.
+        """
+        try:
+            conv = self._db.fetch_one(
+                "SELECT deleted FROM msg_conversations WHERE id = ?",
+                (conversation_id,),
+            )
+            if conv is not None and bool(conv["deleted"]):
+                return True
+            channel = self._db.fetch_one(
+                "SELECT deleted FROM srv_channels "
+                "WHERE conversation_id = ? OR id = ? ORDER BY id LIMIT 1",
+                (conversation_id, conversation_id),
+            )
+            if channel is not None and bool(channel["deleted"]):
+                return True
+        except Exception:
+            # Liveness could not be established -> treat as tombstoned.
+            return True
+        return False
 
     def _is_participant(
         self, conversation_id: SnowflakeID, user_id: SnowflakeID
