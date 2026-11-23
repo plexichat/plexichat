@@ -33,6 +33,14 @@ _INVISIBLE_CATEGORIES = frozenset({"Cf", "Cc"})
 # state is involved.
 _IPV4_HOST_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 
+# Collapse a run of slashes after a URL scheme to the canonical ``//`` before
+# authority parsing. ``ExternalLinkRule._extract_host`` reaches this on every
+# token of every message automod scans, so paying ``re``'s internal cache lookup
+# for the same literal pattern on each call was pure repeated work. A compiled
+# pattern is immutable and its ``sub`` is thread-safe; pattern text, flags and
+# replacement are unchanged, so behaviour is identical.
+_SCHEME_SLASH_RUN_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*:)/+")
+
 # ``validate_config`` caps allowlists at 200 entries, but stored rule configs
 # are rebuilt into rule objects on every worker start WITHOUT revalidation.
 # Apply the same ceiling at construction so a stale or hand-edited row cannot
@@ -528,9 +536,7 @@ class ExternalLinkRule(BaseRule):
             # so the authority is parsed instead of silently dropped. Runs with
             # no slash at all (``host:8080``) are left alone -- those are the
             # bare host:port shape handled below.
-            candidate = re.sub(
-                r"^([a-zA-Z][a-zA-Z0-9+.\-]*:)/+", r"\1//", candidate, count=1
-            )
+            candidate = _SCHEME_SLASH_RUN_RE.sub(r"\1//", candidate, count=1)
 
             scheme_match = self._SCHEME_PREFIX.match(candidate)
             has_scheme = scheme_match is not None
