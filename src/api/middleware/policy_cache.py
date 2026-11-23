@@ -84,6 +84,14 @@ def _build_policy() -> StaticPolicy:
         f"{prefix}/auth/register",
         f"{prefix}/auth/verify-email",
         f"{prefix}/auth/resend-verification",
+        # Anonymous 2FA challenge (login completion): consumes only a body
+        # challenge_token + code, never a session. Without this entry
+        # AuthenticationMiddleware resolved any attached bearer token /
+        # cookie and set request.state.user, so the rate limiter keyed the
+        # strict 5/min route bucket on that account instead of the trusted IP.
+        # A caller with several throwaway accounts could rotate tokens and
+        # get a fresh bucket per account, defeating the brute-force cap.
+        f"{prefix}/auth/2fa",
         # Anonymous password-reset routes. They carry strict per-IP caps in
         # DEFAULT_ROUTE_LIMITS just like login/register/resend. Leaving them out
         # made AuthenticationMiddleware resolve a supplied bearer token / cookie
