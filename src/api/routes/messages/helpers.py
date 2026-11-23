@@ -1,5 +1,5 @@
 import json
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, cast
 
 from fastapi import HTTPException
 
@@ -12,6 +12,13 @@ from src.api.schemas.polls import PollResponse, PollOptionResponse
 from src.api.schemas.common import SnowflakeID
 from src.core.notifications.parser import USER_MENTION_PATTERN
 from src.core.polls import PollResultsVisibility
+
+# Bound once at import time. ``_message_to_response`` runs once for every hit on
+# a list/search/pins page (up to 100 per request); importing this symbol inside
+# the poll branch made a 100-hit page of poll-bearing messages pay 100 import
+# dispatches. Hoisting matches the other hot-path symbols above and keeps the
+# serialized output byte-for-byte identical.
+from src.api.routes.polls import _results_to_response
 
 
 def require_snowflake(value, field: str = "id", message: str = "Invalid ID") -> int:
@@ -173,7 +180,7 @@ def batch_poll_results(messages, viewer_user_id, polls_mod=None) -> Dict[int, An
     bulk = getattr(polls_mod, "get_results_bulk", None)
     try:
         if callable(bulk):
-            return bulk(poll_ids, viewer_user_id) or {}
+            return cast(Dict[int, Any], bulk(poll_ids, viewer_user_id)) or {}
         return {
             poll_id: polls_mod.get_results(poll_id, viewer_user_id)
             for poll_id in poll_ids
@@ -470,8 +477,6 @@ def _message_to_response(
                     )
         if results:
             try:
-                from src.api.routes.polls import _results_to_response
-
                 poll_response = _poll_to_response(results.poll)
                 if viewer_user_id is None:
                     # Fan-out broadcast (message delete / AutoMod tombstone):
