@@ -4,6 +4,7 @@ from typing import Dict, List, Optional
 
 import utils.logger as logger
 from src.core.security.hardening import HardeningViolation, parse_id
+from src.utils.encryption import decrypt_data
 from ...base import SnowflakeID
 
 from ..models import Poll, PollOption, PollResults, PollResultsVisibility
@@ -227,8 +228,6 @@ class ReadingMixin(PollManagerBase):
         # Decrypt question if encryption is enabled and encrypted data exists
         question = row["question"]
         if self._encrypt_polls and row.get("question_encrypted"):
-            from src.utils.encryption import decrypt_data
-
             try:
                 question = decrypt_data(row["question_encrypted"])
             except Exception as e:
@@ -248,8 +247,6 @@ class ReadingMixin(PollManagerBase):
             # Decrypt option text if encryption is enabled and encrypted data exists
             option_text = opt["text"]
             if self._encrypt_polls and opt.get("text_encrypted"):
-                from src.utils.encryption import decrypt_data
-
                 try:
                     option_text = decrypt_data(opt["text_encrypted"])
                 except Exception as e:
