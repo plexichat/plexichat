@@ -218,6 +218,7 @@ class TOTPReplayCache:
         code: str,
         purpose: Optional[str] = None,
         acting_user_id: Optional[Union[int, str]] = None,
+        ttl_seconds: Optional[int] = None,
     ) -> bool:
         """
         Check if code was already used and mark it as used.
@@ -232,20 +233,28 @@ class TOTPReplayCache:
             code: The TOTP code
             purpose: Optional logical scope (e.g. "login", "set_2fa", "withdraw")
             acting_user_id: Optional ID of the principal presenting the code
+            ttl_seconds: Optional minimum lifetime for this claim. The cache's
+                own TTL is a floor; a larger value may be supplied by callers
+                whose validity window is longer than the cache default (see
+                ``verify_totp_code``). Never shortens a claim.
         """
+        # Fail closed: an explicit TTL is a *minimum* lifetime, not a way to
+        # shrink a claim below the cache's configured floor.
+        ttl = self._ttl if ttl_seconds is None else max(self._ttl, int(ttl_seconds))
+
         purpose_part = f":p:{purpose or 'default'}"
         actor_part = f":a:{acting_user_id if acting_user_id is not None else user_id}"
         key = f"{user_id}:{code}{purpose_part}{actor_part}"
         now = int(time.time())
 
         # Prefer the shared cache so replay protection holds across workers.
-        shared = self._shared_cache_claim(key, self._ttl)
+        shared = self._shared_cache_claim(key, ttl)
         if shared is not None:
             return shared
 
         # No shared cache backend: fall back to the shared database so the
         # claim is still cross-worker on deployments without Valkey.
-        db_claim = self._db_cache_claim(key, self._ttl)
+        db_claim = self._db_cache_claim(key, ttl)
         if db_claim is not None:
             return db_claim
 
@@ -255,7 +264,7 @@ class TOTPReplayCache:
             if key in self._used_codes:
                 return False  # Replay detected
 
-            self._used_codes[key] = now + self._ttl
+            self._used_codes[key] = now + ttl
             return True
 
 
@@ -401,6 +410,7 @@ def _claim_totp_window(
     acting_user_id: Optional[Union[int, str]],
     interval: int,
     window: int,
+    ttl_seconds: Optional[int] = None,
 ) -> bool:
     """Atomically claim *every* code that is valid at this instant.
 
@@ -425,6 +435,7 @@ def _claim_totp_window(
             f"#win:{marker_step}",
             purpose=purpose,
             acting_user_id=acting_user_id,
+            ttl_seconds=ttl_seconds,
         ):
             return False
     return True
@@ -467,10 +478,23 @@ def verify_totp_code(
 
     totp_config = get_totp_config()
 
+    try:
+        interval = int(totp_config.get("interval", 30))
+    except (TypeError, ValueError):
+        interval = 30
+    interval = max(1, interval)
+
+    # SECURITY: a code is cryptographically valid for ``2*window+1`` steps,
+    # i.e. ``(2*window+1) * interval`` seconds. The replay claim must live at
+    # least that long, otherwise raising ``interval`` above the cache's 30s
+    # default leaves the code valid after its claim expired and lets the same
+    # code be replayed inside its validity window. Fail closed by rounding up.
+    claim_ttl = max(1, 2 * int(window) + 1) * interval
+
     totp = pyotp.TOTP(
         secret,
         digits=totp_config.get("digits", 6),
-        interval=totp_config.get("interval", 30),
+        interval=interval,
     )
 
     # First verify the code is cryptographically valid
@@ -480,7 +504,11 @@ def verify_totp_code(
     # Then check for replay attack (if user_id provided)
     if user_id is not None:
         if not _replay_cache.check_and_mark(
-            user_id, code, purpose=purpose, acting_user_id=acting_user_id
+            user_id,
+            code,
+            purpose=purpose,
+            acting_user_id=acting_user_id,
+            ttl_seconds=claim_ttl,
         ):
             return False  # Replay detected
         # The code is single-use, but valid_window admits 2*window+1 adjacent
@@ -491,8 +519,9 @@ def verify_totp_code(
             user_id,
             purpose,
             acting_user_id,
-            totp_config.get("interval", 30),
+            interval,
             window,
+            ttl_seconds=claim_ttl,
         ):
             return False
 
