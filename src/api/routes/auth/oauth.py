@@ -33,6 +33,11 @@ from src.core.auth.oauth import (
 )
 
 try:
+    import jwt as _jwt  # PyJWT -- pinned ID-token signature verification
+except ImportError:  # pragma: no cover -- security control fails closed without it
+    _jwt = None
+
+try:
     import utils.config as config_util
 except ImportError:
     config_util = None
@@ -209,6 +214,21 @@ ID_TOKEN_MAX_LIFETIME_SECONDS = 86_400
 # Asymmetric algorithms only. ``none`` and symmetric algorithms (HS*) are the
 # classic alg-confusion primitives and are never accepted.
 ID_TOKEN_ALLOWED_ALGS = frozenset({"RS256", "ES256", "PS256"})
+# Pinned signing-key sources for the OIDC providers that issue ID tokens. The
+# untrusted ``kid`` from a token is only a *selector* for a key in the JWKS
+# fetched from one of these hardcoded, HTTPS-only endpoints. It is never used
+# to build a URL, open a file, or supply key material, so a crafted header
+# cannot trigger arbitrary file/URL fetches or key injection. A provider with
+# no pinned source (e.g. plain OAuth GitHub) cannot verify an ID token and is
+# therefore refused one -- fail closed.
+OIDC_JWKS_URLS = {
+    "google": "https://www.googleapis.com/oauth2/v3/certs",
+    "microsoft": "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+    "gitlab": "https://gitlab.com/oauth/discovery/keys",
+}
+# Headers that can redirect key resolution to attacker-controlled material.
+# None of the pinned providers use them; reject instead of silently ignoring.
+_UNSAFE_ID_TOKEN_HEADERS = frozenset({"jku", "jwk", "x5u", "x5c"})
 OIDC_EXPECTED_ISSUERS = {
     "google": ("https://accounts.google.com", "accounts.google.com"),
     "gitlab": ("https://gitlab.com",),
@@ -264,6 +284,73 @@ def _decode_id_token(id_token: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         )
 
 
+def _verify_id_token_signature(
+    id_token: str, provider: str, header: Dict[str, Any]
+) -> None:
+    """Verify an OIDC ID token's signature against its pinned JWKS endpoint.
+
+    This is the trust boundary for the token's authorization claims: issuer,
+    audience, subject and time are not trusted until this returns. (The OAuth
+    nonce is a challenge compared against server-held state, never an
+    authorization claim.) Fail closed on *every* failure -- missing pin,
+    missing PyJWT, JWKS/network error, unknown or absent ``kid``, disallowed
+    algorithm, or a bad signature. ``kid`` is a key selector for the pinned
+    JWKS only; it is never treated as a URL/path or as key material itself.
+    Verification uses constant-time crypto primitives (via PyJWT), and claim
+    semantics are checked by :func:`_validate_id_token_claims` only after this
+    gate succeeds.
+    """
+    refusal = HTTPException(
+        status_code=401,
+        detail={"error": {"code": 401, "message": "Invalid id_token signature"}},
+    )
+    if (
+        not isinstance(id_token, str)
+        or not id_token
+        or len(id_token) > MAX_ID_TOKEN_LENGTH
+    ):
+        raise refusal
+    if any(name in header for name in _UNSAFE_ID_TOKEN_HEADERS):
+        logger.warning(f"Rejected id_token with key-injection header for {provider}")
+        raise refusal
+
+    jwks_url = OIDC_JWKS_URLS.get(provider)
+    if not jwks_url or _jwt is None:
+        # No pinned key source (or no verifier library) => cannot authenticate.
+        raise refusal
+
+    try:
+        require_https_url(jwks_url, "OIDC JWKS URL")
+        signing_key = _jwt.PyJWKClient(jwks_url).get_signing_key_from_jwt(id_token)
+        # Verify the SIGNATURE ONLY. Claim checks (iss/aud/exp/sub/...) and the
+        # nonce binding run in _validate_id_token_claims / the callback AFTER
+        # this gate, so disable them here to avoid duplicate/contradictory
+        # verdicts. ``verify_signature`` stays enabled -- it is the point.
+        _jwt.decode(
+            id_token,
+            signing_key.key,
+            algorithms=list(ID_TOKEN_ALLOWED_ALGS),
+            options={
+                "verify_signature": True,
+                "verify_exp": False,
+                "verify_nbf": False,
+                "verify_iat": False,
+                "verify_aud": False,
+                "verify_iss": False,
+                "verify_sub": False,
+                "verify_jti": False,
+                "require": [],
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning(
+            f"Rejected id_token whose signature could not be verified for {provider}"
+        )
+        raise refusal
+
+
 def _claim_int(
     claims: Dict[str, Any], name: str, *, required: bool = True
 ) -> Optional[int]:
@@ -303,12 +390,18 @@ def _validate_id_token_claims(
     claims: Dict[str, Any],
     provider: str,
     client_id: str,
+    id_token: str,
 ) -> None:
-    """Reject algorithm confusion and unbound/malformed ID token claims.
+    """Verify the signature, then reject unsafe/unbound ID token claims.
 
     Error messages deliberately avoid the word "nonce": the nonce binding gate
     runs first so callers can distinguish a nonce failure from a claim failure.
     """
+    # SIGNATURE FIRST: none of the claim checks below is reached, and therefore
+    # none of this data is trusted, until the token verifies against the
+    # provider's pinned JWKS. Fail-closed lives in _verify_id_token_signature.
+    _verify_id_token_signature(id_token, provider, header)
+
     alg = header.get("alg")
     if alg not in ID_TOKEN_ALLOWED_ALGS:
         logger.warning(f"Rejected id_token with algorithm {alg!r} for {provider}")
@@ -931,11 +1024,12 @@ async def oauth_callback(
 
         # Bound every remaining claim AFTER the nonce gate. This ordering lets
         # nonce-bound tests and callers distinguish a nonce failure from a
-        # malformed/unsafe token, while still rejecting alg confusion, wrong
-        # audience/issuer and unbounded or expired time claims before login.
+        # malformed/unsafe token, while still verifying the pinned signature
+        # and rejecting alg confusion, wrong audience/issuer and unbounded or
+        # expired time claims before login.
         if id_token:
             header, claims = _decode_id_token(id_token)
-            _validate_id_token_claims(header, claims, provider, client_id)
+            _validate_id_token_claims(header, claims, provider, client_id, id_token)
 
         user_info_headers = {"Authorization": f"Bearer {access_token}"}
         try:

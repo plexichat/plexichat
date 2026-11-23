@@ -12,14 +12,23 @@ unbound audience/expiry must never drive a login.
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import jwt as _jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 
-from src.api.routes.auth.oauth import _decode_id_token, _validate_id_token_claims
+from src.api.routes.auth.oauth import (
+    ID_TOKEN_ALLOWED_ALGS,
+    _decode_id_token,
+    _validate_id_token_claims,
+)
 from src.core.applications.exceptions import (
     InvalidGrantError,
     InvalidPKCEError,
@@ -222,6 +231,181 @@ class TestScopeEscalation:
             flow.create_authorization_code(app.id, test_user.id, REDIRECT, ["email"])
 
 
+# ---------------------------------------------------------------------------
+# ID token signature verification. These helpers mint REAL RS256 signatures so
+# the pinned-JWKS verifier is exercised end to end -- a token with a bogus
+# third segment must never drive a login just because its claims look valid.
+# ---------------------------------------------------------------------------
+_TEST_RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_TEST_KID = "pinned-test-key"
+
+
+def _signed_id_token(key, claims, *, kid=_TEST_KID, extra_header=None):
+    headers = {"kid": kid}
+    if extra_header:
+        headers.update(extra_header)
+    return _jwt.encode(claims, key, algorithm="RS256", headers=headers)
+
+
+@contextlib.contextmanager
+def _pinned_jwks(key, *, kid=_TEST_KID):
+    """Serve a pinned JWKS whose only key is ``key`` (keyed by ``kid``)."""
+
+    class _SigningKey:
+        def __init__(self, k):
+            self.key = k.public_key()
+
+    class _Client:
+        def __init__(self, url):
+            assert isinstance(url, str) and url.startswith("https://")
+            self.url = url
+
+        def get_signing_key_from_jwt(self, token):
+            presented = _jwt.get_unverified_header(token).get("kid")
+            if presented != kid:
+                raise _jwt.PyJWKClientError("unknown kid")
+            return _SigningKey(key)
+
+    with patch.object(_jwt, "PyJWKClient", _Client):
+        yield
+
+
+def _valid_claims(**overrides):
+    now = int(time.time())
+    claims = {
+        "iss": "https://accounts.google.com",
+        "aud": "client-id",
+        "sub": "user-123",
+        "iat": now,
+        "exp": now + 600,
+    }
+    claims.update(overrides)
+    return claims
+
+
+class TestIdTokenSignatureVerification:
+    """An ID token's claims are only trustworthy after its signature checks out.
+
+    These are regression tests for the signature-exclusion gap: the previous
+    claim gate decoded the header/payload but ignored the third JWT segment,
+    so a forged token with valid-looking claims authenticated freely.
+    """
+
+    @pytest.mark.asyncio
+    async def test_callback_rejects_forged_id_token_signature(self):
+        """End-to-end: an attacker-signed ID token must not reach user linking."""
+        from src.api.routes.auth import oauth as oauth_mod
+        from src.api.routes.auth.oauth import oauth_callback
+        from src.api.schemas.auth import OAuthCallbackRequest
+
+        nonce = "expected-nonce"
+        attacker_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        forged = _signed_id_token(attacker_key, _valid_claims(nonce=nonce))
+
+        token_response = MagicMock()
+        token_response.raise_for_status = lambda: None
+        token_response.json = lambda: {"access_token": "tok", "id_token": forged}
+        client = MagicMock()
+        client.post = AsyncMock(return_value=token_response)
+        client.get = AsyncMock(side_effect=AssertionError("must not fetch userinfo"))
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=client)
+        context.__aexit__ = AsyncMock(return_value=None)
+
+        state = SimpleNamespace(
+            nonce=hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+            nonce_value=None,
+            cookie_issued=False,
+            pkce_challenge=None,
+        )
+        request = SimpleNamespace(cookies={}, client=("1.2.3.4", 1))
+        patches = (
+            patch.object(oauth_mod.httpx, "AsyncClient", return_value=context),
+            patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()),
+            patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=True),
+            patch.object(
+                oauth_mod, "verify_oauth_state", return_value=(True, state, None)
+            ),
+            patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"),
+            patch.object(
+                oauth_mod.config_util,
+                "get",
+                return_value={
+                    "google": {"client_id": "client-id", "client_secret": "s"}
+                },
+            ),
+        )
+        with _pinned_jwks(_TEST_RSA_KEY):
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                with pytest.raises(HTTPException) as exc:
+                    await oauth_callback(
+                        request,
+                        MagicMock(),
+                        "google",
+                        OAuthCallbackRequest(
+                            state="s", code="c", redirect_uri="http://x/cb"
+                        ),
+                    )
+        assert exc.value.status_code == 401
+        assert "signature" in str(exc.value.detail).lower()
+
+    def test_forged_signature_rejected_before_claims(self):
+        attacker_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        token = _signed_id_token(attacker_key, _valid_claims())
+        header, claims = _decode_id_token(token)
+        with _pinned_jwks(_TEST_RSA_KEY):
+            with pytest.raises(HTTPException) as exc:
+                _validate_id_token_claims(
+                    header, claims, "google", "client-id", id_token=token
+                )
+        assert "signature" in str(exc.value.detail).lower()
+
+    def test_valid_signature_accepted(self):
+        token = _signed_id_token(_TEST_RSA_KEY, _valid_claims())
+        header, claims = _decode_id_token(token)
+        with _pinned_jwks(_TEST_RSA_KEY):
+            _validate_id_token_claims(
+                header, claims, "google", "client-id", id_token=token
+            )
+
+    def test_unknown_kid_fails_closed(self):
+        token = _signed_id_token(_TEST_RSA_KEY, _valid_claims(), kid="attacker-kid")
+        header, claims = _decode_id_token(token)
+        with _pinned_jwks(_TEST_RSA_KEY):
+            with pytest.raises(HTTPException):
+                _validate_id_token_claims(
+                    header, claims, "google", "client-id", id_token=token
+                )
+
+    def test_key_injection_header_fails_closed(self):
+        token = _signed_id_token(
+            _TEST_RSA_KEY,
+            _valid_claims(),
+            extra_header={"jku": "https://attacker.example/keys"},
+        )
+        header, claims = _decode_id_token(token)
+        with _pinned_jwks(_TEST_RSA_KEY):
+            with pytest.raises(HTTPException):
+                _validate_id_token_claims(
+                    header, claims, "google", "client-id", id_token=token
+                )
+
+    def test_no_pinned_key_source_fails_closed(self):
+        token = _signed_id_token(_TEST_RSA_KEY, _valid_claims())
+        header, claims = _decode_id_token(token)
+        with _pinned_jwks(_TEST_RSA_KEY):
+            with pytest.raises(HTTPException):
+                _validate_id_token_claims(
+                    header, claims, "github", "client-id", id_token=token
+                )
+
+    def test_alg_allowlist_excludes_none_and_symmetric(self):
+        assert "none" not in ID_TOKEN_ALLOWED_ALGS
+        assert not any(alg.startswith("HS") for alg in ID_TOKEN_ALLOWED_ALGS)
+
+
 class TestIdTokenConfusion:
     @staticmethod
     def _jwt(header, claims):
@@ -244,7 +428,10 @@ class TestIdTokenConfusion:
 
     def _validate(self, jwt):
         header, claims = _decode_id_token(jwt)
-        _validate_id_token_claims(header, claims, "google", "client-id")
+        with _pinned_jwks(_TEST_RSA_KEY):
+            _validate_id_token_claims(
+                header, claims, "google", "client-id", id_token=jwt
+            )
 
     @pytest.mark.parametrize("alg", ["none", "HS256", None])
     def test_algorithm_confusion_rejected(self, alg):
@@ -264,7 +451,7 @@ class TestIdTokenConfusion:
     )
     def test_unbound_or_expired_claims_rejected(self, overrides):
         with pytest.raises(HTTPException):
-            self._validate(self._jwt({"alg": "RS256"}, self._claims(**overrides)))
+            self._validate(_signed_id_token(_TEST_RSA_KEY, self._claims(**overrides)))
 
     def test_well_formed_asymmetric_token_accepted(self):
-        self._validate(self._jwt({"alg": "RS256", "typ": "JWT"}, self._claims()))
+        self._validate(_signed_id_token(_TEST_RSA_KEY, self._claims()))
