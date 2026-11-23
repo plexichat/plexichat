@@ -28,6 +28,8 @@ from typing import Optional, Dict, Any, Tuple
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
 
+from ..tokens import is_expired
+
 
 # Default configuration values
 DEFAULT_STATE_TTL_SECONDS = 600  # 10 minutes
@@ -494,8 +496,13 @@ class OAuthStateManager:
             logger.warning(f"OAuth state replay attempt detected for state {row['id']}")
             return False, None, "State token already used"
 
-        # Check expiration
-        if row["expires_at"] < now:
+        # Check expiration through the bounded, fail-closed helper (same gate as
+        # verify_email/reset_password and the passkey/API-token paths). A raw
+        # ``<`` here treats a corrupt, units-mismatched, non-numeric or
+        # out-of-range (post-year-2100) expiry as "not yet expired", keeping a
+        # 10-minute login CSRF state live indefinitely (or raising a 500 on a
+        # non-numeric value). ``is_expired`` denies all of those cases.
+        if is_expired(row["expires_at"], now):
             logger.warning(f"OAuth state expired for state {row['id']}")
             return False, None, "State token expired"
 
