@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Dict
 
 from src.core.base import SnowflakeID
 from src.core.events.types import EventType
@@ -8,6 +8,12 @@ from .helpers import row_to_notification
 
 
 from .protocol import NotificationProtocol
+
+
+# Bound the IN clause of the bulk "mark these channels read" UPDATE. A bulk
+# ACK can acknowledge hundreds of channels in one request; one bind variable
+# per channel would cross SQLite's / PostgreSQL's parameter ceiling.
+_BULK_MARK_READ_CHUNK_SIZE = 200
 
 
 class FeedMixin(NotificationProtocol):
@@ -190,6 +196,76 @@ class FeedMixin(NotificationProtocol):
         )
 
         return count
+
+    def mark_channels_read(self, user_id: SnowflakeID, channel_ids) -> int:
+        """Mark every still-unread notification for a set of channels as read.
+
+        Bounded bulk replacement for the per-channel ``mark_channel_read`` loop
+        in the bulk-ACK route. The old loop issued a grouped SELECT, a scoped
+        UPDATE and a counter-decrement pass *per channel*, so a bulk ACK over N
+        channels cost O(N) database round trips just to flip notification rows.
+
+        One grouped read and one scoped UPDATE per chunk feed both the return
+        count and the batched counter decrement, making the query cost
+        independent of the number of channels.
+
+        Invariants mirror ``mark_channel_read``:
+
+        * owner scoping - ``user_id`` is in every read and write predicate;
+        * fail closed - only rows that are still ``read = 0`` transition, and
+          the scoped UPDATE guarantees a foreign/concurrently-reassigned row
+          is never flipped;
+        * strict int - only plain integers are accepted as channel ids (bools
+          are rejected even though Python treats them as ints).
+        """
+        channels = []
+        seen = set()
+        for channel_id in channel_ids:
+            if isinstance(channel_id, bool) or not isinstance(channel_id, int):
+                raise ValueError("channel id must be an integer")
+            if channel_id in seen:
+                continue
+            seen.add(channel_id)
+            channels.append(channel_id)
+        if not channels:
+            return 0
+
+        conversation_amounts: Dict[SnowflakeID, tuple] = {}
+        total = 0
+        for start in range(0, len(channels), _BULK_MARK_READ_CHUNK_SIZE):
+            chunk = channels[start : start + _BULK_MARK_READ_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            params = (user_id, *chunk)
+            conv_rows = self._db.fetch_all(
+                "SELECT conversation_id, COUNT(*) as total FROM notif_notifications "
+                f"WHERE user_id = ? AND channel_id IN ({placeholders}) AND read = 0 "
+                "GROUP BY conversation_id",
+                params,
+            )
+            for row in conv_rows:
+                conv_id = row["conversation_id"]
+                amount = row["total"]
+                total += amount
+                prev_mention, prev_unread = conversation_amounts.get(conv_id, (0, 0))
+                conversation_amounts[conv_id] = (
+                    prev_mention + amount,
+                    prev_unread + amount,
+                )
+            self._db.execute(
+                "UPDATE notif_notifications SET read = 1 "
+                f"WHERE user_id = ? AND channel_id IN ({placeholders}) AND read = 0",
+                params,
+            )
+
+        # Clamp-decrement both counters for every affected conversation in one
+        # bounded, owner-scoped pass (see mark_channel_read).
+        self._decrement_unread_conversation_counts(user_id, conversation_amounts)
+
+        self._dispatch_notification_event(
+            user_id, EventType.NOTIFICATION_UPDATE, {"all_read": True}
+        )
+
+        return total
 
     def mark_channel_read(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> int:
         # Capture per-conversation counts before marking as read. This grouped

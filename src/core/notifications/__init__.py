@@ -74,6 +74,7 @@ __all__ = [
     "get_notifications",
     "mark_notification_read",
     "mark_all_read",
+    "mark_channels_read",
     "mark_channel_read",
     "mark_server_read",
     "mark_thread_read",
@@ -211,6 +212,11 @@ def mark_notification_read(user_id: int, notification_id: int) -> bool:
 def mark_all_read(user_id: int) -> int:
     """Mark all notifications as read for a user."""
     return _get_manager().mark_all_read(user_id)
+
+
+def mark_channels_read(user_id: int, channel_ids) -> int:
+    """Mark all unread notifications for several channels as read (bounded)."""
+    return _get_manager().mark_channels_read(user_id, channel_ids)
 
 
 def mark_channel_read(user_id: int, channel_id: int) -> int:

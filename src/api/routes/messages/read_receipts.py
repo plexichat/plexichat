@@ -722,23 +722,25 @@ async def acknowledge_messages_bulk(
             logger.error(f"Bulk ACK: batched mark_read failed: {e}", exc_info=True)
             raise
 
+        # Clear notifications for every channel that was actually marked in a
+        # single owner-scoped bulk UPDATE. The old loop called
+        # mark_channel_read once per channel, paying a grouped SELECT + UPDATE
+        # + counter-decrement pass per channel (O(N) queries). The broadcast
+        # below stays per channel because each ack targets a different room.
+        marked_channels = [cid for cid in parsed_ids if marked_by_channel.get(cid)]
+        try:
+            notif_mod = api.get_notifications()
+            if notif_mod and marked_channels:
+                notif_mod.mark_channels_read(current_user.user_id, marked_channels)
+        except Exception as ne:
+            logger.debug(f"Bulk ACK: failed to mark notifications read: {ne}")
+
         for cid, mid in parsed_ids.items():
             if not marked_by_channel.get(cid):
                 continue
             try:
-                # Mirror the single-channel ack: clear the channel's
-                # notifications and broadcast MESSAGE_ACK so other
-                # participants see live read checkmarks (B4).
-                notif_mod = api.get_notifications()
-                if notif_mod:
-                    try:
-                        notif_mod.mark_channel_read(current_user.user_id, cid)
-                    except Exception as ne:
-                        logger.debug(
-                            f"Bulk ACK: failed to mark notifications read for "
-                            f"channel {cid}: {ne}"
-                        )
-
+                # Broadcast MESSAGE_ACK so other participants see live read
+                # checkmarks (B4).
                 asyncio.create_task(
                     _dispatch_message_ack_broadcast(
                         channel_id=cid,
