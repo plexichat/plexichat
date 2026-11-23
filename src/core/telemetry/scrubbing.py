@@ -76,7 +76,11 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # notation (``config[password]``, ``a[b][api_key]``) put closing brackets
 # between the credential word and ``=``; consume those into group 1 too so the
 # redacted line keeps its key spelling. The bracket run is bounded and greedy
-# with no nested quantifier, so the scan stays linear-time.
+# with no nested quantifier, so the scan stays linear-time. Free-text diagnostics
+# also render mappings with an arrow (``token -> SECRET``) instead of ``=``/``:``;
+# accept ``->`` as a separator alternative so those credentials are redacted too.
+# This is a one-token alternation with no nested quantifier, so the scan stays
+# linear-time.
 _INLINE_SECRET_RE = re.compile(
     r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
     r"(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"
@@ -84,7 +88,7 @@ _INLINE_SECRET_RE = re.compile(
     r"credential|private[_-]?key|passphrase|client[_-]?secret|"
     r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
     r"encryption[_-]?key|signing[_-]?key)\b[\]]*)"
-    r"[\"']?\s*[:=]\s*(?!\[REDACTED\])"
+    r"[\"']?\s*(?:->|[:=])\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,
 )
