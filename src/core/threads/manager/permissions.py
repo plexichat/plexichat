@@ -151,7 +151,16 @@ class ThreadPermissionMixin(ThreadProtocol):
         if not self._can_view_thread_row(user_id, thread):
             return False
 
-        if thread.owner_id == user_id:
+        # SECURITY: only a genuine ``int`` owner id from the authoritative
+        # ``thread_threads`` row may prove ownership. A malformed-but-coercible
+        # value (a float such as ``1.0``, or ``True``) compares equal to a
+        # non-owner's integer id under a loose ``==``, which handed that caller
+        # full thread-management authority (archive/lock/rename/delete and
+        # membership changes). type() (not isinstance) also rejects bool. Fail
+        # closed: an owner row that cannot attest to a genuine integer id
+        # grants nothing.
+        owner_id = thread.owner_id
+        if type(owner_id) is int and owner_id == int(user_id):
             return True
 
         if self._servers:
