@@ -214,9 +214,14 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                     content=svg_content,
                     media_type="image/svg+xml",
                     headers={
-                        "Cache-Control": "public, max-age=3600",
+                        # Fail closed: avatar bytes are user-controlled and may
+                        # carry credential material (recovery codes, one-time
+                        # links, invite codes embedded in the image). Never let
+                        # a shared cache store them, and never grant wildcard
+                        # cross-origin reads. The response-policy middleware
+                        # applies the configured CORS allowlist instead.
+                        "Cache-Control": "no-store",
                         "ETag": f'"{svg_etag}"',
-                        "Access-Control-Allow-Origin": "*",
                         "Cross-Origin-Resource-Policy": "cross-origin",
                         "X-Content-Type-Options": "nosniff",
                         "Content-Disposition": content_disposition(
@@ -245,11 +250,11 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
             content=avatar_data,
             media_type=content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                # Fail closed: see the default-avatar branch above. User-uploaded
+                # image bytes must never be shared-cached or CORS-wildcarded.
+                "Cache-Control": "no-store",
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(avatar_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
@@ -601,9 +606,12 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                         content=svg_content,
                         media_type="image/svg+xml",
                         headers={
-                            "Cache-Control": "public, max-age=3600",
+                            # Fail closed: icon bytes are user-controlled and may
+                            # carry credential material. No shared cache, no
+                            # wildcard CORS; the response-policy middleware owns
+                            # the configured CORS allowlist.
+                            "Cache-Control": "no-store",
                             "ETag": f'"{svg_etag}"',
-                            "Access-Control-Allow-Origin": "*",
                             "Cross-Origin-Resource-Policy": "cross-origin",
                             "X-Content-Type-Options": "nosniff",
                             "Content-Disposition": content_disposition(
@@ -637,11 +645,11 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
             content=icon_data,
             media_type=content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                # Fail closed: see the default-icon branch above. Server icons
+                # must never be shared-cached or CORS-wildcarded.
+                "Cache-Control": "no-store",
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(icon_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
