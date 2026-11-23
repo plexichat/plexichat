@@ -37,6 +37,17 @@ _ADMIN_OTP_PUBLIC_ERROR = "Invalid OTP code"
 _ADMIN_OTP_DISABLE_PUBLIC_ERROR = "Invalid OTP or password"
 _ADMIN_OTP_THROTTLE_ERROR = "Too many OTP attempts; try again later"
 
+# The login core likewise returns account-state-specific strings ("Invalid
+# credentials" for a missing admin or bad password, "Insecure password hash on
+# file; contact operator" for a legacy credential, and two different throttle
+# messages for the per-IP vs account-scoped lockouts). An unauthenticated caller
+# could enumerate admin usernames and learn their state from the response text.
+# The public user-login route already answers every such failure uniformly; do
+# the same here. The detailed reason stays in the internal audit log and in the
+# core regression tests.
+_ADMIN_LOGIN_PUBLIC_ERROR = "Invalid credentials"
+_ADMIN_LOGIN_THROTTLE_ERROR = "Too many login attempts; try again later"
+
 
 def _otp_failure(error: str | None) -> HTTPException:
     """Public, uniform HTTP failure for every admin OTP verification error."""
@@ -95,10 +106,26 @@ async def admin_login(request: Request, login_data: AdminLoginRequest):
             logger.warning("Failed to record admin login audit", exc_info=True)
 
         if not result.success:
-            status_code = 429 if result.rate_limited else 401
+            # Log the detailed core reason for operators, but never let it reach
+            # the caller: the failure's text/status must not reveal whether the
+            # username exists, is locked out, or carries a legacy credential.
+            logger.warning(
+                "Admin login rejected for %r: %s",
+                logger.mask_string(login_data.username),
+                result.error,
+            )
+            if result.rate_limited:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": {"code": 429, "message": _ADMIN_LOGIN_THROTTLE_ERROR}
+                    },
+                )
             raise HTTPException(
-                status_code=status_code,
-                detail={"error": {"code": status_code, "message": result.error}},
+                status_code=401,
+                detail={
+                    "error": {"code": 401, "message": _ADMIN_LOGIN_PUBLIC_ERROR}
+                },
             )
         if result.token:
             response = AdminLoginResponse(status="success", token=result.token)
