@@ -26,6 +26,15 @@ _MIGRATION_VERSION_RE = re.compile(r"[0-9]{3}")
 _SAFE_CSP_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _MAX_ADMIN_TEMPLATE_BYTES = 2 * 1024 * 1024
 
+# Admin UI templates are confined to this explicit allowlist (no filesystem
+# component of a request can select a file). Pure invariant: build it once at
+# import instead of re-running ``frozenset({...})`` on every
+# ``load_admin_template`` call. Membership semantics are unchanged, so a name
+# outside the list still fails closed with "Access Denied".
+_ADMIN_ALLOWED_TEMPLATES = frozenset(
+    {"login.html", "dashboard.html", "migrations.html"}
+)
+
 # Destructive maintenance actions need a deliberate, exact confirmation
 # phrase in addition to the approval gate and the elevated permission scope.
 # The phrase is action-specific so a confirmation for one operation can never
@@ -669,7 +678,7 @@ def load_admin_template(template_name: str, csp_nonce: Optional[str] = None) -> 
     """
     # ``migrations.html`` is served by ``admin_migrations_page``; without it in
     # this list the route answered every request with "Access Denied".
-    allowed_templates = frozenset({"login.html", "dashboard.html", "migrations.html"})
+    allowed_templates = _ADMIN_ALLOWED_TEMPLATES
     if not isinstance(template_name, str) or template_name not in allowed_templates:
         return "<h1>Access Denied</h1>"
 
