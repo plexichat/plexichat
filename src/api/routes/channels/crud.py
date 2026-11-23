@@ -275,6 +275,24 @@ class ChannelCRUDMixin(ChannelBase):
         body: ChannelUpdateRequest,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> ChannelResponse:
+        # ``channel_id`` and the update body are caller-controlled. Range/length
+        # validation is a pure request-boundary concern and must run BEFORE the
+        # module-state gate below: a malformed id or an out-of-range field is bad
+        # input regardless of whether the servers module is wired or the channel
+        # exists. Validating only after the fail-closed 500 gate (or the in-thread
+        # 404/403 lookups) let module/DB state mask this route's 400 and made the
+        # status an absent-dependency oracle (N1457/N1508 follow-up).
+        try:
+            cid = require_channel_snowflake(channel_id)
+        except HTTPException:
+            logger.warning(f"Invalid channel ID format: {channel_id}")
+            raise
+
+        update_data = body.model_dump(exclude_unset=True)
+        validate_channel_fields(update_data)
+        validate_channel_fields(update_data)
+        validate_channel_fields(update_data)
+
         servers_mod = api.get_servers()
         if not servers_mod:
             logger.error("Servers module not available")
@@ -287,17 +305,6 @@ class ChannelCRUDMixin(ChannelBase):
 
         try:
             try:
-                cid = require_channel_snowflake(channel_id)
-            except HTTPException:
-                logger.warning(f"Invalid channel ID format: {channel_id}")
-                raise
-
-            try:
-                update_data = body.model_dump(exclude_unset=True)
-                validate_channel_fields(update_data)
-                validate_channel_fields(update_data)
-                validate_channel_fields(update_data)
-
                 def _update_channel_sync():
                     import src.api as api_module
 
