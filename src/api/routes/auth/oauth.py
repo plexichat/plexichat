@@ -6,6 +6,9 @@ import re
 import secrets as _secrets
 import threading
 import time
+import http.client
+import urllib.error
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlencode
 
@@ -240,6 +243,108 @@ _MICROSOFT_ISSUER_RE = re.compile(
 )
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
+
+# --------------------------- JWKS response bounds ---------------------------
+#
+# PyJWKClient.fetch_data() calls ``json.load(response)`` on urllib's HTTP
+# response. The client's ``timeout`` bounds the socket, not the body: there is
+# no Content-Length check, no streaming read cap and no keys-array validation.
+# A compromised pinned provider (or a MITM on a misconfigured host) could serve
+# a multi-megabyte but otherwise valid JWKS and make every verification parse
+# and retain it. Bound the body BEFORE json parsing and fail closed on any
+# violation. Real provider sets are a few KB, so these ceilings are generous.
+_JWKS_MAX_BODY_BYTES = 512 * 1024
+_JWKS_MAX_KEYS = 64
+_JWKS_READ_CHUNK_BYTES = 8192
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep key resolution on the pinned HTTPS URL (mirrors PyJWT's guard)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read_bounded_jwks_body(response: Any) -> bytes:
+    """Read a JWKS body with a Content-Length check and a streaming read cap."""
+    headers = getattr(response, "headers", None)
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is not None:
+        try:
+            declared_bytes = int(declared)
+        except (TypeError, ValueError):
+            raise ValueError("JWKS response has an invalid Content-Length")
+        if declared_bytes > _JWKS_MAX_BODY_BYTES:
+            raise ValueError("JWKS response exceeds the body size limit")
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(_JWKS_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _JWKS_MAX_BODY_BYTES:
+            raise ValueError("JWKS response exceeds the body size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _validate_jwks_document(body: bytes) -> Dict[str, Any]:
+    """Parse a bounded JWKS body and validate the keys array shape/count."""
+    document = _json.loads(body)
+    if not isinstance(document, dict):
+        raise ValueError("JWKS response is not a JSON object")
+    keys = document.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("JWKS response has no keys array")
+    if len(keys) > _JWKS_MAX_KEYS:
+        raise ValueError("JWKS response contains too many keys")
+    if any(not isinstance(key, dict) for key in keys):
+        raise ValueError("JWKS response contains a malformed key entry")
+    return document
+
+
+class _BoundedFetchJWKSClientMixin:
+    """PyJWKClient.fetch_data replacement that bounds and validates the body."""
+
+    def fetch_data(self) -> Any:
+        try:
+            request = urllib.request.Request(url=self.uri, headers=self.headers)
+            handlers: List[Any] = [_NoRedirectHandler()]
+            if self.ssl_context is not None:
+                handlers.append(urllib.request.HTTPSHandler(context=self.ssl_context))
+            opener = urllib.request.build_opener(*handlers)
+            with opener.open(request, timeout=self.timeout) as response:
+                body = _read_bounded_jwks_body(response)
+            jwk_set = _validate_jwks_document(body)
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            raise _jwt.PyJWKClientConnectionError(
+                f'Fail to fetch bounded data from the url, err: "{exc}"'
+            ) from exc
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(jwk_set)
+        self._last_successful_fetch = time.monotonic()
+        return jwk_set
+
+
+_BOUNDED_JWKS_CLIENT_CLASSES: Dict[Any, Any] = {}
+_BOUNDED_JWKS_CLASSES_LOCK = threading.Lock()
+
+
+def _bounded_jwks_client_class(base_cls: Any) -> Any:
+    """Return a bounded-fetch subclass of ``base_cls`` (one per class object)."""
+    with _BOUNDED_JWKS_CLASSES_LOCK:
+        cls = _BOUNDED_JWKS_CLIENT_CLASSES.get(base_cls)
+        if cls is None:
+            cls = type(
+                "_BoundedPyJWKClient", (_BoundedFetchJWKSClientMixin, base_cls), {}
+            )
+            _BOUNDED_JWKS_CLIENT_CLASSES[base_cls] = cls
+        return cls
+
+
 # --------------------------- JWKS key/caching layer ---------------------------
 #
 # PyJWKClient owns both the bounded JWK-set TTL cache and the unknown-key
@@ -269,7 +374,8 @@ def _get_oidc_jwks_client(provider: str) -> Any:
     jwks_url = OIDC_JWKS_URLS.get(provider)
     if not jwks_url or _jwt is None:
         return None
-    client_cls = _jwt.PyJWKClient
+    base_cls = _jwt.PyJWKClient
+    client_cls = _bounded_jwks_client_class(base_cls)
     cache_key = (provider, client_cls)
     with _OIDC_JWKS_CLIENTS_LOCK:
         client = _OIDC_JWKS_CLIENTS.get(cache_key)
