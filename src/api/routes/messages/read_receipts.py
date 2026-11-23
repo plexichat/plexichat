@@ -321,6 +321,21 @@ async def acknowledge_messages(
                 detail={"error": {"code": 400, "message": "Invalid channel ID"}},
             )
 
+        # ``message_id`` is a client-supplied optional cursor. Range-check it at
+        # the request boundary, BEFORE the channel-view gate below does any DB
+        # lookup (and before the voice-channel resolution). A negative or
+        # oversized snowflake is malformed regardless of whether the addressed
+        # channel exists or the servers module is wired, so it must always get
+        # this route's 400 "Invalid message ID" contract. Validating only after
+        # the gate let a 404 from a missing/unwired channel mask the 400 and turn
+        # the response into an absent-id oracle that depended on DB state.
+        if message_id:
+            up_to_id: Optional[int] = require_snowflake(
+                message_id, "message_id", "Invalid message ID"
+            )
+        else:
+            up_to_id = None
+
         # A linked conversation id is accepted as an alias for its server
         # channel. Gate both spellings before mark_read, which only checks
         # participation (every server member, regardless of channels.view).
@@ -356,17 +371,6 @@ async def acknowledge_messages(
                 logger.debug(
                     f"read receipt voice channel check failed: {channel_error}"
                 )
-
-        # ``message_id`` is a client-supplied optional cursor. Reuse the
-        # shared range check so negatives and oversized snowflakes are
-        # rejected with this route's 400 "Invalid message ID" contract before
-        # they reach ``mark_read``.
-        if message_id:
-            up_to_id: Optional[int] = require_snowflake(
-                message_id, "message_id", "Invalid message ID"
-            )
-        else:
-            up_to_id = None
 
         try:
             from starlette.concurrency import run_in_threadpool

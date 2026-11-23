@@ -267,11 +267,6 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                     detail={"error": {"code": 400, "message": "Invalid channel ID"}},
                 )
 
-            # Bulk delete must not be a bypass of the single-delete view gate:
-            # being a participant in a server channel's conversation proves
-            # only server membership, not channels.view on a private channel.
-            _require_channel_view(cid, current_user.user_id, api.get_servers())
-
             raw_ids = list(body.message_ids or [])
             if len(raw_ids) > 100:
                 raise HTTPException(
@@ -285,13 +280,23 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                 )
             # SnowflakeID already checks numeric shape, but it admits 0 and
             # imposes no 64-bit ceiling; range-check each id before passing the
-            # batch to the bulk delete path.
+            # batch to the bulk delete path. This is a pure request-boundary
+            # check and must run BEFORE the channel-view gate's DB lookups: a
+            # negative/zero/oversized id is malformed whether or not the
+            # addressed channel exists, and validating after the gate let a 404
+            # from a missing/unwired channel mask the 400 and act as an
+            # absent-id oracle keyed on DB state.
             message_ids = [
                 require_snowflake(m, "message_id", "Invalid message ID")
                 for m in raw_ids
             ]
             if not message_ids:
                 return SuccessResponse(success=True, message=None)
+
+            # Bulk delete must not be a bypass of the single-delete view gate:
+            # being a participant in a server channel's conversation proves
+            # only server membership, not channels.view on a private channel.
+            _require_channel_view(cid, current_user.user_id, api.get_servers())
 
             deleted = messaging.delete_messages_bulk(
                 current_user.user_id, cid, message_ids

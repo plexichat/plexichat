@@ -207,3 +207,46 @@ def test_bulk_delete_rejects_out_of_range_ids():
         with pytest.raises(HTTPException) as exc:
             asyncio.run(DeleteMixin().bulk_delete_messages("123", body, _dummy_user()))
     assert exc.value.status_code == 400
+
+
+def test_boundary_id_rejection_precedes_channel_db_lookup():
+    """Pin: strict id-bound checks run at the boundary, before any DB gate.
+
+    A negative/zero/oversized id is malformed regardless of channel state, so
+    it must receive 400 even when the channel-view gate would fail closed with
+    404. The sentinel servers module makes any channel/DB accessor access an
+    error, proving no absent-id oracle keyed on DB state is consulted.
+    """
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import pytest
+    from fastapi import HTTPException
+
+    from src.api.routes.messages.messages_crud.delete import DeleteMixin
+    from src.api.routes.messages.read_receipts import acknowledge_messages
+
+    class _NoDB:
+        def __getattr__(self, name):
+            raise AssertionError(
+                f"channel/DB accessor {name!r} touched before boundary validation"
+            )
+
+    with (
+        patch("src.api.get_messaging", return_value=object()),
+        patch("src.api.get_servers", return_value=_NoDB()),
+    ):
+        with pytest.raises(HTTPException) as ack:
+            asyncio.run(
+                acknowledge_messages("123", "99000000000000000000", _dummy_user())
+            )
+
+        bulk_body = cast(BulkDeleteRequest, SimpleNamespace(message_ids=["0"]))
+        with pytest.raises(HTTPException) as bulk:
+            asyncio.run(
+                DeleteMixin().bulk_delete_messages("123", bulk_body, _dummy_user())
+            )
+
+    assert ack.value.status_code == 400
+    assert bulk.value.status_code == 400
