@@ -15,6 +15,11 @@ import urllib.parse
 from .constants import DANGEROUS_PATTERNS
 from ..exceptions import EmbedSanitizationError
 
+# ``sanitize_content`` runs for every embed field of every message. The
+# whitespace-collapse pattern is constant, so compile it once at import
+# instead of paying ``re``'s internal cache lookup on each call.
+_WHITESPACE_RE = re.compile(r"\s+")
+
 
 def _is_invisible(ch: str) -> bool:
     """Whether a character can split a token without being visible to a human.
@@ -64,7 +69,7 @@ def sanitize_content(content: str, field_name: str = "content") -> str:
     # (Arabic tatweel, emoji ZWJ, ...) is not mutilated.
     normalized_visible = "".join(ch for ch in normalized_full if not _is_invisible(ch))
     normalized_visible_lower = normalized_visible.lower()
-    normalized_squashed = re.sub(r"\s+", "", normalized_visible_lower)
+    normalized_squashed = _WHITESPACE_RE.sub("", normalized_visible_lower)
 
     for target in (
         content,
