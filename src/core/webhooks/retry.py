@@ -17,6 +17,7 @@ from typing import Optional, List, Dict, Any
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
 from src.core.events.snowflakes import stringify_snowflake_ids
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.webhooks.canonical import canonical_payload_bytes
 from src.core.webhooks.url_safety import validate_delivery_endpoint
 
@@ -385,6 +386,12 @@ class WebhookRetryQueue:
         now: int,
     ) -> Dict[str, Any]:
         """Shared failure transition for both entry points."""
+        # The delivery loop forwards raw transport/HTTP failure strings here,
+        # and an httpx error can echo a URL query token or a response-body
+        # credential. Scrub once at this single write funnel so neither path
+        # can persist a secret into the ``last_error`` column.
+        error = redact_secrets(error)
+
         # Clamp counters read from the DB: a tampered ``max_attempts`` must
         # not turn a transient failure into an unbounded retry loop.
         try:
