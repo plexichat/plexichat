@@ -123,7 +123,17 @@ class _ACLManager:
         return {cid: cid in allowed for cid in conversation_ids}
 
     _verify_results_visible = AccessControlMixin._verify_results_visible
+    _backing_channels_for_conversations = (
+        AccessControlMixin._backing_channels_for_conversations
+    )
     _as_id = staticmethod(AccessControlMixin._as_id)
+
+    class _NoBackingChannelsDB:
+        def fetch_all(self, sql, params=None):
+            # No srv_channels rows: every conversation is a plain DM here.
+            return []
+
+    _db = _NoBackingChannelsDB()
 
 
 def _hit(message_id, channel_id=None, conversation_id=None):

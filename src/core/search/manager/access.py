@@ -8,6 +8,11 @@ from .base import SearchManagerBase
 # approached; Postgres accepts far more but chunking is harmless there.
 _BIND_CHUNK = 500
 
+#: Sentinel for a backing-channel lookup whose result cannot be trusted. It
+#: never compares equal to a channel id, so a caller can never turn an unproven
+#: lookup into a read grant.
+_UNPROVEN_BACKING_CHANNEL = object()
+
 # ``RelationshipManager.get_friend_ids`` is ``@cached(prefix="user_friends")``
 # and every send/accept/remove/block path invalidates that prefix for the
 # users involved. Read AND write the very same key here instead of a private
@@ -279,6 +284,76 @@ class AccessControlMixin(SearchManagerBase):
             conversations = [c for c in conversations if c not in tombstoned]
         return conversations
 
+    def _backing_channels_for_conversations(
+        self,
+        conversation_ids,
+        access_cache: Optional[Dict] = None,
+    ) -> Dict[int, object]:
+        """Resolve the authoritative server channel backing each conversation.
+
+        A server-channel message can sit in the search index without a
+        ``channel_id`` (legacy documents written before the reverse lookup was
+        added, or a row whose linkage was never filled). Its conversation id
+        still maps to a real channel, so participation in that conversation is
+        NOT a read grant: resolve the channel from the live ``srv_channels``
+        row and let the caller check ``messages.read`` there instead.
+
+        The returned mapping has one entry per requested conversation id:
+
+        * ``None`` -- a genuine DM/group with no backing channel;
+        * an integer channel id -- a live server channel;
+        * ``_UNPROVEN_BACKING_CHANNEL`` -- the lookup failed or a corrupt row
+          was returned. Such a conversation can never authorize visibility.
+
+        Results are memoized in the request-scoped ``access_cache`` so a paged
+        search resolves each conversation once, never across users.
+        """
+        memo: Dict[int, object] = (
+            access_cache.setdefault("backing", {}) if access_cache is not None else {}
+        )
+        pending = [
+            cid
+            for cid in {self._as_id(c) for c in conversation_ids}
+            if cid is not None and cid not in memo
+        ]
+        if pending:
+            resolved: Dict[int, object] = {}
+            for start in range(0, len(pending), _BIND_CHUNK):
+                chunk = pending[start : start + _BIND_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    rows = self._db.fetch_all(
+                        "SELECT id, server_id, conversation_id, deleted "
+                        f"FROM srv_channels WHERE conversation_id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                except Exception:
+                    # A failed authoritative lookup is not proof that the
+                    # conversation is a DM: fail closed for the whole chunk.
+                    for cid in chunk:
+                        resolved[cid] = _UNPROVEN_BACKING_CHANNEL
+                    continue
+                by_conversation: Dict[int, object] = {}
+                for row in rows or []:
+                    cid = self._as_id(row.get("conversation_id"))
+                    channel_id = self._as_id(row.get("id"))
+                    server_id = self._as_id(row.get("server_id"))
+                    deleted = row.get("deleted", 0)
+                    if cid is None or channel_id is None or server_id is None:
+                        # A corrupt row cannot prove which grant to check.
+                        by_conversation[cid] = _UNPROVEN_BACKING_CHANNEL
+                    elif deleted not in (None, 0, False, "0"):
+                        by_conversation[cid] = _UNPROVEN_BACKING_CHANNEL
+                    else:
+                        by_conversation[cid] = channel_id
+                for cid in chunk:
+                    memo[cid] = resolved[cid] = by_conversation.get(cid)
+            # ``memo`` is the request-local dict; keep ``resolved`` only for
+            # callers that passed no memo so the return shape is identical.
+            if access_cache is None:
+                memo.update(resolved)
+        return memo
+
     def _verify_results_visible(
         self,
         user_id: int,
@@ -300,6 +375,13 @@ class AccessControlMixin(SearchManagerBase):
         so it cannot leak one user's ACL decisions into another's search and
         cannot outlive a permission change.
         """
+        # The memo belongs to one caller and one request only. Check its owner
+        # before consulting (or writing) any of its sections, including the
+        # backing-channel map resolved below.
+        if access_cache is not None and access_cache.get("user_id") != user_id:
+            access_cache.clear()
+            access_cache["user_id"] = user_id
+
         # Collect the candidate ids first so access can be resolved with a
         # bounded number of set-based queries instead of two queries per hit.
         channel_ids = set()
@@ -316,18 +398,25 @@ class AccessControlMixin(SearchManagerBase):
             elif conversation_id is not None:
                 conversation_ids.add(conversation_id)
 
+        # A hit without a channel id is NOT automatically a DM: its conversation
+        # may back a real server channel whose messages.read grant was never
+        # checked. Resolve that authoritative channel and gate on it too, so a
+        # missing channel link in the index cannot widen visibility.
+        backing = self._backing_channels_for_conversations(
+            conversation_ids, access_cache
+        )
+        for backing_channel in backing.values():
+            if backing_channel is not _UNPROVEN_BACKING_CHANNEL \
+                    and backing_channel is not None:
+                channel_ids.add(backing_channel)
+
         if access_cache is None:
             channel_ok = self._can_access_channels_bulk(user_id, channel_ids)
             conversation_ok = self._can_access_conversations_bulk(
                 user_id, conversation_ids
             )
         else:
-            # Never reuse a memo that belongs to a different user. Guarding on
-            # user_id keeps the cached decisions authz-scoped even if a caller
-            # accidentally passes a scratch dict from another search.
-            if access_cache.get("user_id") != user_id:
-                access_cache.clear()
-                access_cache["user_id"] = user_id
+            # Owner check happened above, before any memo section was read.
             channel_ok = dict(access_cache.get("channels", {}))
             conversation_ok = dict(access_cache.get("conversations", {}))
             pending_channels = channel_ids.difference(channel_ok)
@@ -348,15 +437,30 @@ class AccessControlMixin(SearchManagerBase):
             raw_channel = getattr(r, "channel_id", None)
             channel_id = self._as_id(raw_channel)
             conversation_id = self._as_id(getattr(r, "conversation_id", None))
+            backing_channel = (
+                backing.get(conversation_id) if conversation_id is not None else None
+            )
+            # An unproven backing-channel lookup is never evidence of a DM.
+            if backing_channel is _UNPROVEN_BACKING_CHANNEL:
+                continue
             if raw_channel is not None:
-                if channel_id is not None and channel_ok.get(channel_id, False):
-                    verified.append(r)
+                if channel_id is None or not channel_ok.get(channel_id, False):
+                    continue
             elif conversation_id is not None:
-                if conversation_ok.get(conversation_id, False):
-                    verified.append(r)
-            # Rows with neither a channel nor a conversation id cannot be
-            # proven visible to the searcher, so they are dropped
-            # (fail-closed) rather than leaked.
+                if not conversation_ok.get(conversation_id, False):
+                    continue
+            else:
+                # Rows with neither a channel nor a conversation id cannot be
+                # proven visible to the searcher, so they are dropped
+                # (fail-closed) rather than leaked.
+                continue
+            # Finally enforce the authoritative backing channel's read grant,
+            # even when the index row carried no channel id of its own.
+            if backing_channel is not None and not channel_ok.get(
+                backing_channel, False
+            ):
+                continue
+            verified.append(r)
         return verified
 
     def _get_server_member_ids(self, server_id: int) -> set:
