@@ -72,6 +72,16 @@ _invalidation_generation = 0
 _async_inflight: Dict[str, asyncio.Future] = {}
 _sync_inflight: Dict[str, "_SyncFlight"] = {}
 _swr_meta: Dict[str, Tuple[float, float]] = {}  # key -> (fresh_until, stale_until)
+# ``_swr_meta`` is a secondary structure keyed by the same request-derived key
+# as the L1 tier (hard-capped in ``base.mem_cache_set``). Its entries used to
+# be removed only by a later read of that exact key or by an invalidation, so
+# a write-only flood of distinct keys grew it without bound even after the L1
+# entry itself had been evicted. Cap it on the write path and keep insertion
+# order as recency (re-setting a key moves it to the end) so eviction drops the
+# least-recently-written verdict. Dropping bookkeeping is safe: the L1 value
+# still carries its own expiry at the stale ceiling, so no copy can be served
+# past that ceiling; a missing meta just means no background revalidation.
+_SWR_META_MAX_ENTRIES = 2048
 _background_tasks: set = set()
 
 
@@ -320,7 +330,14 @@ def cached(
                     return False
                 mem_cache_set(cache_key, serializable, local_expiry)
                 if stale_while_revalidate:
+                    # Refresh recency, then enforce the secondary registry cap
+                    # on the write path (same discipline as the L1 tier and the
+                    # rate-limit lock pool). O(1) amortised: no full scan of the
+                    # registry on the hot cache-write path.
+                    _swr_meta.pop(cache_key, None)
                     _swr_meta[cache_key] = (fresh, stale)
+                    while len(_swr_meta) > _SWR_META_MAX_ENTRIES:
+                        _swr_meta.pop(next(iter(_swr_meta)))
             return True
 
         # --- async paths ---------------------------------------------------
