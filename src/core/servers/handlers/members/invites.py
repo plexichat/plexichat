@@ -443,6 +443,19 @@ class MemberInviteMixin:
                  AND (max_uses = 0 OR uses < max_uses)""",
             (code, now),
         )
+        # Fail closed when the driver cannot report an affected-row count.
+        # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
+        # caller won the single-use claim: two concurrent redeemers both pass
+        # the early ``uses >= max_uses`` read, and if an unreported count is
+        # treated as "not zero" BOTH go on to grant membership. Only an
+        # affirmative count may proceed past the guarded UPDATE.
+        update_rowcount = getattr(update_cursor, "rowcount", None)
+        if not isinstance(update_rowcount, int) or update_rowcount < 0:
+            raise InviteMaxUsesError(
+                "Invite has reached maximum uses",
+                max_uses=invite.max_uses,
+                current_uses=invite.uses,
+            )
         if getattr(update_cursor, "rowcount", 0) == 0:
             refreshed_row = self.db.fetch_one(
                 "SELECT revoked, expires_at, max_uses, uses FROM srv_invites WHERE code = ?",
