@@ -498,6 +498,15 @@ def lock_user(
         "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
         (user_id,),
     )
+    # Consume the authorization codes that mint those grants, too. Revoking
+    # only the live tokens leaves a code issued before the lock free to be
+    # exchanged afterwards, which would mint a brand-new grant for the disabled
+    # account. The ``used = 0`` guard keeps the write bounded/idempotent, and it
+    # runs before the lock write so a failed revoke aborts the disable.
+    db.execute(
+        "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ? AND used = 0",
+        (user_id,),
+    )
     # Bot tokens are another long-lived bearer credential minted by the target
     # and delegated from their authority. _verify_bot_token enforces the owner's
     # live account state from the DB, but retire the bot rows here as well so

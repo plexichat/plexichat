@@ -48,6 +48,35 @@ from .tokens import (
 )
 
 
+def _require_code_owner_active(db, user_id) -> None:
+    """Fail closed unless an authorization code's owner account is live.
+
+    A code is a bearer credential minted for a user: exchanging it produces a
+    fresh OAuth grant. Revoking grants on password change/reset or on a ban is
+    not enough on its own -- a code issued before the transition can be
+    redeemed afterwards and mint a grant that never sees the revoke. The admin
+    status-toggle disable writes ``account_locked = 1`` straight into
+    ``auth_users`` without touching code rows, so the authoritative owner state
+    has to be re-read at exchange time; there is no cross-worker cache here.
+    Fail closed on a missing/malformed owner row or a frozen/deleted account.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        raise InvalidGrantError("Authorization code owner is not active")
+    row = db.fetch_one(
+        "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+        (uid,),
+    )
+    if not row:
+        raise InvalidGrantError("Authorization code owner is not active")
+    if bool(row.get("account_locked")):
+        raise InvalidGrantError("Authorization code owner is not active")
+    status = str(row.get("deletion_status") or "active").lower()
+    if status not in ("active", "none", ""):
+        raise InvalidGrantError("Authorization code owner is not active")
+
+
 class OAuth2Flow:
     """Handles OAuth2 authorization flows."""
 
@@ -477,6 +506,13 @@ class OAuth2Flow:
 
         if code_record["redirect_uri"] != redirect_uri:
             raise InvalidGrantError("Redirect URI mismatch")
+
+        # Re-read the owner's live account state from the authoritative DB
+        # before consuming the code. The code row itself carries no account
+        # state, and a status-toggle disable/lock leaves it untouched, so this
+        # is the only place that stops a pre-transition code from minting a
+        # fresh grant for a disabled/being-deleted account.
+        _require_code_owner_active(self._db, code_record["user_id"])
 
         # RFC 7636: a code bound to a challenge cannot be redeemed without the
         # matching verifier. The verifier is never stored; we re-derive the

@@ -55,6 +55,23 @@ class PasswordMixin(AuthManagerProtocol):
             (user_id,),
         )
 
+    def _revoke_oauth_codes(self, user_id: int) -> None:
+        """Consume every outstanding authorization code for this user.
+
+        ``_revoke_oauth_tokens`` kills grants that already exist, but an
+        authorization code minted before the password change/reset is itself a
+        live bearer credential: redeeming it afterwards mints a brand-new grant
+        that never sees that revoke. Consume all unused codes here so the
+        credential rotation is authoritative at both layers. Fail closed --
+        callers invoke this BEFORE writing the new password hash, so a failed
+        revoke aborts the change instead of leaving stale codes behind. The
+        ``used = 0`` guard keeps the write bounded/idempotent.
+        """
+        self._db.execute(
+            "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ? AND used = 0",
+            (user_id,),
+        )
+
     def verify_user_password(self, user_id: int, password: str) -> bool:
         """Verify a user's password without creating a session.
 
@@ -100,6 +117,10 @@ class PasswordMixin(AuthManagerProtocol):
         # Retire OAuth grants BEFORE the hash write so a failed revoke aborts
         # the change rather than leaving a stale bearer credential live.
         self._revoke_oauth_tokens(user_id)
+        # A password change also retires outstanding authorization codes: a
+        # code issued under the old credential could otherwise be redeemed
+        # after the change and mint a fresh grant that escapes the revoke above.
+        self._revoke_oauth_codes(user_id)
         self._db.execute(
             "UPDATE auth_users SET password_hash = ? WHERE id = ?",
             (self.crypto.hash_password(new), user_id),
@@ -307,6 +328,9 @@ class PasswordMixin(AuthManagerProtocol):
         # The reset is a credential transition: consume every live OAuth grant
         # before the hash write (fail closed if the revoke cannot be written).
         self._revoke_oauth_tokens(rec["user_id"])
+        # Same transition must consume unspent authorization codes, or the
+        # recovered account immediately gains a fresh grant via a stale code.
+        self._revoke_oauth_codes(rec["user_id"])
         self._db.execute(
             "UPDATE auth_users SET password_hash = ? WHERE id = ?",
             (self.crypto.hash_password(new_password), rec["user_id"]),
