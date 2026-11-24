@@ -80,7 +80,9 @@ REQUIRED_MARKERS: dict[str, dict[str, str]] = {
         "atomic single-use consume": (
             "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0"
         ),
-        "consume rowcount fail-closed": 'getattr(cursor, "rowcount", 0) == 0',
+        "consume rowcount fail-closed": (
+            "not isinstance(consume_rowcount, int) or consume_rowcount < 1"
+        ),
     },
     "_verify_session_token": {
         "token type guard": 'parsed.get("token_type") != "session"',
