@@ -68,6 +68,19 @@ _REPORT_TEXT_FIELDS = (
     "resolution",
 )
 
+# Free-text columns on the legacy message/user report rows served by the
+# Pydantic serializers below. These rows predate write-time scrubbing, so the
+# same read-time guard used for the enhanced ``reports`` table is applied to
+# each of them here before they reach an authorized reviewer.
+_MESSAGE_REPORT_TEXT_FIELDS = (
+    "reason",
+    "category",
+    "details",
+    "message_content",
+    "admin_notes",
+    "action_taken",
+)
+
 
 def _scrub_report_item(item: Dict[str, Any]) -> None:
     """Redact secrets in one report row's free-text fields, in place."""
@@ -303,26 +316,31 @@ def _get_reports_module():
 
 
 def _message_report_to_response(report) -> MessageReportResponse:
-    return MessageReportResponse(
-        id=str(report.id),
-        message_id=str(report.message_id),
-        channel_id=str(report.channel_id),
-        server_id=str(report.server_id) if report.server_id is not None else None,
-        reporter_id=str(report.reporter_id),
-        reported_user_id=str(report.reported_user_id),
-        reason=report.reason,
-        category=report.category,
-        details=report.details,
-        message_content=report.message_content,
-        status=report.status.value
+    data = {
+        "id": str(report.id),
+        "message_id": str(report.message_id),
+        "channel_id": str(report.channel_id),
+        "server_id": str(report.server_id) if report.server_id is not None else None,
+        "reporter_id": str(report.reporter_id),
+        "reported_user_id": str(report.reported_user_id),
+        "reason": report.reason,
+        "category": report.category,
+        "details": report.details,
+        "message_content": report.message_content,
+        "status": report.status.value
         if hasattr(report.status, "value")
         else str(report.status),
-        reported_at=report.reported_at,
-        reviewed_at=report.reviewed_at,
-        reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
-        admin_notes=report.admin_notes,
-        action_taken=report.action_taken,
-    )
+        "reported_at": report.reported_at,
+        "reviewed_at": report.reviewed_at,
+        "reviewed_by": str(report.reviewed_by)
+        if report.reviewed_by is not None
+        else None,
+        "admin_notes": report.admin_notes,
+        "action_taken": report.action_taken,
+    }
+    for field in _MESSAGE_REPORT_TEXT_FIELDS:
+        data[field] = redact_secrets(data[field])
+    return MessageReportResponse(**data)
 
 
 def _user_report_to_response(report) -> UserReportResponse:
@@ -1065,8 +1083,25 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
     # bypasses that validation. Bare ``int()`` laundered those tokens
     # (``True``->1, ``5.9``->5, ``"١٢٣"``->123, ``"1_2"``->12) into a rule bound
     # to a DIFFERENT server. parse_id fails closed with 400 before any write.
+    # The same strict gate must cover EVERY id in the two exempt-id batches.
+    # A bare ``int()`` comprehension let a malformed-but-coercible entry sit
+    # next to valid ids and silently persist a DIFFERENT exempt role/channel
+    # (``True``->1, ``5.9``->5, ``"1_2"``->12, ``"٤٢"``->42). Exempt ids are
+    # consulted on every message check, so one laundered entry widened the
+    # exemption for a role/channel the rule author never named. Parse each id
+    # with parse_id and fail the whole request closed before any rule write.
     try:
         server_id = parse_id(body.server_id, "server_id")
+        exempt_roles = (
+            [parse_id(r, "exempt role ID") for r in body.exempt_roles]
+            if body.exempt_roles
+            else None
+        )
+        exempt_channels = (
+            [parse_id(c, "exempt channel ID") for c in body.exempt_channels]
+            if body.exempt_channels
+            else None
+        )
     except (HardeningViolation, TypeError, ValueError):
         raise HTTPException(
             status_code=400,
@@ -1088,12 +1123,8 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
             rule_type=rule_type,
             rule_config=body.config,
             actions=[a.model_dump() for a in body.actions],
-            exempt_roles=[int(r) for r in body.exempt_roles]
-            if body.exempt_roles
-            else None,
-            exempt_channels=[int(c) for c in body.exempt_channels]
-            if body.exempt_channels
-            else None,
+            exempt_roles=exempt_roles,
+            exempt_channels=exempt_channels,
             priority=body.priority or 0,
             check_all=bool(body.check_all),
             # Platform admins are authorized via admin.moderation.rules above,
