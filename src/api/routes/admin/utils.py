@@ -13,6 +13,7 @@ import time
 import utils.config as config
 import utils.logger as logger
 import src.api as api
+from src.core.security.hardening import HardeningViolation, parse_id
 from src.core.security.hardening.paths import safe_join
 
 
@@ -473,8 +474,18 @@ def _coerce_bound_id(value):
         raise ValueError("boolean is not an id")
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        # A snowflake handed as a decimal string is accepted only in canonical
+        # ASCII form. ``str.isdigit()`` is True for Unicode decimal homoglyphs
+        # ("٤٢", "１２") and bare ``int()`` silently maps them onto a *different*
+        # snowflake (42, 12) than the strict route gate would ever accept -- a
+        # parser differential that could pin a single-use approval for a
+        # destructive action to the wrong target/actor. Delegate to the shared
+        # snowflake guard so the binding is ASCII-only and 64-bit bounded.
+        try:
+            return parse_id(value.strip(), "id")
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
     raise ValueError("not an id")
 
 
