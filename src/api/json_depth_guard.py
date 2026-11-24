@@ -1,23 +1,27 @@
-"""Pre-parse structural depth guard for JSON request bodies.
+"""Pre-parse structural guard for JSON request bodies.
 
 ``MaxBodySizeMiddleware`` bounds the *bytes* of a request, but a body can be
 small in bytes and still pathological in shape: ~100 KiB of nested ``[``/``{``
 is enough to make CPython's ``json`` scanner raise ``RecursionError`` (and to
-make every layer that renders that chained exception expensive). FastAPI and
-the per-route readers only validate the decoded object's shape *after*
-``json.loads`` has already walked the whole document, so the parser is still
-paid for before the body is rejected.
+make every layer that renders that chained exception expensive), while a few
+megabytes of flat ``"k":0,`` make it allocate hundreds of thousands of dict
+entries. FastAPI and the per-route readers only validate the decoded object's
+shape *after* ``json.loads`` has already walked the whole document, so the
+parser is still paid for before the body is rejected.
 
 This module scans the raw body *before* any JSON decoder runs and refuses
-documents nested deeper than :data:`MAX_JSON_NESTING_DEPTH`. It is installed as
-an inner middleware (inside ``MaxBodySizeMiddleware``), so the byte cap still
-applies to the buffered body and this guard never duplicates it. The scan is
-linear, non-recursive and string-aware: brackets inside JSON strings are
-ignored, including escaped quotes/backslashes.
+documents that exceed either :data:`MAX_JSON_NESTING_DEPTH` (depth) or
+:data:`MAX_JSON_CONTAINER_ENTRIES` (breadth -- total object keys / array items
+across all containers). It is installed as an inner middleware (inside
+``MaxBodySizeMiddleware``), so the byte cap still applies to the buffered body
+and this guard never duplicates it. Both scans are linear and non-recursive
+and string-aware: brackets and commas inside JSON strings are ignored,
+including escaped quotes/backslashes.
 
-The ceiling is deliberately far above the strict per-endpoint shape limits
-(federation/gateway use 8-12) so no legitimate payload is affected; it exists
-solely to keep the decoder away from the recursion/stack boundary.
+The ceilings are deliberately far above the strict per-endpoint shape limits
+(federation/gateway use 8-12, PlexiSum operations cap 2 000 cells) so no
+legitimate payload is affected; they exist solely to keep the decoder away from
+the recursion/stack boundary and from unbounded allocation.
 """
 
 from __future__ import annotations
@@ -33,15 +37,27 @@ from .schemas.common import APIJSONResponse
 #: above any real API payload (the strictest route helpers allow 8-12).
 MAX_JSON_NESTING_DEPTH = 64
 
+#: Maximum number of object keys + array items accepted in a JSON request
+#: body, counted across every container. A flat 200k-key object is only ~2.5 MB
+#: (well under the raw-byte cap) yet costs the decoder hundreds of thousands of
+#: dict entries before validation. 50 000 is far above every bounded route
+#: schema while keeping the worst-case pre-validation allocation finite.
+MAX_JSON_CONTAINER_ENTRIES = 50_000
+
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _QUOTE = 0x22
 _BACKSLASH = 0x5C
 _OPEN = frozenset((0x5B, 0x7B))  # '[' '{'
 _CLOSE = frozenset((0x5D, 0x7D))  # ']' '}'
+_COMMA = 0x2C
 
 
-class JSONTooDeep(Exception):
+class JSONStructureError(Exception):
+    """Base class for structural limits enforced before decoding."""
+
+
+class JSONTooDeep(JSONStructureError):
     """Raised when a raw JSON body exceeds :data:`MAX_JSON_NESTING_DEPTH`."""
 
     def __init__(self, depth: int, limit: int):
@@ -50,9 +66,22 @@ class JSONTooDeep(Exception):
         self.limit = limit
 
 
-def _scan_precise(data: bytes, limit: int) -> None:
-    """Exact, string-aware depth scan (only run when the cheap bound trips)."""
+class JSONTooWide(JSONStructureError):
+    """Raised when a raw JSON body exceeds :data:`MAX_JSON_CONTAINER_ENTRIES`."""
+
+    def __init__(self, entries: int, limit: int):
+        super().__init__(f"JSON container entries {entries} exceeds {limit}")
+        self.entries = entries
+        self.limit = limit
+
+
+def _scan_precise(data: bytes, depth_limit: int, entry_limit: int | None) -> None:
+    """Exact, string-aware depth/entry scan (only run when a cheap bound trips)."""
     depth = 0
+    # One entry per container (its first item needs no comma) plus one per
+    # separator outside a string. This is an upper bound on the decoded
+    # object's total key/item count and needs no state machine beyond strings.
+    entries = 0
     in_string = False
     escaped = False
     for byte in data:
@@ -68,25 +97,42 @@ def _scan_precise(data: bytes, limit: int) -> None:
             in_string = True
         elif byte in _OPEN:
             depth += 1
-            if depth > limit:
-                raise JSONTooDeep(depth, limit)
+            entries += 1
+            if depth > depth_limit:
+                raise JSONTooDeep(depth, depth_limit)
+            if entry_limit is not None and entries > entry_limit:
+                raise JSONTooWide(entries, entry_limit)
         elif byte in _CLOSE:
             depth -= 1
+        elif byte == _COMMA:
+            entries += 1
+            if entry_limit is not None and entries > entry_limit:
+                raise JSONTooWide(entries, entry_limit)
 
 
-def scan_json_depth(data: bytes, limit: int = MAX_JSON_NESTING_DEPTH) -> None:
-    """Reject raw JSON whose container nesting exceeds ``limit``.
+def scan_json_depth(
+    data: bytes,
+    limit: int = MAX_JSON_NESTING_DEPTH,
+    max_entries: int | None = MAX_JSON_CONTAINER_ENTRIES,
+) -> None:
+    """Reject raw JSON that exceeds the structural ceilings.
 
     ``bytes.count`` is a C-speed upper bound: if the total number of opening
-    brackets is within ``limit``, the nesting cannot exceed it either and no
-    per-byte work is needed. Only bodies that trip that bound pay for the
-    precise (still linear) string-aware scan. An attacker cannot make the
+    brackets is within ``limit``, the nesting cannot exceed it either; likewise
+    a document with at most ``max_entries`` commas plus container opens cannot
+    decode into more entries than that. Only bodies that trip a bound pay for
+    the precise (still linear) string-aware scan. An attacker cannot make the
     cheap path expensive without already exceeding the byte cap enforced by
     the enclosing middleware.
+
+    ``max_entries=None`` disables the breadth check for callers that only care
+    about depth; the middleware never disables it for bodies it parses.
     """
-    if data.count(b"[") + data.count(b"{") <= limit:
-        return
-    _scan_precise(data, limit)
+    opens = data.count(b"[") + data.count(b"{")
+    if opens <= limit:
+        if max_entries is None or data.count(b",") + opens <= max_entries:
+            return
+    _scan_precise(data, limit, max_entries)
 
 
 def _is_json_content_type(value: str | None) -> bool:
@@ -99,14 +145,14 @@ def _is_json_content_type(value: str | None) -> bool:
 
 
 class JSONDepthGuardMiddleware(BaseHTTPMiddleware):
-    """Reject over-nested JSON bodies before FastAPI decodes them.
+    """Reject structurally abusive JSON bodies before FastAPI decodes them.
 
-    Reads the (already byte-capped) body, scans its raw nesting, and returns a
-    413 without invoking the router when the document is too deep. Otherwise
-    the body is replayed to downstream middleware/routes exactly as Starlette
-    would do after ``Request.body()`` (it is cached on ``request._body``), so
-    Pydantic body parsing, raw-body readers and streaming consumers all see
-    the same bytes.
+    Reads the (already byte-capped) body, scans its raw nesting and entry count,
+    and returns a 413 without invoking the router when a ceiling is exceeded.
+    Otherwise the body is replayed to downstream middleware/routes exactly as
+    Starlette would do after ``Request.body()`` (it is cached on
+    ``request._body``), so Pydantic body parsing, raw-body readers and streaming
+    consumers all see the same bytes.
     """
 
     async def dispatch(self, request: Request, call_next) -> Response:
@@ -119,13 +165,24 @@ class JSONDepthGuardMiddleware(BaseHTTPMiddleware):
         if raw:
             try:
                 scan_json_depth(raw)
-            except JSONTooDeep:
+            except JSONTooDeep as exc:
                 return APIJSONResponse(
                     content={
                         "error": {
                             "code": 413,
                             "message": "JSON body nesting depth exceeds limit",
-                            "max_depth": MAX_JSON_NESTING_DEPTH,
+                            "max_depth": exc.limit,
+                        }
+                    },
+                    status_code=413,
+                )
+            except JSONTooWide as exc:
+                return APIJSONResponse(
+                    content={
+                        "error": {
+                            "code": 413,
+                            "message": "JSON body container entries exceed limit",
+                            "max_entries": exc.limit,
                         }
                     },
                     status_code=413,
