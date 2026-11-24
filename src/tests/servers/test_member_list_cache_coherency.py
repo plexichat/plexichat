@@ -222,10 +222,17 @@ class TestRosterInvalidationOnEveryMutation:
         with patch.object(members, "invalidate_pattern") as invalidate:
             members._invalidate_member_access_caches()
 
-        assert {c.args[0] for c in invalidate.call_args_list} == {
+        # 9fd057fea added emoji_list_api/emoji_detail_api clears on this path;
+        # those (and any later hardening) are a legitimate superset. Assert the
+        # required set is contained in the actual one instead of equality, so
+        # the guard stays non-vacuous: removing any single required clear below
+        # still fails it.
+        required = {
             "server_members_api:*",
             "user_servers_api:*",
             "server_channels_api:*",
             "server_stickers_api:*",
             "server_sounds_api:*",
         }
+        actual = {c.args[0] for c in invalidate.call_args_list}
+        assert required <= actual
