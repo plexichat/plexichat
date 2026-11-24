@@ -189,9 +189,18 @@ class LifecycleMixin(AuthManagerProtocol):
         rate_limit = security_cfg.get("token_verify_rate_limit")
         if rate_limit and ip_address and not is_selftest:
             from src.core.database.cache import check_rate_limit
+            from src.core.ratelimit.manager.principals import (
+                INVALID_IP_PRINCIPAL,
+                normalise_ip_address,
+            )
 
+            # Mirror the live verifier: key the shared guessing budget on the
+            # canonical principal, never the raw X-Forwarded-For spelling. A
+            # rotation of equivalent address spellings must stay in one bucket;
+            # malformed sources fold onto the shared invalid bucket.
+            principal = normalise_ip_address(ip_address) or INVALID_IP_PRINCIPAL
             allowed, _ = check_rate_limit(
-                key=f"token_verify:{ip_address}",
+                key=f"token_verify:{principal}",
                 limit=int(rate_limit),
                 window_seconds=60,
             )
