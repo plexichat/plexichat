@@ -162,6 +162,18 @@ class NotificationCreatorMixin(NotificationProtocol):
 
         blocked_users = get_blocked_user_ids(self._relationships, self._db, author_id)
 
+        # A single message can carry both a self-channel mention and an
+        # @everyone, both of which expand the same full server roster. Resolve
+        # that roster once per fan-out instead of issuing the identical
+        # srv_members scan twice. The memo lives only for this call and is
+        # keyed by server id, so a different scope still reads its own roster.
+        server_members_by_id: Dict[SnowflakeID, List[SnowflakeID]] = {}
+
+        def _server_members(sid: SnowflakeID) -> List[SnowflakeID]:
+            if sid not in server_members_by_id:
+                server_members_by_id[sid] = get_server_members(self._db, sid)
+            return server_members_by_id[sid]
+
         def _role_is_everyone_equivalent(role_id) -> bool:
             """Whether a ROLE mention fans out to the whole @everyone audience.
 
@@ -259,7 +271,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 if channel_id and mention.target_id == channel_id:
                     # Get members who can view this channel
                     if server_id:
-                        server_members = get_server_members(self._db, server_id)
+                        server_members = _server_members(server_id)
                         for member_id in server_members:
                             if (
                                 member_id != author_id
@@ -274,7 +286,7 @@ class NotificationCreatorMixin(NotificationProtocol):
 
             elif mention.mention_type == MentionType.EVERYONE:
                 if server_id:
-                    server_members = get_server_members(self._db, server_id)
+                    server_members = _server_members(server_id)
                     for member_id in server_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
