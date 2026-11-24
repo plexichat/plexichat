@@ -8,6 +8,7 @@ Uses google-re2 for safe, ReDoS-resistant pattern matching.
 import importlib
 import re
 import utils.logger as logger
+from functools import lru_cache
 from typing import Dict, Any, Optional, List
 
 from .base import BaseRule
@@ -371,10 +372,33 @@ def _has_sequential_wildcard_redos_risk(pattern_str: str) -> bool:
 # Single-character atom descriptors used by the flat-chain check below. A
 # "broad" atom (dot, negated class, \w/\S/\W/\D) can consume any separator, a
 # digit/space class only its own kind, and a literal or positive class only
-# the listed characters.
+# the listed characters (subject to re.IGNORECASE, see below).
 _ATOM_BROAD = ("broad",)
 _ATOM_DIGIT = ("digit",)
 _ATOM_SPACE = ("space",)
+
+
+@lru_cache(maxsize=4096)
+def _ignorecase_char_overlap(a: str, b: str) -> bool:
+    """Whether ``re.IGNORECASE`` lets one literal character match the other.
+
+    Stored regex rules compile with ``re.IGNORECASE`` unless the admin opts
+    into case sensitivity, so ``a{1,2}`` and ``A{1,2}`` consume the same input
+    on the fallback engine. Comparing literal descriptors by identity made a
+    mixed-case chain such as ``a{1,2}A{1,2}a{1,2}A{1,2}...`` look like
+    non-overlapping atoms, hiding 2**N ambiguous splits from the scan. Ask the
+    runtime's own engine for case equivalence instead of keeping a second
+    table that can drift as Unicode case folding changes.
+    """
+    if a == b:
+        return True
+    try:
+        return bool(
+            re.fullmatch(re.escape(a), b, re.IGNORECASE)
+            or re.fullmatch(re.escape(b), a, re.IGNORECASE)
+        )
+    except re.error:
+        return False
 
 
 def _char_in_atom(ch: str, descriptor: tuple) -> bool:
@@ -385,7 +409,7 @@ def _char_in_atom(ch: str, descriptor: tuple) -> bool:
     if kind == "space":
         return ch.isspace()
     if kind == "class":
-        return ch in descriptor[1]
+        return any(_ignorecase_char_overlap(ch, listed) for listed in descriptor[1])
     return False
 
 
@@ -395,15 +419,19 @@ def _atoms_overlap(a: Optional[tuple], b: Optional[tuple]) -> bool:
     Two adjacent unbounded quantifiers only create backtracking ambiguity when
     their atoms can match the same input. ``a*a*a*`` (all ``a``) is ambiguous;
     ``ab*ab*`` (the ``b*`` are pinned apart by the mandatory ``a``) is not.
+    Literal and positive-class comparisons use case-insensitive equivalence
+    because the rules they vet compile with ``re.IGNORECASE`` by default.
     """
     if a is None or b is None:
         return False
     if a[0] == "broad" or b[0] == "broad":
         return True
     if a[0] == "lit" and b[0] == "lit":
-        return a[1] == b[1]
+        return _ignorecase_char_overlap(a[1], b[1])
     if a[0] == "class" and b[0] == "class":
-        return bool(a[1] & b[1])
+        return any(_char_in_atom(ch, b) for ch in a[1]) or any(
+            _char_in_atom(ch, a) for ch in b[1]
+        )
     if a[0] == "lit":
         return _char_in_atom(a[1], b)
     if b[0] == "lit":
