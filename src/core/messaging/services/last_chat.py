@@ -481,43 +481,51 @@ class LastChatService:
         # moves from N lookups to the batch map.
         servers = self._get_servers_module()
         resolved = {}
+        # Strict-parse each raw conversation id ONCE and carry the result into
+        # the emission pass below. The old path parsed every id twice (once to
+        # resolve its channel, once to re-key the verdict map), paying the pure
+        # snowflake check twice per row on every page.
+        parsed_ids = []
         for data in normalized:
             raw_conv = data.get("conversation_id")
             if not raw_conv:
+                parsed_ids.append(None)
                 continue
             try:
                 conv_id = parse_id(raw_conv, "conversation_id")
             except (HardeningViolation, TypeError, ValueError):
+                parsed_ids.append(None)
                 continue
+            parsed_ids.append(conv_id)
             resolved[conv_id] = self._resolve_conversation_channel(
                 user_id, conv_id, servers
             )
         verdicts = self._batch_recent_chat_read_verdicts(user_id, resolved, servers)
 
         results = []
-        for data in normalized:
+        for data, conv_id in zip(normalized, parsed_ids):
             # Verify user is still a participant.  A row without a
             # conversation id cannot be authorized and is dropped.
-            conv_id = data.get("conversation_id")
-            if not conv_id:
+            raw_conv = data.get("conversation_id")
+            if not raw_conv:
+                continue
+            if conv_id is None:
+                # Strict parse already failed in the resolution pass; that
+                # malformed id never earned a verdict and still fails closed.
                 continue
             if bulk_check is not None:
                 try:
-                    permitted = allowed.get(int(conv_id), False)
+                    permitted = allowed.get(int(raw_conv), False)
                 except (TypeError, ValueError):
                     permitted = False
             else:
-                permitted = checker.is_participant(conv_id, user_id)
+                permitted = checker.is_participant(raw_conv, user_id)
             if not permitted:
                 continue
 
-            # The read gate is keyed by a strict-int conversation id. Malformed
-            # ids were never resolved above and fail closed here.
-            try:
-                key = parse_id(conv_id, "conversation_id")
-            except (HardeningViolation, TypeError, ValueError):
-                continue
-            gate = resolved.get(key, False)
+            # Reuse the strict-int conversation id parsed in the resolution
+            # pass; re-parsing here was the redundant second pass.
+            gate = resolved.get(conv_id, False)
             if gate is None:
                 # Genuine DM/group (or a store with no channel table): no read
                 # grant applies, same as the original gate.
