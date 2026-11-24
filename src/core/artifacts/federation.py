@@ -262,7 +262,14 @@ class HttpFederationTransport:
 
         for attempt in range(self._max_retries + 1):
             try:
-                with httpx.Client(timeout=self._timeout) as client:
+                # The SSRF gate pinned this connection to the approved IP.
+                # With trust_env enabled httpx would instead send the pinned
+                # request to HTTP_PROXY/HTTPS_PROXY — an authority the gate
+                # never vetted — and automatic redirects could reconnect to
+                # another unvetted authority. Stay on the pinned address.
+                with httpx.Client(
+                    timeout=self._timeout, trust_env=False, follow_redirects=False
+                ) as client:
                     response = client.post(
                         request_url,
                         content=body,
