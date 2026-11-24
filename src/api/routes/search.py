@@ -6,7 +6,7 @@ import copy
 import time
 from collections import OrderedDict
 from dataclasses import asdict
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
@@ -409,6 +409,42 @@ async def search_servers(
         raise HTTPException(status_code=500, detail="Internal search error")
 
 
+# Indexer ``get_stats()`` implementations put ``str(exc)`` under ``error`` when
+# their backend probe fails (postgres/sqlite_fts5/meilisearch/elasticsearch).
+# That text can embed a DSN with an embedded password, a backend hostname, a
+# filesystem path, or query text. ``/search/health`` is readable by any
+# authenticated user, so relay only known scalar health facts and drop every
+# other key -- including ``error`` -- rather than echoing raw backend detail.
+_ALLOWED_SEARCH_BACKENDS = frozenset(
+    {"sqlite_fts5", "postgres", "elasticsearch", "meilisearch"}
+)
+_MAX_SEARCH_STAT_COUNT = 10**12
+
+
+def _safe_search_stats(stats: Any) -> Dict[str, Any]:
+    """Project indexer stats down to bounded, launcher-safe scalars.
+
+    Fail closed: anything not explicitly allowlisted (notably the raw
+    ``error`` string from a failed backend) is omitted from the response.
+    """
+    if not isinstance(stats, dict):
+        return {}
+    safe: Dict[str, Any] = {}
+    backend = stats.get("backend")
+    if isinstance(backend, str) and backend in _ALLOWED_SEARCH_BACKENDS:
+        safe["backend"] = backend
+    for key in ("message_count", "user_count", "server_count"):
+        value = stats.get(key)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and 0 <= value <= _MAX_SEARCH_STAT_COUNT
+        ):
+            safe[key] = value
+    safe["healthy"] = bool(stats.get("healthy", False))
+    return safe
+
+
 @router.get(
     "/health",
     summary="Search health",
@@ -490,7 +526,10 @@ async def search_health(
             "backend": backend,
             "indexer": indexer_name,
             "healthy": healthy,
-            "stats": stats,
+            # SECURITY: indexer failure stats embed raw str(exc) under
+            # "error" (DSNs/passwords, hostnames, paths). Project to safe
+            # scalars before returning this to any authenticated caller.
+            "stats": _safe_search_stats(stats),
         }
     except Exception as e:
         logger.error(f"Search health failed: {e}", exc_info=True)
