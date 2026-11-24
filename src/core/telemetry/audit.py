@@ -45,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -348,14 +349,38 @@ class AuditChain:
             raise HardeningViolation(f"audit head is unreadable: {exc}") from exc
 
     def _write_head(self, count: int, last_hash: str) -> None:
-        tmp_path = self.head_path.with_suffix(".head.tmp")
         payload = json.dumps({"count": count, "last_hash": last_hash}, sort_keys=True)
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            handle.write(payload + "\n")
-            handle.flush()
-            if self.durable:
-                os.fsync(handle.fileno())
-        os.replace(tmp_path, self.head_path)
+        # SECURITY: the old code wrote to the predictable ``<head>.head.tmp``
+        # with ``open(path, "w")``, which follows symlinks. A local actor who
+        # can create files in the audit directory could plant a symlink at that
+        # name and have the head JSON clobber an arbitrary writable file.
+        # Create the temp in the same directory with ``mkstemp`` (unpredictable
+        # name, O_CREAT|O_EXCL|O_NOFOLLOW, 0600) so a pre-planted symlink at the
+        # old predictable name is never followed, then rename atomically into
+        # place. ``os.replace`` replaces the destination entry rather than
+        # following a symlink there, so this closes the whole write path.
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".head-", suffix=".tmp", dir=str(self.head_path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload + "\n")
+                handle.flush()
+                if self.durable:
+                    os.fsync(handle.fileno())
+                fd = -1
+            os.replace(tmp_path, str(self.head_path))
+        except BaseException:
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     # ------------------------------------------------------------------
     # Append-only writes
