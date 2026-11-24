@@ -121,7 +121,12 @@ def test_bot_token_denied_when_owner_row_missing(db, auth_manager):
 def test_live_verifier_enforces_owner_ceiling_in_source():
     """Pin the live verifier so a refactor cannot silently drop the ceiling."""
     source = inspect.getsource(VerificationMixin._verify_bot_token)
-    assert "SELECT permissions FROM auth_users" in source
+    # The owner-grants SELECT was widened (and split across two literals) to
+    # also gate bot credentials on the owner's account state. Pin both the
+    # permissions column and the auth_users lookup so a revert to a bot-only
+    # SELECT — or one that stops reading the owner's current grants — goes red.
+    assert "SELECT permissions," in source
+    assert "FROM auth_users WHERE id = ?" in source
     assert "has_permission(owner_perms, perm)" in source
     assert "if not owner_row" in source
     assert "permissions=effective_perms" in source
