@@ -93,7 +93,10 @@ DOCUMENTED_SITES: dict[tuple[str, str, str, str], str] = {
     ),
     (
         "src/core/antispam/detector.py",
-        "_linear_glob_match",
+        # The per-segment compile moved out of `_linear_glob_match` into the
+        # cached `_glob_segment_tokens` helper; the two-pointer linear matcher
+        # itself is unchanged. Both names are pinned below.
+        "_glob_segment_tokens",
         "re.compile",
         "translated",
     ): (
@@ -791,7 +794,12 @@ def test_stored_glob_sink_is_fixed_and_vetted(commit_sha):
     check_message = body_of("_check_message")
     assert "fnmatch.fnmatchcase(" not in check_message
     assert "_safe_fnmatchcase(canonical, canonical_pattern)" in check_message
-    for helper in ("_safe_fnmatchcase", "_has_glob_redos_risk", "_linear_glob_match"):
+    for helper in (
+        "_safe_fnmatchcase",
+        "_has_glob_redos_risk",
+        "_glob_segment_tokens",
+        "_linear_glob_match",
+    ):
         assert f"def {helper}(" in detector, f"{helper} missing from committed blob"
 
     sites = _collect_sites(commit_sha)
