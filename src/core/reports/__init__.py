@@ -358,7 +358,12 @@ def report_message(
         except Exception as e:
             logger.warning(f"Failed to extract attachments for media report: {e}")
 
-    logger.info(f"Message {message_id} reported by user {reporter_id}: {reason}")
+    # ``reason`` is user-supplied free text that routinely quotes the reported
+    # message and pastes personal details; keep it out of the application log.
+    # IDs and the closed category enum retain the moderation signal.
+    logger.info(
+        "Message %s reported by user %s (category=%s)", message_id, reporter_id, category
+    )
 
     return MessageReport(
         id=report_id,
@@ -608,7 +613,13 @@ def report_user(
         ),
     )
 
-    logger.info(f"User {reported_user_id} reported by user {reporter_id}: {reason}")
+    # Free-text ``reason`` stays out of logs; see the message-report call above.
+    logger.info(
+        "User %s reported by user %s (category=%s)",
+        reported_user_id,
+        reporter_id,
+        category,
+    )
 
     return UserReport(
         id=report_id,
