@@ -629,7 +629,19 @@ class AuditChain:
                             return self._fail(
                                 strict, count, f"sequence gap at line {line_num}"
                             )
-                        if record.get("prev") != expected_prev:
+                        # SECURITY: the prev link is the preceding row's
+                        # HMAC-SHA256 checksum -- a secret-derived integrity
+                        # value. A short-circuit ``!=`` hands a tamperer who can
+                        # submit crafted rows a prefix/length timing oracle.
+                        # ``compare_digest`` removes it; the isinstance guard
+                        # keeps a missing/non-string link failing closed.
+                        prev = record.get("prev")
+                        if not (
+                            isinstance(prev, str)
+                            and hmac.compare_digest(
+                                prev.encode("utf-8"), expected_prev.encode("utf-8")
+                            )
+                        ):
                             return self._fail(
                                 strict, count, f"prev_hash mismatch at line {line_num}"
                             )
@@ -674,7 +686,16 @@ class AuditChain:
                         count,
                         f"entry count {count} does not match head count {head['count']}",
                     )
-                if expected_prev != head["last_hash"]:
+                # Same secret-derived integrity value as the per-row links;
+                # keep the tail check constant-time and fail-closed too.
+                head_last_hash = head["last_hash"]
+                if not (
+                    isinstance(head_last_hash, str)
+                    and hmac.compare_digest(
+                        expected_prev.encode("utf-8"),
+                        head_last_hash.encode("utf-8"),
+                    )
+                ):
                     return self._fail(
                         strict, count, "head hash mismatch (tail truncation)"
                     )
