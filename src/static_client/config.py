@@ -262,12 +262,85 @@ def _is_fail_closed_csp(value: str) -> bool:
     return True
 
 
-def _coerce_content_security_policy(
-    value: Any, default: Optional[str] = None
-) -> str:
+def _coerce_content_security_policy(value: Any, default: Optional[str] = None) -> str:
     if default is None:
         default = SecurityHeadersConfig().content_security_policy
     if isinstance(value, str) and _is_fail_closed_csp(value):
+        return value
+    return default
+
+
+# ``permissions_policy`` is read by the outermost static-client middleware and
+# stamped on every SPA document, including the auth pages; the API perimeter's
+# canonical Permissions-Policy never reaches those responses. Before the fix it
+# used a plain ``_coerce_str``, so an operator value granting a capability to
+# ``*`` (``geolocation=*, camera=*``) was served verbatim. Only policies whose
+# every allowlist stays restrictive are accepted; anything else collapses to
+# the canonical default.
+
+
+def _parse_permissions_policy(value: str) -> Optional[List[Tuple[str, frozenset]]]:
+    """Split a Permissions-Policy into ``(feature, allowlist_tokens)`` pairs.
+
+    Directives are comma-separated, but allowlists may themselves contain
+    commas (multiple origins), so separators are only recognised outside
+    parentheses. ``None`` means the grammar is malformed and the caller must
+    fail closed.
+    """
+    parts: List[str] = []
+    buffer: List[str] = []
+    depth = 0
+    for char in value:
+        if char == "(":
+            depth += 1
+            buffer.append(char)
+        elif char == ")":
+            depth = max(depth - 1, 0)
+            buffer.append(char)
+        elif char in ",;" and depth == 0:
+            parts.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(char)
+    parts.append("".join(buffer))
+
+    parsed: List[Tuple[str, frozenset]] = []
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        name, separator, allowlist = chunk.partition("=")
+        name = name.strip().lower()
+        if not separator or not name or not name.replace("-", "").isalnum():
+            return None
+        allowlist = allowlist.strip()
+        if allowlist.startswith("(") and allowlist.endswith(")"):
+            allowlist = allowlist[1:-1]
+        elif "(" in allowlist or ")" in allowlist:
+            return None
+        tokens = frozenset(
+            token.strip().strip("\"'").lower()
+            for token in allowlist.replace(",", " ").split()
+        )
+        parsed.append((name, tokens))
+    return parsed or None
+
+
+def _is_fail_closed_permissions_policy(value: str) -> bool:
+    directives = _parse_permissions_policy(value)
+    if directives is None:
+        return False
+    # Inspect every directive instance, not just the last one for a feature:
+    # browsers disagree on duplicate handling, so a conflicting ``*`` anywhere
+    # is treated as a downgrade. An origin token can never legitimately contain
+    # ``*``, so any such token is likewise rejected.
+    return not any("*" in token for _feature, tokens in directives for token in tokens)
+
+
+def _coerce_permissions_policy(value: Any, default: Optional[str] = None) -> str:
+    if default is None:
+        default = SecurityHeadersConfig().permissions_policy
+    if isinstance(value, str) and _is_fail_closed_permissions_policy(value):
         return value
     return default
 
@@ -357,9 +430,8 @@ def get_static_client_config() -> StaticClientConfig:
             ),
             x_frame_options=_coerce_frame_options(sec_raw.get("x_frame_options")),
             referrer_policy=_coerce_referrer_policy(sec_raw.get("referrer_policy")),
-            permissions_policy=_coerce_str(
-                sec_raw.get("permissions_policy"),
-                "geolocation=(), microphone=(self), camera=()",
+            permissions_policy=_coerce_permissions_policy(
+                sec_raw.get("permissions_policy")
             ),
             content_security_policy=_coerce_content_security_policy(
                 sec_raw.get("content_security_policy")
