@@ -10,6 +10,7 @@ from ..exceptions import (
     ConversationAccessDeniedError,
     ParticipantNotFoundError,
     ParticipantExistsError,
+    ParticipantLimitError,
 )
 from .base import BaseService
 from src.core.base import SnowflakeID
@@ -51,18 +52,54 @@ class ParticipantService(BaseService):
         conversation_id: SnowflakeID,
         user_id: SnowflakeID,
         role: ParticipantRole,
+        max_count: Optional[int] = None,
         auto_commit: bool = True,
     ) -> Participant:
-        """Add a participant to a conversation."""
+        """Add a participant to a conversation.
+
+        ``max_count`` is the conversation's authoritative ``max_participants``
+        cap. When a caller does not supply it, the cap is read from the
+        conversation row so every call path (including group creation)
+        enforces the real per-conversation value. A caller's advisory
+        ``participant_count`` read is deliberately NOT trusted: the guarded
+        INSERT below re-counts inside the statement and fails closed on a
+        ``rowcount == 0`` rejection, so two concurrent adds can never push a
+        conversation past its cap.
+        """
         if self._repo.exists(conversation_id, user_id):
             raise ParticipantExistsError("User is already a participant")
+
+        if max_count is None:
+            conv_row = self._db.fetch_one(
+                "SELECT max_participants FROM msg_conversations "
+                "WHERE id = ? AND deleted = 0",
+                (conversation_id,),
+            )
+            max_count = (
+                int(conv_row["max_participants"])
+                if conv_row and conv_row.get("max_participants") is not None
+                else int(self._get_config("max_group_participants", 100))
+            )
+        max_count = max(1, int(max_count))
 
         now = self._get_timestamp()
         part_id = self._generate_id()
 
-        self._repo.create(
-            part_id, conversation_id, user_id, role, now, auto_commit=auto_commit
+        inserted = self._repo.create_within_quota(
+            part_id,
+            conversation_id,
+            user_id,
+            role,
+            now,
+            max_count=max_count,
+            auto_commit=auto_commit,
         )
+        if inserted <= 0:
+            raise ParticipantLimitError(
+                "Conversation has reached maximum participants",
+                max_count,
+                max_count,
+            )
 
         # ORPHAN-FIX: we no longer use the ``@cached`` decorator on
         # ``get_participant_ids`` (audit-trail: prior session dropped

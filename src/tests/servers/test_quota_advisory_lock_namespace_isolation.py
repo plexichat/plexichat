@@ -84,6 +84,12 @@ _QUOTA_LOCKS = {
         "core/messaging/repositories/attachment.py",
         {0x41545443},
     ),
+    # Per-conversation participant count quota. Namespace 0x50415254 ('PART')
+    # is exclusive to this quota and disjoint from every other quota namespace.
+    "participant-count": (
+        "core/messaging/repositories/participant.py",
+        {0x50415254},
+    ),
 }
 
 # Single-argument locks use the whole 64-bit keyspace (no first-key namespace)
