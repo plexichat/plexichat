@@ -195,7 +195,17 @@ class DSARManager:
             {"request_id": request_id, "admin_id": admin_id, "reason": reason},
         )
 
-        logger.info(f"DSAR: Admin {admin_id} denied request {request_id}: {reason}")
+        # ``reason`` is admin-supplied free text that can carry personal
+        # details (names, case notes, contact info). The shared log sanitizer
+        # masks emails, credentials and query secrets but not arbitrary prose,
+        # so keep the value out of the application log. IDs and the reason
+        # length retain the operational signal without the PII.
+        logger.info(
+            "DSAR: Admin %s denied request %s (reason_len=%d)",
+            admin_id,
+            request_id,
+            len(reason or ""),
+        )
 
         return self._get_request_by_id(request_id)
 
