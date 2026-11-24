@@ -127,13 +127,32 @@ def test_mark_all_server_read_query_count_is_bounded_by_batching(
         f"batched {batched_queries} queries"
     )
 
-    # 2. Sub-linear: the batched path uses fewer round trips than channels.
-    assert batched_queries < N_CHANNELS
+    # 2. Bounded core plus one authoritative per-channel gate. Commit
+    #    801de447b added a fail-closed liveness check to is_participant
+    #    (``SELECT deleted FROM msg_conversations WHERE id = ?``) and
+    #    mark_all_server_read deliberately recomputes ``channels_marked`` by
+    #    calling is_participant once per conversation. From a cold cache that
+    #    makes one query per channel mandatory, so the old "strictly fewer
+    #    than N" ceiling is stale. The batched mark_read_bulk path itself is
+    #    still bounded; allow the N mandatory gates plus a small constant for
+    #    its chunked participation / MAX(id) / status / read-position probes.
+    _BATCH_CORE_OVERHEAD = 10
+    assert batched_queries < N_CHANNELS + _BATCH_CORE_OVERHEAD, (
+        "batched mark-all exceeded the bounded core plus the per-channel "
+        "deleted-channel gate: "
+        f"{N_CHANNELS} channels -> {batched_queries} queries "
+        f"(ceiling {N_CHANNELS + _BATCH_CORE_OVERHEAD})"
+    )
 
-    # 3. Bounded: cost does not grow with the channel count (allowing a small
-    #    slack for chunk boundaries).
-    assert batched_queries <= small_queries + 2, (
-        "batched mark-all query count grew with channel count: "
+    # 3. Growth is exactly the one authoritative deleted-channel check per
+    #    extra channel, NOT the O(N) full-mark_read fan-out. With 20 vs 4
+    #    channels the only expected delta is the 16 extra liveness probes, so
+    #    re-baseline the old "+2" slack on top of that per-channel delta.
+    _DELETED_GATE_DELTA = N_CHANNELS - SMALL_CHANNELS
+    assert batched_queries <= small_queries + _DELETED_GATE_DELTA + 2, (
+        "batched mark-all query count grew beyond the per-channel "
+        "deleted-channel gate: "
         f"{SMALL_CHANNELS} channels -> {small_queries}, "
-        f"{N_CHANNELS} channels -> {batched_queries}"
+        f"{N_CHANNELS} channels -> {batched_queries}, "
+        f"expected delta <= {_DELETED_GATE_DELTA} + 2"
     )
