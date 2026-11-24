@@ -6,16 +6,15 @@ request. Without a dedicated gate an attacker holding the token (e.g. from a
 leaked chat message) can guess the password at the process-wide user/IP rate
 (default: thousands of requests per user), making the password decorative.
 
-The fix adds a per-link, token-fingerprint-keyed attempt budget that is checked
-BEFORE the manager's password verification, so failed guesses count too. These
-tests lock in both the fail-closed behavior and the no-token-leak property of
-the rate-limit key.
+The fix adds an attempt budget keyed on the trusted client source (not on the
+caller-rotatable token) that is checked BEFORE the manager's password
+verification, so failed guesses count too. These tests lock in both the
+fail-closed behavior and the no-token-leak property of the rate-limit key.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import types
 
 import pytest
@@ -59,14 +58,20 @@ def _allow(monkeypatch):
     monkeypatch.setattr(share_links, "check_rate_limit", lambda *a, **k: (True, 9))
 
 
-def test_rate_limit_key_is_a_token_fingerprint():
-    key = share_links._share_link_verify_key(TOKEN)
+def test_rate_limit_key_is_a_trusted_source_fingerprint():
+    key = share_links._share_link_verify_key("203.0.113.7")
     assert key.startswith("stash:share-link-verify:")
     assert TOKEN not in key
-    assert key.endswith(hashlib.sha256(TOKEN.encode("utf-8")).hexdigest())
-    # The same token always maps to the same bucket; distinct tokens do not.
-    assert key == share_links._share_link_verify_key(TOKEN)
-    assert key != share_links._share_link_verify_key(TOKEN + "x")
+    # The same trusted source always maps to the same bucket; a caller cannot
+    # mint a fresh budget by rotating the bearer token in the request body.
+    assert key == share_links._share_link_verify_key("203.0.113.7")
+    assert key != share_links._share_link_verify_key("203.0.113.8")
+    # Missing sources and unparseable sources each fold to one shared
+    # fail-closed floor; neither can be rotated into a fresh bucket.
+    fallback = share_links._share_link_verify_key(None)
+    assert fallback == share_links._share_link_verify_key("")
+    invalid = share_links._share_link_verify_key("not-an-ip")
+    assert invalid == share_links._share_link_verify_key("another-garbage-source")
 
 
 @pytest.mark.parametrize(

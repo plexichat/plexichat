@@ -134,11 +134,14 @@ DOCUMENTED_AUTHORITATIVE: dict[tuple[str, str], tuple[str, str]] = {
         "api/routes/suite/stash/share_links.py",
         "_enforce_share_link_verify_limit",
     ): (
-        "share-link token fingerprint",
-        "Share-link verification is authorized by the link token itself. "
-        "_share_link_verify_key returns a SHA-256 fingerprint, so guesses are "
-        "throttled per credential without persisting the bearer token and "
-        "without descending to a user-owned bucket.",
+        "trusted client IP fingerprint",
+        "Share-link verification is anonymous with respect to the guess "
+        "budget: body.token is a caller-rotatable bearer value, so a bucket "
+        "keyed on its SHA-256 fingerprint handed every token a fresh budget. "
+        "_share_link_verify_key now fingerprints the canonical trusted client "
+        "address, folding missing/unparseable sources into one shared bucket; "
+        "the token is never written to the limiter keyspace and there is no "
+        "current_user.user_id principal to gate on this path.",
     ),
     (
         "api/routes/suite/stash/grants.py",
