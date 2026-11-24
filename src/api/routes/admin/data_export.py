@@ -37,6 +37,7 @@ from src.core.dsar import (
     generate_manual,
 )
 from src.core.dsar.security import InvalidExportInput, validate_export_id
+from src.core.telemetry.scrubbing import redact_secrets
 
 router = APIRouter()
 
@@ -58,6 +59,12 @@ REQUEST_RESPONSE_COLUMNS = (
     "error_message",
 )
 
+# Free-text columns served by both DSAR admin reads. Write-time scrubbing only
+# protects rows written after it landed; an older row can still carry a pasted
+# credential in its denial reason or processing error. Redact these fields on
+# read so a historical row cannot leak a secret to an authorized reviewer.
+_RESPONSE_TEXT_FIELDS = ("denial_reason", "error_message")
+
 # The detail read used ``SELECT *``, pulling ``storage_path`` (server
 # filesystem layout), ``checksum`` and ``metadata`` into the process on every
 # view even though ``_serialize_request`` never emits them. Project exactly the
@@ -72,6 +79,9 @@ _REQUEST_DETAIL_SQL = (
 def _serialize_request(row: dict) -> dict:
     record = dict(row or {})
     serialized = {key: record.get(key) for key in REQUEST_RESPONSE_COLUMNS}
+    for field in _RESPONSE_TEXT_FIELDS:
+        if field in serialized:
+            serialized[field] = redact_secrets(serialized[field])
     # ``dsar_requests`` ids are 64-bit snowflakes (``generate_snowflake_id``),
     # so ``id``/``user_id``/``admin_id`` must cross the wire as decimal
     # strings — a JS Number rounds them past 2**53 and the admin UI would
