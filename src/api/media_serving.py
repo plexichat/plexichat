@@ -638,7 +638,14 @@ def register_attachment_route(app: FastAPI) -> None:
                     "Cache-Control": "private, max-age=3600",
                     "ETag": etag,
                     "Accept-Ranges": "bytes",
-                    "Vary": "Origin, Range",
+                    # Access is decided by the caller's Authorization bearer
+                    # token OR the plexichat_token cookie plus a per-file
+                    # access check. A shared cache keyed only by the URL path
+                    # (or one configured to cache despite ``private``) would
+                    # otherwise replay one user's private attachment to a
+                    # different user of that cache. Vary on both credential
+                    # carriers so neither can cross a cache boundary.
+                    "Vary": "Authorization, Cookie, Origin, Range",
                     "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
                     **cors_headers,
                 }
