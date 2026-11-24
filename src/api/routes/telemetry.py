@@ -13,6 +13,7 @@ import re
 import utils.config as config
 import utils.logger as logger
 from src.api.dependencies import get_optional_user
+from src.api.json_depth_guard import JSONTooDeep, JSONTooWide, scan_json_depth
 from src.api.request_guards import read_body_capped
 from src.core.auth.models import TokenInfo
 from src.api.schemas.telemetry import TelemetrySubmission, TelemetryResponse
@@ -240,6 +241,38 @@ async def submit_csp_report(
                 )
             body_parts.append(chunk)
         body = b"".join(body_parts)
+        # JSONDepthGuardMiddleware only scans bodies advertised as
+        # application/json or *+json. CSP reports arrive as
+        # application/csp-report (and can be sent as multipart), so this route
+        # is the only place that can stop an attacker from skipping the
+        # structural ceilings simply by choosing a non-JSON Content-Type.
+        # Apply the same scan to the raw bytes *before* json.loads walks them,
+        # and fail closed with the same 413 the middleware would return.
+        try:
+            scan_json_depth(body)
+        except JSONTooDeep as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body nesting depth exceeds limit",
+                        "max_depth": exc.limit,
+                    }
+                },
+            ) from exc
+        except JSONTooWide as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body container entries exceed limit",
+                        "max_entries": exc.limit,
+                    }
+                },
+            ) from exc
+
         try:
             report = json.loads(body)
         except Exception:
