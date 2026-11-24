@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from src.core.base import SnowflakeID
+from src.core.security.hardening import HardeningViolation, parse_id
 
 from ...channel_access_cache import get_channel_access_cache
 from ...models import Role, AuditLogAction
@@ -394,18 +395,38 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             raise MemberNotFoundError("Member not found")
 
         allowed = set(allowed_role_ids or [])
+        # Validate the whole caller-selected id list before opening the write
+        # transaction: one malformed entry in an otherwise valid batch must
+        # fail closed with NO partial grants already committed.
+        for selected_id in role_ids:
+            if selected_id not in allowed:
+                continue
+            try:
+                parse_id(selected_id, "role ID")
+            except (HardeningViolation, TypeError, ValueError) as exc:
+                raise PermissionDeniedError(
+                    "Onboarding role whitelist contains a malformed role id"
+                ) from exc
         now = self.manager._get_timestamp()
         assigned: List[SnowflakeID] = []
         # A grantability-verified payload is required for each role when the
-        # caller supplies snapshots. Normalize keys once so string/int ids match.
+        # caller supplies snapshots. Every key is an id from the batch that
+        # authorized the grant, so parse EACH one through the strict ASCII
+        # snowflake gate. Bare ``int()`` laundered bool/float/homoglyph keys
+        # (``True``->1, ``6.9``->6, ``"٦"``->6) into a DIFFERENT role id and let
+        # a malformed entry supply the CAS payload for that id's write. A bad
+        # key fails the whole operation closed before any grant is made.
         snapshots: Dict[int, Any] = {}
         if permission_snapshots is not None:
-            try:
-                snapshots = {
-                    int(k): v for k, v in permission_snapshots.items() if v is not None
-                }
-            except (TypeError, ValueError):
-                snapshots = {}
+            for raw_key, value in permission_snapshots.items():
+                if value is None:
+                    continue
+                try:
+                    snapshots[parse_id(raw_key, "permission snapshot role ID")] = value
+                except (HardeningViolation, TypeError, ValueError) as exc:
+                    raise PermissionDeniedError(
+                        "Onboarding role whitelist has a malformed permission snapshot"
+                    ) from exc
 
         # Self-service onboarding grants the same permission bits as
         # ``assign_role``, so it takes the same two advisory locks (fixed
@@ -437,21 +458,28 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                 for role_id in role_ids:
                     if role_id not in allowed:
                         continue
+                    # ``selected_roles`` is a caller-supplied id list. Parse
+                    # each entry with the same strict gate as the snapshot
+                    # keys so a coercible token cannot launder into a
+                    # different role id and reach the grant below.
+                    try:
+                        granted_role_id = parse_id(role_id, "role ID")
+                    except (HardeningViolation, TypeError, ValueError) as exc:
+                        raise PermissionDeniedError(
+                            "Onboarding role whitelist contains a malformed role id"
+                        ) from exc
                     # When the caller verified grantability against a payload
                     # snapshot, require it for this role. A missing/malformed
                     # snapshot fails closed (the check that authorized this
                     # write never produced a usable value for this role).
                     snapshot = None
                     if permission_snapshots is not None:
-                        try:
-                            snapshot = snapshots.get(int(role_id))
-                        except (TypeError, ValueError):
-                            snapshot = None
+                        snapshot = snapshots.get(granted_role_id)
                         if not isinstance(snapshot, str):
                             continue
                     row = self.db.fetch_one(
                         "SELECT * FROM srv_roles WHERE id = ? AND deleted = 0",
-                        (role_id,),
+                        (granted_role_id,),
                     )
                     if not row or row["server_id"] != server_id:
                         continue
@@ -484,10 +512,10 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
 
                     existing = self.db.fetch_one(
                         "SELECT 1 FROM srv_member_roles WHERE member_id = ? AND role_id = ?",
-                        (member.id, role_id),
+                        (member.id, granted_role_id),
                     )
                     if existing:
-                        assigned.append(role_id)
+                        assigned.append(granted_role_id)
                         continue
 
                     # Bind the INSERT to the exact permission payload the
@@ -502,11 +530,7 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                             " AND EXISTS (SELECT 1 FROM srv_roles pr "
                             "WHERE pr.id = ? AND pr.permissions = ?)"
                         )
-                        try:
-                            guard_role_id = int(role_id)
-                        except (TypeError, ValueError):
-                            guard_role_id = role_id
-                        guard_params = (guard_role_id, snapshot)
+                        guard_params = (granted_role_id, snapshot)
                     cursor = self.db.execute(
                         "INSERT INTO srv_member_roles "
                         "(id, member_id, role_id, assigned_at, assigned_by) "
@@ -514,7 +538,7 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                         (
                             self.manager._generate_id(),
                             member.id,
-                            role_id,
+                            granted_role_id,
                             now,
                             user_id,
                             *guard_params,
@@ -534,9 +558,9 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                         AuditLogAction.MEMBER_ROLE_ADD,
                         "member",
                         user_id,
-                        {"role_id": role_id},
+                        {"role_id": granted_role_id},
                     )
-                    assigned.append(role_id)
+                    assigned.append(granted_role_id)
 
             if assigned:
                 from src.core.database import invalidate_pattern
