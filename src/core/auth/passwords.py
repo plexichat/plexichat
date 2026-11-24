@@ -25,6 +25,14 @@ from ._lazy import _get_auth_manager
 # the API schema. This matches the request-schema cap of 1024 characters.
 _ABSOLUTE_MAX_PASSWORD_LENGTH = 1024
 
+# Symmetric lower bound. Every credential-setting path (registration, change,
+# reset, and the admin setters) funnels through ``validate_password``. Without
+# a floor here, an operator who lowers ``authentication.password.min_length``
+# and disables the composition checks can install a one-character password on
+# any of those paths; the hard maximum above defends only the other end of the
+# range. Config may *raise* the minimum, never lower it below this value.
+_ABSOLUTE_MIN_PASSWORD_LENGTH = 12
+
 # Every glyph here is a member of the ``require_special`` regex enforced by
 # ``validate_password`` below, so a password carrying one of them can never be
 # rejected for lacking a special character.
@@ -212,7 +220,12 @@ def validate_password(password: str) -> PasswordValidation:
     issues = []
     score = 0
 
-    min_length = pwd_config.get("min_length", 12)
+    # Clamp from below as well as above: neither a misconfigured nor a
+    # deliberately weakened operator policy may admit a trivially short
+    # credential. A stricter configured minimum still wins.
+    min_length = max(
+        pwd_config.get("min_length", 12), _ABSOLUTE_MIN_PASSWORD_LENGTH
+    )
     max_length = min(pwd_config.get("max_length", 128), _ABSOLUTE_MAX_PASSWORD_LENGTH)
 
     if len(password) < min_length:
