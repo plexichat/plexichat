@@ -194,6 +194,28 @@ def _coerce_referrer_policy(value: Any, default: str = _REFERRER_POLICY_DEFAULT)
     return default
 
 
+# The static-client middleware is outermost and short-circuits the API's
+# fail-closed security-header stamper for every SPA path, including the client's
+# authentication pages (login / registration / password reset).  Those are the
+# documents an attacker wants to frame, so the directive emitted here is the
+# ONLY effective X-Frame-Options boundary for them.  Only the two modern
+# framing directives that every mainstream browser honours are accepted.
+# ``ALLOW-FROM`` is obsolete (ignored by current Chromium/Firefox) and its
+# origin grammar is parser-differential territory, and anything empty,
+# comma-joined or arbitrary collapses to the canonical restrictive value so an
+# operator typo cannot silently reopen clickjacking / login-CSRF on the auth UI.
+_FRAME_OPTIONS_DEFAULT = "SAMEORIGIN"
+_RESTRICTIVE_FRAME_OPTIONS = frozenset({"DENY", "SAMEORIGIN"})
+
+
+def _coerce_frame_options(value: Any, default: str = _FRAME_OPTIONS_DEFAULT) -> str:
+    if isinstance(value, str):
+        candidate = value.strip().upper()
+        if candidate in _RESTRICTIVE_FRAME_OPTIONS:
+            return candidate
+    return default
+
+
 def get_static_client_config() -> StaticClientConfig:
     """Load :class:`StaticClientConfig` from the central config store.
 
@@ -277,7 +299,7 @@ def get_static_client_config() -> StaticClientConfig:
             x_content_type_options=_coerce_str(
                 sec_raw.get("x_content_type_options"), "nosniff"
             ),
-            x_frame_options=_coerce_str(sec_raw.get("x_frame_options"), "SAMEORIGIN"),
+            x_frame_options=_coerce_frame_options(sec_raw.get("x_frame_options")),
             referrer_policy=_coerce_referrer_policy(sec_raw.get("referrer_policy")),
             permissions_policy=_coerce_str(
                 sec_raw.get("permissions_policy"),
