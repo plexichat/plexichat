@@ -64,7 +64,16 @@ class IpBlacklistMixin(AuthManagerProtocol):
         # this upsert would re-cache the still-"not blocked" verdict, leaving a
         # just-blocked IP able to pass the gate for the rest of the TTL.
         invalidate_pattern("ip_blocked:*")
-        logger.info(f"IP blocked by {blocked_by}: {reason}")
+        # ``reason`` is admin-supplied free text that can carry personal
+        # details (names, case notes, contact info). The shared log sanitizer
+        # masks emails, credentials and query secrets but not arbitrary prose,
+        # so keep the value out of the application log. The admin ID and the
+        # reason length retain the operational signal without the PII.
+        logger.info(
+            "IP blocked by %s (reason_len=%d)",
+            blocked_by,
+            len(reason or ""),
+        )
         return True
 
     def unblock_ip(self, ip_address: str) -> bool:
