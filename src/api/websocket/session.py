@@ -162,6 +162,21 @@ def _size_key(value: Any) -> Any:
 #: safe direction versus unbounded memory growth.
 MAX_LOCAL_SESSIONS = 8192
 
+#: Hard ceiling on sockets tracked by one worker's ``_connections`` registry,
+#: including sockets that have NOT yet sent IDENTIFY. The per-user cap cannot
+#: bound an anonymous flood: the public gateway endpoint registers every
+#: accepted socket before authentication, and a client that never identifies
+#: still costs a Connection, an outbound batch queue and a heartbeat task.
+#: The handshake throttle only limits the RATE of upgrades, so without this
+#: ceiling an attacker can keep unbounded sockets alive with one heartbeat per
+#: interval. Over-capacity registrations are refused (fail closed).
+MAX_TOTAL_CONNECTIONS = 10_000
+
+
+class ConnectionCapacityExceeded(Exception):
+    """The worker is at its hard connection ceiling; refuse the new socket."""
+
+
 #: Absolute ceiling on a resumable gateway session's lifetime, measured from
 #: its persisted ``created_at_epoch``. The inactivity timeout
 #: (``session_timeout_ms``) and the Valkey TTL are both refreshed on every
@@ -432,6 +447,7 @@ class SessionManager:
         max_connections_per_user: int = 5,
         max_local_sessions: int = MAX_LOCAL_SESSIONS,
         max_session_lifetime_ms: int = MAX_SESSION_LIFETIME_MS,
+        max_total_connections: int = MAX_TOTAL_CONNECTIONS,
     ):
         """
         Initialize the session manager.
@@ -443,6 +459,8 @@ class SessionManager:
             max_local_sessions: Hard cap on locally retained resumable sessions
             max_session_lifetime_ms: Absolute ceiling on a resumable session's
                 age, measured from its persisted ``created_at_epoch``
+            max_total_connections: Hard ceiling on sockets tracked by this
+                worker, including pre-authentication sockets
         """
         self._heartbeat_interval_ms = heartbeat_interval_ms
         self._session_timeout_ms = session_timeout_ms
@@ -462,6 +480,13 @@ class SessionManager:
             )
         except (TypeError, ValueError, OverflowError):
             self._max_local_sessions = MAX_LOCAL_SESSIONS
+        # Corrupt/negative config must not disable the pre-auth ceiling either.
+        try:
+            self._max_total_connections = max(
+                1, min(int(max_total_connections), MAX_TOTAL_CONNECTIONS)
+            )
+        except (TypeError, ValueError, OverflowError):
+            self._max_total_connections = MAX_TOTAL_CONNECTIONS
 
         self._connections: Dict[str, Connection] = {}
         self._sessions: Dict[str, Session] = {}
@@ -724,11 +749,25 @@ class SessionManager:
 
         Args:
             connection: Connection to add
+
+        Raises:
+            ConnectionCapacityExceeded: the worker is at its hard ceiling.
+                The public endpoint must close the socket without keeping any
+                registry entry, task or queue for the refused connection.
         """
         user_id = connection.user_id
         conn_id = connection.connection_id
         with self._lock:
-            self._connections[conn_id] = connection
+            # Re-registration of a socket we already track is idempotent and
+            # must not consume a second slot. A genuinely new socket past the
+            # ceiling is refused: this registry includes pre-auth sockets, so
+            # the per-user cap cannot bound an anonymous connection flood.
+            if conn_id not in self._connections:
+                if len(self._connections) >= self._max_total_connections:
+                    raise ConnectionCapacityExceeded(
+                        "gateway worker connection capacity reached"
+                    )
+                self._connections[conn_id] = connection
         # Valkey I/O outside lock to avoid blocking all connection operations
         if user_id:
             self._valkey_register_connection(user_id, conn_id)

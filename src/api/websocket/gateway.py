@@ -14,6 +14,7 @@ import utils.logger as logger
 from .opcodes import GatewayOpcode, GatewayCloseCode, get_close_message
 from .connection import Connection, ConnectionState
 from .handlers import OpcodeHandler
+from .session import ConnectionCapacityExceeded
 from .boundaries import (
     bounded_resume_sequence,
     decode_gateway_frame,
@@ -343,7 +344,23 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
     # fan-out, resume replay) through one bounded queue + one flush task.
     connection.enable_batching()
 
-    session_manager.add_connection(connection)
+    try:
+        session_manager.add_connection(connection)
+    except ConnectionCapacityExceeded:
+        # Fail closed at the public boundary: a worker at its hard connection
+        # ceiling refuses the socket instead of pinning an untracked batch
+        # queue and heartbeat task for it. Nothing was registered, so drop the
+        # batcher we just enabled and close with a retry-able code.
+        await connection.stop_batching()
+        logger.warning("Gateway worker at connection capacity; refusing socket")
+        try:
+            await websocket.close(
+                code=int(GatewayCloseCode.RATE_LIMITED),
+                reason=get_close_message(GatewayCloseCode.RATE_LIMITED),
+            )
+        except Exception as close_error:
+            logger.debug(f"capacity rejection close failed: {close_error}")
+        return
     connection.state = ConnectionState.CONNECTED
 
     handler = OpcodeHandler(
