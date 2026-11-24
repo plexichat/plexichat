@@ -72,7 +72,12 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # exact credential classes written to the DSAR/telemetry audit files. Consume
 # one optional qualifier segment before the credential word (and keep it in
 # group 1 so the redacted line stays readable); the qualifier is a single
-# alphanumeric word so the scan stays linear-time. Keys written in bracket
+# alphanumeric word so the scan stays linear-time. Inside a credential name the
+# words may also be joined by ``.`` (``api.key``, ``secret.key``,
+# ``config.api.key``) as well as ``_``/``-``; accept dots in that intra-word
+# separator class too. That widening sits strictly inside the alternation and
+# leaves the N1359 leading qualifier ``[_-]`` byte-for-byte intact. Keys written
+# in bracket
 # notation (``config[password]``, ``a[b][api_key]``) put closing brackets
 # between the credential word and ``=``; consume those into group 1 too so the
 # redacted line keeps its key spelling. The bracket run is bounded and greedy
@@ -86,11 +91,11 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # and N1590 committed-tree pins keep matching.
 _INLINE_SECRET_RE = re.compile(
     r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
-    r"(password(?:[_-]?hash)?|passwd|pwd|secret(?:[_-]?key)?|token|"
-    r"api[_-]?key|apikey|authorization|cookie|session(?:[_-]?id)?|"
-    r"credential|private[_-]?key|passphrase|client[_-]?secret|"
-    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
-    r"encryption[_-]?key|signing[_-]?key)\b[\]]*)"
+    r"(password(?:[._-]?hash)?|passwd|pwd|secret(?:[._-]?key)?|token|"
+    r"api[._-]?key|apikey|authorization|cookie|session(?:[._-]?id)?|"
+    r"credential|private[._-]?key|passphrase|client[._-]?secret|"
+    r"access[._-]?token|refresh[._-]?token|auth[._-]?token|id[._-]?token|"
+    r"encryption[._-]?key|signing[._-]?key)\b[\]]*)"
     r"[\"']?\s*(?:(?:(?:->|[:=])|;)|\|)\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,
