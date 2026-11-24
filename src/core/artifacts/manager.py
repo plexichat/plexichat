@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Union
 import utils.config as config
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
-from src.core.security.hardening import bounded_int
+from src.core.security.hardening import bounded_int, parse_id
 from .models import (
     Artifact,
     ArtifactType,
@@ -494,9 +494,14 @@ class ArtifactManager(BaseManager):
             # discoverable for cleanup.
             raise ValueError("SUM artifact is missing its linked workbook_id")
         try:
-            workbook_id = int(payload["workbook_id"])
-            if workbook_id <= 0:
-                raise ValueError("SUM artifact has an invalid workbook_id")
+            # ``workbook_id`` is user-editable artifact metadata and drives a
+            # purge of a *different* workbook (plus its linked artifact). A
+            # bare ``int()`` launders coercible tokens (PEP-515 underscores,
+            # Unicode digits, bools, fractions, negatives, oversized values)
+            # into a genuine id reaching the DB lookup and destructive purge.
+            # Route it through the strict snowflake gate so malformed ids
+            # raise and this cross-workbook cleanup fails closed.
+            workbook_id = parse_id(payload["workbook_id"], "workbook_id")
             from src.core.suite import sum as sum_domain
 
             manager = sum_domain.get_manager()
