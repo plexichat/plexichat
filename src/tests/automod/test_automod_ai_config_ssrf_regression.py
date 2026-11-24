@@ -6,27 +6,27 @@ API key) to those URLs. Before the fix the schema accepted any dict, so an
 account with only ``admin.moderation.config`` could point a backend at cloud
 metadata, loopback or an internal service and use the server as a proxy.
 
-This regression suite pins the write-boundary gate. No app import, DB or real
-DNS is needed: private literals are rejected before any lookup, and the one
-positive case patches the shared validator's resolution step.
+This regression suite pins the write-boundary gate. No DB or real DNS is
+needed: private literals are rejected before any lookup, and the one positive
+case patches the shared validator's resolution step.
 """
-
-import sys
-import types
-from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-# Import the schema module without pulling in the FastAPI app. ``src/api/__init__``
-# builds the whole app (and unrelated in-flight route edits) on import; the
-# schema itself only needs the normal package __path__ for its relative imports.
-if "src.api" not in sys.modules:
-    _api_pkg = types.ModuleType("src.api")
-    _api_pkg.__path__ = [str(Path(__file__).resolve().parents[2] / "api")]
-    sys.modules["src.api"] = _api_pkg
-
+import src
 from src.api.schemas.admin.automod import AutomodConfigUpdateRequest
+
+# Importing the schema wires the real ``src.api`` package onto its parent as the
+# ``src.api`` attribute.  A later ``import src.api as api`` then resolves through
+# that parent attribute instead of sys.modules, so tests that swap
+# ``sys.modules["src.api"]`` for a double receive the real module, and a fake
+# left in sys.modules here would break tests that need the real package.
+# Pytest imports every collected test module before any test runs, so drop the
+# parent attribute at import time (as the replay-sanitize test does) to keep
+# both sys.modules-based patching and real-package imports working in a
+# combined run.
+src.__dict__.pop("api", None)
 
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
