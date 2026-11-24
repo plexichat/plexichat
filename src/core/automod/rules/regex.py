@@ -445,9 +445,20 @@ def _flat_atom_descriptor(pattern_str: str, i: int) -> Optional[tuple]:
             j += 1
         chars = set()
         has_range = False
+        has_shorthand = False
         while j < len(pattern_str) and pattern_str[j] != "]":
             if pattern_str[j] == "\\" and j + 1 < len(pattern_str):
-                chars.add(pattern_str[j + 1])
+                if pattern_str[j + 1] in "dDwWsS":
+                    # A shorthand class inside [...] used to be recorded as the
+                    # bare letter (``d``, ``w``, ...), so ``[\d]`` looked unlike
+                    # ``\d`` to the overlap checks even though both match the
+                    # same characters. That hid flat chains such as
+                    # ``[\d]{1,2}\d{1,2}[\d]{1,2}`` from the ReDoS scan. Treat
+                    # it as broad (like an explicit range) so the overlap is
+                    # seen and the chain is rejected.
+                    has_shorthand = True
+                else:
+                    chars.add(pattern_str[j + 1])
                 j += 2
                 continue
             if (
@@ -458,7 +469,7 @@ def _flat_atom_descriptor(pattern_str: str, i: int) -> Optional[tuple]:
                 has_range = True
             chars.add(pattern_str[j])
             j += 1
-        if negated or has_range:
+        if negated or has_range or has_shorthand:
             return _ATOM_BROAD, j - i + 1
         return ("class", frozenset(chars)), j - i + 1
     if ch.isalnum():
