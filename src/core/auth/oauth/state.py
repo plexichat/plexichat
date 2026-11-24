@@ -38,6 +38,15 @@ DEFAULT_NONCE_TOKEN_BYTES = 32
 DEFAULT_CLEANUP_ON_VERIFY = True
 DEFAULT_MAX_STATES_PER_IP = 10
 
+# A state token is a login-CSRF bearer credential and an OIDC nonce binds the
+# ID token to the authorization request; both must carry at least 128 bits of
+# CSPRNG entropy. These are floors, not defaults: a legacy/typo'd configured
+# byte count is clamped UP, and an unusable value falls back to the safe default
+# instead of silently weakening the token. Mirrors the invite/webhook/API-token
+# generator floors so a bad config entry cannot undermine the whole flow.
+_MIN_STATE_TOKEN_BYTES = 16
+_MIN_NONCE_TOKEN_BYTES = 16
+
 
 # Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
 # code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
@@ -152,6 +161,22 @@ class OAuthStateManager:
     def _get_config(self, key: str, default: Any) -> Any:
         """Get configuration value with default."""
         return self._config.get(key, default)
+
+    @staticmethod
+    def _bounded_token_bytes(value: Any, floor: int, default: int) -> int:
+        """Clamp a configured CSPRNG byte count up to a hard entropy floor.
+
+        Fail closed: a malformed value (bool, string junk, None) resolves to
+        the safe default rather than a short draw, and any integer below the
+        floor is raised to it. Both defaults already exceed the floor.
+        """
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            num_bytes = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(floor, num_bytes)
 
     def _ensure_table(self) -> None:
         """Create the OAuth states table if it doesn't exist."""
@@ -334,12 +359,18 @@ class OAuthStateManager:
 
         expires_at = now + (ttl_seconds * 1000)
 
-        # Get token entropy from config
-        state_token_bytes = self._get_config(
-            "state_token_bytes", DEFAULT_STATE_TOKEN_BYTES
+        # Get token entropy from config, clamped to a >=128-bit floor. An
+        # undersized or malformed configured byte count can never shorten a
+        # login-CSRF state or an OIDC nonce below the entropy the flow assumes.
+        state_token_bytes = self._bounded_token_bytes(
+            self._get_config("state_token_bytes", DEFAULT_STATE_TOKEN_BYTES),
+            _MIN_STATE_TOKEN_BYTES,
+            DEFAULT_STATE_TOKEN_BYTES,
         )
-        nonce_token_bytes = self._get_config(
-            "nonce_token_bytes", DEFAULT_NONCE_TOKEN_BYTES
+        nonce_token_bytes = self._bounded_token_bytes(
+            self._get_config("nonce_token_bytes", DEFAULT_NONCE_TOKEN_BYTES),
+            _MIN_NONCE_TOKEN_BYTES,
+            DEFAULT_NONCE_TOKEN_BYTES,
         )
 
         # Generate state token
