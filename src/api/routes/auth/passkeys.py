@@ -3,6 +3,7 @@ from fastapi import APIRouter, Request, Response, HTTPException, Depends
 
 import src.api as api
 import utils.logger as logger
+from utils.logger import mask_string
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.auth import (
     PasskeyRegisterOptionsRequest,
@@ -26,6 +27,9 @@ from .cookies import (
 from src.core.auth.exceptions import (
     InvalidCredentialsError,
     AccountLockedError,
+    AccountDisabledError,
+    EmailNotVerifiedError,
+    UserNotFoundError,
 )
 from src.core.auth.models import AuthStatus
 from src.utils.net import get_client_ip
@@ -83,6 +87,29 @@ except ImportError as _passkey_rl_exc:
 
 
 router = APIRouter()
+
+
+# Public login-entry refusal. ``/passkeys/authenticate`` is unauthenticated, so
+# the fine-grained core reasons (wrong assertion, locked, deletion-scheduled /
+# frozen, missing user, unverified email) must all collapse to ONE wire body.
+# Otherwise a caller holding a valid assertion can enumerate account state from
+# a distinct status/message -- the same existence oracle the other public auth
+# routes already normalise. Detailed reasons stay in operator logs only.
+_PASSKEY_AUTH_FAILURE_BODY = {
+    "error": {"code": 401, "message": "Authentication required"}
+}
+
+
+def _passkey_auth_refusal(reason: str, challenge_id: str) -> HTTPException:
+    """Log the internal state reason, return only the uniform public body."""
+    # Mask the untrusted challenge identifier: it is credential-adjacent and has
+    # no place in a log line, while the reason type keeps the event diagnosable.
+    logger.warning(
+        "Passkey authentication refused (%s) for challenge '%s'",
+        reason,
+        mask_string(challenge_id),
+    )
+    return HTTPException(status_code=401, detail=_PASSKEY_AUTH_FAILURE_BODY)
 
 
 @router.post(
@@ -333,21 +360,17 @@ async def passkey_authenticate(
             user=_user_to_response(result.user) if result.user else None,
             expires_in=max_age,
         )
-    except InvalidCredentialsError:
-        raise HTTPException(
-            status_code=401,
-            detail={"error": {"code": 401, "message": "Authentication required"}},
-        )
-    except AccountLockedError:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": {"code": 403, "message": "Access denied"}},
-        )
-    except ValueError:
-        raise HTTPException(
-            status_code=401,
-            detail={"error": {"code": 401, "message": "Authentication required"}},
-        )
+    except (
+        InvalidCredentialsError,
+        AccountLockedError,
+        AccountDisabledError,
+        UserNotFoundError,
+        EmailNotVerifiedError,
+        ValueError,
+    ) as e:
+        # A wrong assertion and every account-state failure are one and the same
+        # to an unauthenticated caller; only the operator log sees the reason.
+        raise _passkey_auth_refusal(type(e).__name__, body.challenge_id)
     except RuntimeError as e:
         logger.warning(f"Passkey authentication unavailable: {e}")
         raise HTTPException(
