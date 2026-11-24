@@ -10,6 +10,7 @@ from typing import Any
 
 from .dataclasses import AdminLoginResult
 from .helpers import (
+    _admin_login_principal,
     _check_admin_password_budget,
     _check_rate_limit,
     _create_otp_challenge,
@@ -164,7 +165,7 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         # account-scoped one charged would keep refusing a legitimate admin for
         # the rest of its window after a few stale wrong guesses. OTP
         # verification has its own challenge-bound attempt budget.
-        reset_rate_limit(f"admin_login:{ip}")
+        reset_rate_limit(f"admin_login:{_admin_login_principal(ip)}")
         reset_rate_limit(f"admin_login_account:{admin_id}")
 
         otp_required = admin_config.get("require_otp", True)

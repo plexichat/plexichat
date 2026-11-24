@@ -376,6 +376,26 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
         )
 
 
+def _admin_login_principal(ip: object) -> str:
+    """Canonical per-source principal for the admin-login bucket.
+
+    ``get_client_ip`` hands back the wire spelling of an X-Forwarded-For hop
+    verbatim; a caller behind a trusted proxy can rotate equivalent spellings
+    of one host (IPv6 expanded/compressed/upper-case, IPv4-mapped, zone ids)
+    and otherwise receive a fresh 5-attempt budget per spelling. Canonicalize
+    through the shared normalizer first, folding every invalid/missing source
+    onto ``INVALID_IP_PRINCIPAL`` so a rotated malformed value cannot select a
+    caller-chosen bucket either. Both the charge and the successful-login reset
+    derive their key from this one helper, so they always address the same key.
+    """
+    from src.core.ratelimit.manager.principals import (
+        INVALID_IP_PRINCIPAL,
+        normalise_ip_address,
+    )
+
+    return normalise_ip_address(ip) or INVALID_IP_PRINCIPAL
+
+
 def _check_rate_limit(
     ip: str,
     max_attempts: int = 5,
@@ -393,8 +413,9 @@ def _check_rate_limit(
     # Use the longer lockout window for the shared atomic bucket. This avoids
     # the old cache_get/list/cache_set race and keeps the denial effective
     # across workers without a separate non-atomic lockout key.
+    principal = _admin_login_principal(ip)
     allowed, _remaining = check_rate_limit(
-        f"admin_login:{ip}", max_attempts, max(window_seconds, lockout_seconds)
+        f"admin_login:{principal}", max_attempts, max(window_seconds, lockout_seconds)
     )
     if allowed:
         return True, None
