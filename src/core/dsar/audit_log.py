@@ -457,7 +457,24 @@ class DSARLog:
                     stored_prev_hash = entry.get("prev_hash")
                     entry_key_id = entry.get("key_id")
 
-                    if stored_prev_hash != expected_prev_hash:
+                    # SECURITY: compare the chain link in constant time. Every
+                    # non-genesis ``expected_prev_hash`` is the preceding
+                    # record's HMAC-SHA256 checksum -- a secret-derived integrity
+                    # value. A plain ``!=`` short-circuits on the first differing
+                    # byte, handing a tamperer who can submit crafted records a
+                    # length/prefix timing oracle for that digest (the sibling
+                    # ``core.auth.deletion_log`` hardens the same link for exactly
+                    # this reason). ``compare_digest`` removes the oracle; the
+                    # isinstance guards keep a missing/non-string link failing
+                    # closed rather than raising out of verify_chain.
+                    if not (
+                        isinstance(stored_prev_hash, str)
+                        and isinstance(expected_prev_hash, str)
+                        and hmac.compare_digest(
+                            stored_prev_hash.encode("utf-8"),
+                            expected_prev_hash.encode("utf-8"),
+                        )
+                    ):
                         return (
                             False,
                             count,
