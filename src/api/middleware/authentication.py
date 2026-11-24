@@ -31,6 +31,22 @@ import utils.logger as logger
 
 security = HTTPBearer(auto_error=False)
 
+# Only genuine reads may skip the cookie-authenticated CSRF gate. A whitelist
+# of *mutating* verbs is fail-open: any method outside it (a non-standard
+# verb, a differently-cased verb, or a verb rewritten to ``GET`` by an
+# upstream method-override shim) was silently treated as a safe read. Derive
+# the decision from the closed set of safe reads instead, so an unknown verb
+# can never downgrade a write past the marker/Origin checks.
+_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Headers that ask a stack to reinterpret the wire method. When one is
+# present the effective method may have been rewritten to a safe read, so the
+# request must still satisfy the CSRF gate. Read from the raw ASGI scope:
+# ``request.headers`` would hide duplicates and is not needed here.
+_METHOD_OVERRIDE_HEADERS = frozenset(
+    {b"x-http-method-override", b"x-method-override"}
+)
+
 # ``re.fullmatch(pattern_string, ...)`` rebuilds the cache key and routes
 # through the module-level wrapper on every call. Keep the compiled pattern
 # once; the restrictive Bearer/Bot grammar itself still lives inside
@@ -463,7 +479,7 @@ class AuthenticationMiddleware:
                             csrf_ok = False
                 cookie_token = request.cookies.get("plexichat_token")
                 if cookie_token:
-                    mutating = scope.get("method") in ("POST", "PUT", "PATCH", "DELETE")
+                    mutating = self._csrf_mutating(scope)
                     if mutating and not csrf_ok:
                         scope["state"]["auth_error"] = "CSRF validation failed"
                         logger.warning(
@@ -536,6 +552,28 @@ class AuthenticationMiddleware:
             )
 
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _csrf_mutating(scope: Scope) -> bool:
+        """Whether a cookie-authenticated request must pass the CSRF gate.
+
+        Fail closed: only the exact, closed set of read-only methods is safe.
+        Every other verb — including non-standard and oddly-cased ones — is
+        treated as state-changing. A method-override header is itself proof
+        that the request wanted to reinterpret its verb, so it is mutating
+        even when the scope already says ``GET``; that closes the downgrade
+        where a proxy rewrites a browser POST to a safe-looking read.
+        """
+        method = scope.get("method")
+        if not isinstance(method, str) or method not in _CSRF_SAFE_METHODS:
+            return True
+        for name, _value in scope.get("headers", ()) or ():
+            if (
+                isinstance(name, (bytes, bytearray))
+                and bytes(name).lower() in _METHOD_OVERRIDE_HEADERS
+            ):
+                return True
+        return False
 
     @staticmethod
     def _origin_allowed(request) -> bool:
