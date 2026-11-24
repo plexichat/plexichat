@@ -84,11 +84,24 @@ def _evaluate(source: str) -> tuple[bool, str]:
     )
     if fn is None:
         return False, "lock_user missing"
-    fn_src = ast.unparse(fn)
-    if not all(
-        s in fn_src for s in ("app_oauth_tokens", "revoked = 1", "WHERE user_id = ?")
-    ):
+    # Scope the user_id assertion to the OAuth-TOKEN revocation statement itself:
+    # lock_user also revokes app_oauth_codes (and disables bot rows) by user_id,
+    # so a whole-function "WHERE user_id = ?" check still passes after the token
+    # scope is stripped -- leaving the missing-user-scope pin uncaught (N1907).
+    revoke_stmt = next(
+        (
+            c.value
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Constant)
+            and isinstance(c.value, str)
+            and "app_oauth_tokens" in c.value
+            and "revoked = 1" in c.value
+        ),
+        None,
+    )
+    if revoke_stmt is None or "WHERE user_id = ?" not in revoke_stmt:
         return False, "lock_user does not revoke live OAuth grants by user_id"
+    fn_src = ast.unparse(fn)
     revoke_idx = fn_src.find("app_oauth_tokens")
     lock_idx = fn_src.find("account_locked = 1")
     if revoke_idx < 0 or lock_idx < 0:
