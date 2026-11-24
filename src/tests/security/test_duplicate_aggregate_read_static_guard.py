@@ -315,25 +315,103 @@ _KNOWN_LEGITIMATE_COUNTS = {
     ),
 }
 
+# Alternate SQL templates that occupy opposite arms of one branch. The detector
+# extracts string constants without control flow, so a function that selects
+# between byte-identical templates with ``if flag: sql = TEMPLATE_A; else:
+# sql = TEMPLATE_B`` can look like two reads of the same query even though only
+# one template can ever execute on a call. An entry is honoured ONLY when the two
+# literals are structurally proven to sit in opposite arms of the same ``If``
+# (see _in_mutually_exclusive_if_arms), so the same literal duplicated on one
+# execution path stays a genuine violation. This is deliberately separate from
+# _KNOWN_LEGITIMATE_COUNTS: concrete-metric pairs are never silently excused as
+# a "count before / count after a mutation" check.
+# Entry = (rel_path, owning function, shared read key) -> written justification.
+_DOCUMENTED_ALTERNATE_BRANCH_READS = {
+    (
+        "core/notifications/manager/helpers.py",
+        "role_covers_all_members_bulk",
+        (
+            frozenset({"srv_member_roles", "srv_members"}),
+            ("mr.role_id in (",),
+            (),
+        ),
+    ): (
+        "the two byte-identical chunked COUNT(DISTINCT m.user_id) templates are "
+        "the opposite arms of `if exclude_user_id is None`; only one runs per "
+        "call and the author-exclusion predicate lives in a separate f-string "
+        "part. Every failure path returns {} so the caller falls back to the "
+        "per-role helper (fail closed), never a synthesized grant."
+    ),
+}
+
 
 def _is_plain_count(read: AggregateRead) -> bool:
     """True when a read only uses COUNT(*) (no concrete aggregate metric)."""
     return not (read.subjects - {"*"})
 
 
+def _own_string_values(nodes) -> set[str]:
+    """Normalized string constants under ``nodes``, stopping at nested defs."""
+    values: set[str] = set()
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            values.add(_norm(node.value))
+    return values
+
+
+def _in_mutually_exclusive_if_arms(fn: ast.AST, sql_a: str, sql_b: str) -> bool:
+    """True when two SQL literals sit in opposite arms of one ``if``.
+
+    ``scan_source`` flattens every string constant in a function, so alternate
+    templates selected by a branch can look like two reads. This proof keeps the
+    classification narrow: the literals must be reachable from the ``body`` and
+    the ``orelse`` of the *same* ``If`` node, ignoring nested definitions.
+    """
+    sql_a, sql_b = _norm(sql_a), _norm(sql_b)
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.If):
+            continue
+        body = _own_string_values(node.body)
+        orelse = _own_string_values(node.orelse)
+        if (sql_a in body and sql_b in orelse) or (
+            sql_b in body and sql_a in orelse
+        ):
+            return True
+    return False
+
+
 def _unclassified_duplicates(rel_path: str, source: str) -> list[DuplicateRead]:
-    """Duplicate reads in ``source`` not explained by the allowlist.
+    """Duplicate reads in ``source`` not explained by either allowlist.
 
     Shared by the whole-tree backstop and its self-test so the self-test proves
     non-vacuity with the real detector/classifier, not a mock.
     """
+    functions = {
+        node.name: node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
     unclassified: list[DuplicateRead] = []
     for pairs in scan_source(source).values():
         for pair in pairs:
+            key = (rel_path, pair.owner, pair.first.key)
             if (
                 _is_plain_count(pair.first)
                 and _is_plain_count(pair.second)
-                and (rel_path, pair.owner, pair.first.key) in _KNOWN_LEGITIMATE_COUNTS
+                and key in _KNOWN_LEGITIMATE_COUNTS
+            ):
+                continue
+            fn = functions.get(pair.owner)
+            if (
+                key in _DOCUMENTED_ALTERNATE_BRANCH_READS
+                and _DOCUMENTED_ALTERNATE_BRANCH_READS[key].strip()
+                and fn is not None
+                and _in_mutually_exclusive_if_arms(fn, pair.first.sql, pair.second.sql)
             ):
                 continue
             unclassified.append(pair)
@@ -540,3 +618,40 @@ def test_classified_count_sites_are_real_and_rest():
             _is_plain_count(dup.first) and _is_plain_count(dup.second)
             for dup in matches
         )
+
+
+def test_alternate_branch_classification_is_narrow_and_non_vacuous():
+    """The alternate-template entry cannot mask a real same-path duplicate."""
+    assert _DOCUMENTED_ALTERNATE_BRANCH_READS, (
+        "alternate-branch registry is empty"
+    )
+    for (rel, owner, key), reason in _DOCUMENTED_ALTERNATE_BRANCH_READS.items():
+        assert reason.strip(), f"empty justification: {rel}:{owner}"
+        assert any(
+            dup.first.key == key
+            for dup in scan_source(_source(rel)).get(owner, [])
+        ), f"stale classification: {rel}:{owner} no longer has {key}"
+
+    rel = "core/notifications/manager/helpers.py"
+    # Precondition: the real classified site is green under the real classifier.
+    assert not _unclassified_duplicates(rel, _source(rel))
+
+    # Same owner and same read key as the registry entry, but both literals are
+    # on one unconditional path: no `if` with opposite arms exists, so the entry
+    # must NOT suppress them.
+    template = (
+        "SELECT mr.role_id, COUNT(DISTINCT m.user_id) AS n "
+        "FROM srv_member_roles mr "
+        "JOIN srv_members m ON mr.member_id = m.id "
+        "WHERE mr.role_id IN ("
+    )
+    same_path = (
+        "def role_covers_all_members_bulk(db, chunk, server_id):\n"
+        f"    a = db.fetch_all({template!r}, (*chunk, server_id))\n"
+        f"    b = db.fetch_all({template!r}, (*chunk, server_id))\n"
+        "    return a, b\n"
+    )
+    assert _unclassified_duplicates(rel, same_path), (
+        "a duplicate on a single execution path must not hide behind the "
+        "alternate-branch entry"
+    )
