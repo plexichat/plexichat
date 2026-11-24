@@ -3,8 +3,9 @@
 import secrets
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
+import utils.logger as logger
 from src.core.base import SnowflakeID
 from ...models import AuditLogAction, Invite
 from ...exceptions import (
@@ -132,6 +133,67 @@ def _invite_config() -> dict:
         return config.get("invites", {}) or {}
     except Exception:  # pragma: no cover - config loader always present
         return {}
+
+
+def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
+    """Deny an invite whose creator account is missing, locked or deleted.
+
+    An invite code is a bearer credential minted by its ``inviter_id``. The
+    invite row's own ``revoked`` / ``expires_at`` / ``max_uses`` checks are not
+    enough: the admin status-toggle writes ``account_locked = 1`` straight into
+    ``auth_users`` and the deletion-freeze writes ``deletion_status =
+    'frozen'``; neither touches ``srv_invites``. A code minted while the
+    creator was active would otherwise keep granting membership on every
+    worker -- exactly the class of credential-owner gap already closed for bot
+    tokens, gateway tickets and webhook tokens.
+
+    There is no cross-worker cache to invalidate, so the authoritative owner
+    state is re-read from the DB on every redemption. On a missing owner row,
+    a DB fault or a locked/frozen state the invite is revoked on the transition
+    (``revoked = 1``) so every reader (``get_invite`` / ``get_invites`` /
+    ``use_invite``) fails closed durably, and ``InviteNotFoundError`` is raised
+    -- indistinguishable from an unknown/revoked code, never an owner-state
+    oracle.
+    """
+
+    def _deny() -> NoReturn:
+        # Revoke on transition so this is a durable, all-reader revocation and
+        # not just a one-off refusal on this single redemption attempt.
+        try:
+            db.execute(
+                "UPDATE srv_invites SET revoked = 1 WHERE code = ? AND revoked = 0",
+                (code,),
+            )
+        except Exception as exc:  # pragma: no cover - defensive best-effort
+            logger.warning(f"Invite revoke-on-transition failed for {code}: {exc}")
+        raise InviteNotFoundError("Invite not found")
+
+    owner = None
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (inviter_id,),
+        )
+    except Exception as exc:
+        # A DB error must never turn into "allow": without the owner's live
+        # state we cannot prove the credential is still entitled to be used.
+        logger.warning(f"Invite creator state lookup failed for {inviter_id}: {exc}")
+        _deny()
+
+    if not owner:
+        _deny()
+
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        deletion_status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        deletion_status = owner[1] if len(owner) > 1 else None
+
+    if bool(locked):
+        _deny()
+    if str(deletion_status or "active").lower() not in ("active", "none", ""):
+        _deny()
 
 
 class MemberInviteMixin:
@@ -411,6 +473,13 @@ class MemberInviteMixin:
             raise InviteNotFoundError("Invite not found")
 
         invite = _row_to_invite(row)
+
+        # The inviter's live account state gates this bearer credential just
+        # like bot tokens / gateway tickets / webhook tokens: an admin lock or
+        # deletion freeze of the creator is a cross-worker revocation that the
+        # invite row itself never sees. Fail closed on a missing/unreadable
+        # owner and revoke the invite on the transition.
+        verify_invite_creator_active(self.db, invite.inviter_id, code)
 
         now = self.manager._get_timestamp()
         if invite.expires_at is not None and invite.expires_at <= now:
