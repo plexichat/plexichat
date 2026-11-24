@@ -15,9 +15,17 @@ from src.api.request_guards import read_body_capped
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam
 from src.core.plexijoin.validation import validate_shared_key
 from src.core.security.hardening import HardeningViolation
+from src.core.telemetry.scrubbing import redact_secrets
 import utils.logger as logger
 
 router = APIRouter()
+
+# Free-text columns served by the admin connection / inbound-request readers.
+# Write-time scrubbing only protects rows written after it landed; a historical
+# row can still carry a pasted credential. Redact these fields on read so a
+# secret never reaches an authorized admin response.
+_PLEXIJOIN_READ_TEXT_FIELDS = ("remote_url", "requested_by", "note")
+
 
 #: The client-facing ``/Join/request`` route caps its body at 64 KiB (see
 #: ``src.api.routes.join.MAX_JOIN_BODY``). ``Request.json()`` buffers the whole
@@ -64,7 +72,7 @@ def _serialize_connection(conn) -> dict:
     ``created_by`` is the creating admin's 64-bit snowflake, which must be a
     decimal string or a JS ``Number`` would round it.
     """
-    return {
+    data = {
         # Rowid: stays numeric (see docstring).
         "id": conn["id"],
         "remote_instance_id": conn["remote_instance_id"],
@@ -81,6 +89,10 @@ def _serialize_connection(conn) -> dict:
         if conn.get("created_by") is not None
         else None,
     }
+    for field in _PLEXIJOIN_READ_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return data
 
 
 def _serialize_inbound_request(req) -> dict:
@@ -90,7 +102,7 @@ def _serialize_inbound_request(req) -> dict:
     rowid and stays numeric; ``reviewed_by`` is an admin snowflake and becomes
     a decimal string.
     """
-    return {
+    data = {
         # Rowid: stays numeric (see docstring).
         "id": req["id"],
         "remote_instance_id": req["remote_instance_id"],
@@ -105,6 +117,10 @@ def _serialize_inbound_request(req) -> dict:
         if req.get("reviewed_by") is not None
         else None,
     }
+    for field in _PLEXIJOIN_READ_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return data
 
 
 class _EncryptionService:
