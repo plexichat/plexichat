@@ -339,8 +339,9 @@ class DeliveryMixin(PushManagerBase):
                     # Update last used
                     now = self._get_timestamp()
                     self._db.execute(
-                        "UPDATE push_tokens SET last_used_at = ? WHERE token_index = ?",
-                        (now, self._token_blind_index(token)),
+                        "UPDATE push_tokens SET last_used_at = ? "
+                        "WHERE token_index = ? AND user_id = ?",
+                        (now, self._token_blind_index(token), user_id),
                     )
                 elif success is False:
                     # Token is genuinely invalid (e.g. subscription expired) -
@@ -350,11 +351,13 @@ class DeliveryMixin(PushManagerBase):
                 # configuration (VAPID not set) or incomplete subscription data;
                 # the token is neither counted nor invalidated.
 
-        # Clean up invalid tokens
+        # Clean up invalid tokens. Scope by owner too: a shared/legacy endpoint
+        # may leave another account holding the same token index, and an
+        # invalid subscription for one account must never retire the other's.
         for token in invalid_tokens:
             self._db.execute(
-                "DELETE FROM push_tokens WHERE token_index = ?",
-                (self._token_blind_index(token),),
+                "DELETE FROM push_tokens WHERE token_index = ? AND user_id = ?",
+                (self._token_blind_index(token), user_id),
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
@@ -445,16 +448,19 @@ class DeliveryMixin(PushManagerBase):
                 sent_count += 1
                 now = self._get_timestamp()
                 self._db.execute(
-                    "UPDATE push_tokens SET last_used_at = ? WHERE token_index = ?",
-                    (now, self._token_blind_index(token_record["token"])),
+                    "UPDATE push_tokens SET last_used_at = ? "
+                    "WHERE token_index = ? AND user_id = ?",
+                    (now, self._token_blind_index(token_record["token"]), user_id),
                 )
             elif outcome is False:
                 invalid_tokens.append(token_record["token"])
 
+        # Same owner scope as the sync path: never delete another account's row
+        # just because it shares this endpoint's blind index.
         for token in invalid_tokens:
             self._db.execute(
-                "DELETE FROM push_tokens WHERE token_index = ?",
-                (self._token_blind_index(token),),
+                "DELETE FROM push_tokens WHERE token_index = ? AND user_id = ?",
+                (self._token_blind_index(token), user_id),
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
