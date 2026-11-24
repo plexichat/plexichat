@@ -3,6 +3,8 @@
 import ipaddress
 import json
 import socket
+import threading
+from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple, cast
 from urllib.parse import urlparse
 
@@ -38,6 +40,89 @@ _BLOCKED_ENDPOINT_HOSTS = frozenset(
 # authenticated caller registering ``https://anything.localhost/...`` would
 # otherwise make pywebpush POST the payload straight back to this host.
 _BLOCKED_ENDPOINT_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain")
+
+
+# One announcement fan-out delivers the SAME small ``{"title", "body", "data"}``
+# document to up to ``MAX_BULK_PUSH_USERS * MAX_TOKENS_PER_USER`` devices, but
+# ``json.dumps`` used to re-encode it once per device. Memoise the exact encoded
+# string by a structural freeze of the three inputs so the document is encoded
+# once per distinct payload while the bytes on the wire (including key order)
+# stay identical. The cache is a bounded LRU so a flood of distinct payloads
+# cannot retain unbounded strings. Inputs that cannot form a hashable key and
+# encodes that raise are left on the original per-send path (fail closed): no
+# partial or incorrect payload is ever cached or served.
+_WEB_PUSH_PAYLOAD_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_WEB_PUSH_PAYLOAD_CACHE_LOCK = threading.Lock()
+_MAX_WEB_PUSH_PAYLOAD_CACHE_ENTRIES = 256
+_WEB_PUSH_PAYLOAD_STATS = {"hits": 0, "misses": 0}
+_PAYLOAD_CACHE_MISS = object()
+
+
+def _freeze_payload_value(value: Any) -> Any:
+    """Return a hashable, order-preserving structural freeze of *value*.
+
+    Dict items keep their insertion order so two mappings with the same pairs
+    in a different order are distinct keys (``json.dumps`` preserves that order
+    too, so their encodings must differ). Only the built-in JSON containers are
+    rewritten; any other leaf is returned as-is and must itself be hashable for
+    the payload to be cacheable.
+    """
+    if isinstance(value, dict):
+        return ("dict", tuple((k, _freeze_payload_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_freeze_payload_value(v) for v in value))
+    return value
+
+
+def get_web_push_payload_cache_stats() -> Dict[str, int]:
+    """Hit/miss counters and size of the shared payload serialization cache."""
+    with _WEB_PUSH_PAYLOAD_CACHE_LOCK:
+        return {
+            "size": len(_WEB_PUSH_PAYLOAD_CACHE),
+            "max_entries": _MAX_WEB_PUSH_PAYLOAD_CACHE_ENTRIES,
+            "hits": _WEB_PUSH_PAYLOAD_STATS["hits"],
+            "misses": _WEB_PUSH_PAYLOAD_STATS["misses"],
+        }
+
+
+def _serialized_push_payload(
+    title: Any, body: Any, data: Optional[Dict[str, Any]]
+) -> str:
+    """Encode the notification payload, memoised by structural key.
+
+    The encode on a miss is byte-for-byte the original ``json.dumps`` call, so
+    the wire format is unchanged. The result is stored only after a successful
+    encode, so a ``TypeError`` from a non-serializable value propagates to the
+    caller exactly as before and leaves no stale entry behind.
+    """
+    effective_data = data or {}
+    key: Optional[tuple] = None
+    try:
+        candidate = (title, body, _freeze_payload_value(effective_data))
+        hash(candidate)
+        key = candidate
+    except TypeError:
+        # Unhashable title/body/value: the original per-send encode path is
+        # still correct; just do not memoise it.
+        key = None
+
+    if key is not None:
+        with _WEB_PUSH_PAYLOAD_CACHE_LOCK:
+            cached = _WEB_PUSH_PAYLOAD_CACHE.get(key, _PAYLOAD_CACHE_MISS)
+            if cached is not _PAYLOAD_CACHE_MISS:
+                _WEB_PUSH_PAYLOAD_CACHE.move_to_end(key)
+                _WEB_PUSH_PAYLOAD_STATS["hits"] += 1
+                return cast(str, cached)
+            _WEB_PUSH_PAYLOAD_STATS["misses"] += 1
+
+    payload = json.dumps({"title": title, "body": body, "data": effective_data})
+
+    if key is not None:
+        with _WEB_PUSH_PAYLOAD_CACHE_LOCK:
+            _WEB_PUSH_PAYLOAD_CACHE[key] = payload
+            if len(_WEB_PUSH_PAYLOAD_CACHE) > _MAX_WEB_PUSH_PAYLOAD_CACHE_ENTRIES:
+                _WEB_PUSH_PAYLOAD_CACHE.popitem(last=False)
+    return payload
 
 
 def _endpoint_address(host: str) -> Optional[Any]:
@@ -304,7 +389,7 @@ class WebPushMixin(PushManagerBase):
             "endpoint": endpoint,
             "keys": {"p256dh": p256dh, "auth": auth},
         }
-        payload = json.dumps({"title": title, "body": body, "data": data or {}})
+        payload = _serialized_push_payload(title, body, data)
         try:
             # Never follow a redirect from the subscription endpoint: a public
             # URL under the caller's control could otherwise bounce the POST
