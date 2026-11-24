@@ -175,6 +175,12 @@ class PasswordMixin(AuthManagerProtocol):
             (user["id"], self._get_timestamp() - 3600 * 1000),
         )
         if recent and recent["cnt"] >= 3:
+            # The throttle is only reached for an address that exists, but it
+            # is still a silent early return on an enumeration-safe endpoint:
+            # without the ballast, a capped address answers faster than a
+            # nonexistent one (which pays the dummy KDF above), turning the
+            # cap itself into an account-existence oracle after three probes.
+            self.crypto.verify_password("x", self._dummy_password_hash)
             return True
         tid = self._generate_id()
         token, token_hash = create_email_token(tid)
