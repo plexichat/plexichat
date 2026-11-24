@@ -164,6 +164,35 @@ _CONFUSABLE_MAP = {
 }
 _CONFUSABLE_TRANSLATION = str.maketrans(_CONFUSABLE_MAP)
 
+# Unicode format characters (category Cf) -- above all the zero-width joiner
+# (U+200D) -- are invisible, NFKC-stable and absent from the confusable letter
+# table above, so ``to<ZWJ>ken`` reaches both credential checks as the harmless
+# fragments ``to`` / ``ken``. Strip them from *matching views* only: the caller's
+# original text is never rewritten, so emoji ZWJ sequences keep rendering in the
+# log viewer. Both helpers are single linear scans over bounded input.
+def _strip_format_characters(text: str) -> str:
+    return "".join(char for char in text if unicodedata.category(char) != "Cf")
+
+
+def _folded_scan_view(text: str) -> tuple[str, List[int]]:
+    """Fold confusables and drop format characters for inline matching.
+
+    ``offsets[i]`` is the index in ``text`` of the i-th character of the view;
+    a final sentinel maps the exclusive end of the view. A match on the view can
+    therefore be translated back onto the original string so only the value span
+    is replaced, preserving the caller's key spelling (including any ZWJ).
+    """
+    chars: List[str] = []
+    offsets: List[int] = []
+    for index, char in enumerate(text):
+        if unicodedata.category(char) == "Cf":
+            continue
+        chars.append(char.translate(_CONFUSABLE_TRANSLATION))
+        offsets.append(index)
+    offsets.append(len(text))
+    return "".join(chars), offsets
+
+
 # Log/audit text is untrusted free form input. A user whose value reached a log
 # line can embed an ANSI CSI/OSC sequence or a raw C0/DEL control character and
 # repaint, clear or forge entries in any terminal or browser log viewer. Strip
@@ -220,6 +249,9 @@ def _is_sensitive_key(key: Any) -> bool:
     # the structured dict path and its value is written verbatim.
     name = unicodedata.normalize("NFKC", name)
     name = name.translate(_CONFUSABLE_TRANSLATION)
+    # A zero-width joiner (or any other format character) splits an otherwise
+    # sensitive word into harmless fragments for the ``[^a-z0-9]+`` tokeniser.
+    name = _strip_format_characters(name)
     # Normalise camelCase/PascalCase/acronym keys before tokenising, otherwise
     # ``clientSecret`` / ``accessToken`` are single tokens that evade the set
     # while their snake_case equivalents are redacted.
@@ -233,17 +265,25 @@ def _redact_confusable_inline_secrets(text: str) -> str:
     """Redact credentials whose key uses Unicode confusables.
 
     ``_INLINE_SECRET_RE`` stays byte-for-byte as pinned by earlier fixes and is
-    ASCII-only, so run it over a confusable-folded view of the text instead.
-    Each fold is one codepoint to one ASCII character, so offsets in the view
-    map directly onto ``text``; only the value span is replaced, keeping the
-    caller's original key spelling readable.  This is a single linear scan.
+    ASCII-only, so run it over a confusable-folded, format-character-stripped
+    view of the text instead.  The view carries an offset map back onto
+    ``text``; only the value span is replaced, keeping the caller's original
+    key spelling readable.  This is a single linear scan.
     """
-    scan = text.translate(_CONFUSABLE_TRANSLATION)
-    value_spans = [
-        match.span(3)
-        for match in _INLINE_SECRET_RE.finditer(scan)
-        if match.span(3)[0] >= 0
-    ]
+    scan, offsets = _folded_scan_view(text)
+    value_spans = []
+    for match in _INLINE_SECRET_RE.finditer(scan):
+        view_start, view_end = match.span(3)
+        if view_start < 0:
+            continue
+        # Map the folded view's value span back onto the original text. The
+        # end sentinel makes spans that swallowed stripped Cf characters cover
+        # them too, while the key and its emoji ZWJ stay untouched.
+        original_start = offsets[view_start]
+        original_end = (
+            offsets[view_end - 1] + 1 if view_end > view_start else offsets[view_end]
+        )
+        value_spans.append((original_start, original_end))
     for start, end in reversed(value_spans):
         text = text[:start] + REDACTED + text[end:]
     return text
