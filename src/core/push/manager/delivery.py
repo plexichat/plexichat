@@ -4,7 +4,9 @@ import asyncio
 import json
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Dict, Iterator, List, Optional
 
 import utils.logger as logger
 
@@ -74,6 +76,38 @@ def get_push_data_serialization_stats() -> Dict[str, int]:
             "hits": _DATA_VALUE_SIZE_STATS["hits"],
             "misses": _DATA_VALUE_SIZE_STATS["misses"],
         }
+
+
+# ``push_notifications`` is process-wide config: it cannot change between the
+# device tokens of one fan-out. ``_send_to_platform`` nevertheless resolved it
+# once per token (import + ``config.get`` + cache-key build). Scope one
+# resolution to each fan-out instead. A ContextVar keeps the value request
+# scoped: the async path hands each device to ``asyncio.to_thread``, which
+# copies the calling context, and the token is reset when the fan-out ends.
+# Keeping this out of the ``_send_to_platform`` signature also preserves the
+# contract for embedders/tests that override that hook.
+_FANOUT_PUSH_CONFIG: "ContextVar[Optional[Dict[str, Any]]]" = ContextVar(
+    "push_fanout_config", default=None
+)
+
+
+@contextmanager
+def _fanout_push_config() -> Iterator[None]:
+    """Resolve push config once and expose it to every device in the fan-out."""
+    try:
+        import utils.config as config
+
+        push_config: Optional[Dict[str, Any]] = config.get("push_notifications", {})
+    except Exception:
+        # Fail closed exactly as the old per-token reader did: no config means
+        # the transports see no credentials and skip delivery, never a stale
+        # or partial configuration.
+        push_config = {}
+    token = _FANOUT_PUSH_CONFIG.set(push_config)
+    try:
+        yield
+    finally:
+        _FANOUT_PUSH_CONFIG.reset(token)
 
 
 def _serialized_value_bytes(value: Any) -> int:
@@ -290,27 +324,31 @@ class DeliveryMixin(PushManagerBase):
         sent_count = 0
         invalid_tokens = []
 
-        for token_record in tokens:
-            token = token_record["token"]
-            success = self._send_to_platform(
-                token_record, title, body, data, badge, sound, priority
-            )
-
-            if success is True:
-                sent_count += 1
-                # Update last used
-                now = self._get_timestamp()
-                self._db.execute(
-                    "UPDATE push_tokens SET last_used_at = ? WHERE token_index = ?",
-                    (now, self._token_blind_index(token)),
+        # Resolve the process-wide push config once for this fan-out instead of
+        # once per device token. The scope is reset on exit so the next request
+        # re-resolves (picking up a config reload) instead of reusing this one.
+        with _fanout_push_config():
+            for token_record in tokens:
+                token = token_record["token"]
+                success = self._send_to_platform(
+                    token_record, title, body, data, badge, sound, priority
                 )
-            elif success is False:
-                # Token is genuinely invalid (e.g. subscription expired) -
-                # mark for cleanup.
-                invalid_tokens.append(token)
-            # ``None`` means delivery was skipped because of missing
-            # configuration (VAPID not set) or incomplete subscription data;
-            # the token is neither counted nor invalidated.
+
+                if success is True:
+                    sent_count += 1
+                    # Update last used
+                    now = self._get_timestamp()
+                    self._db.execute(
+                        "UPDATE push_tokens SET last_used_at = ? WHERE token_index = ?",
+                        (now, self._token_blind_index(token)),
+                    )
+                elif success is False:
+                    # Token is genuinely invalid (e.g. subscription expired) -
+                    # mark for cleanup.
+                    invalid_tokens.append(token)
+                # ``None`` means delivery was skipped because of missing
+                # configuration (VAPID not set) or incomplete subscription data;
+                # the token is neither counted nor invalidated.
 
         # Clean up invalid tokens
         for token in invalid_tokens:
@@ -374,25 +412,31 @@ class DeliveryMixin(PushManagerBase):
                 )
                 return 0
 
-        async def send_one(token_record: Dict[str, Any]) -> Optional[bool]:
-            return await asyncio.to_thread(
-                self._send_to_platform,
-                token_record,
-                title,
-                body,
-                data,
-                badge,
-                sound,
-                priority,
-            )
+        # Resolve the process-wide push config once for this fan-out. Every
+        # device send runs in a ``to_thread`` worker, which copies the current
+        # context, so all workers observe the same resolved value; the scope is
+        # reset on exit so a later request re-resolves after a config reload.
+        with _fanout_push_config():
 
-        outcomes = await bounded_fanout(
-            device_tokens,
-            send_one,
-            concurrency=DEVICE_FANOUT_CONCURRENCY,
-            max_queue=DEVICE_FANOUT_QUEUE_SIZE,
-            timeout=PUSH_SEND_TIMEOUT_S,
-        )
+            async def send_one(token_record: Dict[str, Any]) -> Optional[bool]:
+                return await asyncio.to_thread(
+                    self._send_to_platform,
+                    token_record,
+                    title,
+                    body,
+                    data,
+                    badge,
+                    sound,
+                    priority,
+                )
+
+            outcomes = await bounded_fanout(
+                device_tokens,
+                send_one,
+                concurrency=DEVICE_FANOUT_CONCURRENCY,
+                max_queue=DEVICE_FANOUT_QUEUE_SIZE,
+                timeout=PUSH_SEND_TIMEOUT_S,
+            )
 
         sent_count = 0
         invalid_tokens: List[str] = []
@@ -433,12 +477,16 @@ class DeliveryMixin(PushManagerBase):
         skipped due to missing configuration/subscription data (the token is
         left intact).
         """
-        try:
-            import utils.config as config
+        push_config = _FANOUT_PUSH_CONFIG.get()
+        if push_config is None:
+            # Direct callers outside a fan-out keep the original per-call
+            # resolution, including its fail-closed empty-config fallback.
+            try:
+                import utils.config as config
 
-            push_config = config.get("push_notifications", {})
-        except Exception:
-            push_config = {}
+                push_config = config.get("push_notifications", {})
+            except Exception:
+                push_config = {}
 
         token = token_record["token"]
         platform = token_record["platform"]
