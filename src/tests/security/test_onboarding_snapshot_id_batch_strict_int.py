@@ -227,7 +227,15 @@ def _function_node(tree, name):
 def _snapshot_binding(node):
     for candidate in ast.walk(node):
         if isinstance(
-            candidate, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)
+            candidate,
+            (
+                ast.DictComp,
+                ast.ListComp,
+                ast.SetComp,
+                ast.GeneratorExp,
+                ast.For,
+                ast.AsyncFor,
+            ),
         ):
             source = ast.unparse(candidate)
             if "permission_snapshots" in source:
