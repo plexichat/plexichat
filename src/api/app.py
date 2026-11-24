@@ -14,6 +14,7 @@ import utils.config as global_config
 import utils.logger as logger
 from .config import get_api_config
 from .middleware.compression import CompressionMiddleware
+from .json_depth_guard import JSONDepthGuardMiddleware
 from .routes import create_api_router, create_docs_router, is_docs_enabled
 from .schemas.common import APIJSONResponse
 from .routes.docs import get_docs_config
@@ -498,6 +499,15 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
                     },
                     status_code=413,
                 )
+
+    # SECURITY: reject pathologically nested JSON *before* any decoder runs.
+    # Registered BEFORE MaxBodySizeMiddleware, so executed AFTER it: the raw
+    # body read here still passes through the per-chunk byte cap above, and a
+    # deeply nested document (small in bytes, but enough to drive json.loads
+    # into a RecursionError) is refused with 413 before FastAPI/Pydantic parse
+    # it. Do not register this outside the byte cap: it buffers the body it
+    # scans. Do not duplicate the byte limit here -- that stays in the cap.
+    app.add_middleware(JSONDepthGuardMiddleware)
 
     app.add_middleware(MaxBodySizeMiddleware)
 
