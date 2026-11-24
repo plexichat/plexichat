@@ -244,7 +244,17 @@ class AppCRUDMixin(ApplicationManagerProtocol):
             self._db.rollback()
             raise
 
-        logger.info(f"Application created: {name} (ID: {app_id}) by user {owner_id}")
+        # ``name`` is user-supplied free text that can carry personal details
+        # (real names, handles, project descriptions). The shared log sanitizer
+        # masks emails, credentials and query secrets but not arbitrary prose,
+        # so keep the value out of the application log. IDs and the name length
+        # retain the operational signal without the PII.
+        logger.info(
+            "Application created (ID: %s) by user %s (name_len=%d)",
+            app_id,
+            owner_id,
+            len(name),
+        )
 
         return Application(
             id=app_id,
