@@ -129,7 +129,10 @@ class ApnsMixin(PushManagerBase):
             return None
 
         if not self._apns_available:
-            logger.debug(f"APNs not configured - would send push to {token[:16]}...")
+            # The device token is a bearer credential for the push service.
+            # This line has no credential keyword/key=value shape for the log
+            # sanitizer to mask, so never interpolate even a prefix (CWE-532).
+            logger.debug("APNs not configured - would send push (token omitted)")
             return None
 
         try:
@@ -268,7 +271,7 @@ class ApnsMixin(PushManagerBase):
 
             if response.status_code == 200:
                 logger.debug(
-                    f"APNs push sent to {token[:16]}… ({response.status_code})"
+                    f"APNs push sent (status={response.status_code}, token omitted)"
                 )
                 return True
 
@@ -289,8 +292,8 @@ class ApnsMixin(PushManagerBase):
             )
             if response.status_code == 410 or reason in permanent_reasons:
                 logger.warning(
-                    f"APNs token permanently invalid for {token[:16]}… "
-                    f"(status={response.status_code}, reason={reason})"
+                    "APNs token permanently invalid "
+                    f"(status={response.status_code}, reason={reason}, token omitted)"
                 )
                 return False
 
@@ -299,8 +302,8 @@ class ApnsMixin(PushManagerBase):
             # return ``None`` and leave the subscription intact rather than
             # deleting a valid iOS push token on a transient APNs hiccup.
             logger.warning(
-                f"APNs push skipped (transient) for {token[:16]}… "
-                f"(status={response.status_code}, reason={reason})"
+                "APNs push skipped (transient) "
+                f"(status={response.status_code}, reason={reason}, token omitted)"
             )
             return None
 
@@ -309,5 +312,5 @@ class ApnsMixin(PushManagerBase):
             logger.error(f"APNs push unavailable — install PyJWT + httpx[http2]: {e}")
             return None
         except Exception as e:
-            logger.warning(f"APNs push skipped (transient) for {token[:16]}…: {e}")
+            logger.warning(f"APNs push skipped (transient) (token omitted): {e}")
             return None

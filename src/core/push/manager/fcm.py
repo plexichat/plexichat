@@ -65,9 +65,9 @@ class FcmMixin(PushManagerBase):
                 or "notregistered" in error_str
                 or "unregistered" in error_str
             ):
-                logger.warning(f"Invalid FCM token: {token[:16]}... - {e}")
+                logger.warning(f"Invalid FCM token (value omitted) - {e}")
                 return False
             # Any other FCM error is transient/auth/config related and must not
             # invalidate an otherwise-valid token.
-            logger.warning(f"FCM push skipped (transient) for {token[:16]}... - {e}")
+            logger.warning(f"FCM push skipped (transient) (token omitted) - {e}")
             return None
