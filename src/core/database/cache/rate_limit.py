@@ -87,6 +87,16 @@ _FAIL_CLOSED_KEY_PREFIXES += ("stash:download-ticket-redeem-guess:",)
 # ``@rate_limit`` to fall back on. Keep it fail-closed like the 2FA namespaces.
 _FAIL_CLOSED_KEY_PREFIXES += ("admin_login_account:",)
 
+# Bearer-token verification is the online-guess chokepoint for session and API
+# tokens: both verifier mirrors charge every candidate token presented from a
+# source to ``token_verify:<ip>`` before any cache or DB lookup, and neither
+# verification route carries a per-route ``@rate_limit``. For an unregistered
+# namespace a Valkey fault does not raise here -- it inherits the global
+# ``fail_open_on_backend_error`` override and hands back an allowance, so one
+# config line plus a limiter outage leaves token verification (and candidate-
+# token guessing from that source) unbounded. Keep it fail-closed.
+_FAIL_CLOSED_KEY_PREFIXES += ("token_verify:",)
+
 
 def _require_fail_closed() -> bool:
     """Whether production requires limiter faults to deny.
