@@ -407,7 +407,7 @@ GATE_REGISTRY: tuple[GateEntry, ...] = (
     GateEntry(
         "poll read gate",
         "src/core/polls/manager/reading.py",
-        "_can_view_poll_message",
+        "_can_view_poll_message_obj",
         "paired",
         ("channel_exists", "get_channel_conversation_id"),
         "Same dual-lookup handling as the poll post gate for the channel-id spelling.",
