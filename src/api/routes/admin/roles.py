@@ -26,6 +26,7 @@ from src.core.admin.read_cache import (
     invalidate_admin_read_caches,
     warm_role_catalog,
 )
+from src.core.telemetry.scrubbing import redact_secrets
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -213,16 +214,25 @@ def _load_create_role_context(db, admin_id: int, name: str) -> tuple[int, bool]:
     return int(row[0] or 0), bool(row[1])
 
 
+# Stored free-text fields served by every admin role read. Write-time scrubbing
+# only protects rows written after it landed; an older row can still carry a
+# pasted credential. Redact these fields on read so a historical row cannot leak
+# a secret through the catalog, the single-role view or the admin assignment view.
+_ROLE_TEXT_FIELDS = ("name", "description")
+
+
 def _serialize_role_row(row) -> dict:
     """Serialize an ``admin_roles`` row, stringifying its snowflake ids.
 
     Role ids and the creating admin's id are snowflakes (see
     ``generate_snowflake_id``); a JS Number cannot hold a 64-bit id exactly,
-    so emitting them as numbers would round them in the admin UI.
+    so emitting them as numbers would round them in the admin UI. The stored
+    ``name``/``description`` free text is scrubbed on read so a credential
+    pasted into an older, unredacted row cannot reach an authorized reviewer.
     """
     if isinstance(row, dict):
         created_by = row.get("created_by")
-        return {
+        serialized = {
             "id": str(row["id"]),
             "name": row["name"],
             "description": row["description"],
@@ -232,17 +242,22 @@ def _serialize_role_row(row) -> dict:
             "updated_at": row.get("updated_at"),
             "is_system": bool(row["is_system"]),
         }
-    created_by = row[5] if len(row) > 5 else None
-    return {
-        "id": str(row[0]),
-        "name": row[1],
-        "description": row[2],
-        "permissions": row[3],
-        "created_at": row[4],
-        "created_by": str(created_by) if created_by is not None else None,
-        "updated_at": row[6] if len(row) > 6 else None,
-        "is_system": bool(row[7]) if len(row) > 7 else False,
-    }
+    else:
+        created_by = row[5] if len(row) > 5 else None
+        serialized = {
+            "id": str(row[0]),
+            "name": row[1],
+            "description": row[2],
+            "permissions": row[3],
+            "created_at": row[4],
+            "created_by": str(created_by) if created_by is not None else None,
+            "updated_at": row[6] if len(row) > 6 else None,
+            "is_system": bool(row[7]) if len(row) > 7 else False,
+        }
+    for field in _ROLE_TEXT_FIELDS:
+        if field in serialized:
+            serialized[field] = redact_secrets(serialized[field])
+    return serialized
 
 
 def _render_role_catalog(db, limit: int, offset: int) -> bytes:
@@ -1212,6 +1227,11 @@ async def get_admin_roles(
                     }
                 )
 
+        # Same stored free text as _serialize_role_row: scrub it on read so a
+        # credential in a historical role cannot leak through this view either.
+        for role in roles:
+            for field in _ROLE_TEXT_FIELDS:
+                role[field] = redact_secrets(role[field])
         return _render_json({"admin_id": str(admin_id), "roles": roles})
 
     body = get_or_render("admin_roles", (admin_id, limit, offset), _render)
