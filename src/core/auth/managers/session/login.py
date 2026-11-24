@@ -40,8 +40,10 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     failure budgets, and to inflate ``COUNT(DISTINCT ip_index)`` past
     ``lockout_min_distinct_ips`` and lock an arbitrary account from one host.
     Canonicalising here makes every spelling share one budget. Unparseable
-    values are passed through so they remain attributable (and rate-limited)
-    rather than being silently dropped.
+    values fold onto the single shared ``INVALID_IP_PRINCIPAL`` floor instead
+    of being passed through verbatim: a caller-influenced malformed source
+    would otherwise select a fresh failure bucket on every guess, multiplying
+    both the global credential-stuffing budget and the per-(user, IP) budget.
     """
     if not ip_address:
         return None
@@ -62,7 +64,13 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
             canonical = canonical.split("%", 1)[0]
         return canonical
     except ValueError:
-        return text
+        # Fail closed: the shared canonicalizer keeps unparseable text for
+        # attribution, but a security key must never inherit it. Reuse the
+        # rate limiter's invalid-ip principal so every malformed source lands
+        # in ONE bucket; rotating garbage cannot mint a fresh guess budget.
+        from src.core.ratelimit.manager.principals import INVALID_IP_PRINCIPAL
+
+        return INVALID_IP_PRINCIPAL
 
 
 class LoginMixin(AuthManagerProtocol):
