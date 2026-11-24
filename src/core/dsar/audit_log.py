@@ -1,7 +1,9 @@
+import errno
 import os
 import json
 import hashlib
 import hmac
+import stat
 import time
 from pathlib import Path
 from typing import Optional, Dict, Tuple, List, Any, cast
@@ -246,7 +248,16 @@ class DSARLog:
             lock_acquired = False
             try:
                 self._ensure_lock_file()
-                lock_token = open(self.lock_path, "r+b")
+                # SECURITY: ``open`` follows symlinks. The sidecar name is
+                # predictable, so a local actor could plant a symlink and
+                # have us byte-range-lock an arbitrary victim file. Open the
+                # fd with O_NOFOLLOW (never O_TRUNC) so the hop fails closed.
+                lock_fd = self._open_lock_file(os.O_RDWR)
+                try:
+                    lock_token = os.fdopen(lock_fd, "r+b")
+                except Exception:
+                    os.close(lock_fd)
+                    raise
                 try:
                     _mod.locking(lock_token.fileno(), _mod.LK_LOCK, 1)
                     lock_acquired = True
@@ -354,11 +365,43 @@ class DSARLog:
                 if fcntl:
                     fcntl.flock(f, fcntl.LOCK_UN)
 
+    def _open_lock_file(self, flags: int) -> int:
+        """Open the lock sidecar fd without ever following a symlink.
+
+        SECURITY: the sidecar name (``<audit log>.lock``) is predictable and
+        lives beside the audit log, so a local actor who can create files in
+        that directory can plant a symlink and redirect any plain ``open``.
+        An ``lstat`` guard refuses an existing symlink, and ``O_NOFOLLOW``
+        closes the TOCTOU window between that check and the open on POSIX.
+        ``O_TRUNC`` is never supplied by callers, so an existing sidecar (or
+        a victim reached through a symlink) cannot be truncated.
+        """
+        try:
+            if stat.S_ISLNK(os.lstat(self.lock_path).st_mode):
+                raise OSError(
+                    errno.ELOOP,
+                    "refusing to follow symlink at DSAR lock path",
+                    self.lock_path,
+                )
+        except FileNotFoundError:
+            pass
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.lock_path, flags, 0o600)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError as chmod_error:  # pragma: no cover - non-POSIX race
+                logger.debug(f"dsar lock file chmod skipped: {chmod_error}")
+        return fd
+
     def _ensure_lock_file(self) -> None:
         """Make sure the byte-range lock file exists with non-zero length.
 
         ``msvcrt.locking`` requires a non-empty byte range, so the
-        lock file must exist and have at least one byte to lock.
+        lock file must exist and have at least one byte to lock. Creation
+        uses O_EXCL|O_NOFOLLOW (never O_TRUNC), and a pre-existing sidecar is
+        opened the same fail-closed way, so a planted symlink can never make
+        us create or truncate an arbitrary target.
         """
         directory = os.path.dirname(self.lock_path)
         if directory and not os.path.exists(directory):
@@ -366,13 +409,33 @@ class DSARLog:
                 os.makedirs(directory, mode=0o700, exist_ok=True)
             except OSError as mkdir_error:
                 logger.debug(f"dsar log directory already usable: {mkdir_error}")
-        if not os.path.exists(self.lock_path):
+
+        try:
+            # First try to create it exclusively: only the creator initializes
+            # the byte that msvcrt.locking needs.
+            fd = self._open_lock_file(os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        except FileExistsError:
+            # Someone else got there first (or a symlink is planted). Reopen
+            # WITHOUT O_CREAT and with O_NOFOLLOW: a symlink raises ELOOP here
+            # instead of being followed/truncated.
             try:
-                with open(self.lock_path, "wb") as lf:
-                    lf.write(b"\0")
+                fd = self._open_lock_file(os.O_WRONLY)
             except OSError as lock_error:
-                # Another process may have created the lock file first.
-                logger.debug(f"dsar lock file create skipped: {lock_error}")
+                logger.debug(f"dsar lock file open refused: {lock_error}")
+                return
+        except OSError as lock_error:
+            # Another process may have created the lock file first, or a
+            # hardened path refused the open. Either way fail closed.
+            logger.debug(f"dsar lock file create skipped: {lock_error}")
+            return
+
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+        except OSError as lock_error:
+            logger.debug(f"dsar lock file init skipped: {lock_error}")
+        finally:
+            os.close(fd)
 
     def verify_chain(self) -> Tuple[bool, int, Optional[str]]:
         """
