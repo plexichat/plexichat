@@ -492,7 +492,6 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ("src/api/routes/media.py", "_proxy_config_version"): "tuple version token",
     ("src/api/routes/public_license.py", "_get_public_key_bytes"): "bytes key",
     ("src/api/websocket/compression.py", "_get_limits"): "(int, int) tuple",
-    ("src/api/websocket/dispatcher.py", "_live_channel_exists"): "bool verdict",
     ("src/core/auth/totp.py", "decrypt_totp_secret"): "str secret",
     ("src/core/database/cache/base.py", "mem_cache_clear_pattern"): "int count",
     ("src/core/database/cache/serialization.py", "_serialized_type_tag"): "str tag",
@@ -502,7 +501,6 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ): "tuple[str, ...] type metadata",
     ("src/core/database/dialect.py", "convert_placeholders"): "str SQL",
     ("src/core/push/manager/delivery.py", "_serialized_value_bytes"): "int size",
-    ("src/core/push/manager/web_push.py", "_serialized_push_payload"): "str payload",
     ("src/core/telemetry/__init__.py", "_matches_registered_template"): "bool verdict",
     ("src/core/telemetry/__init__.py", "_normalize_endpoint"): "str endpoint",
     ("src/core/tls/chain_validation.py", "validate_certificate_file"): (

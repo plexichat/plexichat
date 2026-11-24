@@ -26,8 +26,6 @@ CREATE TABLE IF NOT EXISTS dm_spam_filters (
 -- DM spam filters indexes
 CREATE INDEX IF NOT EXISTS idx_dm_spam_user ON dm_spam_filters(user_id);
 CREATE INDEX IF NOT EXISTS idx_dm_spam_target ON dm_spam_filters(target_user_id);
-CREATE INDEX IF NOT EXISTS idx_dm_spam_filters_user_enabled_created
-    ON dm_spam_filters(user_id, enabled, created_at, id);
 
 -- DM spam events table
 CREATE TABLE IF NOT EXISTS dm_spam_events (

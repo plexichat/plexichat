@@ -64,12 +64,6 @@ async def upload_file(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookUploadResponse:
     """Replace the workbook file with an uploaded ``.plexisum`` file."""
-    # See download_file: this WRITE publishes a whole replacement blob and the
-    # manager authorizes it on ``current_user.user_id``, which for a bot
-    # credential is the owner. Without this gate a bot token passes the owner
-    # check and can replace the owner's private workbook file. PlexiSum is an
-    # owner-scoped, human-only feature; match the sibling import/export routes.
-    require_user_token(current_user)
     try:
         import base64 as base64_module
 
