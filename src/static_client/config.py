@@ -216,62 +216,6 @@ def _coerce_frame_options(value: Any, default: str = _FRAME_OPTIONS_DEFAULT) -> 
     return default
 
 
-# The static-client middleware is outermost and short-circuits the API's
-# fail-closed response-policy stamper for every SPA path, so the API perimeter's
-# canonical CSP is never applied to an SPA response. This read is the ONLY CSP
-# boundary for the token-bearing auth pages. Before the fix it used a plain
-# ``_coerce_str``, so an operator typo or an over-permissive value
-# (``default-src *``, ``script-src ... 'unsafe-inline' 'unsafe-eval'``,
-# ``frame-ancestors *``) was stamped verbatim on every served document. Only
-# policies that keep a restrictive baseline are accepted; anything else
-# collapses to the canonical default so a misconfiguration cannot silently
-# reopen XSS / framing on the client surface.
-_CSP_RESTRICTIVE_DEFAULT_SOURCES = frozenset({"'self'", "'none'"})
-_CSP_RESTRICTIVE_FRAME_ANCESTORS = frozenset({"'none'", "'self'"})
-_CSP_SAFE_SCRIPT_SOURCES = frozenset({"'self'", "'none'", "'strict-dynamic'"})
-
-
-def _parse_csp_directives(value: str) -> Dict[str, frozenset]:
-    directives: Dict[str, frozenset] = {}
-    for chunk in value.split(";"):
-        tokens = chunk.strip().lower().split()
-        if tokens:
-            directives[tokens[0]] = frozenset(tokens[1:])
-    return directives
-
-
-def _is_script_source_safe(token: str) -> bool:
-    return token in _CSP_SAFE_SCRIPT_SOURCES or token.startswith(
-        ("'nonce-", "'sha256-", "'sha384-", "'sha512-")
-    )
-
-
-def _is_fail_closed_csp(value: str) -> bool:
-    directives = _parse_csp_directives(value)
-    default_src = directives.get("default-src", frozenset())
-    if not default_src or not default_src <= _CSP_RESTRICTIVE_DEFAULT_SOURCES:
-        return False
-    script_src = directives.get("script-src", default_src)
-    if not script_src or not all(_is_script_source_safe(t) for t in script_src):
-        return False
-    frame_ancestors = directives.get("frame-ancestors")
-    if frame_ancestors is not None and not (
-        frame_ancestors <= _CSP_RESTRICTIVE_FRAME_ANCESTORS
-    ):
-        return False
-    return True
-
-
-def _coerce_content_security_policy(
-    value: Any, default: Optional[str] = None
-) -> str:
-    if default is None:
-        default = SecurityHeadersConfig().content_security_policy
-    if isinstance(value, str) and _is_fail_closed_csp(value):
-        return value
-    return default
-
-
 def get_static_client_config() -> StaticClientConfig:
     """Load :class:`StaticClientConfig` from the central config store.
 
@@ -361,8 +305,9 @@ def get_static_client_config() -> StaticClientConfig:
                 sec_raw.get("permissions_policy"),
                 "geolocation=(), microphone=(self), camera=()",
             ),
-            content_security_policy=_coerce_content_security_policy(
-                sec_raw.get("content_security_policy")
+            content_security_policy=_coerce_str(
+                sec_raw.get("content_security_policy"),
+                SecurityHeadersConfig().content_security_policy,
             ),
         ),
         rate_limit=StaticRateLimitConfig(

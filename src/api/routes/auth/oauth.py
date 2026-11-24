@@ -64,16 +64,6 @@ router = APIRouter()
 # uniform response.
 _OAUTH_STATE_FAILURE_MESSAGE = "Security verification failed"
 
-# The login core returns fine-grained ``AuthResult.message`` values for distinct
-# account states ("Age verification required", "Account locked", "Account is
-# scheduled for deletion", "User creation failed", registration validation
-# errors, ...). The callback used to echo that string verbatim and even derive
-# the HTTP status from its text, so a caller holding a provider assertion for a
-# victim could enumerate that account's state. Give every FAILED verdict the
-# same static 401 body -- the uniform answer the password, passkey and 2FA
-# login routes already use -- while keeping the exact reason in an internal log.
-_OAUTH_LOGIN_FAILURE_MESSAGE = "Authentication required"
-
 
 # ----------------------------- redirect_uri allow-list -----------------------------
 #
@@ -1378,20 +1368,10 @@ async def oauth_callback(
             )
 
         if result.status == AuthStatus.FAILED:
-            # Keep the detailed reason for operators, never for the caller. The
-            # provider-supplied external id is masked before it reaches a log
-            # sink; neither it nor the reason influences the public response.
-            logger.warning(
-                "OAuth login refused for provider %s account %s: %s",
-                provider,
-                logger.mask_string(str(external_id)),
-                str(result.message),
-            )
+            error_code = 400 if "Age" in str(result.message) else 401
             raise HTTPException(
-                status_code=401,
-                detail={
-                    "error": {"code": 401, "message": _OAUTH_LOGIN_FAILURE_MESSAGE}
-                },
+                status_code=error_code,
+                detail={"error": {"code": error_code, "message": result.message}},
             )
 
         if result.status == AuthStatus.TWO_FACTOR_REQUIRED:

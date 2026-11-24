@@ -51,8 +51,7 @@ class PasswordMixin(AuthManagerProtocol):
         needlessly, which is safe.
         """
         self._db.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 "
-            "WHERE user_id = ? AND revoked = 0",
+            "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
             (user_id,),
         )
 

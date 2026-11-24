@@ -61,10 +61,7 @@ def _serialize_approval_row(row) -> dict:
     ``id`` (the approval's own snowflake), ``requested_by`` and ``rejected_by``
     (admin ids) are 64-bit snowflakes; served as JSON numbers a JS Number
     rounds them above 2^53. ``approved_by`` is stored as a JSON-encoded string
-    of admin ids, so it is already a string. ``action_details`` and
-    ``rejection_reason`` are attacker-supplied free text stored verbatim; scrub
-    them on read so a historical row with a pasted credential cannot leak to an
-    authorized reviewer.
+    of admin ids, so it is already a string.
     """
 
     def get(key, index):
@@ -81,13 +78,13 @@ def _serialize_approval_row(row) -> dict:
         "action_type": get("action_type", 2),
         "target_type": get("target_type", 3),
         "target_id": str(target_id) if target_id is not None else None,
-        "action_details": redact_secrets(get("action_details", 5)),
+        "action_details": get("action_details", 5),
         "status": get("status", 6),
         "required_approvals": get("required_approvals", 7),
         "current_approvals": get("current_approvals", 8),
         "approved_by": get("approved_by", 9),
         "rejected_by": str(rejected_by) if rejected_by is not None else None,
-        "rejection_reason": redact_secrets(get("rejection_reason", 11)),
+        "rejection_reason": get("rejection_reason", 11),
         "expires_at": get("expires_at", 12),
         "created_at": get("created_at", 13),
         "updated_at": get("updated_at", 14),

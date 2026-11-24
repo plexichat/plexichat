@@ -87,9 +87,7 @@ def _failed(reason: str):
         cookie_issued=False,
         pkce_challenge=None,
     )
-    request = SimpleNamespace(
-        cookies={}, client=("1.2.3.4", 1), headers={"User-Agent": "test-agent"}
-    )
+    request = SimpleNamespace(cookies={}, client=("1.2.3.4", 1))
     body = OAuthCallbackRequest(code="code", state="state", redirect_uri="http://x/cb")
 
     with (
@@ -156,9 +154,7 @@ def test_detailed_reason_is_logged_internally_with_masked_external_id():
         cookie_issued=False,
         pkce_challenge=None,
     )
-    request = SimpleNamespace(
-        cookies={}, client=("1.2.3.4", 1), headers={"User-Agent": "test-agent"}
-    )
+    request = SimpleNamespace(cookies={}, client=("1.2.3.4", 1))
     body = OAuthCallbackRequest(code="code", state="state", redirect_uri="http://x/cb")
     auth = MagicMock()
     auth.oauth_login.return_value = AuthResult(status=AuthStatus.FAILED, message=reason)
