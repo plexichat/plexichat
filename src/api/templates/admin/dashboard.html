@@ -451,7 +451,7 @@
                                                 <button class="btn btn-outline btn-sm" data-click="regenerateAdminBackupCodes">Regenerate Backup Codes</button>
                                             </div>
                                             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                                                <input type="text" id="admin-disable-otp-code" placeholder="Current OTP or backup code" style="flex:1;min-width:200px;">
+                                                <input type="text" id="admin-disable-otp-code" placeholder="Current OTP or backup code" autocomplete="one-time-code" style="flex:1;min-width:200px;">
                                                 <button class="btn btn-danger btn-sm" data-click="disableAdminOtp">Disable 2FA</button>
                                             </div>
                                         </div>
@@ -461,7 +461,7 @@
                                                 <div style="display:flex;flex-direction:column;gap:8px;flex:1;min-width:200px;">
                                                     <div class="text-sm text-muted">Scan QR with authenticator, then verify.</div>
                                                     <div id="admin-otp-secret" class="font-mono" style="word-break:break-all;"></div>
-                                                    <input type="text" id="admin-otp-verify-code" placeholder="Authenticator code">
+                                                    <input type="text" id="admin-otp-verify-code" placeholder="Authenticator code" autocomplete="one-time-code">
                                                     <button class="btn btn-primary btn-sm" data-click="verifyAdminOtpSetup">Verify 2FA Setup</button>
                                                 </div>
                                             </div>
