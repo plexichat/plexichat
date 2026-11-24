@@ -341,6 +341,18 @@ DOCUMENTED_SAFE: tuple[tuple[str, str, str, str], ...] = (
         "is SDP media formatting, not a path/DB/authz sink; `line` comes from "
         "`sdp.split('\\n')`.",
     ),
+    (
+        "src/static_client/router.py",
+        "_filename_has_hash_segment",
+        r"^[0-9A-Za-z_-]{8,64}$",
+        "The matched `part` is a segment of `Path(name).stem`, where `name` is "
+        "`file_path.name` for a resolved on-disk file under the static root "
+        "(the caller only reaches this gate after `candidate.is_file()`). A "
+        "trailing newline can therefore only appear if the asset's real "
+        "basename contains one, and the immutable directive is keyed to that "
+        "exact resolved path, so a trailing newline cannot make a mutable or "
+        "unhashed URL content-keyed.",
+    ),
 )
 
 
