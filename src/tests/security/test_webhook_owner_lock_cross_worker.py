@@ -8,21 +8,21 @@ posting on every worker after the lock. The owner's live account state has to
 be re-read from the authoritative DB on every verification -- there is no
 cross-worker cache to invalidate.
 
-This test drives the real webhook manager through a second ``Database()``
-handle pointed at the same database (what a sibling worker sees), so a
-process-local cache trick cannot satisfy it. A committed-tree pin ratchets the
-source-level fix so a stale staged copy cannot silently revert it.
+This test commits the lock through a distinct ``sqlite3`` connection to the
+same database file (what a sibling worker sees), so an in-process cache or an
+uncommitted local transaction cannot satisfy it. A committed-tree pin ratchets
+the source-level fix so a stale staged copy cannot silently revert it.
 """
 
 from __future__ import annotations
 
 import ast
+import sqlite3
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from src.core.database import Database
 from src.core.webhooks import InvalidWebhookTokenError
 
 pytestmark = pytest.mark.auth
@@ -35,51 +35,82 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 # --------------------------------------------------------------------------- #
 
 
+def _message_count(db_path: str, webhook_id: int) -> int:
+    """Count webhook messages through an independent DB connection."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM msg_messages WHERE webhook_id = ?",
+                (webhook_id,),
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
 def test_locked_owner_webhook_token_denied_from_sibling_worker(
-    webhook_with_token,
+    webhook_with_token, messaging_manager
 ) -> None:
     setup = webhook_with_token
     mgr = setup["webhooks"]
+    # The shared webhook_manager fixture leaves messaging unwired; wire a real
+    # manager so the warm execution really persists a msg_messages row and the
+    # post-lock denial can be proven to have reached no send at all.
+    mgr._messaging = messaging_manager
     owner_id = int(setup["owner"].id)
     webhook_id = setup["webhook"].id
     token = setup["token"]
+    db_path = mgr._db.config["path"]
 
-    sibling_db = Database()
-    original_db = mgr._db
+    # Non-vacuity: the token genuinely executes through the manager's own DB
+    # handle while the owner is active, and really persists a message. Without
+    # this the post-lock denial could pass for an unrelated reason.
+    before = mgr.execute_webhook(
+        webhook_id=webhook_id, token=token, content="pre-lock", wait=True
+    )
+    assert before is not None and before.content == "pre-lock"
+    pre_messages = _message_count(db_path, int(webhook_id))
+    assert pre_messages >= 1, "warm verdict must really persist a message"
+
+    # A sibling worker reads authoritative state through its OWN connection to
+    # the same database file, and commits the lock there. The manager keeps its
+    # original DB handle; no in-process state swap can make this test pass.
+    sibling = sqlite3.connect(db_path)
+    sibling.row_factory = sqlite3.Row
     try:
-        mgr._db = sibling_db
-
-        # Non-vacuity: the token genuinely executes from this worker while the
-        # owner is active, the webhook really belongs to that owner, and the
-        # owner is genuinely unlocked. Without this the post-lock denial could
-        # pass for an unrelated reason.
-        before = mgr.execute_webhook(
-            webhook_id=webhook_id, token=token, content="pre-lock", wait=True
-        )
-        assert before is not None and before.content == "pre-lock"
-        row = sibling_db.fetch_one(
+        row = sibling.execute(
             "SELECT creator_id FROM webhook_webhooks WHERE id = ?", (webhook_id,)
-        )
+        ).fetchone()
         assert row and int(row["creator_id"]) == owner_id
-        owner = sibling_db.fetch_one(
+        owner = sibling.execute(
             "SELECT account_locked FROM auth_users WHERE id = ?", (owner_id,)
-        )
+        ).fetchone()
         assert owner and not owner["account_locked"]
 
-        # A sibling worker disables the account the way the admin status-toggle
-        # does: account_locked = 1, no webhook row changed.
-        sibling_db.execute(
+        # The admin status-toggle writes account_locked = 1 straight into
+        # auth_users and never touches webhook rows. Commit it through the
+        # second connection so the manager only sees it via a fresh DB read.
+        sibling.execute(
             "UPDATE auth_users SET account_locked = 1 WHERE id = ?", (owner_id,)
         )
-
-        with pytest.raises(InvalidWebhookTokenError):
-            mgr.execute_webhook(
-                webhook_id=webhook_id, token=token, content="post-lock", wait=True
-            )
-        with pytest.raises(InvalidWebhookTokenError):
-            mgr.get_webhook_by_token(token)
+        sibling.commit()
+        locked = sibling.execute(
+            "SELECT account_locked FROM auth_users WHERE id = ?", (owner_id,)
+        ).fetchone()
+        assert locked and int(locked["account_locked"]) == 1
     finally:
-        mgr._db = original_db
+        sibling.close()
+
+    with pytest.raises(InvalidWebhookTokenError):
+        mgr.execute_webhook(
+            webhook_id=webhook_id, token=token, content="post-lock", wait=True
+        )
+    with pytest.raises(InvalidWebhookTokenError):
+        mgr.get_webhook_by_token(token)
+
+    # The rejected token must never reach messaging.send_message: no new row.
+    assert _message_count(db_path, int(webhook_id)) == pre_messages
 
 
 # --------------------------------------------------------------------------- #
