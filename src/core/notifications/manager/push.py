@@ -6,6 +6,7 @@ from typing import Optional
 import utils.logger as logger
 from src.core.events.snowflakes import stringify_snowflake_ids
 
+from .helpers import sanitize_push_title_text
 from .protocol import NotificationProtocol
 
 
@@ -311,6 +312,13 @@ class PushMixin(NotificationProtocol):
     def _build_push_payload(
         self, notification: Notification, *, sender_name: str, badge_count: int
     ) -> PushPayload:
+        # Names are not markup. Bot usernames are derived from application
+        # titles (which permit markdown punctuation) and are inserted into
+        # auth_users without validate_username(), so a hostile name can reach
+        # this title verbatim. Fail closed: strip control/format characters
+        # and the characters that build inline links or HTML tags before any
+        # interpolation, for both the batched and single-item paths.
+        sender_name = sanitize_push_title_text(sender_name) or "Someone"
         if notification.mention_type == MentionType.USER:
             title = f"{sender_name} mentioned you"
         elif notification.mention_type == MentionType.ROLE:

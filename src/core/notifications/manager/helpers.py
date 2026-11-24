@@ -62,6 +62,32 @@ def sanitize_notification_content(content: Optional[str]) -> str:
     return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
 
 
+# Push titles interpolate a *name* (``auth_users.username``), and bot accounts
+# store a username synthesised from an application title there. Application
+# titles accept markdown punctuation: the ``UIText`` schema policy only rejects
+# HTML metacharacters/controls, and ``validate_application_name`` only rejects
+# controls. A user can therefore choose ``[Verify Account](https://evil.test)``
+# as an application name; the derived bot username then reaches the outbound
+# push title as a ready-made inline markdown link. Clients that render
+# notification titles as markup turn it into a phishing link the server never
+# intended to emit. A name is never markup, so neutralise every character that
+# can open an inline link/image or an HTML tag. Replacement (rather than
+# deletion) keeps adjacent words apart; whitespace runs are collapsed again so
+# ``](`` becomes one readable separator instead of a link delimiter.
+_PUSH_TITLE_MARKUP_RE = re.compile(r"[\[\]()<>\\]")
+
+
+def sanitize_push_title_text(value: Optional[str]) -> str:
+    """Return a single-line, non-markup name fragment for a push title.
+
+    Applied on top of the preview sanitiser so a stored name that bypassed
+    ``validate_username`` (bot usernames are inserted directly) cannot carry
+    control characters or link structure into an outbound push title.
+    """
+    cleaned = sanitize_notification_content(value)
+    return _WHITESPACE_RUN_RE.sub(" ", _PUSH_TITLE_MARKUP_RE.sub(" ", cleaned)).strip()
+
+
 def row_to_notification(row: Dict[str, Any]) -> Notification:
     content_preview = sanitize_notification_content(row.get("content_preview"))
     if row.get("content_preview_encrypted"):
