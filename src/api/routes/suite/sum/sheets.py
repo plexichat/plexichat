@@ -4,6 +4,7 @@ from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumSheetCreateRequest,
@@ -30,6 +31,10 @@ async def create_sheet(
     body: SumSheetCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumSheetOpResponse:
+    # See files.download_file: the manager authorizes this WRITE on
+    # ``current_user.user_id``, which for a bot credential is the owner.
+    # Reject bot tokens before they can mutate the owner's private workbook.
+    require_user_token(current_user)
     try:
         return SumSheetOpResponse.model_validate(
             _manager().create_sheet(
