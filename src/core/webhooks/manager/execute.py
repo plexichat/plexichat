@@ -19,6 +19,7 @@ from src.core.webhooks.exceptions import (
 
 from .base import WebhookManagerTrait
 from .constants import MAX_EMBEDS_PER_MESSAGE, USERNAME_OVERRIDE_MAX_LENGTH
+from .crud import verify_webhook_owner_active
 
 # F12 fail-safe default: applied when ``rate_limit_per_minute`` is absent
 # or unparseable so a config regression can never disable limiting.
@@ -64,6 +65,14 @@ class WebhookExecutionMixin(WebhookManagerTrait):
 
         if not self._verify_token(parsed["secret"], row["token_hash"]):
             raise InvalidWebhookTokenError("Invalid webhook token")
+
+        # The token hash alone is not an authorization decision. An admin
+        # lock/suspend or deletion freeze of the webhook's creator is a
+        # cross-worker revocation: the admin toggle-status/freezing paths write
+        # auth_users directly and never touch webhook rows, so re-read the
+        # owner's live state from the authoritative DB on EVERY execution.
+        # Fail closed on a missing owner row or a DB error.
+        verify_webhook_owner_active(self._db, row["creator_id"])
 
         if not content and not embeds:
             raise InvalidWebhookContentError(

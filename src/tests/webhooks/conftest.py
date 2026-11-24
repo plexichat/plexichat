@@ -12,6 +12,25 @@ import uuid
 
 
 @pytest.fixture(autouse=True)
+def _legacy_webhook_owner_row(db):
+    """Seed an active owner for the raw-SQL webhook fixtures.
+
+    Several legacy tests create ``srv_servers``/``srv_channels`` rows with
+    ``owner_id = 1`` and mint webhooks for ``creator_id = 1`` without ever
+    registering that user. Webhook verification now re-checks the creator's
+    live ``auth_users`` state on every call and fails closed on a missing row,
+    so those fixtures need a live owner. ``INSERT OR IGNORE`` keeps this a
+    no-op for fixtures that register real users.
+    """
+    db.execute(
+        "INSERT OR IGNORE INTO auth_users "
+        "(id, username, password_hash, permissions, created_at, updated_at, "
+        "account_locked, deletion_status) "
+        "VALUES (1, 'legacy_webhook_owner', 'x', '{}', 0, 0, 0, 'active')"
+    )
+
+
+@pytest.fixture(autouse=True)
 def _stub_dns_resolution(monkeypatch):
     """Resolve hostnames without hitting the network's DNS.
 
