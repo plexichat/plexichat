@@ -1083,8 +1083,25 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
     # bypasses that validation. Bare ``int()`` laundered those tokens
     # (``True``->1, ``5.9``->5, ``"١٢٣"``->123, ``"1_2"``->12) into a rule bound
     # to a DIFFERENT server. parse_id fails closed with 400 before any write.
+    # The same strict gate must cover EVERY id in the two exempt-id batches.
+    # A bare ``int()`` comprehension let a malformed-but-coercible entry sit
+    # next to valid ids and silently persist a DIFFERENT exempt role/channel
+    # (``True``->1, ``5.9``->5, ``"1_2"``->12, ``"٤٢"``->42). Exempt ids are
+    # consulted on every message check, so one laundered entry widened the
+    # exemption for a role/channel the rule author never named. Parse each id
+    # with parse_id and fail the whole request closed before any rule write.
     try:
         server_id = parse_id(body.server_id, "server_id")
+        exempt_roles = (
+            [parse_id(r, "exempt role ID") for r in body.exempt_roles]
+            if body.exempt_roles
+            else None
+        )
+        exempt_channels = (
+            [parse_id(c, "exempt channel ID") for c in body.exempt_channels]
+            if body.exempt_channels
+            else None
+        )
     except (HardeningViolation, TypeError, ValueError):
         raise HTTPException(
             status_code=400,
@@ -1106,12 +1123,8 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
             rule_type=rule_type,
             rule_config=body.config,
             actions=[a.model_dump() for a in body.actions],
-            exempt_roles=[int(r) for r in body.exempt_roles]
-            if body.exempt_roles
-            else None,
-            exempt_channels=[int(c) for c in body.exempt_channels]
-            if body.exempt_channels
-            else None,
+            exempt_roles=exempt_roles,
+            exempt_channels=exempt_channels,
             priority=body.priority or 0,
             check_all=bool(body.check_all),
             # Platform admins are authorized via admin.moderation.rules above,
