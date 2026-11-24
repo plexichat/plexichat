@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional
 
 REDACTED = "[REDACTED]"
@@ -127,6 +128,42 @@ _PEM_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
 )
 
+# Unicode confusables in credential keys are a separate bypass from the ASCII
+# spellings handled above: ``t<CYRILLIC O>ken`` / ``t<GREEK OMICRON>ken`` and
+# fullwidth ``ｔｏｋｅｎ`` are visually ``token`` but neither the ASCII-only
+# inline regex nor the ``[^a-z0-9]+`` key tokeniser sees a credential word.
+# Fold these look-alikes to ASCII before both checks.  Every entry maps exactly
+# one codepoint to one ASCII character so the folded text stays the same length
+# and match offsets can be applied back to the original string.  The mapping is
+# deliberately limited to characters that are visually identical to the ASCII
+# letters used in credential words, so benign Unicode keys are left alone.
+_CONFUSABLE_MAP = {
+    # Fullwidth ASCII forms (NFKC-equivalent to their ASCII spellings).
+    **{codepoint: chr(codepoint - 0xFEE0) for codepoint in range(0xFF01, 0xFF5F)},
+    # Cyrillic homoglyphs.
+    0x0430: "a",  # а
+    0x0435: "e",  # е
+    0x043E: "o",  # о
+    0x0440: "p",  # р
+    0x0441: "c",  # с
+    0x0443: "y",  # у
+    0x0445: "x",  # х
+    0x0455: "s",  # ѕ
+    0x0456: "i",  # і
+    0x04BB: "h",  # һ
+    # Greek homoglyphs.
+    0x03B1: "a",  # α
+    0x03B5: "e",  # ε
+    0x03BF: "o",  # ο
+    0x03B9: "i",  # ι
+    0x03BA: "k",  # κ
+    0x03BD: "v",  # ν
+    0x03C1: "p",  # ρ
+    0x03C4: "t",  # τ
+    0x03C7: "x",  # χ
+}
+_CONFUSABLE_TRANSLATION = str.maketrans(_CONFUSABLE_MAP)
+
 # Log/audit text is untrusted free form input. A user whose value reached a log
 # line can embed an ANSI CSI/OSC sequence or a raw C0/DEL control character and
 # repaint, clear or forge entries in any terminal or browser log viewer. Strip
@@ -177,6 +214,12 @@ def scrub_control_characters(value: Any) -> str:
 
 def _is_sensitive_key(key: Any) -> bool:
     name = str(key)
+    # NFKC folds compatibility spellings (fullwidth ``ｔｏｋｅｎ``), then the
+    # homoglyph table folds visually identical Cyrillic/Greek letters. Without
+    # these steps a confusable credential key never yields a sensitive token on
+    # the structured dict path and its value is written verbatim.
+    name = unicodedata.normalize("NFKC", name)
+    name = name.translate(_CONFUSABLE_TRANSLATION)
     # Normalise camelCase/PascalCase/acronym keys before tokenising, otherwise
     # ``clientSecret`` / ``accessToken`` are single tokens that evade the set
     # while their snake_case equivalents are redacted.
@@ -184,6 +227,26 @@ def _is_sensitive_key(key: Any) -> bool:
     name = _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", name)
     tokens = [token for token in _KEY_TOKENS.split(name.lower()) if token]
     return any(token in _SENSITIVE_TOKENS for token in tokens)
+
+
+def _redact_confusable_inline_secrets(text: str) -> str:
+    """Redact credentials whose key uses Unicode confusables.
+
+    ``_INLINE_SECRET_RE`` stays byte-for-byte as pinned by earlier fixes and is
+    ASCII-only, so run it over a confusable-folded view of the text instead.
+    Each fold is one codepoint to one ASCII character, so offsets in the view
+    map directly onto ``text``; only the value span is replaced, keeping the
+    caller's original key spelling readable.  This is a single linear scan.
+    """
+    scan = text.translate(_CONFUSABLE_TRANSLATION)
+    value_spans = [
+        match.span(3)
+        for match in _INLINE_SECRET_RE.finditer(scan)
+        if match.span(3)[0] >= 0
+    ]
+    for start, end in reversed(value_spans):
+        text = text[:start] + REDACTED + text[end:]
+    return text
 
 
 def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
@@ -216,6 +279,7 @@ def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
     text = _JWT_RE.sub(REDACTED, text)
     text = _NAMED_PREFIX_RE.sub(REDACTED, text)
     text = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
+    text = _redact_confusable_inline_secrets(text)
     return text
 
 
