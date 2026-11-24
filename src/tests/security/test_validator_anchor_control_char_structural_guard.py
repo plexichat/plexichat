@@ -667,6 +667,22 @@ DOCUMENTED_VALIDATORS: tuple[ValidatorSite, ...] = (
         "rejection plus `.strip().lower()` precede the strict PEP 440 pattern; "
         "a trailing NUL/newline cannot survive. Not a path/DB/authz value.",
     ),
+    ValidatorSite(
+        "static asset hash segment",
+        "src/static_client/router.py",
+        "_filename_has_hash_segment",
+        "immutable cache directive",
+        "documented-loose",
+        ("Path(name).stem", "_HASH_SEGMENT_RE"),
+        "The matched segment comes from `Path(name).stem` where `name` is "
+        "`file_path.name` for a resolved on-disk file under the static root "
+        "(the caller reaches this gate only after `candidate.is_file()`). A "
+        "trailing newline can only be present in an asset's real basename, and "
+        "the immutable directive is keyed to that exact path, so it cannot make "
+        "a mutable or unhashed URL content-keyed. The strict class limits the "
+        "segment to the documented hash alphabet and length.",
+        ("_HASH_SEGMENT_RE",),
+    ),
 )
 
 DOCUMENTED_LOOSE = tuple(
