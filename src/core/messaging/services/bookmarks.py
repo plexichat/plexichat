@@ -116,7 +116,13 @@ class BookmarkService:
 
         Raises ``ValueError`` when the message does not exist (or lives in a
         different conversation than claimed) and ``PermissionError`` when the
-        user is not a participant of the target conversation.
+        user is not a participant of the target conversation or cannot view it.
+
+        Participation alone is NOT a view grant for server channels (every
+        server member is a participant), so creating a bookmark also requires
+        the backing channel's live ``messages.read`` grant -- the same gate the
+        listing path enforces. Without it a member denied view by a channel
+        override could still create bookmarks on private-channel messages.
 
         NOTE (M8 oracle contract): callers MUST map both exception types to
         the same HTTP 404 ``{"error": {"code": 404, "message":
@@ -162,6 +168,16 @@ class BookmarkService:
             allowed = row is not None
         if not allowed:
             raise PermissionError("Not a participant in this conversation")
+
+        # A participant is not necessarily a VIEWER: for server channels
+        # participation is granted to every member of the parent server,
+        # independent of channels.view / messages.read. Enforce the live read
+        # grant on the message's REAL conversation (never the caller-supplied
+        # alias) before allowing a bookmark to be created. The helper fails
+        # closed when the channel or its permission cannot be resolved, so an
+        # unproven channel can never be written to.
+        if not self._conversation_read_allowed(user_id, message_conversation_id):
+            raise PermissionError("No read access to this conversation")
 
     def _is_viewable_by(self, user_id: int, message_id: int) -> bool:
         """Return True iff ``user_id`` can currently view ``message_id``.
