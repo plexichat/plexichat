@@ -89,13 +89,30 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # linear-time. The existing ``(?:->|[:=])`` and ``(?:(?:->|[:=])|;)`` groups are
 # only wrapped in one more non-capturing group each (not rewritten) so the N1497
 # and N1590 committed-tree pins keep matching.
+#
+# A backslash-escaped intra-word separator (``api\_key``, ``client\_secret``,
+# ``access\_token``, ...) is how JSON/Markdown renders these keys in free-text
+# diagnostics, but ``[._-]?`` only ever accepted a single separator character.
+# Add escaped separator variants as *new* alternation branches rather than
+# rewriting the original ones: the original spellings (including the N1714
+# ``api[._-]?key`` branch and the N1359 leading qualifier) stay byte-for-byte
+# intact for the committed-tree pins. Each branch is ``\\?`` (one optional
+# literal backslash) followed by the same bounded single-separator class, so
+# the scan remains linear-time with no nested quantifier.
 _INLINE_SECRET_RE = re.compile(
     r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
-    r"(password(?:[._-]?hash)?|passwd|pwd|secret(?:[._-]?key)?|token|"
-    r"api[._-]?key|apikey|authorization|cookie|session(?:[._-]?id)?|"
-    r"credential|private[._-]?key|passphrase|client[._-]?secret|"
-    r"access[._-]?token|refresh[._-]?token|auth[._-]?token|id[._-]?token|"
-    r"encryption[._-]?key|signing[._-]?key)\b[\]]*)"
+    r"(password(?:[._-]?hash)?|password\\?[._-]?hash|passwd|pwd|"
+    r"secret(?:[._-]?key)?|secret\\?[._-]?key|token|"
+    r"api[._-]?key|api\\?[._-]?key|apikey|authorization|cookie|"
+    r"session(?:[._-]?id)?|session\\?[._-]?id|credential|"
+    r"private[._-]?key|private\\?[._-]?key|passphrase|"
+    r"client[._-]?secret|client\\?[._-]?secret|"
+    r"access[._-]?token|access\\?[._-]?token|"
+    r"refresh[._-]?token|refresh\\?[._-]?token|"
+    r"auth[._-]?token|auth\\?[._-]?token|"
+    r"id[._-]?token|id\\?[._-]?token|"
+    r"encryption[._-]?key|encryption\\?[._-]?key|"
+    r"signing[._-]?key|signing\\?[._-]?key)\b[\]]*)"
     r"[\"']?\s*(?:(?:(?:->|[:=])|;)|\|)\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,
