@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import Response
 
@@ -57,6 +57,50 @@ def _cookie_csrf_allowed(request: Request) -> bool:
 
 
 router = APIRouter()
+
+
+def _unambiguous_authorization(request: Request) -> Optional[str]:
+    """Return ``Authorization`` only when the request carries exactly one value.
+
+    ``AuthenticationMiddleware`` fails closed on an ambiguous Authorization
+    header: two headers, or one comma-joined value, set ``auth_error`` and no
+    bearer identity is installed. Starlette's ``Headers.get`` instead returns
+    ONLY THE FIRST value. This route reads the credential itself (it does not
+    depend on ``get_current_user``), so without the same rule a smuggled
+    duplicate would rotate a token the perimeter explicitly refused to trust.
+    Mirroring the middleware here keeps validation and action consistent.
+    """
+    headers = request.headers
+    getlist = getattr(headers, "getlist", None)
+    if getlist is not None:
+        values = list(getlist("Authorization"))
+    else:
+        value = headers.get("Authorization") if hasattr(headers, "get") else None
+        values = [value] if value is not None else []
+        # Request doubles may expose ASGI headers without a getlist method.
+        scope = getattr(request, "scope", None)
+        raw = scope.get("headers") if isinstance(scope, dict) else None
+        if raw is not None:
+            raw_values = [
+                v.decode("latin-1")
+                for k, v in raw
+                if isinstance(k, (bytes, bytearray))
+                and k.lower() == b"authorization"
+                and isinstance(v, (bytes, bytearray))
+            ]
+            if raw_values:
+                values = raw_values
+    if len(values) > 1 or any(isinstance(v, str) and "," in v for v in values):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": {
+                    "code": 401,
+                    "message": "Multiple Authorization headers",
+                }
+            },
+        )
+    return values[0] if values else None
 
 
 @router.post(
@@ -173,7 +217,7 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
             detail={"error": {"code": 500, "message": "Auth module not available"}},
         )
 
-    auth_header = request.headers.get("Authorization")
+    auth_header = _unambiguous_authorization(request)
     cookie_token = None
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header[7:]
