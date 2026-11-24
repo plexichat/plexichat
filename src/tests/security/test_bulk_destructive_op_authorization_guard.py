@@ -862,6 +862,28 @@ BULK_OPS: tuple[BulkOp, ...] = (
         "No-op protocol fallback with no side effects; the concrete "
         "read-only implementation is in voice/manager/base.py.",
     ),
+    BulkOp(
+        "role coverage bulk validation",
+        "src/core/notifications/manager/helpers.py",
+        "role_covers_all_members_bulk",
+        "allowlist",
+        ("unique", "server_id"),
+        "Read-only set-based twin of the per-role coverage check: ids are "
+        "strictly coerced and deduplicated, the bound role/server query matches "
+        "the per-role form, and any anomaly returns an empty map so the caller "
+        "falls back to the authoritative scalar helper. No state is changed.",
+    ),
+    BulkOp(
+        "poll results bulk hydration",
+        "src/core/polls/manager/reading.py",
+        "get_results_bulk",
+        "allowlist",
+        ("get_messages_by_ids", "_can_view_poll_message_obj"),
+        "Read-only batched hydration for one viewer: the whole chunk goes "
+        "through a participant-gated message lookup and the same live "
+        "channel-view gate, inaccessible polls map to None, and lookup failures "
+        "fail closed for the chunk. No durable write is performed.",
+    ),
 )
 
 REGISTRY: dict[tuple[str, str], BulkOp] = {
