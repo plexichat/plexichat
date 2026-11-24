@@ -82,6 +82,7 @@ class MemberOpsMixin(ServerProtocol):
         ttl=_ROSTER_CACHE_TTL,
         prefix=_ROSTER_CACHE_PREFIX,
         key_builder=_roster_cache_key,
+        single_flight=True,
     )
     def _get_members_cached(
         self,
