@@ -20,6 +20,25 @@ except ImportError:
 class BlindIndexMixin(EncryptionCoreProtocol):
     """Mixin providing blind index generation for encrypted field search."""
 
+    def blind_index_scope_key(self, scope: str) -> bytes:
+        """Derive the per-scope BLAKE2b subkey once for a batch of indexes.
+
+        The subkey depends only on the blind-index root key and ``scope``,
+        never on the indexed value. Callers that index many values under one
+        scope (message content tokens, device push tokens, ...) can derive it
+        once and reuse it for the whole batch instead of paying a keyed hash
+        per item. The root key is read at call time, so a KEK/keyring rotation
+        cannot leave a stale subkey cached across requests.
+        """
+        root_key = self.keyring.get_blind_index_root_key()
+        return hashlib.blake2b(root_key, key=scope.encode(), digest_size=32).digest()
+
+    def blind_index_with_key(self, data: str, index_key: bytes) -> str:
+        """Hash one value under an already-derived per-scope subkey."""
+        return hashlib.blake2b(
+            data.lower().strip().encode(), key=index_key, digest_size=32
+        ).hexdigest()
+
     def blind_index(self, data: str, scope: str) -> str:
         """
         Generate a keyed hash for searching encrypted fields.
@@ -31,13 +50,7 @@ class BlindIndexMixin(EncryptionCoreProtocol):
         persisted on first use) so that every manager instance produces
         the same index for the same value.
         """
-        root_key = self.keyring.get_blind_index_root_key()
-        index_key = hashlib.blake2b(
-            root_key, key=scope.encode(), digest_size=32
-        ).digest()
-        return hashlib.blake2b(
-            data.lower().strip().encode(), key=index_key, digest_size=32
-        ).hexdigest()
+        return self.blind_index_with_key(data, self.blind_index_scope_key(scope))
 
     def fast_blind_index(self, data: str, scope: str) -> str:
         """Backwards-compatible alias for blind_index."""

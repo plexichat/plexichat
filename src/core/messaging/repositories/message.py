@@ -239,10 +239,14 @@ class MessageRepository(BaseRepository[Message]):
             return []
         like_pattern = f"%{_escape_like(query_text)}%"
 
-        from src.utils.encryption import blind_index
+        from src.utils.encryption import blind_index_scope_key, blind_index_with_key
 
+        # The per-scope BLAKE2b subkey is invariant across every token of this
+        # query. Derive it once and reuse it instead of paying one keyed hash
+        # per search word.
+        index_key = blind_index_scope_key("message_content")
         token_indexes = [
-            blind_index(token, "message_content")
+            blind_index_with_key(token, index_key)
             for token in tokenize_search_words(query_text)
         ]
 
@@ -313,10 +317,14 @@ class MessageRepository(BaseRepository[Message]):
 
     def content_token_indexes(self, content: str) -> List[str]:
         """Blind-index each searchable word of plaintext content."""
-        from src.utils.encryption import blind_index
+        from src.utils.encryption import blind_index_scope_key, blind_index_with_key
 
+        # All tokens share one scope, so the scope subkey is computed once per
+        # message rather than once per word. The per-token hash (and therefore
+        # the stored index and its security binding) is unchanged.
+        index_key = blind_index_scope_key("message_content")
         return [
-            blind_index(token, "message_content")
+            blind_index_with_key(token, index_key)
             for token in tokenize_search_words(content)
         ]
 

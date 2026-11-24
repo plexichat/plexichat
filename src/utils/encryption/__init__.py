@@ -341,6 +341,20 @@ def blind_index(data: str, scope: str) -> str:
     return _get_manager().blind_index(data, scope)
 
 
+def blind_index_scope_key(scope: str) -> bytes:
+    """Derive the per-scope blind-index subkey once for a batch of values.
+
+    The subkey is an invariant of (root key, scope); batch callers derive it
+    once and pass it to :func:`blind_index_with_key` for every value.
+    """
+    return _get_manager().blind_index_scope_key(scope)
+
+
+def blind_index_with_key(data: str, index_key: bytes) -> str:
+    """Blind-index one value under a subkey from :func:`blind_index_scope_key`."""
+    return _get_manager().blind_index_with_key(data, index_key)
+
+
 def fast_blind_index(data: str, scope: str) -> str:
     """Backwards-compatible alias for blind_index."""
     return _get_manager().fast_blind_index(data, scope)
