@@ -58,8 +58,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
                 "Not a participant in this conversation"
             )
 
-        self._enforce_dm_block_rules(conversation_id, user_id)
-        self._enforce_dm_recipient_privacy(conversation_id, user_id)
+        # Both DM gates read the same conversation row and participant-id list.
+        # Share a short-lived per-send dict so those DB reads are paid once.
+        dm_ctx: Dict[str, Any] = {}
+        self._enforce_dm_block_rules(conversation_id, user_id, dm_ctx)
+        self._enforce_dm_recipient_privacy(conversation_id, user_id, dm_ctx)
 
         user_settings = self._user_settings_svc.get_message_settings(user_id)
         max_length = user_settings.max_message_length or self._get_config(
@@ -427,8 +430,28 @@ class SendMixin(BaseService, MessageServiceProtocol):
         except Exception as e:
             logger.debug(f"Notification scheduling failed for message {msg_id}: {e}")
 
+    def _dm_lookup(self, key: str, loader, dm_ctx=None):
+        """Resolve ``loader`` at most once per send request.
+
+        ``dm_ctx`` is a short-lived dict shared by the two DM gates in
+        ``send_message``. A result — including ``None`` — is cached under
+        ``key`` so both gates pay for at most one underlying DB read. An
+        exception is never cached: it propagates before the assignment and
+        may be retried on the next call/request. When ``dm_ctx`` is ``None``
+        there is no cache and the loader runs every time, keeping the helper
+        safe for standalone callers.
+        """
+        if dm_ctx is None:
+            return loader()
+        if key not in dm_ctx:
+            dm_ctx[key] = loader()
+        return dm_ctx[key]
+
     def _enforce_dm_recipient_privacy(
-        self, conversation_id: SnowflakeID, user_id: SnowflakeID
+        self,
+        conversation_id: SnowflakeID,
+        user_id: SnowflakeID,
+        dm_ctx=None,
     ) -> None:
         """Re-check every DM recipient's ``allow_dms_from`` setting at send time.
 
@@ -449,7 +472,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
         lookup, or an unavailable relationships module with a friends-only
         recipient all deny the send rather than silently allowing it.
         """
-        conv_row = self._conversation_repo.get_by_id(conversation_id)
+        conv_row = self._dm_lookup(
+            "dm_conv_row",
+            lambda: self._conversation_repo.get_by_id(conversation_id),
+            dm_ctx,
+        )
         if not conv_row or conv_row.get("deleted"):
             return
 
@@ -464,7 +491,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
         try:
             recipient_ids = [
                 pid
-                for pid in self._participant_svc.get_participant_ids(conversation_id)
+                for pid in self._dm_lookup(
+                    "dm_participant_ids",
+                    lambda: self._participant_svc.get_participant_ids(conversation_id),
+                    dm_ctx,
+                )
                 if int(pid) != int(user_id)
             ]
         except Exception as e:
@@ -517,7 +548,10 @@ class SendMixin(BaseService, MessageServiceProtocol):
                     ) from e
 
     def _enforce_dm_block_rules(
-        self, conversation_id: SnowflakeID, user_id: SnowflakeID
+        self,
+        conversation_id: SnowflakeID,
+        user_id: SnowflakeID,
+        dm_ctx=None,
     ) -> None:
         """Reject sends into a DM/group DM whose participants block each other.
 
@@ -534,7 +568,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
         the authoritative ``rel_blocked`` table is consulted directly, and a
         failed lookup denies the send.
         """
-        conv_row = self._conversation_repo.get_by_id(conversation_id)
+        conv_row = self._dm_lookup(
+            "dm_conv_row",
+            lambda: self._conversation_repo.get_by_id(conversation_id),
+            dm_ctx,
+        )
         if not conv_row or conv_row.get("deleted"):
             return
 
@@ -562,7 +600,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
 
         other_ids = [
             pid
-            for pid in self._participant_svc.get_participant_ids(conversation_id)
+            for pid in self._dm_lookup(
+                "dm_participant_ids",
+                lambda: self._participant_svc.get_participant_ids(conversation_id),
+                dm_ctx,
+            )
             if pid != user_id
         ]
 
