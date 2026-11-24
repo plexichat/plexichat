@@ -73,6 +73,12 @@ class _FakeDB:
 
     def fetch_one(self, sql: str, params: tuple) -> dict | None:
         with self._lock:
+            # use_invite re-reads the creator's authoritative auth_users state
+            # on every redemption. This fake models a live, unlocked owner, so
+            # the owner-state gate is a no-op here and the expiry/concurrency
+            # properties these tests pin stay unchanged.
+            if "FROM auth_users" in sql:
+                return {"account_locked": 0, "deletion_status": "active"}
             code = params[0]
             if code != self.row["code"] or self.row["revoked"]:
                 return None

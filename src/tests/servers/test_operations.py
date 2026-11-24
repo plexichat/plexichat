@@ -31,6 +31,24 @@ from src.core.servers.exceptions import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _legacy_invite_owner_row(db):
+    """Seed an active owner for the hardcoded ``create_invite(1, ...)`` ids.
+
+    This module creates invites for numeric user id 1 without registering that
+    user. Redemption now re-reads the creator's authoritative ``auth_users``
+    state and fails closed on a missing owner, so those fixtures need a live,
+    unlocked creator. ``INSERT OR IGNORE`` keeps this a no-op where a real
+    user was registered.
+    """
+    db.execute(
+        "INSERT OR IGNORE INTO auth_users "
+        "(id, username, password_hash, permissions, created_at, updated_at, "
+        "account_locked, deletion_status) "
+        "VALUES (1, 'legacy_invite_owner', 'x', '{}', 0, 0, 0, 'active')"
+    )
+
+
 class TestServerErrorPaths:
     """Test error conditions."""
 
