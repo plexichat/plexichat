@@ -22,6 +22,12 @@ Security invariants (a stale *higher* position is a stale grant):
   very next authorization decision in the same request.
 * Values are produced by a caller-supplied loader that fails closed (returns
   ``0`` on error / no roles).  Nothing is ever synthesised into a grant.
+* **Cold misses coalesce** -- concurrent callers for the same ``(db, admin_id)``
+  key share one authoritative load instead of each re-running the aggregate
+  (a thundering herd after a privilege mutation or a TTL rollover).  The
+  in-flight registry is keyed by the *same* db-scoped, admin-id key as the
+  entries, so one admin/credential's position can never be shared with another.
+  A failed load is shared as an error but never cached, so callers fail closed.
 """
 
 from __future__ import annotations
@@ -43,6 +49,32 @@ _TOKEN_COUNTER = itertools.count(1)
 # (db token, db path, admin id) -> (expiry, max position)
 _ENTRIES: dict[tuple[Any, ...], tuple[float, int]] = {}
 _MAX_ENTRIES = 512
+
+# Per-key single-flight state. On a cold miss one caller becomes the leader and
+# runs the (expensive) aggregate while every concurrent caller for the *exact*
+# same key waits on one shared outcome (value or exception) rather than each
+# repeating it. The registry is keyed by the same db-scoped, admin-id tuple as
+# ``_ENTRIES``, so coalescing can never cross a database or admin boundary. It
+# is bounded: past ``_MAX_INFLIGHT`` distinct keys a caller loads independently
+# rather than growing waiter state without limit. ``_GENERATION`` is bumped on
+# invalidation so a load that began before a privilege mutation cannot write a
+# now-stale position back into the freshly cleared cache.
+_MAX_INFLIGHT = 64
+
+
+class _Flight:
+    """One shared outcome for concurrent cold callers of a single key."""
+
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+
+
+_INFLIGHT: dict[tuple[Any, ...], _Flight] = {}
+_GENERATION = 0
 
 DEFAULT_TTL_SECONDS = 1.0
 
@@ -82,31 +114,90 @@ def get_cached_max_position(
     ``loader`` performs the actual (fail-closed) database read.  The TTL and
     size bound keep the store finite; invalidations are handled separately by
     :func:`invalidate_position_cache`.
+
+    Concurrent cold callers for the same key are coalesced onto one load: the
+    leader runs ``loader`` outside the lock while the rest wait on a shared
+    outcome.  The key already carries the database scope and admin id, so
+    coalescing cannot cross a privilege boundary.  A failed load is shared as
+    an error but never cached, so the next call retries and callers fail closed.
     """
+    global _GENERATION
+
     key = _make_key(db, admin_id)
     now = time.monotonic()
+    leader = False
+    flight: _Flight | None = None
+
     with _LOCK:
         entry = _ENTRIES.get(key)
         if entry is not None and entry[0] > now:
             return entry[1]
 
-    value = loader()
+        flight = _INFLIGHT.get(key)
+        if flight is not None:
+            leader = False  # join the in-flight leader for this exact key
+        elif len(_INFLIGHT) >= _MAX_INFLIGHT:
+            # Bounded fallback: load independently rather than letting a flood
+            # of distinct keys grow the waiter registry without limit.
+            leader, flight = True, None
+        else:
+            flight = _Flight()
+            _INFLIGHT[key] = flight
+            leader = True
+        gen = _GENERATION
+
+    if not leader:
+        # Always released by the leader on success or failure.
+        assert flight is not None
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+
+    try:
+        value = loader()
+    except BaseException as exc:
+        if flight is not None:
+            with _LOCK:
+                flight.error = exc
+                if _INFLIGHT.get(key) is flight:
+                    _INFLIGHT.pop(key, None)
+            flight.event.set()
+        raise
 
     with _LOCK:
-        if len(_ENTRIES) >= _MAX_ENTRIES:
-            for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
-                _ENTRIES.pop(stale, None)
-            while len(_ENTRIES) >= _MAX_ENTRIES:
-                oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
-                _ENTRIES.pop(oldest, None)
-        _ENTRIES[key] = (now + ttl, value)
+        # A mutation during the load may have invalidated this key; do not
+        # resurrect a stale position or let a fresh caller join this old flight.
+        if gen == _GENERATION:
+            if len(_ENTRIES) >= _MAX_ENTRIES:
+                for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
+                    _ENTRIES.pop(stale, None)
+                while len(_ENTRIES) >= _MAX_ENTRIES:
+                    oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
+                    _ENTRIES.pop(oldest, None)
+            _ENTRIES[key] = (now + ttl, value)
+        if flight is not None:
+            flight.value = value
+            if _INFLIGHT.get(key) is flight:
+                _INFLIGHT.pop(key, None)
+    if flight is not None:
+        flight.event.set()
     return value
 
 
 def invalidate_position_cache() -> None:
-    """Drop every cached position (called after a privilege mutation)."""
+    """Drop every cached position (called after a privilege mutation).
+
+    Also bump the generation and forget in-flight loads so a load that started
+    before the mutation can neither be joined by a new caller nor write its
+    now-stale position back afterwards. Leaders and waiters keep their own
+    references and are still released when the load completes.
+    """
+    global _GENERATION
     with _LOCK:
+        _GENERATION += 1
         _ENTRIES.clear()
+        _INFLIGHT.clear()
 
 
 # Explicit alias used by tests / request-boundary tooling.
