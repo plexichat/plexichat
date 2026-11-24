@@ -1,6 +1,7 @@
 from typing import Optional, List
 
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, parse_id
 from ...base import SnowflakeID
 from ..models import VoiceState, VoiceChannel
 from ..exceptions import (
@@ -13,6 +14,63 @@ from ..exceptions import (
 
 
 from .protocol import VoiceProtocol
+
+
+# A page of voice channels used to pay one ``has_permission`` (channels.view)
+# per row, each expanding membership, roles and overrides. Resolve the whole
+# page with bounded ``get_permissions_batch`` calls instead; chunking keeps the
+# IN lists under the DB bind ceiling even for oversized pages.
+_VOICE_VIEW_BATCH_CHUNK = 500
+
+
+def _batch_voice_view_verdicts(servers, user_id, server_id, channel_ids):
+    """Pre-resolve ``channels.view`` verdicts for a page of channel ids.
+
+    Returns ``{channel_id: bool}`` for the strictly-parsed, de-duplicated ids
+    actually requested; verdicts for ids outside that set are ignored so a
+    hostile resolver cannot widen the page. A missing bulk resolver, an
+    unrecognised result, or a failing resolver returns ``None`` so the caller
+    keeps the original fail-closed per-row gate (also preserving authorization
+    for alternate servers modules and transient store outages).
+    """
+    role_handler = getattr(servers, "role_handler", None)
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if not callable(batch):
+        return None
+
+    ordered = []
+    seen = set()
+    for raw in channel_ids or []:
+        try:
+            cid = parse_id(raw, "channel_id")
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ordered.append(cid)
+
+    verdicts = {}
+    for start in range(0, len(ordered), _VOICE_VIEW_BATCH_CHUNK):
+        chunk = ordered[start : start + _VOICE_VIEW_BATCH_CHUNK]
+        try:
+            resolved = batch(user_id, server_id, chunk) or {}
+        except Exception as exc:
+            logger.debug(f"voice view gate batch failed: {exc}")
+            return None
+        if not isinstance(resolved, dict):
+            return None
+        for raw_channel_id, perms in resolved.items():
+            try:
+                key = parse_id(raw_channel_id, "channel_id")
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+            if key not in seen:  # an unrequested verdict must not widen the page
+                continue
+            if not isinstance(perms, dict):
+                continue
+            verdicts[key] = bool(perms.get("channels.view", False))
+    return verdicts
 
 
 class ChannelOpsMixin(VoiceProtocol):
@@ -196,11 +254,22 @@ class ChannelOpsMixin(VoiceProtocol):
             )
             return []
 
+        batch_verdicts = _batch_voice_view_verdicts(
+            self._servers, user_id, server_id, [row["id"] for row in rows]
+        )
         visible_rows: list = []
         for row in rows:
-            if not self._servers.has_permission(
-                user_id, server_id, "channels.view", row["id"]
-            ):
+            if batch_verdicts is not None:
+                try:
+                    cid = parse_id(row["id"], "channel_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    continue
+                allowed = batch_verdicts.get(cid, False)
+            else:
+                allowed = self._servers.has_permission(
+                    user_id, server_id, "channels.view", row["id"]
+                )
+            if not allowed:
                 continue
             visible_rows.append(dict(row))
         if not visible_rows:
