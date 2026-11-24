@@ -158,6 +158,40 @@ def _query_mutates_data(query: str) -> bool:
     return not effective.upper().startswith(_QUERY_CACHE_READ_PREFIXES)
 
 
+# Tables whose rows carry credential / revocation / authorization state. The
+# query-result cache is strictly per-Database-instance (in-process), so a write
+# committed by a sibling worker cannot invalidate it. Serving a cached
+# ``revoked = 0`` / ``account_locked = 0`` row after a remote logout or lock
+# keeps a dead credential alive on every other worker for the cache TTL (~1s).
+# The cache is therefore bypassed entirely for any read that touches one of
+# these tables; the authoritative row is re-read on every call.
+#
+# Word-boundary matching over the raw SQL is deliberately conservative: an
+# over-match (a table name inside a literal, a CTE alias, ...) only disables a
+# short-lived cache for that query, while an under-match would re-open the
+# cross-worker revocation gap. Keep this list fail-closed.
+_AUTH_STATE_TABLES = (
+    "auth_sessions",
+    "auth_users",
+    "auth_api_access_tokens",
+    "auth_passkeys",
+    "auth_devices",
+)
+_AUTH_STATE_TABLE_RE = re.compile(
+    r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
+)
+
+
+def _query_reads_auth_state(query: str) -> bool:
+    """True when a SELECT reads credential/revocation state a peer may change.
+
+    Such reads must NOT be served from the per-instance query-result cache:
+    that cache has no cross-worker invalidation, so a cached ``revoked = 0``
+    verdict can outlive a remote logout/lock. Fail closed by re-reading the DB.
+    """
+    return bool(_AUTH_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -725,9 +759,14 @@ class DatabaseExecutionMixin:
     def fetch_one(
         self: _DatabaseExecutionProtocol, query: str, params: Optional[Tuple] = None
     ) -> Optional[Dict[str, Any]]:
+        # Auth/credential rows live in a per-instance cache that a sibling
+        # worker's revoke/lock cannot invalidate. Re-read them from the source
+        # of truth on every call so a stale ``revoked = 0`` verdict can never
+        # authenticate a remotely killed session (see _query_reads_auth_state).
+        cacheable = not _query_reads_auth_state(query)
         cache_key = f"one:{query}:{params}"
 
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key) if cacheable else None
         if cached is not None:
             return cached
 
@@ -769,16 +808,20 @@ class DatabaseExecutionMixin:
         # (see execute(): releasing under a live read cursor is unsafe).
         self._release_conn()
 
-        self._cache_put(cache_key, final_result, self._query_cache_ttl)
+        if cacheable:
+            self._cache_put(cache_key, final_result, self._query_cache_ttl)
 
         return final_result
 
     def fetch_all(
         self: _DatabaseExecutionProtocol, query: str, params: Optional[Tuple] = None
     ) -> List[Dict[str, Any]]:
+        # See fetch_one: auth/credential reads are never served from the
+        # per-instance query cache, which a peer revoke/lock cannot invalidate.
+        cacheable = not _query_reads_auth_state(query)
         cache_key = f"all:{query}:{params}"
 
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key) if cacheable else None
         if cached is not None:
             return cached
 
@@ -818,7 +861,8 @@ class DatabaseExecutionMixin:
         # Rows consumed — the connection is safe to return to the pool now.
         self._release_conn()
 
-        self._cache_put(cache_key, final_results, self._query_cache_ttl)
+        if cacheable:
+            self._cache_put(cache_key, final_results, self._query_cache_ttl)
 
         return final_results
 
