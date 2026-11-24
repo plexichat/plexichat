@@ -174,6 +174,27 @@ class NotificationCreatorMixin(NotificationProtocol):
                 server_members_by_id[sid] = get_server_members(self._db, sid)
             return server_members_by_id[sid]
 
+        # A message can mention the same role more than once. The fan-out used
+        # to re-run ``get_role`` and ``role_covers_all_members`` for every ROLE
+        # mention; the latter issues two full ``srv_members`` count scans (total
+        # vs role-covered, author excluded), so N mentions of one role paid for
+        # the same roster scan N times. Memoize both lookups for this call only,
+        # keyed by role id (server/author are fixed for a fan-out). Validation
+        # already memoizes the same verdict; the fan-out was the odd one out.
+        # Per-recipient decisions are unchanged: the verdict is a pure function
+        # of (role, server, author) and nothing in the mention loop mutates any
+        # of those inputs.
+        role_rows_by_id: Dict[SnowflakeID, Optional[dict]] = {}
+        everyone_verdicts_by_role: Dict[SnowflakeID, bool] = {}
+
+        def _role_row(role_id: SnowflakeID) -> Optional[dict]:
+            if role_id not in role_rows_by_id:
+                try:
+                    role_rows_by_id[role_id] = get_role(self._db, role_id)
+                except Exception:
+                    role_rows_by_id[role_id] = None
+            return role_rows_by_id[role_id]
+
         def _role_is_everyone_equivalent(role_id) -> bool:
             """Whether a ROLE mention fans out to the whole @everyone audience.
 
@@ -188,21 +209,24 @@ class NotificationCreatorMixin(NotificationProtocol):
             """
             if not server_id:
                 return False
-            role = None
-            try:
-                role = get_role(self._db, role_id)
-            except Exception:
-                role = None
+            if role_id in everyone_verdicts_by_role:
+                return everyone_verdicts_by_role[role_id]
+            role = _role_row(role_id)
             if role is not None and role.get("server_id") == server_id:
                 if role.get("is_default"):
+                    everyone_verdicts_by_role[role_id] = True
                     return True
             # Fail closed: the shared helper treats an unverifiable audience as
             # covering everyone, which can only WIDEN suppression here. It also
             # excludes the author from both counts, matching the fan-out.
             try:
-                return role_covers_all_members(self._db, role_id, server_id, author_id)
+                verdict = role_covers_all_members(
+                    self._db, role_id, server_id, author_id
+                )
             except Exception:
-                return True
+                verdict = True
+            everyone_verdicts_by_role[role_id] = verdict
+            return verdict
 
         # ROLE-member hydration N+1: a message mentioning several roles used to
         # issue one ``SELECT ... srv_member_roles JOIN srv_members WHERE
