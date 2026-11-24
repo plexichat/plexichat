@@ -6,8 +6,9 @@ to the direct-call timeout guard: it scopes the check to modules in ``src/``
 that actually embed an outbound ``http(s)://`` URL literal, then locks in the
 strengthening invariant that every HTTP sink in such a module is either:
 
-* the vetted ``src.utils.outbound.urlopen`` transport (which enforces the
-  scheme allowlist and a positive default timeout), or
+* the vetted ``src.utils.outbound`` transport -- either ``urlopen`` or the
+  DNS-rebinding-safe ``pinned_urlopen`` (both enforce the scheme allowlist,
+  refuse redirects, and use a positive default timeout), or
 * a direct call that passes an explicit ``timeout=`` keyword.
 
 All discovery is AST-based over source files, so no app import, config or
@@ -40,12 +41,19 @@ HTTP_METHODS = frozenset(
         "head",
         "request",
         "urlopen",
+        "pinned_urlopen",
         "stream",
         "send",
         "open",
     }
 )
 VETTED_MODULE = "src.utils.outbound"
+# Approved entry points of the vetted transport module. ``pinned_urlopen`` is
+# the DNS-rebinding-safe variant: it screens the URL once and connects to the
+# approved IP, so it is at least as strong as ``urlopen``. Counting both keeps
+# the sink inventory intact when callers migrate from ``urlopen`` to
+# ``pinned_urlopen`` (as the search and automod/OpenAI backends did).
+APPROVED_TRANSPORTS = frozenset({"urlopen", "pinned_urlopen"})
 
 
 def _is_url_literal(node):
@@ -121,7 +129,7 @@ def _network_calls(tree):
         else:
             continue
 
-        vetted = module == VETTED_MODULE and attr == "urlopen"
+        vetted = module == VETTED_MODULE and attr in APPROVED_TRANSPORTS
         has_timeout = any(keyword.arg == "timeout" for keyword in node.keywords)
         literal_url = any(_is_url_literal(arg) for arg in node.args) or any(
             keyword.arg in ("url", "urlopen") and _is_url_literal(keyword.value)
@@ -184,13 +192,27 @@ def test_detector_distinguishes_vetted_and_raw_url_calls():
     vetted = (
         "from src.utils.outbound import urlopen\nurlopen('https://example.com/x')\n"
     )
+    pinned = (
+        "from src.utils.outbound import pinned_urlopen\n"
+        "pinned_urlopen('https://example.com/x')\n"
+    )
+    raw_urlopen = (
+        "from urllib.request import urlopen\n"
+        "urlopen('https://example.com/x')\n"
+    )
     unscoped = "import requests\nrequests.get(ENDPOINT)\n"
 
     assert _scan_source(raw)[2], "raw URL call with no deadline was not flagged"
+    assert _scan_source(raw_urlopen)[2], (
+        "raw urlopen call with no deadline was not flagged"
+    )
     assert not _scan_source(timeout)[2], "explicit timeout call was flagged"
     has_url, calls, violations = _scan_source(vetted)
     assert has_url and len(calls) == 1 and calls[0][2] is True
     assert not violations, "vetted transport call was flagged"
+    has_url, calls, violations = _scan_source(pinned)
+    assert has_url and len(calls) == 1 and calls[0][2] is True
+    assert not violations, "approved pinned_urlopen sink was flagged"
     # Gating: a module with no URL literal is out of this suite's scope.
     assert _scan_source(unscoped)[0] is False
 
