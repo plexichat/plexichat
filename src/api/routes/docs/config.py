@@ -4,9 +4,8 @@ Documentation configuration dataclasses.
 This module contains all configuration dataclasses for the documentation system.
 """
 
-import re
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import List, Optional
 from fastapi import Request
 
@@ -273,47 +272,20 @@ def is_docs_enabled() -> bool:
     return get_docs_config().enabled
 
 
-# The Host header is client-controlled and is reflected into docs HTML as the
-# runtime REST/gateway URLs (footer pills and {{BASE_URL}}/{{WS_URL}} markdown
-# placeholders; the markdown renderer deliberately allows raw HTML). Restrict
-# it to the characters a real hostname / host:port can contain. Quotes, angle
-# brackets, whitespace, path separators, CRLF and other injection payloads are
-# replaced by a neutral fallback before the value ever reaches a template.
-_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._\-:\[\]]+$")
-_MAX_HOST_CHARS = 255
-_FALLBACK_HOST = "localhost"
-
-
-def _safe_request_host(request: Request) -> str:
-    """Return a Host header value that is safe to embed into generated HTML."""
-    host = request.headers.get("host", "")
-    if (
-        not isinstance(host, str)
-        or not host
-        or len(host) > _MAX_HOST_CHARS
-        or not _SAFE_HOST_RE.fullmatch(host)
-    ):
-        return _FALLBACK_HOST
-    return host
-
-
+# SECURITY: the runtime REST/gateway URLs are interpolated into docs HTML
+# (footer pills and the {{BASE_URL}}/{{WS_URL}} markdown placeholders, which
+# mistune renders with escape=False) and into the docs HTML cache key. A
+# caller-controlled Host/Origin must never select their authority: an earlier
+# character allowlist stopped HTML injection but still accepted a well-formed
+# hostile host such as ``attacker.example``, poisoning the delivered links and
+# minting an unbounded per-host cache entry. Pin both URLs to the configured
+# canonical origin and ignore request-supplied host/scheme entirely.
 def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
-    """Resolve runtime URLs from the current request host."""
-    try:
-        from src.api.config import get_api_config
+    """Return docs config with URLs pinned to the configured canonical origin.
 
-        api_prefix = get_api_config().api_prefix
-    except Exception:
-        api_prefix = "/api/v1"
-
-    host = _safe_request_host(request)
-    scheme = request.url.scheme or "http"
-    if scheme not in ("http", "https"):
-        scheme = "http"
-    ws_scheme = "wss" if scheme == "https" else "ws"
-
-    return replace(
-        conf,
-        base_url=f"{scheme}://{host}{api_prefix}",
-        websocket_url=f"{ws_scheme}://{host}/gateway",
-    )
+    ``request`` is retained for call-site compatibility but is deliberately
+    not consulted: Host/Origin are attacker-controlled and have no authority
+    over externally delivered link destinations.
+    """
+    del request  # explicitly unused - see the security note above
+    return conf

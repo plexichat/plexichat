@@ -1,13 +1,11 @@
 """Docs runtime URLs must not reflect a hostile Host header into HTML.
 
-``_runtime_docs_config`` builds the REST/gateway URLs shown on every docs page
-from the request's ``Host`` header. Those URLs are interpolated into raw HTML
+The REST/gateway URLs shown on every docs page are interpolated into raw HTML
 in two places (the footer runtime pills and the ``{{BASE_URL}}``/``{{WS_URL}}``
-markdown placeholders, which mistune renders with ``escape=False``). A client
-that can set an arbitrary Host value could therefore inject markup/script.
-
-The fix validates the host at the source and escapes at both sinks. These
-tests pin all three layers and confirm legitimate hosts still work.
+markdown placeholders, which mistune renders with ``escape=False``). They are
+now pinned to the configured canonical origin in ``_runtime_docs_config`` and
+escaped at both sinks, so neither markup injection nor a well-formed hostile
+authority can reach the delivered page. These tests pin all three layers.
 """
 
 from types import SimpleNamespace
@@ -33,31 +31,37 @@ def _request(host: str, scheme: str = "https"):
     )
 
 
-def test_runtime_config_sanitizes_hostile_host():
-    conf = _runtime_docs_config(_request(HOSTILE_HOST), get_docs_config())
+def test_runtime_config_pins_canonical_origin_against_hostile_host():
+    configured = get_docs_config()
+    conf = _runtime_docs_config(_request(HOSTILE_HOST), configured)
 
+    assert conf.base_url == configured.base_url
+    assert conf.websocket_url == configured.websocket_url
     assert INJECTION_MARKER not in conf.base_url
     assert INJECTION_MARKER not in conf.websocket_url
     assert "<" not in conf.base_url and ">" not in conf.base_url
-    # Falls back to a neutral host, still producing usable URLs.
-    assert conf.base_url.startswith("https://localhost")
-    assert conf.websocket_url.startswith("wss://localhost")
+    assert "evil.example" not in conf.base_url
+    assert "evil.example" not in conf.websocket_url
 
 
-def test_runtime_config_keeps_legitimate_hosts():
-    conf = _runtime_docs_config(_request("docs.example.com:8443"), get_docs_config())
+def test_runtime_config_ignores_benign_looking_hosts():
+    configured = get_docs_config()
+    conf = _runtime_docs_config(_request("docs.example.com:8443"), configured)
 
-    assert "docs.example.com:8443" in conf.base_url
-    assert "docs.example.com:8443" in conf.websocket_url
+    assert conf.base_url == configured.base_url
+    assert conf.websocket_url == configured.websocket_url
+    assert "docs.example.com" not in conf.base_url
+    assert "docs.example.com" not in conf.websocket_url
 
 
-def test_runtime_config_rejects_nonstandard_scheme():
+def test_runtime_config_ignores_nonstandard_scheme():
+    configured = get_docs_config()
     conf = _runtime_docs_config(
-        _request("docs.example.com", scheme="javascript"), get_docs_config()
+        _request("docs.example.com", scheme="javascript"), configured
     )
 
-    assert conf.base_url.startswith("http://")
-    assert conf.websocket_url.startswith("ws://")
+    assert conf.base_url == configured.base_url
+    assert conf.websocket_url == configured.websocket_url
 
 
 def test_footer_pills_escape_hostile_config_values():
