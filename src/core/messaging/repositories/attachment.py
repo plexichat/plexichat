@@ -2,6 +2,7 @@
 Attachment repository - Data access for message attachments.
 """
 
+import zlib
 from typing import Any, Dict, List, Optional
 
 from ..models import Attachment
@@ -13,6 +14,34 @@ from src.utils.encryption import decrypt_data
 # list or exceed SQLite/Postgres bind-parameter limits. Matches the sibling
 # repositories' chunk size.
 _MAX_BULK_CHUNK = 500
+
+# Dedicated PostgreSQL advisory-lock namespace for the per-message attachment
+# count quota (distinct from the bookmark quota's 'BOKM' and every other lock
+# namespace in the tree), so this quota can never block or be confused with an
+# unrelated advisory-lock holder.
+_ATTACHMENT_QUOTA_LOCK_NAMESPACE = 0x41545443  # 'ATTC'
+
+# One statement re-checks the per-message attachment cap at the instant of the
+# insert. The old flow ran a ``SELECT COUNT(*)`` quota check in the service and
+# only then issued a separate bare INSERT; two concurrent callers could both
+# read a below-cap count and both insert, pushing the message past
+# ``max_attachments_per_message`` (a TOCTOU cap bypass of the same class already
+# fixed for bookmarks, sticker packs, soundboard sounds and custom emoji).
+# The guard subquery sees the table state *before* the new row exists, so exactly
+# the callers that still fit get a row and ``rowcount == 0`` is an authoritative
+# "limit reached" signal. SQLite serialises this single statement with its write
+# lock; PostgreSQL needs the advisory xact lock in ``create_within_quota``
+# because READ COMMITTED would let two statements both see a stale count.
+_ATOMIC_ATTACHMENT_INSERT_SQL = """
+INSERT INTO msg_attachments
+    (id, message_id, filename, content_type, size, url, url_encrypted,
+     created_at, metadata, checksum)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (
+    SELECT COUNT(*) FROM msg_attachments
+    WHERE message_id = ? AND deleted = 0
+) < ?
+"""
 
 
 class AttachmentRepository(BaseRepository[Attachment]):
@@ -54,6 +83,80 @@ class AttachmentRepository(BaseRepository[Attachment]):
             ),
             auto_commit=auto_commit,
         )
+
+    @staticmethod
+    def _quota_lock_key(message_id: SnowflakeID) -> tuple:
+        """Two-int PostgreSQL advisory key: (namespace, hashed message id).
+
+        The 32-bit CRC keeps the key inside ``pg_advisory_xact_lock(int4,
+        int4)``'s two-argument keyspace. A collision between two message ids
+        only causes harmless extra serialization, never a quota bypass.
+        """
+        return (
+            _ATTACHMENT_QUOTA_LOCK_NAMESPACE,
+            zlib.crc32(str(message_id).encode("utf-8")),
+        )
+
+    def create_within_quota(
+        self,
+        att_id: SnowflakeID,
+        message_id: SnowflakeID,
+        filename: str,
+        content_type: str,
+        size: int,
+        url: str,
+        created_at: int,
+        max_count: int,
+        url_encrypted: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        checksum: Optional[str] = None,
+    ) -> int:
+        """Insert an attachment only while the message is below ``max_count``.
+
+        Returns the number of rows written: 1 on success, 0 when the atomic
+        count guard rejected the row (the cap was already reached at insert
+        time). The service relies on ``rowcount == 0`` as an authoritative
+        "limit reached" signal so a stale advisory count can never push a
+        message over its quota.
+        """
+        metadata = self._reject_locked_media_reference(
+            metadata, checksum, filename, url, url_encrypted
+        )
+        params = (
+            att_id,
+            message_id,
+            filename,
+            content_type,
+            size,
+            url,
+            url_encrypted,
+            created_at,
+            self._json_dumps(metadata),
+            checksum,
+            message_id,
+            max_count,
+        )
+        if getattr(self._db, "type", None) == "postgres":
+            # PostgreSQL READ COMMITTED gives each statement a fresh snapshot,
+            # so two concurrent guarded INSERTs could both observe a below-cap
+            # count. Serialize per message with a transaction-scoped advisory
+            # lock: the second caller blocks until the first commits and then
+            # re-counts against the committed row.
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    self._quota_lock_key(message_id),
+                )
+                cursor = self._db.execute(_ATOMIC_ATTACHMENT_INSERT_SQL, params)
+                rowcount = getattr(cursor, "rowcount", 0)
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+            return int(rowcount or 0)
+        cursor = self._db.execute(_ATOMIC_ATTACHMENT_INSERT_SQL, params)
+        return int(getattr(cursor, "rowcount", 0) or 0)
 
     def create_bulk(
         self,
