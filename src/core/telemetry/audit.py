@@ -309,7 +309,21 @@ class AuditChain:
     def _exclusive(self) -> Iterator[None]:
         with self._thread_lock:
             lock_path = self.path.with_suffix(".lock")
-            with open(lock_path, "a+b") as lock_file:
+            # SECURITY: ``open(lock_path, "a+b")`` follows symlinks. The lock
+            # sidecar name is predictable (``<path>.lock``) and lives beside the
+            # audit log, so a local actor who can create files in that directory
+            # could plant a symlink and have us open/flock an arbitrary target
+            # instead of a private lock file. Open with O_NOFOLLOW (and O_CREAT,
+            # never O_TRUNC) so a planted symlink fails closed; O_RDWR keeps the
+            # append+read handle semantics the flock path relies on.
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                lock_file = os.fdopen(fd, "a+b")
+            except Exception:
+                os.close(fd)
+                raise
+            with lock_file:
                 try:
                     import fcntl
 
