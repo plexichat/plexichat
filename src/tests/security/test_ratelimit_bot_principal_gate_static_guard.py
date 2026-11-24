@@ -106,12 +106,14 @@ DOCUMENTED_AUTHORITATIVE: dict[tuple[str, str], tuple[str, str]] = {
         "api/routes/applications.py",
         "respond_to_interaction",
     ): (
-        "interaction token fingerprint",
-        "The interaction callback is authenticated by a short-lived bearer "
-        "token, not a user session. The bucket is the SHA-256 fingerprint "
-        "built by _interaction_rate_limit_key, so the raw token is never "
-        "stored and the caller cannot choose its own bucket; there is no "
-        "current_user.user_id principal to gate on this path.",
+        "trusted client IP fingerprint",
+        "The interaction callback is anonymous: the path token is a "
+        "caller-rotatable value, so a bucket keyed on its fingerprint handed "
+        "every token a fresh spam budget. The bucket is now the SHA-256 "
+        "fingerprint of the trusted client address built by "
+        "_interaction_rate_limit_key; missing/unparseable sources fold into "
+        "one shared bucket, and there is no current_user.user_id principal "
+        "to gate on this path.",
     ),
     (
         "api/routes/channels/invites.py",

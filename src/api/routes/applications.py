@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 from typing import Annotated, Optional, List, Dict, Any
-from fastapi import APIRouter, HTTPException, Depends, Query, status
+from fastapi import APIRouter, HTTPException, Request, Depends, Query, status
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,6 +19,8 @@ from src.core.security.hardening import HardeningViolation, parse_id
 from src.api.schemas.policy_types import UIText
 from src.core import applications
 from src.core.database import check_rate_limit
+from src.core.ratelimit.manager.principals import normalise_ip_address
+from src.utils.net import get_client_ip
 from src.core.applications import InteractionResponse, InteractionResponseType
 from src.core.applications.exceptions import (
     ApplicationNotFoundError,
@@ -255,10 +257,23 @@ def _validate_interaction_callback_data(
     return data
 
 
-def _interaction_rate_limit_key(interaction_token: str) -> str:
-    """Build a non-reversible rate-limit key without storing the bearer token."""
-    token_fingerprint = hashlib.sha256(interaction_token.encode("utf-8")).hexdigest()
-    return f"applications:interaction-callback:{token_fingerprint}"
+def _interaction_rate_limit_key(client_ip: object) -> str:
+    """Charge callback spam to the trusted client principal, not the token.
+
+    ``POST /interactions/{token}/callback`` is anonymous: the interaction token
+    is the only value the caller presents, and it is freely rotatable. A bucket
+    keyed on its fingerprint (``sha256(token)``) let a caller mint a fresh
+    30-request budget for every path string, so the callback cap never bound
+    anonymous floods. The authoritative principal on this route is the trusted
+    client address; hash only that, folding missing/unparseable sources into a
+    shared bucket so a rotated source string cannot select a fresh budget
+    either. The token is never written into the limiter keyspace.
+    """
+    principal = normalise_ip_address(client_ip) or "unknown"
+    fingerprint = hashlib.sha256(
+        f"applications:interaction-callback:{principal}".encode("utf-8")
+    ).hexdigest()[:16]
+    return f"applications:interaction-callback:ip:{principal}:fp:{fingerprint}"
 
 
 # === Helper ===
@@ -668,11 +683,22 @@ async def regenerate_secret(
 async def respond_to_interaction(
     interaction_token: str,
     body: InteractionCallbackRequest,
+    request: Request = None,  # type: ignore[assignment]
 ):
     """Respond to an interaction with a callback."""
     try:
+        # Resolve the trusted source before charging: a hostile or unparseable
+        # header must collapse to the shared bucket, never grant an unlimited
+        # path by skipping the spend.
+        client_ip = None
+        if request is not None:
+            try:
+                client_ip = get_client_ip(request)
+            except Exception as exc:
+                logger.debug(f"interaction callback IP resolution failed: {exc}")
+                client_ip = None
         allowed, _remaining = check_rate_limit(
-            _interaction_rate_limit_key(interaction_token),
+            _interaction_rate_limit_key(client_ip),
             _INTERACTION_CALLBACK_LIMIT,
             _INTERACTION_CALLBACK_WINDOW_SECONDS,
         )
