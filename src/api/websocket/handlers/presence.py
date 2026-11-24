@@ -198,6 +198,7 @@ def _get_channel_recipients(
 
     servers_mod = api.get_servers()
     if servers_mod:
+        channel = None
         try:
             # CORRECTNESS FIX: resolve the channel ONCE for the sender, then
             # filter members with cached permission checks. Previously every
@@ -257,6 +258,29 @@ def _get_channel_recipients(
                     user_ids = [uid for uid in allowed if int(uid) != int(user_id)]
         except Exception as audience_error:
             logger.debug(f"typing audience resolution failed: {audience_error}")
+
+        # FAIL CLOSED on an unverifiable channel. ``get_channel`` returns None
+        # for a DM, a deleted channel, a failed lookup, AND a real server
+        # channel this sender can no longer view. Without a membership-agnostic
+        # probe the DM fallback below would resolve the linked server
+        # conversation's participants via ``is_participant`` -- which grants
+        # every member of the server regardless of ``channels.view`` -- and
+        # deliver TYPING_START/STOP into a channel the emitting socket cannot
+        # see. The REST typing route applies the same ``channel_exists`` gate;
+        # mirror it here so the gateway path cannot be used to bypass it. A
+        # raising probe is treated as "channel exists" and withholds delivery.
+        if not user_ids and channel is None:
+            channel_exists = getattr(servers_mod, "channel_exists", None)
+            if callable(channel_exists):
+                try:
+                    is_server_channel = bool(channel_exists(channel_id))
+                except Exception as probe_error:
+                    logger.debug(
+                        f"typing channel-existence probe failed: {probe_error}"
+                    )
+                    is_server_channel = True
+                if is_server_channel:
+                    return [], None
 
     if not user_ids:
         messaging = api.get_messaging()
