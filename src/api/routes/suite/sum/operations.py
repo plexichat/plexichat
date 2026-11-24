@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException, Query
 from src.core.security.hardening import parse_id
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.api.schemas.sum import (
     SumCellOperationRequest,
@@ -108,6 +109,10 @@ async def apply_operation(
     body: SumCellOperationRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumOperationResponse:
+    # See sheets.create_sheet/download_file: the manager authorizes this WRITE
+    # on ``current_user.user_id``, which for a bot credential is the owner.
+    # Reject bot tokens before they can mutate the owner's private workbook.
+    require_user_token(current_user)
     try:
         result = _manager().apply_operation(
             current_user.user_id,
