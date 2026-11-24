@@ -36,6 +36,31 @@ from src.api.routes.servers import members  # noqa: E402
 from src.core.database import invalidate_pattern  # noqa: E402
 from src.core.database.cache.base import mem_cache_clear_pattern  # noqa: E402
 
+# The two stub packages above existed only so the isolated imports above could
+# skip sibling route __init__ modules. Pytest imports every collected test
+# module before any test runs, so leaving them in sys.modules shadows the real
+# ``src.api.routes`` package for other tests that import ``create_api_router``
+# from it (a combined run with test_security_d2_invariants failed with
+# ``'object' object has no attribute 'routes'``). Drop the fakes now that the
+# isolated imports are done, mirroring the ``src.__dict__.pop("api", None)``
+# cleanup in the replay-sanitize and automod SSRF isolation tests.
+sys.modules.pop("src.api.routes.servers.members", None)
+sys.modules.pop("src.api.routes.servers", None)
+sys.modules.pop("src.api.routes", None)
+
+# ``import src.api`` (via members) already pulled in ``src.api.app`` while the
+# stub was installed, so its module-level handles still point at the stubs.
+# Bind the real functions back onto that module (app fixtures and the
+# test_security_d2_* route-discovery tests depend on them).
+import importlib as _importlib  # noqa: E402
+
+_real_routes = _importlib.import_module("src.api.routes")
+import src.api.app as _app_mod  # noqa: E402
+
+_app_mod.create_api_router = _real_routes.create_api_router
+_app_mod.create_docs_router = _real_routes.create_docs_router
+_app_mod.is_docs_enabled = _real_routes.is_docs_enabled
+
 
 class TokenInfo:
     def __init__(self, user_id):
