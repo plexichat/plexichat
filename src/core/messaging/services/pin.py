@@ -122,6 +122,18 @@ class PinService(BaseService):
                 "Not a participant in this conversation"
             )
 
+        # Participation alone grants every server member access to its channel
+        # conversations, independent of the per-channel channels.view grant.
+        # Pin/unpin mutate message state and drive pin broadcasts/listings, so
+        # enforce the backing-channel view gate here as well: service callers
+        # (messaging.pin_message / unpin_message) bypass the route's live gate.
+        # Use the authoritative conversation id from the stored message row,
+        # never a caller-supplied id, and fail closed.
+        if not _can_view_conversation_messages(user_id, conversation_id):
+            raise ConversationAccessDeniedError(
+                "Cannot view messages in this conversation"
+            )
+
         # Check if already pinned
         if self._repo.exists(message_id):
             return True
@@ -163,6 +175,14 @@ class PinService(BaseService):
                 "Not a participant in this conversation"
             )
 
+        # Mirror pin_message: the authoritative message row's conversation id
+        # must also resolve to a channel the caller can view. Service callers
+        # bypass the route gate, so this is the authoritative denial point.
+        if not _can_view_conversation_messages(user_id, msg_row["conversation_id"]):
+            raise ConversationAccessDeniedError(
+                "Cannot view messages in this conversation"
+            )
+
         if not self._repo.exists(message_id):
             raise MessageNotPinnedError("Message is not pinned")
 
@@ -184,6 +204,15 @@ class PinService(BaseService):
         if not self._participant_svc.is_participant(conversation_id, user_id):
             raise ConversationAccessDeniedError(
                 "Not a participant in this conversation"
+            )
+
+        # A pin listing returns full message content, so it needs the same
+        # live backing-channel view grant as a message read. Participation in
+        # a server channel is not a channels.view grant; service callers that
+        # bypass the route must be denied here as well.
+        if not _can_view_conversation_messages(user_id, conversation_id):
+            raise ConversationAccessDeniedError(
+                "Cannot view messages in this conversation"
             )
 
         rows = self._repo.get_pinned_messages(conversation_id, limit)

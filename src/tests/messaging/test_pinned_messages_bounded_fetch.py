@@ -15,12 +15,26 @@ import pytest
 from src.core.messaging.exceptions import ConversationAccessDeniedError
 from src.core.messaging.repositories.pin import MAX_PIN_FETCH, PinRepository
 from src.core.messaging.schema import SCHEMA_STATEMENTS
+from src.core.messaging.services import pin as pin_module
 from src.core.messaging.services.pin import PinService
 
 pytestmark = pytest.mark.messaging
 
 _CONV = 5000
 _USER = 42
+
+
+@pytest.fixture(autouse=True)
+def _channel_view_allowed(monkeypatch):
+    """This module measures the bounded read, not the channel-view gate.
+
+    The service now also enforces a live backing-channel view grant. That
+    decision is covered in test_pin_service_channel_view_gate.py; here we keep
+    it allowed so these query-budget assertions stay focused.
+    """
+    monkeypatch.setattr(
+        pin_module, "_can_view_conversation_messages", lambda *args: True
+    )
 
 
 class _CountingDB:
