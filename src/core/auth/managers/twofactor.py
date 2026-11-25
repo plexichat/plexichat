@@ -721,6 +721,13 @@ class TwoFactorMixin(AuthManagerProtocol):
         # fresh grant that escapes the disable. Fail closed: a failed
         # revoke aborts the disable rather than leaving a live code behind.
         self._revoke_oauth_codes(user_id)
+        # An already-issued OAuth grant and a remembered device are bearer
+        # credentials too: neither re-reads 2FA state. Retire them with the
+        # codes so a grant minted under the second factor cannot keep acting
+        # as the user after the disable, and a device trusted under 2FA cannot
+        # retain its bypass. Fail closed: both run before totp_enabled flips.
+        self._revoke_oauth_tokens(user_id)
+        self._invalidate_trusted_devices(user_id)
         self._db.execute(
             "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
             (user_id,),
