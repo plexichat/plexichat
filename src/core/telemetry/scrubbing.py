@@ -43,6 +43,7 @@ _SENSITIVE_TOKENS = frozenset(
         "passphrase",
         "apikey",
         "api",
+        "key",
         "access",
         "refresh",
         "bearer",
@@ -57,6 +58,11 @@ _SENSITIVE_TOKENS = frozenset(
     }
 )
 _KEY_TOKENS = re.compile(r"[^a-z0-9]+")
+# A key whose name ends in one of these suffixes names derived secret material
+# (a hash, a salt, a nonce or ciphertext) even when its stem is an ordinary
+# word such as ``request`` or ``user``. Matches the fail-closed suffix rule
+# already used for DSAR export fields. Ordinary metadata is unaffected.
+_SENSITIVE_SUFFIXES = ("_hash", "_salt", "_nonce", "_encrypted")
 # JSON/JS style keys are frequently camelCase or PascalCase. Tokenising only on
 # non-alphanumerics turns ``clientSecret`` into one opaque token that slips
 # past the sensitive-token set even though ``client_secret`` is caught. Split
@@ -119,6 +125,15 @@ _INLINE_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+# URL authority userinfo (``scheme://user:password@host``) embeds a credential
+# without a credential *key* next to it, so the inline ``key=value`` rule has
+# nothing to anchor on and used to leave the password verbatim in logs. Redact
+# only the password span; scheme, username, host and path stay readable. The
+# character classes are bounded and contain no nested quantifier, so the scan
+# stays linear-time.
+_URL_USERINFO_RE = re.compile(
+    r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s:/@]+):([^\s/@]+)@"
+)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _NAMED_PREFIX_RE = re.compile(
     r"\b(?:sk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b|"
@@ -252,12 +267,18 @@ def _is_sensitive_key(key: Any) -> bool:
     # A zero-width joiner (or any other format character) splits an otherwise
     # sensitive word into harmless fragments for the ``[^a-z0-9]+`` tokeniser.
     name = _strip_format_characters(name)
+    lowered = name.lower()
+    # Derived secret material keeps its sensitivity even when the stem is an
+    # ordinary word (``request_nonce``, ``user_hash``, ``data_encrypted``).
+    if lowered.endswith(_SENSITIVE_SUFFIXES):
+        return True
     # Normalise camelCase/PascalCase/acronym keys before tokenising, otherwise
     # ``clientSecret`` / ``accessToken`` are single tokens that evade the set
     # while their snake_case equivalents are redacted.
     name = _CAMEL_ACRONYM_RE.sub(r"\1_\2", name)
     name = _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", name)
-    tokens = [token for token in _KEY_TOKENS.split(name.lower()) if token]
+    lowered = name.lower()
+    tokens = [token for token in _KEY_TOKENS.split(lowered) if token]
     return any(token in _SENSITIVE_TOKENS for token in tokens)
 
 
@@ -311,6 +332,13 @@ def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
             return json.dumps(
                 redact_secrets(parsed, _depth=1, _budget=_budget), sort_keys=True
             )
+
+    # URL userinfo carries a password in the authority where the inline
+    # ``key=value`` pass has no credential word to anchor on. Do this before
+    # the header-style pass so the rewritten authority is what gets scanned.
+    text = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", text
+    )
 
     # Header-style tokens first: the inline ``key=value`` pass would otherwise
     # consume just the word "Bearer" and leave the credential itself behind.
