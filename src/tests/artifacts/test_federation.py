@@ -132,8 +132,19 @@ class _ScriptedClient:
     def __init__(self, statuses=(200,)):
         self.statuses = list(statuses)
         self.calls = []
+        self.client_kwargs = None
 
-    def __call__(self, timeout=5.0):
+    def __call__(self, timeout=5.0, trust_env=None, follow_redirects=None):
+        # Mirror the kwargs the transport passes to the real httpx.Client. The
+        # SSRF gate pins delivery to the approved IP, so the client must not
+        # honour proxy environment variables or follow redirects to an
+        # unvetted authority. Record them so the tests can assert that posture
+        # rather than silently swallowing the security-critical arguments.
+        self.client_kwargs = {
+            "timeout": timeout,
+            "trust_env": trust_env,
+            "follow_redirects": follow_redirects,
+        }
         return self
 
     def __enter__(self):
@@ -189,6 +200,10 @@ def test_http_transport_posts_to_the_validated_address(monkeypatch):
     assert sent["url"] == "https://203.0.113.7:443/api/v1/federation/artifact-op"
     assert sent["headers"]["Host"] == "peer.example"
     assert sent["extensions"]["sni_hostname"] == "peer.example"
+    # The pinned connection must not be rerouted through proxy env vars or
+    # redirects, either of which would bypass the SSRF gate.
+    assert client.client_kwargs["trust_env"] is False
+    assert client.client_kwargs["follow_redirects"] is False
 
 
 def test_http_transport_refuses_a_blocked_remote(monkeypatch):
