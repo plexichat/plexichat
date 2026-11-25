@@ -194,12 +194,30 @@ class DeletionMixin(AuthManagerProtocol):
         if not row:
             raise UserNotFoundError("User not found")
 
-        self.deletion_log.log_event(
+        # AUDIT-FIRST: an irreversible purge must never proceed without a
+        # tamper-evident deletion-audit row. ``DeletionLog.log_event`` reports
+        # a failed append (missing chain key or write error) by returning
+        # ``None`` rather than raising, so its result MUST be checked before
+        # any erasure side effect -- the same invariant
+        # ``force_password_change_target`` enforces for the admin audit log.
+        # The approval gate only authorizes the action; it is not an audit
+        # sink and has a single-admin bypass.
+        audit_checksum = self.deletion_log.log_event(
             user_id,
             "FORCE_PURGED",
             row["username"],
             {"admin_id": admin_id, "reason": "Admin force purge"},
         )
+        if not audit_checksum:
+            logger.error(
+                "AUDIT-MISMATCH: force_purge_account could not write the "
+                "deletion audit row for user %s (admin %s); refusing erasure",
+                user_id,
+                admin_id,
+            )
+            raise RuntimeError(
+                "Deletion audit log unavailable; force purge refused"
+            )
 
         from src.core.auth.reaper import AccountReaper
 
