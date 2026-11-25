@@ -11,8 +11,11 @@ encryption on top to avoid double-encrypting and to behave like every other
 uploaded file in the system.
 """
 
+import base64
+import hashlib
 import io
 import json
+import os
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -28,6 +31,7 @@ from src.core.media.storage import (
     S3Storage,
     DatabaseStorage,
     StorageBackendBase,
+    wrap_storage_with_encryption,
 )
 
 
@@ -81,6 +85,30 @@ class ExportFormatGenerator:
                 base_path=self._dsar_config.get("local_path", default_local),
                 base_url=self._media_config.get("local_url", "/media"),
             )
+
+        encrypt_at_rest = self._media_config.get("encrypt_at_rest", True)
+        if encrypt_at_rest:
+            signing_key = self._media_config.get("signing_key")
+            if signing_key and signing_key not in [
+                "",
+                "CHANGE_THIS_SIGNING_KEY",
+                "change-me",
+                "changeme",
+            ]:
+                auth_config = config.get("authentication", {}) or {}
+                media_key = (auth_config.get("encryption") or {}).get(
+                    "media_key"
+                ) or os.environ.get("PLEXICHAT_MEDIA_KEY")
+                if not media_key:
+                    derived_key = hashlib.sha256(signing_key.encode()).digest()
+                    os.environ["PLEXICHAT_MEDIA_KEY"] = base64.b64encode(
+                        derived_key
+                    ).decode()
+                    logger.info(
+                        "DSAR: derived media encryption key from signing key"
+                    )
+                storage = wrap_storage_with_encryption(storage, enabled=True)
+                logger.info("DSAR: file encryption at rest enabled for exports")
 
         return storage
 
