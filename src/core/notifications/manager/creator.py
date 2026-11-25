@@ -3,7 +3,7 @@ from typing import Callable, Iterable, Optional, List, Dict, cast
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.events.types import EventType
-from src.utils.encryption import decrypt_data, encrypt_data
+from src.utils.encryption import encrypt_data
 from ..models import (
     MentionType,
     Notification,
@@ -897,18 +897,11 @@ class NotificationCreatorMixin(NotificationProtocol):
         results = []
 
         for data in notifications_to_insert:
-            notif_preview = data[9]
-            if data[10]:
-                try:
-                    notif_preview = decrypt_data(
-                        data[10], context=f"notification:{data[0]}"
-                    )
-                except Exception as decrypt_error:
-                    # Fall back to the stored plaintext body below.
-                    logger.debug(
-                        f"notification body decryption failed: {decrypt_error}"
-                    )
-
+            # ``content_preview`` is the exact plaintext that was encrypted
+            # into ``data[10]`` for storage. Decrypting it here would be O(N)
+            # redundant crypto work on a role/everyone fan-out (one decrypt
+            # per recipient) purely to rebuild the in-memory result and event
+            # payload. Reuse the caller's already-sanitized preview instead.
             notif = Notification(
                 id=data[0],
                 user_id=data[1],
@@ -919,7 +912,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 channel_id=data[6],
                 thread_id=data[7],
                 mention_type=MentionType(data[8]),
-                content_preview=notif_preview,
+                content_preview=content_preview,
                 read=False,
                 created_at=data[12],
             )
