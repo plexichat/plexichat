@@ -159,7 +159,7 @@ class TestSoundboardRoutes:
             )
         from src.core.database.cache import invalidate_pattern
 
-        invalidate_pattern("*")
+        invalidate_pattern("*", _allow_full_keyspace=True)
         server_manager.add_member(server.id, member.id)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(encryption, "verify_password", lambda *a, **k: True)

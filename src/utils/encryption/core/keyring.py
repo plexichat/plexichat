@@ -351,7 +351,7 @@ class Keyring:
             try:
                 from src.core.database import invalidate_pattern
 
-                count = invalidate_pattern("*")
+                count = invalidate_pattern("*", _allow_full_keyspace=True)
                 logger.warning(
                     f"KEK change detected or keyring corrupted. Invalidated {count} cache keys."
                 )

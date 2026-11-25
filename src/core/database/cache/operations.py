@@ -33,6 +33,34 @@ from .decorators import (
 # can monopolise the Valkey event loop.
 _INVALIDATE_DELETE_BATCH = 500
 
+# ``invalidate_pattern`` issues ``KEYS <pattern>`` against the shared Valkey,
+# which is O(keyspace).  Every in-tree caller passes a namespaced prefix
+# (``token_verify:*``, ``api_version*``, ``*messages_api:*``, ...); a bare
+# ``*``, an empty string, or a namespace-free pattern would scan the whole
+# database and block the event loop.  Refuse such patterns before doing any
+# work.  A "namespace" here means at least one literal character that is not
+# a glob wildcard or a separator, so underscore-prefixed namespaces such as
+# ``api_version*`` remain valid.
+_MIN_INVALIDATE_PATTERN_LEN = 3
+
+
+class UnsafeCachePatternError(ValueError):
+    """Raised when a cache invalidation pattern is too broad to run safely."""
+
+
+def _validate_invalidate_pattern(pattern: str) -> None:
+    """Fail closed on empty, namespace-free, or too-short patterns."""
+    if not isinstance(pattern, str):
+        raise UnsafeCachePatternError("invalidation pattern must be a string")
+    if len(pattern) < _MIN_INVALIDATE_PATTERN_LEN:
+        raise UnsafeCachePatternError(
+            f"invalidation pattern too short: {pattern!r}"
+        )
+    if not any(c not in "*?:" for c in pattern):
+        raise UnsafeCachePatternError(
+            f"invalidation pattern has no namespace: {pattern!r}"
+        )
+
 
 def cache_get(key: str) -> Optional[Any]:
     """Get a value from cache, falling back to in-memory cache."""
@@ -146,8 +174,8 @@ def cache_get_many(keys):
     return out
 
 
-def invalidate_pattern(pattern: str) -> int:
-    """Invalidate all cache keys matching a pattern."""
+def _invalidate_pattern_unchecked(pattern: str) -> int:
+    """Perform KEYS-based invalidation without pattern validation."""
     mem_count = clear_local_and_bump(pattern)
 
     client = get_client()
@@ -172,3 +200,18 @@ def invalidate_pattern(pattern: str) -> int:
         stats["errors"] += 1
         logger.warning(f"Cache INVALIDATE pattern failed for {pattern}: {e}")
         return mem_count
+
+
+def invalidate_pattern(pattern: str, *, _allow_full_keyspace: bool = False) -> int:
+    """Invalidate all cache keys matching a namespaced pattern.
+
+    ``pattern`` must be namespaced: a bare ``*``, an empty string, or a
+    namespace-free pattern is rejected with :class:`UnsafeCachePatternError`
+    before any Valkey ``KEYS`` command is issued.  The private
+    ``_allow_full_keyspace`` opt-in exists only for the deliberate break-glass
+    call sites that must flush the entire keyspace (e.g. a KEK rotation); it
+    is not used by normal invalidation.
+    """
+    if not _allow_full_keyspace:
+        _validate_invalidate_pattern(pattern)
+    return _invalidate_pattern_unchecked(pattern)
