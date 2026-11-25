@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumCommentListResponse,
@@ -69,6 +70,9 @@ async def add_comment(
     body: SumCommentRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumCommentResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumCommentResponse.model_validate(
             _manager().add_comment(
@@ -104,6 +108,9 @@ async def resolve_comment(
     resolved: bool = Query(True),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().resolve_comment(
             current_user.user_id,
@@ -134,6 +141,9 @@ async def delete_comment(
     comment_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_comment(
             current_user.user_id, parse_id(workbook_id, "workbook_id"), comment_id

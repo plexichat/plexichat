@@ -4,6 +4,7 @@ from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumConditionalFormatListResponse,
@@ -66,6 +67,9 @@ async def set_validation(
     body: SumValidationRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumValidationResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumValidationResponse.model_validate(
             _manager().set_validation(
@@ -106,6 +110,9 @@ async def delete_validation(
     validation_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_validation(
             current_user.user_id,
@@ -169,6 +176,9 @@ async def set_conditional_format(
     body: SumConditionalFormatRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumConditionalFormatResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumConditionalFormatResponse.model_validate(
             _manager().set_conditional_format(
@@ -208,6 +218,9 @@ async def delete_conditional_format(
     rule_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_conditional_format(
             current_user.user_id, parse_id(workbook_id, "workbook_id"), rule_id

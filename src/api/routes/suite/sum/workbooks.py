@@ -4,6 +4,7 @@ from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumCreateFromTemplateRequest,
@@ -68,6 +69,9 @@ async def create_workbook(
     body: SumWorkbookCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().create_workbook(
             current_user.user_id,
@@ -96,6 +100,9 @@ async def create_from_template(
     body: SumCreateFromTemplateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().create_from_template(
             current_user.user_id,
@@ -126,6 +133,9 @@ async def set_pinned(
     body: SumPinRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().set_pinned(
             current_user.user_id, parse_id(workbook_id, "workbook_id"), body.pinned
@@ -152,6 +162,9 @@ async def set_template(
     body: SumTemplateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().set_template(
             current_user.user_id, parse_id(workbook_id, "workbook_id"), body.is_template
@@ -203,6 +216,9 @@ async def delete_workbook(
     workbook_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_workbook(
             current_user.user_id, parse_id(workbook_id, "workbook_id")
@@ -227,6 +243,9 @@ async def restore_workbook(
     workbook_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumWorkbookResponse.model_validate(
             _manager().restore_workbook(

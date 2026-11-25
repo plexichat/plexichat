@@ -4,6 +4,7 @@ from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.api.schemas.sum import (
     SumFreezeRequest,
@@ -54,6 +55,9 @@ async def set_presence(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumPresenceResponse:
     """Heartbeat presence; returns the current viewer list."""
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         users = _manager().set_presence(
             current_user.user_id,
@@ -114,6 +118,9 @@ async def set_freeze(
     body: SumFreezeRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumFreezeResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumFreezeResponse.model_validate(
             _manager().set_freeze(

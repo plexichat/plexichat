@@ -4,6 +4,7 @@ from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumGrantListResponse,
@@ -60,6 +61,9 @@ async def grant_workbook(
     body: SumGrantRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumGrantResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumGrantResponse.model_validate(
             _manager().grant_workbook(
@@ -92,6 +96,9 @@ async def revoke_grant(
     grant_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().revoke_grant(current_user.user_id, parse_id(grant_id, "grant_id"))
     except (ValueError, TypeError) as exc:
@@ -149,6 +156,9 @@ async def set_range_permission(
     body: SumRangePermissionRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumRangePermissionResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumRangePermissionResponse.model_validate(
             _manager().set_range_permission(
@@ -185,6 +195,9 @@ async def remove_range_permission(
     range_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().remove_range_permission(
             current_user.user_id,
