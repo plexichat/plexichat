@@ -8,8 +8,9 @@ see an ungated write that arrives through any of these routes:
 
   * a raw ``INSERT INTO msg_participants`` issued elsewhere (new repository,
     admin repair route, migration helper),
-  * a direct ``ParticipantRepository.create`` / ``create_bulk`` call that skips
-    the ``ParticipantService`` insertors entirely,
+  * a direct ``ParticipantRepository.create`` / ``create_bulk`` /
+    ``create_within_quota`` call that skips the ``ParticipantService``
+    insertors entirely,
   * a caller holding the same service under a different attribute/local name,
   * a caller living in a package outside ``src/core/messaging``.
 
@@ -42,8 +43,13 @@ SRC = ROOT / "src"
 
 # The only low-level insertors (wrappers around the repository INSERT).
 INSERTORS = frozenset({"add_participant", "add_user_to_multiple_conversations"})
-# The repository methods that actually issue the INSERT statement.
-REPO_INSERT_METHODS = frozenset({"create", "create_bulk"})
+# The repository methods that actually issue the INSERT statement. The
+# quota-safe ``create_within_quota`` is the insertor used by
+# ``ParticipantService.add_participant`` (it keeps its statement in the
+# module-level ``_ATOMIC_PARTICIPANT_INSERT_SQL`` constant), so it belongs in
+# this registry too: omitting it both reddens the L2 closure test and leaves
+# new callers of that insertor invisible to the write-surface guard.
+REPO_INSERT_METHODS = frozenset({"create", "create_bulk", "create_within_quota"})
 
 # The gated (or documented-exception) L3 callers.  Mirrors the companion
 # guard's SITES registry but is checked with receiver-agnostic, repo-wide
