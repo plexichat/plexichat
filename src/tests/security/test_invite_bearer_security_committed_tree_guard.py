@@ -10,8 +10,9 @@ online-guessable, and both must survive a peer staging a stale whole file:
    can never weaken the code.
 
 2. The redeem route spends one guess against the canonical-IP+user limiter
-   *before* calling ``use_invite``. Without that ordering a wrong guess is
-   free (no budget is consumed) and the online-guess protection is void.
+   *before* format validation and before calling ``use_invite``. Without that
+   ordering a wrong or malformed guess is free (no budget is consumed) and the
+   online-guess protection is void.
 
 Like the repository's other committed-tree guards, the reader fetches blobs
 straight from the commit with ``git show <sha>:<path>`` -- never the working
@@ -46,11 +47,14 @@ _INVITE_ENTROPY_FLOOR_CLAMP = (
     "            code = secrets.token_urlsafe(num_bytes)"
 )
 
-# Anchor 2: the guess-limit call must immediately precede use_invite in the
-# redeem route. Pinning the pair catches a dropped call, a reorder, or a second
-# unguarded redemption site that a stale staged file could introduce.
+# Anchor 2: the guess-limit call must run before format validation AND before
+# use_invite in the redeem route, so even a malformed code spends a slot.
+# Pinning the three consecutive lines catches a dropped call, a reorder (e.g.
+# moving validation ahead of the budget check), or a second unguarded
+# redemption site that a stale staged file could introduce.
 _INVITE_REDEEM_GUESS_BEFORE_USE = (
     "                _enforce_invite_redeem_guess_limit(current_user.user_id, request)\n"
+    "                invite_code = require_invite_code(invite_code)\n"
     "                result = servers_mod.use_invite(current_user.user_id, invite_code)"
 )
 
@@ -92,8 +96,9 @@ INVITE_PINS: tuple[InvitePin, ...] = (
         marker=_INVITE_REDEEM_GUESS_BEFORE_USE,
         why=(
             "the redeem route must spend a guess against the canonical-IP+user "
-            "limiter BEFORE use_invite; otherwise wrong guesses are free and "
-            "the shared budget never throttles an online brute force"
+            "limiter BEFORE format validation and use_invite; otherwise wrong "
+            "or malformed guesses are free and the shared budget never "
+            "throttles an online brute force"
         ),
     ),
 )

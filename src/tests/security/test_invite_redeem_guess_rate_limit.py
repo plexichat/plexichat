@@ -261,3 +261,109 @@ async def test_allowed_guess_still_redeems(monkeypatch):
         )
     assert result.success is True
     assert str(result.server_id) == str(987654321)
+
+
+@pytest.mark.asyncio
+async def test_malformed_codes_spend_the_same_guess_budget(monkeypatch):
+    """Format-invalid codes must spend the dedicated budget, not skip it.
+
+    Pre-fix, ``require_invite_code`` ran first, so a malformed code was
+    rejected with 400 before ``check_rate_limit`` was ever called: a caller
+    could probe the format boundary all day and pay only the generic
+    transport limiter. Every attempt -- including a malformed code -- must
+    spend a shared slot, and once the budget is gone even a malformed code
+    gets the uniform 429.
+    """
+    import utils.config as config
+
+    captured: list[tuple[str, int, int]] = []
+
+    def counting(key, limit, window):
+        captured.append((key, limit, window))
+        n = len(captured)
+        return (n <= limit, max(0, limit - n))
+
+    monkeypatch.setattr(invites_route, "check_rate_limit", counting)
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda section, default=None: (
+            {
+                "redeem_guess_max": 3,
+                "redeem_guess_window_seconds": 60,
+                "redeem_guess_global_max": 0,
+            }
+            if section == "invites"
+            else default
+        ),
+    )
+    fake = _CountingServers(srv.InviteNotFoundError("Invite not found"))
+
+    # Every one of these is format-invalid and used to be rejected before the
+    # budget check: control chars, chars outside [A-Za-z0-9_-], over-long codes.
+    malformed_codes = [
+        "bad\ncode",
+        "bad/code",
+        "has space",
+        "!" * 10,
+        "a" * 65,
+        "b" * 70,
+    ]
+    statuses: list[int] = []
+    for code in malformed_codes:
+        try:
+            await _join(fake, code=code)
+        except HTTPException as exc:
+            statuses.append(exc.status_code)
+
+    assert statuses == [400, 400, 400, 429, 429, 429]
+    assert len(captured) == len(malformed_codes), "every malformed attempt spends a slot"
+    assert fake.attempts == [], "no malformed code may reach the core lookup"
+    assert all(c[1] == 3 and c[2] == 60 for c in captured)
+
+
+@pytest.mark.asyncio
+async def test_malformed_code_is_throttled_when_budget_denied(monkeypatch):
+    """Non-vacuous: with the budget spent, a malformed code yields 429 not 400.
+
+    If format validation still ran first this would return 400, so the test
+    fails against the unpatched route and proves the ordering change is live.
+    """
+    _deny(monkeypatch)
+    fake = _CountingServers(srv.InviteNotFoundError("Invite not found"))
+    with pytest.raises(HTTPException) as caught:
+        await _join(fake, code="bad\ncode")
+    assert caught.value.status_code == 429
+    assert caught.value.detail == {
+        "error": {"code": 429, "message": "Too many invite attempts"}
+    }
+    assert fake.attempts == []
+
+
+@pytest.mark.asyncio
+async def test_format_validation_and_legitimate_redeem_still_work(monkeypatch):
+    """The fix neither weakens format validation nor blocks real redemptions."""
+    _allow(monkeypatch)
+
+    # With budget available, a malformed code is still rejected with 400.
+    with pytest.raises(HTTPException) as caught:
+        await _join(
+            _CountingServers(srv.InviteNotFoundError("Invite not found")),
+            code="bad/code",
+        )
+    assert caught.value.status_code == 400
+
+    # And a legitimate code still redeems normally.
+    class Working:
+        def use_invite(self, user_id, code):
+            return cast(Any, type("Member", (), {"server_id": 987654321})())
+
+    with (
+        patch.object(api, "get_servers", return_value=Working()),
+        patch.object(invites_route, "get_client_ip", return_value="203.0.113.7"),
+    ):
+        result = await ChannelInvitesMixin()._join_server_via_invite(
+            "LIVE1234", _user(), request=_request("203.0.113.7")
+        )
+    assert result.success is True
+    assert str(result.server_id) == str(987654321)

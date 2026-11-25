@@ -626,12 +626,14 @@ class ChannelInvitesMixin(ChannelBase):
 
         try:
             try:
-                invite_code = require_invite_code(invite_code)
                 # Bound online guessing of this bearer credential BEFORE any
-                # code lookup. Wrong guesses consume the same budget as real
-                # attempts; the shared counter is keyed on the authoritative
-                # client IP (canonicalised) and fails closed on limiter faults.
+                # format validation or code lookup. Wrong guesses consume the
+                # same budget as real attempts; the shared counter is keyed on
+                # the authoritative client IP (canonicalised) and fails closed
+                # on limiter faults. Malformed codes are charged here too, so a
+                # caller cannot probe the format boundary for free.
                 _enforce_invite_redeem_guess_limit(current_user.user_id, request)
+                invite_code = require_invite_code(invite_code)
                 result = servers_mod.use_invite(current_user.user_id, invite_code)
 
                 sid = getattr(result, "server_id", None) or (
