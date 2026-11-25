@@ -5,6 +5,7 @@ Includes delete-message and related removal operations.
 """
 
 from src.core.security.hardening import parse_id
+from src.api.routes.users.helpers import require_user_token
 
 import json
 
@@ -55,6 +56,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
         must be the message's actual channel: a mismatch returns the same
         404 a nonexistent message produces.
         """
+        # A bot token's user_id is its human owner; editing/deleting
+        # messages is an owner-scoped mutation. Reject bot credentials
+        # before any read/write, as transcript export and read receipts
+        # already do.
+        require_user_token(current_user)
         messaging = api.get_messaging()
         if not messaging:
             raise HTTPException(
@@ -249,6 +255,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
         so connected clients remove the messages from the view without a
         refresh.
         """
+        # A bot token's user_id is its human owner; editing/deleting
+        # messages is an owner-scoped mutation. Reject bot credentials
+        # before any read/write, as transcript export and read receipts
+        # already do.
+        require_user_token(current_user)
         messaging = api.get_messaging()
         if not messaging:
             raise HTTPException(

@@ -5,6 +5,7 @@ Includes edit-message and related update operations.
 """
 
 from src.core.security.hardening import parse_id
+from src.api.routes.users.helpers import require_user_token
 
 from fastapi import HTTPException, Depends
 
@@ -139,6 +140,11 @@ class EditMixin(BroadcastMixin, MessagesCRUDBase):
         channel must be the message's actual channel: a mismatch is
         indistinguishable from a nonexistent message (404).
         """
+        # A bot token's user_id is its human owner; editing/deleting
+        # messages is an owner-scoped mutation. Reject bot credentials
+        # before any read/write, as transcript export and read receipts
+        # already do.
+        require_user_token(current_user)
         messaging = api.get_messaging()
         servers_mod = api.get_servers()
         auth = api.get_auth()
