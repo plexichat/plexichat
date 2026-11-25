@@ -284,10 +284,15 @@ class RegistrationMixin(AuthManagerProtocol):
         # Re-read the clock here so the guarded UPDATE fails closed if the
         # token is no longer live when the consumption lands.
         consume_now = self._get_timestamp()
+        # Strict ``>`` (not ``>=``): ``is_expired`` treats ``expires_at <= now``
+        # as expired, so a token whose expiry lands exactly on the write-time
+        # clock is already dead. ``>=`` would redeem it at that boundary,
+        # matching neither the fail-closed expiry check nor the ``>`` predicate
+        # used by password reset and invite redemption.
         cursor = self._db.execute(
             "UPDATE auth_email_tokens SET used = 1 "
             "WHERE id = ? AND used = 0 AND token_type = 'verify_email' "
-            "AND expires_at >= ?",
+            "AND expires_at > ?",
             (rec_id, consume_now),
         )
         try:
