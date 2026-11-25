@@ -97,7 +97,14 @@ class DSARLog:
             return hmac.new(key.encode("utf-8"), data, hashlib.sha256).hexdigest()
         return hashlib.sha256(data).hexdigest()
 
-    def rotate_chain_key(self, new_key: str, new_key_id: str) -> str:
+    def rotate_chain_key(
+        self,
+        new_key: str,
+        new_key_id: str,
+        *,
+        actor: Any = "system",
+        audit_store: Optional[Any] = None,
+    ) -> str:
         """Rotate the internal HMAC key used to authenticate new entries.
 
         The outgoing key is deliberately NOT removed from ``_chain_keys``:
@@ -106,12 +113,32 @@ class DSARLog:
         reset, so tamper evidence accumulated before the rotation survives.
         Operators must persist ``chain_key``/``chain_key_id``/``chain_keys``
         in configuration for the rotation to survive a process restart.
+
+        The rotation changes the trust anchor for every future entry, so it is
+        recorded as a privileged action in the central tamper-evident trail.
+        Only the new key *id* is recorded, never the key bytes. Recording uses
+        a separate telemetry ``AuditChain`` whose append path never rotates a
+        key, so this cannot recurse into another rotation. Callers on an admin
+        route or operator CLI should pass ``actor`` for an exact actor id; the
+        ``"system"`` default covers callers that have no request context.
         """
         if not new_key or not new_key_id:
             raise ValueError("new_key and new_key_id are required")
         self._current_key_id = str(new_key_id)
         self._chain_keys[str(new_key_id)] = str(new_key)
         logger.info(f"DSAR audit chain key rotated to {new_key_id}")
+
+        from src.core.telemetry.audit import AuditChain, record_privileged_action
+
+        store = audit_store if audit_store is not None else AuditChain()
+        record_privileged_action(
+            store,
+            "config.secret_rotate",
+            actor,
+            target_type="audit_chain_key",
+            target_id=str(new_key_id),
+            details={"key_id": str(new_key_id), "chain": "dsar"},
+        )
         return self._current_key_id
 
     def _ensure_dir(self):
