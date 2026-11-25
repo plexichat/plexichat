@@ -18,6 +18,7 @@ from ..engines.base import BaseEngine
 from ..engines.sqlite import SqliteEngine
 from ..engines.postgres import PostgresEngine
 from ..monitoring import DatabaseMonitor
+from ..pool_budget import resolve_max_connection_age_seconds
 from ..builder.composer import QueryBuilder
 from .connection import DatabaseConnectionMixin
 from .execution import DatabaseExecutionMixin
@@ -125,8 +126,12 @@ class Database(
             maximum=86_400,
         )
 
-        max_age_hours = pool_config.get("max_connection_age_hours", 2.0)
-        self._max_connection_age_seconds = max_age_hours * 3600
+        # Same bounded helper the monitor uses: a hostile/mis-typed age must
+        # not become a negative "evict everything" threshold, a repeated
+        # garbage string, or an unbounded "never recycle" value.
+        self._max_connection_age_seconds = resolve_max_connection_age_seconds(
+            self.config
+        )
 
         logger.info(f"Database initialized with type: {self.type}")
         if self.type in ("postgres", "sqlite"):

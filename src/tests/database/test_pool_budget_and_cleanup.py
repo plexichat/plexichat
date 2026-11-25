@@ -20,10 +20,13 @@ import utils.config as config
 from src.core.database.core import Database
 from src.core.database.engines.postgres import PostgresEngine
 from src.core.database.pool_budget import (
+    DEFAULT_MAX_CONNECTION_AGE_HOURS,
     DEFAULT_TOTAL_CONNECTION_BUDGET,
     MAX_ACQUIRE_TIMEOUT_SECONDS,
+    MAX_MAX_CONNECTION_AGE_HOURS,
     MAX_REPLICAS,
     resolve_connect_timeout,
+    resolve_max_connection_age_seconds,
     resolve_pool_limits,
 )
 
@@ -101,6 +104,47 @@ class TestPoolLimits:
     def test_connect_timeout_is_bounded(self, raw, expected):
         cfg = {"connection_pool": {"connect_timeout": raw}}
         assert resolve_connect_timeout(cfg, default=30.0) == expected
+
+    @pytest.mark.parametrize(
+        "raw, expected_hours",
+        [
+            (2.0, 2.0),
+            (0, 0.0),  # 0 disables age-based recycling
+            (-1, 0.0),  # negative must not evict every connection on every use
+            (1e9, MAX_MAX_CONNECTION_AGE_HOURS),
+            ("not-a-number", DEFAULT_MAX_CONNECTION_AGE_HOURS),
+            (float("inf"), DEFAULT_MAX_CONNECTION_AGE_HOURS),
+            (float("nan"), DEFAULT_MAX_CONNECTION_AGE_HOURS),
+            (None, DEFAULT_MAX_CONNECTION_AGE_HOURS),
+        ],
+    )
+    def test_max_connection_age_hours_is_bounded(self, raw, expected_hours):
+        """The pool_recycle equivalent must not churn or pin stale sockets."""
+        cfg = {"connection_pool": {"max_connection_age_hours": raw}}
+        assert (
+            resolve_max_connection_age_seconds(cfg) == expected_hours * 3600
+        )
+
+    def test_database_and_monitor_share_the_bounded_age(self, tmp_path):
+        """Both construction sites must clamp, not just the helper."""
+        old = config.get("database")
+        try:
+            config.set(
+                "database",
+                {
+                    "type": "sqlite",
+                    "path": str(tmp_path / "bounded-age.db"),
+                    "connection_pool": {"max_connection_age_hours": "not-a-number"},
+                },
+            )
+            Database.reset()
+            db = Database()
+            expected = DEFAULT_MAX_CONNECTION_AGE_HOURS * 3600
+            assert db._max_connection_age_seconds == expected
+            assert db.monitor._max_connection_age_seconds == expected
+        finally:
+            Database.reset()
+            config.set("database", old)
 
     def test_postgres_engine_builds_a_fleet_bounded_pool(self, monkeypatch):
         created = []

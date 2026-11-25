@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import utils.config as config
 import utils.logger as logger
 
+from .pool_budget import resolve_max_connection_age_seconds
+
 
 class DatabaseMonitor:
     """Handles database monitoring, metrics collection, and background logging."""
@@ -33,10 +35,12 @@ class DatabaseMonitor:
         monitoring_config = config.get("monitoring", {})
         alert_thresholds = monitoring_config.get("alert_thresholds", {})
 
-        max_connection_age_hours = self.db_config.get("connection_pool", {}).get(
-            "max_connection_age_hours", 2.0
+        # Bound the recycle threshold at the config boundary: keep parity with
+        # ``Database._max_connection_age_seconds`` so a mis-set value cannot
+        # churn the pool or pin stale connections forever.
+        self._max_connection_age_seconds = resolve_max_connection_age_seconds(
+            self.db_config
         )
-        self._max_connection_age_seconds = max_connection_age_hours * 3600
         self._periodic_log_interval = monitoring_config.get(
             "log_interval", monitoring_config.get("log_interval_seconds", 30)
         )

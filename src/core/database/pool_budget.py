@@ -34,6 +34,15 @@ MIN_PER_WORKER_CONNECTIONS = 2
 DEFAULT_ACQUIRE_TIMEOUT_SECONDS = 30.0
 MAX_ACQUIRE_TIMEOUT_SECONDS = 300.0
 
+#: ``pool_recycle`` equivalent: connections older than this are evicted and
+#: rebuilt. Zero disables age-based recycling (an explicitly supported mode).
+DEFAULT_MAX_CONNECTION_AGE_HOURS = 2.0
+#: One week is already generous for a pooled DB connection. An unbounded value
+#: keeps dead/stale sockets (and their server-side state) alive forever, while
+#: a negative one makes every connection instantly "too old" — churning the
+#: pool on every use and starving concurrent callers.
+MAX_MAX_CONNECTION_AGE_HOURS = 168.0
+
 #: Environment variables carrying the replica count, in priority order.
 _REPLICA_ENV_VARS = ("BACKEND_REPLICAS", "WEB_CONCURRENCY", "UVICORN_WORKERS")
 
@@ -174,3 +183,29 @@ def resolve_connect_timeout(
         maximum=MAX_ACQUIRE_TIMEOUT_SECONDS,
         default=default,
     )
+
+
+def resolve_max_connection_age_seconds(
+    config: Optional[Mapping[str, Any]],
+    *,
+    default: float = DEFAULT_MAX_CONNECTION_AGE_HOURS,
+) -> float:
+    """Return a bounded maximum connection age, in seconds.
+
+    The raw config value used to be multiplied by 3600 with no validation at
+    both the ``Database`` and ``DatabaseMonitor`` construction sites. A negative
+    value made every checked-out connection immediately eligible for eviction
+    (pool churn / exhaustion); a non-numeric value was silently repeated into a
+    garbage string by ``str * 3600`` and broke every later age comparison; an
+    ``inf``/huge value kept stale connections alive indefinitely. Clamp all of
+    those at the config boundary and keep the documented ``0 == disabled`` mode.
+    """
+    pool_config = _pool_config(config)
+    hours = _bounded_float(
+        pool_config.get("max_connection_age_hours", default),
+        "max_connection_age_hours",
+        minimum=0.0,
+        maximum=MAX_MAX_CONNECTION_AGE_HOURS,
+        default=default,
+    )
+    return hours * 3600
