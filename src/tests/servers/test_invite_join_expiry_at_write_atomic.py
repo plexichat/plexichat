@@ -15,6 +15,7 @@ These tests pin the two properties the guard must have:
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import Any
 
@@ -122,7 +123,7 @@ class _Mixin(MemberInviteMixin):
 def _row(**overrides: Any) -> dict:
     row: dict = dict(
         id=1,
-        code="EXPIRE1",
+        code=hashlib.sha256(b"EXPIRE1").hexdigest(),  # stored digest, not the bearer code
         server_id=500,
         channel_id=700,
         inviter_id=900,

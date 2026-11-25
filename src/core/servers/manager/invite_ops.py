@@ -4,7 +4,7 @@ from src.core.base import SnowflakeID
 
 from ..exceptions import ServerNotFoundError
 from .protocol import ServerProtocol
-from .converters import _row_to_invite
+from .converters import _row_to_invite, hash_invite_code
 
 
 class InviteOpsMixin(ServerProtocol):
@@ -43,9 +43,13 @@ class InviteOpsMixin(ServerProtocol):
         and the result carries no viewer state, so it is safe to share.
         """
         normalized = list(dict.fromkeys(str(code) for code in codes))
+        # The table stores digests; look up by digest but return the raw codes
+        # the caller asked about, so automod's comparison stays unchanged.
+        by_digest = {hash_invite_code(code): code for code in normalized}
+        digests = list(by_digest)
         found = set()
-        for start in range(0, len(normalized), self._INVITE_CODE_LOOKUP_CHUNK):
-            chunk = normalized[start : start + self._INVITE_CODE_LOOKUP_CHUNK]
+        for start in range(0, len(digests), self._INVITE_CODE_LOOKUP_CHUNK):
+            chunk = digests[start : start + self._INVITE_CODE_LOOKUP_CHUNK]
             if not chunk:
                 continue
             placeholders = ",".join("?" for _ in chunk)
@@ -55,7 +59,8 @@ class InviteOpsMixin(ServerProtocol):
                 tuple(chunk),
             )
             for row in rows or []:
-                code = row["code"]
-                if isinstance(code, str):
-                    found.add(code)
+                stored = row["code"]
+                raw = by_digest.get(stored) if isinstance(stored, str) else None
+                if raw is not None:
+                    found.add(raw)
         return found

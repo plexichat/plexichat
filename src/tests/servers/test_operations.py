@@ -3,6 +3,8 @@ Comprehensive tests for ServerManager focusing on edge cases and error paths.
 Targeting 80%+ coverage.
 """
 
+import hashlib
+
 import pytest
 
 from src.core.servers.models import ChannelType, AuditLogAction
@@ -215,7 +217,10 @@ class TestServerErrorPaths:
 
         server_manager._db.execute(
             "UPDATE srv_invites SET expires_at = ? WHERE code = ?",
-            (server_manager._get_timestamp() - 1000, invite.code),
+            (
+                server_manager._get_timestamp() - 1000,
+                hashlib.sha256(invite.code.encode("utf-8")).hexdigest(),
+            ),
         )
 
         with pytest.raises(InviteExpiredError):

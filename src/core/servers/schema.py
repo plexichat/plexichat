@@ -2,6 +2,8 @@
 Server database schema - Table definitions for server module.
 """
 
+import hashlib
+
 import utils.logger as logger
 
 from src.core.database.core.schema_splitter import split_sql_statements
@@ -163,7 +165,8 @@ CREATE TABLE IF NOT EXISTS srv_channel_overrides (
 CREATE INDEX IF NOT EXISTS idx_srv_overrides_channel ON srv_channel_overrides(channel_id);
 CREATE INDEX IF NOT EXISTS idx_srv_overrides_target ON srv_channel_overrides(target_type, target_id);
 
--- Invites table
+-- Invites table. ``code`` holds a SHA-256 digest of the bearer code, never
+-- the raw code itself (same digest as src.core.auth.tokens.hash_token).
 CREATE TABLE IF NOT EXISTS srv_invites (
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
@@ -387,6 +390,40 @@ def _server_member_column_exists(db, column: str) -> bool:
     return column in {row["name"] for row in rows}
 
 
+def hash_legacy_invite_codes(db) -> None:
+    """Hash pre-existing plaintext ``srv_invites.code`` values in place.
+
+    A digest is 64 lowercase hex characters; legacy codes are urlsafe tokens
+    (22 characters, or the older 8-12 character shapes), so length is an
+    unambiguous discriminator and the pass is idempotent. Because every
+    lookup hashes the presented code, links already issued with a plaintext
+    code keep working once their row is converted.
+    """
+    if not callable(getattr(db, "fetch_all", None)) or not callable(
+        getattr(db, "execute", None)
+    ):
+        return
+    try:
+        rows = db.fetch_all(
+            "SELECT id, code FROM srv_invites WHERE length(code) <> 64"
+        )
+    except Exception as exc:
+        logger.debug(f"srv_invites.code hash migration skipped: {exc}")
+        return
+    for row in rows or []:
+        try:
+            raw = row["code"]
+            if not isinstance(raw, str) or len(raw) == 64:
+                continue
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            db.execute(
+                "UPDATE srv_invites SET code = ? WHERE id = ? AND code = ?",
+                (digest, row["id"], raw),
+            )
+        except Exception as exc:
+            logger.debug(f"srv_invites.code hash migration row skipped: {exc}")
+
+
 def create_tables(db):
     """Create all server tables."""
     statements = split_sql_statements(SCHEMA)
@@ -420,5 +457,8 @@ def create_tables(db):
             )
         except Exception as e:
             logger.debug(f"srv_members.is_temporary migration skipped: {e}")
+
+    # Convert any plaintext invite codes written by older builds. Idempotent.
+    hash_legacy_invite_codes(db)
 
     logger.info("Server tables created successfully")

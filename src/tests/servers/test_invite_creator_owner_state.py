@@ -25,6 +25,7 @@ so a stale staged copy cannot silently revert it.
 from __future__ import annotations
 
 import ast
+import hashlib
 import subprocess
 import uuid
 from pathlib import Path
@@ -61,7 +62,8 @@ def _make_invite(modules, user_pool):
 def _assert_live_invite_by_active_creator(db, creator, invite) -> None:
     """Non-vacuity: the row is live, owned by creator, who is really active."""
     row = db.fetch_one(
-        "SELECT inviter_id, revoked FROM srv_invites WHERE code = ?", (invite.code,)
+        "SELECT inviter_id, revoked FROM srv_invites WHERE code = ?",
+        (hashlib.sha256(invite.code.encode("utf-8")).hexdigest(),),
     )
     assert row is not None
     assert int(row["inviter_id"]) == int(creator.id)
@@ -87,11 +89,17 @@ def test_locked_creator_invite_denied_and_revoked(modules, user_pool, db) -> Non
         servers.use_invite(joiner.id, invite.code)
 
     # The invite is durably revoked: every other reader fails closed too.
-    row = db.fetch_one("SELECT revoked FROM srv_invites WHERE code = ?", (invite.code,))
+    row = db.fetch_one(
+        "SELECT revoked FROM srv_invites WHERE code = ?",
+        (hashlib.sha256(invite.code.encode("utf-8")).hexdigest(),),
+    )
     assert row is not None and row["revoked"]
     assert servers.get_invite(invite.code) is None
     # The failed redemption must not have consumed a use.
-    row = db.fetch_one("SELECT uses FROM srv_invites WHERE code = ?", (invite.code,))
+    row = db.fetch_one(
+        "SELECT uses FROM srv_invites WHERE code = ?",
+        (hashlib.sha256(invite.code.encode("utf-8")).hexdigest(),),
+    )
     assert row is not None and row["uses"] == 0
 
 

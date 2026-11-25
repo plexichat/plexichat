@@ -17,7 +17,7 @@ from ...exceptions import (
     InviteRateLimitedError,
     ServerNotFoundError,
 )
-from ...manager.converters import _row_to_invite
+from ...manager.converters import _row_to_invite, hash_invite_code
 
 
 # Per-user invite-creation sliding window (in-process; the global rate-limit
@@ -156,16 +156,20 @@ def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
     oracle.
     """
 
+    # The table stores a digest, so revoke-on-transition addresses the row
+    # by that digest and never logs a usable bearer code.
+    code_hash = hash_invite_code(code)
+
     def _deny() -> NoReturn:
         # Revoke on transition so this is a durable, all-reader revocation and
         # not just a one-off refusal on this single redemption attempt.
         try:
             db.execute(
                 "UPDATE srv_invites SET revoked = 1 WHERE code = ? AND revoked = 0",
-                (code,),
+                (code_hash,),
             )
         except Exception as exc:  # pragma: no cover - defensive best-effort
-            logger.warning(f"Invite revoke-on-transition failed for {code}: {exc}")
+            logger.warning(f"Invite revoke-on-transition failed for {code_hash}: {exc}")
         raise InviteNotFoundError("Invite not found")
 
     owner = None
@@ -237,7 +241,7 @@ class MemberInviteMixin:
         while True:
             code = secrets.token_urlsafe(num_bytes)
             existing = self.db.fetch_one(
-                "SELECT 1 FROM srv_invites WHERE code = ?", (code,)
+                "SELECT 1 FROM srv_invites WHERE code = ?", (hash_invite_code(code),)
             )
             if not existing:
                 return code
@@ -385,6 +389,8 @@ class MemberInviteMixin:
         expires_at = now + (max_age * 1000) if max_age > 0 else None
         invite_id = self.manager._generate_id()
         code = self.generate_invite_code()
+        # Persist only the digest; the raw code is returned to the caller below.
+        code_hash = hash_invite_code(code)
 
         is_postgres = getattr(self.db, "type", "") == "postgres"
         if is_postgres:
@@ -409,7 +415,7 @@ class MemberInviteMixin:
                 _ATOMIC_INVITE_INSERT_SQL,
                 (
                     invite_id,
-                    code,
+                    code_hash,
                     channel.server_id,
                     channel_id,
                     user_id,
@@ -455,24 +461,34 @@ class MemberInviteMixin:
         )
         result = self.get_invite(code)
         assert result is not None
+        # get_invite returns the caller's raw code; the row holds its digest.
+        result.code = code
         return result
 
     def get_invite(self, code: str) -> Optional[Invite]:
-        """Get an invite by code."""
+        """Get an invite by raw code (never by the stored digest)."""
         row = self.db.fetch_one(
-            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0", (code,)
+            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0",
+            (hash_invite_code(code),),
         )
-        return _row_to_invite(row) if row else None
+        if not row:
+            return None
+        invite = _row_to_invite(row)
+        invite.code = code
+        return invite
 
     def use_invite(self, user_id: SnowflakeID, code: str):
         """Get and use an invite."""
         row = self.db.fetch_one(
-            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0", (code,)
+            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0",
+            (hash_invite_code(code),),
         )
         if not row:
             raise InviteNotFoundError("Invite not found")
 
         invite = _row_to_invite(row)
+        # The row carries the digest; callers keep working with the raw code.
+        invite.code = code
 
         # The inviter's live account state gates this bearer credential just
         # like bot tokens / gateway tickets / webhook tokens: an admin lock or
@@ -510,7 +526,7 @@ class MemberInviteMixin:
                  AND revoked = 0
                  AND (expires_at IS NULL OR expires_at > ?)
                  AND (max_uses = 0 OR uses < max_uses)""",
-            (code, now),
+            (hash_invite_code(code), now),
         )
         # Fail closed when the driver cannot report an affected-row count.
         # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
@@ -528,7 +544,7 @@ class MemberInviteMixin:
         if getattr(update_cursor, "rowcount", 0) == 0:
             refreshed_row = self.db.fetch_one(
                 "SELECT revoked, expires_at, max_uses, uses FROM srv_invites WHERE code = ?",
-                (code,),
+                (hash_invite_code(code),),
             )
             if not refreshed_row or refreshed_row["revoked"]:
                 raise InviteNotFoundError("Invite not found")
@@ -558,7 +574,7 @@ class MemberInviteMixin:
         except Exception:
             self.db.execute(
                 "UPDATE srv_invites SET uses = CASE WHEN uses > 0 THEN uses - 1 ELSE 0 END WHERE code = ?",
-                (code,),
+                (hash_invite_code(code),),
             )
             raise
 
@@ -577,7 +593,8 @@ class MemberInviteMixin:
         ``revoked = 0`` — so historical audit references survive.
         """
         row = self.db.fetch_one(
-            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0", (code,)
+            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0",
+            (hash_invite_code(code),),
         )
         if not row:
             raise InviteNotFoundError("Invite not found")
@@ -595,7 +612,7 @@ class MemberInviteMixin:
 
         self.db.execute(
             "UPDATE srv_invites SET revoked = 1 WHERE code = ? AND revoked = 0",
-            (code,),
+            (hash_invite_code(code),),
         )
 
         self.manager._log_audit(
