@@ -122,45 +122,58 @@ class PasswordMixin(AuthManagerProtocol):
         # code issued under the old credential could otherwise be redeemed
         # after the change and mint a fresh grant that escapes the revoke above.
         self._revoke_oauth_codes(user_id)
-        self._db.execute(
-            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-            (self.crypto.hash_password(new), user_id),
-        )
-        self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
-        )
-        # SECURITY: an admin-privileged account can also change its password
-        # through this user-facing route. Its admin-panel sessions live in
-        # ``admin_sessions`` and are validated only by token hash + expiry
-        # (there is no password-version check), so revoking ``auth_sessions``
-        # alone leaves a live admin bearer token that keeps working on every
-        # worker. Retire those sessions too, fail-closed. Resolve the matching
-        # admin row by username -- the same link ``_sync_password_to_auth_users``
-        # uses when syncing the other direction -- and also match the id-equality
-        # mapping used by accounts created from the admin panel. This does not
-        # touch the admin -> auth sync itself; it only adds the missing reverse
-        # revocation on this path.
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
-            "SELECT a.id FROM admin_users a "
-            "JOIN auth_users u ON u.username = a.username "
-            "WHERE u.id = ?)",
-            (user_id, user_id),
-        )
-        # Revoking sessions alone is not enough: a trusted device keeps
-        # skipping 2FA on the next login with the (new) password. Retire all
-        # remembered devices so the credential change actually re-secures the
-        # account.
-        self._invalidate_trusted_devices(user_id)
-        # SECURITY: an intentional password change is a credential reset. Any
-        # password-reset link still outstanding (e.g. one an attacker induced
-        # the victim to request) must die with the old password, otherwise that
-        # stale link can be redeemed afterwards to overwrite the new one.
-        self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
-            (user_id,),
-        )
+        # The hash write and every session / trusted-device / reset-token
+        # revoke must land together. SQLite runs with isolation_level=None
+        # (each execute() commits immediately), so a failure in a later
+        # revoke would otherwise leave the password rotated while a live
+        # bearer session keeps authenticating. Roll the whole transition
+        # back on any failure.
+        self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                (self.crypto.hash_password(new), user_id),
+            )
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
+            )
+            # SECURITY: an admin-privileged account can also change its password
+            # through this user-facing route. Its admin-panel sessions live in
+            # ``admin_sessions`` and are validated only by token hash + expiry
+            # (there is no password-version check), so revoking ``auth_sessions``
+            # alone leaves a live admin bearer token that keeps working on every
+            # worker. Retire those sessions too, fail-closed. Resolve the matching
+            # admin row by username -- the same link ``_sync_password_to_auth_users``
+            # uses when syncing the other direction -- and also match the id-equality
+            # mapping used by accounts created from the admin panel. This does not
+            # touch the admin -> auth sync itself; it only adds the missing reverse
+            # revocation on this path.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+                "SELECT a.id FROM admin_users a "
+                "JOIN auth_users u ON u.username = a.username "
+                "WHERE u.id = ?)",
+                (user_id, user_id),
+            )
+            # Revoking sessions alone is not enough: a trusted device keeps
+            # skipping 2FA on the next login with the (new) password. Retire all
+            # remembered devices so the credential change actually re-secures the
+            # account.
+            self._invalidate_trusted_devices(user_id)
+            # SECURITY: an intentional password change is a credential reset. Any
+            # password-reset link still outstanding (e.g. one an attacker induced
+            # the victim to request) must die with the old password, otherwise that
+            # stale link can be redeemed afterwards to overwrite the new one.
+            self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
+                (user_id,),
+            )
+        except Exception:
+            self._db.rollback()
+            raise
+        else:
+            self._db.commit()
         invalidate_pattern("token_verify:*")
         self._log_audit(AuditEventType.PASSWORD_CHANGE, user_id, True)
         try:
