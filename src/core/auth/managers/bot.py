@@ -10,7 +10,7 @@ from ..exceptions import (
     BotLimitExceededError,
     AuthError,
 )
-from ..models import Bot
+from ..models import AuditEventType, Bot
 from ..permissions import (
     DEFAULT_BOT_PERMISSIONS,
     permissions_to_json,
@@ -110,6 +110,9 @@ class BotMixin(AuthManagerProtocol):
             self._db.rollback()
             raise
 
+        # Audit the delegation write without recording the token or the raw
+        # permission map: details go through the encrypted audit sink only.
+        self._log_audit(AuditEventType.BOT_CREATED, owner_id, True)
         return Bot(
             id=bot_id,
             owner_id=owner_id,
@@ -171,6 +174,7 @@ class BotMixin(AuthManagerProtocol):
         # lingers in the verify cache. Drop it AFTER the write so a concurrent
         # verification cannot re-cache the pre-rotation bot row.
         invalidate_pattern("token_verify:*")
+        self._log_audit(AuditEventType.BOT_TOKEN_REGENERATED, owner_id, True)
         return token
 
     def update_bot_permissions(
@@ -216,6 +220,7 @@ class BotMixin(AuthManagerProtocol):
         # A permission revocation must take effect on the very next request:
         # the cached ``TokenInfo`` carries the bot's whole permission map.
         invalidate_pattern("token_verify:*")
+        self._log_audit(AuditEventType.PERMISSIONS_CHANGED, owner_id, True)
         bot = self.get_bot(bot_id)
         if not bot:
             raise PermissionDeniedError("Bot not found or not owned by you")
@@ -231,6 +236,12 @@ class BotMixin(AuthManagerProtocol):
         # _verify_bot_token rejects disabled bots at the DB layer, but a cached
         # TokenInfo would keep the disabled bot authenticating until TTL expiry.
         invalidate_pattern("token_verify:*")
+        self._log_audit(
+            AuditEventType.SECURITY_SETTINGS_UPDATED,
+            owner_id,
+            True,
+            details={"bot_id": str(bot_id), "action": "disabled"},
+        )
         return True
 
     def enable_bot(self, owner_id: int, bot_id: int) -> bool:
@@ -241,6 +252,12 @@ class BotMixin(AuthManagerProtocol):
         if cursor.rowcount == 0:
             raise PermissionDeniedError("Bot not found or not owned by you")
         invalidate_pattern("token_verify:*")
+        self._log_audit(
+            AuditEventType.SECURITY_SETTINGS_UPDATED,
+            owner_id,
+            True,
+            details={"bot_id": str(bot_id), "action": "enabled"},
+        )
         return True
 
     def delete_bot(self, owner_id: int, bot_id: int) -> bool:
@@ -259,6 +276,7 @@ class BotMixin(AuthManagerProtocol):
         # A deleted bot must stop authenticating immediately, not when the
         # stale cached TokenInfo finally expires.
         invalidate_pattern("token_verify:*")
+        self._log_audit(AuditEventType.BOT_DELETED, owner_id, True)
         return True
 
     def _read_bot_display_name(self, row: Dict) -> str:
