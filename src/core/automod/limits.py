@@ -33,6 +33,11 @@ MAX_DOMAIN_LENGTH = 253
 MAX_REASON_LENGTH = 500
 # Timeouts/actions driven by config integers.
 MAX_DURATION_SECONDS = 2_592_000  # 30 days
+# A server's rule set is loaded and compiled on every message check and on
+# every worker restart. Without a ceiling, a manage-scope actor could create
+# unbounded rules and inflate evaluation cost and memory. Enforced atomically
+# in manager.rules.create_rule via a guarded INSERT.
+MAX_RULES_PER_SERVER = 200
 
 
 def bounded_reason(value, field="reason"):

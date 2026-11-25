@@ -2,7 +2,7 @@ import json
 from typing import Optional, List, Dict, Any
 
 from src.core.security.hardening import HardeningViolation, bounded_int
-from ..limits import MAX_DURATION_SECONDS, bounded_reason
+from ..limits import MAX_DURATION_SECONDS, MAX_RULES_PER_SERVER, bounded_reason
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
@@ -119,11 +119,16 @@ class RuleOpsMixin(AutoModProtocol):
             ]
         )
 
-        self._db.execute(
-            """INSERT INTO automod_rules 
+        # Enforce the per-server ceiling inside the write itself: the count and
+        # the insert share one statement, so concurrent create calls cannot both
+        # observe a free slot. Both the server route and the admin route funnel
+        # through this method, so neither can bypass the cap.
+        result = self._db.execute(
+            """INSERT INTO automod_rules
                (id, server_id, name, rule_type, enabled, config, actions,
                 applied_roles, exempt_roles, exempt_channels, priority, check_all, created_at, updated_at, created_by)
-               VALUES (?, ?, ?, ?, CAST(? AS INTEGER), ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?)""",
+               SELECT ?, ?, ?, ?, CAST(? AS INTEGER), ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?
+               WHERE (SELECT COUNT(*) FROM automod_rules WHERE server_id = ?) < ?""",
             (
                 rule_id,
                 server_id,
@@ -140,8 +145,15 @@ class RuleOpsMixin(AutoModProtocol):
                 now,
                 now,
                 user_id,
+                server_id,
+                MAX_RULES_PER_SERVER,
             ),
         )
+        rowcount = getattr(result, "rowcount", None)
+        if rowcount is not None and rowcount == 0:
+            raise RuleValidationError(
+                f"This server already has the maximum of {MAX_RULES_PER_SERVER} automod rules"
+            )
 
         if not _silent:
             logger.debug(f"Created automod rule {rule_id} for server {server_id}")
