@@ -99,11 +99,28 @@ class _WiredStore:
 
 @pytest.fixture(autouse=True)
 def _fake_api(monkeypatch):
-    """Inject a minimal ``src.api`` so the unit gates resolve lazily."""
+    """Inject a minimal ``src.api`` so the unit gates resolve lazily.
+
+    ``import src.api as api`` binds through the ``api`` attribute on the ``src``
+    package (IMPORT_FROM), not through ``sys.modules``, once any sibling test
+    module has imported the real package. Patch both layers or the gate
+    silently resolves the real wired API and fails open in a combined run. A
+    permissive decoy is installed first to pin that ordering hazard.
+    """
+    import src
+
+    decoy = ModuleType("src.api")
+    decoy.get_servers = lambda: SimpleNamespace(
+        channel_exists=lambda channel_id: False,
+        get_channel_by_conversation=lambda conversation_id: None,
+    )
+    monkeypatch.setattr(src, "api", decoy, raising=False)
+
     fake = ModuleType("src.api")
     holder = {"servers": None}
     fake.get_servers = lambda: holder["servers"]
     monkeypatch.setitem(sys.modules, "src.api", fake)
+    monkeypatch.setattr(src, "api", fake, raising=False)
     return holder
 
 
@@ -111,6 +128,20 @@ def _gate(holder, conversation_id=CHANNEL):
     return BookmarkService(
         _DB(conversation_id), _Messaging()
     )._conversation_read_allowed(USER, conversation_id)
+
+
+def test_gate_resolves_injected_stub_not_package_decoy(_fake_api):
+    """Regression: the stub must win on both resolution layers.
+
+    ``import src.api as api`` resolves through the ``src.api`` package
+    attribute, so the sys.modules stub alone is defeated by any sibling test
+    module that imported the real API. The fixture's decoy is permissive; if
+    the gate saw it, the fail-closed assertions below would pass vacuously.
+    """
+    import src
+
+    assert sys.modules["src.api"] is src.api
+    assert src.api.get_servers() is None
 
 
 def test_unwired_servers_denies(_fake_api):

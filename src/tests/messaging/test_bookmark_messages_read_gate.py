@@ -116,13 +116,32 @@ def _fake_api(monkeypatch):
     """Inject a minimal ``src.api`` so the test is independent of route imports.
 
     The service resolves the servers module lazily via ``import src.api as
-    api``. Supply a stub directly in ``sys.modules`` so this unit test never
-    depends on the full API import graph being healthy.
+    api``. That statement compiles to ``IMPORT_FROM src.api``: once any other
+    collected test module has imported the real package, it binds through the
+    ``api`` attribute on ``src`` rather than through ``sys.modules``. A stub
+    installed only in ``sys.modules`` is then silently ignored and the read
+    gate falls back to the real (wired) API, failing open. Install the stub on
+    BOTH layers so this unit test stays independent of the full API import
+    graph and keeps its fail-closed assertions meaningful in a combined run.
+
+    A permissive decoy is installed on the package attribute first, so the
+    ordering hazard itself is pinned as a regression: reverting to a
+    sys.modules-only stub makes every gate test below fail again.
     """
+    import src
+
+    decoy = ModuleType("src.api")
+    decoy.get_servers = lambda: SimpleNamespace(
+        channel_exists=lambda channel_id: False,
+        get_channel_by_conversation=lambda conversation_id: None,
+    )
+    monkeypatch.setattr(src, "api", decoy, raising=False)
+
     fake = ModuleType("src.api")
     holder = {"servers": None}
     fake.get_servers = lambda: holder["servers"]
     monkeypatch.setitem(sys.modules, "src.api", fake)
+    monkeypatch.setattr(src, "api", fake, raising=False)
     return holder
 
 
@@ -132,6 +151,21 @@ def _wire(holder, servers):
 
 def _service(conversation_id):
     return BookmarkService(_DB(conversation_id), _Messaging())
+
+
+def test_gate_resolves_injected_stub_not_package_decoy(_fake_api):
+    """Regression: the stub must win on both resolution layers.
+
+    ``import src.api as api`` in the read gate binds through the ``src.api``
+    package attribute, so a sys.modules-only stub is ignored once a sibling
+    test module has imported the real API. The decoy installed by the fixture
+    is permissive; if it were what the gate saw, the deny cases below would
+    silently fail open.
+    """
+    import src
+
+    assert sys.modules["src.api"] is src.api
+    assert src.api.get_servers() is None
 
 
 class TestBookmarkMessagesReadGate:
