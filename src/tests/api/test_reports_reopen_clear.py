@@ -11,6 +11,7 @@ reopen path is live and must stay correct.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from src.api.routes.features.reports import (
     ReportStatusUpdateRequest,
     update_report_status,
 )
+from src.core.admin.request_roles import clear_session_roles
 
 ADMIN_ID = 4242
 
@@ -42,12 +44,39 @@ class _DB:
         row = self.conn.execute(sql, params).fetchone()
         return dict(row) if row else None
 
+    def fetch_all(self, sql, params=()):
+        # check_admin_permission resolves the acting admin's scopes through
+        # _get_admin_roles, which issues fetch_all against the role tables.
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
 
 def _make_db() -> _DB:
+    # A request-role cache left by another test must not decide this gate.
+    clear_session_roles()
     db = _DB()
     db.execute("CREATE TABLE admin_users (id INTEGER PRIMARY KEY, username TEXT)")
     db.execute(
         "INSERT INTO admin_users (id, username) VALUES (?, ?)", (ADMIN_ID, "root")
+    )
+    # The status handler itself requires the reports.action scope. Grant it
+    # through the real permission path so these tests exercise the reopen
+    # semantics rather than fail the gate on a role-less DB double.
+    db.execute(
+        "CREATE TABLE admin_roles (id INTEGER PRIMARY KEY, name TEXT, description TEXT, "
+        "permissions TEXT, created_at INTEGER, created_by INTEGER, is_system INTEGER)"
+    )
+    db.execute(
+        "CREATE TABLE admin_role_assignments (admin_id INTEGER, role_id INTEGER)"
+    )
+    db.execute(
+        "INSERT INTO admin_roles "
+        "(id, name, description, permissions, created_at, created_by, is_system) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (1, "reports-admin", "", json.dumps({"reports.action": True}), 0, 0, 0),
+    )
+    db.execute(
+        "INSERT INTO admin_role_assignments (admin_id, role_id) VALUES (?, ?)",
+        (ADMIN_ID, 1),
     )
     db.execute(
         """CREATE TABLE reports (

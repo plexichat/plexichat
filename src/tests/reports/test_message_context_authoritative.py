@@ -67,13 +67,16 @@ def test_spoofed_channel_and_server_are_not_persisted(monkeypatch):
 
 
 def test_unresolvable_server_does_not_fall_back_to_body(monkeypatch):
-    """A caller-supplied server_id is never used, even when lookup fails."""
+    """No context resolves to no context: neither body id is ever persisted."""
     msg = SimpleNamespace(id=5, author_id=9, content="bad", conversation_id=777)
     created = _patch(monkeypatch, msg, servers=None)
 
     asyncio.run(report_message(_body(999, 666), cast(Any, _User(2))))
 
-    assert created["channel_id"] == 777
+    # With the servers module unavailable the authoritative context is
+    # (None, None). In particular the conversation id is not a substitute
+    # channel id, and neither caller-supplied value (999 / 666) may leak in.
+    assert created["channel_id"] is None
     assert created["server_id"] is None
 
 
