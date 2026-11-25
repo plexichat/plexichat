@@ -217,6 +217,14 @@ _EXPECTED_UID_MUTATIONS = {
     ("security.py", "admin_lock_user", "lock_user"),
     ("security.py", "admin_unlock_user", "unlock_user"),
     ("lifecycle.py", "admin_force_purge_account", "force_purge_account"),
+    # Benign audit-sink calls on the already-gated handlers: the mutation is
+    # recorded with the target id, but the call grants no privilege and is not
+    # gate evidence. They are pinned here (not exempted from the sweep), so a
+    # new audit-sink call on an ungated handler still fails. The gate assertion
+    # is unchanged and still requires all three hierarchy calls below.
+    ("security.py", "force_logout", "log_admin_mutation"),
+    ("security.py", "admin_lock_user", "log_admin_mutation"),
+    ("security.py", "admin_unlock_user", "log_admin_mutation"),
 } | _REVIEWED_UNGATED_UID_MUTATIONS
 
 
@@ -394,3 +402,30 @@ async def lambda_gate(request, body):
     for handler in _functions_in(source):
         with pytest.raises(AssertionError, match="without hierarchy gate calls"):
             _sweep([handler], "synthetic.py")
+
+
+@pytest.mark.parametrize("dropped_gate", sorted(_GATE_CALLS))
+def test_allowlisted_audit_sink_cannot_mask_missing_hierarchy_gate(dropped_gate):
+    """Pinning a benign audit sink must not satisfy a missing hierarchy gate.
+
+    The three ``log_admin_mutation(uid, ...)`` entries now pinned in
+    ``_EXPECTED_UID_MUTATIONS`` are audit sinks, not gate evidence. Drop each
+    gate call in turn from an otherwise gated mutation: even with the
+    allowlisted audit sink present, the sweep must still refuse the handler.
+    """
+    gates = [
+        ("_load_admin_hierarchy", "    hierarchy = _load_admin_hierarchy(db, uid, uid)"),
+        (
+            "_can_manage_admin_at",
+            "    if not _can_manage_admin_at(uid, uid, 0, 0): "
+            "raise HTTPException(status_code=403)",
+        ),
+        ("_assert_hierarchy_at_write", "    _assert_hierarchy_at_write(db, uid, uid)"),
+    ]
+    source = "\n".join(
+        ["async def partial(request, body):", "    uid = int(body.user_id)"]
+        + [line for name, line in gates if name != dropped_gate]
+        + ['    log_admin_mutation(uid, "force_logout")', "    auth.logout_all(uid)"]
+    )
+    with pytest.raises(AssertionError, match="without hierarchy gate calls"):
+        _sweep(_functions_in(source), "synthetic.py")
