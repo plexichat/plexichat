@@ -71,6 +71,12 @@ class AccessTokenRotateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     token: Optional[str] = Field(None, min_length=32, max_length=128)
+    # Step-up re-authentication for a secret-minting mutation. Optional at the
+    # schema level so older clients still parse the body and receive a uniform,
+    # actionable auth error instead of a 422 schema error; the route requires it
+    # server-side. Bound to the same 200-char ceiling as every other admin
+    # password field so it cannot push an unbounded value into the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class AccessTokenScopeCreateRequest(BaseModel):

@@ -45,6 +45,61 @@ router = APIRouter()
 _MAX_SECURITY_LIST_LIMIT = 500
 _MAX_SECURITY_LIST_OFFSET = 1_000_000
 
+# Minting a replacement API access token hands a fresh bearer secret to the
+# caller. A valid session + scope alone is not enough for that: anyone holding
+# a stolen admin session could rotate a token and exfiltrate the new secret.
+# Reuse the admin-auth password primitives (Argon2 verify + the account-scoped,
+# fail-closed attempt budget) for a step-up check. Missing, wrong, and
+# error-path confirmations all collapse to one public error; the submitted
+# secret and the underlying exception text are never logged or returned.
+_ADMIN_REAUTH_REQUIRED_ERROR = "Step-up authentication required"
+_ADMIN_REAUTH_THROTTLE_ERROR = "Too many confirmation attempts; try again later"
+
+
+def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
+    """Fail closed unless ``confirm_password`` re-authenticates this admin.
+
+    Raises a uniform 401 for a missing/wrong confirmation or a store error, and
+    429 when the account-scoped password budget is exhausted. Guessing is
+    bounded per admin (not per session) by reusing ``_check_admin_password_budget``;
+    the credential itself is checked by ``_verify_admin_password``.
+    """
+    from src.api import get_db
+    from src.core.admin.auth.helpers import (
+        _check_admin_password_budget,
+        _verify_admin_password,
+    )
+
+    def _deny() -> HTTPException:
+        return HTTPException(
+            status_code=401,
+            detail={"error": {"code": 401, "message": _ADMIN_REAUTH_REQUIRED_ERROR}},
+        )
+
+    if not isinstance(confirm_password, str) or not confirm_password:
+        raise _deny()
+    try:
+        db = get_db()
+        if db is None:
+            raise _deny()
+        if not _check_admin_password_budget(int(admin_id)):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": {"code": 429, "message": _ADMIN_REAUTH_THROTTLE_ERROR}
+                },
+            )
+        valid, _row, _message = _verify_admin_password(
+            db, int(admin_id), confirm_password
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        # Never surface or log the secret (or an exception that may echo it).
+        raise _deny()
+    if not valid:
+        raise _deny()
+
 
 def _serialize_access_token(token) -> AccessTokenResponse:
     return AccessTokenResponse(
@@ -380,6 +435,10 @@ async def rotate_access_token(
                 }
             },
         )
+    # A session is not a fresh credential: require password step-up before
+    # minting a replacement bearer secret. Placed after the client-token check
+    # so that contract guard still returns its original 400.
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
