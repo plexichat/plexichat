@@ -32,6 +32,28 @@ _MIN_CUSTOM_ACCESS_TOKEN_LENGTH = 32
 # from the authoritative row before every INSERT, not from a process-local cache.
 _MAX_ACTIVE_ACCESS_TOKENS_PER_USER = 100
 
+# Authoritative cap enforcement. The advisory read in
+# ``_assert_api_access_token_capacity`` is only a fast-fail: a concurrent
+# same-owner creator can pass it before either INSERT commits (TOCTOU). The
+# count below lives INSIDE the INSERT, so it observes the authoritative row
+# state at write time; SQLite serialises the whole statement with its write
+# lock and ``cursor.rowcount == 0`` is the fail-closed "at cap" signal.
+# ``COALESCE(?, -1)`` excludes the rotation target from the count (real token
+# ids are positive) so rotation at the cap still replaces its own slot.
+# A NULL ``created_by`` matches no rows and therefore stays uncapped, as
+# before (internal/system tokens).
+_ATOMIC_API_TOKEN_INSERT_SQL = """
+INSERT INTO auth_api_access_tokens
+    (id, name, description, token_index, token_encrypted, created_by, created_at, expires_at, scope_mode)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (
+    SELECT COUNT(*) FROM auth_api_access_tokens
+    WHERE created_by = ? AND revoked = 0
+      AND (expires_at IS NULL OR expires_at > ?)
+      AND id != COALESCE(?, -1)
+) < ?
+"""
+
 
 # ---- Bounded, short-TTL API-token verification cache ------------------------
 # ``verify_api_access_token`` runs on every authenticated request (auth
@@ -169,10 +191,8 @@ class ApiTokenMixin(AuthManagerProtocol):
             raise ValueError("API access token already exists")
         token_encrypted = self.crypto.encrypt_data(token, context=str(token_id))
         now = self._get_timestamp()
-        self._db.execute(
-            """INSERT INTO auth_api_access_tokens
-               (id, name, description, token_index, token_encrypted, created_by, created_at, expires_at, scope_mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        cursor = self._db.execute(
+            _ATOMIC_API_TOKEN_INSERT_SQL,
             (
                 token_id,
                 name,
@@ -183,8 +203,23 @@ class ApiTokenMixin(AuthManagerProtocol):
                 now,
                 expires_at,
                 scope_mode,
+                # count guard parameters: owner, freshness bound, rotation
+                # exemption, cap
+                created_by,
+                now,
+                _replace_token_id,
+                _MAX_ACTIVE_ACCESS_TOKENS_PER_USER,
             ),
         )
+        # rowcount 0 means the in-statement guard found this creator already at
+        # the cap when the INSERT ran -- a concurrent creator won the race.
+        # Fail closed with the exact advisory-check error so the route layer
+        # keeps mapping this quota failure to HTTP 409.
+        if getattr(cursor, "rowcount", 0) == 0:
+            raise ValueError(
+                "Too many active API access tokens for this user "
+                f"(max {_MAX_ACTIVE_ACCESS_TOKENS_PER_USER})"
+            )
         invalidate_pattern("access_token_required*")
         _invalidate_api_token_verify_cache()
         row = self._db.fetch_one(
