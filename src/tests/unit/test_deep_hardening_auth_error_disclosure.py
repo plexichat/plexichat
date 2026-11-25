@@ -60,6 +60,34 @@ def test_two_factor_setup_secrets_not_in_repr_or_str():
     assert "username" in repr(setup)
 
 
+def test_admin_login_result_credentials_not_in_repr_or_str():
+    """AdminLoginResult is a credential object too: repr/str must be safe.
+
+    It carries the minted admin session token, the TOTP seed (and its
+    otpauth:// URI) and the second-factor challenge token. The sibling
+    AuthResult/TwoFactorSetup cases above are already covered; this dataclass
+    was the one credential-bearing result type still rendering those fields.
+    """
+    from src.core.admin.auth.dataclasses import AdminLoginResult
+
+    result = AdminLoginResult(
+        success=True,
+        token="adm_SUPERSECRET_TOKEN",
+        user_id=42,
+        otp_secret="JBSWY3DPEHPK3PXPSEED",
+        otp_qr_uri="otpauth://totp/PlexiChat:admin?secret=JBSWY3DPEHPK3PXPSEED",
+        challenge_token="chal_SUPERSECRET_VALUE",
+    )
+    for rendered in (repr(result), str(result)):
+        assert "adm_SUPERSECRET_TOKEN" not in rendered
+        assert "JBSWY3DPEHPK3PXPSEED" not in rendered
+        assert "otpauth://" not in rendered
+        assert "chal_SUPERSECRET_VALUE" not in rendered
+    # Non-secret fields stay visible for diagnostics.
+    assert "AdminLoginResult" in repr(result)
+    assert "success" in repr(result)
+
+
 def test_auth_error_message_is_bounded():
     oversized = "A" * (MAX_AUTH_ERROR_MESSAGE_LENGTH * 3)
     assert len(str(AuthError(oversized))) == MAX_AUTH_ERROR_MESSAGE_LENGTH
