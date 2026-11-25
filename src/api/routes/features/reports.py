@@ -18,6 +18,7 @@ from src.core.security.hardening import (
     require_http_url,
 )
 from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.routes.users.helpers import require_user_token
 # Local import of the leaf audit helper only: it has no module-level
@@ -286,6 +287,19 @@ MAX_EVIDENCE_URL_LENGTH = 2048
 _EVIDENCE_URL_CONCURRENCY = 4
 # Plaintext preview of the reported message copied into the moderation queue.
 MAX_MESSAGE_CONTENT_PREVIEW = 500
+
+# Free-text columns served by the detail route. Write-time scrubbing only
+# protects new rows, so scrub these again on read to keep a pasted credential in
+# an older row from reaching an authorized admin through the detail endpoint.
+_REPORT_DETAIL_TEXT_FIELDS = (
+    "reason",
+    "category",
+    "details",
+    "message_content",
+    "admin_notes",
+    "resolution",
+    "action_taken",
+)
 
 
 def _safe_message_content(content) -> Optional[str]:
@@ -876,5 +890,13 @@ async def get_report_details(
             "escalated_at",
         )
         data = {k: v for k, v in data.items() if k not in admin_only_fields}
+
+    # Read-time scrub: the admin listing in moderation.py already redacts these
+    # columns, but the detail route used to return them verbatim. A token in a
+    # reported message must not reach a reviewer (or the reporter) via this
+    # endpoint, including for rows written before write-time scrubbing landed.
+    for field in _REPORT_DETAIL_TEXT_FIELDS:
+        if isinstance(data.get(field), str):
+            data[field] = redact_secrets(data[field])
 
     return {"report": stringify_snowflake_ids(data)}
