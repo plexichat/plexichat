@@ -59,7 +59,7 @@ class TestPrivateThreadMemberRemovalAuthz:
             thread_type=ThreadType.PRIVATE,
         )
         threads.add_member(owner.id, thread.id, member.id)
-        assert threads.can_manage_thread(moderator.id, thread.id) is True
+        assert threads.can_manage_thread(moderator.id, thread.id) is False
         assert threads._is_member(moderator.id, thread.id) is False
 
         with pytest.raises(ThreadAccessDeniedError):
