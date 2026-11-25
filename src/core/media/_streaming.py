@@ -52,12 +52,25 @@ def bounded_chunk_size(requested: Optional[object] = None) -> int:
 
 def is_seekable_stream(stream: Any) -> bool:
     """Whether ``stream`` supports the seek/tell pair needed for byte ranges."""
-    return (
+    if not (
         not inspect.isgenerator(stream)
         and hasattr(stream, "read")
         and hasattr(stream, "seek")
         and hasattr(stream, "tell")
-    )
+    ):
+        return False
+    # A forward-only stream can still expose read/seek/tell merely to satisfy
+    # the BinaryIO interface: the encrypted ``_GeneratorStream`` derives from
+    # ``io.RawIOBase`` but seek() raises UnsupportedOperation and seekable()
+    # returns False. Trust an explicit seekable() answer when one exists;
+    # duck-typed stubs without it keep the historical behaviour.
+    seekable = getattr(stream, "seekable", None)
+    if callable(seekable):
+        try:
+            return bool(seekable())
+        except Exception:
+            return False
+    return True
 
 
 def _close_stream(stream: Any) -> None:

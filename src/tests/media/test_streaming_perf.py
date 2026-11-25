@@ -8,6 +8,9 @@ yielded exactly as ``read`` returns them, and range boundaries on push streams
 are sliced through a ``memoryview``.
 """
 
+import inspect
+import io
+
 import pytest
 
 from src.core.media._streaming import (
@@ -18,6 +21,7 @@ from src.core.media._streaming import (
     is_seekable_stream,
     iter_bounded_chunks,
 )
+from src.core.media.storage.encrypted import _GeneratorStream
 from src.core.security.hardening import HardeningViolation
 
 
@@ -146,3 +150,59 @@ def test_zero_limit_closes_without_reading():
 def test_is_seekable_stream():
     assert is_seekable_stream(_SeekableStub([])) is True
     assert is_seekable_stream(iter([b"a"])) is False
+
+
+class _InstrumentedGeneratorStream(_GeneratorStream):
+    """Forward-only RawIOBase stream that records and rejects seeks."""
+
+    def __init__(self, gen, seek_calls):
+        super().__init__(gen)
+        self.seek_calls = seek_calls
+
+    def seek(self, offset, whence=0):
+        self.seek_calls.append(offset)
+        raise io.UnsupportedOperation("seek")
+
+
+def test_encrypted_generator_stream_is_not_seekable():
+    assert is_seekable_stream(_GeneratorStream(iter([b"x"]))) is False
+
+
+def test_generator_stream_range_uses_push_path_without_seeking():
+    seek_calls = []
+    payload = b"0123456789" * 4
+    stream = _InstrumentedGeneratorStream(
+        iter([payload[0:10], payload[10:20], payload[20:30], payload[30:40]]),
+        seek_calls,
+    )
+
+    parts = list(iter_bounded_chunks(stream, skip=15, limit=20))
+
+    assert b"".join(bytes(part) for part in parts) == payload[15:35]
+    # The push path walks chunks and never touches the unsupported seek().
+    assert seek_calls == []
+
+
+def test_seekable_probe_that_raises_fails_closed():
+    class _RaisingSeekable(_SeekableStub):
+        def seekable(self):
+            raise RuntimeError("boom")
+
+    assert is_seekable_stream(_RaisingSeekable([])) is False
+
+
+def test_legacy_hasattr_check_would_call_seek():
+    # Non-vacuity: the old predicate accepted this forward-only RawIOBase
+    # stream, so a skip>0 range would have called seek(15) and blown up.
+    seek_calls = []
+    stream = _InstrumentedGeneratorStream(iter([b"x"]), seek_calls)
+    legacy_seekable = (
+        not inspect.isgenerator(stream)
+        and hasattr(stream, "read")
+        and hasattr(stream, "seek")
+        and hasattr(stream, "tell")
+    )
+    assert legacy_seekable is True
+    with pytest.raises(io.UnsupportedOperation):
+        stream.seek(15)
+    assert seek_calls == [15]
