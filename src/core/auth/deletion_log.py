@@ -35,6 +35,8 @@ from typing import ContextManager, Optional, Dict, Tuple, Any, cast
 import utils.config as config
 import utils.logger as logger
 
+from src.core.telemetry.scrubbing import redact_secrets
+
 
 _SHA256_HEX_LEN = 64
 _LOCAL_KEY_ID = "local"
@@ -454,12 +456,19 @@ class DeletionLog:
 
         id_hash = hashlib.sha256(identifier.encode()).hexdigest()
 
+        # Caller metadata is free-form (an admin reason, swept paths, a
+        # forwarded error string). Scrub it at the write boundary so a
+        # pasted credential never reaches the on-disk deletion audit file
+        # or the checksum preimage -- the sibling DSAR audit log does the
+        # same before hashing.
+        safe_metadata = redact_secrets(metadata or {})
+
         entry: Dict[str, object] = {
             "timestamp": int(time.time()),
             "user_id": user_id,
             "identifier_hash": id_hash,
             "action": action,
-            "metadata": metadata or {},
+            "metadata": safe_metadata,
         }
 
         try:
