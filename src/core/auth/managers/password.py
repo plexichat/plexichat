@@ -340,6 +340,24 @@ class PasswordMixin(AuthManagerProtocol):
         self._db.execute(
             "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
         )
+        # SECURITY: an admin-privileged account can also reset its password
+        # through this user-facing route. Its admin-panel sessions live in
+        # ``admin_sessions`` and are validated only by token hash + expiry
+        # (there is no password-version check), so revoking ``auth_sessions``
+        # alone leaves a live admin bearer token that keeps working on every
+        # worker. Retire those sessions too, fail-closed. Resolve the matching
+        # admin row by username -- the same link ``_sync_password_to_auth_users``
+        # uses when syncing the other direction -- and also match the id-equality
+        # mapping used by accounts created from the admin panel. This does not
+        # touch the admin -> auth sync itself; it only adds the missing reverse
+        # revocation on this path.
+        self._db.execute(
+            "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+            "SELECT a.id FROM admin_users a "
+            "JOIN auth_users u ON u.username = a.username "
+            "WHERE u.id = ?)",
+            (rec["user_id"], rec["user_id"]),
+        )
         # A password reset must also retire remembered devices: otherwise a
         # stolen/lost device (or a leaked trusted fingerprint) still skips 2FA
         # with the newly reset password, defeating the recovery entirely.
