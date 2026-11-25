@@ -421,6 +421,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 settings,
                 override,
                 presences_by_user=presences_by_user,
+                is_mention=True,
             ):
                 final_users_to_notify.append(user_id)
 
@@ -577,6 +578,8 @@ class NotificationCreatorMixin(NotificationProtocol):
         settings: Optional["NotificationSettings"],
         override: Optional["ChannelNotificationOverride"],
         presences_by_user: Optional[dict] = None,
+        *,
+        is_mention: bool = False,
     ) -> bool:
         # Check if user is currently focused on this channel. ``presences_by_user``
         # is the fan-out's single bulk hydration; direct callers (e.g. automod
@@ -602,7 +605,13 @@ class NotificationCreatorMixin(NotificationProtocol):
         if override:
             now = self._get_timestamp()
             is_mute_active = override.muted_until is None or override.muted_until > now
-            if override.level == NotificationLevel.MUTED and is_mute_active:
+            # A muted channel still COUNTS mentions: let genuine mention
+            # fan-outs through while regular muted traffic stays suppressed.
+            if (
+                override.level == NotificationLevel.MUTED
+                and is_mute_active
+                and not is_mention
+            ):
                 return False
             if override.level == NotificationLevel.NOTHING:
                 return False

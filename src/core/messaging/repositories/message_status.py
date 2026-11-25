@@ -324,6 +324,7 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                LEFT JOIN msg_messages m ON m.conversation_id = p.conversation_id
                WHERE p.user_id = ? AND p.conversation_id = ?
                AND m.author_id != ? AND m.deleted = 0
+               AND m.message_type != 'system'
                AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)""",
             (user_id, conversation_id, user_id),
         )
@@ -337,6 +338,7 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                LEFT JOIN msg_messages m ON m.conversation_id = p.conversation_id
                WHERE p.user_id = ? 
                AND m.author_id != ? AND m.deleted = 0
+               AND m.message_type != 'system'
                AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)
                GROUP BY p.conversation_id""",
             (user_id, user_id),
