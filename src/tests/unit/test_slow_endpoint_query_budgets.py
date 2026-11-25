@@ -23,7 +23,10 @@ from src.api.routes.channels.invites import (
     get_invite_metadata_cache,
 )
 from src.api.routes.messages.messages_list import get_pinned_messages
-from src.api.routes.messages.search import search_messages
+from src.api.routes.messages.search import (
+    _search_messages_cached,
+    search_messages,
+)
 from src.core.auth.models import AccountType, TokenInfo
 from src.core.messaging.schema import SCHEMA_STATEMENTS
 
@@ -163,8 +166,12 @@ async def _run_search(messages):
         patch.object(api, "get_servers", return_value=_Servers()),
         patch.object(api, "get_db", return_value=None),
     ):
-        result = await search_messages.__wrapped__(  # pyright: ignore[reportFunctionMemberAccess]
-            "12345", content="content", limit=100, current_user=_user()
+        # @cached now decorates the data-only helper; the route handler
+        # applies the live gate on every call and is not itself cached.
+        # Driving the helper's undecorated cold path keeps cache hits from
+        # hiding the batched enrichment queries under test.
+        result = await _search_messages_cached.__wrapped__(  # pyright: ignore[reportFunctionMemberAccess]
+            conv_id=12345, content="content", limit=100, current_user=_user()
         )
     return result, auth, media, embeds, messaging
 
@@ -194,7 +201,9 @@ async def test_search_preserves_channel_validation_and_not_found():
         patch.object(api, "get_servers", return_value=None),
     ):
         with pytest.raises(HTTPException) as exc:
-            await search_messages.__wrapped__(  # pyright: ignore[reportFunctionMemberAccess]
+            # Channel-id validation lives in the undecorated route handler
+            # (before the cached data read), so call the handler directly.
+            await search_messages(
                 "not-a-snowflake", content="x", limit=10, current_user=_user()
             )
     assert exc.value.status_code == 400
