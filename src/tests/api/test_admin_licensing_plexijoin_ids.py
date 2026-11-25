@@ -58,11 +58,13 @@ class TestPlexiJoinIdContract:
                 self.decrypt_keys = None
 
             def list_connections(
-                self, status=None, page=1, per_page=50, decrypt_keys=True
+                self, status=None, page=1, per_page=50, decrypt_keys=True, before=None
             ):
                 # Admin reads never need the shared key, so the route must ask
-                # for the undecrypted rows and skip the AEAD work.
+                # for the undecrypted rows and skip the AEAD work. ``before`` is
+                # the keyset cursor the route forwards on every list call.
                 self.decrypt_keys = decrypt_keys
+                self.before = before
                 return {
                     "connections": [connection],
                     "total": 1,
