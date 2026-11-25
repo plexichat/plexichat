@@ -173,12 +173,22 @@ class RolePermissionMixin(RoleHandlerProtocol):
             )
             if not server_row:
                 return {}
-            owner_id = int(server_row["owner_id"])
-            self.manager._cache_set(
-                self.manager._server_owner_cache_prefix, server_id, owner_id
-            )
+            # SECURITY: only a genuine integer id from the authoritative
+            # srv_servers.owner_id row may attest to ownership. Coercing a
+            # malformed-but-coercible value with int() ("05"->5, 5.9->5,
+            # True->1) would launder it into a genuine cached int and grant
+            # owner permissions here AND on every later cache hit. Prime only
+            # genuine ints; type() also rejects bool.
+            authoritative_owner_id = server_row["owner_id"]
+            if type(authoritative_owner_id) is int:
+                owner_id = authoritative_owner_id
+                self.manager._cache_set(
+                    self.manager._server_owner_cache_prefix, server_id, owner_id
+                )
 
-        is_owner = int(owner_id) == int(user_id)
+        # SECURITY: a cached non-int must never be coerced into an owner match;
+        # type() also rejects bool, which int() would turn into user id 1.
+        is_owner = type(owner_id) is int and owner_id == int(user_id)
         role_rows = self.manager._get_member_role_rows(server_id, user_id)
         base_perms = calculate_base_permissions(role_rows, is_owner)
 

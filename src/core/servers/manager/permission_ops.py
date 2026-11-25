@@ -170,9 +170,16 @@ class PermissionOpsMixin(ServerProtocol):
         if not server_row:
             return result
         try:
-            owner_id = int(server_row["owner_id"])
+            authoritative_owner_id = server_row["owner_id"]
         except (KeyError, TypeError, ValueError):
             return result
+        # SECURITY: a projected srv_servers.owner_id vouches for ownership only
+        # while it is a genuine integer id. int() coercion ("05"->5, 5.9->5,
+        # True->1) would mark a non-owner as owner and add them to the channel
+        # viewer set. Fail closed on anything else; type() also rejects bool.
+        if type(authoritative_owner_id) is not int:
+            return result
+        owner_id = authoritative_owner_id
 
         for start in range(0, len(ids), _CHANNEL_VIEW_BULK_CHUNK_SIZE):
             chunk = ids[start : start + _CHANNEL_VIEW_BULK_CHUNK_SIZE]
@@ -272,7 +279,7 @@ class PermissionOpsMixin(ServerProtocol):
 
             for uid in chunk:
                 try:
-                    is_owner = uid == owner_id
+                    is_owner = type(owner_id) is int and uid == owner_id
                     if uid not in members and not is_owner:
                         # Non-member, non-owner: fail closed, exactly as the
                         # per-user resolver returns {} before any override.
