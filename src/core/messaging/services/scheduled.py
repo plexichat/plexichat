@@ -7,6 +7,7 @@ with proper validation and permission checks.
 
 import time
 import json
+import threading
 from typing import Optional, List, Dict, Any
 
 import utils.logger as logger
@@ -28,6 +29,8 @@ _SCHEDULED_COLUMNS = (
     "created_at",
     "updated_at",
     "attachments",
+    "attempts",
+    "next_retry_at",
 )
 
 
@@ -47,6 +50,13 @@ class ScheduledMessageService:
     # unbounded ``limit`` on those could dump the user's entire history (and
     # each row carries the scheduled plaintext) in one read.
     MAX_LIST_LIMIT = 200
+    # One dispatch tick never scans or accumulates more than this many rows,
+    # so a backlog can never turn into an unbounded full-table read/result list.
+    MAX_DUE_BATCH = 100
+    MAX_DISPATCH_PER_TICK = 100
+    MAX_DELIVERY_ATTEMPTS = 5
+    RETRY_BASE_DELAY_MS = 60_000
+    RETRY_MAX_DELAY_MS = 24 * 3600 * 1000
     MIN_SCHEDULE_AHEAD_MS = 60000  # 1 minute minimum
     MAX_SCHEDULE_AHEAD_MS = 7 * 24 * 3600 * 1000  # 7 days maximum
 
@@ -199,10 +209,17 @@ class ScheduledMessageService:
         self._assert_channel_post_access(conversation_id, user_id)
 
         msg_id = self._generate_id()
-        self._db.execute(
+        attachments_json = json.dumps(attachments) if attachments else None
+        # The COUNT read above is only a fast path: two concurrent creators can
+        # both observe a free slot. The INSERT carries the count guard so the
+        # quota is enforced atomically by the database at write time; a losing
+        # writer gets rowcount == 0 and is rejected.
+        cursor = self._db.execute(
             """INSERT INTO msg_scheduled
-               (id, conversation_id, author_id, content, scheduled_at, status, created_at, updated_at, attachments)
-               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
+               (id, conversation_id, author_id, content, scheduled_at, status, created_at, updated_at, attachments, attempts, next_retry_at)
+               SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, ?, 0, NULL
+               WHERE (SELECT COUNT(*) FROM msg_scheduled
+                      WHERE author_id = ? AND status = 'pending') < ?""",
             (
                 msg_id,
                 conversation_id,
@@ -211,9 +228,15 @@ class ScheduledMessageService:
                 scheduled_at,
                 now,
                 now,
-                json.dumps(attachments) if attachments else None,
+                attachments_json,
+                user_id,
+                self.MAX_SCHEDULED_PER_USER,
             ),
         )
+        if getattr(cursor, "rowcount", 1) == 0:
+            raise ValueError(
+                f"Maximum {self.MAX_SCHEDULED_PER_USER} scheduled messages per user"
+            )
 
         logger.debug(
             f"Scheduled message {msg_id} created by user {user_id} for {scheduled_at}"
@@ -309,22 +332,63 @@ class ScheduledMessageService:
         logger.debug(f"Scheduled message {scheduled_id} cancelled by user {user_id}")
         return True
 
-    def get_due_messages(self) -> List[Dict[str, Any]]:
-        """Get all scheduled messages that are due for delivery."""
+    def get_due_messages(
+        self, after_id: Optional[int] = None, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """Get a bounded, keyset-ordered page of due scheduled messages.
+
+        The old query had no LIMIT and no ORDER BY, so every tick scanned the
+        whole pending table. Order by ``(scheduled_at, id)`` so the composite
+        ``idx_msg_sched_due`` index serves the scan, and use ``id > after_id``
+        as a stable keyset cursor instead of an OFFSET. Retry-eligible failed
+        rows are included so bounded exponential backoff can re-queue them.
+        """
         now = self._get_timestamp()
+        if limit is None:
+            batch = self.MAX_DUE_BATCH
+        else:
+            try:
+                batch = int(limit)
+            except (TypeError, ValueError):
+                batch = self.MAX_DUE_BATCH
+        batch = max(1, min(batch, self.MAX_DUE_BATCH))
+        cursor = -1 if after_id is None else after_id
         rows = self._db.fetch_all(
-            "SELECT * FROM msg_scheduled WHERE status = 'pending' AND scheduled_at <= ?",
-            (now,),
+            "SELECT * FROM msg_scheduled "
+            "WHERE (status = 'pending' OR (status = 'failed' "
+            "AND attempts < ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?)) "
+            "AND scheduled_at <= ? AND id > ? "
+            "ORDER BY scheduled_at ASC, id ASC LIMIT ?",
+            (self.MAX_DELIVERY_ATTEMPTS, now, now, cursor, batch),
         )
         return [_scheduled_row_to_dict(row) for row in rows]
+
+    def _claim_due(self, scheduled_id: SnowflakeID) -> bool:
+        """Atomically claim a due row before sending it.
+
+        The guarded UPDATE is the compare-and-swap: a worker wins the row only
+        if it is still pending (or a due retry) at write time. ``rowcount == 0``
+        means another worker (or a restarted one) already took it, so this
+        caller must not send -- fail closed instead of duplicating the send.
+        """
+        now = self._get_timestamp()
+        cursor = self._db.execute(
+            "UPDATE msg_scheduled SET status = 'dispatching', updated_at = ? "
+            "WHERE id = ? AND (status = 'pending' OR "
+            "(status = 'failed' AND attempts < ? "
+            "AND next_retry_at IS NOT NULL AND next_retry_at <= ?))",
+            (now, scheduled_id, self.MAX_DELIVERY_ATTEMPTS, now),
+        )
+        return getattr(cursor, "rowcount", 1) == 1
 
     def mark_dispatched(
         self, scheduled_id: SnowflakeID, message_id: SnowflakeID
     ) -> None:
-        """Mark a scheduled message as dispatched with the created message ID."""
+        """Mark an already-claimed scheduled message as dispatched."""
         now = self._get_timestamp()
         self._db.execute(
-            "UPDATE msg_scheduled SET status = 'dispatched', message_id = ?, updated_at = ? WHERE id = ?",
+            "UPDATE msg_scheduled SET status = 'dispatched', message_id = ?, "
+            "updated_at = ? WHERE id = ? AND status = 'dispatching'",
             (message_id, now, scheduled_id),
         )
 
@@ -361,9 +425,15 @@ class ScheduledMessageService:
                 return []
 
         results = []
-        for scheduled in due_messages:
+        # Cap both the work and the accumulated result list per tick, even if a
+        # DB adapter ignores the SQL LIMIT above.
+        for scheduled in due_messages[: self.MAX_DISPATCH_PER_TICK]:
             scheduled_id = scheduled["id"]
             try:
+                # Claim before doing any external work: this guarded UPDATE is
+                # what stops two workers (or a restart) from double-sending.
+                if not self._claim_due(scheduled_id):
+                    continue
                 # SECURITY: the channel gate applied when this message was
                 # SCHEDULED is captured authority, not live authority. The
                 # messaging layer's only check is ``is_participant`` (server
@@ -420,7 +490,9 @@ class ScheduledMessageService:
                 )
 
             except Exception as e:
-                self.mark_failed(scheduled_id, str(e))
+                self.mark_failed(
+                    scheduled_id, str(e), scheduled.get("attempts") or 0
+                )
                 results.append(
                     {
                         "scheduled_id": scheduled_id,
@@ -435,11 +507,128 @@ class ScheduledMessageService:
 
         return results
 
-    def mark_failed(self, scheduled_id: SnowflakeID, error: str) -> None:
-        """Mark a scheduled message as failed."""
+    def mark_failed(
+        self,
+        scheduled_id: SnowflakeID,
+        error: str,
+        attempts: Optional[int] = None,
+    ) -> None:
+        """Record a failed send and schedule a bounded exponential-backoff retry.
+
+        A failure used to set ``status = 'failed'`` permanently, so a transient
+        outage dropped the message forever. The row now carries an attempt
+        count: each failure writes ``status = 'failed'`` (the last visible
+        outcome) plus a ``next_retry_at`` backoff, and the due-scan re-queues it
+        until ``MAX_DELIVERY_ATTEMPTS`` is exhausted. The attempts value comes
+        from the row claimed by this worker, so no separate racy read is needed.
+        """
         now = self._get_timestamp()
+        try:
+            prior = int(attempts or 0)
+        except (TypeError, ValueError):
+            prior = 0
+        next_attempts = prior + 1
+        backoff = min(
+            self.RETRY_BASE_DELAY_MS * (2 ** min(prior, 8)),
+            self.RETRY_MAX_DELAY_MS,
+        )
+        next_retry_at = (
+            None if next_attempts >= self.MAX_DELIVERY_ATTEMPTS else now + backoff
+        )
         self._db.execute(
-            "UPDATE msg_scheduled SET status = 'failed', updated_at = ? WHERE id = ?",
-            (now, scheduled_id),
+            "UPDATE msg_scheduled SET status = 'failed', attempts = ?, "
+            "next_retry_at = ?, updated_at = ? WHERE id = ?",
+            (next_attempts, next_retry_at, now, scheduled_id),
         )
         logger.error(f"Scheduled message {scheduled_id} failed: {error}")
+
+class ScheduledMessageDispatcher:
+    """Idempotent in-process scheduler for due scheduled messages.
+
+    The service used to document ``dispatch_due_messages`` as "called by a cron
+    job" while no cron entry existed, so scheduled messages were never sent.
+    This daemon-thread worker closes that gap. ``start()`` is idempotent, the
+    interval is clamp-checked, cycles that fail back off before retrying, and
+    ``<= 0`` disables the worker. It is wired in ``src/server/initializer.py``.
+    """
+
+    def __init__(self, db, config=None, messaging_module=None, participant_svc=None):
+        self._db = db
+        self._config = config or {}
+        self._messaging_module = messaging_module
+        self._participant_svc = participant_svc
+        self._is_running = False
+        self._thread: Optional[threading.Thread] = None
+
+    def _interval_seconds(self) -> Optional[int]:
+        raw = self._config.get("dispatch_interval_seconds", 30)
+        try:
+            interval = int(raw)
+        except (TypeError, ValueError):
+            interval = 30
+        if interval <= 0:
+            return None
+        return min(interval, 86400)
+
+    def _max_backoff_seconds(self) -> int:
+        raw = self._config.get("dispatch_error_backoff_seconds", 300)
+        try:
+            backoff = int(raw)
+        except (TypeError, ValueError):
+            backoff = 300
+        return max(1, min(backoff, 3600))
+
+    def start(self) -> bool:
+        """Start the loop once; return True only when this call started it."""
+        if self._is_running:
+            return False
+        if self._db is None:
+            logger.info("Scheduled-message dispatcher skipped: no database")
+            return False
+        if self._interval_seconds() is None:
+            logger.info("Scheduled-message dispatcher disabled (interval <= 0)")
+            return False
+        self._is_running = True
+        self._thread = threading.Thread(
+            target=self._run_forever, daemon=True, name="ScheduledMessageDispatcher"
+        )
+        self._thread.start()
+        return True
+
+    def run_once(self) -> Dict[str, int]:
+        """Run one bounded dispatch cycle; returns counters for observability."""
+        service = ScheduledMessageService(self._db, self._participant_svc)
+        results = service.dispatch_due_messages(self._messaging_module)
+        return {
+            "processed": len(results),
+            "dispatched": sum(1 for r in results if r.get("status") == "dispatched"),
+            "failed": sum(1 for r in results if r.get("status") == "failed"),
+        }
+
+    def _run_forever(self) -> None:
+        interval = self._interval_seconds()
+        if interval is None:  # start() guards this; defensive
+            return
+        max_backoff = self._max_backoff_seconds()
+        while self._is_running:
+            delay = interval
+            try:
+                stats = self.run_once()
+                # Back off proportionally when sends are failing, clamped.
+                if stats.get("failed"):
+                    delay = min(max_backoff * min(stats["failed"], 4), max_backoff * 4)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.error(f"Scheduled-message dispatch cycle failed: {exc}")
+                delay = max_backoff
+            slept = 0.0
+            step = 1.0
+            while self._is_running and slept < delay:
+                time.sleep(min(step, delay - slept))
+                slept += step
+
+    def stop(self) -> None:
+        """Stop the loop (idempotent)."""
+        self._is_running = False
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None

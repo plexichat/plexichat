@@ -126,7 +126,11 @@ CREATE TABLE IF NOT EXISTS msg_scheduled (
     message_id INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    attachments TEXT
+    attachments TEXT,
+    -- Delivery retry bookkeeping. Appended (never inserted) so the positional
+    -- ``_SCHEDULED_COLUMNS`` mapper stays in schema order.
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER
 );
 
 -- User bookmarks (019)
@@ -310,6 +314,9 @@ CREATE INDEX IF NOT EXISTS idx_msg_sched_conv ON msg_scheduled(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_author ON msg_scheduled(author_id);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_at ON msg_scheduled(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_status ON msg_scheduled(status);
+-- Serves the bounded keyset due-scan: status equality, then the ordered range.
+CREATE INDEX IF NOT EXISTS idx_msg_sched_due
+    ON msg_scheduled(status, scheduled_at, id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_user ON user_bookmarks(user_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_message ON user_bookmarks(message_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_conv ON user_bookmarks(conversation_id);

@@ -572,6 +572,25 @@ def initialize_modules(
     except Exception as e:
         logger.error(f"Failed to start webhook retry delivery job: {e}")
 
+    # Scheduled-message dispatcher. The service documented a cron dependency
+    # that no deployment provided, so due messages were never delivered. This
+    # idempotent daemon-thread worker replaces it; a non-positive interval in
+    # ``messaging.dispatch_interval_seconds`` disables it.
+    try:
+        from src.core.messaging.services.scheduled import ScheduledMessageDispatcher
+
+        scheduled_cfg = config.get("messaging", {}) or {}
+        scheduled_dispatcher = ScheduledMessageDispatcher(
+            db, scheduled_cfg, messaging_module=messaging
+        )
+        if scheduled_dispatcher.start():
+            modules_store["scheduled_dispatcher"] = scheduled_dispatcher
+            logger.info("Scheduled-message dispatcher started")
+        else:
+            logger.info("Scheduled-message dispatcher disabled")
+    except Exception as e:
+        logger.error(f"Failed to start scheduled-message dispatcher: {e}")
+
     try:
         timed_init("threads", lambda: threads.setup(db, auth, messaging, servers))
         modules_store["threads"] = threads

@@ -146,7 +146,7 @@ Future delivery. Defined in `scheduled.py`.
 | Method | Description |
 |--------|-------------|
 | `create_scheduled_message(...)` / `cancel_scheduled_message(...)` | Schedule or cancel a message. Requires at least 1 minute lead time and at most 7 days. Limited to 50 per user. |
-| `dispatch_due_messages(...)` | Deliver due messages. Called by a cron job. |
+| `dispatch_due_messages(...)` | Deliver a bounded, atomically claimed page of due messages; failed sends retry with backoff. Driven by the in-process `ScheduledMessageDispatcher` started in `src/server/initializer.py` (no external cron entry required). |
 
 ### VoiceMessageService
 
