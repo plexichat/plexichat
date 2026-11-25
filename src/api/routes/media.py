@@ -48,6 +48,17 @@ from src.core.media.exceptions import (
 
 router = APIRouter(prefix="/media", tags=["Media"])
 
+def _proxy_log_url(url: str) -> str:
+    """Log-safe proxy URL: scheme://host/path, no userinfo/query/fragment.
+
+    The import is deliberately lazy: the webhooks package initialiser pulls
+    in the delivery/retry/manager modules and must not join the API route
+    import graph. redact_url() itself is the canonical shared helper.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url)
+
 
 # === Hash-report abuse controls ===
 #
@@ -761,20 +772,20 @@ async def get_proxied_content(
     except HTTPException:
         raise
     except (ProxyFetchError,) as e:
-        logger.warning(f"Proxy fetch failed for {url}: {e}")
+        logger.warning(f"Proxy fetch failed for {_proxy_log_url(url)}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except (ProxyError, MediaError) as e:
-        logger.warning(f"Proxy error for {url}: {e}")
+        logger.warning(f"Proxy error for {_proxy_log_url(url)}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except Exception as e:
         logger.error(
-            f"Unexpected error proxying {url} for user {user.user_id}: {e}",
+            f"Unexpected error proxying {_proxy_log_url(url)} for user {user.user_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(
