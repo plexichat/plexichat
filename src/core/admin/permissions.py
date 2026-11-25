@@ -778,6 +778,29 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "approval.approve",
         "approval.reject",
         "approval.cancel",
+        # Platform-wide / bulk destructive account-state and credential
+        # mutations. These are the route-level audit names recorded by
+        # ``log_admin_mutation`` in moderation.py / security.py. A platform-wide
+        # ban, lock, session revocation or access-token scope change alters the
+        # effective privilege/account state of one or many principals exactly
+        # as a role edit does, so the audit row must always reach the database
+        # and the request-scoped authorization snapshots must be discarded.
+        # Account state (single target and platform-wide bulk paths share the
+        # same action name, e.g. security.revoke_sessions covers force_logout
+        # and logout_all_users).
+        "user.ban",
+        "user.unban",
+        "user.lock",
+        "user.unlock",
+        "security.revoke_sessions",
+        # Credential / privilege mutations (access-token lifecycle).
+        "security.token.create",
+        "security.token.update",
+        "security.token.rotate",
+        "security.token.scope.add",
+        "security.token.scope.remove",
+        "token.revoke",
+        "security.token.unrevoke",
     }
 )
 
