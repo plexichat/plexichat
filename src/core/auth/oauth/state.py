@@ -69,6 +69,39 @@ WHERE (
 """
 
 
+def _state_ip_bucket(ip_address: Optional[str]) -> Optional[str]:
+    """Canonical pending-state bucket key for a client IP.
+
+    The trusted-proxy resolver hands back the *wire* spelling of an
+    X-Forwarded-For hop verbatim. Counting pending states with that raw string
+    lets one host rotate equivalent spellings (IPv6 compressed/expanded/upper
+    case, IPv4-mapped forms, zone ids) and get a fresh ``max_states_per_ip``
+    budget for every spelling. Fold every source through the shared principal
+    normalizer instead, and collapse anything unusable onto
+    ``INVALID_IP_PRINCIPAL`` so malformed input cannot select a caller-chosen
+    bucket either.
+
+    A genuinely absent IP (``None``) keeps the historic "no IP, no cap, NULL
+    column" behaviour; an empty string is malformed and lands in the shared
+    bucket. This helper MUST be applied symmetrically -- both when the row is
+    written and when the pending-state count is read -- because a canonical
+    query cannot see raw-spelled rows and vice versa.
+
+    Pre-fix rows that were written with a raw non-canonical spelling age out
+    with their TTL; all newly minted rows share one canonical bucket.
+    """
+    # Imported lazily: src.core.ratelimit.__init__ reads app config at import
+    # time, which is not set up when this module is imported by the auth stack.
+    from src.core.ratelimit.manager.principals import (
+        INVALID_IP_PRINCIPAL,
+        normalise_ip_address,
+    )
+
+    if ip_address is None:
+        return None
+    return normalise_ip_address(ip_address) or INVALID_IP_PRINCIPAL
+
+
 def _ip_advisory_lock_pair(ip_address: str) -> Tuple[int, int]:
     """Stable int4 pair for ``pg_advisory_xact_lock(int, int)``.
 
@@ -285,14 +318,18 @@ class OAuthStateManager:
         """
         max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
 
-        if max_states <= 0 or not ip_address:
+        # Canonicalize the count key exactly as create_state canonicalizes the
+        # stored ip_address. Passing the raw resolver spelling here would make
+        # the guard blind to rows stored under any equivalent spelling.
+        bucket_ip = _state_ip_bucket(ip_address)
+        if max_states <= 0 or bucket_ip is None:
             return True  # No limit or no IP
 
         now = self._current_time()
         row = self._db.fetch_one(
             """SELECT COUNT(*) as count FROM auth_oauth_states 
                WHERE ip_address = ? AND used = 0 AND expires_at > ?""",
-            (ip_address, now),
+            (bucket_ip, now),
         )
 
         count = row["count"] if row else 0
@@ -342,7 +379,11 @@ class OAuthStateManager:
             max_states = int(max_states)
         except (TypeError, ValueError):
             max_states = DEFAULT_MAX_STATES_PER_IP
-        if max_states > 0 and not self._check_ip_rate_limit(ip_address):
+        # One canonical bucket key for the advisory check, the advisory lock,
+        # the row write and the guarded count. Canonicalizing only some of
+        # those sides lets rotated XFF spellings bypass the cap.
+        bucket_ip = _state_ip_bucket(ip_address)
+        if max_states > 0 and not self._check_ip_rate_limit(bucket_ip):
             return None
 
         state_id = self._generate_id()
@@ -389,15 +430,19 @@ class OAuthStateManager:
         # PostgreSQL READ COMMITTED needs an explicit per-IP advisory xact lock
         # so two INSERTs cannot both evaluate the guard against one snapshot;
         # SQLite's single-writer transaction already serialises the statement.
+        # Both the stored column and the guard's COUNT predicate use the SAME
+        # canonical bucket key: a canonical query cannot see raw-spelled rows
+        # (and vice versa), so canonicalizing only one side would reopen the
+        # per-IP cap to rotated X-Forwarded-For spellings.
         is_postgres = getattr(self._db, "type", "") == "postgres"
-        guarded = bool(ip_address) and max_states > 0
+        guarded = bucket_ip is not None and max_states > 0
         if is_postgres and guarded:
             self._db.begin_transaction()
         try:
             if is_postgres and guarded:
                 self._db.execute(
                     "SELECT pg_advisory_xact_lock(?, ?)",
-                    _ip_advisory_lock_pair(ip_address),
+                    _ip_advisory_lock_pair(bucket_ip),
                 )
             if guarded:
                 cursor = self._db.execute(
@@ -411,10 +456,10 @@ class OAuthStateManager:
                         expires_at,
                         nonce_hash,
                         pkce_challenge,
-                        ip_address,
+                        bucket_ip,
                         1 if cookie_issued else 0,
                         # Guard params: count still-pending states for this IP.
-                        ip_address,
+                        bucket_ip,
                         now,
                         max_states,
                     ),
@@ -435,7 +480,7 @@ class OAuthStateManager:
                         expires_at,
                         nonce_hash,
                         pkce_challenge,
-                        ip_address,
+                        bucket_ip,
                         1 if cookie_issued else 0,
                     ),
                 )
@@ -473,7 +518,7 @@ class OAuthStateManager:
             used=False,
             nonce=nonce_hash,
             pkce_challenge=pkce_challenge,
-            ip_address=ip_address,
+            ip_address=bucket_ip,
             cookie_issued=cookie_issued,
             state_token=state_token,
             nonce_value=nonce_value,
