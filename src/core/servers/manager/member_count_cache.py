@@ -113,6 +113,12 @@ def invalidate_member_count_cache() -> None:
     member must be included, both immediately after the write.
     """
     _member_count_cache.clear()
+    # The raw ``_is_member`` probe is derived from these same srv_members rows.
+    # A join / kick / ban / leave must retire its verdict in this same funnel so
+    # a revoked member is denied on the very next authorization gate.
+    from .member_presence_cache import invalidate_member_presence_cache
+
+    invalidate_member_presence_cache()
     from .channel_audience_cache import invalidate_channel_audience_cache
     from .member_id_cache import invalidate_member_id_cache
     from .shared_member_cache import invalidate_shared_member_cache

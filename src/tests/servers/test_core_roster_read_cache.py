@@ -11,8 +11,9 @@ Four contracts are pinned here:
 
 1. PARITY + QUERY REDUCTION -- a warm read is byte-for-byte identical to a
    cold one and does not re-issue the two heavy roster queries (3 DB calls
-   cold -> 1 per warm read; the retained call is the deliberately-uncached
-   authorization gate, which is intentionally never cached away).
+   cold -> 0 warm). The authorization gate still runs on every call before any
+   cache tier; its raw membership probe is coalesced by the bounded, epoch-keyed
+   _is_member L0 (evicted on every membership/RBAC mutation).
 2. NO CROSS-USER LEAK -- the key is partitioned by the requesting credential;
    a poisoned entry for one viewer is never served to another.
 3. AUTHZ BEFORE CACHE -- a non-member is rejected on every call *before* any
@@ -43,6 +44,9 @@ from src.core.servers.manager.member_ops import (
     MemberOpsMixin,
     _roster_cache_key,
     _ROSTER_CACHE_PREFIX,
+)
+from src.core.servers.manager.member_presence_cache import (
+    invalidate_member_presence_cache,
 )
 
 SERVER_ID = 5
@@ -128,8 +132,10 @@ def cached_env(monkeypatch):
     """Run the real @cached loader against the in-memory tier only."""
     monkeypatch.setattr(cache_decorators, "get_client", lambda: None)
     monkeypatch.setattr(cache_operations, "get_client", lambda: None)
+    invalidate_member_presence_cache()
     mem_cache_clear_pattern(f"{_ROSTER_CACHE_PREFIX}:*")
     yield
+    invalidate_member_presence_cache()
     mem_cache_clear_pattern(f"{_ROSTER_CACHE_PREFIX}:*")
 
 
@@ -155,11 +161,14 @@ def test_warm_read_matches_cold_and_eliminates_roster_queries(cached_env):
     assert [m.roles for m in warm] == [m.roles for m in cold]
     assert [m.nickname for m in warm] == [m.nickname for m in cold]
 
-    # Query reduction: 3 DB calls on the cold read, 1 per warm read. The two
-    # eliminated calls are the expensive SELECT * roster + role lookups.
+    # Query reduction: the two heavy SELECT * roster + role lookups are served
+    # from the roster cache on the warm read. The authorization gate still runs
+    # on every call before any cache tier, but its raw SELECT 1 membership probe
+    # is now coalesced by the bounded, epoch-keyed _is_member L0, so the warm
+    # read issues no DB query at all.
     assert len(db.roster_queries) == 2  # 2 -> +0
-    assert len(db.authz_queries) == 2  # gate still runs on every call: 1 -> +1
-    assert len(db.queries) == 4  # 3 cold + 1 authz-only warm
+    assert len(db.authz_queries) == 1  # gate verdict coalesced by the _is_member L0
+    assert len(db.queries) == 3  # 3 cold + 0 warm
 
 
 def test_no_cross_user_leak(cached_env):

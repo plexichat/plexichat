@@ -54,11 +54,23 @@ class MemberOpsMixin(ServerProtocol):
     """Mixin for member operations."""
 
     def _is_member(self, server_id: SnowflakeID, user_id: SnowflakeID) -> bool:
+        from .member_presence_cache import (
+            _MISS as _PRESENCE_MISS,
+            get_cached_is_member,
+            prime_is_member,
+        )
+
+        cached = get_cached_is_member(self._db, server_id, user_id)
+        if cached is not _PRESENCE_MISS:
+            return cached
+
         row = self._db.fetch_one(
             "SELECT 1 FROM srv_members WHERE server_id = ? AND user_id = ?",
             (server_id, user_id),
         )
-        return row is not None
+        verdict = row is not None
+        prime_is_member(self._db, server_id, user_id, verdict)
+        return verdict
 
     def get_members(
         self,
