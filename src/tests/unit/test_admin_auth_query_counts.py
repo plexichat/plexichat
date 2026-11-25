@@ -101,6 +101,11 @@ def test_begin_otp_setup_reads_admin_row_once():
     with (
         patch("src.utils.encryption.verify_password", return_value=True),
         patch("src.utils.encryption.encrypt_data", return_value="encrypted"),
+        # This test counts admin row reads, not password-guess budgeting.
+        patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        ),
         patch(
             "src.core.admin.auth.otp_setup_mixin._create_otp_challenge",
             return_value="challenge",

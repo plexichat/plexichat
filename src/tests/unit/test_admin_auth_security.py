@@ -56,6 +56,11 @@ class TestAdminAuthSecurity:
 
         mocker.patch("src.utils.encryption.verify_password", return_value=True)
         mocker.patch("src.core.admin.auth.otp_setup_mixin.pyotp", fake_pyotp)
+        # This test covers state reset, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
 
         result = admin_auth.begin_otp_setup(mock_db, 1, "CurrentPass123!")
 

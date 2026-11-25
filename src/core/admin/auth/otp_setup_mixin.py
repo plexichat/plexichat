@@ -10,7 +10,11 @@ from typing import Any, List, Tuple
 import pyotp
 
 from .dataclasses import AdminLoginResult
-from .helpers import _create_otp_challenge, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _create_otp_challenge,
+    _verify_admin_password,
+)
 from .otp_mixin import _check_admin_otp_budget, _is_canonical_totp_code
 from src.core.security.secrets import constant_time_compare
 
@@ -22,6 +26,24 @@ class OTPSetupMixin:
 
     def begin_otp_setup(self, admin_id: int, current_password: str) -> AdminLoginResult:
         """Start a new admin OTP setup flow after password verification."""
+        # Admin sessions bypass the shared per-route limiter by default, so the
+        # password re-check on this endpoint was the only unbounded online
+        # password guess left: a caller holding a stolen session could churn
+        # TOTP secrets and brute-force the credential forever. Charge the same
+        # account-scoped budget the login path uses (fail-closed namespace), so
+        # switching endpoints cannot double the guess allowance. Return the
+        # same error as a wrong password and burn the same Argon2 work, so the
+        # throttle state is not observable to the caller.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return AdminLoginResult(
+                success=False,
+                error="Incorrect current password",
+                rate_limited=True,
+            )
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
