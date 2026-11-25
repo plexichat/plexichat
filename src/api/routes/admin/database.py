@@ -11,6 +11,9 @@ from .utils import (
     require_destructive_confirmation,
     validate_migration_version,
 )
+# Shared admin audit sink. The helper defers its core imports until call time,
+# so importing it here cannot reintroduce the admin-router import cycle.
+from ._audit import log_admin_mutation
 from src.api.schemas.common import ErrorResponse
 import src.api as api
 import utils.logger as logger
@@ -132,7 +135,7 @@ async def apply_all_migrations(
         confirmation: Exact phrase required for a real (non-dry-run) apply
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.migrations.execute")
+    admin_id = require_admin_permission(request, "admin.migrations.execute")
     # Elevated scope + explicit confirmation on top of the approval gate.
     require_admin_permission(request, "maintenance")
     require_approved_request("migrations.apply_all")
@@ -151,6 +154,14 @@ async def apply_all_migrations(
         # files; keep it off the event loop so concurrent admin requests do
         # not queue behind it.
         result = await run_in_threadpool(manager.apply_all_pending, dry_run=dry_run)
+        log_admin_mutation(
+            request,
+            admin_id,
+            "config.db.migrations.apply_all",
+            "database",
+            None,
+            {"dry_run": dry_run, "scope": "all_pending"},
+        )
         return result
     except Exception as e:
         logger.error(f"Apply migrations error: {e}", exc_info=True)
@@ -183,7 +194,7 @@ async def apply_migration(
         confirmation: Exact phrase required for a real (non-dry-run) apply
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.migrations.execute")
+    admin_id = require_admin_permission(request, "admin.migrations.execute")
     # Elevated scope + explicit confirmation on top of the approval gate.
     require_admin_permission(request, "maintenance")
     require_approved_request("migrations.run")
@@ -201,6 +212,14 @@ async def apply_migration(
         manager = MigrationManager(db)
         result = await run_in_threadpool(
             manager.apply_migration, version, dry_run=dry_run
+        )
+        log_admin_mutation(
+            request,
+            admin_id,
+            "config.db.migrations.apply",
+            "migration",
+            int(version),
+            {"version": version, "dry_run": dry_run},
         )
         return result
     except Exception as e:
@@ -230,7 +249,7 @@ async def rollback_migration(
         confirmation: Exact phrase required to authorize the rollback
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.migrations.execute")
+    admin_id = require_admin_permission(request, "admin.migrations.execute")
     # Elevated scope + explicit confirmation on top of the approval gate.
     require_admin_permission(request, "maintenance")
     require_approved_request("migrations.rollback")
@@ -245,6 +264,14 @@ async def rollback_migration(
     try:
         manager = MigrationManager(db)
         result = await run_in_threadpool(manager.rollback_migration, version)
+        log_admin_mutation(
+            request,
+            admin_id,
+            "config.db.migrations.rollback",
+            "migration",
+            int(version),
+            {"version": version},
+        )
         return result
     except Exception as e:
         logger.error(f"Rollback migration {version} error: {e}", exc_info=True)
