@@ -42,6 +42,10 @@ def log_admin_mutation(
     except Exception:  # pragma: no cover - defensive, file logging still works
         db = None
 
+    # A request without a resolved client (unit tests, internal calls)
+    # must not break the audit write itself.
+    client = getattr(request, "client", None)
+    ip_address = getattr(client, "host", None) or "unknown"
     return log_admin_action(
         db,
         admin_id,
@@ -49,7 +53,7 @@ def log_admin_mutation(
         target_type,
         target_id,
         details,
-        request.client.host if request.client else "unknown",
+        ip_address,
     )
 
 

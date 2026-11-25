@@ -150,11 +150,10 @@ async def apply_all_migrations(
         )
     try:
         manager = MigrationManager(db)
-        # Migration discovery/execution is synchronous and may touch many
-        # files; keep it off the event loop so concurrent admin requests do
-        # not queue behind it.
-        result = await run_in_threadpool(manager.apply_all_pending, dry_run=dry_run)
-        log_admin_mutation(
+        # Fail closed: log_admin_action swallows its own DB/file errors and
+        # reports them via its return value. A falsy result means no audit row
+        # exists, so a privileged migration must not be attempted at all.
+        audited = log_admin_mutation(
             request,
             admin_id,
             "config.db.migrations.apply_all",
@@ -162,7 +161,23 @@ async def apply_all_migrations(
             None,
             {"dry_run": dry_run, "scope": "all_pending"},
         )
+        if not audited:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Audit log write failed; migration refused",
+                    }
+                },
+            )
+        # Migration discovery/execution is synchronous and may touch many
+        # files; keep it off the event loop so concurrent admin requests do
+        # not queue behind it.
+        result = await run_in_threadpool(manager.apply_all_pending, dry_run=dry_run)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Apply migrations error: {e}", exc_info=True)
         raise HTTPException(
@@ -210,10 +225,8 @@ async def apply_migration(
         )
     try:
         manager = MigrationManager(db)
-        result = await run_in_threadpool(
-            manager.apply_migration, version, dry_run=dry_run
-        )
-        log_admin_mutation(
+        # Fail closed: no audit row means the migration must not run.
+        audited = log_admin_mutation(
             request,
             admin_id,
             "config.db.migrations.apply",
@@ -221,7 +234,22 @@ async def apply_migration(
             int(version),
             {"version": version, "dry_run": dry_run},
         )
+        if not audited:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Audit log write failed; migration refused",
+                    }
+                },
+            )
+        result = await run_in_threadpool(
+            manager.apply_migration, version, dry_run=dry_run
+        )
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Apply migration {version} error: {e}", exc_info=True)
         raise HTTPException(
@@ -263,8 +291,8 @@ async def rollback_migration(
         )
     try:
         manager = MigrationManager(db)
-        result = await run_in_threadpool(manager.rollback_migration, version)
-        log_admin_mutation(
+        # Fail closed: no audit row means the rollback must not run.
+        audited = log_admin_mutation(
             request,
             admin_id,
             "config.db.migrations.rollback",
@@ -272,7 +300,20 @@ async def rollback_migration(
             int(version),
             {"version": version},
         )
+        if not audited:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Audit log write failed; migration refused",
+                    }
+                },
+            )
+        result = await run_in_threadpool(manager.rollback_migration, version)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Rollback migration {version} error: {e}", exc_info=True)
         raise HTTPException(

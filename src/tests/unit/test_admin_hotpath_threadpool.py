@@ -27,6 +27,9 @@ def _patch_gates(monkeypatch, module):
         module, "require_destructive_confirmation", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(module, "validate_migration_version", lambda version: version)
+    # These tests pin threadpool dispatch, not audit: stub the sink so a
+    # dummy DB cannot make the fail-closed gate refuse the mutation.
+    monkeypatch.setattr(module, "log_admin_mutation", lambda *a, **k: True)
 
 
 def _capture_threadpool(monkeypatch, module, result):

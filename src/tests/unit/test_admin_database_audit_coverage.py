@@ -13,9 +13,16 @@ shared helper is exercised too, so a route cannot satisfy the structural check
 by calling a no-op.
 """
 
+import asyncio
 import inspect
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+from fastapi import HTTPException, Request
 
 from src.api.routes.admin import _audit
+from src.api.routes.admin import database as database_routes
 from src.api.routes.admin.database import router as database_router
 
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -145,3 +152,81 @@ def test_database_audit_helper_forwards_actor_target_and_caller_ip(monkeypatch):
     assert seen["target_id"] == 7
     assert seen["details"] == {"version": "007", "dry_run": False}
     assert seen["ip"] == "198.51.100.7"
+
+
+# --- Fail-closed regression -------------------------------------------------
+# ``log_admin_action`` swallows its own write errors and returns False. A
+# route that ignores that result leaves a privileged migration with no audit
+# row. These tests pin write-refusal on a falsy audit result for EVERY database
+# write route, with a happy-path control so they cannot pass vacuously.
+
+
+def _gate(monkeypatch, audited):
+    monkeypatch.setattr(database_routes, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        database_routes, "require_admin_permission", lambda request, perm: 1
+    )
+    monkeypatch.setattr(database_routes, "require_approved_request", lambda action: None)
+    monkeypatch.setattr(
+        database_routes,
+        "require_destructive_confirmation",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(database_routes, "validate_migration_version", lambda v: v)
+    monkeypatch.setattr(database_routes.api, "get_db", lambda: object())
+    calls = {"audit": [], "work": []}
+
+    def _audit_sink(*args, **kwargs):
+        calls["audit"].append((args, kwargs))
+        return audited
+
+    monkeypatch.setattr(database_routes, "log_admin_mutation", _audit_sink)
+
+    async def _work(func, *args, **kwargs):
+        calls["work"].append((func, args, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(database_routes, "run_in_threadpool", _work)
+    monkeypatch.setattr(
+        database_routes,
+        "MigrationManager",
+        lambda db: SimpleNamespace(
+            apply_all_pending=lambda dry_run: None,
+            apply_migration=lambda version, dry_run: None,
+            rollback_migration=lambda version: None,
+        ),
+    )
+    return calls
+
+
+_WRITE_ROUTES = {
+    "apply_all_migrations": lambda: database_routes.apply_all_migrations(
+        cast(Request, SimpleNamespace()), dry_run=False
+    ),
+    "apply_migration": lambda: database_routes.apply_migration(
+        cast(Request, SimpleNamespace()), "001", dry_run=False
+    ),
+    "rollback_migration": lambda: database_routes.rollback_migration(
+        cast(Request, SimpleNamespace()), "001"
+    ),
+}
+assert set(_WRITE_ROUTES) == EXPECTED_ENDPOINTS, "route inventory drifted"
+
+
+@pytest.mark.parametrize("name", sorted(_WRITE_ROUTES))
+def test_database_mutation_refuses_when_audit_write_fails(monkeypatch, name):
+    calls = _gate(monkeypatch, audited=False)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(_WRITE_ROUTES[name]())
+    assert exc.value.status_code == 500
+    assert "Audit" in str(exc.value.detail)
+    assert calls["audit"], "the audit sink must be attempted before refusing"
+    assert not calls["work"], "migration must not run when the audit row failed"
+
+
+@pytest.mark.parametrize("name", sorted(_WRITE_ROUTES))
+def test_database_mutation_proceeds_when_audit_write_succeeds(monkeypatch, name):
+    calls = _gate(monkeypatch, audited=True)
+    assert asyncio.run(_WRITE_ROUTES[name]()) == {"ok": True}
+    assert len(calls["audit"]) == 1
+    assert len(calls["work"]) == 1
