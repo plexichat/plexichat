@@ -44,6 +44,42 @@ def _stored_hash_is_argon2(password_hash: Any) -> bool:
     return inner.startswith("$argon2")
 
 
+# Denial paths must burn the same Argon2 work as a real password guess. Without
+# this ballast, a missing admin or a budget-denied account returns in a fraction
+# of the time of the wrong-password path, giving an unauthenticated caller a
+# username/budget enumeration oracle. Mirrors the user-login dummy-hash path in
+# ``src/core/auth/managers/base.py``.
+_DUMMY_ADMIN_PASSWORD_HASH: str | None = None
+
+
+def _dummy_admin_password_hash() -> str:
+    """Return a lazily built, non-matching Argon2 hash for timing ballast."""
+    global _DUMMY_ADMIN_PASSWORD_HASH
+    if _DUMMY_ADMIN_PASSWORD_HASH is None:
+        import src.utils.encryption as encryption
+
+        _DUMMY_ADMIN_PASSWORD_HASH = encryption.hash_password(
+            "plexichat-admin-timing-equalizer-dummy-false-password-9f2c7e"
+        )
+    return _DUMMY_ADMIN_PASSWORD_HASH
+
+
+def _burn_dummy_admin_password_verify(password: str) -> None:
+    """Do one Argon2 verification on a denial path to equalize timing."""
+    import utils.logger as logger
+
+    try:
+        dummy_hash = _dummy_admin_password_hash()
+        import src.utils.encryption as encryption
+
+        encryption.verify_password(password, dummy_hash)
+    except Exception as exc:
+        # Ballast is best-effort: a broken/unconfigured pepper store must not
+        # turn a denial into a 500. The real-credential path fails closed in
+        # the same configuration, so there is no extra timing leak here.
+        logger.debug(f"admin login timing ballast skipped: {exc}")
+
+
 class AuthenticationMixin(SessionMixin, PasswordMixin):
     _db: Any
 
@@ -115,6 +151,9 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             (username,),
         )
         if not row:
+            # Equalize timing with the known-user wrong-password path: an
+            # unknown username must not be distinguishable by response latency.
+            _burn_dummy_admin_password_verify(password)
             return AdminLoginResult(success=False, error="Invalid credentials")
 
         if isinstance(row, dict):
@@ -152,6 +191,9 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         # and denies on limiter faults. Same message as the IP throttle so the
         # two denial reasons are indistinguishable to a caller.
         if not _check_admin_password_budget(admin_id):
+            # Budget denial must cost the same Argon2 work as a guess that
+            # reaches the real hash, so the throttle state cannot be probed.
+            _burn_dummy_admin_password_verify(password)
             return AdminLoginResult(
                 success=False,
                 error="Too many login attempts. Try again later.",

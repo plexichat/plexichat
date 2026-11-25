@@ -557,6 +557,18 @@ class LoginMixin(AuthManagerProtocol):
         if should_lock:
             lock_duration_min = security_config.get("lockout_duration_minutes", 15)
             lock_until = self._get_timestamp() + (lock_duration_min * 60 * 1000)
+            # An elapsed cooldown leaves ``account_locked`` set to 1 until a
+            # successful password/2FA verification or an operator unlock clears
+            # it. The conditional lock UPDATE below is gated on
+            # ``account_locked = 0``, so without this reset a continuing
+            # distributed failure campaign never re-locks after the first
+            # cooldown: every later guess is effectively unthrottled. Clear the
+            # stale flag only once the stored deadline has actually passed.
+            self._db.execute(
+                "UPDATE auth_users SET account_locked = 0 "
+                "WHERE id = ? AND account_locked = 1 AND locked_until <= ?",
+                (user_id, now),
+            )
             # Atomic lock transition: the conditional update guarantees only
             # one request flips the lock and sends the alert, even under
             # concurrency.
