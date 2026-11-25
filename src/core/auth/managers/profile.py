@@ -143,74 +143,14 @@ class ProfileMixin(AuthManagerProtocol):
                 )
                 params.extend([email_index, email_encrypted, 0])
 
-                # Recovery-token replay fix: an email token row carries only a
-                # user id, not the address it was minted for. Without this, a
-                # token mailed to an address the user used to control can be
-                # replayed after the switch. For verification that would flip
-                # ``email_verified`` on for the NEW (unconfirmed) address; for
-                # password reset it is worse — an attacker who captured a link
-                # from the old inbox keeps a working account-takeover credential
-                # even after the victim moved to a new address to reclaim the
-                # account. Consume EVERY outstanding address-delivered token at
-                # the instant the address changes so only freshly issued links
-                # (sent to the new address) remain usable. That a token has no
-                # address column is exactly why it must be retired here, not a
-                # reason to leave it live.
-                self._db.execute(
-                    "UPDATE auth_email_tokens SET used = 1 "
-                    "WHERE user_id = ? AND token_type IN ('verify_email', 'reset_password') "
-                    "AND used = 0",
-                    (user_id,),
-                )
-                # A retired reset token must not keep answering from a warm
-                # verification cache. Fail closed: the address change is a
-                # credential transition, so drop cached verdicts at once.
-                invalidate_pattern("token_verify:*")
-
-                # An address change is a credential transition: the email is
-                # the account's recovery identifier and the destination for
-                # password-reset links. Every session created while the old
-                # address was on file must die with it, otherwise a stale or
-                # hijacked session keeps full authenticated access after the
-                # account has moved to a new address. Mirror the password
-                # change/reset revocation so the switch actually re-secures
-                # the account.
-                self._db.execute(
-                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
-                    (user_id,),
-                )
-                # A device marked trusted skips the 2FA challenge at login with
-                # only the password, i.e. it is a persistent second-factor
-                # bypass. The address change above retired every session but
-                # that is not enough: a stale trusted device (lost, stolen, or
-                # in an attacker's hands) would keep skipping 2FA with the
-                # account's new recovery identifier. Mirror password change /
-                # reset and 2FA enable: retire remembered devices as part of
-                # the same credential transition.
-                # Defined by PasswordMixin, which AuthManager composes with this
-                # mixin; the attribute lookup keeps that composition explicit.
-                getattr(self, "_invalidate_trusted_devices")(user_id)
-                # OAuth identities are linked to a local account by matching
-                # the asserted provider email (see OAuthMixin.oauth_login and
-                # the Microsoft UPN check in the OAuth callback, which calls
-                # out that this is a takeover primitive). A link planted while
-                # the old address was on file is therefore a durable login
-                # credential for whoever controlled that inbox -- exactly the
-                # access this address change is supposed to evict. Retire every
-                # external identity link in the same transition: the table has
-                # no revoked flag, so remove the rows outright and require an
-                # explicit re-link from an authenticated session under the new
-                # address. Fail closed -- a stale link must never outlive the
-                # recovery address that authorised its creation.
-                self._db.execute(
-                    "DELETE FROM auth_external_accounts WHERE user_id = ?",
-                    (user_id,),
-                )
-                # No OAuth-link verdict is cached, but the cached user view
-                # carries ``email_verified`` (the gate every login path,
-                # including OAuth, checks). That view is dropped by the
-                # ``user_data``/``token_verify`` invalidations below, so a warm
-                # cache cannot resurrect the pre-transition identity either.
+                # Credential-transition side effects (token retirement, session
+                # revocation, trusted-device invalidation, OAuth-link deletion)
+                # are deliberately deferred until AFTER the authoritative
+                # uniqueness-enforcing UPDATE below. They used to run here,
+                # autocommitted one by one; a losing caller whose UPDATE hit a
+                # UNIQUE collision got its 409 but had already destroyed every
+                # session/OAuth link and retired every token. They now share
+                # the UPDATE's transaction, so a collision rolls them back.
         if permissions is not None:
             from ..permissions import PERMISSIONS, BOT_RESTRICTED_PERMISSIONS
 
@@ -271,28 +211,79 @@ class ProfileMixin(AuthManagerProtocol):
             updates.append("updated_at = ?")
             params.append(self._get_timestamp())
             params.append(user_id)
+            # The authoritative uniqueness write and every credential-transition
+            # side effect share ONE transaction. A UNIQUE collision must leave
+            # sessions, tokens, trusted devices and OAuth links untouched: a
+            # losing caller gets its 409 but keeps its credentials.
+            self._db.begin_transaction()
             try:
-                self._db.execute(
-                    f"UPDATE auth_users SET {', '.join(updates)} WHERE id = ?",
-                    tuple(params),
-                )
-            except Exception as e:
-                # The format/blacklist checks above are advisory: two concurrent
-                # profile edits can both pass them. ``username`` and the blind
-                # ``email_index`` are UNIQUE, so the loser's UPDATE raises a raw
-                # IntegrityError (HTTP 500). Translate a UNIQUE violation to the
-                # same UserExistsError register() surfaces so the profile route's
-                # existing 409 handler is reached; every other DB error propagates.
-                self._db.rollback()
-                msg = str(e).lower()
-                if any(
-                    marker in msg for marker in ("unique", "duplicate key", "23505")
-                ):
-                    raise UserExistsError(
-                        "Username or email already in use",
-                        "username" if username else "email",
-                    ) from e
+                try:
+                    self._db.execute(
+                        f"UPDATE auth_users SET {', '.join(updates)} WHERE id = ?",
+                        tuple(params),
+                    )
+                except Exception as e:
+                    # The format/blacklist checks above are advisory: two concurrent
+                    # profile edits can both pass them. ``username`` and the blind
+                    # ``email_index`` are UNIQUE, so the loser's UPDATE raises a raw
+                    # IntegrityError (HTTP 500). Translate a UNIQUE violation to the
+                    # same UserExistsError register() surfaces so the profile route's
+                    # existing 409 handler is reached; every other DB error propagates.
+                    msg = str(e).lower()
+                    if any(
+                        marker in msg for marker in ("unique", "duplicate key", "23505")
+                    ):
+                        raise UserExistsError(
+                            "Username or email already in use",
+                            "username" if username else "email",
+                        ) from e
+                    raise
+
+                if email_changed:
+                    # Recovery-token replay fix: an email token row carries only
+                    # a user id, not the address it was minted for. A token
+                    # mailed to an address the user used to control must not
+                    # survive the switch — for verification it would flip
+                    # ``email_verified`` on for the NEW (unconfirmed) address;
+                    # for password reset it is an account-takeover credential.
+                    self._db.execute(
+                        "UPDATE auth_email_tokens SET used = 1 "
+                        "WHERE user_id = ? AND token_type IN ('verify_email', 'reset_password') "
+                        "AND used = 0",
+                        (user_id,),
+                    )
+                    # An address change is a credential transition: every
+                    # session created while the old address was on file dies
+                    # with it, or a hijacked session keeps full access after
+                    # the account moved to a new recovery identifier.
+                    self._db.execute(
+                        "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
+                        (user_id,),
+                    )
+                    # A trusted device skips the 2FA challenge with only the
+                    # password -- a persistent second-factor bypass that must
+                    # not outlive the old recovery address.
+                    getattr(self, "_invalidate_trusted_devices")(user_id)
+                    # OAuth identities are matched by the provider email, so a
+                    # link planted under the old address is a durable login
+                    # credential for whoever controlled that inbox. The table
+                    # has no revoked flag: remove the rows and require an
+                    # explicit re-link from a session under the new address.
+                    self._db.execute(
+                        "DELETE FROM auth_external_accounts WHERE user_id = ?",
+                        (user_id,),
+                    )
+
+                self._db.commit()
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.rollback()
                 raise
+
+            # No OAuth-link verdict is cached, but the cached user view carries
+            # ``email_verified`` (the gate every login path checks); the
+            # invalidations below drop it so a warm cache cannot resurrect the
+            # pre-transition identity.
             invalidate_pattern("token_verify:*")
             invalidate_pattern("user_data:*")
             # The username lookup caches a full ``User`` (permissions

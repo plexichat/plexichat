@@ -289,24 +289,78 @@ class RegistrationMixin(AuthManagerProtocol):
         # clock is already dead. ``>=`` would redeem it at that boundary,
         # matching neither the fail-closed expiry check nor the ``>`` predicate
         # used by password reset and invite redemption.
-        cursor = self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE id = ? AND used = 0 AND token_type = 'verify_email' "
-            "AND expires_at > ?",
-            (rec_id, consume_now),
+        #
+        # M3b: consuming the token and flipping ``email_verified`` used to be
+        # two autocommitted statements (SQLite runs with isolation_level=None,
+        # so execute() commits each one). An ``update_user(email=B)`` landing
+        # between them retired the token and set email_verified=0, then the
+        # second write marked the NEW address verified with a token minted for
+        # the OLD one. Do both writes in ONE transaction, and read the address
+        # blind index inside it so the verification write is guarded by the
+        # address the token was minted for: any address change that lands
+        # before the guarded UPDATE changes email_index and makes it match no
+        # row (rowcount 0), which fails closed.
+        # Read the address binding BEFORE opening the transaction. SQLite's
+        # deferred BEGIN promotes a reader to a writer at the first write; if
+        # another caller committed between our read and that write the promotion
+        # fails with SQLITE_BUSY_SNAPSHOT and the busy timeout cannot help.
+        # Reading outside the transaction keeps the consume below the first
+        # write, so concurrent verifies serialize normally. A concurrent address
+        # change between this read and the guarded UPDATE still fails closed
+        # (rowcount 0), which is the desired outcome.
+        row = self._db.fetch_one(
+            "SELECT email_index FROM auth_users WHERE id = ?", (user_id,)
         )
-        try:
-            rowcount = getattr(cursor, "rowcount", 0)
-        finally:
-            try:
-                cursor.close()
-            except Exception as exc:
-                logger.debug(f"registration cursor close failed: {exc}")
-        if rowcount != 1:
+        if not row or not row.get("email_index"):
             return False
-        self._db.execute(
-            "UPDATE auth_users SET email_verified = 1 WHERE id = ?", (user_id,)
-        )
+        email_index = row["email_index"]
+
+        self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE id = ? AND used = 0 AND token_type = 'verify_email' "
+                "AND expires_at > ?",
+                (rec_id, consume_now),
+            )
+            try:
+                rowcount = getattr(cursor, "rowcount", 0)
+            finally:
+                try:
+                    cursor.close()
+                except Exception as exc:
+                    logger.debug(f"registration cursor close failed: {exc}")
+            if rowcount != 1:
+                self._db.rollback()
+                return False
+
+            # ``auth_email_tokens`` has no address column (token_hash is just
+            # sha256(secret)), so the blind index read above is the binding:
+            # update_user() retires every outstanding token atomically with an
+            # address change, meaning a still-live token's address is the one
+            # on file. The guard makes the binding explicit and load bearing.
+            verified_cursor = self._db.execute(
+                "UPDATE auth_users SET email_verified = 1 "
+                "WHERE id = ? AND email_index = ?",
+                (user_id, email_index),
+            )
+            try:
+                verified_rowcount = getattr(verified_cursor, "rowcount", 0)
+            finally:
+                try:
+                    verified_cursor.close()
+                except Exception as exc:
+                    logger.debug(f"registration cursor close failed: {exc}")
+            if verified_rowcount != 1:
+                self._db.rollback()
+                return False
+
+            self._db.commit()
+        except Exception:
+            if self._db.in_transaction:
+                self._db.rollback()
+            raise
+
         self._log_audit(AuditEventType.EMAIL_VERIFIED, user_id, True)
         return True
 
