@@ -243,8 +243,9 @@ def register_attachment_route(app: FastAPI) -> None:
     allowed_origins = frozenset(config.cors_origins)
     allow_any_origin = "*" in allowed_origins
 
-    @app.get(
+    @app.api_route(
         "/api/v1/media/attachments/{filename:path}",
+        methods=["GET", "HEAD"],
         summary="Serve attachment",
         tags=["Media"],
         responses={
@@ -654,6 +655,23 @@ def register_attachment_route(app: FastAPI) -> None:
 
                 if is_partial:
                     headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+                if request.method == "HEAD":
+                    # HEAD carries exactly the same metadata as GET (status,
+                    # Content-Length, Content-Range, Accept-Ranges, ETag), but
+                    # must not build or iterate the body stream: no threadpool
+                    # work and no body bytes are produced. Every auth, access
+                    # and scan gate above has already run. iter_bounded_chunks
+                    # owns cleanup on the GET path, so close the handle here.
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    return Response(
+                        status_code=status_code,
+                        headers=headers,
+                        media_type=ct,
+                    )
 
                 # One bounded synchronous iterator drives the whole body:
                 # chunk sizing, range skipping and zero-copy slicing all run
