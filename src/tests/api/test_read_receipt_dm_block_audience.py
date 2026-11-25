@@ -25,6 +25,24 @@ from src.api.routes.messages.read_receipts import (
 from src.core.auth.models import AccountType, TokenInfo
 
 
+class _Servers:
+    """Fail-closed servers-module stub for the ACK route tests.
+
+    Every lookup reports "no backing channel", so the route's view gate
+    evaluates normally and treats the addressed id as a genuine DM. An
+    unresolvable grant still denies; this stub never bypasses the gate.
+    """
+
+    def get_channel(self, cid, user_id):
+        return None
+
+    def channel_exists(self, cid):
+        return False
+
+    def get_channel_by_conversation(self, conversation_id):
+        return None
+
+
 def _token(uid):
     return TokenInfo(
         valid=True,
@@ -93,7 +111,7 @@ async def _drain_tasks():
 def _wire(monkeypatch, rel, messaging, recorder):
     """Install the fake modules the ACK routes and the block helper consult."""
     monkeypatch.setattr(api_module, "get_messaging", lambda: messaging)
-    monkeypatch.setattr(api_module, "get_servers", lambda: None)
+    monkeypatch.setattr(api_module, "get_servers", lambda: _Servers())
     monkeypatch.setattr(api_module, "get_notifications", lambda: None)
     monkeypatch.setattr(api_module, "get_db", lambda: None)
 
