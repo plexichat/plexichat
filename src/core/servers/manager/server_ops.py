@@ -590,8 +590,48 @@ class ServerOpsMixin(ServerProtocol):
                 "Server ownership changed concurrently; refusing to delete"
             )
 
-        if valkey_available():
-            cache_delete(f"server:{server_id}")
+        # A soft-delete leaves srv_members rows intact, but every member's
+        # cached authorization and membership state is now stale: the server
+        # no longer exists. Enumerate the authoritative member ids and run the
+        # same revocation funnel used by kick/ban/leave/reap for each one;
+        # otherwise all members keep warm permission, membership, roster and
+        # server-list verdicts for the cache TTLs. Include the owner explicitly
+        # in case a legacy database lacks their membership row. A malformed row
+        # must not abort the sweep after the delete has already landed.
+        member_ids = {int(user_id)}
+        rows = self._db.fetch_all(
+            "SELECT user_id FROM srv_members WHERE server_id = ?", (server_id,)
+        )
+        for row in rows:
+            try:
+                member_ids.add(int(row["user_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        for member_id in member_ids:
+            self._invalidate_member_caches(server_id, member_id)
+
+        # Server-wide tiers are not keyed to a single member (cached owner
+        # verdicts, role permission sets, roster pages, the channel-view epoch
+        # and the fan-out member lists), so clear them once as well even if the
+        # server happens to have no member rows.
+        self._invalidate_owner_cache(server_id)
+        self._invalidate_server_permission_caches(server_id)
+        # ``srv_permission:`` also carries non-``perms:`` keys (e.g. the
+        # ``{owner}:{server}:`` probe written at creation), so drop the whole
+        # server-scoped namespace, not just the ``perms:`` sub-tier.
+        invalidate_pattern(f"srv_permission:*:{server_id}:*")
+        self._invalidate_roster_caches(server_id)
+        invalidate_member_count_cache()
+        invalidate_pattern("has_perm:*")
+
+        from ..channel_access_cache import get_channel_access_cache
+
+        get_channel_access_cache().bump(int(server_id))
+
+        # cache_delete clears both the Valkey and in-memory tiers (and the
+        # coalescing state), so the server row must not stay warm merely
+        # because the backend is unavailable -- clear it unconditionally.
+        cache_delete(f"server:{server_id}")
 
         self._log_audit(server_id, user_id, AuditLogAction.SERVER_DELETE)
 

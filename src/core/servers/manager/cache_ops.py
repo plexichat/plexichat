@@ -202,6 +202,17 @@ class CacheOpsMixin(ServerProtocol):
         # evicting another user's entry.
         cache_delete(f"user_servers:int:{user_id}")
         invalidate_pattern(f"user_servers:int:{user_id}:*")
+        # The HTTP GET /servers tier (``@cached(prefix="user_servers_api")``
+        # with ``authenticated_cache_key``) keys entries as
+        # ``user_servers_api:current_user:TokenInfo:<uid>``. It is a per-viewer
+        # projection of ``srv_members``, so a kick/ban/leave/reap that only
+        # reaches this core funnel left the removed member replaying a warm
+        # 200 server list -- still containing the server they lost -- for the
+        # whole API TTL. The HTTP kick helper clears the whole namespace, but
+        # core-only callers (automod, admin, bot, reaping) never reach it, so
+        # drop this viewer's entry here. Anchor the glob on the numeric uid so
+        # one member's eviction cannot wipe another viewer's list.
+        invalidate_pattern(f"user_servers_api:*:TokenInfo:{user_id}")
         # The search layer memoizes each target user's *set of server ids*
         # under a separate key (SearchAccessMixin._get_user_servers_map) so it
         # can compute mutual-server counts without one query per hit. That
