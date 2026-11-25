@@ -342,7 +342,6 @@ async def relay_artifact_op(
         "d": stringify_snowflake_ids(d),
     }
 
-    sent = 0
     from src.api.websocket.handlers.artifacts import ArtifactHandler
 
     access_checker = ArtifactHandler()
@@ -352,6 +351,7 @@ async def relay_artifact_op(
     # op). Memoize per user_id so a relay does at most one access check per
     # distinct user, then filters their connections in memory.
     access_cache: dict = {}
+    eligible = []
     for conn in connections:
         uid = getattr(conn, "user_id", None)
         if uid in access_cache:
@@ -373,16 +373,27 @@ async def relay_artifact_op(
                 f"Artifact op rate limited for user {getattr(conn, 'user_id', 'unknown')}, connection {conn.connection_id}"
             )
             continue
+        eligible.append(conn)
+
+    # PERF: each send is independently bounded by the 5s wait_for. Issuing
+    # them serially made one slow/hung recipient stall the whole fan-out for
+    # up to 5s *per connection* (O(N * 5s)). Start every eligible send at once
+    # so the bound is a single timeout window (O(5s)); a failed send is still
+    # isolated to itself and cannot stop the other recipients.
+    async def _send(conn) -> bool:
         try:
             result = await asyncio.wait_for(
                 dispatcher._send_to_connection(conn, payload),
                 timeout=5,
             )
-            if result is True:
-                sent += 1
+            return result is True
         except Exception as send_error:
             # One unreachable member must not stop the fan-out.
             logger.debug(f"artifact broadcast to member failed: {send_error}")
+            return False
+
+    results = await asyncio.gather(*(_send(conn) for conn in eligible))
+    sent = sum(results)
 
     logger.debug(
         f"Relayed ARTIFACT_OP for artifact {artifact_id} from {actor_id} "

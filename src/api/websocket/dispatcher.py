@@ -43,6 +43,12 @@ def _serving_loop() -> Optional[asyncio.AbstractEventLoop]:
 #: event data; a present scope is authoritative and must NOT be re-inferred.
 _SCOPE_UNSET = object()
 
+#: Sentinel for ``_build_dispatch_payload(authz_scope=...)``: distinguishes a
+#: caller that did not supply a scope (single-target callers, which still
+#: derive it from the event) from a caller that supplied ``None`` (a genuinely
+#: scope-less event whose scope was already derived once for the whole fan-out).
+_AUTHZ_SCOPE_UNSET = object()
+
 #: Sentinel distinguishing an absent replay-scope marker from a present-but-
 #: malformed one (both fail closed, but only the latter is logged as tampering).
 _MISSING = object()
@@ -460,7 +466,9 @@ class GatewayDispatcher:
 
             if data_key is None:
                 data_key = freeze_payload(event.data)
-            payload = self._build_dispatch_payload(connection, event, data_key=data_key)
+            payload = self._build_dispatch_payload(
+                connection, event, data_key=data_key, authz_scope=live_scope
+            )
             tasks.append(self._send_to_connection(connection, payload))
 
         if tasks:
@@ -1016,11 +1024,17 @@ class GatewayDispatcher:
         event: Event,
         *,
         data_key: Optional[Any] = None,
+        authz_scope: Any = _AUTHZ_SCOPE_UNSET,
     ) -> Dict[str, Any]:
         """Build a DISPATCH payload from an event.
 
         ``data_key`` is the fan-out's pre-frozen structural key. Single-target
         callers leave it unset and the cache computes it as before.
+
+        ``authz_scope`` is the authoritative scope already derived once for a
+        fan-out. Passing it lets the replay marker be stamped without
+        re-deriving the scope for every recipient. Single-target callers leave
+        it unset and the scope is derived from the event as before.
         """
         seq = connection.increment_sequence()
         payload = {
@@ -1049,7 +1063,11 @@ class GatewayDispatcher:
             self._session_manager.record_event(
                 connection.session_id,
                 payload,
-                authz_scope=_event_replay_scope(event),
+                authz_scope=(
+                    _event_replay_scope(event)
+                    if authz_scope is _AUTHZ_SCOPE_UNSET
+                    else authz_scope
+                ),
             )
 
         return payload

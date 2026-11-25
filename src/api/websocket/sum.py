@@ -306,9 +306,9 @@ async def relay_sum_op(
         ),
     }
 
-    sent = 0
     # Cache authorization results for this relay burst
     _auth_cache: Dict[int, bool] = {}
+    eligible = []
     for conn in connections:
         if not conn.user_id:
             continue
@@ -325,15 +325,25 @@ async def relay_sum_op(
             hasattr(conn, "is_selftest") and conn.is_selftest
         ) and not conn.check_rate_limit(dispatcher._rate_limit_per_minute):
             continue
+        eligible.append(conn)
+
+    # PERF: start all eligible sends concurrently instead of awaiting each
+    # 5s-bound send in turn (O(N * 5s) for a slow recipient). Each send keeps
+    # its own timeout and exception isolation; a single failure does not stop
+    # the rest of the fan-out.
+    async def _send(conn) -> bool:
         try:
             result = await asyncio.wait_for(
                 dispatcher._send_to_connection(conn, payload),
                 timeout=5,
             )
-            if result is True:
-                sent += 1
+            return result is True
         except Exception as send_error:
             logger.debug(f"sum broadcast to member failed: {send_error}")
+            return False
+
+    results = await asyncio.gather(*(_send(conn) for conn in eligible))
+    sent = sum(results)
 
     logger.debug(
         f"Relayed SUM_OP for workbook {workbook_id} from {actor_id} "
