@@ -2,6 +2,7 @@
 
 import src.api as api
 from fastapi import Depends, HTTPException, status
+from starlette.concurrency import run_in_threadpool
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
 from src.api.schemas.common import ErrorResponse
@@ -91,7 +92,10 @@ async def upload_file(
         media = api.get_media()
         if media is None:
             raise HTTPException(status_code=503, detail="Media storage is unavailable")
-        upload = media.upload_file(
+        # Media upload performs blocking filesystem/database I/O; keep it
+        # off the event loop like the other upload routes do.
+        upload = await run_in_threadpool(
+            media.upload_file,
             current_user.user_id,
             data,
             body.filename,
