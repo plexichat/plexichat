@@ -31,6 +31,7 @@ from .utils import (
     check_host_restriction,
     require_admin_permission,
 )
+from ._audit import log_admin_mutation
 import utils.logger as logger
 
 router = APIRouter()
@@ -133,6 +134,18 @@ async def block_ip(request: Request, body: IPBlockRequest):
     from src.core import auth
 
     auth.block_ip(body.ip_address, body.reason, admin_id, body.duration_hours)
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.ip.block",
+        "ip_address",
+        None,
+        {
+            "ip_address": body.ip_address,
+            "reason": body.reason,
+            "duration_hours": body.duration_hours,
+        },
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -210,6 +223,14 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
             status_code=status_code,
             detail={"error": {"code": status_code, "message": str(exc)}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.create",
+        "access_token",
+        int(token.id),
+        {"name": body.name, "scope_mode": body.scope_mode},
+    )
     return AccessTokenCreateResponse(
         token=token.token or "",
         access_token=_serialize_access_token(token),
@@ -311,6 +332,14 @@ async def update_access_token(
             status_code=404,
             detail={"error": {"code": 404, "message": "Access token not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.update",
+        "access_token",
+        int(token_id),
+        {"changed_fields": [k for k, v in body.model_dump().items() if v is not None]},
+    )
     return _serialize_access_token(token)
 
 
@@ -375,6 +404,14 @@ async def rotate_access_token(
         # The admin action already succeeded; a missing alert is not fatal.
         logger.debug(f"admin security alert failed: {alert_error}")
 
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.rotate",
+        "access_token",
+        int(token_id),
+        {"old_token_id": str(token_id), "new_token_id": str(token.id)},
+    )
     return AccessTokenCreateResponse(
         token=token.token or "", access_token=_serialize_access_token(token)
     )
@@ -417,6 +454,18 @@ async def add_access_token_scope(
             status_code=400,
             detail={"error": {"code": 400, "message": str(exc)}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.scope.add",
+        "access_token",
+        int(token_id),
+        {
+            "scope_id": str(scope.id),
+            "scope_type": body.scope_type,
+            "value": body.value,
+        },
+    )
     return _serialize_access_token_scope(scope)
 
 
@@ -435,7 +484,7 @@ async def remove_access_token_scope(
 ):
     """Remove an IP or CIDR scope rule from an API access token."""
     check_host_restriction(request)
-    require_admin_permission(request, "admin.security.tokens")
+    admin_id = require_admin_permission(request, "admin.security.tokens")
     from src.core import auth
 
     success = auth.remove_api_access_token_scope(token_id, scope_id)
@@ -444,6 +493,14 @@ async def remove_access_token_scope(
             status_code=404,
             detail={"error": {"code": 404, "message": "Access token scope not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.scope.remove",
+        "access_token",
+        int(token_id),
+        {"scope_id": str(scope_id)},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -485,6 +542,9 @@ async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
     except Exception as alert_error:
         logger.debug(f"admin security warning alert failed: {alert_error}")
 
+    log_admin_mutation(
+        request, admin_id, "token.revoke", "access_token", int(token_id), None
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -535,6 +595,14 @@ async def unrevoke_access_token(request: Request, token_id: SnowflakeIDParam):
         # The admin action already succeeded; a missing alert is not fatal.
         logger.debug(f"admin security alert failed: {alert_error}")
 
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.unrevoke",
+        "access_token",
+        int(token_id),
+        None,
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -551,7 +619,7 @@ async def unblock_ip(request: Request, ip_address: str):
     Remove an IP address from the blocklist.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.security.ipblock")
+    admin_id = require_admin_permission(request, "admin.security.ipblock")
     import ipaddress
 
     candidate = ip_address.strip()
@@ -565,6 +633,14 @@ async def unblock_ip(request: Request, ip_address: str):
     from src.core import auth
 
     auth.unblock_ip(candidate)
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.ip.unblock",
+        "ip_address",
+        None,
+        {"ip_address": candidate},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -613,6 +689,18 @@ async def add_banned_username(request: Request, body: BannedUsernameCreate):
     from src.core import admin
 
     admin.add_banned_username(body.pattern, body.reason or "", admin_id, body.is_regex)
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.username_ban.add",
+        "banned_username",
+        None,
+        {
+            "pattern": body.pattern,
+            "reason": body.reason or "",
+            "is_regex": body.is_regex,
+        },
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -630,10 +718,18 @@ async def remove_banned_username(request: Request, pattern_id: SnowflakeIDParam)
     Remove a pattern from the list of banned usernames.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.security.usernames")
+    admin_id = require_admin_permission(request, "admin.security.usernames")
     from src.core import admin
 
     admin.remove_banned_username(pattern_id)
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.username_ban.remove",
+        "banned_username",
+        int(pattern_id),
+        None,
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -762,6 +858,14 @@ async def force_logout(request: Request, body: ForceLogoutRequest):
         except Exception as alert_error:
             logger.debug(f"admin user alert failed: {alert_error}")
 
+        log_admin_mutation(
+            request,
+            admin_id,
+            "security.revoke_sessions",
+            "user",
+            uid,
+            {"reason": "force_logout"},
+        )
         return SuccessResponse(success=True, message=None)
     except ValueError:
         raise HTTPException(
@@ -868,6 +972,14 @@ async def admin_lock_user(request: Request, body: UserLockRequest):
         except Exception as alert_error:
             logger.debug(f"admin user alert failed: {alert_error}")
 
+        log_admin_mutation(
+            request,
+            admin_id,
+            "user.lock",
+            "user",
+            uid,
+            {"duration_seconds": body.duration_seconds},
+        )
         return SuccessResponse(success=True, message=None)
     except ValueError:
         raise HTTPException(
@@ -938,6 +1050,9 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
         from src.core import admin
 
         admin.unlock_user(uid)
+        log_admin_mutation(
+            request, admin_id, "user.unlock", "user", uid, None
+        )
         return SuccessResponse(success=True, message=None)
     except ValueError:
         raise HTTPException(
@@ -963,6 +1078,9 @@ async def logout_all_users(request: Request):
     from src.core import auth
 
     auth.logout_all_users()
+    log_admin_mutation(
+        request, admin_id, "security.revoke_sessions", "system", None, {"scope": "all"}
+    )
     try:
         from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
 

@@ -41,6 +41,7 @@ from .utils import (
     require_admin_permission,
 )
 from ._summary_cache import get_or_compute
+from ._audit import log_admin_mutation
 from src.core.security.hardening.text import strip_control_characters
 from src.core.telemetry.scrubbing import redact_secrets
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -469,6 +470,14 @@ async def review_hash_report(
             status_code=404,
             detail={"error": {"code": 404, "message": "Report not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "moderation.report.review",
+        "hash_report",
+        int(report_id),
+        {"action": review.action, "notes": review.notes},
+    )
     return HashReportReviewResponse(success=True, action=review.action)
 
 
@@ -685,6 +694,14 @@ async def review_message_report(
             status_code=404,
             detail={"error": {"code": 404, "message": "Report not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "moderation.report.review",
+        "message_report",
+        int(report_id),
+        {"action": review.action, "notes": review.notes},
+    )
     return ModerationReportReviewResponse(success=True, action=review.action)
 
 
@@ -766,6 +783,14 @@ async def review_user_report(
             status_code=404,
             detail={"error": {"code": 404, "message": "Report not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "moderation.report.review",
+        "user_report",
+        int(report_id),
+        {"action": review.action, "notes": review.notes},
+    )
     return ModerationReportReviewResponse(success=True, action=review.action)
 
 
@@ -845,6 +870,18 @@ async def block_hash_manually(block_request: ManualBlockHashRequest, request: Re
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to block hash"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "moderation.hash.block",
+        "content_hash",
+        None,
+        {
+            "hash_value": hash_value,
+            "hash_type": hash_type,
+            "reason": block_request.reason,
+        },
+    )
     return BlockHashResponse(success=True, hash_value=hash_value, hash_type=hash_type)
 
 
@@ -863,7 +900,7 @@ async def unblock_hash(hash_value: str, request: Request):
     Remove a content hash from the blocklist.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.moderation.hashes")
+    admin_id = require_admin_permission(request, "admin.moderation.hashes")
     from src.core import admin
 
     if not admin.unblock_hash(hash_value):
@@ -871,6 +908,14 @@ async def unblock_hash(hash_value: str, request: Request):
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to unblock hash"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "moderation.hash.unblock",
+        "content_hash",
+        None,
+        {"hash_value": hash_value},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -953,6 +998,17 @@ async def block_user(block_request: BlockUserRequest, request: Request):
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to block user"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "user.ban",
+        "user",
+        target_id,
+        {
+            "reason": block_request.reason,
+            "duration_hours": block_request.duration_hours,
+        },
+    )
     return BlockUserResponse(success=True, user_id=block_request.user_id)
 
 
@@ -990,6 +1046,9 @@ async def unblock_user(user_id: SnowflakeIDParam, request: Request):
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to unblock user"}},
         )
+    log_admin_mutation(
+        request, admin_id, "user.unban", "user", target_id, None
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -1134,6 +1193,14 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
         if body.enabled is False:
             automod.set_rule_enabled(int(admin_id), rule.id, False, _skip_authz=True)
             rule = automod.get_rule(rule.id)
+        log_admin_mutation(
+            request,
+            admin_id,
+            "moderation.rule.create",
+            "automod_rule",
+            int(rule.id),
+            {"name": body.name, "server_id": server_id, "rule_type": body.rule_type},
+        )
         return _rule_to_response(rule)
     except Exception as e:
         logger.error(f"Create automod rule error: {e}", exc_info=True)
@@ -1200,6 +1267,14 @@ async def update_automod_rule(
                 status_code=404,
                 detail={"error": {"code": 404, "message": "Rule not found"}},
             )
+        log_admin_mutation(
+            request,
+            admin_id,
+            "moderation.rule.update",
+            "automod_rule",
+            int(rule_id),
+            {"changed_fields": sorted(update_kwargs), "enabled": body.enabled},
+        )
         return _rule_to_response(rule)
     except HTTPException:
         raise
@@ -1238,6 +1313,14 @@ async def delete_automod_rule(rule_id: SnowflakeIDParam, request: Request):
                 status_code=404,
                 detail={"error": {"code": 404, "message": "Rule not found"}},
             )
+        log_admin_mutation(
+            request,
+            admin_id,
+            "moderation.rule.delete",
+            "automod_rule",
+            int(rule_id),
+            None,
+        )
         return SuccessResponse(success=True, message=None)
     except HTTPException:
         raise
@@ -1285,7 +1368,7 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
     Update the global AutoMod configuration settings.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.moderation.config")
+    admin_id = require_admin_permission(request, "admin.moderation.config")
     current = config.get("automod", {}) or {}
     if body.enabled is not None:
         current["enabled"] = body.enabled
@@ -1293,6 +1376,18 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
         merged = {**(current.get("ai", {}) or {}), **body.ai}
         current["ai"] = merged
     config.set("automod", current)
+    log_admin_mutation(
+        request,
+        admin_id,
+        "config.update",
+        "config",
+        None,
+        {
+            "config_key": "automod",
+            "enabled": body.enabled,
+            "ai_keys_changed": sorted(body.ai) if body.ai else [],
+        },
+    )
     try:
         from src.core import automod
         from fastapi.concurrency import run_in_threadpool
