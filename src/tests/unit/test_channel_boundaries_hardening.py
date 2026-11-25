@@ -42,12 +42,16 @@ class TestChannelSnowflakeBounds:
 class TestChannelMixinIdBounds:
     @pytest.mark.parametrize("bad", ["0", "-1", "99000000000000000000", "junk"])
     def test_crud_invites_and_webhooks_share_the_guard(self, bad):
-        from src.api.routes.channels.crud import ChannelCRUDMixin
+        import asyncio
+
+        from src.api.routes.channels.crud import (
+            ChannelCRUDMixin,
+            _require_channel_access,
+        )
         from src.api.routes.channels.invites import ChannelInvitesMixin
         from src.api.routes.channels.webhooks import ChannelWebhooksMixin
 
         for handler in (
-            ChannelCRUDMixin._get_channel,
             ChannelCRUDMixin._update_channel,
             ChannelCRUDMixin._delete_channel,
             ChannelInvitesMixin._create_channel_invite,
@@ -56,6 +60,23 @@ class TestChannelMixinIdBounds:
             unwrapped = inspect.unwrap(handler)
             assert unwrapped.__module__.startswith("src.api.routes.channels")
             assert "require_channel_snowflake" in unwrapped.__code__.co_names
+
+        # _get_channel no longer calls the parser inline: it delegates to the
+        # shared live access gate, which runs on EVERY request (including
+        # cache hits) and is the authoritative channel-ID guard for this
+        # route. Pin the delegation and the guard at that helper.
+        assert (
+            "_require_channel_access"
+            in ChannelCRUDMixin._get_channel.__code__.co_names
+        )
+        assert "require_channel_snowflake" in _require_channel_access.__code__.co_names
+
+        # Still reject the same bad values on that delegated path: 0, -1,
+        # oversized ids and junk must all fail with a 400 before any
+        # module/DB lookup happens.
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(_require_channel_access(bad, 1))
+        assert exc.value.status_code == 400
 
     def test_shared_helper_rejects_oversized_and_negative_ids(self):
         for bad in ("-9", "9223372036854775808", "0"):
