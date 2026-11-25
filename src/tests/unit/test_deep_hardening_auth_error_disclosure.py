@@ -126,3 +126,82 @@ def test_rate_limited_retry_after_rejects_invalid_and_negative_values():
     assert _safe_retry_after_seconds(WhRateLimitError("slow")) == (
         RATE_LIMIT_RETRY_AFTER_SECONDS
     )
+
+def test_oauth_hash_fields_not_in_repr_or_str():
+    """Every credential-bearing field on the OAuth records must stay hidden.
+
+    The live tokens were already ``repr=False``; the one-way hash fields were
+    the inconsistent holdouts. Live tokens are included in the assertions so
+    the test is non-vacuous: it fails if any secret-bearing field regresses to
+    ``repr=True`` (also verified by a separate exposed-token control run).
+    """
+    from dataclasses import fields
+
+    from src.core.applications.models import OAuth2AuthorizationCode, OAuth2Token
+
+    token = OAuth2Token(
+        id=1,
+        application_id=2,
+        user_id=3,
+        access_token_hash="hash_ACCESS_012345",
+        refresh_token_hash="hash_REFRESH_012345",
+        scopes=["read"],
+        expires_at=0,
+        created_at=0,
+        access_token="tok_ACCESS_LIVESECRET",
+        refresh_token="tok_REFRESH_LIVESECRET",
+    )
+    code = OAuth2AuthorizationCode(
+        id=4,
+        application_id=2,
+        user_id=3,
+        code_hash="hash_CODE_012345",
+        redirect_uri="https://example.invalid/cb",
+        scopes=["read"],
+        expires_at=0,
+        created_at=0,
+        code="code_LIVESECRET",
+        code_challenge="chal_LIVESECRET",
+    )
+
+    expectations = (
+        (
+            token,
+            (
+                "hash_ACCESS_012345",
+                "hash_REFRESH_012345",
+                "tok_ACCESS_LIVESECRET",
+                "tok_REFRESH_LIVESECRET",
+            ),
+        ),
+        (
+            code,
+            (
+                "hash_CODE_012345",
+                "code_LIVESECRET",
+                "chal_LIVESECRET",
+            ),
+        ),
+    )
+    for obj, secrets in expectations:
+        for rendered in (repr(obj), str(obj)):
+            for secret in secrets:
+                assert secret not in rendered, (type(obj).__name__, secret)
+        assert type(obj).__name__ in repr(obj)
+        assert "id" in repr(obj)  # non-secret diagnostics remain visible
+
+    # Field-level guard: flipping any repr flag back to True fails here even
+    # when the field value is empty, so the test cannot pass vacuously.
+    hidden = {
+        "access_token_hash",
+        "refresh_token_hash",
+        "code_hash",
+        "access_token",
+        "refresh_token",
+        "code",
+        "code_challenge",
+    }
+    for obj in (token, code):
+        for f in fields(obj):
+            if f.name in hidden:
+                assert f.repr is False, f"{type(obj).__name__}.{f.name} has repr enabled"

@@ -307,8 +307,8 @@ class OAuth2Token:
     id: int
     application_id: int
     user_id: int
-    access_token_hash: str
-    refresh_token_hash: Optional[str]
+    access_token_hash: str = field(repr=False)
+    refresh_token_hash: Optional[str] = field(repr=False)
     scopes: List[str]
     expires_at: int
     created_at: int
@@ -325,7 +325,7 @@ class OAuth2AuthorizationCode:
     id: int
     application_id: int
     user_id: int
-    code_hash: str
+    code_hash: str = field(repr=False)
     redirect_uri: str
     scopes: List[str]
     expires_at: int
