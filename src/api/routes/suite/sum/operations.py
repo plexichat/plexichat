@@ -149,6 +149,12 @@ async def sort_range(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumSortResponse:
     """Stable-sort a row range by a column's computed value."""
+    # See apply_operation/download_file: sort_range is an owner-scoped WRITE
+    # (the manager materialises the workbook with ``mutation=True``) authorized
+    # on ``current_user.user_id``, which for a bot credential is the human
+    # owner. Reject bot tokens at the HTTP boundary before they can rewrite
+    # cells in the owner's private workbook.
+    require_user_token(current_user)
     try:
         result = _manager().sort_range(
             current_user.user_id,
