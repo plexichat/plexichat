@@ -313,6 +313,13 @@ CREATE INDEX IF NOT EXISTS idx_msg_sched_status ON msg_scheduled(status);
 CREATE INDEX IF NOT EXISTS idx_bookmark_user ON user_bookmarks(user_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_message ON user_bookmarks(message_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_conv ON user_bookmarks(conversation_id);
+-- The bookmark tray filters user_id (optionally with conversation_id) and
+-- orders newest-first. The single-column indexes find the rows but leave the
+-- planner sorting them through a temporary B-tree on every list read.
+CREATE INDEX IF NOT EXISTS idx_bookmark_user_created
+    ON user_bookmarks(user_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_bookmark_user_conv_created
+    ON user_bookmarks(user_id, conversation_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_profile_user ON user_profiles(user_id);
 """
 
