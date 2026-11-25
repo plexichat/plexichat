@@ -2,7 +2,7 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 from typing import Optional, List
@@ -20,6 +20,9 @@ from src.core.security.hardening import (
 from src.core.security.hardening.text import strip_control_characters
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.routes.users.helpers import require_user_token
+# Local import of the leaf audit helper only: it has no module-level
+# dependency on the features router, so this does not create a cycle.
+from src.api.routes.admin._audit import log_admin_mutation
 from .common import (
     parse_id,
     raise_bad_request,
@@ -657,6 +660,7 @@ async def update_report_status(
     report_id: SnowflakeIDParam,
     body: ReportStatusUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ):
     # This endpoint mutates moderation state (status, priority, assignment,
     # resolution). A bot token carries its owner's ``user_id``, so the admin
@@ -786,6 +790,23 @@ async def update_report_status(
                 rid,
             ),
         )
+        # Moderation state changes must leave an audit trail recording the
+        # acting admin and the target report. Only the validated status is
+        # forwarded: admin notes/resolution can contain sensitive text and
+        # must never reach the audit sink. ``request`` is None only for
+        # direct handler invocations in unit tests; FastAPI injects it live.
+        if request is not None:
+            try:
+                log_admin_mutation(
+                    request,
+                    current_user.user_id,
+                    "moderation.report.review",
+                    "report",
+                    rid,
+                    {"status": body.status},
+                )
+            except Exception:  # audit must never fail a successful write
+                logger.error("Failed to record report status audit entry", exc_info=True)
         return {"success": True, "report_id": str(rid), "status": body.status}
     except Exception:
         logger.error("Failed to update report status", exc_info=True)
