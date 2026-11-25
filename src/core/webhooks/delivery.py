@@ -58,6 +58,12 @@ MAX_REDIRECTS = 3
 # window is refreshed (or stripped) before the HTTP call.
 SIGNATURE_STALE_AFTER_MS = 5 * 60 * 1000
 
+# Per-delivery idempotency key. A retry row id is immutable across every
+# attempt of that event->endpoint delivery (including dead-letter retries),
+# so sending it on each POST lets a receiver deduplicate side effects when a
+# 2xx acknowledgement was lost in transit.
+IDEMPOTENCY_HEADER = "X-Plexichat-Event-Id"
+
 # Delivery-time ceilings. Enqueue checks are not enough: a row can be
 # persisted by an older version or tampered with after insertion, so the
 # payload and every header are bounded again immediately before the POST.
@@ -478,6 +484,8 @@ class WebhookDeliverer:
             raise WebhookDeliveryError(
                 "retry record missing endpoint_url or a dict payload"
             )
+        # Stable across every attempt of this delivery; receivers dedupe on it.
+        event_id = record.get("id")
 
         # Bound the payload at delivery time as well: a tampered/stale queue
         # row must not be able to push an arbitrarily large body downstream.
@@ -523,6 +531,11 @@ class WebhookDeliverer:
         request_url, headers, extensions = self._build_target(
             endpoint_url, hostname, resolved_ip, effective
         )
+        if event_id is not None:
+            # Set after _build_target's untrusted-header filter so stored
+            # metadata cannot strip the key (via a Connection token) or spoof
+            # it with a different value.
+            headers[IDEMPOTENCY_HEADER] = str(event_id)
         session = self._session()
 
         # The loop always executes at least once (MAX_REDIRECTS >= 0) and the
@@ -578,6 +591,8 @@ class WebhookDeliverer:
             request_url, headers, extensions = self._build_target(
                 redirect_url, next_hostname, next_ip, effective
             )
+            if event_id is not None:
+                headers[IDEMPOTENCY_HEADER] = str(event_id)
 
         # Redirect budget exhausted: report the last 3xx as a failed delivery.
         return status
