@@ -171,7 +171,7 @@ FOLDS: tuple[FoldSpec, ...] = (
                 ),
                 scope_func=None,
                 bind_func="create_invite",
-                bind_marker="invite_id, code, channel.server_id, channel_id, user_id,",
+                bind_marker="invite_id, code_hash, channel.server_id, channel_id, user_id,",
             ),
             QuerySpec(
                 fingerprint="SELECT COUNT(*) AS c FROM srv_invites WHERE inviter_id",
