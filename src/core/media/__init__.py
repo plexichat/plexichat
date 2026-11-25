@@ -102,6 +102,7 @@ __all__ = [
     "upload_attachment",
     "get_file",
     "get_file_by_filename",
+    "get_files_by_filenames",
     "get_file_data",
     "get_file_stream",
     "delete_file",
@@ -342,6 +343,20 @@ def get_file(file_id: int) -> Optional[MediaFile]:
 def get_file_by_filename(filename: str) -> Optional[MediaFile]:
     """Get file by filename."""
     return _get_manager().get_file_by_filename(filename)
+
+
+def get_files_by_filenames(filenames: List[str]) -> Dict[str, MediaFile]:
+    """Resolve many files by filename in one batched lookup.
+
+    Message list/search/pins hydrate attachment metadata through
+    ``batch_attachment_file_ids``, which calls this helper on whatever
+    ``api.get_media()`` returns. That provider is the *module* in production,
+    so without this proxy the batch call raised ``AttributeError`` and
+    silently fell back to one ``get_file_by_filename()`` query per attachment
+    during serialization. Mirroring the single-file proxy above keeps that
+    hot path at one query per page under the production wiring.
+    """
+    return _get_manager().get_files_by_filenames(filenames)
 
 
 def get_file_data(file_id: int) -> Tuple[bytes, str]:

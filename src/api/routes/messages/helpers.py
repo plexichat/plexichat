@@ -223,8 +223,24 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
 
     if not filenames:
         return
+    bulk_lookup = getattr(media_mod, "get_files_by_filenames", None)
+    if not callable(bulk_lookup):
+        # ``api.get_media()`` is the media *module* in production. Older/modular
+        # wirings may expose only the single-file proxy plus ``_get_manager``;
+        # resolve the manager's bulk helper so this page still costs one query
+        # instead of silently falling back to one lookup per attachment.
+        get_manager = getattr(media_mod, "_get_manager", None)
+        if callable(get_manager):
+            try:
+                manager = get_manager()
+            except Exception as e:
+                logger.debug(f"media manager lookup failed: {e}")
+                manager = None
+            bulk_lookup = getattr(manager, "get_files_by_filenames", None)
+    if not callable(bulk_lookup):
+        return
     try:
-        file_map = media_mod.get_files_by_filenames(list(filenames)) or {}
+        file_map = bulk_lookup(list(filenames)) or {}
     except Exception as e:
         logger.debug(f"batch attachment file id lookup failed: {e}")
         return
