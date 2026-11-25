@@ -714,6 +714,13 @@ class TwoFactorMixin(AuthManagerProtocol):
         )
         if not ok:
             raise TwoFactorInvalidError("Invalid code")
+        # A 2FA disable is a credential transition just like a password
+        # change or an account lock. Consume every outstanding OAuth
+        # authorization code BEFORE flipping totp_enabled so a code minted
+        # under the second factor cannot be redeemed afterwards to mint a
+        # fresh grant that escapes the disable. Fail closed: a failed
+        # revoke aborts the disable rather than leaving a live code behind.
+        self._revoke_oauth_codes(user_id)
         self._db.execute(
             "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
             (user_id,),
