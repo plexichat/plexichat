@@ -46,6 +46,53 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_MESSAGE_UPSERT_COLUMNS = [
+    "message_id",
+    "content",
+    "author_id",
+    "author_username",
+    "conversation_id",
+    "server_id",
+    "channel_id",
+    "created_at",
+    "has_attachments",
+    "has_embeds",
+    "has_links",
+    "mentions",
+    "is_pinned",
+    "attachment_types",
+]
+
+
+def _message_upsert_values(message: IndexedMessage) -> tuple:
+    """Build the ``search_messages`` upsert tuple for one message.
+
+    Shared by the single-row and batched write paths so both convert fields
+    (None -> "", bools, mentions -> JSON, attachment types -> space-joined
+    text) identically.
+    """
+    mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
+    attachment_types_str = (
+        " ".join(message.attachment_types) if message.attachment_types else ""
+    )
+    return (
+        message.message_id,
+        message.content or "",
+        message.author_id,
+        message.author_username or "",
+        message.conversation_id,
+        message.server_id,
+        message.channel_id,
+        message.created_at,
+        message.has_attachments,
+        message.has_embeds,
+        message.has_links,
+        mentions_json,
+        message.is_pinned,
+        attachment_types_str,
+    )
+
+
 class PostgresIndexer(BaseIndexer):
     """PostgreSQL search indexer using standard tables and LIKE/tsvector."""
 
@@ -201,45 +248,10 @@ class PostgresIndexer(BaseIndexer):
         try:
             self._ensure_initialized()
 
-            mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
-            attachment_types_str = (
-                " ".join(message.attachment_types) if message.attachment_types else ""
-            )
-
             self._db.upsert(
                 "search_messages",
-                [
-                    "message_id",
-                    "content",
-                    "author_id",
-                    "author_username",
-                    "conversation_id",
-                    "server_id",
-                    "channel_id",
-                    "created_at",
-                    "has_attachments",
-                    "has_embeds",
-                    "has_links",
-                    "mentions",
-                    "is_pinned",
-                    "attachment_types",
-                ],
-                (
-                    message.message_id,
-                    message.content or "",
-                    message.author_id,
-                    message.author_username or "",
-                    message.conversation_id,
-                    message.server_id,
-                    message.channel_id,
-                    message.created_at,
-                    message.has_attachments,
-                    message.has_embeds,
-                    message.has_links,
-                    mentions_json,
-                    message.is_pinned,
-                    attachment_types_str,
-                ),
+                _MESSAGE_UPSERT_COLUMNS,
+                _message_upsert_values(message),
                 ["message_id"],
             )
             return True
@@ -256,14 +268,50 @@ class PostgresIndexer(BaseIndexer):
         self._websearch_supported = None
 
     def index_messages_batch(self, messages: List[IndexedMessage]) -> int:
-        indexed = 0
+        """Bulk-index messages with one batched upsert per bounded chunk.
+
+        The old path called ``index_message`` once per message, paying a full
+        upsert round trip (statement + commit) for every row. Reindex feeds it
+        thousands of messages, so those round trips dominated wall time. Build
+        one values list and hand it to ``upsert_many`` in ``batch_size`` chunks,
+        which preserves the same ON CONFLICT semantics in a single write per
+        chunk.
+
+        Repeated ids keep their last document so a batch cannot leave two rows
+        for one message (last-write-wins, matching the per-row path).
+        """
+        if not messages:
+            return 0
+
+        latest_by_id = {}
         for message in messages:
-            try:
-                if self.index_message(message):
-                    indexed += 1
-            except SearchIndexError:
-                continue
-        return indexed
+            latest_by_id[message.message_id] = message
+        values_list = [_message_upsert_values(message) for message in latest_by_id.values()]
+
+        chunk_size = max(1, int(self.config.batch_size))
+        try:
+            self._ensure_initialized()
+            for start in range(0, len(values_list), chunk_size):
+                self._db.upsert_many(
+                    "search_messages",
+                    _MESSAGE_UPSERT_COLUMNS,
+                    values_list[start : start + chunk_size],
+                    ["message_id"],
+                )
+            return len(messages)
+        except Exception as e:
+            logger.warning(
+                f"Batched Postgres indexing failed ({e}); "
+                "falling back to per-message indexing"
+            )
+            indexed = 0
+            for message in messages:
+                try:
+                    if self.index_message(message):
+                        indexed += 1
+                except SearchIndexError:
+                    continue
+            return indexed
 
     def remove_message(self, message_id: int) -> bool:
         try:
