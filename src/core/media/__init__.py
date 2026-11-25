@@ -297,6 +297,7 @@ def upload_stream(
     filename: str,
     content_type: str,
     size: int,
+    tier_limit: Optional[int] = None,
 ) -> UploadResult:
     """
     Upload a file from stream.
@@ -307,11 +308,14 @@ def upload_stream(
         filename: Original filename
         content_type: MIME type
         size: File size in bytes
+        tier_limit: Optional per-user tier cap enforced against actual bytes
 
     Returns:
         UploadResult with file info and URLs
     """
-    return _get_manager().upload_stream(user_id, stream, filename, content_type, size)
+    return _get_manager().upload_stream(
+        user_id, stream, filename, content_type, size, tier_limit
+    )
 
 
 def upload_attachment(

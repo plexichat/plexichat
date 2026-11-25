@@ -7,12 +7,15 @@ The route must apply ``_get_upload_limit(user_id)`` itself and answer 413
 before spooling the body, or low-tier accounts can bypass their quota.
 """
 
+import io
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from fastapi import UploadFile
 
 import src.api as api_module
+import src.api.routes.channels.attachments as attachments_mod
 from src.api.routes.channels.attachments import ChannelAttachmentsMixin
 from src.api.routes.channels.helpers import _get_upload_limit
 from src.core.auth.models import AccountType, TokenInfo
@@ -44,6 +47,51 @@ class _FakeUploadFile:
         self.size = size
         self.filename = "big.bin"
         self.content_type = "application/octet-stream"
+
+
+class _StreamUploadFile:
+    """UploadFile stand-in with real body bytes and a client-declared size."""
+
+    def __init__(self, payload, declared_size):
+        self.size = declared_size
+        self.filename = "payload.dat"
+        self.content_type = "application/octet-stream"
+        self.file = io.BytesIO(payload)
+
+
+class _AccessServers:
+    """Servers module stub that grants channel access (no backing server)."""
+
+    def get_channel(self, channel_id, user_id):
+        return SimpleNamespace(server_id=None)
+
+    def channel_exists(self, channel_id):
+        return True
+
+
+def _wired_media(manager):
+    """Media module stand-in delegating to a real MediaManager.
+
+    The route calls ``media.upload_stream(...)``; this shim forwards every
+    argument verbatim so the real tier-cap enforcement runs instead of a
+    test double that merely pretends to enforce it.
+    """
+
+    class _Shim:
+        @staticmethod
+        def upload_stream(
+            *, user_id, stream, filename, content_type, size, tier_limit=None
+        ):
+            return manager.upload_stream(
+                user_id=user_id,
+                stream=stream,
+                filename=filename,
+                content_type=content_type,
+                size=size,
+                tier_limit=tier_limit,
+            )
+
+    return _Shim()
 
 
 class TestAttachmentTierCap:
@@ -103,3 +151,58 @@ class TestAttachmentTierCap:
         # Cap accepted the file; the failure is channel resolution (404),
         # never the 413 tier rejection.
         assert exc_info.value.status_code == 404
+
+    async def _upload_with_wired_media(self, monkeypatch, media_manager, user_id, cap):
+        """Wire the route to a real MediaManager with a small tier cap."""
+        monkeypatch.setattr(attachments_mod, "_get_upload_limit", lambda uid: cap)
+        monkeypatch.setattr(
+            api_module, "get_media", lambda: _wired_media(media_manager)
+        )
+        monkeypatch.setattr(api_module, "_servers", _AccessServers())
+        monkeypatch.setattr(api_module, "_messaging", None)
+        monkeypatch.setattr(api_module, "get_db", lambda: None)
+        return ChannelAttachmentsMixin()
+
+    async def test_understated_size_over_tier_cap_denied_413(
+        self, monkeypatch, media_manager
+    ):
+        """Omitting/understating file.size must not bypass the tier cap.
+
+        The declared size is 0 (as if omitted) while the actual streamed
+        body is twice the tier cap but well inside the global per-type
+        limit. The authoritative cap is enforced on the bytes read.
+        """
+        user_id, cap = 4244, 2048
+        mixin = await self._upload_with_wired_media(
+            monkeypatch, media_manager, user_id, cap
+        )
+        over = _StreamUploadFile(payload=b"x" * (cap * 2), declared_size=0)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await mixin._upload_attachment(
+                "123",
+                cast(UploadFile, over),
+                current_user=_token_info(user_id, "overcap"),
+            )
+
+        assert exc_info.value.status_code == 413
+
+    async def test_within_tier_cap_succeeds_with_understated_size(
+        self, monkeypatch, media_manager
+    ):
+        """A legitimate upload below the tier cap still succeeds even when
+        the client understates file.size."""
+        user_id, cap = 4245, 4096
+        mixin = await self._upload_with_wired_media(
+            monkeypatch, media_manager, user_id, cap
+        )
+        payload = b"x" * (cap // 2)
+        ok = _StreamUploadFile(payload=payload, declared_size=0)
+
+        result = await mixin._upload_attachment(
+            "123",
+            cast(UploadFile, ok),
+            current_user=_token_info(user_id, "within"),
+        )
+
+        assert result.size == len(payload)

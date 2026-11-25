@@ -24,6 +24,7 @@ from .exceptions import (
     FileSizeError,
     FileTypeError,
     ImageProcessingError,
+    StorageQuotaExceededError,
 )
 from src.core.security.hardening import bounded_int
 
@@ -489,6 +490,7 @@ class _UploadMixin:
         filename: str,
         content_type: str,
         size: int,
+        tier_limit: Optional[int] = None,
     ) -> UploadResult:
         filename = self._sanitize_filename(filename)
         if not content_type:
@@ -541,6 +543,17 @@ class _UploadMixin:
             # per-type limit and record that size, never the declared one.
             file_size = bytes_read
             self._validate_file_size(file_size, media_type)
+            # Authoritative per-user tier cap. ``size`` is client-declared and
+            # can be omitted or understated, so the route-resolved limit must
+            # be checked against the bytes ACTUALLY read, not the declaration.
+            # Fail closed before any storage/DB work; the route maps this
+            # quota error to 413 just like its declared-size pre-check.
+            if tier_limit is not None and file_size > tier_limit:
+                raise StorageQuotaExceededError(
+                    "File exceeds the maximum upload size for your account",
+                    limit_bytes=tier_limit,
+                    requested_bytes=file_size,
+                )
             if size and size > 0 and bytes_read != size:
                 raise FileSizeError(
                     "Uploaded size does not match the declared size",

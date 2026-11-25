@@ -292,6 +292,11 @@ class ChannelAttachmentsMixin(ChannelBase):
                             content_type=file.content_type
                             or "application/octet-stream",
                             size=file.size or 0,
+                            # The declared size is untrusted; enforce the
+                            # resolved tier cap against the bytes actually
+                            # streamed so an omitted/understated size cannot
+                            # bypass it.
+                            tier_limit=upload_limit,
                         )
                     finally:
                         if db:
