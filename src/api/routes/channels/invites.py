@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import ipaddress
 import time
 from collections import OrderedDict
@@ -94,6 +95,22 @@ _INVITE_META_CACHE = _InviteMetadataCache()
 def get_invite_metadata_cache() -> _InviteMetadataCache:
     """Expose the process-wide invite metadata cache (tests/ops)."""
     return _INVITE_META_CACHE
+
+
+def _invite_log_ref(code: object) -> str:
+    """Return a non-reversible reference for an invite code in a log line.
+
+    An invite code is a bearer credential: whoever holds it can join the
+    server. The raw value must never be interpolated into an error or warning
+    log. A SHA-256 digest -- the same one-way primitive ``hash_invite_code``
+    uses for the value stored in ``srv_invites.code`` -- keeps the line
+    correlatable with the invite row without exposing a usable credential.
+    """
+    try:
+        digest = hashlib.sha256(str(code).encode("utf-8")).hexdigest()
+    except Exception:
+        return "<unavailable>"
+    return f"sha256:{digest}"
 
 
 # --- Invite-code redemption guess budget ---------------------------------
@@ -595,7 +612,8 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in get_invite_info for {invite_code}: {e}",
+                f"Unexpected error in get_invite_info for "
+                f"invite {_invite_log_ref(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -654,7 +672,8 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in join_server_via_invite for {invite_code}: {e}",
+                f"Unexpected error in join_server_via_invite for "
+                f"invite {_invite_log_ref(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -808,8 +827,9 @@ class ChannelInvitesMixin(ChannelBase):
 
                     if not server_id:
                         logger.warning(
-                            f"INVITE_DELETE for {invite_code} has no server_id "
-                            "on the invite record; emitting guild_id=0 fallback"
+                            f"INVITE_DELETE for {_invite_log_ref(invite_code)} has "
+                            "no server_id on the invite record; emitting "
+                            "guild_id=0 fallback"
                         )
                         emit_invite_delete(0, invite_code)
                     else:
@@ -828,7 +848,8 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in delete_invite for {invite_code}: {e}",
+                f"Unexpected error in delete_invite for "
+                f"invite {_invite_log_ref(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
