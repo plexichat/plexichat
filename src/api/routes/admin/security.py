@@ -218,7 +218,12 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
             scope_mode=body.scope_mode,
         )
     except ValueError as exc:
-        status_code = 409 if "already exists" in str(exc).lower() else 400
+        reason = str(exc).lower()
+        status_code = (
+            409
+            if "already exists" in reason or "too many active api access tokens" in reason
+            else 400
+        )
         raise HTTPException(
             status_code=status_code,
             detail={"error": {"code": status_code, "message": str(exc)}},

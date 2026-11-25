@@ -26,6 +26,12 @@ from .protocol import AuthManagerProtocol
 # of the manager's callers and a second caller can (and does) omit it.
 _MIN_CUSTOM_ACCESS_TOKEN_LENGTH = 32
 
+# A single creator cannot mint an unbounded number of permanent API keys. Only
+# live (non-revoked, unexpired) tokens occupy a slot, so revocation and cleanup
+# free capacity and rotation can replace its own credential. The count is taken
+# from the authoritative row before every INSERT, not from a process-local cache.
+_MAX_ACTIVE_ACCESS_TOKENS_PER_USER = 100
+
 
 # ---- Bounded, short-TTL API-token verification cache ------------------------
 # ``verify_api_access_token`` runs on every authenticated request (auth
@@ -85,6 +91,47 @@ def _invalidate_api_token_verify_cache() -> None:
 
 
 class ApiTokenMixin(AuthManagerProtocol):
+    def _assert_api_access_token_capacity(
+        self, created_by: Optional[int], exclude_token_id: Optional[int] = None
+    ) -> None:
+        """Fail closed when ``created_by`` already owns too many live tokens.
+
+        Counts only active (non-revoked, unexpired) credentials from the
+        authoritative table, so revocation/cleanup free a slot instead of
+        permanently consuming a creator's quota. ``exclude_token_id`` lets a
+        rotation replace the credential it is about to revoke without being
+        blocked by its own still-live row.
+        """
+        if created_by is None:
+            return
+        now = self._get_timestamp()
+        row = self._db.fetch_one(
+            "SELECT COUNT(*) AS active_count FROM auth_api_access_tokens "
+            "WHERE created_by = ? AND revoked = 0 "
+            "AND (expires_at IS NULL OR expires_at > ?)",
+            (created_by, now),
+        )
+        if isinstance(row, dict):
+            count = int(row.get("active_count") or 0)
+        elif row is not None:
+            count = int(row[0] or 0)
+        else:
+            count = 0
+        if exclude_token_id is not None:
+            excluded = self._db.fetch_one(
+                "SELECT id FROM auth_api_access_tokens "
+                "WHERE id = ? AND created_by = ? AND revoked = 0 "
+                "AND (expires_at IS NULL OR expires_at > ?)",
+                (exclude_token_id, created_by, now),
+            )
+            if excluded:
+                count -= 1
+        if count >= _MAX_ACTIVE_ACCESS_TOKENS_PER_USER:
+            raise ValueError(
+                "Too many active API access tokens for this user "
+                f"(max {_MAX_ACTIVE_ACCESS_TOKENS_PER_USER})"
+            )
+
     def create_api_access_token(
         self,
         name: Optional[str],
@@ -93,7 +140,11 @@ class ApiTokenMixin(AuthManagerProtocol):
         description: Optional[str] = None,
         expires_at: Optional[int] = None,
         scope_mode: str = "none",
+        _replace_token_id: Optional[int] = None,
     ) -> AccessToken:
+        self._assert_api_access_token_capacity(
+            created_by, exclude_token_id=_replace_token_id
+        )
         scope_mode = self._normalize_access_token_scope_mode(scope_mode)
         token_id = self._generate_id()
         token = token_value.strip() if token_value else None
@@ -394,6 +445,7 @@ class ApiTokenMixin(AuthManagerProtocol):
             description=existing["description"],
             expires_at=existing["expires_at"],
             scope_mode=existing["scope_mode"] or "none",
+            _replace_token_id=token_id,
         )
         for scope in self.list_api_access_token_scopes(token_id):
             self.add_api_access_token_scope(
