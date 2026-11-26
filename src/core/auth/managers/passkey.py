@@ -103,6 +103,23 @@ class PasskeyMixin(AuthManagerProtocol):
         )
 
         if not result:
+            # A rejected WebAuthn assertion on the public passkey-login
+            # route is a security-relevant refusal (a stolen/lost key or
+            # credential-stuffing attempt). Every other passkey outcome
+            # writes an audit row, and the route collapses this refusal
+            # into one uniform 401 with only a log line, so the operator
+            # trail had no record of the failure. Emit a failed
+            # PASSKEY_AUTHENTICATED row with a fixed reason only: no
+            # submitted assertion, no credential id and no raw IP in
+            # details. A failed assertion has no authenticated user, so
+            # the row is unattributed, matching an unknown-user login
+            # failure.
+            self._log_audit(
+                AuditEventType.PASSKEY_AUTHENTICATED,
+                None,
+                False,
+                details={"reason": "passkey_verification_failed"},
+            )
             raise InvalidCredentialsError("Passkey authentication failed")
 
         user_id = result["user_id"]
