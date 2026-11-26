@@ -819,6 +819,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # stale request-scoped admin authorization snapshots just like the
         # other config mutations do.
         "cross_worker_tuning_update",
+        # License apply/reload hot-swaps change platform-wide entitlements
+        # (features/limits) and are recorded as ``license.apply`` /
+        # ``license.check``. They used to be audited through a bespoke
+        # best-effort AdminLogger call, so a disabled DB-audit configuration
+        # could keep the row out of the queryable audit table and stale
+        # request-scoped admin authorization snapshots were never dropped.
+        "license.apply",
+        "license.check",
     }
 )
 

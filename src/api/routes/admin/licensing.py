@@ -19,7 +19,7 @@ from .utils import (
 from src.api.schemas.common import ErrorResponse
 import utils.logger as logger
 import utils.licensing as licensing_module
-from src.core.admin.logging import AdminLogEntry, get_admin_logger
+from ._audit import log_admin_mutation
 
 router = APIRouter(prefix="/license", tags=["Admin", "Licensing"])
 
@@ -245,38 +245,26 @@ def _audit_license_action(
     current_state: Optional[str] = None,
     new_state: Optional[str] = None,
 ) -> None:
-    """Write a license action to the admin audit log."""
-    try:
-        import src.api as api_mod
+    """Write a license mutation to the shared privileged admin audit sink.
 
-        db = api_mod.get_db()
-        if db is None:
-            return
-        ip = request.client.host if request.client else "unknown"
-        ua = request.headers.get("user-agent", "")
-        entry = AdminLogEntry(
-            admin_id=admin_id,
-            action=action,
-            status=status,
-            details=details,
-            ip_address=ip,
-            user_agent=ua,
-        )
-        if current_state or new_state:
-            extra = {}
-            if current_state:
-                extra["current_license"] = current_state
-            if new_state:
-                extra["new_license"] = new_state
-            import json
-
-            entry.details = (
-                (details or "") + (" | " if details else "") + json.dumps(extra)
-            )
-        get_admin_logger().log_action(db, entry)
-    except Exception as exc:
-        logger.debug(f"Failed to audit license action: {exc}")
-
+    A license apply/reload changes the instance's effective entitlements
+    (features and limits), so it is a privileged mutation. The old bespoke
+    helper wrote through ``AdminLogger.log_action`` inside a swallow-all
+    try/except: a disabled DB-audit configuration or a logging failure could
+    leave no queryable audit row, and it never dropped stale request-scoped
+    admin authorization snapshots. Route it through ``log_admin_mutation`` so
+    the row is forced to the DB audit table and the authorization caches are
+    invalidated just like for role/credential/config mutations. ``status`` and
+    the before/after license identifiers are preserved in the details dict.
+    """
+    audit_details: Dict[str, Any] = {"status": status}
+    if details:
+        audit_details["message"] = details
+    if current_state:
+        audit_details["current_license"] = current_state
+    if new_state:
+        audit_details["new_license"] = new_state
+    log_admin_mutation(request, admin_id, action, "license", None, audit_details)
 
 @router.get(
     "/status",
