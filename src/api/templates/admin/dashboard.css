@@ -1044,9 +1044,18 @@ input[type="checkbox"] {
     color: var(--muted-foreground);
 }
 
+/* Resource cards are fixed-width flex items; a long dynamic value such as a
+   large memory size or multi-unit uptime must not overflow the card. */
+.resource-card > div {
+    min-width: 0;
+}
 .resource-value {
     font-size: 18px;
     font-weight: 700;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* Feature stat cards */
