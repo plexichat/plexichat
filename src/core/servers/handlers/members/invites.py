@@ -611,12 +611,23 @@ class MemberInviteMixin:
         server_id = row["server_id"]
         invite_id = row["id"]
 
-        if row.get("inviter_id") != user_id:
+        inviter_id = row.get("inviter_id")
+        # SECURITY: both ids are authoritative identities -- inviter_id is
+        # projected from the srv_invites row and owner_id from the srv_servers
+        # row. Loose ``!=`` let a malformed-but-coercible id (2.0, True) compare
+        # equal to a different caller (2.0 != 2 is False, True != 1 is False),
+        # skipping the creator/owner authorization. The revoke UPDATE below has
+        # no owner predicate, so this gate is the only protection on the write.
+        # Fail closed: only a genuine int attests to identity (type() also
+        # rejects bool); a malformed id cannot prove the caller is the creator
+        # or owner, so it must go through the permission check.
+        if type(inviter_id) is not int or inviter_id != user_id:
             server = self.manager.get_server(server_id, user_id)
             if not server:
                 raise ServerNotFoundError("Server not found")
 
-            if server.owner_id != user_id:
+            owner_id = server.owner_id
+            if type(owner_id) is not int or owner_id != user_id:
                 self.manager.require_permission(user_id, server_id, "invites.manage")
 
         self.db.execute(
