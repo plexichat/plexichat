@@ -337,6 +337,18 @@ class TierConfiguration:
         self.default = default
 
 
+# The admin tier listing (and the nested per-request limits snapshot) build
+# this version token on every access. The in-memory parts (loader identity and
+# the small ``user_features`` mapping) are cheap and must stay immediate, so a
+# blanket snapshot staleness ceiling is not used. Only the ``os.stat`` inside
+# ``file_version`` is expensive: memoise just that piece for a short window,
+# mirroring the proxy-policy version token in ``src/api/routes/media.py``. An
+# on-disk edit is still observed within the window while in-memory config
+# changes remain visible on the very next access.
+_TIER_FILE_VERSION_MAX_AGE_SECONDS = 5.0
+_tier_file_version_cache: dict = {"at": 0.0, "version": None}
+
+
 def _tier_config_version() -> tuple:
     """Cheap token describing everything the tier table depends on."""
     loader = getattr(config, "_config_instance", None)
@@ -347,9 +359,17 @@ def _tier_config_version() -> tuple:
         features_config = {}
     if not isinstance(features_config, dict):
         features_config = {}
+    cached = _tier_file_version_cache
+    now = time.monotonic()
+    if (
+        cached["version"] is None
+        or (now - cached["at"]) >= _TIER_FILE_VERSION_MAX_AGE_SECONDS
+    ):
+        cached["version"] = file_version(path)
+        cached["at"] = now
     return (
         id(loader),
-        file_version(path),
+        cached["version"],
         repr(features_config.get("rate_limit_tiers")),
         repr(features_config.get("default_tier")),
     )
