@@ -73,7 +73,7 @@ def test_oauth_token_verification_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_VERIFY_SQL) is True
     # Control: the classification stays scoped to credential/revocation state.
     assert (
-        _query_reads_auth_state("SELECT id FROM app_applications WHERE id = ?") is False
+        _query_reads_auth_state("SELECT id FROM app_commands WHERE id = ?") is False
     )
 
 
