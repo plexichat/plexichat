@@ -63,8 +63,8 @@ def db(tmp_path):
         "id INTEGER PRIMARY KEY, admin_id INTEGER NOT NULL, role_id INTEGER NOT NULL)"
     )
     instance.execute(
-        "INSERT INTO admin_roles (id, name, permissions) "
-        "VALUES (1, 'victim_role', '{"users.delete": true, "users.read": true}')"
+        "INSERT INTO admin_roles (id, name, permissions) VALUES (1, ?, ?)",
+        ("victim_role", '{"users.delete": true, "users.read": true}'),
     )
     instance.execute(
         "INSERT INTO admin_role_assignments (id, admin_id, role_id) VALUES (1, 7, 1)"
@@ -125,13 +125,13 @@ def test_remote_role_downgrade_is_not_masked_by_warm_query_cache(db):
     finally:
         sibling.close()
 
-    assert '"users.delete" not in _authoritative(db.config["path"])
+    assert '"users.delete"' not in _authoritative(db.config["path"])
 
     # This worker re-checks the role. Before the fix the stale cached row
     # (users.delete = true) is returned and the revoked scope keeps granting.
     fresh = db.fetch_one(_ROLE_SQL, (1,))
     assert fresh is not None
-    assert '"users.delete": true' not in fresh["permissions"], (
+    assert '"users.delete"' not in fresh["permissions"], (
         "stale cached role permissions survived a sibling-worker downgrade"
     )
     assert '"users.read": true' in fresh["permissions"]
