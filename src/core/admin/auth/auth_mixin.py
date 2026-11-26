@@ -145,9 +145,17 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             )
 
         db = self._db
+        # Admin accounts are provisioned through auth.register, which allows
+        # exactly one account per LOWER(username). Every case spelling of an
+        # admin name therefore names the same admin. A case-sensitive lookup
+        # here let a caller rotate the spelling so each guess took the unknown
+        # user branch: that branch only pays the per-IP limiter and never
+        # reaches the per-account budget added to bound distributed guessing
+        # against the admin account. Match the registration rule so every
+        # variant resolves to that account and spends its failure budget.
         row = db.fetch_one(
             "SELECT id, password_hash, totp_secret, totp_secret_encrypted, "
-            "totp_enabled, must_setup_otp FROM admin_users WHERE username = ?",
+            "totp_enabled, must_setup_otp FROM admin_users WHERE LOWER(username) = LOWER(?)",
             (username,),
         )
         if not row:
