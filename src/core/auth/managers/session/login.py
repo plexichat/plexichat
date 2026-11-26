@@ -206,8 +206,17 @@ class LoginMixin(AuthManagerProtocol):
                 raise InvalidCredentialsError("Invalid credentials")
 
         email_index = self.crypto.blind_index(username, "user_email")
+        # Registration enforces one account per LOWER(username) (unique index
+        # plus pre-check), so every case spelling of a username names the same
+        # principal. A case-sensitive lookup here let an attacker rotate the
+        # spelling of a known account to take the "unknown user" branch on each
+        # guess: that branch only charges the global per-IP budget and never
+        # records a per-(user, IP) failure or advances the distributed account
+        # lockout, leaving the per-account budget guessable forever from a
+        # source pool. Match the registration rule so every variant resolves
+        # to the account and spends its failure budget.
         row = self._db.fetch_one(
-            "SELECT * FROM auth_users WHERE username = ? OR email_index = ?",
+            "SELECT * FROM auth_users WHERE LOWER(username) = LOWER(?) OR email_index = ?",
             (username, email_index),
         )
         if not row:
