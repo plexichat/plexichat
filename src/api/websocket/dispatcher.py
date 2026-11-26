@@ -291,6 +291,19 @@ def _event_replay_scope(event: Event) -> Optional[tuple]:
         if channel_id is None:
             channel_id = _coerce_envelope_scope_id(event.data.get("conversation_id"))
     if channel_id is None:
+        # A server-scoped frame with no channel id (INVITE_CREATE,
+        # GUILD_ROLE_UPDATE, GUILD_BAN_ADD, ...) is private to that guild just
+        # like a channel frame -- an INVITE_CREATE carries a live invite code,
+        # a bearer credential. Without a scope marker RESUME replays the frame
+        # even after the viewer was removed from the server. Stamp the server
+        # id so the replay path re-checks CURRENT membership. Only genuinely
+        # scope-less frames (READY, status, user alerts) keep replaying
+        # unconditionally.
+        sid = server_id
+        if sid is None:
+            sid = _replay_scope_id(event.server_id)
+        if sid is not None:
+            return sid, None
         return None
     return server_id, channel_id
 
@@ -891,9 +904,29 @@ class GatewayDispatcher:
         server_id = _replay_scope_id(scope[0])
         channel_id = _replay_scope_id(scope[1])
         if channel_id is None:
-            # No channel scope: nothing to re-check (kept for compatibility
-            # with frames recorded before the scope marker existed).
-            return True
+            if server_id is None:
+                # Truly scope-less frame: nothing to re-check.
+                return True
+            if not isinstance(user_id, int) or isinstance(user_id, bool):
+                return False
+            # Server-scoped frame with no channel id: re-check the viewer's
+            # CURRENT guild membership. A member removed from the guild while
+            # the socket was away must not receive buffered server frames --
+            # INVITE_CREATE in particular carries a live invite code. Fail
+            # closed when the authoritative source is absent or raises.
+            try:
+                import src.api as api
+            except Exception:
+                return False
+            servers = api.get_servers()
+            get_server = getattr(servers, "get_server", None) if servers else None
+            if not callable(get_server):
+                return False
+            try:
+                return bool(get_server(server_id, user_id))
+            except Exception as e:
+                logger.debug(f"Replay server re-auth failed for user {user_id}: {e}")
+                return False
         if not isinstance(user_id, int) or isinstance(user_id, bool):
             return False
 
