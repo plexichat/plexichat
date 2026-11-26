@@ -642,24 +642,56 @@ class TwoFactorMixin(AuthManagerProtocol):
         # BEFORE flipping totp_enabled so a revocation failure cannot leave a
         # "2FA enabled" account with live pre-2FA sessions (fail closed). The
         # session that just proved possession of the code may be preserved.
-        if except_session_id is not None:
+        #
+        # The session revoke, the trusted-device invalidation and the
+        # totp_enabled write are ONE credential mutation. SQLite runs with
+        # isolation_level=None (each execute() commits immediately), so the old
+        # back-to-back autocommit writes left a half-transition: sessions and
+        # remembered devices were already retired while 2FA was still off (or a
+        # crash mid-way left a partial state). Hold every write in one
+        # transaction so a failure in any step rolls the whole transition back.
+        # Fall back to legacy autocommit only for DB doubles/drivers without
+        # transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            if except_session_id is not None:
+                self._db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0 AND id != ?",
+                    (user_id, except_session_id),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+            # A device marked trusted before 2FA existed skips the challenge on the
+            # next password login, so leaving that trust intact would make the
+            # freshly enabled second factor protect nothing against a stolen/lost
+            # remembered device. Retire trusted devices as part of the same
+            # credential transition (password change/reset already do this).
+            self._invalidate_trusted_devices(user_id)
             self._db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0 AND id != ?",
-                (user_id, except_session_id),
+                "UPDATE auth_users SET totp_enabled = 1 WHERE id = ?", (user_id,)
             )
-        else:
-            self._db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0",
-                (user_id,),
-            )
-        # A device marked trusted before 2FA existed skips the challenge on the
-        # next password login, so leaving that trust intact would make the
-        # freshly enabled second factor protect nothing against a stolen/lost
-        # remembered device. Retire trusted devices as part of the same
-        # credential transition (password change/reset already do this). This
-        # runs before totp_enabled is flipped, so a cleanup failure aborts the
-        # enable rather than leaving 2FA "on" with a live bypass (fail closed).
-        self._invalidate_trusted_devices(user_id)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "2FA enable rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
         # A just-revoked session must not keep answering from the verify cache.
         invalidate_pattern("token_verify:*")
         # Pre-2FA sessions may still own live gateway sockets that remain
@@ -668,9 +700,6 @@ class TwoFactorMixin(AuthManagerProtocol):
         # the connection does not record the auth-session id; forcing a fresh
         # authenticated handshake here is the fail-closed choice.
         close_user_gateway_connections(user_id, "Two-factor enabled")
-        self._db.execute(
-            "UPDATE auth_users SET totp_enabled = 1 WHERE id = ?", (user_id,)
-        )
         self._log_audit(AuditEventType.TWO_FACTOR_ENABLED, user_id, True)
         try:
             from src.core.events.gateway_emit import emit_security_alert
