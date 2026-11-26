@@ -273,6 +273,34 @@ class ProfileMixin(AuthManagerProtocol):
                         "DELETE FROM auth_external_accounts WHERE user_id = ?",
                         (user_id,),
                     )
+                    # SECURITY (credential transition): the address change is a
+                    # credential rotation for the linked account too. The three
+                    # credentials below validate ONLY their own row (hash /
+                    # revoked / used / expiry) and never re-check the recovery
+                    # address or password that authorised them, so anything
+                    # minted under the old address survives the account reclaim.
+                    # Password change/reset and admin password rotation already
+                    # retire all three inside their hash-write transaction; the
+                    # email-change path must match. Keep every write inside the
+                    # SAME transaction as the authoritative UPDATE so a failure
+                    # aborts the whole transition rather than leaving stale
+                    # bearer credentials live. The revoked = 0 / used = 0 guards
+                    # keep the writes bounded and idempotent.
+                    self._db.execute(
+                        "UPDATE auth_2fa_challenges SET used = 1 "
+                        "WHERE user_id = ? AND used = 0",
+                        (user_id,),
+                    )
+                    self._db.execute(
+                        "UPDATE app_oauth_tokens SET revoked = 1 "
+                        "WHERE user_id = ? AND revoked = 0",
+                        (user_id,),
+                    )
+                    self._db.execute(
+                        "UPDATE app_oauth_codes SET used = 1 "
+                        "WHERE user_id = ? AND used = 0",
+                        (user_id,),
+                    )
 
                 self._db.commit()
             except Exception:
