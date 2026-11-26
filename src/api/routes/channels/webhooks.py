@@ -21,6 +21,11 @@ from .helpers import (
 )
 from ..exception_mapping import raise_mapped
 
+# A bot token's ``user_id`` is its human owner; this route authorizes via
+# that owner's channel/server access, so reject bot credentials as the
+# webhook management router already does.
+from ..users.helpers import require_user_token
+
 
 def _webhook_to_response(w) -> WebhookResponse:
     """Build a webhook response with bounded, scheme-checked fields."""
@@ -64,6 +69,7 @@ class ChannelWebhooksMixin(ChannelBase):
         order: Optional[str] = Query(None, max_length=16),
         current_user: TokenInfo = Depends(get_current_user),
     ) -> List[WebhookResponse]:
+        require_user_token(current_user)
         webhooks_mod = api.get_webhooks()
         if not webhooks_mod:
             logger.error("Webhooks module not available")

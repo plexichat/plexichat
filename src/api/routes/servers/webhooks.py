@@ -3,6 +3,11 @@ from fastapi import APIRouter, HTTPException, Depends
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+# Bot credentials carry their human owner's ``user_id`` (the bot account
+# lives in ``account_id``). Listing webhooks authorizes against that owner's
+# server roles, so only a real user credential may act as the owner here --
+# matching every handler in the webhook management router.
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import WebhookResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse
 from src.core.security.hardening import parse_id
@@ -27,6 +32,7 @@ router = APIRouter()
 async def get_server_webhooks(
     server_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> List[WebhookResponse]:
+    require_user_token(current_user)
     webhooks_mod = api.get_webhooks()
     if not webhooks_mod:
         raise HTTPException(
