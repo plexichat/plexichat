@@ -48,6 +48,11 @@ logger = logging.getLogger(__name__)
 _CURSOR_PART = re.compile(r"[0-9]{1,19}")
 _MAX_CURSOR_COMPONENT = 2**63 - 1
 
+# Every forwarded artifact op fans out to all active federation links. Keep
+# traffic-accounting statements bounded per op instead of issuing one
+# INSERT + UPDATE per peer.
+_TRAFFIC_BATCH_SIZE = 64
+
 
 def _parse_connection_cursor(before: Any) -> Tuple[int, int]:
     """Return ``(created_at, id)`` for a keyset cursor, or raise."""
@@ -796,6 +801,54 @@ class PlexiJoinManager:
         )
 
         return rows
+
+    def record_traffic_batch(
+        self,
+        connection_ids: List[int],
+        direction: str,
+        message_count: int,
+    ) -> int:
+        """Record one forwarded op's traffic across many links in bounded writes.
+
+        ``FederationArtifactBridge`` used to call ``record_traffic`` once per
+        active federation link for every artifact op/event. Each call issued a
+        traffic-log INSERT plus a connection UPDATE, so one op cost 2*N round
+        trips for N peers. Group the ids into bounded chunks: the log rows go
+        out through one ``execute_many`` per chunk and the counters move with a
+        single ``UPDATE ... WHERE id IN (...)`` per chunk, keeping the parameter
+        list capped well below any backend limit. The per-peer method remains
+        for callers that only have one link.
+        """
+        ids: List[int] = []
+        for value in connection_ids:
+            try:
+                ids.append(bound_id(value, "connection_id"))
+            except HardeningViolation:
+                continue
+        if not ids:
+            return 0
+        direction = bound_direction(direction)
+        message_count = bound_message_count(message_count)
+        now_ms = int(time.time() * 1000)
+        column = "messages_in" if direction == "inbound" else "messages_out"
+
+        for start in range(0, len(ids), _TRAFFIC_BATCH_SIZE):
+            chunk = ids[start : start + _TRAFFIC_BATCH_SIZE]
+            self.db.execute_many(
+                """
+                INSERT INTO plexijoin_traffic_log
+                (connection_id, direction, message_count, recorded_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(cid, direction, message_count, now_ms) for cid in chunk],
+            )
+            placeholders = ", ".join("?" for _ in chunk)
+            self.db.execute(
+                f"UPDATE plexijoin_connections SET {column} = {column} + ?, "
+                f"last_activity = ? WHERE id IN ({placeholders})",
+                (message_count, now_ms, *chunk),
+            )
+        return len(ids)
 
     def record_traffic(
         self,

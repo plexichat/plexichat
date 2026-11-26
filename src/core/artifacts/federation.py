@@ -399,6 +399,19 @@ class FederationArtifactBridge:
         """Record forwarded artifact traffic against each federation link."""
         if self._plexijoin is None or not connection_ids:
             return
+        # One bounded batched write instead of two statements per federation
+        # peer. Managers without the batch method keep the per-link fallback.
+        batch = getattr(self._plexijoin, "record_traffic_batch", None)
+        if callable(batch):
+            try:
+                batch(connection_ids, "outbound", count)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug(
+                    "FederationArtifactBridge: batched traffic accounting "
+                    "failed: %s",
+                    e,
+                )
+            return
         for conn_id in connection_ids:
             try:
                 self._plexijoin.record_traffic(
