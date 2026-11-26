@@ -129,9 +129,14 @@ def unban_member(
     return _get_manager().unban_member(user_id, server_id, banned_user_id)
 
 
-def get_bans(user_id: SnowflakeID, server_id: SnowflakeID) -> List[Ban]:
-    """Get all bans for a server."""
-    return _get_manager().get_bans(user_id, server_id)
+def get_bans(
+    user_id: SnowflakeID,
+    server_id: SnowflakeID,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Ban]:
+    """Return one bounded page of a server's bans."""
+    return _get_manager().get_bans(user_id, server_id, limit=limit, offset=offset)
 
 
 def assign_role(

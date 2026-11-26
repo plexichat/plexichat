@@ -1,5 +1,5 @@
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -31,7 +31,14 @@ router = APIRouter()
     },
 )
 async def get_server_bans(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    # SECURITY: srv_bans is attacker-growable (one row per ban) and this
+    # route loaded/serialized the entire list (plus a bulk user lookup
+    # over every banned id) on every request. Bound both the page size
+    # and how deep a caller may page. Internal no-limit callers are intact.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> List[BanResponse]:
     # A bot token carries its owner's user_id; reject it before any identity-
     # based ban-list lookup so a bot cannot read its owner's moderation data.
@@ -56,7 +63,9 @@ async def get_server_bans(
                 detail={"error": {"code": 400, "message": "Invalid server ID"}},
             )
 
-        bans = servers_mod.get_bans(current_user.user_id, sid)
+        bans = servers_mod.get_bans(
+            current_user.user_id, sid, limit=limit, offset=offset
+        )
 
         # Enrich bans with the banned user's public info so clients can render
         # real usernames instead of "Unknown User".

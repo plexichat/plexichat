@@ -568,9 +568,17 @@ class ServerManager(
         """Unban a user from a server."""
         return self.member_handler.unban_member(user_id, server_id, banned_user_id)
 
-    def get_bans(self, user_id: SnowflakeID, server_id: SnowflakeID) -> List[Ban]:
-        """Get all bans for a server."""
-        return self.member_handler.get_bans(user_id, server_id)
+    def get_bans(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Ban]:
+        """Return one bounded page of a server's bans."""
+        return self.member_handler.get_bans(
+            user_id, server_id, limit=limit, offset=offset
+        )
 
     # === Role Assignment ===
 

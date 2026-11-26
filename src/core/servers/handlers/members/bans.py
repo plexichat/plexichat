@@ -16,6 +16,15 @@ from ...permission_utils import can_manage_member
 from ...manager.converters import _row_to_ban
 from src.utils.encryption import encrypt_data
 import utils.logger as logger
+from src.core.security.hardening import bounded_int
+
+# GET /{server_id}/bans used to run ``SELECT * FROM srv_bans WHERE server_id = ?``
+# with no LIMIT, loading every ban row (the table grows by one row per ban)
+# and serializing all of them plus a bulk user lookup over every banned id.
+# The listing route supplies capped limit/offset; limit=None keeps the
+# unbounded read for internal callers.
+MAX_SERVER_BANS_PAGE = 200
+MAX_SERVER_BANS_OFFSET = 1_000_000
 
 
 class MemberBanMixin:
@@ -194,8 +203,14 @@ class MemberBanMixin:
         )
         return True
 
-    def get_bans(self, user_id: SnowflakeID, server_id: SnowflakeID) -> List[Ban]:
-        """Get all bans for a server."""
+    def get_bans(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Ban]:
+        """Return one bounded page of a server's bans."""
         # Viewing the ban list is a ban-management action. Allow anyone who can
         # ban members, or any actor explicitly granted the dedicated bans.view
         # permission. (bans.view is part of SERVER_PERMISSIONS so owners and
@@ -208,7 +223,26 @@ class MemberBanMixin:
                 "Missing required permission: members.ban or bans.view",
                 "members.ban",
             )
-        rows = self.db.fetch_all(
-            "SELECT * FROM srv_bans WHERE server_id = ?", (server_id,)
+        # Reject oversized bounds before any DB read so a page request cannot
+        # turn into an unbounded scan/enrichment pass. The offset cap applies
+        # independently of limit; ``None`` keeps the full-list read used by
+        # internal callers working as before.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_SERVER_BANS_PAGE, default=MAX_SERVER_BANS_PAGE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0,
+            maximum=MAX_SERVER_BANS_OFFSET, default=0,
         )
+
+        query = "SELECT * FROM srv_bans WHERE server_id = ?"
+        params: tuple = (server_id,)
+        if safe_limit is not None:
+            query += " ORDER BY user_id LIMIT ? OFFSET ?"
+            params = (server_id, safe_limit, safe_offset)
+        rows = self.db.fetch_all(query, params)
         return [_row_to_ban(row) for row in rows]
