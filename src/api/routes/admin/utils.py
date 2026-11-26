@@ -632,24 +632,37 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # expiry, target and requester predicates on the authoritative write (they
     # were already on the SELECT) means a row that changed between the two
     # cannot authorize an operation it was never granted for.
-    cursor = db.execute(
-        """
+    # SECURITY: a DB failure while consuming the approval must surface the
+    # same uniform 503 error shape as every other database-unavailable path
+    # in this gate (see the ``db is None`` check above). Letting a raw driver
+    # exception escape produced a different status/code than the gate's
+    # ``{"error": {"code": ..., "message": ...}}`` contract.
+    try:
+        cursor = db.execute(
+            """
         UPDATE admin_approvals
         SET status = 'consumed', updated_at = ?
         WHERE id = ? AND status = 'approved' AND expires_at > ?
           AND (? IS NULL OR target_id = ?)
           AND (? IS NULL OR requested_by = ?)
         """,
-        (
-            now_ms,
-            approval_id,
-            now_ms,
-            target_id,
-            target_id,
-            acting_admin_id,
-            acting_admin_id,
-        ),
-    )
+            (
+                now_ms,
+                approval_id,
+                now_ms,
+                target_id,
+                target_id,
+                acting_admin_id,
+                acting_admin_id,
+            ),
+        )
+    except Exception as e:
+        logger.error(f"Approval gate could not consume approval {approval_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"code": 503, "message": "Database not available"}},
+        )
+
     if getattr(cursor, "rowcount", 0) <= 0:
         logger.warning(
             f"Blocked '{action_type}': approval {approval_id} was consumed concurrently"
