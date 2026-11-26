@@ -77,26 +77,88 @@ class AdminMixin(ApplicationManagerProtocol):
         )
 
     def get_admin_bot_stats(self) -> Dict[str, int]:
+        """Return the eight admin bot counters in one batched read.
+
+        The old implementation issued one COUNT query plus one table-existence
+        probe per counter -- sixteen round trips for a single status response.
+        Every counter is now projected as a derived-table LEFT JOIN onto a
+        one-row seed, so the stats cost one bounded ``fetch_one``. A missing
+        table contributes a literal ``0`` column, preserving the old
+        partial-schema behaviour exactly.
+        """
         week_ago = self._get_timestamp() - 7 * 24 * 60 * 60 * 1000
+        tables = (
+            "app_applications",
+            "app_approved_bots",
+            "app_bot_requests",
+            "app_installations",
+        )
+        present = {table: self._db.table_exists(table) for table in tables}
+
+        projections: List[str] = []
+        joins: List[str] = []
+        params: List[int] = []
+
+        def add_count(
+            column: str,
+            table: str,
+            where: str = "",
+            where_params: tuple = (),
+            expression: str = "COUNT(*)",
+        ) -> None:
+            if not present.get(table, False):
+                projections.append(f"0 AS {column}")
+                return
+            sql = f"SELECT {expression} AS c FROM {table}"
+            if where:
+                sql = f"{sql} WHERE {where}"
+                params.extend(where_params)
+            joins.append(f"LEFT JOIN ({sql}) AS c_{column} ON 1=1")
+            projections.append(f"COALESCE(c_{column}.c, 0) AS {column}")
+
+        add_count("total_applications", "app_applications")
+        add_count("total_bots", "app_applications", "bot_id IS NOT NULL")
+        add_count("total_approved", "app_approved_bots", "status = 'approved'")
+        add_count("total_pending_requests", "app_bot_requests", "status = 'pending'")
+        add_count("total_installations", "app_installations")
+        add_count(
+            "servers_with_bots",
+            "app_approved_bots",
+            "status = 'approved'",
+            expression="COUNT(DISTINCT server_id)",
+        )
+        add_count(
+            "recent_approvals",
+            "app_approved_bots",
+            "installed_at >= ?",
+            (week_ago,),
+        )
+        add_count(
+            "recent_requests",
+            "app_bot_requests",
+            "created_at >= ?",
+            (week_ago,),
+        )
+
+        query = (
+            "SELECT "
+            + ", ".join(projections)
+            + " FROM (SELECT 1) AS seed "
+            + " ".join(joins)
+        )
+        row = self._db.fetch_one(query, tuple(params)) or {}
         return {
-            "total_applications": self._count_rows("app_applications"),
-            "total_bots": self._count_rows("app_applications", "bot_id IS NOT NULL"),
-            "total_approved": self._count_rows(
-                "app_approved_bots", "status = 'approved'"
-            ),
-            "total_pending_requests": self._count_rows(
-                "app_bot_requests", "status = 'pending'"
-            ),
-            "total_installations": self._count_rows("app_installations"),
-            "servers_with_bots": self._maybe_count_rows(
-                "SELECT COUNT(DISTINCT server_id) as count FROM app_approved_bots WHERE status = 'approved'"
-            ),
-            "recent_approvals": self._count_rows(
-                "app_approved_bots", "installed_at >= ?", (week_ago,)
-            ),
-            "recent_requests": self._count_rows(
-                "app_bot_requests", "created_at >= ?", (week_ago,)
-            ),
+            column: int(row.get(column) or 0)
+            for column in (
+                "total_applications",
+                "total_bots",
+                "total_approved",
+                "total_pending_requests",
+                "total_installations",
+                "servers_with_bots",
+                "recent_approvals",
+                "recent_requests",
+            )
         }
 
     def get_admin_dashboard_feature_stats(self) -> Dict[str, Any]:
