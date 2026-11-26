@@ -191,6 +191,13 @@ _AUTH_STATE_TABLES = (
     # media grant in check_file_access) would outlive the removal.
     "srv_members",
     "admin_roles",
+    # API-token network scopes (IP/CIDR restrictions) are authorization
+    # state. The peer-worker verdict recheck re-reads them through
+    # list_api_access_token_scopes(); a cached scope list cannot be evicted
+    # by a sibling worker's scope add/remove, so a warm verdict would keep
+    # its old (looser) network grant. Re-read the authoritative rows every
+    # call.
+    "auth_api_access_token_scopes",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
