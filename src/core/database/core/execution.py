@@ -223,6 +223,12 @@ _AUTH_STATE_TABLES = (
     # (revoked_at set) must not keep granting access on a peer worker whose
     # per-instance query cache still holds the live row. Re-read the row.
     "stash_share_links",
+    # PlexiSum workbook grants are authorization state: _grant_permissions /
+    # _authorized_user_ids read sum_grants.revoked_at through fetch_all, and a
+    # peer worker revoking a grant cannot clear this instance's query cache. A
+    # cached revoked_at IS NULL grant would keep granting view/edit access (and
+    # realtime viewer fan-out) after removal. Re-read the authoritative rows.
+    "sum_grants",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
