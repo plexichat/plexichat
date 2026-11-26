@@ -197,7 +197,7 @@ class LastChatService:
                     bool(self._participant_svc.is_participant(conv_id, user_id))
                     if self._participant_svc
                     else False
-                )
+                ) and self._conversation_read_allowed(user_id, conv_id)
                 if allowed:
                     return cached
                 cache_delete(cache_key)
@@ -222,10 +222,14 @@ class LastChatService:
         # the messaging module failed to initialise.
         conv_id = data.get("conversation_id")
         if conv_id:
+            gate_conv_id = self._safe_int(conv_id)
             allowed = (
                 bool(self._participant_svc.is_participant(conv_id, user_id))
                 if self._participant_svc
                 else False
+            ) and (
+                gate_conv_id is not None
+                and self._conversation_read_allowed(user_id, gate_conv_id)
             )
             if not allowed:
                 # Clean up stale record
