@@ -130,27 +130,60 @@ class DeviceMixin(AuthManagerProtocol):
         return cursor.rowcount > 0
 
     def revoke_device(self, user_id: int, device_id: int) -> bool:
-        cursor = self._db.execute(
-            "DELETE FROM auth_devices WHERE id = ? AND user_id = ?",
-            (device_id, user_id),
+        # SECURITY: the device-state write (DELETE below) and the session
+        # revocations are ONE credential transition. SQLite runs with
+        # isolation_level=None (each execute() commits immediately), so the
+        # old code deleted the device and then revoked its sessions in a
+        # separate autocommit write. A failure or crash between them left a
+        # half-transition: the device vanished from the UI while its bearer
+        # sessions stayed live, defeating the remediation of a lost/stolen
+        # device. Hold every write in one transaction so a failure in any
+        # rolls the whole removal back. Fall back to legacy autocommit only
+        # for DB doubles / drivers that do not expose transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        if cursor.rowcount == 0:
-            return False
-        # Capture the sessions this device owns before revoking them so their
-        # sockets can be closed individually. A blanket user-wide close would
-        # also kill the user's other, still-valid devices.
-        # SECURITY: bind the session writes to the device owner as well as the
-        # device id. A stale/mis-bound session row pointing at this device must
-        # never be revoked by another account's device revoke; untrust_device
-        # applies the same owner predicate to its equivalent session write.
-        owned = self._db.fetch_all(
-            "SELECT id FROM auth_sessions WHERE device_id = ? AND user_id = ? AND revoked = 0",
-            (device_id, user_id),
-        )
-        self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE device_id = ? AND user_id = ?",
-            (device_id, user_id),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "DELETE FROM auth_devices WHERE id = ? AND user_id = ?",
+                (device_id, user_id),
+            )
+            if cursor.rowcount == 0:
+                if supports_txn:
+                    self._db.commit()
+                return False
+            # Capture the sessions this device owns before revoking them so their
+            # sockets can be closed individually. A blanket user-wide close would
+            # also kill the user's other, still-valid devices.
+            # SECURITY: bind the session writes to the device owner as well as the
+            # device id. A stale/mis-bound session row pointing at this device must
+            # never be revoked by another account's device revoke; untrust_device
+            # applies the same owner predicate to its equivalent session write.
+            owned = self._db.fetch_all(
+                "SELECT id FROM auth_sessions WHERE device_id = ? AND user_id = ? AND revoked = 0",
+                (device_id, user_id),
+            )
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE device_id = ? AND user_id = ?",
+                (device_id, user_id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Device revoke rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
         # Invalidate AFTER the write, exactly as logout/revoke_session/
         # disable_2fa do: ``verify_token`` is cached for 10s, so a session
         # this call just revoked would otherwise keep authenticating from a
@@ -226,25 +259,56 @@ class DeviceMixin(AuthManagerProtocol):
         if not fingerprint:
             return False
         self._ensure_trusted_device_columns()
-        cursor = self._db.execute(
-            "UPDATE auth_devices SET trusted = 0, trusted_at = NULL WHERE user_id = ? AND fingerprint = ?",
-            (user_id, fingerprint),
+        # SECURITY: a trusted device is a persistent 2FA-skip second factor.
+        # Removing that trust must retire its already-minted sessions
+        # atomically with the trust-flag write. SQLite autocommits every
+        # execute(), so a crash between the two used to leave the fingerprint
+        # no longer trusted while its 2FA-skipping sessions stayed live -- the
+        # lost/stolen device kept its access. Hold both writes in one
+        # transaction; fall back to autocommit for DB doubles / drivers that
+        # do not expose transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        if getattr(cursor, "rowcount", 0) == 0:
-            return False
-        # Sessions on this fingerprint are about to be revoked; record them so
-        # only their sockets are closed, not sessions on other devices.
-        owned = self._db.fetch_all(
-            "SELECT s.id AS id FROM auth_sessions s JOIN auth_devices d "
-            "ON s.device_id = d.id WHERE d.user_id = ? AND d.fingerprint = ? "
-            "AND s.revoked = 0",
-            (user_id, fingerprint),
-        )
-        self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE device_id IN "
-            "(SELECT id FROM auth_devices WHERE user_id = ? AND fingerprint = ?)",
-            (user_id, fingerprint),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE auth_devices SET trusted = 0, trusted_at = NULL WHERE user_id = ? AND fingerprint = ?",
+                (user_id, fingerprint),
+            )
+            if getattr(cursor, "rowcount", 0) == 0:
+                if supports_txn:
+                    self._db.commit()
+                return False
+            # Sessions on this fingerprint are about to be revoked; record them so
+            # only their sockets are closed, not sessions on other devices.
+            owned = self._db.fetch_all(
+                "SELECT s.id AS id FROM auth_sessions s JOIN auth_devices d "
+                "ON s.device_id = d.id WHERE d.user_id = ? AND d.fingerprint = ? "
+                "AND s.revoked = 0",
+                (user_id, fingerprint),
+            )
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE device_id IN "
+                "(SELECT id FROM auth_devices WHERE user_id = ? AND fingerprint = ?)",
+                (user_id, fingerprint),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Device untrust rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
         invalidate_pattern("token_verify:*")
         self._log_audit(AuditEventType.DEVICE_UNTRUSTED, user_id, True)
         for row in owned:
