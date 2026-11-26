@@ -30,7 +30,12 @@ from ..models import (
     TwoFactorStatus,
 )
 from ..permissions import permissions_from_json
-from ..tokens import create_2fa_challenge_token, parse_token, verify_token_hash
+from ..tokens import (
+    create_2fa_challenge_token,
+    is_expired,
+    parse_token,
+    verify_token_hash,
+)
 from .. import totp as totp_module
 from src.core.database import invalidate_pattern
 
@@ -385,7 +390,7 @@ class TwoFactorMixin(AuthManagerProtocol):
         stored_hash = row.get("challenge_hash") or row.get("token_hash")
         if not stored_hash or not verify_token_hash(parsed["secret"], stored_hash):
             raise TokenInvalidError("Expired/Used")
-        if row["expires_at"] < self._get_timestamp():
+        if is_expired(row["expires_at"], self._get_timestamp()):
             raise TokenExpiredError("Expired")
 
         # F1: bind challenge to client context at mint time (blind indexes)
