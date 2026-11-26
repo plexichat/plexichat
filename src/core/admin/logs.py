@@ -67,16 +67,25 @@ def list_logs() -> List[Dict[str, Any]]:
     logs = []
 
     for item in log_dir.iterdir():
-        if item.is_file() and (item.suffix == ".log" or _is_compressed_log(item.name)):
+        if item.suffix != ".log" and not _is_compressed_log(item.name):
+            continue
+        # Reuse one stat for the regular-file check and the metadata. The old
+        # is_file() + stat() stat'd this same log file twice per listing
+        # request; a single stat supplies both without a staleness window.
+        try:
             stats = item.stat()
-            logs.append(
-                {
-                    "filename": item.name,
-                    "size": stats.st_size,
-                    "modified": int(stats.st_mtime * 1000),
-                    "is_zipped": _is_compressed_log(item.name),
-                }
-            )
+        except OSError:
+            continue
+        if not stat.S_ISREG(stats.st_mode):
+            continue
+        logs.append(
+            {
+                "filename": item.name,
+                "size": stats.st_size,
+                "modified": int(stats.st_mtime * 1000),
+                "is_zipped": _is_compressed_log(item.name),
+            }
+        )
 
     # Sort by modified time desc (newest first)
     logs.sort(key=lambda x: x["modified"], reverse=True)
