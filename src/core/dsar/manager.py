@@ -473,6 +473,8 @@ class DSARManager:
             )
 
             generator = ExportFormatGenerator(db=self._db)
+            # Hand the writer the bytes already serialized for the quota gate.
+            generator._dsar_envelope_bytes = envelope_bytes
 
             retention_days = effective_config.get("harvester", {}).get(
                 "retention_days", 7
@@ -484,9 +486,7 @@ class DSARManager:
                     data, request_id, user_id
                 )
             else:
-                storage_path, checksum, file_size = generator.generate_json(
-                    data, request_id, user_id, envelope_bytes=envelope_bytes
-                )
+                storage_path, checksum, file_size = generator.generate_json(data, request_id, user_id)
 
             # SECURITY (M3): conditional completion update. If the user
             # cancelled while generation ran (rowcount == 0) delete the

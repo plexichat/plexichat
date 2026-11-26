@@ -150,12 +150,7 @@ class ExportFormatGenerator:
         return hashlib.sha256(data).hexdigest()
 
     def generate_json(
-        self,
-        data: Dict,
-        request_id: int,
-        user_id: int,
-        *,
-        envelope_bytes: Optional[bytes] = None,
+        self, data: Dict, request_id: int, user_id: int
     ) -> Tuple[str, str, int]:
         """
         Generate a JSON export and store it via the configured backend.
@@ -165,6 +160,10 @@ class ExportFormatGenerator:
         # The generation caller may already have serialized this exact envelope
         # for the quota size gate. Reuse those bytes instead of paying a second
         # full pretty-print of the whole collected payload on the request path.
+        # Passed by the generation caller, which already derived the exact
+        # artifact bytes for the quota size gate. An attribute (rather than a
+        # new keyword argument) keeps duck-typed generators/stubs working.
+        envelope_bytes = getattr(self, "_dsar_envelope_bytes", None)
         if envelope_bytes is None:
             envelope = {
                 "export_type": "dsar_json",
