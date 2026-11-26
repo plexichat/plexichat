@@ -41,6 +41,13 @@ _BLOCKED_ENDPOINT_HOSTS = frozenset(
 # otherwise make pywebpush POST the payload straight back to this host.
 _BLOCKED_ENDPOINT_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain")
 
+# DNS is mutable: a lookup that fails during validation may succeed (with a
+# private answer) during the transport's own lookup. An endpoint we could not
+# resolve is therefore pinned to this RFC 5737 documentation address, which is
+# never a valid push service, so the HTTP client can never re-resolve the
+# hostname into the internal network. The delivery simply fails closed.
+_UNRESOLVED_ENDPOINT_PIN = "192.0.2.1"
+
 
 # One announcement fan-out delivers the SAME small ``{"title", "body", "data"}``
 # document to up to ``MAX_BULK_PUSH_USERS * MAX_TOKENS_PER_USER`` devices, but
@@ -223,8 +230,16 @@ def _resolve_public_endpoint(endpoint: str) -> Tuple[str, Optional[str]]:
         try:
             answers = socket.getaddrinfo(host, None)
         except (socket.gaierror, OSError):
-            # No address to pin: the transport will fail on the same lookup.
-            return endpoint, None
+            # Fail closed against a SECOND lookup. The old comment claimed the
+            # transport "would fail on the same lookup", but DNS is not stable:
+            # an attacker-controlled name can answer NXDOMAIN here and
+            # 127.0.0.1 (or the metadata address) to the lookup pywebpush makes
+            # at connect time. With no approved address to pin, hand the
+            # transport the blackhole pin so it never re-resolves the name.
+            return endpoint, _UNRESOLVED_ENDPOINT_PIN
+        if not answers:
+            # An empty answer set has no address to pin either: same outcome.
+            return endpoint, _UNRESOLVED_ENDPOINT_PIN
         for answer in answers:
             ip_text = str(answer[4][0])
             if validator.is_private_ip(ip_text):
