@@ -58,6 +58,12 @@ _ACCESS_TOKEN_EVENT_TEXT_FIELDS = ("path", "user_agent")
 # Redact it on read, matching the access-token and report read paths.
 _BLOCKED_IP_TEXT_FIELDS = ("reason",)
 
+# ``reason`` on a banned-username row is admin-supplied free text. The core
+# blacklist stores it verbatim (a pasted credential can ride along in a ban
+# reason), so a historical row still reaches an authorized reviewer intact.
+# Redact it on read, matching the blocked-IP, access-token and report reads.
+_BANNED_USERNAME_TEXT_FIELDS = ("reason",)
+
 # These three lists sit on attacker-growable tables: any holder of the matching
 # security scope can create rows without a server-side cap. Serving the whole
 # table in one request let a single admin turn a bloated table into an
@@ -777,10 +783,16 @@ async def get_banned_usernames(
     require_admin_permission(request, "admin.security.usernames")
     from src.core import admin
 
-    return [
-        BannedUsernameResponse(**p.__dict__) if hasattr(p, "__dict__") else p
-        for p in admin.get_banned_usernames(limit=limit, offset=offset)
-    ]
+    items = []
+    for p in admin.get_banned_usernames(limit=limit, offset=offset):
+        data = dict(p.__dict__) if hasattr(p, "__dict__") else dict(p)
+        # ``reason`` is admin-supplied free text stored verbatim by the core;
+        # scrub it on read so a credential in a historical row cannot leak.
+        for field in _BANNED_USERNAME_TEXT_FIELDS:
+            if field in data:
+                data[field] = redact_secrets(data[field])
+        items.append(BannedUsernameResponse(**data))
+    return items
 
 
 @router.post(
