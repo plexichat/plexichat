@@ -264,6 +264,17 @@ class DeviceMixin(AuthManagerProtocol):
     def trust_device(self, user_id: int, fingerprint: Optional[str]) -> bool:
         """Mark a known device as trusted (2FA skip). Idempotent."""
         if not fingerprint:
+            # Refusing to trust a device without a fingerprint is an
+            # authorization boundary: an attacker who strips the fingerprint
+            # must not inherit trust. Record the refusal through the encrypted
+            # auth sink with a fixed reason only -- no fingerprint, email or
+            # raw IP reaches the audit row.
+            self._log_audit(
+                AuditEventType.DEVICE_TRUSTED,
+                user_id,
+                False,
+                details={"reason": "missing_device_fingerprint"},
+            )
             return False
         self._ensure_trusted_device_columns()
         now = self._get_timestamp()
@@ -275,6 +286,17 @@ class DeviceMixin(AuthManagerProtocol):
             (now, user_id, fingerprint),
         )
         if getattr(cursor, "rowcount", 0) == 0:
+            # Trusting an unknown device is the authorization decision being
+            # refused. The success path writes DEVICE_TRUSTED; the refusal
+            # used to answer 404 with no operator-trail row. Emit a failed
+            # row through the encrypted sink with a fixed reason only -- no
+            # fingerprint, email or raw IP.
+            self._log_audit(
+                AuditEventType.DEVICE_TRUSTED,
+                user_id,
+                False,
+                details={"reason": "device_not_known"},
+            )
             return False
         self._log_audit(AuditEventType.DEVICE_TRUSTED, user_id, True)
         return True
