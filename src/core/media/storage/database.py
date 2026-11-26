@@ -21,6 +21,7 @@ from typing import Any, BinaryIO, Hashable, Tuple, Optional
 
 import utils.logger as logger
 
+from ._base_url import validate_media_base_url
 from .base import StorageBackendBase
 from ..exceptions import (
     StorageWriteError,

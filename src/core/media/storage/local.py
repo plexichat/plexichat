@@ -10,6 +10,7 @@ import utils.logger as logger
 
 from src.core.security.hardening import HardeningViolation, safe_join
 
+from ._base_url import validate_media_base_url
 from .base import StorageBackendBase
 from ..exceptions import (
     StorageError,
