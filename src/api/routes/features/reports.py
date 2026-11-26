@@ -21,6 +21,7 @@ from src.core.security.hardening.text import strip_control_characters
 from src.core.telemetry.scrubbing import redact_secrets
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.routes.users.helpers import require_user_token
+from ..admin.utils import check_host_restriction
 # Local import of the leaf audit helper only: it has no module-level
 # dependency on the features router, so this does not create a cycle.
 from src.api.routes.admin._audit import log_admin_mutation
@@ -676,6 +677,15 @@ async def update_report_status(
     current_user: TokenInfo = Depends(get_current_user),
     request: Request = None,
 ):
+    # Privileged admin moderation mutation. Enforce the same host perimeter
+    # as every other admin action (join.py and tier_features.py already do
+    # this). Without it a valid admin credential could be replayed from any
+    # non-allowlisted host to change report status/priority/assignment/
+    # resolution, bypassing the configured admin host allowlist.
+    # require_admin_ui=False keeps the proxy-spoofing, licence and host
+    # allowlist checks but does not require the standalone admin UI.
+    check_host_restriction(request, require_admin_ui=False)
+
     # This endpoint mutates moderation state (status, priority, assignment,
     # resolution). A bot token carries its owner's ``user_id``, so the admin
     # membership gate below would otherwise let an admin-owned bot perform
