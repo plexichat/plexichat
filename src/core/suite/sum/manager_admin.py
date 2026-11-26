@@ -14,6 +14,18 @@ from ._shared import (
 )
 
 
+# Bulk purge resolves each workbook's linked artifact id in bounded IN chunks,
+# comfortably under SQLite's bind-variable cap (999 on older builds). Mirrors
+# the 500-id chunk helpers used by the notification/voice bulk paths.
+_PURGE_ARTIFACT_LOOKUP_CHUNK = 500
+
+
+def _id_chunks(ids: List[int]):
+    """Yield bounded slices of workbook ids for IN-clause binding."""
+    for start in range(0, len(ids), _PURGE_ARTIFACT_LOOKUP_CHUNK):
+        yield ids[start : start + _PURGE_ARTIFACT_LOOKUP_CHUNK]
+
+
 class SumManagerAdmin(SumManagerProtocol):
     def _require_share_authority(self, workbook: Dict[str, Any], user_id: int) -> None:
         """Require owner-level authority before changing a workbook's ACL.
@@ -530,22 +542,34 @@ class SumManagerAdmin(SumManagerProtocol):
             raise
         try:
             self._db.begin_transaction()
+            # Resolve every workbook's linked artifact id with bounded IN chunks
+            # instead of one ``SELECT artifact_id ... WHERE id = ?`` per workbook
+            # (an N+1 on bulk account/workbook purge). Keep the read inside the
+            # transaction so it observes the same DB state the old per-item
+            # probes did; the writes below are unchanged.
+            artifact_by_workbook: Dict[int, Any] = {}
+            for chunk in _id_chunks(workbook_ids):
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    "SELECT id, artifact_id FROM sum_workbooks "
+                    f"WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for row in rows or []:
+                    try:
+                        artifact_by_workbook[int(row["id"])] = row.get("artifact_id")
+                    except (TypeError, ValueError, KeyError):
+                        continue
             for wb_id in workbook_ids:
                 # Remove the linked artifact inside the same transaction before
                 # workbook metadata. If a later SQL step fails, rollback keeps
                 # both metadata and artifact rows retryable; external blobs were
                 # already confirmed absent above.
-                artifact_row = self._db.fetch_one(
-                    "SELECT artifact_id FROM sum_workbooks WHERE id = ?", (wb_id,)
-                )
-                if (
-                    purge_artifacts
-                    and artifact_row
-                    and artifact_row.get("artifact_id") is not None
-                ):
+                artifact_id = artifact_by_workbook.get(wb_id)
+                if purge_artifacts and artifact_id is not None:
                     from src.core.artifacts.repository import delete_artifact
 
-                    delete_artifact(self._db, int(artifact_row["artifact_id"]))
+                    delete_artifact(self._db, int(artifact_id))
                 self._db.execute(
                     "DELETE FROM sum_range_permissions WHERE workbook_id = ?", (wb_id,)
                 )
