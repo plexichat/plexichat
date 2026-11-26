@@ -336,6 +336,7 @@ def _dm_participants_without_blocks(participants, actor_id: Optional[int]) -> Li
         return list(participants)
 
     participant_ids: List[int] = []
+    seen_participant_ids: set = set()
     for value in participants:
         # SECURITY: this loop builds the POSITIVE audience. participants comes
         # from raw DB projections (msg_participants.user_id / srv_members.user_id /
@@ -348,7 +349,8 @@ def _dm_participants_without_blocks(participants, actor_id: Optional[int]) -> Li
         # cannot catch it. Require a genuine int (type() also rejects bool).
         if type(value) is not int:
             continue
-        if value not in participant_ids:
+        if value not in seen_participant_ids:
+            seen_participant_ids.add(value)
             participant_ids.append(value)
 
     excluded: set = set()
