@@ -272,6 +272,13 @@ _AUTH_STATE_TABLES = (
     # unused row, so a burned override keeps reporting as active for the
     # cache TTL. Re-read the authoritative row on every gate check.
     "emergency_override_tokens",
+    # OAuth login-state tokens are single-use bearer credentials: the
+    # ``used`` flag gates OAuthStateManager.verify_state's cacheable
+    # fetch_one. A peer worker consuming a state (used=1) cannot evict
+    # this instance's cached used=0 row, so a burned login state stays
+    # replayable (login CSRF / code interception) for the cache TTL.
+    # Re-read the authoritative row on every verification.
+    "auth_oauth_states",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
