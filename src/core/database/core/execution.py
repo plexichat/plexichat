@@ -186,6 +186,7 @@ _AUTH_STATE_TABLES = (
     # cached srv_servers JOIN srv_members grant (e.g. a server icon
     # media grant in check_file_access) would outlive the removal.
     "srv_members",
+    "admin_roles",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
