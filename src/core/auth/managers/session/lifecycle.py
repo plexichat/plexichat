@@ -5,6 +5,7 @@ from typing import List, Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
+from src.core.security.hardening import bounded_int
 
 from ...gateway_revocation import (
     close_session_gateway_connections,
@@ -36,6 +37,14 @@ from ...tokens import create_ws_ticket
 # SQLite's classic 999-parameter ceiling and PostgreSQL's limit alike, 500
 # binds per query keeps the admin overview's fan-out constant in the user set.
 _SESSION_BULK_IN_CHUNK = 500
+
+# GET /sessions used to issue ``SELECT * FROM auth_sessions WHERE
+# user_id = ? AND revoked = 0`` with no LIMIT and decrypt every row's
+# IP/UA, so an account with many sessions could turn one listing into
+# an unbounded read. The listing route supplies capped limit/offset;
+# limit=None keeps the historical unbounded read needed by revoke-all.
+MAX_SESSIONS_PAGE = 200
+MAX_SESSIONS_OFFSET = 1_000_000
 
 
 class LifecycleMixin(AuthManagerProtocol):
@@ -989,10 +998,31 @@ class LifecycleMixin(AuthManagerProtocol):
             revoked=bool(r["revoked"]),
         )
 
-    def get_sessions(self, user_id: int) -> List[Session]:
-        rows = self._db.fetch_all(
-            "SELECT * FROM auth_sessions WHERE user_id = ? AND revoked = 0", (user_id,)
-        )
+    def get_sessions(
+        self, user_id: int, limit: Optional[int] = None, offset: int = 0
+    ) -> List[Session]:
+        """Return active sessions, newest first.
+
+        With ``limit`` supplied the query is capped at
+        ``MAX_SESSIONS_PAGE`` and the walk depth at
+        ``MAX_SESSIONS_OFFSET``; neither a direct caller nor the route
+        can force an unbounded scan. ``None`` preserves the unbounded
+        read required by revoke-all.
+        """
+        query = "SELECT * FROM auth_sessions WHERE user_id = ? AND revoked = 0"
+        params: tuple = (user_id,)
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_SESSIONS_PAGE, default=MAX_SESSIONS_PAGE,
+            )
+            safe_offset = bounded_int(
+                offset, "offset", minimum=0,
+                maximum=MAX_SESSIONS_OFFSET, default=0,
+            )
+            query += " ORDER BY id DESC LIMIT ? OFFSET ?"
+            params = (user_id, safe_limit, safe_offset)
+        rows = self._db.fetch_all(query, params)
         return [self._session_from_row(r) for r in rows]
 
     def get_sessions_bulk(self, user_ids) -> Dict[int, List[Session]]:

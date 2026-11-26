@@ -1,5 +1,5 @@
 from typing import List, Optional
-from fastapi import APIRouter, Request, HTTPException, Depends
+from fastapi import APIRouter, Request, HTTPException, Depends, Query
 from fastapi.responses import Response
 
 import src.api as api
@@ -305,6 +305,13 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
 )
 async def get_sessions_list(
     current_user: TokenInfo = Depends(get_current_user),
+    # SECURITY: the session table is attacker-growable (every login
+    # mints a row) and each row's IP/UA is decrypted for the response.
+    # Bound both the page size and how deep a caller may page so one
+    # listing cannot materialize every session. The no-limit internal
+    # path used by revoke-all is untouched.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ) -> List[SessionResponse]:
     require_user_token(current_user)
     auth = api.get_auth()
@@ -316,7 +323,9 @@ async def get_sessions_list(
         )
 
     try:
-        sessions = auth.get_sessions(current_user.user_id)
+        sessions = auth.get_sessions(
+            current_user.user_id, limit=limit, offset=offset
+        )
         return [
             SessionResponse(
                 id=SnowflakeID(s.id),

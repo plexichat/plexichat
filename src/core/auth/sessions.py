@@ -95,9 +95,18 @@ def logout_all_users() -> int:
     return _get_auth_manager().get_instance().logout_all_users()
 
 
-def get_sessions(user_id: int) -> List[Session]:
-    """Get all active sessions for a user."""
-    return _get_auth_manager().get_instance().get_sessions(user_id)
+def get_sessions(
+    user_id: int, limit: Optional[int] = None, offset: int = 0
+) -> List[Session]:
+    """Get one bounded page of active sessions for a user.
+
+    ``limit=None`` keeps the historical unbounded read for internal
+    callers such as revoke-all; the listing route supplies capped
+    values.
+    """
+    return _get_auth_manager().get_instance().get_sessions(
+        user_id, limit=limit, offset=offset
+    )
 
 
 def revoke_session(user_id: int, session_id: int) -> bool:
