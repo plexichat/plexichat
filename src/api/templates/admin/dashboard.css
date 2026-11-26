@@ -474,6 +474,10 @@ body {
     font-weight: 700;
     color: var(--foreground);
     font-family: monospace;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .stat-card-change {
