@@ -756,6 +756,10 @@ input[type="checkbox"] {
     font-size: 12px;
     font-weight: 600;
     color: var(--muted-foreground);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .tile-body {
