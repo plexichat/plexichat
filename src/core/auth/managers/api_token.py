@@ -473,23 +473,54 @@ class ApiTokenMixin(AuthManagerProtocol):
         if not existing:
             return None
 
-        new_token = self.create_api_access_token(
-            name=existing["name"],
-            created_by=rotated_by,
-            token_value=token_value,
-            description=existing["description"],
-            expires_at=existing["expires_at"],
-            scope_mode=existing["scope_mode"] or "none",
-            _replace_token_id=token_id,
+        # The new-token INSERT, the scope copies and the rotated-away token's
+        # revoke are ONE credential transition. SQLite runs with
+        # isolation_level=None (each execute() commits immediately), so the old
+        # back-to-back autocommit writes left a half-rotation window: the new
+        # credential was live while the old (possibly stolen) token still
+        # authenticated, and a failure mid-way committed a partial rotation.
+        # Hold every write in one transaction so a failure in any step rolls the
+        # whole rotation back. Fall back to legacy autocommit only for DB
+        # doubles/drivers without transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        for scope in self.list_api_access_token_scopes(token_id):
-            self.add_api_access_token_scope(
-                new_token.id,
-                scope["scope_type"],
-                scope["value"],
-                rotated_by,
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            new_token = self.create_api_access_token(
+                name=existing["name"],
+                created_by=rotated_by,
+                token_value=token_value,
+                description=existing["description"],
+                expires_at=existing["expires_at"],
+                scope_mode=existing["scope_mode"] or "none",
+                _replace_token_id=token_id,
             )
-        self.revoke_api_access_token(token_id, rotated_by)
+            for scope in self.list_api_access_token_scopes(token_id):
+                self.add_api_access_token_scope(
+                    new_token.id,
+                    scope["scope_type"],
+                    scope["value"],
+                    rotated_by,
+                )
+            self.revoke_api_access_token(token_id, rotated_by)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "API access-token rotation rollback failed for token %s: %s",
+                        token_id,
+                        rb_exc,
+                    )
+            raise
+
         self._log_audit(
             AuditEventType.SECURITY_SETTINGS_UPDATED,
             None,
