@@ -211,6 +211,12 @@ body {
     font-size: 11px;
     font-family: monospace;
     color: var(--muted-foreground);
+    /* The version string comes from the API and may include build metadata.
+       .sidebar-version hard-clips with overflow:hidden/nowrap; ellipsize the
+       text inside its box instead of cutting it off mid-character. */
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .sidebar-version-instance {
