@@ -189,6 +189,20 @@ class LoginMixin(AuthManagerProtocol):
                 logger.warning(
                     "Login throttled: source IP exhausted credential-stuffing budget"
                 )
+                # A throttled login is a security-relevant refusal: record it in
+                # the encrypted audit sink with a fixed reason only (no submitted
+                # username/password and no raw source IP in details). user_id is
+                # deliberately None here: the throttle is checked before the
+                # account lookup, so attributing a user would be an enumeration
+                # oracle. The IP itself still goes through the normal encrypted
+                # blind-indexed path used by every other LOGIN_FAILED row.
+                self._log_audit(
+                    AuditEventType.LOGIN_FAILED,
+                    None,
+                    False,
+                    ip_address,
+                    details={"reason": "source_ip_credential_stuffing_throttle"},
+                )
                 raise InvalidCredentialsError("Invalid credentials")
 
         email_index = self.crypto.blind_index(username, "user_email")
@@ -220,6 +234,17 @@ class LoginMixin(AuthManagerProtocol):
                 self.crypto.verify_password(password, self._dummy_password_hash)
                 logger.warning(
                     f"Login throttled for user {user_id} from blinded source IP"
+                )
+                # Same refusal signal as the wrong-password branch below, but
+                # for a source that has already exhausted its per-(user, IP)
+                # failure budget. The fixed reason keeps the sanitized details
+                # free of the submitted password, username and raw IP spelling.
+                self._log_audit(
+                    AuditEventType.LOGIN_FAILED,
+                    user_id,
+                    False,
+                    ip_address,
+                    details={"reason": "per_user_ip_throttle"},
                 )
                 raise InvalidCredentialsError("Invalid credentials")
 
