@@ -45,6 +45,18 @@ def _validate_export_id(export_id: str) -> str:
     return export_id
 
 
+# Core export failures embed raw ``str(e)`` in the result's ``error`` field.
+# A DB/driver exception there can carry SQL fragments, table names, a DSN or
+# a filesystem path (CWE-209). The detail stays in the server log; clients
+# get a stable, non-sensitive value instead.
+_CLIENT_EXPORT_ERROR = "Export failed"
+
+
+def _safe_export_error(error: object) -> str | None:
+    """Return a client-safe export error value, never raw exception text."""
+    return _CLIENT_EXPORT_ERROR if error else None
+
+
 def _export_not_found() -> HTTPException:
     return HTTPException(
         status_code=404,
@@ -365,7 +377,7 @@ async def request_transcript_export(
             message_count=result.get("message_count", 0),
             file_url=result.get("file_url"),
             expires_at=result.get("expires_at"),
-            error=result.get("error"),
+            error=_safe_export_error(result.get("error")),
         )
     except PermissionError as e:
         # Service-level authorization (defense-in-depth behind the route's
@@ -450,7 +462,7 @@ async def get_export_status(
         message_count=status.get("message_count", 0),
         file_url=status.get("file_url"),
         expires_at=status.get("expires_at"),
-        error=status.get("error"),
+        error=_safe_export_error(status.get("error")),
     )
 
 
