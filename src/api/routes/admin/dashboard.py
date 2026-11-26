@@ -477,8 +477,14 @@ async def get_system_alerts(
                             "source": _safe_label(row["source"]),
                             "event_type": _safe_label(row["event_type"]),
                             "severity": _safe_label(row["severity"]),
-                            "details": row.get("details"),
-                            "target_path": row.get("target_path"),
+                            # Alert details and target paths are stored as
+                            # free text (e.g. an approval rejection reason or
+                            # a cross-worker exception string). Write-time
+                            # scrubbing cannot clean rows written before it
+                            # landed, so scrub on read to keep a historical
+                            # credential from reaching an authorized reviewer.
+                            "details": redact_secrets(row.get("details")),
+                            "target_path": redact_secrets(row.get("target_path")),
                             "created_at": row["created_at"],
                         }
                     )
@@ -489,8 +495,8 @@ async def get_system_alerts(
                             "source": _safe_label(row[1]),
                             "event_type": _safe_label(row[2]),
                             "severity": _safe_label(row[3]),
-                            "details": row[4],
-                            "target_path": row[5],
+                            "details": redact_secrets(row[4]),
+                            "target_path": redact_secrets(row[5]),
                             "created_at": row[6],
                         }
                     )
