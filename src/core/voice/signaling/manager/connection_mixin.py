@@ -249,6 +249,21 @@ class ConnectionManagementMixin:
         if channel_id is not None and entry.get("channel_id") != channel_id:
             return False
 
+        # Issuance gates this bearer token on a LIVE ``voice.connect`` grant,
+        # but the token is embedded in the media-plane URL and remains usable
+        # for its whole TTL. Re-run the same live permission check at
+        # redemption using the token's authoritative bindings: a member kicked
+        # from the server or denied voice.connect after issuance must not keep
+        # joining the room. An unevaluable grant denies.
+        bound_user = entry.get("user_id")
+        bound_channel = entry.get("channel_id")
+        if bound_user is None or bound_channel is None:
+            return False
+        try:
+            self._require_connect_permission(bound_user, bound_channel)
+        except Exception:
+            return False
+
         return True
 
     def revoke_media_token(self, token: Optional[str]) -> bool:
