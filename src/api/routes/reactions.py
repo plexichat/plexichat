@@ -230,6 +230,9 @@ async def _dispatch_reaction_event(
 
     The acting user is excluded from the fan-out: REST callers already apply
     optimistic updates locally and must not receive an echo (double-count).
+    Recipients come from the shared, fail-closed
+    ``resolve_channel_event_recipients`` resolver so a restricted-channel
+    reaction never reaches a member who cannot view the channel.
     """
     try:
         from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -240,41 +243,19 @@ async def _dispatch_reaction_event(
             return
 
         dispatcher = get_dispatcher()
-        reactions = api.get_reactions()
 
-        if not reactions:
-            return
+        # The raw ``msg_participants.user_id`` projection is NOT an audience:
+        # server channels seed participation for every member, so a member
+        # denied ``channels.view`` (or a private-thread non-member) still
+        # received MESSAGE_REACTION_ADD/REMOVE for a restricted channel. Use
+        # the shared resolver, which filters by channels.view / exact thread
+        # membership, excludes the actor, applies the two-way block gate and
+        # fails closed (empty list) when the audience cannot be verified.
+        from src.core.events.gateway_emit import resolve_channel_event_recipients
 
-        # Get the conversation ID from the message
-        conversation_id = reactions.get_conversation_id_from_message(message_id)
-        if not conversation_id:
-            return
-
-        # Get all participants in the conversation (including server members)
-        participant_ids = reactions.get_participant_ids(conversation_id)
-
-        if not participant_ids:
-            return
-
-        # Exclude the acting user so their optimistic update is not doubled.
-        recipient_ids = [pid for pid in participant_ids if pid != user_id]
-
-        # The dispatcher takes an explicit audience, so the EventRouter's DM
-        # block filter never sees it. Apply the same two-way gate used by the
-        # typing / read-receipt / DM-message fan-outs: a participant who blocked
-        # the actor, or whom the actor blocked, must not receive the actor's
-        # reaction events. The shared helper fails closed when the
-        # authoritative block set cannot be resolved.
-        try:
-            from src.core.events.gateway_emit import (
-                _dm_participants_without_blocks,
-            )
-
-            recipient_ids = _dm_participants_without_blocks(recipient_ids, user_id)
-        except Exception as filter_error:
-            logger.debug(f"Reaction DM block filter unavailable: {filter_error}")
-            return
-
+        recipient_ids = resolve_channel_event_recipients(
+            channel_id, actor_id=user_id
+        )
         if not recipient_ids:
             return
 
