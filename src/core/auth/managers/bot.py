@@ -208,6 +208,20 @@ class BotMixin(AuthManagerProtocol):
         owner_perms = permissions_from_json(owner_row["permissions"])
         for permission, allowed in permissions.items():
             if allowed and not has_permission(owner_perms, permission):
+                # A bot privilege-escalation attempt is a security-relevant
+                # write that must be traceable even though it is refused:
+                # record the denial through the encrypted audit sink with a
+                # fixed reason, never the requested permission names or the
+                # bot token.
+                self._log_audit(
+                    AuditEventType.PERMISSIONS_CHANGED,
+                    owner_id,
+                    False,
+                    details={
+                        "bot_id": str(bot_id),
+                        "reason": "permission_not_held_by_owner",
+                    },
+                )
                 raise PermissionDeniedError(
                     f"Cannot grant bot permission not held by owner: {permission}"
                 )
