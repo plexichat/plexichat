@@ -637,6 +637,13 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # in this gate (see the ``db is None`` check above). Letting a raw driver
     # exception escape produced a different status/code than the gate's
     # ``{"error": {"code": ..., "message": ...}}`` contract.
+    # SECURITY: re-read the clock at the atomic consume, not at the start
+    # of the gate. The SELECT above evaluated expiry against an earlier
+    # ``now_ms``; carrying that stale value into the authoritative write
+    # would let a ticket that expired during the SELECT -> UPDATE window
+    # still authorize the destructive action. The fresh timestamp drives
+    # both ``updated_at`` and the re-stated expiry predicate.
+    consume_now_ms = int(time.time() * 1000)
     try:
         cursor = db.execute(
             """
@@ -647,9 +654,9 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
           AND (? IS NULL OR requested_by = ?)
         """,
             (
-                now_ms,
+                consume_now_ms,
                 approval_id,
-                now_ms,
+                consume_now_ms,
                 target_id,
                 target_id,
                 acting_admin_id,
