@@ -15,6 +15,7 @@ from ..models import User, AccountType
 from ..permissions import permissions_to_json, permissions_from_json
 from ..passwords import validate_username, validate_email
 from src.core.database import cached, invalidate_pattern
+from ..gateway_revocation import close_user_gateway_connections
 
 
 from .protocol import AuthManagerProtocol
@@ -323,6 +324,24 @@ class ProfileMixin(AuthManagerProtocol):
             from src.core.database import cache_delete
 
             cache_delete(f"user_profile:{user_id}")
+
+            if email_changed:
+                # The address change revoked every session above, but a
+                # persisted revocation does not touch an already-open
+                # gateway socket: gateway auth happens only at
+                # IDENTIFY/RESUME, so a stale socket stayed authenticated
+                # and usable after the credential transition. Close local
+                # sockets and publish a cross-worker revocation so every
+                # worker drops its own, mirroring the password-change path.
+                try:
+                    from src.core.events.gateway_emit import emit_security_alert
+
+                    emit_security_alert(user_id, "session_revoked")
+                except Exception as exc:
+                    logger.debug(
+                        f"email-change session-revoked alert not emitted: {exc}"
+                    )
+                close_user_gateway_connections(user_id, "Email changed")
 
         # W7 lockout FIX: a changed address is now unverified, so the
         # verification email for the NEW address must actually be sent —
