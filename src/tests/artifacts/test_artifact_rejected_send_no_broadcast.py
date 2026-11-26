@@ -67,6 +67,11 @@ class _Servers:
     def has_permission(self, user_id, server_id, permission, channel_id=None):
         return True
 
+    def get_member_user_ids(self, server_id):
+        # The resolver scopes the inline MESSAGE_CREATE to channel viewers;
+        # the raw roster is not an audience.
+        return [AUTHOR]
+
 
 def _artifact():
     return SimpleNamespace(

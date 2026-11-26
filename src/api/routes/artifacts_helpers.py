@@ -777,26 +777,53 @@ def _emit_artifact_message(
             extra={"message_type": "artifact"},
         )
 
+        # SECURITY: this inline MESSAGE_CREATE carries the artifact title as
+        # message content and names a channel. ``get_participant_ids`` is the
+        # raw ``msg_participants.user_id`` projection, NOT an audience: server
+        # channels seed participation for every member on join, so a member
+        # denied ``channels.view`` still received the private title. Worse, an
+        # artifact with no conversation id (an event-only emission explicitly
+        # allowed by ``_can_emit_artifact_message``) left ``user_ids`` as
+        # ``None``, so ``events.dispatch`` routed the server-scoped event by
+        # scope and widened it to every member. Resolve through the shared,
+        # fail-closed channel-event resolver and intersect with any raw
+        # participant projection so the router can never widen by scope.
+        from src.core.events.gateway_emit import resolve_channel_event_recipients
+
+        audience_channel = (
+            int(channel_id)
+            if channel_id
+            else (int(conversation_id) if conversation_id else None)
+        )
+        channel_viewers = resolve_channel_event_recipients(
+            audience_channel,
+            guild_id=int(server_id) if server_id else None,
+        )
+
         user_ids: Optional[List[int]] = None
         messaging_mod = api.get_messaging()
         if conversation_id is not None and messaging_mod is not None:
             try:
-                # SECURITY: get_participant_ids() is the raw
-                # msg_participants.user_id projection with no type filtering.
-                # int() laundering ("07"->7, 7.9->7, " 8 "->8, True->1) would
-                # add a recipient that was never a genuine participant to this
-                # event fan-out audience. type() also rejects bool.
-                user_ids = [
+                # Raw participants are not an audience on their own: keep only
+                # those the resolver proves may receive this channel's events.
+                participants = [
                     u
                     for u in messaging_mod.get_participant_ids(conversation_id)
                     if type(u) is int
                 ]
+                viewers = set(channel_viewers)
+                user_ids = [u for u in participants if u in viewers]
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(f"Failed to resolve participants: {e}")
                 # Fail closed: None makes the router fall back to server-wide
                 # routing, leaking the artifact message content to server
                 # members who never participated in the conversation.
                 user_ids = []
+        else:
+            # Event-only emission: the resolver's viewer set is the audience.
+            # It is always a concrete list, never None, so server scope cannot
+            # widen this MESSAGE_CREATE to members who cannot view the channel.
+            user_ids = channel_viewers
 
         events.dispatch(
             event,

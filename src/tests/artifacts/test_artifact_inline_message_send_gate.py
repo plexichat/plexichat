@@ -89,6 +89,11 @@ class _Servers:
             raise RuntimeError("permission service down")
         return self.allow_send
 
+    def get_member_user_ids(self, server_id):
+        # The resolver scopes the inline MESSAGE_CREATE to channel viewers;
+        # the raw roster is not an audience.
+        return [AUTHOR]
+
 
 class _Messaging:
     def __init__(self):
