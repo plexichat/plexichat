@@ -8,6 +8,13 @@ from pathlib import Path
 from src.static_client import fetcher
 
 
+def _clear_cache():
+    """Tolerate the pre-fix module so the read-count assertion itself fails."""
+    cache = getattr(fetcher, "_current_version_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
 def _write_marker(root: Path, tag: str) -> Path:
     marker = root / "current_version"
     marker.write_text(tag + "\n", encoding="utf-8")
@@ -16,7 +23,7 @@ def _write_marker(root: Path, tag: str) -> Path:
 
 def test_current_version_marker_is_read_once(tmp_path: Path, monkeypatch):
     """Two consecutive reads of an unchanged marker need one real file read."""
-    fetcher._current_version_cache.clear()
+    _clear_cache()
     marker = _write_marker(tmp_path, "1.0.0")
 
     real_read_text = pathlib.Path.read_text
@@ -42,7 +49,7 @@ def test_current_version_marker_is_read_once(tmp_path: Path, monkeypatch):
 
 def test_current_version_cache_observes_marker_change(tmp_path: Path):
     """A new marker version must invalidate the memoized value."""
-    fetcher._current_version_cache.clear()
+    _clear_cache()
     marker = _write_marker(tmp_path, "1.0.0")
     assert fetcher.read_current_version(tmp_path) == "1.0.0"
 
@@ -52,11 +59,11 @@ def test_current_version_cache_observes_marker_change(tmp_path: Path):
 
 def test_current_version_cache_is_bounded(tmp_path: Path, monkeypatch):
     """The cache is bounded to a fixed number of install roots."""
-    fetcher._current_version_cache.clear()
-    monkeypatch.setattr(fetcher, "_CURRENT_VERSION_CACHE_MAX", 2)
+    _clear_cache()
+    monkeypatch.setattr(fetcher, "_CURRENT_VERSION_CACHE_MAX", 2, raising=False)
     for i in range(5):
         root = tmp_path / f"install-{i}"
         root.mkdir()
         _write_marker(root, f"1.0.0a{i}")
         assert fetcher.read_current_version(root) == f"1.0.0a{i}"
-    assert len(fetcher._current_version_cache) <= 2
+    assert len(getattr(fetcher, "_current_version_cache", {})) <= 2
