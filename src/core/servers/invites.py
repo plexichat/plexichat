@@ -37,9 +37,16 @@ def get_invite(code: str) -> Optional[Invite]:
     return _get_manager().get_invite(code)
 
 
-def get_invites(user_id: SnowflakeID, server_id: SnowflakeID) -> List[Invite]:
-    """Get all invites for a server."""
-    return _get_manager().get_invites(user_id, server_id)
+def get_invites(
+    user_id: SnowflakeID,
+    server_id: SnowflakeID,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Invite]:
+    """Return one bounded page of a server's invites."""
+    return _get_manager().get_invites(
+        user_id, server_id, limit=limit, offset=offset
+    )
 
 
 def use_invite(user_id: SnowflakeID, code: str) -> Member:

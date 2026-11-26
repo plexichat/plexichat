@@ -1,5 +1,5 @@
 from typing import List, Dict, Any
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -329,7 +329,15 @@ async def create_server_channel(
     },
 )
 async def get_server_invites(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    # SECURITY: srv_invites is attacker-growable -- expired-but-unrevoked
+    # rows are never reaped and the creation quota counts only live
+    # (unexpired) invites -- and this route loaded/serialized every
+    # invite plus a bulk inviter lookup over all of them. Bound page
+    # size and walk depth; internal no-limit callers are unchanged.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> List[InviteResponse]:
     servers_mod = api.get_servers()
     if not servers_mod:
@@ -347,7 +355,9 @@ async def get_server_invites(
                 detail={"error": {"code": 400, "message": "Invalid server ID"}},
             )
 
-        invites = servers_mod.get_invites(current_user.user_id, sid)
+        invites = servers_mod.get_invites(
+            current_user.user_id, sid, limit=limit, offset=offset
+        )
 
         # Enrich invites with inviter public info so clients can render the
         # creator's name instead of "Unknown".
