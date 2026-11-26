@@ -6,6 +6,7 @@ from ..models import AuthStatus, User, AccountType, AuthResult
 from ..permissions import permissions_from_json
 from src.core.database import invalidate_pattern
 
+import utils.logger as logger
 
 from .protocol import AuthManagerProtocol
 
@@ -223,19 +224,53 @@ class PasskeyMixin(AuthManagerProtocol):
         if not self.passkeys.is_available():
             return False
 
-        result = self.passkeys.revoke_passkey(user_id, passkey_id)
+        # The passkey-state write and the session revocation are ONE credential
+        # transition. SQLite runs with isolation_level=None (each execute()
+        # commits immediately), so the old code wrote the credential's revoked
+        # flag (and, for the last remaining key, passkey_enabled = 0) through
+        # the PasskeyManager and then revoked every session in a separate
+        # autocommit write. A failure or crash between them left a
+        # half-transition: a lost/stolen key marked revoked while its bearer
+        # sessions stayed live, defeating the remediation. Hold all of the
+        # writes in one transaction so a failure in any rolls the whole removal
+        # back. Fall back to legacy autocommit only for DB doubles / drivers
+        # that do not expose transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            result = self.passkeys.revoke_passkey(user_id, passkey_id)
+
+            if result:
+                # A passkey is a first-factor credential: disabling it only blocks
+                # NEW logins. Sessions carry no credential-version binding, so a
+                # token minted from this key (a lost/stolen security key, or a
+                # passkey synced into a compromised account) would otherwise stay
+                # valid until natural expiry and defeat the user's remediation.
+                # Retire every session as part of the credential removal, exactly
+                # as password change/reset, email change and 2FA changes do.
+                self._db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Passkey revoke rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
 
         if result:
-            # A passkey is a first-factor credential: disabling it only blocks
-            # NEW logins. Sessions carry no credential-version binding, so a
-            # token minted from this key (a lost/stolen security key, or a
-            # passkey synced into a compromised account) would otherwise stay
-            # valid until natural expiry and defeat the user's remediation.
-            # Retire every session as part of the credential removal, exactly
-            # as password change/reset, email change and 2FA changes do.
-            self._db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
-            )
             # A just-revoked session must not keep answering from a warm
             # ``token_verify:*`` verdict for the length of the verify TTL.
             invalidate_pattern("token_verify:*")
