@@ -3,6 +3,8 @@ import secrets
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from src.core.auth.tokens import is_expired
+
 from .._shared import (
     StashNotFoundError,
     StashPermissionError,
@@ -119,7 +121,12 @@ class ItemTicketMixin(StashManagerProtocol):
             )
             if not link or link.get("revoked_at") is not None:
                 raise StashPermissionError("Share link was revoked")
-            if link.get("expires_at") is not None and int(link["expires_at"]) <= now:
+            # Same bounded, fail-closed share-link expiry gate as the
+            # shared resolver: a corrupt/out-of-range expiry must not keep
+            # an outstanding download ticket authorized indefinitely.
+            if link.get("expires_at") is not None and is_expired(
+                link["expires_at"], now
+            ):
                 raise StashPermissionError("Share link has expired")
         else:
             self._authorize(item, user_id, "download")

@@ -6,6 +6,8 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.core.auth.tokens import is_expired
+
 from src.utils import encryption
 from .schema import (
     PERSONAL_ITEM_GRANTABLE_PERMISSIONS,
@@ -355,7 +357,13 @@ class StashManagerCollections(StashManagerProtocol):
         now = int(time.time() * 1000)
         if not link or link.get("revoked_at") is not None:
             raise StashPermissionError("Invalid or expired share link")
-        if link.get("expires_at") is not None and int(link["expires_at"]) <= now:
+        # Fail closed on a corrupt/out-of-range share-link expiry: a raw
+        # ``<=`` would keep a temporary bearer credential live forever (or
+        # raise ValueError on a non-numeric value). The bounded is_expired
+        # parse gate denies both, while a genuinely live link still resolves.
+        if link.get("expires_at") is not None and is_expired(
+            link["expires_at"], now
+        ):
             raise StashPermissionError("Invalid or expired share link")
         if link.get("password_hash"):
             if not password or not encryption.verify_password(
