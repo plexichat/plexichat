@@ -290,6 +290,9 @@ MAX_STATUS_CODE = 999
 # bucket cannot force an unbounded aggregation/scan.
 MAX_QUERY_HOURS = 8760  # one year
 MAX_BUCKET_MINUTES = 1440
+# The admin history query aggregates in SQL; cap the buckets it returns
+# (and therefore the rows fetched) so one request cannot scan the window.
+_MAX_HISTORY_BUCKETS = 1000
 MAX_ENDPOINT_FILTER_CHARS = 256
 MAX_CLIENT_FILTER_CHARS = 64
 MAX_PER_ENDPOINT_SAMPLES = 5000
@@ -823,34 +826,44 @@ def get_response_time_history(
         # matched literally, then swap the ``{param}`` placeholders for the
         # intended ``%`` wildcard (docs/admin-hardening.md).
         like_pattern = re.sub(r"\{[^/]+\}", "%", _escape_like(normalized_endpoint))
-        rows = db.fetch_all(
-            "SELECT timestamp, response_time_ms, status_code FROM telemetry_response_times WHERE endpoint LIKE ? ESCAPE '\\' AND method = ? AND timestamp > ? ORDER BY timestamp",
-            (like_pattern, method, cutoff),
-        )
+        where = "endpoint LIKE ? ESCAPE '\\' AND method = ? AND timestamp > ?"
+        scope = like_pattern
     else:
-        rows = db.fetch_all(
-            "SELECT timestamp, response_time_ms, status_code FROM telemetry_response_times WHERE endpoint = ? AND method = ? AND timestamp > ? ORDER BY timestamp",
-            (normalized_endpoint, method, cutoff),
-        )
+        where = "endpoint = ? AND method = ? AND timestamp > ?"
+        scope = normalized_endpoint
+
+    # One bounded aggregate pass replaces the old raw-row pull: SQL groups the
+    # measurements into time buckets and returns at most _MAX_HISTORY_BUCKETS
+    # rows, so a busy window can no longer materialize every telemetry row in
+    # Python. DESC + LIMIT keeps the most recent buckets; reversed() below
+    # restores ascending chart order.
+    sql = (
+        "SELECT (timestamp / ?) * ? AS bucket, "
+        "COUNT(*) AS count, AVG(response_time_ms) AS avg_ms, "
+        "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors "
+        "FROM telemetry_response_times WHERE "
+        + where
+        + " GROUP BY bucket ORDER BY bucket DESC LIMIT ?"
+    )
+    params = (
+        bucket_ms,
+        bucket_ms,
+        scope,
+        method,
+        cutoff,
+        _MAX_HISTORY_BUCKETS,
+    )
+    rows = db.fetch_all(sql, params)
     if not rows:
         return []
-    buckets = {}
-    for r in rows:
-        bk = (r["timestamp"] // bucket_ms) * bucket_ms
-        if bk not in buckets:
-            buckets[bk] = {"times": [], "errors": 0}
-        buckets[bk]["times"].append(r["response_time_ms"])
-        if r["status_code"] >= 400:
-            buckets[bk]["errors"] += 1
-
     return [
         {
-            "timestamp": k,
-            "avg_ms": sum(v["times"]) / len(v["times"]),
-            "count": len(v["times"]),
-            "error_count": v["errors"],
+            "timestamp": int(r["bucket"]),
+            "avg_ms": float(r["avg_ms"] or 0.0),
+            "count": int(r["count"] or 0),
+            "error_count": int(r["errors"] or 0),
         }
-        for k, v in sorted(buckets.items())
+        for r in reversed(list(rows))
     ]
 
 
