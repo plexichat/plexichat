@@ -55,8 +55,13 @@ def _server_handler():
 
 
 def _channel_handler():
+    import functools
+
     mod = importlib.import_module("src.api.routes.channels.webhooks")
-    return mod.ChannelWebhooksMixin._get_channel_webhooks
+    # The guard is the first statement, so a None ``self`` never reaches real
+    # work; bind it so the unbound mixin method can be called like the plain
+    # function of the server route.
+    return functools.partial(mod.ChannelWebhooksMixin._get_channel_webhooks, None)
 
 
 @pytest.mark.parametrize(
