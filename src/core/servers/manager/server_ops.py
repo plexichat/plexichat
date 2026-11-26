@@ -123,122 +123,144 @@ class ServerOpsMixin(ServerProtocol):
             else:
                 description_encrypted = description
 
-        self._db.execute(
-            """INSERT INTO srv_servers
-               (id, name, owner_id, description_encrypted, icon_url, is_public,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                server_id,
-                name,
-                owner_id,
-                description_encrypted,
-                icon_url,
-                1 if is_public else 0,
-                now,
-                now,
-            ),
+        # SECURITY: creating a server mints its @everyone default role, the
+        # owner's member/role grant and the default channel as SEPARATE
+        # autocommit writes (SQLite runs with isolation_level=None). A failure
+        # after the srv_servers INSERT used to leave an orphan server with no
+        # owner member and no default role: nobody could administer or even
+        # see it, and no cleanup path retired it. Hold the whole creation in
+        # ONE transaction so any failed write rolls it back. DB doubles without
+        # transaction control keep the legacy autocommit behaviour.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-
-        role_id = self._generate_id()
-        self._db.execute(
-            """INSERT INTO srv_roles
-               (id, server_id, name, permissions, position, is_default, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                role_id,
-                server_id,
-                "@everyone",
-                json.dumps(DEFAULT_EVERYONE_PERMISSIONS),
-                0,
-                1,
-                now,
-                now,
-            ),
-        )
-
-        self._db.execute(
-            "UPDATE srv_servers SET default_role_id = ? WHERE id = ?",
-            (role_id, server_id),
-        )
-
-        logger.debug(
-            f"create_server: sid={server_id}, owner={owner_id}, role_id={role_id}"
-        )
-
-        member_id = self._generate_id()
-        self._db.execute(
-            """INSERT INTO srv_members
-               (id, server_id, user_id, joined_at, updated_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (member_id, server_id, owner_id, now, now),
-        )
-
-        mr_id = self._generate_id()
-        self._db.execute(
-            """INSERT INTO srv_member_roles (id, member_id, role_id, assigned_at)
-               VALUES (?, ?, ?, ?)""",
-            (mr_id, member_id, role_id, now),
-        )
-
-        logger.debug(
-            f"create_server: sid={server_id}, owner={owner_id}, member_id={member_id}"
-        )
-
-        self._cache_invalidate(self._member_cache_prefix, f"{server_id}:{owner_id}")
-        self._cache_invalidate(
-            self._member_roles_cache_prefix, f"{server_id}:{owner_id}"
-        )
-        self._cache_invalidate(
-            self._permission_cache_prefix, f"{owner_id}:{server_id}:"
-        )
-        # Creating a server inserts its owner as the first member; no cached
-        # count for this brand-new id can exist, but clear defensively so a
-        # listing primed from a stale id can never serve an old value.
-        invalidate_member_count_cache()
-
-        if valkey_available():
-            cache_delete(f"user_servers:{owner_id}")
-            cache_delete(f"server:{server_id}")
-            cache_delete(f"server_channels:{server_id}")
-
-        channel_id = self._generate_id()
-        self._db.execute(
-            """INSERT INTO srv_channels
-               (id, server_id, name, channel_type, position, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (channel_id, server_id, "general", ChannelType.TEXT.value, 0, now, now),
-        )
-
-        if self._messaging:
-            conv = (
-                self._messaging.create_server_channel_conversation(
-                    server_id, channel_id
-                )
-                if hasattr(self._messaging, "create_server_channel_conversation")
-                else None
-            )
-            if conv:
-                self._db.execute(
-                    "UPDATE srv_channels SET conversation_id = ? WHERE id = ?",
-                    (conv.id, channel_id),
-                )
-
-        self._db.execute(
-            "UPDATE srv_servers SET system_channel_id = ? WHERE id = ?",
-            (channel_id, server_id),
-        )
-
+        if supports_txn:
+            self._db.begin_transaction()
         try:
-            import src.core.automod as automod
-
-            automod.ensure_default_rules(server_id, owner_id)
-        except Exception as e:
-            logger.warning(
-                f"Failed to initialize default automod rules for server {server_id}: {e}"
+            self._db.execute(
+                """INSERT INTO srv_servers
+                   (id, name, owner_id, description_encrypted, icon_url, is_public,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    server_id,
+                    name,
+                    owner_id,
+                    description_encrypted,
+                    icon_url,
+                    1 if is_public else 0,
+                    now,
+                    now,
+                ),
             )
 
-        self._log_audit(server_id, owner_id, AuditLogAction.SERVER_CREATE)
+            role_id = self._generate_id()
+            self._db.execute(
+                """INSERT INTO srv_roles
+                   (id, server_id, name, permissions, position, is_default, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    role_id,
+                    server_id,
+                    "@everyone",
+                    json.dumps(DEFAULT_EVERYONE_PERMISSIONS),
+                    0,
+                    1,
+                    now,
+                    now,
+                ),
+            )
+
+            self._db.execute(
+                "UPDATE srv_servers SET default_role_id = ? WHERE id = ?",
+                (role_id, server_id),
+            )
+
+            logger.debug(
+                f"create_server: sid={server_id}, owner={owner_id}, role_id={role_id}"
+            )
+
+            member_id = self._generate_id()
+            self._db.execute(
+                """INSERT INTO srv_members
+                   (id, server_id, user_id, joined_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (member_id, server_id, owner_id, now, now),
+            )
+
+            mr_id = self._generate_id()
+            self._db.execute(
+                """INSERT INTO srv_member_roles (id, member_id, role_id, assigned_at)
+                   VALUES (?, ?, ?, ?)""",
+                (mr_id, member_id, role_id, now),
+            )
+
+            logger.debug(
+                f"create_server: sid={server_id}, owner={owner_id}, member_id={member_id}"
+            )
+
+            self._cache_invalidate(self._member_cache_prefix, f"{server_id}:{owner_id}")
+            self._cache_invalidate(
+                self._member_roles_cache_prefix, f"{server_id}:{owner_id}"
+            )
+            self._cache_invalidate(
+                self._permission_cache_prefix, f"{owner_id}:{server_id}:"
+            )
+            # Creating a server inserts its owner as the first member; no cached
+            # count for this brand-new id can exist, but clear defensively so a
+            # listing primed from a stale id can never serve an old value.
+            invalidate_member_count_cache()
+
+            if valkey_available():
+                cache_delete(f"user_servers:{owner_id}")
+                cache_delete(f"server:{server_id}")
+                cache_delete(f"server_channels:{server_id}")
+
+            channel_id = self._generate_id()
+            self._db.execute(
+                """INSERT INTO srv_channels
+                   (id, server_id, name, channel_type, position, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (channel_id, server_id, "general", ChannelType.TEXT.value, 0, now, now),
+            )
+
+            if self._messaging:
+                conv = (
+                    self._messaging.create_server_channel_conversation(
+                        server_id, channel_id
+                    )
+                    if hasattr(self._messaging, "create_server_channel_conversation")
+                    else None
+                )
+                if conv:
+                    self._db.execute(
+                        "UPDATE srv_channels SET conversation_id = ? WHERE id = ?",
+                        (conv.id, channel_id),
+                    )
+
+            self._db.execute(
+                "UPDATE srv_servers SET system_channel_id = ? WHERE id = ?",
+                (channel_id, server_id),
+            )
+
+            try:
+                import src.core.automod as automod
+
+                automod.ensure_default_rules(server_id, owner_id)
+            except Exception as e:
+                logger.warning(
+                    f"Failed to initialize default automod rules for server {server_id}: {e}"
+                )
+
+            self._log_audit(server_id, owner_id, AuditLogAction.SERVER_CREATE)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         logger.debug(f"Created server {server_id} for owner {owner_id}")
 
