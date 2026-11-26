@@ -585,6 +585,43 @@ class ChannelInvitesMixin(ChannelBase):
                         },
                     )
 
+                # An invite code is a bearer credential minted after a live
+                # CREATE_INVITE grant. The join redemption re-checks the
+                # creator's LIVE account state, but this preview path resolved
+                # the same credential with only expiry/use-count gates: a
+                # creator locked by an admin or frozen for deletion kept
+                # handing out server / channel / inviter metadata for the code's
+                # whole lifetime. Re-run the SAME live gate at preview time and
+                # fail closed to the static 404 on any denial or lookup fault.
+                from src.core.servers.handlers.members.invites import (
+                    verify_invite_creator_active,
+                )
+
+                creator_id = getattr(invite, "inviter_id", None)
+                db = api.get_db() if creator_id is not None else None
+                if db is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {
+                                "code": 404,
+                                "message": "Invite not found or expired",
+                            }
+                        },
+                    )
+                try:
+                    verify_invite_creator_active(db, creator_id, invite_code)
+                except Exception:
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {
+                                "code": 404,
+                                "message": "Invite not found or expired",
+                            }
+                        },
+                    )
+
                 server_name = getattr(invite, "server_name", None)
                 if not server_name and hasattr(invite, "server_id"):
                     server_name = _resolve_invite_server_name(
