@@ -270,12 +270,60 @@ class BotMixin(AuthManagerProtocol):
         return bot
 
     def disable_bot(self, owner_id: int, bot_id: int) -> bool:
-        cursor = self._db.execute(
-            "UPDATE auth_bots SET disabled = 1 WHERE id = ? AND owner_id = ?",
-            (bot_id, owner_id),
+        # SECURITY: a disabled bot still backs its application, and OAuth
+        # access/refresh tokens are validated only against the token row and
+        # the authorizing user's state -- never against the application's bot.
+        # Retire every grant/code minted for that application in the SAME
+        # transition as the disable, mirroring delete_bot: otherwise a holder
+        # of a token issued while the bot was alive keeps acting as the user
+        # after the bot is disabled. All writes are one transaction so a
+        # failure rolls the disable back instead of leaving a disabled bot
+        # with live grants.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        if cursor.rowcount == 0:
-            raise PermissionDeniedError("Bot not found or not owned by you")
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE auth_bots SET disabled = 1 WHERE id = ? AND owner_id = ?",
+                (bot_id, owner_id),
+            )
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise PermissionDeniedError("Bot not found or not owned by you")
+            app_rows = self._db.fetch_all(
+                "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+            )
+            app_ids = []
+            for row in app_rows or []:
+                try:
+                    app_ids.append(int(row["id"] if isinstance(row, dict) else row[0]))
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+            for app_id in app_ids:
+                self._db.execute(
+                    "UPDATE app_oauth_tokens SET revoked = 1 "
+                    "WHERE application_id = ? AND revoked = 0",
+                    (app_id,),
+                )
+                self._db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE application_id = ? AND used = 0",
+                    (app_id,),
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "bot disable rollback failed for bot %s: %s", bot_id, rb_exc
+                    )
+            raise
         # _verify_bot_token rejects disabled bots at the DB layer, but a cached
         # TokenInfo would keep the disabled bot authenticating until TTL expiry.
         invalidate_pattern("token_verify:*")
