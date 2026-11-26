@@ -174,6 +174,7 @@ _AUTH_STATE_TABLES = (
     "auth_sessions",
     "auth_users",
     "auth_api_access_tokens",
+    "auth_bots",
     "auth_passkeys",
     "auth_devices",
 )
