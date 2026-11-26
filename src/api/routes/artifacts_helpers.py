@@ -44,12 +44,22 @@ class _AuthCache:
     per distinct scope. It is never shared across requests.
     """
 
-    __slots__ = ("server_permissions", "memberships", "conversation_servers")
+    __slots__ = (
+        "server_permissions",
+        "memberships",
+        "conversation_servers",
+        "conversation_metadata",
+    )
 
     def __init__(self) -> None:
         self.server_permissions: Dict[tuple, bool] = {}
         self.memberships: Dict[tuple, bool] = {}
         self.conversation_servers: Dict[int, Optional[int]] = {}
+        # Parsed ``msg_conversations.metadata`` blobs already decoded earlier in
+        # this request (convert-upload derives its scope from the row before it
+        # validates that scope). Reuse the dict instead of deserializing the
+        # identical stored JSON a second time.
+        self.conversation_metadata: Dict[int, Dict[str, Any]] = {}
 
 
 def _require_server_permission(
@@ -358,7 +368,19 @@ def _validate_artifact_scope(
             )
         metadata: Dict[str, Any] = {}
         raw_metadata = row.get("metadata")
-        if raw_metadata:
+        # A caller that already decoded this same stored blob hands the parsed
+        # dict through the per-request auth cache. Reuse it so the request pays
+        # one derivation across build + validation instead of two. The live-row
+        # check above still runs, so a soft-deleted conversation is rejected
+        # exactly as before.
+        cached_metadata = (
+            cache.conversation_metadata.get(conversation_id)
+            if cache is not None
+            else None
+        )
+        if cached_metadata is not None:
+            metadata = cached_metadata
+        elif raw_metadata:
             try:
                 parsed = json.loads(raw_metadata)
             except (TypeError, ValueError) as exc:

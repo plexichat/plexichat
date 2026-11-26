@@ -208,6 +208,13 @@ async def _convert_upload_impl(
                         }
                     },
                 )
+        # ``_validate_artifact_scope`` reads this same conversation row to
+        # validate/normalize the scope. Hand it the dict already parsed above
+        # through the per-request auth cache so a convert-upload request
+        # deserializes the stored JSON exactly once. The validator's live-row
+        # gate still runs, so scope authorization is unchanged.
+        if conversation_row is not None:
+            auth_cache.conversation_metadata[source_conv_id] = conversation_metadata
         source_server_id = conversation_metadata.get("server_id")
         source_channel_id = conversation_metadata.get("channel_id")
         if (
