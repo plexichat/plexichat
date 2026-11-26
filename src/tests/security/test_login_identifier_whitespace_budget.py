@@ -87,9 +87,9 @@ def _prepare_admin(monkeypatch):
 
 def test_registration_never_allows_whitespace_in_a_username():
     """Non-vacuity: padding cannot be a distinct stored principal."""
-    assert validate_username(" admin ")[0] is False
-    assert validate_username("admin ")[0] is False
-    assert validate_username("admin")[0] is True
+    assert validate_username(" wsuser ")[0] is False
+    assert validate_username("wsuser ")[0] is False
+    assert validate_username("wsuser")[0] is True
 
 
 def test_admin_login_whitespace_variants_share_the_account_budget(monkeypatch):
