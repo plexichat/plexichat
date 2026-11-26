@@ -8,7 +8,11 @@ from src.utils.encryption import generate_snowflake_id
 from src.core.security.hardening import bounded_int
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import assert_export_ready
-from .export_formats import build_json_envelope_bytes
+from .export_formats import (
+    build_json_envelope_bytes,
+    build_zip_export_parts,
+    zip_serialized_size,
+)
 from .security import bound_export_data, validate_export_id
 
 
@@ -520,20 +524,33 @@ class DSARManager:
             # payload into the artifact writer; truncating marks the export
             # incomplete, which the gate below refuses to write.
             bound_export_data(data)
-            # Derive the exact JSON artifact bytes once: the quota size gate
-            # and the JSON writer need the same serialization of the whole
-            # collected payload. The old path pretty-printed it twice.
+            # Derive the exact artifact bytes once: the quota size gate and
+            # the writer share the JSON envelope bytes or the ZIP member
+            # bytes. The old ZIP path pretty-printed the payload twice.
             generated_at = int(time.time())
-            envelope_bytes = build_json_envelope_bytes(
-                data, request_id, user_id, generated_at
-            )
-            assert_export_ready(
-                data, export_quotas(effective_config), envelope_bytes=envelope_bytes
-            )
+            if export_format == "zip":
+                # ZIP members serve both the quota size gate and the writer.
+                # The JSON envelope probe would pretty-print every collected
+                # category a second time purely to recover a length.
+                zip_parts = build_zip_export_parts(
+                    data, request_id, user_id, generated_at
+                )
+                assert_export_ready(
+                    data,
+                    export_quotas(effective_config),
+                    serialized_size=zip_serialized_size(zip_parts),
+                )
+            else:
+                envelope_bytes = build_json_envelope_bytes(
+                    data, request_id, user_id, generated_at
+                )
+                assert_export_ready(
+                    data,
+                    export_quotas(effective_config),
+                    envelope_bytes=envelope_bytes,
+                )
 
             generator = ExportFormatGenerator(db=self._db)
-            # Hand the writer the bytes already serialized for the quota gate.
-            generator._dsar_envelope_bytes = envelope_bytes
 
             retention_days = effective_config.get("harvester", {}).get(
                 "retention_days", 7
@@ -542,9 +559,11 @@ class DSARManager:
 
             if export_format == "zip":
                 storage_path, checksum, file_size = generator.generate_zip(
-                    data, request_id, user_id
+                    data, request_id, user_id, parts=zip_parts
                 )
             else:
+                # Hand the writer the bytes already serialized for the quota gate.
+                generator._dsar_envelope_bytes = envelope_bytes
                 storage_path, checksum, file_size = generator.generate_json(data, request_id, user_id)
 
             # SECURITY (M3): conditional completion update. If the user

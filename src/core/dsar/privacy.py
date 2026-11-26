@@ -434,6 +434,7 @@ def enforce_export_quotas(
     max_total_records: int,
     max_export_bytes: int,
     envelope_bytes: Optional[bytes] = None,
+    serialized_size: Optional[int] = None,
 ) -> None:
     """Fail closed if ``data`` would produce an oversized export.
 
@@ -461,13 +462,16 @@ def enforce_export_quotas(
         )
 
     # The generation caller may already hold the exact serialized artifact
-    # bytes; reuse that length instead of pretty-printing the whole payload a
-    # second time purely to measure it. Standalone callers keep the probe.
-    size = (
-        len(envelope_bytes)
-        if envelope_bytes is not None
-        else _export_serialized_size(data)
-    )
+    # bytes (or their measured length); reuse it instead of pretty-printing the
+    # whole payload a second time purely to measure it. A ZIP export derives
+    # the bound from the same member bytes it writes; standalone callers keep
+    # the probe.
+    if serialized_size is not None:
+        size = serialized_size
+    elif envelope_bytes is not None:
+        size = len(envelope_bytes)
+    else:
+        size = _export_serialized_size(data)
     if size > max_export_bytes:
         raise ExportQuotaExceeded(
             f"export payload is {size} bytes, exceeding "
@@ -498,10 +502,16 @@ def assert_export_ready(
     quotas: Dict[str, int],
     *,
     envelope_bytes: Optional[bytes] = None,
+    serialized_size: Optional[int] = None,
 ) -> None:
     """All pre-generation gates in one call: complete + within quotas."""
     assert_export_complete(data)
-    enforce_export_quotas(data, **quotas, envelope_bytes=envelope_bytes)
+    enforce_export_quotas(
+        data,
+        **quotas,
+        envelope_bytes=envelope_bytes,
+        serialized_size=serialized_size,
+    )
 
 
 __all__ = [

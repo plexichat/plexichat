@@ -192,34 +192,32 @@ class ExportFormatGenerator:
         return storage_path, checksum, file_size
 
     def generate_zip(
-        self, data: Dict, request_id: int, user_id: int
+        self,
+        data: Dict,
+        request_id: int,
+        user_id: int,
+        parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None,
     ) -> Tuple[str, str, int]:
         """
         Generate a ZIP export with separate JSON files per category and store
         it via the configured backend.
 
+        ``parts`` carries the already-serialized ZIP members from the quota
+        gate. Standalone callers that do not hold them get the same bytes built
+        once here. Either way every collected category is pretty-printed only
+        once on a generation request.
+
         Returns (storage_path, checksum, file_size).
         """
-        buffer = io.BytesIO()
-        manifest = {
-            "export_type": "dsar_zip",
-            "export_version": "1.0",
-            "request_id": request_id,
-            "user_id": user_id,
-            "generated_at": int(time.time()),
-            "categories": list(data.keys()),
-        }
+        if parts is None:
+            parts = build_zip_export_parts(data, request_id, user_id, int(time.time()))
+        manifest_bytes, category_bytes = parts
 
+        buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps(manifest, indent=2, default=str).encode("utf-8"),
-            )
-            for category, category_data in data.items():
-                zf.writestr(
-                    f"{category}.json",
-                    json.dumps(category_data, indent=2, default=str).encode("utf-8"),
-                )
+            zf.writestr("manifest.json", manifest_bytes)
+            for category, category_member in category_bytes.items():
+                zf.writestr(f"{category}.json", category_member)
 
         zip_bytes = buffer.getvalue()
         checksum = self._checksum(zip_bytes)
@@ -279,3 +277,48 @@ def build_json_envelope_bytes(
         "data": data,
     }
     return json.dumps(envelope, indent=2, default=str).encode("utf-8")
+
+
+def build_zip_export_parts(
+    data: Dict, request_id: int, user_id: int, generated_at: int
+) -> Tuple[bytes, Dict[str, bytes]]:
+    """Serialize a ZIP export's JSON members once per generation request.
+
+    The quota gate needs a byte bound for the artifact and ``generate_zip``
+    needs those same member bytes to write. The JSON-export size probe builds
+    a pretty-printed envelope wrapping the entire payload; running it on a ZIP
+    request pretty-printed every collected category a second time purely to
+    recover a length that was then discarded. Build the ZIP members once here
+    and thread them through both sinks so one generation pays one full
+    serialization of the payload.
+    """
+    manifest = {
+        "export_type": "dsar_zip",
+        "export_version": "1.0",
+        "request_id": request_id,
+        "user_id": user_id,
+        "generated_at": generated_at,
+        "categories": list(data.keys()),
+    }
+    manifest_bytes = json.dumps(manifest, indent=2, default=str).encode("utf-8")
+    category_bytes = {
+        category: json.dumps(category_data, indent=2, default=str).encode("utf-8")
+        for category, category_data in data.items()
+    }
+    return manifest_bytes, category_bytes
+
+
+def zip_serialized_size(parts: Tuple[bytes, Dict[str, bytes]]) -> int:
+    """Upper bound of a ZIP artifact from its already-serialized members.
+
+    DEFLATE can only shrink the member bytes; ZIP local-file headers, the
+    central directory and the end record add a small fixed overhead. Allow a
+    generous per-request ceiling for those so the quota gate stays an upper
+    bound without serializing the payload a second time just to measure it.
+    """
+    manifest_bytes, category_bytes = parts
+    return (
+        len(manifest_bytes)
+        + sum(len(member) for member in category_bytes.values())
+        + 8192
+    )
