@@ -19,11 +19,39 @@ from src.core.auth.exceptions import (
     WeakPasswordError,
 )
 from src.utils.net import get_client_ip
+from src.core.security.hardening import HardeningViolation, require_http_url
 
 try:
     import utils.config as config_util
 except ImportError:
     config_util = None
+
+_DEFAULT_GUIDANCE_URL = "/docs/api/end-user/password-guidance.md"
+
+
+def configured_guidance_url(raw):
+    """Return a configured password-guidance link that passed the shared gate.
+
+    ``authentication.password.guidance_url`` is operator config appended to a
+    client-facing 400 message. The canonical same-origin docs path stays usable;
+    any other non-empty value is a link and must pass the shared
+    ``require_http_url`` shape gate (absolute http(s), no embedded credentials,
+    control characters or backslash authority). A rejected value fails closed:
+    the link is dropped instead of reaching a response.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    if value == _DEFAULT_GUIDANCE_URL:
+        return value
+    try:
+        return require_http_url(value, "Password guidance URL")
+    except HardeningViolation:
+        logger.warning(
+            "Rejected Password guidance URL: invalid configured URL; omitting"
+        )
+        return None
+
 
 router = APIRouter()
 
@@ -99,7 +127,7 @@ def register(
 
         error_message = str(e)
         if isinstance(e, WeakPasswordError) and config_util:
-            guidance_url = (
+            guidance_url = configured_guidance_url(
                 config_util.get("authentication", {})
                 .get("password", {})
                 .get("guidance_url")
