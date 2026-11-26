@@ -822,23 +822,61 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
             # neither the account state nor its sessions are changed on a stale
             # authorization decision.
             guard_sql, guard_params = _hierarchy_write_guard(admin_id, uid)
-            cursor = db.execute(
-                "UPDATE auth_users SET account_locked = ? "
-                f"WHERE id = ? AND account_locked = ? AND {guard_sql}",
-                (new_status, uid, int(current_locked), *guard_params),
+            # Disabling an admin is one credential transition: the
+            # account_locked state write and the revocation of that admin's
+            # sessions must land together. SQLite runs with
+            # isolation_level=None (each execute() commits immediately), so the
+            # old back-to-back autocommit writes left a half-transition: a crash
+            # or a failed session DELETE after the state write left a "disabled"
+            # admin whose pre-disable sessions still had full access. Hold both
+            # writes in ONE transaction so a failure anywhere rolls the whole
+            # disable back; fall back to legacy autocommit only for DB doubles
+            # or drivers without transaction control.
+            supports_txn = (
+                hasattr(db, "begin_transaction")
+                and hasattr(db, "commit")
+                and hasattr(db, "rollback")
             )
-            if _write_missed(cursor):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": {
-                            "code": 409,
-                            "message": "Admin privileges changed concurrently, retry",
-                        }
-                    },
+            if supports_txn:
+                db.begin_transaction()
+            try:
+                cursor = db.execute(
+                    "UPDATE auth_users SET account_locked = ? "
+                    f"WHERE id = ? AND account_locked = ? AND {guard_sql}",
+                    (new_status, uid, int(current_locked), *guard_params),
                 )
-            if new_status:
-                db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (uid,))
+                if _write_missed(cursor):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": {
+                                "code": 409,
+                                "message": "Admin privileges changed concurrently, retry",
+                            }
+                        },
+                    )
+                if new_status:
+                    db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (uid,))
+                if supports_txn:
+                    db.commit()
+            except HTTPException:
+                if supports_txn:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                raise
+            except Exception:
+                if supports_txn:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        logger.warning(
+                            "admin status toggle rollback failed for admin %s",
+                            uid,
+                            exc_info=True,
+                        )
+                raise
             # This writes auth_users directly (bypassing auth.update_user), so
             # without an explicit invalidation a cached TokenInfo still carries
             # the old account_locked flag for the rest of the verify TTL.
