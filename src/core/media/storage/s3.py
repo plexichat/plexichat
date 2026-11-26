@@ -39,6 +39,25 @@ def _validate_endpoint_url(endpoint_url: Optional[str]) -> Optional[str]:
         raise StorageError("Invalid S3 endpoint URL", backend="s3") from exc
 
 
+def _validate_public_url(public_url: Optional[str]) -> Optional[str]:
+    """Run a configured public/CDN base URL through the shared URL shape gate.
+
+    ``media.s3_public_url`` is operator config, but it becomes the origin of
+    every client-facing media link returned by :meth:`S3Storage.get_url`
+    (upload replies, thumbnails and signed URLs). Embedded credentials, a
+    backslash authority, control characters or a non-http(s) scheme would
+    otherwise reach clients verbatim, and the browser can read a different
+    host than ``urlparse``. Apply the same shared structural gate used for the
+    endpoint and fail closed.
+    """
+    if not public_url:
+        return None
+    try:
+        return require_http_url(public_url, "S3 public URL")
+    except HardeningViolation as exc:
+        raise StorageError("Invalid S3 public URL", backend="s3") from exc
+
+
 class S3Storage(StorageBackendBase):
     """S3-compatible storage backend (AWS S3, RustFS, SeaweedFS, etc.)."""
 
@@ -71,7 +90,7 @@ class S3Storage(StorageBackendBase):
         self._region = region
         self._endpoint_url = endpoint_url
         self._use_ssl = use_ssl
-        self._public_url = public_url
+        self._public_url = _validate_public_url(public_url)
         self._path_prefix = path_prefix.strip("/")
 
         try:
