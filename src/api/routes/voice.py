@@ -10,7 +10,7 @@ from src.core.voice.boundaries import (
 )
 
 from typing import List
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, status, Request
 
 import utils.logger as logger
 from src.core.database.cache import cached
@@ -24,6 +24,28 @@ from src.api.schemas.voice import (
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 
 router = APIRouter(prefix="/voice", tags=["Voice"])
+
+def _cross_site_state_change_blocked(request) -> bool:
+    """Reject a cross-site GET to the voice-info state change.
+
+    ``GET /voice/channels/{channel_id}/info`` calls
+    ``signaling.get_voice_server_info(user_id, channel_id)``, which mints a
+    media-plane bearer token and persists it in ``_media_tokens`` (and prunes
+    the registry) -- a write behind a read verb. The session cookie is
+    SameSite=Lax (still sent on a top-level cross-site navigation) and the
+    middleware's cookie-CSRF gate skips GET entirely, so a hostile page could
+    force a token mint with a mere navigation. ``Sec-Fetch-Site`` is set by the
+    browser and cannot be forged by the attacking page, so denying only the
+    ``cross-site`` value closes that navigation path while leaving same-origin
+    fetches and non-browser clients (which send no fetch metadata) untouched.
+    """
+    if request is None:
+        return False
+    try:
+        value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    except Exception:
+        return False
+    return value == "cross-site"
 
 
 @router.get(
@@ -112,8 +134,20 @@ async def get_ice_servers(
     },
 )
 async def get_voice_channel_info(
-    channel_id: str, current_user: TokenInfo = Depends(get_current_user)
+    channel_id: str,
+    request: Request = None,
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> VoiceChannelInfoResponse:
+    if _cross_site_state_change_blocked(request):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": 403,
+                    "message": "Cross-site state-changing request rejected",
+                }
+            },
+        )
     """
     Get voice channel connection info including ICE servers.
     """
