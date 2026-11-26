@@ -153,10 +153,20 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         # reaches the per-account budget added to bound distributed guessing
         # against the admin account. Match the registration rule so every
         # variant resolves to that account and spends its failure budget.
+        #
+        # Registration's username validator accepts only ASCII word characters
+        # (fullmatch ``^[a-zA-Z0-9_]+$``), so surrounding whitespace can never
+        # be part of a stored name: a padded spelling is just another spelling
+        # of the same principal. Fold it the same way ``blind_index`` folds
+        # e-mail addresses (``.lower().strip()``) before the lookup. Without
+        # this, ``" admin "`` took the unknown-user branch on every guess and
+        # never reached the account-scoped password budget that bounds
+        # distributed guessing from a rotating source pool.
+        principal = username.strip() if isinstance(username, str) else username
         row = db.fetch_one(
             "SELECT id, password_hash, totp_secret, totp_secret_encrypted, "
             "totp_enabled, must_setup_otp FROM admin_users WHERE LOWER(username) = LOWER(?)",
-            (username,),
+            (principal,),
         )
         if not row:
             # Equalize timing with the known-user wrong-password path: an
