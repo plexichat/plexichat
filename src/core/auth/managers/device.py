@@ -384,4 +384,25 @@ class DeviceMixin(AuthManagerProtocol):
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
             )
+        # SECURITY: the socket closes above are worker-local. Publish a
+        # cross-worker revocation so every sibling worker also closes its own
+        # sockets for the sessions just revoked. Without it an already-open
+        # gateway socket on a sibling worker stays authenticated after the
+        # trusted device (and its 2FA-skip sessions) is removed. Bind the
+        # close to the exact revoked session ids so a socket created under a
+        # newer session is not closed by a replayed event. Best-effort: the
+        # DB transition has already committed.
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            emit_security_alert(
+                user_id,
+                "session_revoked",
+                detail={
+                    "revoke": True,
+                    "session_ids": [int(r["id"]) for r in owned],
+                },
+            )
+        except Exception as exc:
+            logger.debug(f"device untrust revocation alert failed: {exc}")
         return True
