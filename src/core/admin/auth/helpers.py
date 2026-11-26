@@ -342,20 +342,47 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
         row = db.fetch_one("SELECT id FROM auth_users WHERE username = ?", (username,))
         if row:
             user_id = row["id"] if isinstance(row, dict) else row[0]
-            db.execute(
-                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                (password_hash, user_id),
+            # SECURITY: the hash write and the auth-session revocation are ONE
+            # credential mutation and must commit atomically. ``auth_sessions``
+            # are verified solely by their ``revoked`` flag plus token hash --
+            # there is no password-version check -- so writing the revoke as a
+            # separate autocommit statement left a window where the new hash was
+            # live while a token stolen under the old credential still worked.
+            # SQLite commits every execute() immediately, so hold both writes in
+            # one transaction; a failure in either rolls the other back. Fall
+            # back to the legacy autocommit behaviour only for DB doubles/drivers
+            # that do not expose transaction control.
+            supports_txn = (
+                hasattr(db, "begin_transaction")
+                and hasattr(db, "commit")
+                and hasattr(db, "rollback")
             )
-            # SECURITY: the hash written above is the account's main-app
-            # credential. A credential reset must retire every session that was
-            # authenticated with the old one, otherwise a stolen session token
-            # survives the reset (the user-facing password-change paths already
-            # do this). Without this, an admin password change only killed the
-            # admin-panel sessions, leaving the account reachable via auth_users.
-            db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
-                (user_id,),
-            )
+            if supports_txn:
+                db.begin_transaction()
+            try:
+                db.execute(
+                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                    (password_hash, user_id),
+                )
+                # A credential reset must retire every session authenticated
+                # with the old hash, otherwise a stolen token survives it.
+                db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
+                    (user_id,),
+                )
+                if supports_txn:
+                    db.commit()
+            except Exception:
+                if supports_txn:
+                    try:
+                        db.rollback()
+                    except Exception as rb_exc:  # pragma: no cover - driver failure
+                        logger.critical(
+                            "password sync rollback failed for admin '%s': %s",
+                            username,
+                            rb_exc,
+                        )
+                raise
             try:
                 from src.core.database import invalidate_pattern
 
@@ -364,7 +391,7 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                 # pre-reset "valid" answer for up to the verify-cache TTL.
                 invalidate_pattern("token_verify:*")
             except Exception as cache_error:
-                # The admin action already committed; the cache TTL is the floor.
+                # The DB transition already committed; the cache TTL is the floor.
                 logger.debug(f"admin user cache invalidate failed: {cache_error}")
         else:
             logger.warning(
