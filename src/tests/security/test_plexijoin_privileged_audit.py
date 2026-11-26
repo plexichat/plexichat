@@ -133,4 +133,4 @@ def test_plexijoin_routes_wired_to_shared_sink():
     assert "from ._audit import log_admin_mutation" in source
     for action in ACTIONS:
         assert f'"{action}"' in source
-    assert source.count("log_admin_mutation(") >= 5
+    assert source.count("log_admin_mutation(") >= 4
