@@ -67,33 +67,64 @@ class DeletionMixin(AuthManagerProtocol):
         # previously made 30-day grace periods expire in ~43 minutes.
         deletion_at = now + (grace_days * 86400 * 1000)
 
-        self._db.execute(
-            "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
-            (deletion_at, user_id),
-        )
-
         record_id = self._generate_id()
         identifier = row["username"]
 
-        self._db.execute(
-            "INSERT INTO auth_deletion_records (id, user_id, identifier_hash, status, scheduled_at) VALUES (?, ?, ?, ?, ?)",
-            (
-                record_id,
-                user_id,
-                hashlib.sha256(identifier.encode()).hexdigest(),
-                "frozen",
-                now,
-            ),
+        # SECURITY: freezing the account (the state write plus its deletion
+        # record) and retiring every auth session (``self.logout_all``) are ONE
+        # credential transition. SQLite runs with isolation_level=None (each
+        # execute() commits immediately), so the old back-to-back autocommit
+        # writes left a half-transition: a crash or a failed session revoke
+        # AFTER the freeze left a "frozen" account whose pre-schedule bearer
+        # sessions still had full access, while a mid-sequence failure left a
+        # deletion record for an account that was never frozen. Hold every DB
+        # write in ONE transaction so a failure anywhere rolls the whole
+        # transition back. Fall back to legacy autocommit only for DB
+        # doubles/drivers without transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
+                (deletion_at, user_id),
+            )
+            self._db.execute(
+                "INSERT INTO auth_deletion_records (id, user_id, identifier_hash, status, scheduled_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    record_id,
+                    user_id,
+                    hashlib.sha256(identifier.encode()).hexdigest(),
+                    "frozen",
+                    now,
+                ),
+            )
+            self.logout_all(user_id)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "account deletion scheduling rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
+        # Record the audit event only after the transition commits, so a
+        # rolled-back schedule cannot leave a phantom SCHEDULED event behind.
         self.deletion_log.log_event(
             user_id,
             "SCHEDULED",
             identifier,
             {"scheduled_at": now, "deletion_at": deletion_at},
         )
-
-        self.logout_all(user_id)
 
         invalidate_pattern(f"user_profile:{user_id}")
         invalidate_pattern(f"user_data:*{user_id}*")
