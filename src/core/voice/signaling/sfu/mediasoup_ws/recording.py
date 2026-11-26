@@ -15,6 +15,12 @@ from ..base import MediaKind, TransportDirection
 from .core import MediasoupWSAdapterCore
 
 
+#: Hard ceiling for retained unrecoverable recorder-teardown diagnostics.
+#: They are write-only, so an adapter churning rooms must not keep one
+#: diagnostic dict per failed teardown for the process lifetime.
+MAX_RETAINED_TEARDOWN_FAILURES = 256
+
+
 def _recording_path_guards() -> tuple[
     Callable[[str], Path],
     Callable[[str | Path, str | Path], Path],
@@ -228,6 +234,10 @@ class RecordingMixin(MediasoupWSAdapterCore):
         failures = getattr(self, "_recording_teardown_failures", None)
         if failures is None:
             failures = self._recording_teardown_failures = {}
+        # Refresh an existing diagnostic first: dicts keep insertion order, so
+        # a repeated teardown failure for one room moves it to the newest slot
+        # instead of growing the registry.
+        failures.pop(room_id, None)
         failures[room_id] = {
             "recording_id": validate_recording_id(info.get("recording_id", "")),
             "consumer_ids": list(info.get("consumer_ids") or []),
@@ -235,6 +245,9 @@ class RecordingMixin(MediasoupWSAdapterCore):
             "reason": reason,
             "failed_at": time.time(),
         }
+        # Hard FIFO cap on this write-only diagnostic registry.
+        while len(failures) > MAX_RETAINED_TEARDOWN_FAILURES:
+            failures.pop(next(iter(failures)))
         logger.error(
             "Recorder teardown for room %s was incomplete at shutdown: %s",
             room_id,
