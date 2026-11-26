@@ -270,6 +270,15 @@ def add_banned_username(
     """Add a pattern to the username blacklist."""
     from src.core.auth.blacklist import invalidate_all_plans
 
+    # Canonicalize exactly as BlacklistManager.add_pattern does. The
+    # username_blacklist UNIQUE(pattern) index is case-/whitespace-sensitive,
+    # while blacklist enforcement folds both sides. A variant spelling of an
+    # existing ban would otherwise insert a second addressable row blocking
+    # the same canonical username, which survives deletion of the first row.
+    pattern = pattern.lower().strip()
+    if not pattern:
+        return False
+
     try:
         db.execute(
             "INSERT INTO username_blacklist (pattern, is_regex, reason, created_by) VALUES (?, ?, ?, ?)",
