@@ -88,10 +88,15 @@ def _wire(monkeypatch):
     servers = SimpleNamespace(
         get_channel=lambda cid, uid: SimpleNamespace(server_id=_SERVER_ID),
         get_member_user_ids=lambda sid: list(_USER_IDS),
+        has_permission=lambda uid, sid, perm, cid=None: (
+            uid in _USER_IDS and perm == "channels.view" and cid == _CHANNEL_ID
+        ),
     )
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)
     monkeypatch.setattr(ws_module, "get_dispatcher", lambda: recorder)
     monkeypatch.setattr(api_module, "get_servers", lambda: servers)
+    monkeypatch.setattr(api_module, "get_messaging", lambda: None)
+    monkeypatch.setattr(api_module, "get_relationships", lambda: None)
     return recorder
 
 

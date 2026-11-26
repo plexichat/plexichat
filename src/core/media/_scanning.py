@@ -223,26 +223,31 @@ class _ScanningMixin:
                     try:
                         import src.api as api_module
 
+                        from src.core.events.gateway_emit import (
+                            resolve_channel_event_recipients,
+                        )
+
                         servers_mod = api_module.get_servers()
                         if servers_mod:
                             channel = servers_mod.get_channel(channel_id, 0)
                             if channel:
                                 server_id = getattr(channel, "server_id", None)
-                                if server_id:
-                                    user_ids = servers_mod.get_member_user_ids(
-                                        server_id
-                                    )
-                        if not user_ids:
-                            messaging_mod = api_module.get_messaging()
-                            if messaging_mod:
-                                participants = messaging_mod.get_participants(
-                                    0, channel_id
-                                )
-                                user_ids = [p.user_id for p in (participants or [])]
+                        # The raw ``get_member_user_ids`` projection is NOT an
+                        # audience: it ignores ``channels.view``, so a message
+                        # body (content) from a restricted/private channel was
+                        # fanned out to every server member. Resolve through
+                        # the shared, fail-closed channel-event resolver; it
+                        # also handles DM/group conversations and private
+                        # threads. An unresolvable audience yields no
+                        # recipients instead of a server-wide leak.
+                        user_ids = resolve_channel_event_recipients(
+                            channel_id, guild_id=server_id
+                        )
                     except Exception as e:
                         logger.warning(
                             f"Failed to resolve user_ids for channel {channel_id}: {e}"
                         )
+                        user_ids = []
 
                 if not user_ids:
                     return
