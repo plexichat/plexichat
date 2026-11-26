@@ -981,11 +981,73 @@ def emit_invite_create(server_id: int, invite: Dict[str, Any]) -> None:
     )
 
 
+def _invite_delete_recipients(server_id: int) -> List[int]:
+    """Audience for INVITE_DELETE: members authorized to manage invites.
+
+    ``code`` is a bearer credential -- the same secret INVITE_CREATE already
+    refuses to hand to every member (and which is redacted from logs
+    elsewhere). Dispatching with only a ``server_id`` lets the router widen
+    INVITE_DELETE to every member of the server. Resolve an explicit audience
+    instead, so a member whose invite grant was revoked does not receive the
+    code. Fail closed: no permission source or no server id means no
+    recipients.
+    """
+    sid = _coerce_scope_id(server_id)
+    if sid is None:
+        return []
+    try:
+        import src.api as api
+
+        servers = api.get_servers()
+    except Exception:
+        servers = None
+    if servers is None:
+        return []
+    has_permission = getattr(servers, "has_permission", None)
+    if not callable(has_permission):
+        return []
+    try:
+        member_ids = servers.get_member_user_ids(sid) or []
+    except Exception:
+        member_ids = []
+
+    recipients: List[int] = []
+    for uid in member_ids:
+        # Only genuine ints from the raw member projection are admitted.
+        if type(uid) is not int:
+            continue
+        allowed = False
+        try:
+            allowed = bool(has_permission(uid, sid, "invites.manage"))
+        except Exception:
+            allowed = False
+        if not allowed:
+            try:
+                allowed = bool(has_permission(uid, sid, "invites.create"))
+            except Exception:
+                allowed = False
+        if allowed:
+            recipients.append(uid)
+
+    seen: set = set()
+    ordered: List[int] = []
+    for uid in recipients:
+        if uid not in seen:
+            seen.add(uid)
+            ordered.append(uid)
+    return ordered
+
+
 @_non_raising
 def emit_invite_delete(server_id: int, code: str) -> None:
+    # The code is an invite credential: scope the audience to members who can
+    # manage/create invites instead of letting the router expand ``server_id``
+    # to every member of the server.
+    recipients = _invite_delete_recipients(server_id)
     _emit(
         EventType.INVITE_DELETE,
         {"guild_id": str(server_id), "code": code},
+        user_ids=recipients,
         server_id=server_id,
     )
 
