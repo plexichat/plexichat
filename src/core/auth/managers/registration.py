@@ -238,14 +238,34 @@ class RegistrationMixin(AuthManagerProtocol):
         except (KeyError, IndexError, TypeError):
             return None
 
+    def _audit_failed_email_verification(self, user_id: Optional[int]) -> None:
+        """Record a rejected email-verification attempt.
+
+        The public route collapses every refusal into one uniform 400 and only
+        emitted a log line, so a brute-forced, replayed or tampered token left
+        no operator-trail row even though the success path and every other
+        auth outcome are recorded. Emit a failed EMAIL_VERIFIED row with a
+        fixed reason only: no submitted token and no raw IP in the encrypted
+        details. The public response is unchanged, so this operator-only row
+        cannot become an account-existence oracle.
+        """
+        self._log_audit(
+            AuditEventType.EMAIL_VERIFIED,
+            user_id,
+            False,
+            details={"reason": "email_verification_failed"},
+        )
+
     def verify_email(self, token: str) -> bool:
         parsed = parse_token(token)
         if not parsed or parsed["token_type"] != "email":
+            self._audit_failed_email_verification(None)
             return False
         rec = self._db.fetch_one(
             "SELECT * FROM auth_email_tokens WHERE id = ?", (parsed["id"],)
         )
         if not rec:
+            self._audit_failed_email_verification(None)
             return False
         # Column order of SELECT *: id(0), user_id(1), token_hash(2),
         # token_type(3), expires_at(4), used(5), created_at(6).
@@ -263,10 +283,13 @@ class RegistrationMixin(AuthManagerProtocol):
         # permanent account-verification credential. Route it through
         # ``is_expired`` (bounded, fail-closed parse) instead.
         if used or is_expired(expires_at, now):
+            self._audit_failed_email_verification(user_id)
             return False
         if token_type != "verify_email":
+            self._audit_failed_email_verification(user_id)
             return False
         if not verify_token_hash(parsed["secret"], token_hash or ""):
+            self._audit_failed_email_verification(user_id)
             return False
 
         # M3: atomic single-use consumption. The SELECT above is only a
@@ -312,6 +335,7 @@ class RegistrationMixin(AuthManagerProtocol):
             "SELECT email_index FROM auth_users WHERE id = ?", (user_id,)
         )
         if not row or not row.get("email_index"):
+            self._audit_failed_email_verification(user_id)
             return False
         email_index = row["email_index"]
 
@@ -332,6 +356,7 @@ class RegistrationMixin(AuthManagerProtocol):
                     logger.debug(f"registration cursor close failed: {exc}")
             if rowcount != 1:
                 self._db.rollback()
+                self._audit_failed_email_verification(user_id)
                 return False
 
             # ``auth_email_tokens`` has no address column (token_hash is just
@@ -353,6 +378,7 @@ class RegistrationMixin(AuthManagerProtocol):
                     logger.debug(f"registration cursor close failed: {exc}")
             if verified_rowcount != 1:
                 self._db.rollback()
+                self._audit_failed_email_verification(user_id)
                 return False
 
             self._db.commit()
