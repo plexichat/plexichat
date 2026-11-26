@@ -203,6 +203,11 @@ _AUTH_STATE_TABLES = (
     # instance's cached used=0 row, so a consumed reset link stays
     # replayable for the cache TTL.
     "auth_email_tokens",
+    # 2FA challenges carry single-use credential state: the used flag and
+    # attempts counter gate step-up authentication in complete_2fa(). A peer
+    # worker consuming a challenge cannot evict this instance's cached
+    # used=0 row, so a dead challenge stays usable for the cache TTL.
+    "auth_2fa_challenges",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
