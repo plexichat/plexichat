@@ -17,6 +17,7 @@ import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.threads import (
     ThreadCreateRequest,
@@ -52,7 +53,7 @@ def _thread_to_response(thread) -> ThreadResponse:
         channel_id=SnowflakeID(thread.channel_id),
         server_id=SnowflakeID(thread.server_id),
         owner_id=SnowflakeID(thread.owner_id),
-        name=thread.name,
+        name=redact_secrets(thread.name),
         thread_type=thread_type,
         state=state,
         parent_message_id=(
