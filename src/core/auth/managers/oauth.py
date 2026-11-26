@@ -50,6 +50,30 @@ class OAuthMixin(AuthManagerProtocol):
             logger.warning(f"Failed to encrypt external_id: {e}")
             return None
 
+    def _audit_failed_oauth_login(
+        self, user_id: Optional[int], ip_address: Optional[str], reason: str
+    ) -> None:
+        """Record a refused OAuth login in the encrypted audit sink.
+
+        The public callback collapses every refusal into a uniform 401/400 and
+        only logs it, so repeated attempts against a locked or
+        deletion-scheduled account (and age-gate / link failures) left no
+        operator-trail row even though the success path and the register-error
+        branch are recorded. Emit a failed LOGIN_FAILED row with a fixed reason
+        only: no submitted provider assertion, email, external id or raw IP in
+        the encrypted details. The public response is unchanged, so this
+        operator-only row cannot become an account-existence oracle. The source
+        IP still goes through the normal encrypted blind-indexed path used by
+        every other LOGIN_FAILED row.
+        """
+        self._log_audit(
+            AuditEventType.LOGIN_FAILED,
+            user_id,
+            False,
+            ip_address,
+            details={"reason": reason},
+        )
+
     def oauth_login(
         self,
         provider: str,
@@ -111,6 +135,9 @@ class OAuthMixin(AuthManagerProtocol):
             accounts_config = self._config.get("accounts", {})
             if accounts_config.get("age_gate_enabled", False):
                 if age is None and dob is None:
+                    self._audit_failed_oauth_login(
+                        None, ip_address, "oauth_age_verification_required"
+                    )
                     return AuthResult(
                         status=AuthStatus.FAILED, message="Age verification required"
                     )
@@ -183,6 +210,9 @@ class OAuthMixin(AuthManagerProtocol):
 
         user_obj = self.get_user(user_id)
         if not user_obj:
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_user_creation_failed"
+            )
             return AuthResult(status=AuthStatus.FAILED, message="User creation failed")
 
         row = self._db.fetch_one(
@@ -190,12 +220,18 @@ class OAuthMixin(AuthManagerProtocol):
             (user_id,),
         )
         if row and row.get("deletion_status") == "frozen":
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_account_scheduled_for_deletion"
+            )
             return AuthResult(
                 status=AuthStatus.FAILED,
                 message="Account is scheduled for deletion",
             )
 
         if user_obj.account_locked:
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_account_locked"
+            )
             return AuthResult(status=AuthStatus.FAILED, message="Account locked")
 
         # Mirror password login / passkey auth / complete_2fa: an OAuth login
@@ -207,6 +243,9 @@ class OAuthMixin(AuthManagerProtocol):
         if accounts_config.get("require_email_verification", False) and not bool(
             row.get("email_verified", 0)
         ):
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_email_not_verified"
+            )
             raise EmailNotVerifiedError("Email not verified")
 
         # OAuth login must respect 2FA exactly like password login; otherwise a
