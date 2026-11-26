@@ -7,6 +7,10 @@ from src.api.schemas.servers import (
 )
 from src.api.schemas.common import SnowflakeID
 
+# Non-admin server list/detail reads echo stored free text; scrub it
+# on read so a legacy row with a pasted credential cannot leak.
+from src.core.telemetry.scrubbing import redact_secrets
+
 DEFAULT_ICON_SIZE_LIMIT = 2 * 1024 * 1024
 
 
@@ -15,8 +19,8 @@ def _server_to_response(server) -> ServerResponse:
     icon_url = getattr(server, "icon_url", None)
     return ServerResponse(
         id=SnowflakeID(server.id),
-        name=server.name,
-        description=getattr(server, "description", None),
+        name=redact_secrets(server.name),
+        description=redact_secrets(getattr(server, "description", None)),
         icon_url=icon_url,
         owner_id=SnowflakeID(server.owner_id),
         member_count=getattr(server, "member_count", 0),
