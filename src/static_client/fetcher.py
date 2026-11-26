@@ -16,10 +16,11 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -665,15 +666,43 @@ def list_installed_versions(install_dir: Path) -> List[InstalledVersion]:
     return out
 
 
+# Static-client asset requests call ``current_install_path()`` (and config.js
+# calls ``current_version()``) on every request, so this marker used to be
+# stat'd, opened, read and stripped once per asset. The active version changes
+# only when a new client install is activated, so memoize the parsed value by
+# the marker's (mtime_ns, size): an unchanged marker is served from memory and
+# an atomic ``write_current_version`` moves the key. Bounded to a handful of
+# install roots so a stream of distinct paths cannot grow the process without
+# limit; the version string is still validated by ``current_install_path``.
+_CURRENT_VERSION_CACHE_MAX = 8
+_current_version_cache: Dict[str, Tuple[Tuple[int, int], Optional[str]]] = {}
+_current_version_cache_lock = threading.Lock()
+
+
 def read_current_version(install_dir: Path) -> Optional[str]:
     """Read the active version string from ``<install_dir>/current_version``."""
     marker = install_dir / "current_version"
-    if not marker.is_file():
-        return None
+    cache_key = str(marker)
     try:
-        return marker.read_text(encoding="utf-8").strip() or None
+        stat = marker.stat()
+    except OSError:
+        with _current_version_cache_lock:
+            _current_version_cache.pop(cache_key, None)
+        return None
+    version = (stat.st_mtime_ns, stat.st_size)
+    with _current_version_cache_lock:
+        cached = _current_version_cache.get(cache_key)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+    try:
+        value = marker.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+    with _current_version_cache_lock:
+        if len(_current_version_cache) >= max(1, _CURRENT_VERSION_CACHE_MAX):
+            _current_version_cache.clear()
+        _current_version_cache[cache_key] = (version, value)
+    return value
 
 
 def write_current_version(install_dir: Path, version: str) -> None:
@@ -683,6 +712,8 @@ def write_current_version(install_dir: Path, version: str) -> None:
     tmp = marker.with_suffix(".tmp")
     tmp.write_text(version, encoding="utf-8")
     os.replace(tmp, marker)
+    with _current_version_cache_lock:
+        _current_version_cache.pop(str(marker), None)
 
 
 def prune_old_versions(
