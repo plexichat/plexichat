@@ -36,6 +36,12 @@ from src.api.schemas.common import (
     SnowflakeIDParam,
 )
 from src.core import applications
+# Read-time scrub: bot profile description/short_description and profile
+# URLs are developer-supplied free text stored verbatim in
+# app_bot_profiles. Write-time validation only protects new rows; a
+# credential pasted into an older row must not reach an anonymous viewer
+# of this public (non-admin) profile read.
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.security.hardening import parse_id
 from src.core.applications.exceptions import (
     ApplicationNotFoundError,
@@ -712,16 +718,7 @@ async def review_bot_request(
 
 
 @router.get(
-    "/profiles/{application_id}",
-    response_model=BotProfileResponse,
-    summary="Get a bot's public profile",
-    responses={
-        400: {"model": ErrorResponse, "description": "Invalid application ID"},
-        404: {"model": ErrorResponse, "description": "Profile not found"},
-        500: {"model": ErrorResponse, "description": "Internal server error"},
-    },
-)
-async def get_bot_profile(
+  async def get_bot_profile(
     application_id: SnowflakeIDParam,
     current_user: Optional[TokenInfo] = Depends(get_optional_user),
 ):
@@ -751,13 +748,13 @@ async def get_bot_profile(
             )
         return BotProfileResponse(
             application_id=str(profile.application_id),
-            description=profile.description,
-            short_description=profile.short_description,
-            avatar_url=profile.avatar_url,
-            banner_url=profile.banner_url,
-            website_url=profile.website_url,
-            support_url=profile.support_url,
-            github_url=profile.github_url,
+            description=redact_secrets(profile.description),
+            short_description=redact_secrets(profile.short_description),
+            avatar_url=redact_secrets(profile.avatar_url),
+            banner_url=redact_secrets(profile.banner_url),
+            website_url=redact_secrets(profile.website_url),
+            support_url=redact_secrets(profile.support_url),
+            github_url=redact_secrets(profile.github_url),
             tags=profile.tags,
             nsfw=profile.nsfw,
             private=profile.private,
@@ -773,6 +770,15 @@ async def get_bot_profile(
 
 
 @router.put(
+    "/profiles/{application_id}",
+    response_model=BotProfileResponse,
+    summary="Update a bot's profile",
+    responses={
+        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        403: {"model": ErrorResponse, "description": "Permission denied"},
+        404: {"model": ErrorResponse, "description": "Application not found"},
+    },
+)
     "/profiles/{application_id}",
     response_model=BotProfileResponse,
     summary="Update a bot's profile",
