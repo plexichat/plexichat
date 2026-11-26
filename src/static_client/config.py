@@ -14,6 +14,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import utils.config as _config
 
+from src.core.security.hardening import (
+    HardeningViolation,
+    require_http_url,
+)
+
 
 @dataclass(frozen=True)
 class GitLabConfig:
@@ -31,6 +36,24 @@ class GitLabConfig:
     # checksum asset can opt out explicitly, but the secure default is to
     # refuse.
     require_sha256: bool = True
+
+    def __post_init__(self) -> None:
+        """Screen the configured GitLab API base URL through the shared gate.
+
+        ``static_client.git_lab.api_url`` is operator config, but it is the base
+        URL of the outbound HTTP client that performs the automatic update check
+        and sends the ``PRIVATE-TOKEN`` header. Without the shared shape gate a
+        value with embedded credentials, a backslash authority, control
+        characters or a non-http(s) scheme reaches ``requests`` verbatim, where
+        the parser and the HTTP client disagree about the host actually
+        contacted. Fail closed when the config is read.
+        """
+        try:
+            validated = require_http_url(self.api_url, "GitLab API URL")
+        except HardeningViolation as exc:
+            raise ValueError(f"Invalid GitLab API URL: {exc}") from exc
+        if validated != self.api_url:
+            object.__setattr__(self, "api_url", validated)
 
     def resolved_token(self) -> Optional[str]:
         """Return the configured private token from the environment, if any."""
