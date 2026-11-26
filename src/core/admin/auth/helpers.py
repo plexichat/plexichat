@@ -391,6 +391,31 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                     "WHERE user_id = ? AND token_type IN ('reset_password', 'verify_email') AND used = 0",
                     (user_id,),
                 )
+                # SECURITY: this admin rotation is also a credential transition
+                # for the linked main-app account, so every authorized-app
+                # grant and outstanding authorization code minted under the old
+                # credential must die with it. ``verify_access_token`` and
+                # ``refresh_token`` validate only the token row (hash/revoked/
+                # expiry) and never re-check the password, so a grant captured
+                # before the rotation keeps acting as the user for its whole
+                # lifetime; an unspent code could be redeemed afterwards to
+                # mint a fresh grant that escapes a grant-only revoke. The
+                # user-facing change/reset paths already retire both inside
+                # their hash-write transaction; the admin path must match.
+                # Keep these writes inside the SAME transaction as the hash
+                # write so a failure aborts the rotation rather than leaving
+                # stale bearer credentials live. The ``revoked = 0`` / ``used = 0``
+                # guards keep the writes bounded and idempotent.
+                db.execute(
+                    "UPDATE app_oauth_tokens SET revoked = 1 "
+                    "WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+                db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE user_id = ? AND used = 0",
+                    (user_id,),
+                )
                 if supports_txn:
                     db.commit()
             except Exception:
