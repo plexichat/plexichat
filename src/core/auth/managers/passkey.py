@@ -55,6 +55,19 @@ class PasskeyMixin(AuthManagerProtocol):
         )
 
         if not credential:
+            # A rejected WebAuthn registration ceremony is a security-
+            # relevant refusal (forged/replayed/malformed attestation).
+            # Every other passkey outcome writes an audit row, and the
+            # public route collapses this refusal into a uniform 400 with
+            # only a log line, leaving no operator-trail record. Emit a
+            # failed PASSKEY_REGISTERED row with a fixed reason only: no
+            # submitted challenge/credential, no email and no raw IP.
+            self._log_audit(
+                AuditEventType.PASSKEY_REGISTERED,
+                user_id,
+                False,
+                details={"reason": "passkey_registration_failed"},
+            )
             return None
 
         self._log_audit(
