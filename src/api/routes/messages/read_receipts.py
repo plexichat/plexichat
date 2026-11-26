@@ -155,6 +155,85 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
     _gate_alias()
 
 
+def _viewer_can_read_conversation(user_id: int, conversation_id: int, servers_mod) -> bool:
+    """Fail-closed viewer gate for one aggregate unread-count row.
+
+    ``messaging.get_unread_count(user)`` is seeded from ``msg_participants``;
+    for a server channel, parent-server membership grants participation
+    regardless of the per-channel ``messages.read`` grant. Returning such a
+    count from ``GET /users/@me/unread`` discloses a private channel's
+    existence and unread activity to a viewer who cannot read it. Mirror the
+    single-channel unread route's live-view requirement and the recent-chats
+    ``messages.read`` gate: resolve the backing server channel from either the
+    channel-id or conversation-id spelling, require both a live view grant and
+    ``messages.read``, and drop the row on any unproven lookup. Genuine
+    DM/group conversations have no backing channel and stay governed by the
+    messaging layer's participation boundary.
+    """
+    if servers_mod is None:
+        # Without a servers store a private-channel alias cannot be ruled out;
+        # the unwired-dependency invariant requires denying, not skipping.
+        return False
+    if getattr(servers_mod, "_setup_complete", True) is False:
+        # Present but uninitialized: no server-channel store exists in this
+        # runtime, so every conversation here is a DM/group.
+        return True
+
+    get_channel = getattr(servers_mod, "get_channel", None)
+    channel_exists = getattr(servers_mod, "channel_exists", None)
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+
+    channel_id = None
+    server_id = None
+    if callable(channel_exists):
+        try:
+            if channel_exists(conversation_id):
+                channel_id = conversation_id
+        except Exception:
+            return False
+    if channel_id is None and callable(reverse):
+        try:
+            info = reverse(conversation_id)
+        except Exception:
+            return False
+        if isinstance(info, dict):
+            channel_id = info.get("id")
+            server_id = info.get("server_id")
+    if channel_id is None:
+        return True  # genuine DM/group: participation is the only boundary
+
+    # A backing server channel exists. Require a live view grant from the same
+    # resolver the single-channel unread route uses, then messages.read.
+    if callable(get_channel):
+        try:
+            channel = get_channel(channel_id, user_id)
+        except Exception:
+            return False
+        if channel is None:
+            return False
+        if server_id is None:
+            server_id = (
+                channel.get("server_id")
+                if isinstance(channel, dict)
+                else getattr(channel, "server_id", None)
+            )
+    elif server_id is None:
+        # No view accessor and no server id from the reverse lookup: the live
+        # view grant cannot be proven.
+        return False
+
+    if not server_id:
+        return False
+
+    has_permission = getattr(servers_mod, "has_permission", None)
+    if not callable(has_permission):
+        return False
+    try:
+        return bool(has_permission(user_id, server_id, "messages.read", channel_id))
+    except Exception:
+        return False
+
+
 def _filter_blocked_dm_ack_recipients(actor_id, user_ids, relationships=None):
     """Drop DM read-receipt recipients who have a block with the ACK actor.
 
@@ -797,6 +876,20 @@ def get_all_unread_counts(
 
     try:
         counts = messaging.get_unread_count(current_user.user_id)
+        servers_mod = api.get_servers()
+        # Aggregate counts are seeded from msg_participants; for a server
+        # channel, parent-server membership grants participation regardless of
+        # the per-channel messages.read grant. Gate every conversation with the
+        # same viewer/read check the single-channel unread route and
+        # recent-chats apply, dropping unreadable rows before counting. Fail
+        # closed on any unproven lookup while preserving the response shape.
+        counts = {
+            conv_id: count
+            for conv_id, count in counts.items()
+            if _viewer_can_read_conversation(
+                current_user.user_id, conv_id, servers_mod
+            )
+        }
         # Convert int keys to string for JSON
         return AllUnreadCountsResponse(
             unread_counts={str(k): v for k, v in counts.items()}
