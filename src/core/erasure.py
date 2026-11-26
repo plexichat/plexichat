@@ -399,14 +399,19 @@ def purge_user_conversations(db: Any, user_id: int) -> List[int]:
         _execute(db, "DELETE FROM thread_threads WHERE id = ?", (thread_id,))
 
     removed: List[int] = []
+    # Companion set keeps the membership test O(1): the old `cid in removed`
+    # scanned the growing list once per conversation (quadratic on a purge).
+    removed_set: set[int] = set()
     for cid in owned_thread_conversations:
         delete_conversation(db, cid)
         removed.append(cid)
+        removed_set.add(cid)
     for cid in conversation_ids:
-        if cid in removed or cid in shared_ids or cid in live_channel_ids:
+        if cid in removed_set or cid in shared_ids or cid in live_channel_ids:
             continue
         delete_conversation(db, cid)
         removed.append(cid)
+        removed_set.add(cid)
     return removed
 
 
