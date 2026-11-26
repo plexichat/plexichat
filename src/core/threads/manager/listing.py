@@ -25,6 +25,14 @@ from .protocol import ThreadProtocol
 # sidestepped (non-integer / non-finite values are rejected outright).
 _MAX_ARCHIVED_THREAD_PAGE = 200
 
+# GET /channels/{id}/threads used to SELECT every active thread in a channel
+# with no LIMIT (thread_threads grows by one row per created thread) and
+# decrypt/serialize all of them on every request. The HTTP route supplies
+# capped limit/offset; ``limit=None`` keeps the full-list read for internal
+# callers, exactly as before.
+MAX_ACTIVE_THREAD_PAGE = 200
+MAX_ACTIVE_THREAD_OFFSET = 1_000_000
+
 
 class ThreadListingMixin(ThreadProtocol):
     def _channel_view_allowed(
@@ -66,7 +74,13 @@ class ThreadListingMixin(ThreadProtocol):
 
         return thread
 
-    def get_active_threads(self, user_id: int, channel_id: int) -> List[Thread]:
+    def get_active_threads(
+        self,
+        user_id: int,
+        channel_id: int,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Thread]:
         channel = _get_channel(self._db, channel_id)
         if not channel:
             raise ChannelNotFoundError(f"Channel {channel_id} not found")
@@ -77,15 +91,39 @@ class ThreadListingMixin(ThreadProtocol):
         # ``thread_members`` probe: the LEFT JOIN annotates each row with the
         # caller's membership marker, so private-thread visibility stays
         # membership-gated without a second round trip.
-        rows = self._db.fetch_all(
-            """SELECT t.*, m.user_id AS membership_user_id
+        # Reject oversized bounds before any DB read. SQLite treats a negative
+        # LIMIT as unlimited, so clamp through bounded_int rather than
+        # interpolating a raw query value. ``None`` preserves the historical
+        # unbounded read for internal callers working as before.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_ACTIVE_THREAD_PAGE, default=MAX_ACTIVE_THREAD_PAGE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0,
+            maximum=MAX_ACTIVE_THREAD_OFFSET, default=0,
+        )
+
+        listing_sql = """SELECT t.*, m.user_id AS membership_user_id
                FROM thread_threads t
                LEFT JOIN thread_members m
                  ON m.thread_id = t.id AND m.user_id = ?
                WHERE t.channel_id = ? AND t.state = ? AND t.deleted = 0
-               ORDER BY t.last_message_at DESC NULLS LAST""",
-            (user_id, channel_id, ThreadState.ACTIVE.value),
-        )
+               ORDER BY t.last_message_at DESC NULLS LAST"""
+        params: tuple = (user_id, channel_id, ThreadState.ACTIVE.value)
+        if safe_limit is not None:
+            listing_sql += " LIMIT ? OFFSET ?"
+            params = (
+                user_id,
+                channel_id,
+                ThreadState.ACTIVE.value,
+                safe_limit,
+                safe_offset,
+            )
+        rows = self._db.fetch_all(listing_sql, params)
 
         threads = []
         member_thread_ids = {

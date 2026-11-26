@@ -291,9 +291,16 @@ def unlock_thread(user_id: int, thread_id: int) -> Thread:
 # === Thread Listing ===
 
 
-def get_active_threads(user_id: int, channel_id: int) -> List[Thread]:
-    """Get active threads in a channel."""
-    return _get_manager().get_active_threads(user_id, channel_id)
+def get_active_threads(
+    user_id: int,
+    channel_id: int,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Thread]:
+    """Return one bounded page of active threads in a channel."""
+    return _get_manager().get_active_threads(
+        user_id, channel_id, limit=limit, offset=offset
+    )
 
 
 def get_archived_threads(

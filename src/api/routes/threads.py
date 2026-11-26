@@ -243,6 +243,12 @@ def _map_thread_exception(e: Exception) -> Optional[HTTPException]:
 )
 async def list_channel_threads(
     channel_id: str,
+    # SECURITY: thread_threads is attacker-growable (one row per created
+    # thread) and this route loaded/serialized every active thread in a
+    # channel on each request. Bound both the page size and how deep a
+    # caller may page. Internal no-limit callers are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> List[ThreadResponse]:
     threads_mod = _get_threads()
@@ -254,7 +260,9 @@ async def list_channel_threads(
             detail={"error": {"code": 400, "message": "Invalid channel ID"}},
         )
     try:
-        threads = threads_mod.get_active_threads(current_user.user_id, cid)
+        threads = threads_mod.get_active_threads(
+            current_user.user_id, cid, limit=limit, offset=offset
+        )
         return [_thread_to_response(t) for t in (threads or [])]
     except HTTPException:
         raise
