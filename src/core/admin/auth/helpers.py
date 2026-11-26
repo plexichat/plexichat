@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
 from src.core.auth.replay import BoundedReplayGuard
+from src.core.auth.tokens import is_expired
 
 
 # An OTP challenge is a single-attempt credential: validation must consume it.
@@ -128,7 +129,9 @@ def _validate_otp_challenge(
         logger.debug("OTP validation failed: unknown challenge")
         return False
 
-    if payload["expires_at"] < now:
+    # Fail closed on a corrupt/out-of-range expiry (bad parse, seconds/ms
+    # mix-up, non-numeric value): a raw `<` would treat it as still live.
+    if is_expired(payload["expires_at"], now):
         logger.debug("OTP validation failed: Challenge expired")
         return False
 
