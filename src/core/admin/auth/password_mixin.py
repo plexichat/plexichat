@@ -445,6 +445,27 @@ def force_password_change_target(
             "(hierarchy changed concurrently)",
         )
 
+    # Revoking the target's live admin sessions is part of this mutation, not
+    # a side effect for the caller to perform after we return. The flag is
+    # only consulted at login, so a bearer token minted before an operator
+    # forced this rotation stays valid until natural expiry unless its row is
+    # deleted. Issuing the DELETE *after* the service committed split the flag
+    # flip and the revocation across two autocommit writes: a crash or a
+    # failed DELETE in that window left the suspected-compromised account
+    # still able to use old admin tokens. Execute it here so it lands in the
+    # same transaction as the flag update (and rolls back with it).
+    if not rollback_supported:
+        try:
+            db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+        except Exception as del_exc:  # pragma: no cover - driver failure
+            logger.critical(
+                "force_password_change: session revocation failed for admin %s "
+                "(no transaction support): %s",
+                target_id,
+                del_exc,
+            )
+            return False, f"Could not revoke admin sessions: {del_exc}"
+
     # Transactional path: emit the audit under the same transaction
     # and rollback on any failure so the UPDATE and the audit row
     # stay synchronised.
@@ -484,6 +505,28 @@ def force_password_change_target(
                     rb_exc,
                 )
             return False, f"Audit log failed: {audit_failed}"
+        # Revoke live admin sessions under this same transaction, after the
+        # audit gate has passed and before COMMIT, so the flag, the audit row
+        # and the session eviction become visible atomically.
+        try:
+            db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+        except Exception as del_exc:
+            logger.critical(
+                "force_password_change: session revocation failed for admin %s; "
+                "rolling back: %s",
+                target_id,
+                del_exc,
+            )
+            try:
+                db.rollback()
+            except Exception as rb_exc:  # pragma: no cover
+                logger.critical(
+                    "force_password_change: rollback after failed session "
+                    "revocation also failed for admin %s: %s",
+                    target_id,
+                    rb_exc,
+                )
+            return False, f"Could not revoke admin sessions: {del_exc}"
         try:
             db.commit()
         except Exception as commit_exc:  # pragma: no cover

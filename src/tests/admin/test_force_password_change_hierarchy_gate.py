@@ -48,6 +48,12 @@ def hierarchy(monkeypatch):
 
     def _fake_target(**kwargs):
         calls.append(kwargs)
+        # Session revocation moved into the service transaction; simulate it
+        # here so this wrapper-level test still exercises the full contract.
+        db.execute(
+            "DELETE FROM admin_sessions WHERE admin_id = ?",
+            (kwargs["target_admin_id"],),
+        )
         return True, "done"
 
     # Stub only the mutation so this module tests the wrapper's authorization

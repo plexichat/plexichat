@@ -391,10 +391,10 @@ def force_password_change(
 
     Routes pass an explicit ``int`` here; coercion is delegated to the
     underlying service method so bad input produces a clean 400 instead
-    of a 500 from a swallowed :class:`ValueError`.  The audit log entry
-    and the SQL UPDATE are written back-to-back by the service layer, so
-    callers never need to drop into raw SQL or to ``log_admin_action``
-    themselves.
+    of a 500 from a swallowed :class:`ValueError`.  The audit log entry,
+    the force-flag UPDATE and the target's session revocation are written
+    inside one transaction by the service layer, so callers never need to
+    drop into raw SQL or to ``log_admin_action`` themselves.
     """
     from .auth.password_mixin import force_password_change_target
     from .permissions import can_manage_admin
@@ -442,15 +442,11 @@ def force_password_change(
         target_admin_id=target_id,
         client_ip=client_ip,
     )
-    # The force_password_change flag is only consulted at login
-    # (check_password_change_required); no admin route gates on it. Without
-    # dropping the target's existing admin sessions, a bearer token minted
-    # before this operator-mandated revocation keeps authorising admin actions
-    # until natural expiry. Every other password-change path revokes sessions;
-    # do the same here, and only on the success path so a refused/failed
-    # mutation (e.g. audit failure) has no side effect.
-    if result[0]:
-        db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+    # Session revocation now lives inside ``force_password_change_target``'s
+    # transaction alongside the flag UPDATE and audit row. Doing it here,
+    # after the service has committed, split the mutation into two autocommit
+    # writes and could leave a forced-rotation target's pre-existing admin
+    # bearer tokens live.
     return result
 
 
