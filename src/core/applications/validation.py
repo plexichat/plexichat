@@ -13,12 +13,14 @@ import re
 from typing import Any, List, Optional
 from urllib.parse import urlparse
 
+from src.core.security.errors import OutboundUrlRejected
 from src.core.security.hardening import (
     HardeningViolation,
     reject_control_characters,
     require_http_url,
     require_https_url,
 )
+from src.core.security.outbound import parse_outbound_url
 
 #: OAuth callback allow-lists are small; anything larger is an enumeration risk.
 MAX_REDIRECT_URIS = 20
@@ -203,6 +205,16 @@ def validate_webhook_url(value: Any, *, field: str = "webhook_url") -> Optional[
     url = require_https_url(text, field)
     if urlparse(url).fragment:
         raise HardeningViolation(f"{field} must not contain a fragment")
+    # The shape check above is not enough: an absolute HTTPS URL can still
+    # name loopback, link-local (cloud metadata), private or otherwise
+    # non-public space. A configured server-to-server callback is an outbound
+    # target, so run it through the shared SSRF gate like the other URL-bearing
+    # config boundaries. Fail closed and keep the resolved address out of the
+    # client-facing error.
+    try:
+        parse_outbound_url(url, field)
+    except OutboundUrlRejected as exc:
+        raise HardeningViolation(f"{field} targets a forbidden address") from exc
     return url
 
 
