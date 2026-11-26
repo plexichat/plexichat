@@ -450,38 +450,61 @@ class WebhookRetryQueue:
         """
         Get and ATOMICALLY CLAIM all webhook deliveries that are due.
 
-        Each returned row is transitioned ``pending``/``retrying`` ->
-        ``delivering`` via a conditional ``UPDATE ... WHERE status IN
-        ('pending', 'retrying')`` guarded by rowcount, so concurrent
-        workers can never pick up (and double-deliver) the same record.
+        The whole due batch is claimed in ONE statement: an
+        ``UPDATE ... WHERE id IN (SELECT ... LIMIT ?) ... RETURNING *``.
+        The ``RETURNING`` rows are exactly the ones THIS statement flipped
+        from ``pending``/``retrying`` to ``delivering``, so a concurrent
+        worker that already claimed a subset can never be double-delivered
+        by us. This keeps the old compare-and-swap guarantee but replaces
+        one claim query per recipient with a single bounded claim query.
         Callers must resolve every claimed record through
         ``mark_success`` / ``mark_failure``; records whose worker dies
         mid-delivery are re-claimed by :meth:`cleanup_expired` once the
         24h window lapses.
         """
         now = self._get_timestamp()
-        rows = self._db.fetch_all(
-            """SELECT * FROM webhook_retry_queue
-               WHERE status IN ('pending', 'retrying')
-                 AND next_retry_at <= ?
-               ORDER BY next_retry_at ASC
-               LIMIT ?""",
-            (now, limit),
-        )
-        results = []
-        for row in rows:
-            data = dict(row)
-            # Atomic claim: only THIS worker flips the row to
-            # 'delivering'; a racing worker's UPDATE matches zero rows.
-            cursor = self._db.execute(
-                """UPDATE webhook_retry_queue
-                   SET status = 'delivering', updated_at = ?
-                   WHERE id = ? AND status IN ('pending', 'retrying')""",
-                (now, data["id"]),
-            )
-            if int(getattr(cursor, "rowcount", 0) or 0) != 1:
-                continue
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, self.MAX_LIMIT))
 
+        # One atomic claim for the entire batch. The subquery selects the
+        # same due rows as the old SELECT (eligible status, due time, oldest
+        # first); the outer status guard makes each row a compare-and-swap,
+        # and RETURNING reports only the rows this statement actually
+        # changed. No per-row UPDATE round-trip and no pre-claim SELECT.
+        cursor = self._db.execute(
+            """UPDATE webhook_retry_queue
+               SET status = 'delivering', updated_at = ?
+               WHERE id IN (
+                   SELECT id FROM webhook_retry_queue
+                   WHERE status IN ('pending', 'retrying')
+                     AND next_retry_at <= ?
+                   ORDER BY next_retry_at ASC
+                   LIMIT ?
+               )
+               AND status IN ('pending', 'retrying')
+               RETURNING *""",
+            (now, now, limit),
+        )
+        try:
+            raw_rows = cursor.fetchall()
+            columns = [d[0] for d in (cursor.description or [])]
+        finally:
+            try:
+                cursor.close()
+            finally:
+                release = getattr(self._db, "_release_conn", None)
+                if callable(release):
+                    release()
+
+        results: List[Dict[str, Any]] = []
+        for row in raw_rows:
+            if hasattr(row, "keys"):
+                data = dict(row)
+            else:
+                data = dict(zip(columns, row))
             if data.get("payload") and isinstance(data["payload"], str):
                 # Keep the stored canonical JSON alongside the parsed dict.
                 # Every row fanning out one event carries the same string, so
@@ -496,6 +519,10 @@ class WebhookRetryQueue:
                 except (json.JSONDecodeError, TypeError):
                     data["metadata"] = {}
             results.append(data)
+
+        # RETURNING order is not guaranteed by either backend; keep the
+        # original oldest-first processing order (id breaks ties).
+        results.sort(key=lambda r: (r.get("next_retry_at", 0), r.get("id", 0)))
         return results
 
     def get_dead_letter_queue(
