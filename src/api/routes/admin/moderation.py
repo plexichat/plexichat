@@ -375,6 +375,35 @@ def _user_report_to_response(report) -> UserReportResponse:
     return UserReportResponse(**data)
 
 
+def _hash_report_to_response(report) -> HashReportResponse:
+    """Serialize a hash report, redacting legacy free text on read."""
+    data = {
+        "id": str(report.id),
+        "hash_value": report.hash_value,
+        "phash_value": report.phash_value,
+        "reporter_id": str(report.reporter_id),
+        "reporter_username": report.reporter_username,
+        "reason": report.reason,
+        "details": report.details,
+        "status": report.status,
+        "reported_at": report.reported_at,
+        "reviewed_at": report.reviewed_at,
+        "reviewed_by": str(report.reviewed_by) if report.reviewed_by else None,
+        "admin_notes": report.admin_notes,
+        "uploader_id": str(report.uploader_id) if report.uploader_id else None,
+        "message_id": str(report.message_id) if report.message_id else None,
+        "attachment_url": report.attachment_url,
+        "block_uploader": report.block_uploader,
+    }
+    # Same read-time guard as the other report serializers: a legacy row can
+    # still carry a credential pasted into a free-text column, so scrub those
+    # fields before the response is built.
+    for field in _MESSAGE_REPORT_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return HashReportResponse(**data)
+
+
 @router.get(
     "/hash-reports",
     response_model=List[HashReportResponse],
@@ -402,27 +431,7 @@ async def get_hash_reports(
 
     try:
         reports = admin.get_hash_reports(status_filter, limit, offset)
-        return [
-            HashReportResponse(
-                id=str(r.id),
-                hash_value=r.hash_value,
-                phash_value=r.phash_value,
-                reporter_id=str(r.reporter_id),
-                reporter_username=r.reporter_username,
-                reason=r.reason,
-                details=r.details,
-                status=r.status,
-                reported_at=r.reported_at,
-                reviewed_at=r.reviewed_at,
-                reviewed_by=str(r.reviewed_by) if r.reviewed_by else None,
-                admin_notes=r.admin_notes,
-                uploader_id=str(r.uploader_id) if r.uploader_id else None,
-                message_id=str(r.message_id) if r.message_id else None,
-                attachment_url=r.attachment_url,
-                block_uploader=r.block_uploader,
-            )
-            for r in reports
-        ]
+        return [_hash_report_to_response(r) for r in reports]
     except Exception as e:
         logger.error(f"Hash reports error: {e}", exc_info=True)
         raise HTTPException(
