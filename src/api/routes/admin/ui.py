@@ -118,8 +118,16 @@ async def admin_favicon(request: Request):
             content="<!-- icon not found -->", status_code=404, headers=_NOSNIFF
         )
     _check_admin_asset_size(icon_path, "favicon")
-    with open(icon_path, "rb") as f:
-        icon_content = f.read()
+    # The vendored icon is static at runtime; avoid a disk read on every
+    # admin page load. Re-read only when the on-disk mtime changes.
+    signature = (str(icon_path), icon_path.stat().st_mtime_ns)
+    if _ADMIN_FAVICON_CACHE["signature"] == signature:
+        icon_content = _ADMIN_FAVICON_CACHE["content"]
+    else:
+        with open(icon_path, "rb") as f:
+            icon_content = f.read()
+        _ADMIN_FAVICON_CACHE["signature"] = signature
+        _ADMIN_FAVICON_CACHE["content"] = icon_content
     return Response(
         content=icon_content,
         media_type="image/svg+xml",
@@ -206,6 +214,7 @@ async def admin_dashboard_css(request: Request):
 _ADMIN_DASHBOARD_JS_CACHE = {"signature": None, "content": ""}
 _ADMIN_DASHBOARD_CSS_CACHE = {"signature": None, "content": ""}
 _ADMIN_CHART_JS_CACHE = {"signature": None, "content": b""}
+_ADMIN_FAVICON_CACHE = {"signature": None, "content": b""}
 
 # A concatenated dashboard is ~150 KB today; cap the read so a runaway part
 # cannot turn every request into a multi-megabyte allocation.
