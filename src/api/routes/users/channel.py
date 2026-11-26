@@ -4,7 +4,9 @@ Channel mixin - DM channel and notes route handlers.
 
 from typing import List
 
-from fastapi import HTTPException, Depends
+from typing import Optional
+
+from fastapi import HTTPException, Depends, Request
 
 import src.api as api
 import utils.logger as logger
@@ -26,11 +28,43 @@ from .helpers import authenticated_cache_key, require_user_token
 
 
 class ChannelMixin:
+    @staticmethod
+    def _cross_site_state_change_blocked(request: Optional[Request]) -> bool:
+        """Reject a cross-site GET to a state-changing read.
+
+        ``GET /@me/notes`` creates the caller's notes channel on first access,
+        so it is a write behind a read verb. The session cookie is
+        SameSite=Lax, which a top-level cross-site navigation STILL carries;
+        the middleware's cookie-CSRF gate skips GET entirely. ``Sec-Fetch-Site``
+        is set by the browser and cannot be forged by the attacking page, so
+        denying only the ``cross-site`` value closes that navigation path
+        while leaving same-origin fetches and non-browser clients (which send
+        no fetch metadata) untouched.
+        """
+        if request is None:
+            return False
+        try:
+            value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        except Exception:
+            return False
+        return value == "cross-site"
+
     async def get_notes_channel(
         self,
+        request: Optional[Request] = None,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> NotesChannelResponse:
         require_user_token(current_user)
+        if self._cross_site_state_change_blocked(request):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "code": 403,
+                        "message": "Cross-site state-changing request rejected",
+                    }
+                },
+            )
         messaging = api.get_messaging()
         if not messaging:
             logger.error("Messaging module not available")
