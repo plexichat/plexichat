@@ -5,6 +5,7 @@ from ..exceptions import UserNotFoundError, InvalidCredentialsError, AccountLock
 from ..models import AuthStatus, User, AccountType, AuthResult
 from ..permissions import permissions_from_json
 from src.core.database import invalidate_pattern
+from ..gateway_revocation import close_user_gateway_connections
 
 import utils.logger as logger
 
@@ -270,6 +271,7 @@ class PasskeyMixin(AuthManagerProtocol):
             and hasattr(self._db, "commit")
             and hasattr(self._db, "rollback")
         )
+        revoked_ids: List[int] = []
         if supports_txn:
             self._db.begin_transaction()
         try:
@@ -283,6 +285,13 @@ class PasskeyMixin(AuthManagerProtocol):
                 # valid until natural expiry and defeat the user's remediation.
                 # Retire every session as part of the credential removal, exactly
                 # as password change/reset, email change and 2FA changes do.
+                # Capture the exact sessions being retired so the
+                # cross-worker revocation can close only those sockets.
+                revoked_rows = self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+                revoked_ids = [int(row["id"]) for row in revoked_rows]
                 self._db.execute(
                     "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
                 )
@@ -311,6 +320,23 @@ class PasskeyMixin(AuthManagerProtocol):
                 ip_address,
                 details={"passkey_id": passkey_id},
             )
+            # DB sessions and the verify verdict are gone, but an
+            # already-authenticated gateway socket survives until the
+            # server closes it. Close local sockets and publish the
+            # cross-worker revocation so every worker drops its own copy.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id,
+                    "session_revoked",
+                    detail={"revoke": True, "session_ids": revoked_ids},
+                )
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug(
+                    f"passkey-revoke session_revoked alert not emitted: {exc}"
+                )
+            close_user_gateway_connections(user_id, "Passkey revoked")
 
         return result
 
