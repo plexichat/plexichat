@@ -2,6 +2,7 @@ from typing import Optional, Dict, List
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
+from ..gateway_revocation import close_user_gateway_connections
 
 from ..exceptions import (
     UserNotFoundError,
@@ -25,6 +26,27 @@ from .protocol import AuthManagerProtocol
 
 
 class BotMixin(AuthManagerProtocol):
+    def _close_revoked_bot_gateway_connections(
+        self, bot_id: int, reason: str
+    ) -> None:
+        """Drop the revoked bot's already-authenticated gateway sockets.
+
+        The gateway authenticates a WebSocket only at IDENTIFY/RESUME and binds
+        bot tokens to the bot's own account id (``auth_bots.id``). Invalidating
+        ``token_verify:*`` stops a NEW identify/resume, but an already-open
+        socket stays authenticated and usable until the server closes it. Close
+        worker-local sockets and publish the cross-worker ``session_revoked``
+        alert so every worker drops its own copy. Best-effort and non-raising:
+        the credential write has already committed.
+        """
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            emit_security_alert(int(bot_id), "session_revoked")
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.debug(f"bot socket revocation alert not emitted: {exc}")
+        close_user_gateway_connections(int(bot_id), reason)
+
     def create_bot(
         self,
         owner_id: int,
@@ -263,6 +285,9 @@ class BotMixin(AuthManagerProtocol):
         # lingers in the verify cache. Drop it AFTER the commit so a concurrent
         # verification cannot re-cache the pre-rotation bot row.
         invalidate_pattern("token_verify:*")
+        self._close_revoked_bot_gateway_connections(
+            bot_id, "Bot token revoked"
+        )
         self._log_audit(AuditEventType.BOT_TOKEN_REGENERATED, owner_id, True)
         return token
 
@@ -393,6 +418,7 @@ class BotMixin(AuthManagerProtocol):
             True,
             details={"bot_id": str(bot_id), "action": "disabled"},
         )
+        self._close_revoked_bot_gateway_connections(bot_id, "Bot disabled")
         return True
 
     def enable_bot(self, owner_id: int, bot_id: int) -> bool:
@@ -486,6 +512,7 @@ class BotMixin(AuthManagerProtocol):
         # A deleted bot must stop authenticating immediately, not when the
         # stale cached TokenInfo finally expires.
         invalidate_pattern("token_verify:*")
+        self._close_revoked_bot_gateway_connections(bot_id, "Bot deleted")
         self._log_audit(AuditEventType.BOT_DELETED, owner_id, True)
         return True
 
