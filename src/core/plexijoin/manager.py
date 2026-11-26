@@ -509,7 +509,7 @@ class PlexiJoinManager:
             return {"success": False, "error": str(e)}
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False) as client:
                 # Connect to the address the validator approved, not the
                 # hostname: a rebinding remote must not be able to answer with
                 # a different (internal) address for the actual request.
@@ -870,7 +870,7 @@ class PlexiJoinManager:
             shared_key, body, timestamp, nonce
         )
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False, follow_redirects=False) as client:
                 response = await client.post(
                     request_url,
                     content=body,
