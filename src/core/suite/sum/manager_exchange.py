@@ -115,8 +115,12 @@ class SumManagerExchange(SumManagerProtocol):
             # after the write was acknowledged. Apply the exact decode-side
             # caps here so an export can never produce a blob the reader
             # refuses.
-            self._reject_unimportable_export(buffer.getvalue())
-            content = base64_module.b64encode(buffer.getvalue()).decode("ascii")
+            # Hold the serialized payload once: the cap gate and the base64
+            # ``content`` field need the same bytes. Re-reading the buffer for
+            # each sink copied the whole export twice on the request path.
+            export_bytes = buffer.getvalue()
+            self._reject_unimportable_export(export_bytes)
+            content = base64_module.b64encode(export_bytes).decode("ascii")
         except ImportError:
             raise SumValidationError(
                 "XLSX support requires openpyxl; it is not installed"
@@ -134,7 +138,10 @@ class SumManagerExchange(SumManagerProtocol):
             "workbook_id": str(workbook_id),
             "filename": f"{self.get_workbook(user_id, workbook_id)['title'] or 'workbook'}.xlsx",
             "content": content,
-            "size": len(base64_module.b64decode(content)),
+            # base64 is a bijection: decoding ``content`` only recovered the
+            # bytes already held in ``export_bytes``. Derive the size from
+            # that single copy instead of a second full base64 transform.
+            "size": len(export_bytes),
         }
 
     def import_xlsx(
