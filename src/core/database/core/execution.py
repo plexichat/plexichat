@@ -181,6 +181,10 @@ _AUTH_STATE_TABLES = (
     "admin_users",
     "app_oauth_tokens",
     "app_applications",
+    # Stash share grants are authorization state: a peer worker's revoke
+    # cannot clear this instance's query cache, so a cached
+    # revoked_at IS NULL grant would keep granting access after removal.
+    "stash_grants",
     # Server membership is authorization state: a peer worker's
     # kick/ban/leave cannot clear this instance's query cache, so a
     # cached srv_servers JOIN srv_members grant (e.g. a server icon
