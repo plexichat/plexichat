@@ -19,6 +19,25 @@ from ..exception_mapping import raise_mapped
 
 router = APIRouter()
 
+# ``automod.record_internal_error`` persists ``str(error)[:500]`` under
+# ``metadata.error`` for an internal automod/DB failure. That text can embed
+# SQL fragments, a DSN or an absolute config path (CWE-209), and the violation
+# read routes return ``metadata`` verbatim in a 200 body that the HTTP error
+# middleware never scrubs. Keep the diagnostic server-side; return a stable
+# value to the moderator client.
+_CLIENT_AUTOMOD_ERROR = "Automod internal error"
+
+
+def _safe_violation_metadata(metadata: object) -> dict:
+    """Return violation metadata with any raw exception text replaced."""
+    if not isinstance(metadata, dict):
+        return {}
+    safe = dict(metadata)
+    if safe.get("error"):
+        safe["error"] = _CLIENT_AUTOMOD_ERROR
+    return safe
+
+
 
 # A violation's ``matched_content`` (and content-bearing ``metadata`` such as
 # regex/repeated examples) quotes the offending message body.  ``server.automod``
@@ -159,7 +178,7 @@ def _violation_response(violation, *, viewer_id, servers_mod, server_id):
             a.value if hasattr(a, "value") else str(a) for a in violation.actions_taken
         ],
         created_at=violation.created_at,
-        metadata=(violation.metadata or {}) if can_read else {},
+        metadata=_safe_violation_metadata(violation.metadata) if can_read else {},
     )
 
 
