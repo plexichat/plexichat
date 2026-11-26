@@ -265,6 +265,7 @@ class DeliveryMixin(PushManagerBase):
         badge: Optional[int] = None,
         sound: str = "default",
         priority: str = "high",
+        tokens: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
         """
         Send a push notification to all of a user's devices.
@@ -288,7 +289,11 @@ class DeliveryMixin(PushManagerBase):
         sound = _bounded_text(sound, "sound", MAX_SOUND_LENGTH)
         data = _bounded_data(data)
 
-        tokens = self.get_user_tokens(user_id)
+        # The notification fan-out prefetches device tokens for the whole
+        # recipient batch; a direct caller leaves ``tokens`` unset and
+        # keeps the scalar lookup. Never fall back to per-user reads when
+        # the caller supplied an empty list -- that would restore the N+1.
+        tokens = self.get_user_tokens(user_id) if tokens is None else tokens
         if not tokens:
             return 0
 

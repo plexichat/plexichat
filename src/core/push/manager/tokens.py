@@ -25,6 +25,12 @@ MAX_AUTH_LENGTH = 512
 MAX_DEVICE_ID_LENGTH = 256
 MAX_APP_VERSION_LENGTH = 64
 
+# Bound the ``user_id IN (...)`` hydration of device tokens for a whole
+# push batch. A notification fan-out can hand hundreds of recipients to
+# the delivery worker; one SELECT per recipient is an N+1 on the send
+# path, while a single unbounded IN clause crosses the backend bind cap.
+_PUSH_TOKEN_BULK_CHUNK = 100
+
 
 @overload
 def _bounded_credential(
@@ -51,6 +57,27 @@ def _bounded_credential(
     if len(text) > maximum:
         raise ValueError(f"{field} exceeds maximum length of {maximum}")
     return text
+
+
+def _decrypt_token_row(row):
+    """Return a delivery-ready copy of a push_tokens row, or None.
+
+    Shared by the scalar and batched token lookups so a change to the
+    at-rest envelope cannot drift between the two paths.
+    """
+    record = dict(row)
+    try:
+        record["token"] = decrypt_push_token(record.get("token") or "")
+        if record.get("p256dh"):
+            record["p256dh"] = decrypt_push_token(record["p256dh"])
+        if record.get("auth"):
+            record["auth"] = decrypt_push_token(record["auth"])
+    except Exception as e:
+        logger.warning(
+            f"Failed to decrypt push token row {record.get('id')}: {e}"
+        )
+        return None
+    return record
 
 
 class TokenMixin(PushManagerBase):
@@ -336,17 +363,49 @@ class TokenMixin(PushManagerBase):
             )
         results = []
         for row in rows:
-            record = dict(row)
-            try:
-                record["token"] = decrypt_push_token(record.get("token") or "")
-                if record.get("p256dh"):
-                    record["p256dh"] = decrypt_push_token(record["p256dh"])
-                if record.get("auth"):
-                    record["auth"] = decrypt_push_token(record["auth"])
-            except Exception as e:
-                logger.warning(
-                    f"Failed to decrypt push token row {record.get('id')}: {e}"
-                )
-                continue
-            results.append(record)
+            record = _decrypt_token_row(row)
+            if record is not None:
+                results.append(record)
         return results
+
+    def get_user_tokens_bulk(self, user_ids) -> Dict[int, List[Dict[str, Any]]]:
+        """Resolve ``user_id -> device tokens`` for a whole push batch.
+
+        Set-based twin of :meth:`get_user_tokens`: one bounded ``IN (...)``
+        read per chunk instead of one read per recipient. The map is keyed
+        by the exact ids requested, and rows whose owner is not in that set
+        are skipped, so a recipient can never pick up another user's
+        devices. Decryption and failure semantics match the scalar lookup.
+        """
+        ids: List[int] = []
+        seen = set()
+        for uid in user_ids:
+            if isinstance(uid, bool):
+                continue
+            try:
+                key = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            ids.append(key)
+        by_user: Dict[int, List[Dict[str, Any]]] = {uid: [] for uid in ids}
+        for start in range(0, len(ids), _PUSH_TOKEN_BULK_CHUNK):
+            chunk = ids[start : start + _PUSH_TOKEN_BULK_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                f"SELECT * FROM push_tokens WHERE user_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows or []:
+                try:
+                    uid = int(row["user_id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if uid not in by_user:
+                    continue
+                record = _decrypt_token_row(row)
+                if record is not None:
+                    by_user[uid].append(record)
+        return by_user

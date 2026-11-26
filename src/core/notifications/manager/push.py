@@ -174,6 +174,22 @@ class PushMixin(NotificationProtocol):
         sender_names = self._get_push_sender_names(n.author_id for n in batch)
         unread_mentions = self._get_push_unread_mention_counts(n.user_id for n in batch)
 
+        # Device-token lookup N+1: ``send_push`` used to issue one
+        # ``SELECT * FROM push_tokens WHERE user_id = ?`` per recipient, so
+        # a role/@everyone fan-out paid up to PUSH_DELIVERY_BATCH_LIMIT
+        # identical reads. Hydrate the whole batch with one bounded IN
+        # pass keyed strictly by recipient id, then hand each user only
+        # their own devices. A manager without the bulk API, or a failed
+        # prefetch, keeps the exact per-user fallback so no push is lost.
+        tokens_by_user: dict = {}
+        bulk_tokens = getattr(manager, "get_user_tokens_bulk", None)
+        if callable(bulk_tokens):
+            try:
+                tokens_by_user = bulk_tokens([n.user_id for n in batch]) or {}
+            except Exception as e:
+                logger.debug(f"Bulk push-token hydration failed: {e}")
+                tokens_by_user = {}
+
         sent = 0
         for notification in batch:
             try:
@@ -192,6 +208,7 @@ class PushMixin(NotificationProtocol):
                     badge=payload.badge_count,
                     sound=payload.sound,
                     priority=payload.priority,
+                    tokens=tokens_by_user.get(notification.user_id),
                 )
             except Exception as e:
                 logger.warning(
