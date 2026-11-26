@@ -154,7 +154,7 @@ class SoundboardPlaybackMixin(_PlaybackContract):
         now = self._get_timestamp()
         cache = getattr(self, "_client_local_cooldowns", None)
         if cache is not None:
-            cache[(user_id, sound_id)] = now
+            cache.set((user_id, sound_id), now)
 
         try:
             self._db.execute(
@@ -417,7 +417,7 @@ class SoundboardPlaybackMixin(_PlaybackContract):
             )
         cache = getattr(self, "_client_local_cooldowns", None)
         if cache is not None:
-            cache[(user_id, sound_id)] = self._get_timestamp()
+            cache.set((user_id, sound_id), self._get_timestamp())
 
         now = self._get_timestamp()
         usage_id = self._generate_id()

@@ -59,6 +59,15 @@ _SOUND_USE_CACHE_TTL_SECONDS = 2.0
 _SOUND_USE_CACHE_MAX_ENTRIES = 512
 _SOUND_USE_CACHE_MAX_BYTES = 64 * 1024
 
+# The per-client cooldown memo is keyed by (user_id, sound_id) and written
+# on every play. A plain dict retained one entry per distinct pair for the
+# whole process lifetime. Cooldown truth lives in
+# ``soundboard_user_cooldowns``, so evicting a memo entry only costs one DB
+# read on the next play -- it never weakens enforcement. Cap it as an LRU.
+_CLIENT_LOCAL_COOLDOWN_MAX_ENTRIES = 512
+_CLIENT_LOCAL_COOLDOWN_MAX_BYTES = 64 * 1024
+_CLIENT_LOCAL_COOLDOWN_TTL_SECONDS = 24 * 60 * 60
+
 _CACHE_MISS = object()
 
 
@@ -107,7 +116,11 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         # table (created by ``soundboard/schema.py``); we deliberately
         # do NOT keep an in-memory cache — process restarts and
         # multi-instance deployments must see the same enforcement.
-        self._client_local_cooldowns: Dict[tuple, int] = {}
+        self._client_local_cooldowns = BoundedLRU(
+            max_entries=_CLIENT_LOCAL_COOLDOWN_MAX_ENTRIES,
+            max_bytes=_CLIENT_LOCAL_COOLDOWN_MAX_BYTES,
+            ttl_seconds=_CLIENT_LOCAL_COOLDOWN_TTL_SECONDS,
+        )
 
         # Bounded, short-TTL memo of sound-usage authorization decisions
         # (see the module constants above). Instance-local so each manager has
