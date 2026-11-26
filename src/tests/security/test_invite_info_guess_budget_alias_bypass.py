@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 import src.api as api
 from src.api.routes.channels import invites as invites_mod
@@ -33,6 +34,21 @@ CODE = "ABC12345"
 
 def _user():
     return SimpleNamespace(user_id=111)
+
+
+def _request():
+    return Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/v1/channels/1/invites/ABC12345",
+            "headers": [],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("203.0.113.9", 1234),
+        }
+    )
 
 
 @pytest.mark.asyncio
@@ -63,7 +79,9 @@ async def test_invite_info_charges_guess_budget_before_code_lookup():
         patch.object(invites_mod, "check_rate_limit", exhausted),
     ):
         with pytest.raises(HTTPException) as exc:
-            await invites_mod.ChannelInvitesMixin()._get_invite_info(CODE, _user())
+            await invites_mod.ChannelInvitesMixin()._get_invite_info(
+                CODE, _user(), request=_request()
+            )
 
     assert exc.value.status_code == 429, (
         "invite info did not spend the redeem-guess budget: an exhausted "

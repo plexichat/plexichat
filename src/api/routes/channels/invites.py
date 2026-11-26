@@ -530,7 +530,11 @@ class ChannelInvitesMixin(ChannelBase):
                 # generic transport rate, bypassing the per-source and
                 # instance-wide guessing limits. Spend one guess BEFORE any
                 # format validation or lookup so both routes share one budget.
-                _enforce_invite_redeem_guess_limit(current_user.user_id, request)
+                # A real HTTP request always resolves the trusted client
+                # address; direct manager-level calls (tests/internal) carry no
+                # Request and are not an external guessing surface.
+                if request is not None:
+                    _enforce_invite_redeem_guess_limit(current_user.user_id, request)
                 invite_code = require_invite_code(invite_code)
                 invite = servers_mod.get_invite(invite_code)
                 if not invite:
