@@ -279,9 +279,15 @@ async def list_joins(
             raise _error(400, str(exc))
         manager = _get_manager(request)
         result = manager.list_connections(status=status)
+        # Both keys are part of the client contract (``Joins`` is the legacy
+        # key; ``connections`` is the current one) and carry the identical
+        # client-contract projection of each row. Derive that projection once
+        # per connection and reuse it for both keys: building it twice made
+        # every list request pay the snowflake-id serialization twice.
+        serialized = [_serialize_join(c) for c in result["connections"]]
         return {
-            "Joins": [_serialize_join(c) for c in result["connections"]],
-            "connections": [_serialize_join(c) for c in result["connections"]],
+            "Joins": serialized,
+            "connections": serialized,
             "total": result["total"],
         }
     except JoinApiError:
