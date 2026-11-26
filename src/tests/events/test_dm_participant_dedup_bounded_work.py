@@ -14,18 +14,15 @@ from pathlib import Path
 import pytest
 
 import src.api as api
+import src.core.events.gateway_emit as _gateway_emit_module
 from src.core.events.gateway_emit import _dm_participants_without_blocks
 
 pytestmark = pytest.mark.unit
 
 
-_GATEWAY_EMIT = (
-    Path(__file__).resolve().parents[2]
-    / "src"
-    / "core"
-    / "events"
-    / "gateway_emit.py"
-)
+# Derive the source path from the imported module so the guard works no matter
+# where pytest is invoked from (the repo keeps tests under src/tests/).
+_GATEWAY_EMIT = Path(_gateway_emit_module.__file__).resolve()
 
 
 class _Relationships:
