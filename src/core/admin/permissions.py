@@ -801,6 +801,11 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "security.token.scope.remove",
         "token.revoke",
         "security.token.unrevoke",
+        # Migration delay-bypass credential minting (approval-gated via
+        # APPROVAL_REQUIRED_ACTIONS). A live bypass token is a credential,
+        # so its creation must leave a DB-reachable audit row like other
+        # token lifecycle mutations.
+        "migrations.emergency_override",
     }
 )
 

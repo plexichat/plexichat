@@ -31,6 +31,8 @@ from .utils import (
 )
 from src.api.schemas.common import ErrorResponse
 
+from ._audit import log_admin_mutation
+
 router = APIRouter()
 
 
@@ -772,6 +774,21 @@ async def generate_emergency_override(
     try:
         token = manager.tracker.generate_emergency_override(
             reason=body.reason, expires_minutes=body.expires_minutes
+        )
+
+        # Minting a migration delay-bypass credential is an approval-gated
+        # privileged mutation (see APPROVAL_REQUIRED_ACTIONS). The plain
+        # logger.warning below is not an admin audit row: route the mint
+        # through the shared sink and declare the action in
+        # PRIVILEGE_MUTATING_ACTIONS so log_admin_action forces a database
+        # write and drops stale admin authorization snapshots.
+        log_admin_mutation(
+            request,
+            admin_user,
+            "migrations.emergency_override",
+            "emergency_override",
+            None,
+            {"reason": body.reason, "expires_minutes": body.expires_minutes},
         )
 
         logger.warning(
