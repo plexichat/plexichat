@@ -27,6 +27,7 @@ from src.api.schemas.admin import (
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam, SuccessResponse
 from src.core.security.hardening import parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 from .utils import (
     check_host_restriction,
     require_admin_permission,
@@ -35,6 +36,20 @@ from ._audit import log_admin_mutation
 import utils.logger as logger
 
 router = APIRouter()
+
+# Free-text columns served by the admin access-token detail read. Token names
+# and descriptions are admin-supplied; usage-event user agents and paths are
+# client-controlled. Write-time scrubbing only protects rows written after it
+# landed, so these are scrubbed on read too: a historical row can still carry
+# a pasted credential that would otherwise reach an authorized reviewer.
+_ACCESS_TOKEN_TEXT_FIELDS = (
+    "name",
+    "description",
+    "last_used_user_agent",
+    "last_used_path",
+)
+_ACCESS_TOKEN_SCOPE_TEXT_FIELDS = ("value",)
+_ACCESS_TOKEN_EVENT_TEXT_FIELDS = ("path", "user_agent")
 
 # These three lists sit on attacker-growable tables: any holder of the matching
 # security scope can create rows without a server-side cap. Serving the whole
@@ -102,38 +117,67 @@ def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
 
 
 def _serialize_access_token(token) -> AccessTokenResponse:
-    return AccessTokenResponse(
-        id=str(token.id),
-        name=token.name,
-        description=token.description,
-        created_by=str(token.created_by) if token.created_by is not None else None,
-        created_at=token.created_at,
-        first_used_at=token.first_used_at,
-        last_used_at=token.last_used_at,
-        last_used_ip_address=token.last_used_ip_address,
-        last_used_user_agent=token.last_used_user_agent,
-        last_used_path=token.last_used_path,
-        expires_at=token.expires_at,
-        scope_mode=token.scope_mode,
-        use_count_total=token.use_count_total,
-        distinct_ip_count=token.distinct_ip_count,
-        denied_count_total=token.denied_count_total,
-        revoked=token.revoked,
-        revoked_at=token.revoked_at,
-        revoked_by=str(token.revoked_by) if token.revoked_by is not None else None,
-    )
+    # Build the payload as a dict so the free-text columns can be scrubbed on
+    # read before the response model is constructed (see constants above).
+    data = {
+        "id": str(token.id),
+        "name": token.name,
+        "description": token.description,
+        "created_by": str(token.created_by) if token.created_by is not None else None,
+        "created_at": token.created_at,
+        "first_used_at": token.first_used_at,
+        "last_used_at": token.last_used_at,
+        "last_used_ip_address": token.last_used_ip_address,
+        "last_used_user_agent": token.last_used_user_agent,
+        "last_used_path": token.last_used_path,
+        "expires_at": token.expires_at,
+        "scope_mode": token.scope_mode,
+        "use_count_total": token.use_count_total,
+        "distinct_ip_count": token.distinct_ip_count,
+        "denied_count_total": token.denied_count_total,
+        "revoked": token.revoked,
+        "revoked_at": token.revoked_at,
+        "revoked_by": str(token.revoked_by) if token.revoked_by is not None else None,
+    }
+    for field in _ACCESS_TOKEN_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return AccessTokenResponse(**data)
+
+
+def _serialize_access_token_event(event) -> AccessTokenUsageEventResponse:
+    """Serialize one usage event, redacting client-controlled free text."""
+    data = {
+        "id": str(event["id"]),
+        "used_at": event["used_at"],
+        "ip_address": event["ip_address"],
+        "method": event["method"],
+        "path": event["path"],
+        "user_agent": event["user_agent"],
+        "allowed": event["allowed"],
+        "scope_match": event["scope_match"],
+        "reject_reason": event["reject_reason"],
+    }
+    for field in _ACCESS_TOKEN_EVENT_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return AccessTokenUsageEventResponse(**data)
 
 
 def _serialize_access_token_scope(scope) -> AccessTokenScopeResponse:
-    return AccessTokenScopeResponse(
-        id=str(scope["id"]),
-        scope_type=scope["scope_type"],
-        value=scope["value"],
-        created_by=str(scope["created_by"])
+    data = {
+        "id": str(scope["id"]),
+        "scope_type": scope["scope_type"],
+        "value": scope["value"],
+        "created_by": str(scope["created_by"])
         if scope.get("created_by") is not None
         else None,
-        created_at=scope["created_at"],
-    )
+        "created_at": scope["created_at"],
+    }
+    for field in _ACCESS_TOKEN_SCOPE_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return AccessTokenScopeResponse(**data)
 
 
 @router.get(
@@ -336,17 +380,7 @@ async def get_access_token_detail(
         access_token=_serialize_access_token(detail["token"]),
         scopes=[_serialize_access_token_scope(scope) for scope in detail["scopes"]],
         recent_events=[
-            AccessTokenUsageEventResponse(
-                id=str(event["id"]),
-                used_at=event["used_at"],
-                ip_address=event["ip_address"],
-                method=event["method"],
-                path=event["path"],
-                user_agent=event["user_agent"],
-                allowed=event["allowed"],
-                scope_match=event["scope_match"],
-                reject_reason=event["reject_reason"],
-            )
+            _serialize_access_token_event(event)
             for event in detail["recent_events"]
         ],
         top_ips=[AccessTokenUsageIPResponse(**item) for item in detail["top_ips"]],
