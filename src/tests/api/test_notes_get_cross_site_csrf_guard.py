@@ -7,6 +7,7 @@ page could create the victim's notes channel with a mere navigation. The handler
 now denies the browser-set ``Sec-Fetch-Site: cross-site`` value.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -49,9 +50,11 @@ def test_cross_site_notes_get_is_rejected_before_any_write():
         "src.api.routes.users.channel.api.get_messaging", return_value=messaging
     ):
         with pytest.raises(HTTPException) as exc:
-            ChannelMixin().get_notes_channel(
-                request=_request(**{"sec-fetch-site": "cross-site"}),
-                current_user=SimpleNamespace(user_id=42),
+            asyncio.run(
+                ChannelMixin().get_notes_channel(
+                    request=_request(**{"sec-fetch-site": "cross-site"}),
+                    current_user=SimpleNamespace(user_id=42),
+                )
             )
     assert exc.value.status_code == 403
     assert exc.value.detail["error"]["code"] == 403
@@ -67,9 +70,11 @@ def test_same_origin_notes_get_still_creates_channel():
     with patch(
         "src.api.routes.users.channel.api.get_messaging", return_value=messaging
     ):
-        result = ChannelMixin().get_notes_channel(
-            request=_request(**{"sec-fetch-site": "same-origin"}),
-            current_user=SimpleNamespace(user_id=42),
+        result = asyncio.run(
+            ChannelMixin().get_notes_channel(
+                request=_request(**{"sec-fetch-site": "same-origin"}),
+                current_user=SimpleNamespace(user_id=42),
+            )
         )
     messaging.get_or_create_notes.assert_called_once_with(42)
     assert int(result.id) == 1
