@@ -518,64 +518,73 @@ class MemberInviteMixin:
         # revoked are already re-checked atomically by the statement itself;
         # re-reading the clock here closes the same gap for expires_at, and the
         # refreshed-row error path below reuses this same write-time value.
-        now = self.manager._get_timestamp()
-        update_cursor = self.db.execute(
-            """UPDATE srv_invites
-               SET uses = uses + 1
-               WHERE code = ?
-                 AND revoked = 0
-                 AND (expires_at IS NULL OR expires_at > ?)
-                 AND (max_uses = 0 OR uses < max_uses)""",
-            (hash_invite_code(code), now),
-        )
-        # Fail closed when the driver cannot report an affected-row count.
-        # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
-        # caller won the single-use claim: two concurrent redeemers both pass
-        # the early ``uses >= max_uses`` read, and if an unreported count is
-        # treated as "not zero" BOTH go on to grant membership. Only an
-        # affirmative count may proceed past the guarded UPDATE.
-        update_rowcount = getattr(update_cursor, "rowcount", None)
-        if not isinstance(update_rowcount, int) or update_rowcount < 0:
-            raise InviteMaxUsesError(
-                "Invite has reached maximum uses",
-                max_uses=invite.max_uses,
-                current_uses=invite.uses,
+        # Consuming the invite and granting membership are ONE transition.
+        # SQLite runs with isolation_level=None, so each execute() commits on
+        # its own: the guarded uses increment used to commit before add_member
+        # wrote srv_members (and the default-role row). A failure between them
+        # left a spent bearer credential with no membership, and a membership
+        # row that had already landed survived the compensating uses-decrement
+        # -- a max-uses invite could then be redeemed again. Do both writes in
+        # ONE transaction and roll the consume back on any failure so a failed
+        # redemption leaves the invite fully redeemable.
+        self.db.begin_transaction()
+        try:
+            now = self.manager._get_timestamp()
+            update_cursor = self.db.execute(
+                """UPDATE srv_invites
+                   SET uses = uses + 1
+                   WHERE code = ?
+                     AND revoked = 0
+                     AND (expires_at IS NULL OR expires_at > ?)
+                     AND (max_uses = 0 OR uses < max_uses)""",
+                (hash_invite_code(code), now),
             )
-        if getattr(update_cursor, "rowcount", 0) == 0:
-            refreshed_row = self.db.fetch_one(
-                "SELECT revoked, expires_at, max_uses, uses FROM srv_invites WHERE code = ?",
-                (hash_invite_code(code),),
-            )
-            if not refreshed_row or refreshed_row["revoked"]:
-                raise InviteNotFoundError("Invite not found")
+            # Fail closed when the driver cannot report an affected-row count.
+            # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
+            # caller won the single-use claim: two concurrent redeemers both pass
+            # the early ``uses >= max_uses`` read, and if an unreported count is
+            # treated as "not zero" BOTH go on to grant membership. Only an
+            # affirmative count may proceed past the guarded UPDATE.
+            update_rowcount = getattr(update_cursor, "rowcount", None)
+            if not isinstance(update_rowcount, int) or update_rowcount < 0:
+                raise InviteMaxUsesError(
+                    "Invite has reached maximum uses",
+                    max_uses=invite.max_uses,
+                    current_uses=invite.uses,
+                )
+            if getattr(update_cursor, "rowcount", 0) == 0:
+                refreshed_row = self.db.fetch_one(
+                    "SELECT revoked, expires_at, max_uses, uses FROM srv_invites WHERE code = ?",
+                    (hash_invite_code(code),),
+                )
+                if not refreshed_row or refreshed_row["revoked"]:
+                    raise InviteNotFoundError("Invite not found")
 
-            if (
-                refreshed_row["expires_at"] is not None
-                and refreshed_row["expires_at"] <= now
-            ):
-                raise InviteExpiredError(
-                    "Invite has expired",
-                    expired_at=refreshed_row["expires_at"],
+                if (
+                    refreshed_row["expires_at"] is not None
+                    and refreshed_row["expires_at"] <= now
+                ):
+                    raise InviteExpiredError(
+                        "Invite has expired",
+                        expired_at=refreshed_row["expires_at"],
+                    )
+
+                raise InviteMaxUsesError(
+                    "Invite has reached maximum uses",
+                    max_uses=refreshed_row["max_uses"],
+                    current_uses=refreshed_row["uses"],
                 )
 
-            raise InviteMaxUsesError(
-                "Invite has reached maximum uses",
-                max_uses=refreshed_row["max_uses"],
-                current_uses=refreshed_row["uses"],
-            )
-
-        try:
             member = self.add_member(
                 invite.server_id,
                 user_id,
                 invite.inviter_id,
                 temporary=bool(getattr(invite, "temporary", False)),
             )
+            self.db.commit()
         except Exception:
-            self.db.execute(
-                "UPDATE srv_invites SET uses = CASE WHEN uses > 0 THEN uses - 1 ELSE 0 END WHERE code = ?",
-                (hash_invite_code(code),),
-            )
+            if self.db.in_transaction:
+                self.db.rollback()
             raise
 
         # Use invite.id (bigint) instead of invite.code (string) for target_id
