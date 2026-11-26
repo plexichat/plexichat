@@ -33,6 +33,13 @@ _MAX_ARCHIVED_THREAD_PAGE = 200
 MAX_ACTIVE_THREAD_PAGE = 200
 MAX_ACTIVE_THREAD_OFFSET = 1_000_000
 
+# GET /users/@me/threads used to SELECT every thread_threads row the caller
+# had joined with no LIMIT and decrypt/serialize all of them on every request.
+# The HTTP route supplies capped limit/offset; ``limit=None`` keeps the full
+# list read for internal callers, exactly as before.
+MAX_USER_THREAD_PAGE = 200
+MAX_USER_THREAD_OFFSET = 1_000_000
+
 
 class ThreadListingMixin(ThreadProtocol):
     def _channel_view_allowed(
@@ -272,24 +279,42 @@ class ThreadListingMixin(ThreadProtocol):
         return threads
 
     def get_user_threads(
-        self, user_id: int, include_archived: bool = False
+        self,
+        user_id: int,
+        include_archived: bool = False,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Thread]:
-        if include_archived:
-            rows = self._db.fetch_all(
-                """SELECT t.* FROM thread_threads t
-                   JOIN thread_members m ON t.id = m.thread_id
-                   WHERE m.user_id = ? AND t.deleted = 0
-                   ORDER BY t.last_message_at DESC NULLS LAST""",
-                (user_id,),
+        # Validate before any DB read. SQLite reads a negative LIMIT as
+        # *unlimited*, so route through bounded_int instead of interpolating
+        # raw values. ``None`` preserves the historical unbounded read.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1, maximum=MAX_USER_THREAD_PAGE,
+                default=MAX_USER_THREAD_PAGE,
             )
         else:
-            rows = self._db.fetch_all(
-                """SELECT t.* FROM thread_threads t
-                   JOIN thread_members m ON t.id = m.thread_id
-                   WHERE m.user_id = ? AND t.state = ? AND t.deleted = 0
-                   ORDER BY t.last_message_at DESC NULLS LAST""",
-                (user_id, ThreadState.ACTIVE.value),
-            )
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0, maximum=MAX_USER_THREAD_OFFSET,
+            default=0,
+        )
+
+        state_clause = "" if include_archived else "AND t.state = ?"
+        params: tuple = (
+            (user_id,) if include_archived else (user_id, ThreadState.ACTIVE.value)
+        )
+        query = (
+            "SELECT t.* FROM thread_threads t "
+            "JOIN thread_members m ON t.id = m.thread_id "
+            f"WHERE m.user_id = ? {state_clause} AND t.deleted = 0 "
+            "ORDER BY t.last_message_at DESC NULLS LAST"
+        )
+        if safe_limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params += (safe_limit, safe_offset)
+        rows = self._db.fetch_all(query, params)
 
         return self._filter_user_threads(rows, user_id)
 

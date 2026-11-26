@@ -79,7 +79,12 @@ def test_user_token_passes_the_identity_gate(monkeypatch):
     result = _call(threads_routes.list_my_threads, current_user=_USER)
 
     assert result == []
-    threads_mod.get_user_threads.assert_called_once_with(_USER.user_id)
+    params = inspect.signature(threads_routes.list_my_threads).parameters
+    threads_mod.get_user_threads.assert_called_once_with(
+        _USER.user_id,
+        limit=params["limit"].default,
+        offset=params["offset"].default,
+    )
 
 
 def test_guard_helper_accepts_a_real_user_token():

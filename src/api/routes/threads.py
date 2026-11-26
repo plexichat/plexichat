@@ -874,6 +874,12 @@ async def list_archived_threads(
 )
 async def list_my_threads(
     current_user: TokenInfo = Depends(get_current_user),
+    # SECURITY: thread_threads is attacker-growable (one row per created
+    # thread) and this /@me route loaded/serialized every thread the caller
+    # had joined on each request. Bound both the page size and how deep a
+    # caller may page. Internal no-limit callers are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ):
     # A bot token user_id is its human owner (bot id lives in account_id).
     # This /@me handler returns threads for current_user.user_id, so without
@@ -882,7 +888,9 @@ async def list_my_threads(
 
     threads_mod = _get_threads()
     try:
-        threads = threads_mod.get_user_threads(current_user.user_id)
+        threads = threads_mod.get_user_threads(
+            current_user.user_id, limit=limit, offset=offset
+        )
         return [_thread_to_response(t) for t in (threads or [])]
     except Exception as e:
         mapped = _map_thread_exception(e)

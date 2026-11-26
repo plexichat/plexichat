@@ -315,9 +315,20 @@ def get_archived_threads(
     )
 
 
-def get_user_threads(user_id: int, include_archived: bool = False) -> List[Thread]:
-    """Get threads the user has joined."""
-    return _get_manager().get_user_threads(user_id, include_archived)
+def get_user_threads(
+    user_id: int,
+    include_archived: bool = False,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Thread]:
+    """Get a bounded page of threads the user has joined.
+
+    ``limit=None`` keeps the historical unbounded read for internal callers.
+    """
+    return _get_manager().get_user_threads(
+        user_id, include_archived, limit=limit, offset=offset
+    )
 
 
 def get_user_private_threads(
