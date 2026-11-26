@@ -36,6 +36,14 @@ _ADMIN_ALLOWED_TEMPLATES = frozenset(
     {"login.html", "dashboard.html", "migrations.html"}
 )
 
+# Admin templates are static at runtime; the dashboard page alone is ~112 KB.
+# Cache the raw (un-substituted) text by (path, mtime_ns) so a page render does
+# not re-read it from disk on every request, mirroring the mtime caches on the
+# sibling static-asset routes (favicon, stylesheet, chart bundle, dashboard
+# JS). The allowlist bounds this cache to three entries; the per-request CSP
+# nonce and version substitution stay outside the cached value.
+_ADMIN_TEMPLATE_CACHE: dict[str, tuple[tuple[str, int], str]] = {}
+
 # Destructive maintenance actions need a deliberate, exact confirmation
 # phrase in addition to the approval gate and the elevated permission scope.
 # The phrase is action-specific so a confirmation for one operation can never
@@ -740,10 +748,17 @@ def load_admin_template(template_name: str, csp_nonce: Optional[str] = None) -> 
     try:
         # Bound the read so a corrupt/tampered checkout cannot turn one page
         # load into an unbounded allocation.
-        if template_path.stat().st_size > _MAX_ADMIN_TEMPLATE_BYTES:
+        stat = template_path.stat()
+        if stat.st_size > _MAX_ADMIN_TEMPLATE_BYTES:
             logger.error(f"Admin template too large: {template_name}")
             return "<h1>Template Error</h1>"
-        content = template_path.read_text(encoding="utf-8")
+        signature = (str(template_path), stat.st_mtime_ns)
+        cached = _ADMIN_TEMPLATE_CACHE.get(template_name)
+        if cached is not None and cached[0] == signature:
+            content = cached[1]
+        else:
+            content = template_path.read_text(encoding="utf-8")
+            _ADMIN_TEMPLATE_CACHE[template_name] = (signature, content)
         # Stamp the running build's version into the page so the sidebar never
         # shows a stale hardcoded placeholder when dashboard.js is slow to load
         # or fails; the JS still overwrites it from /api/v1/version afterwards.
