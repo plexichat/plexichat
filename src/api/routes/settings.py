@@ -40,6 +40,25 @@ _SERVER_SETTING_KEYS = {"_focused_channel"}
 # Setting keys whose dedicated read caches must be invalidated on write.
 _PROFILE_VISIBILITY_KEY = "profile_visibility"
 
+# ``failures`` is a 200 response body returned straight to the caller; no HTTP
+# error middleware scrubs it. A settings exception's ``str(e)`` can embed
+# internal limits and validation detail, so keep the detail in the server log
+# and return a stable, per-class client message instead (CWE-209).
+_CLIENT_SETTINGS_ERRORS = {
+    "SettingsLimitExceeded": "Settings limit exceeded",
+    "SettingsKeyTooLong": "Invalid setting key",
+    "SettingsKeyInvalid": "Invalid setting key",
+    "SettingsValueTooLong": "Setting value is too long",
+    "SettingsKeyReserved": "Reserved setting key",
+    "SettingsBulkLimitExceeded": "Bulk update limit exceeded",
+}
+_CLIENT_SETTINGS_ERROR = "Invalid setting"
+
+
+def _safe_settings_error(exc: Exception) -> str:
+    """Return a client-safe bulk-settings failure message, never ``str(exc)``."""
+    return _CLIENT_SETTINGS_ERRORS.get(type(exc).__name__, _CLIENT_SETTINGS_ERROR)
+
 
 def _parse_focus_id(value, field: str):
     """Parse an optional focused channel/server id at the HTTP boundary.
@@ -308,7 +327,7 @@ async def bulk_update_settings(
                 )
                 # Atomic: nothing from the standard batch was committed.
                 for key in standard_items:
-                    failures[key] = str(e)
+                    failures[key] = _safe_settings_error(e)
             except Exception:
                 logger.error(
                     f"Bulk update failed for user {current_user.user_id}",
