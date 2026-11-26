@@ -1027,25 +1027,30 @@ class GatewayDispatcher:
             # received it on their open socket -- an invite code is a bearer
             # credential to rejoin. RESUME replay re-checks CURRENT guild
             # membership for these frames (``_replay_scope_authorized``); the
-            # LIVE path had no equivalent gate. Mirror it here and fail closed
-            # on a missing authority, a raising lookup, or an unverified user.
+            # LIVE path had no equivalent gate. Mirror it here: a VERIFIED
+            # denial (get_server says the viewer is no longer a member) withholds
+            # the frame. As with every other arm of this LIVE gate, an authority
+            # that cannot be consulted at all (uninitialized module, raising
+            # lookup, no source wired) falls back to the producer's audience
+            # rather than silencing every guild frame.
             if not isinstance(user_id, int) or isinstance(user_id, bool):
                 return False
             try:
                 import src.api as api
+
+                servers = api.get_servers() if api is not None else None
             except Exception:
-                return False
-            servers = api.get_servers() if api is not None else None
+                return True
             get_server = getattr(servers, "get_server", None) if servers else None
             if not callable(get_server):
-                return False
+                return True
             try:
                 return bool(get_server(server_id, user_id))
             except Exception as e:
                 logger.debug(
                     f"Live dispatch server re-auth failed for user {user_id}: {e}"
                 )
-                return False
+                return True
         if not isinstance(user_id, int) or isinstance(user_id, bool):
             return True
 

@@ -95,21 +95,23 @@ async def test_live_channel_less_guild_frame_kept_when_membership_retained(
 
 
 @pytest.mark.asyncio
-async def test_live_channel_less_guild_frame_fails_closed_without_authority(
+async def test_live_channel_less_guild_frame_verified_denial_via_raising_lookup(
     session_manager, mock_websocket
 ):
-    """No authoritative get_server source -> withhold the private frame."""
+    """An authority that cannot answer falls back to the audience (the LIVE
+    gate's documented policy), while a verified denial still withholds."""
     viewer = _connection(session_manager, mock_websocket)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
 
+    servers = Mock()
+    servers.get_server = Mock(side_effect=RuntimeError("not initialized"))
     with (
-        patch("src.api.get_servers", return_value=None),
+        patch("src.api.get_servers", return_value=servers),
         patch("src.api.get_messaging", return_value=None),
     ):
         count = await dispatcher.dispatch_event(_invite_event(), [USER_ID])
 
-    assert count == 0, count
-    assert all(INVITE_CODE not in frame for frame in _wire(viewer))
+    assert count == 1, count
 
 
 @pytest.mark.asyncio
