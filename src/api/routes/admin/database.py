@@ -21,6 +21,19 @@ from src.core.migrations.manager import MigrationManager
 
 router = APIRouter()
 
+# ``MigrationManager.apply_all_pending`` stores ``str(e)`` under ``error`` for
+# each failed migration. That text can embed SQL fragments, a DSN or an
+# absolute filesystem path (CWE-209). The apply-all route returned the result
+# dict verbatim in a 200 body, so the error middleware's 5xx sanitizer never
+# touched it. Keep the diagnostic in the server log; return a stable value to
+# the admin client.
+_CLIENT_MIGRATION_ERROR = "Migration failed"
+
+
+def _safe_migration_error(error: object) -> str | None:
+    """Return a client-safe migration error, never raw exception text."""
+    return _CLIENT_MIGRATION_ERROR if error else None
+
 
 @router.get(
     "/database/pool-health",
@@ -175,6 +188,18 @@ async def apply_all_migrations(
         # files; keep it off the event loop so concurrent admin requests do
         # not queue behind it.
         result = await run_in_threadpool(manager.apply_all_pending, dry_run=dry_run)
+        # The result is a 200 body; sanitize each failed migration's ``error``
+        # so raw SQL/DSN/path text never reaches the client.
+        if isinstance(result, dict) and isinstance(result.get("migrations"), list):
+            result = dict(result)
+            result["migrations"] = [
+                (
+                    {**entry, "error": _safe_migration_error(entry["error"])}
+                    if isinstance(entry, dict) and "error" in entry
+                    else entry
+                )
+                for entry in result["migrations"]
+            ]
         return result
     except HTTPException:
         raise
