@@ -89,6 +89,7 @@ def resolve_retention_days(
     server_id: Any,
     config: Optional[Dict[str, Any]] = None,
     db: Any = None,
+    override_cache: Optional[dict] = None,
 ) -> Optional[int]:
     """Resolve the effective retention period (days) for a server.
 
@@ -109,27 +110,47 @@ def resolve_retention_days(
     allow_override = bool(artifacts_cfg.get("allow_per_server_override", False))
 
     if server_id is not None and allow_override:
-        if db is None:
-            db = _resolve_db(config)
-        if db is not None:
-            try:
-                row = db.fetch_one(
-                    "SELECT retention_days FROM server_artifact_settings "
-                    "WHERE server_id = ?",
-                    (server_id,),
-                )
-                if row is not None:
-                    raw = row.get("retention_days")
-                    if raw is None:
-                        return None
-                    bounded = _bounded_retention_days(raw)
-                    if bounded is not None:
-                        return bounded
-            except Exception as e:
-                logger.warning(
-                    f"resolve_retention_days: failed to read server override "
-                    f"for server {server_id}: {e}"
-                )
+        try:
+            cache_key = int(server_id)
+        except (TypeError, ValueError):
+            cache_key = None
+        cached = (
+            override_cache.get(cache_key, _MISSING)
+            if override_cache is not None and cache_key is not None
+            else _MISSING
+        )
+        if cached is not _MISSING:
+            # Primed by the bulk backfill: no per-server DB read needed.
+            if cached is _NO_RETENTION_OVERRIDE:
+                pass  # no override row -> global default below
+            elif cached is None:
+                return None  # explicit "never expire" override
+            else:
+                bounded = _bounded_retention_days(cached)
+                if bounded is not None:
+                    return bounded
+        else:
+            if db is None:
+                db = _resolve_db(config)
+            if db is not None:
+                try:
+                    row = db.fetch_one(
+                        "SELECT retention_days FROM server_artifact_settings "
+                        "WHERE server_id = ?",
+                        (server_id,),
+                    )
+                    if row is not None:
+                        raw = row.get("retention_days")
+                        if raw is None:
+                            return None
+                        bounded = _bounded_retention_days(raw)
+                        if bounded is not None:
+                            return bounded
+                except Exception as e:
+                    logger.warning(
+                        f"resolve_retention_days: failed to read server override "
+                        f"for server {server_id}: {e}"
+                    )
 
     default_days = artifacts_cfg.get("default_retention_days")
     if default_days is None:
@@ -176,6 +197,72 @@ def _bounded_retention_days(value: Any) -> Optional[int]:
 
 def _seconds_per_day() -> int:
     return 86400
+
+
+# Bound each ``server_artifact_settings`` IN (...) read. A cleanup cycle can
+# span many artifacts/servers; an unbounded placeholder list is not acceptable.
+_RETENTION_OVERRIDE_CHUNK = 500
+
+# ``override_cache`` sentinels. ``_NO_RETENTION_OVERRIDE`` means a bulk chunk
+# covered this server and found no row (fall through to the global default);
+# absence from the cache means the chunk failed and the original per-server
+# SELECT must still run as a fallback.
+_MISSING = object()
+_NO_RETENTION_OVERRIDE = object()
+
+
+def _load_retention_overrides(server_ids, config=None, db=None) -> dict:
+    """Bulk-load per-server retention overrides in bounded IN chunks.
+
+    Returns ``{server_id: raw_retention_days}`` for servers with an override row
+    and ``{server_id: _NO_RETENTION_OVERRIDE}`` for covered servers with no row.
+    Servers whose chunk read failed are absent, so ``resolve_retention_days``
+    keeps its original per-server SELECT for them. With per-server overrides
+    disabled no query is issued (matching the single-item resolver).
+    """
+    artifacts_cfg = _get_artifacts_config(config)
+    if not bool(artifacts_cfg.get("allow_per_server_override", False)):
+        return {}
+    if db is None:
+        db = _resolve_db(config)
+    if db is None:
+        return {}
+    try:
+        ids = sorted({int(s) for s in server_ids if s is not None})
+    except (TypeError, ValueError):
+        return {}
+    if not ids:
+        return {}
+    wanted = set(ids)
+    overrides: dict = {}
+    for start in range(0, len(ids), _RETENTION_OVERRIDE_CHUNK):
+        chunk = ids[start : start + _RETENTION_OVERRIDE_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = db.fetch_all(
+                "SELECT server_id, retention_days FROM server_artifact_settings "
+                f"WHERE server_id IN ({placeholders})",
+                tuple(chunk),
+            )
+        except Exception as e:
+            logger.warning(
+                f"_load_retention_overrides: bulk override read failed: {e}"
+            )
+            continue
+        seen = set()
+        for row in rows or []:
+            try:
+                sid = int(row["server_id"])
+            except (TypeError, ValueError, KeyError, IndexError):
+                continue
+            if sid not in wanted:
+                continue
+            overrides[sid] = row.get("retention_days")
+            seen.add(sid)
+        for sid in chunk:
+            if sid not in seen:
+                overrides[sid] = _NO_RETENTION_OVERRIDE
+    return overrides
 
 
 def _parse_policy_days(policy: Any) -> Optional[int]:
@@ -260,6 +347,18 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
         return 0
 
     per_day_ms = _seconds_per_day() * 1000
+    # Prime every per-server override in one bounded bulk read instead of letting
+    # resolve_retention_days issue one ``server_artifact_settings`` SELECT per
+    # artifact (an N+1 across a cleanup cycle spanning many servers).
+    override_cache = _load_retention_overrides(
+        (
+            row.get("server_id")
+            for row in rows
+            if _parse_policy_days(row.get("retention_policy")) is None
+        ),
+        config,
+        db,
+    )
     pending: list = []
     for row in rows:
         artifact_id = row.get("id")
@@ -271,7 +370,9 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
 
         policy_days = _parse_policy_days(policy)
         if policy_days is None:
-            policy_days = resolve_retention_days(server_id, config, db)
+            policy_days = resolve_retention_days(
+                server_id, config, db, override_cache=override_cache
+            )
         if policy_days is None or policy_days <= 0:
             continue
 
