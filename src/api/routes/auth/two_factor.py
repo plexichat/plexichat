@@ -144,10 +144,15 @@ async def complete_2fa(
             detail={"error": {"code": 401, "message": "Invalid 2FA code"}},
         )
     except UserNotFoundError:
+        # A challenge whose account is gone must be indistinguishable from
+        # any other unusable challenge on this public route: a distinct
+        # message would confirm the account state to the token holder.
         logger.warning("2FA completion failed: User not found")
         raise HTTPException(
             status_code=401,
-            detail={"error": {"code": 401, "message": "Invalid challenge"}},
+            detail={
+                "error": {"code": 401, "message": "Invalid or expired challenge"}
+            },
         )
     except (AccountLockedError, EmailNotVerifiedError):
         # Account state changed between challenge mint and completion. Report
