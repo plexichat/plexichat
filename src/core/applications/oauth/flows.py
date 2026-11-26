@@ -714,6 +714,18 @@ class OAuth2Flow:
         if is_expired(token_record["expires_at"], self._current_time()):
             raise TokenExpiredError()
 
+        # SECURITY: an access token is a long-lived bearer credential that
+        # authenticates API requests directly, so it needs the same live-owner
+        # gate as code exchange and refresh. The admin status-toggle disable
+        # writes ``account_locked = 1`` straight into ``auth_users`` without
+        # revoking ``app_oauth_tokens``; without this check a grant minted
+        # before the disable keeps authenticating a disabled/being-deleted
+        # account on every worker for the rest of its lifetime (no cross-worker
+        # cache is involved here). Re-read the authoritative owner row and fail
+        # closed on a missing/malformed state. Checked before the last_used_at
+        # write so a denied verification does not touch the token row.
+        _require_code_owner_active(self._db, token_record["user_id"])
+
         try:
             self._db.execute(
                 "UPDATE app_oauth_tokens SET last_used_at = ? WHERE id = ?",
