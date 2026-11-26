@@ -9,6 +9,13 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from fastapi import Request
 
+import utils.logger as logger
+from src.core.security.hardening import (
+    HardeningViolation,
+    require_http_url,
+    require_ws_url,
+)
+
 
 @dataclass
 class ThemeConfig:
@@ -224,11 +231,17 @@ def _load_docs_config() -> DocsConfig:
         description=docs_conf.get(
             "description", "Runtime documentation for the Plexichat backend"
         ),
-        base_url=docs_conf.get(
-            "base_url", "https://your-plexichat-host.example/api/v1"
+        base_url=_configured_docs_url(
+            docs_conf.get("base_url"),
+            "Docs base URL",
+            require_http_url,
+            _DEFAULT_BASE_URL,
         ),
-        websocket_url=docs_conf.get(
-            "websocket_url", "wss://your-plexichat-host.example/gateway"
+        websocket_url=_configured_docs_url(
+            docs_conf.get("websocket_url"),
+            "Docs websocket URL",
+            require_ws_url,
+            _DEFAULT_WEBSOCKET_URL,
         ),
         theme=theme,
         rate_limit=rate_limit,
@@ -255,6 +268,28 @@ def _load_docs_config() -> DocsConfig:
 _config_cache: Optional[DocsConfig] = None
 _config_cache_time: float = 0
 _CONFIG_CACHE_TTL = 60  # Refresh config every 60 seconds
+
+_DEFAULT_BASE_URL = "https://your-plexichat-host.example/api/v1"
+_DEFAULT_WEBSOCKET_URL = "wss://your-plexichat-host.example/gateway"
+
+
+def _configured_docs_url(raw, field, validator, default):
+    """Run a configured docs URL through the shared URL shape gate.
+
+    ``docs.base_url`` / ``docs.websocket_url`` are operator config, but both
+    are interpolated into delivered HTML. Embedded credentials, control
+    characters, a backslash authority or a non-http(s)/ws(s) scheme must not
+    reach a response, so apply the same shared gate used for other configured
+    outbound URLs and fail closed to the canonical placeholder on violation.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return default
+    try:
+        return validator(value, field)
+    except HardeningViolation:
+        logger.warning(f"Rejected {field}: invalid configured docs URL; using default")
+        return default
 
 
 def get_docs_config() -> DocsConfig:
