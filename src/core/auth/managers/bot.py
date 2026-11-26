@@ -301,6 +301,15 @@ class BotMixin(AuthManagerProtocol):
         if not bot_row:
             raise UserNotFoundError("Bot not found")
         if int(bot_row["owner_id"]) != int(owner_id):
+            # A cross-owner bot deletion is a security-relevant boundary
+            # failure: record the refusal through the encrypted audit sink
+            # with a fixed reason, never a token or permission payload.
+            self._log_audit(
+                AuditEventType.BOT_DELETED,
+                owner_id,
+                False,
+                details={"bot_id": str(bot_id), "reason": "not_owner"},
+            )
             raise PermissionDeniedError("Bot not found or not owned by you")
         cursor = self._db.execute(
             "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?", (bot_id, owner_id)
