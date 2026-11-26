@@ -1017,7 +1017,35 @@ class GatewayDispatcher:
         server_id = _replay_scope_id(scope[0])
         channel_id = _replay_scope_id(scope[1])
         if channel_id is None:
-            return True
+            if server_id is None:
+                # Genuinely scope-less frame (READY, status, user alerts).
+                return True
+            # Channel-less guild frame (INVITE_CREATE, GUILD_ROLE_UPDATE,
+            # GUILD_BAN_ADD, ...). The producer's audience is a routing hint
+            # resolved (and often memoized) before this send, so a member
+            # removed from the guild while the frame was in flight still
+            # received it on their open socket -- an invite code is a bearer
+            # credential to rejoin. RESUME replay re-checks CURRENT guild
+            # membership for these frames (``_replay_scope_authorized``); the
+            # LIVE path had no equivalent gate. Mirror it here and fail closed
+            # on a missing authority, a raising lookup, or an unverified user.
+            if not isinstance(user_id, int) or isinstance(user_id, bool):
+                return False
+            try:
+                import src.api as api
+            except Exception:
+                return False
+            servers = api.get_servers() if api is not None else None
+            get_server = getattr(servers, "get_server", None) if servers else None
+            if not callable(get_server):
+                return False
+            try:
+                return bool(get_server(server_id, user_id))
+            except Exception as e:
+                logger.debug(
+                    f"Live dispatch server re-auth failed for user {user_id}: {e}"
+                )
+                return False
         if not isinstance(user_id, int) or isinstance(user_id, bool):
             return True
 
