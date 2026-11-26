@@ -188,6 +188,14 @@ _AUTH_STATE_TABLES = (
     # the authoritative row on every exchange.
     "app_oauth_codes",
     "app_applications",
+    # Webhook credentials carry both the inbound bearer token hash and the
+    # Ed25519 signing keypair used to sign/verify deliveries. A peer worker's
+    # rotate_signing_key()/regenerate_token() updates those columns but cannot
+    # clear this instance's query cache. Serving a cached pre-rotation
+    # signing_key_public kept accepting deliveries signed with the RETIRED key,
+    # and a cached pre-rotation token_hash kept the old webhook token valid.
+    # Re-read the authoritative row on every verification.
+    "webhook_webhooks",
     # Stash share grants are authorization state: a peer worker's revoke
     # cannot clear this instance's query cache, so a cached
     # revoked_at IS NULL grant would keep granting access after removal.
