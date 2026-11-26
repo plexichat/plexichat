@@ -64,6 +64,7 @@ def _request(*, authorization=None, cookie=None, signed_uid=None, range_header=N
     if signed_uid is not None:
         query_params["uid"] = str(signed_uid)
     return SimpleNamespace(
+        method="GET",
         url=SimpleNamespace(path=f"{ATTACHMENTS_URL}/serve.png", query=""),
         headers=headers,
         cookies={"plexichat_token": cookie} if cookie else {},
