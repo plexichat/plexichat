@@ -229,6 +229,13 @@ _AUTH_STATE_TABLES = (
     # cached revoked_at IS NULL grant would keep granting view/edit access (and
     # realtime viewer fan-out) after removal. Re-read the authoritative rows.
     "sum_grants",
+    # Server invites are bearer credentials: the ``revoked`` flag gates
+    # invite resolution and server-join in get_invite/use_invite, both
+    # cacheable fetch_one reads. A peer worker revoking an invite cannot
+    # clear this instance's query cache, so a cached ``revoked = 0`` row
+    # keeps handing out the invite (and the membership it grants) after
+    # removal. Re-read the authoritative row on every resolution.
+    "srv_invites",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
