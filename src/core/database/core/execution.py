@@ -178,6 +178,7 @@ _AUTH_STATE_TABLES = (
     "auth_passkeys",
     "auth_devices",
     "auth_external_accounts",
+    "admin_users",
     "app_oauth_tokens",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
