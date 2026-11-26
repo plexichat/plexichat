@@ -54,6 +54,14 @@ MAX_DIRECTORY_PAGE_SIZE = 100
 MAX_BOT_REQUEST_PAGE = 200
 MAX_BOT_REQUEST_OFFSET = 1_000_000
 
+# GET /bots/authorized-apps used to SELECT every app_oauth_tokens row for a
+# user with no LIMIT (the table is attacker-growable: one row per OAuth
+# authorization, and expired/revoked rows are never purged) and serialize all
+# active grants on each call. The HTTP route supplies capped limit/offset;
+# ``limit=None`` keeps the full-list read for internal callers.
+MAX_AUTHORIZED_APP_PAGE = 200
+MAX_AUTHORIZED_APP_OFFSET = 1_000_000
+
 
 def _escape_like(text: str) -> str:
     """Escape LIKE metacharacters so a directory filter matches literally.
@@ -684,7 +692,10 @@ class BotManagementMixin(ApplicationManagerProtocol):
         return result
 
     def get_user_authorized_apps(
-        self, user_id: SnowflakeID
+        self,
+        user_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[UserAuthorizedApplication]:
         # M12: expired or revoked tokens must never surface as authorized.
         # The SQL WHERE clause is the primary filter; the Python loop below
@@ -692,16 +703,34 @@ class BotManagementMixin(ApplicationManagerProtocol):
         # driver, clock skew between layers) can never leak an expired or
         # revoked grant into the authorized list.
         now_ms = self._get_timestamp()
-        rows = self._db.fetch_all(
-            """SELECT t.id, t.application_id, t.scopes, t.created_at, t.expires_at,
-                      t.revoked, t.last_used_at,
-                      a.name as app_name, a.icon_url as app_icon
-               FROM app_oauth_tokens t
-               JOIN app_applications a ON t.application_id = a.id
-               WHERE t.user_id = ? AND t.revoked = 0 AND t.expires_at > ?
-               ORDER BY t.created_at DESC""",
-            (user_id, now_ms),
+        # Reject oversized bounds before any DB read. SQLite treats a negative
+        # LIMIT as unlimited, so clamp through bounded_int rather than
+        # interpolating a raw query value. ``None`` preserves the historical
+        # unbounded read for internal callers working as before.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_AUTHORIZED_APP_PAGE, default=MAX_AUTHORIZED_APP_PAGE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0,
+            maximum=MAX_AUTHORIZED_APP_OFFSET, default=0,
         )
+
+        query = """SELECT t.id, t.application_id, t.scopes, t.created_at, t.expires_at,
+                          t.revoked, t.last_used_at,
+                          a.name as app_name, a.icon_url as app_icon
+                   FROM app_oauth_tokens t
+                   JOIN app_applications a ON t.application_id = a.id
+                   WHERE t.user_id = ? AND t.revoked = 0 AND t.expires_at > ?
+                   ORDER BY t.created_at DESC"""
+        params = [user_id, now_ms]
+        if safe_limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params.extend((safe_limit, safe_offset))
+        rows = self._db.fetch_all(query, tuple(params))
 
         apps = []
         for row in rows:

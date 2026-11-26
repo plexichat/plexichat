@@ -738,9 +738,19 @@ def update_bot_profile(
     )
 
 
-def get_user_authorized_apps(user_id: int) -> List[UserAuthorizedApplication]:
-    """Get all OAuth2 applications authorized by a user."""
-    return _get_manager().get_user_authorized_apps(user_id)
+def get_user_authorized_apps(
+    user_id: int,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[UserAuthorizedApplication]:
+    """Return one bounded page of OAuth applications authorized by a user.
+
+    ``limit=None`` preserves the historical full-list read for internal
+    callers; the HTTP route always supplies a capped limit/offset.
+    """
+    return _get_manager().get_user_authorized_apps(
+        user_id, limit=limit, offset=offset,
+    )
 
 
 def revoke_authorized_app(token_id: int, user_id: int) -> bool:

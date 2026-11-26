@@ -908,12 +908,21 @@ async def list_bot_directory(
     },
 )
 async def list_authorized_apps(
+    # SECURITY: app_oauth_tokens is attacker-growable (one row per OAuth
+    # authorization, and expired/revoked rows are never purged) and this
+    # route serialized every active grant for the user. Bound both the page
+    # size and how deep a caller may page. Internal callers that omit
+    # ``limit`` are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """Get all OAuth2 applications the current user has authorized."""
     require_user_token(current_user)
     try:
-        apps = applications.get_user_authorized_apps(current_user.user_id)
+        apps = applications.get_user_authorized_apps(
+            current_user.user_id, limit=limit, offset=offset,
+        )
         return [
             AuthorizedAppResponse(
                 id=SnowflakeID(app.id),
