@@ -165,3 +165,39 @@ def test_bulk_ack_cap_rejects_oversized_body():
     with pytest.raises(HTTPException) as exc:
         asyncio.run(read_receipts._cap_bulk_ack_body(_Request()))
     assert exc.value.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_channel_create_event_is_scoped_to_viewers(monkeypatch, wire):
+    """CHANNEL_CREATE carries full channel metadata (name, topic, ...).
+
+    It must reach only members who can view the new channel, never the raw
+    server member list, or a restricted channel's existence/settings leak.
+    CHANNEL_UPDATE/CHANNEL_DELETE are already scoped; this guards the sibling
+    CHANNEL_CREATE path.
+    """
+    from src.api.routes.servers import channels as servers_channels
+    from src.api.schemas.servers import ChannelCreateRequest
+
+    servers, recorder = wire
+    servers.create_channel = lambda **kwargs: servers.channel
+    # Keep the endpoint off cache/DB bookkeeping not under test here.
+    monkeypatch.setattr(
+        servers_channels, "invalidate_server_channels", lambda sid: None
+    )
+    monkeypatch.setattr(
+        servers_channels, "_invalidate_channel_listing_cache", lambda: None
+    )
+
+    await servers_channels.create_server_channel(
+        "7",
+        ChannelCreateRequest(name="private-notes", topic="secret roadmap"),
+        current_user=_token(),
+    )
+    await _drain()
+
+    assert len(recorder.dispatched) == 1
+    event, recipients = recorder.dispatched[0]
+    assert event.event_type.value == "CHANNEL_CREATE"
+    assert set(recipients) == {2}, "non-viewers must not receive new channel metadata"
+    assert event.data["topic"] == "secret roadmap"

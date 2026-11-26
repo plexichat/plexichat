@@ -251,7 +251,27 @@ async def create_server_channel(
 
                 if ws_is_setup():
                     dispatcher = get_dispatcher()
-                    user_ids = servers_mod.get_member_user_ids(sid)
+                    # SECURITY: CHANNEL_CREATE carries the full channel
+                    # representation (name, topic, nsfw, ...). The raw
+                    # get_member_user_ids(sid) fan-out delivered that payload
+                    # to *every* member of the server, including members who
+                    # cannot view a restricted/private channel. Scope to the
+                    # channel's actual viewers (channels.view) via the shared
+                    # resolver, which fails closed -- the same audience used
+                    # by CHANNEL_UPDATE/CHANNEL_DELETE.
+                    from src.core.events.gateway_emit import (
+                        resolve_channel_event_recipients,
+                    )
+                    from src.api.routes.channels.helpers import bounded_bulk_batch
+
+                    user_ids = bounded_bulk_batch(
+                        resolve_channel_event_recipients(
+                            channel.id,
+                            guild_id=sid,
+                            actor_id=current_user.user_id,
+                        ),
+                        "user_ids",
+                    )
 
                     if user_ids:
                         event = Event(
