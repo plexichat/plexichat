@@ -1109,10 +1109,18 @@ class ApiTokenMixin(AuthManagerProtocol):
     ) -> Optional[bool]:
         if not scopes:
             return True
-        if not ip_address:
+        # The presented address is frequently a proxy-supplied
+        # X-Forwarded-For value, whose textual spelling a client behind a
+        # trusted proxy controls. Collapse IPv4-mapped IPv6 and zone ids to
+        # the canonical host before testing scope membership: without this,
+        # a plain IPv4 client can present "::ffff:a.b.c.d" and satisfy an
+        # IPv6-only scope (e.g. ::/0), defeating the network restriction.
+        # Every other IP-keyed security control already canonicalizes here.
+        canonical_ip = canonicalize_ip_address(ip_address)
+        if not canonical_ip:
             return False
         try:
-            current_ip = ipaddress.ip_address(ip_address)
+            current_ip = ipaddress.ip_address(canonical_ip)
         except ValueError:
             return False
         for scope in scopes:
