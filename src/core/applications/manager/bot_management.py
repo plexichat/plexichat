@@ -735,6 +735,27 @@ class BotManagementMixin(ApplicationManagerProtocol):
             raise ApplicationNotFoundError(
                 f"No authorized app token {token_id} for user {user_id}"
             )
+
+        # SECURITY: revoking a grant must also consume authorization codes
+        # already issued to this user for the same application. A pre-issued
+        # code is a bearer credential that mints a BRAND NEW grant; leaving
+        # it live lets the client exchange it after the revoke and obtain a
+        # fresh access/refresh pair that never sees ``revoked = 1``. This
+        # mirrors the code revokes performed on password change, 2FA disable
+        # and admin lock. Only touch codes after the owned-token UPDATE above
+        # succeeded, so a non-owner can never consume someone else's codes.
+        owned = self._db.fetch_one(
+            "SELECT application_id FROM app_oauth_tokens "
+            "WHERE id = ? AND user_id = ?",
+            (token_id, user_id),
+        )
+        if owned is not None:
+            app_id = owned["application_id"] if isinstance(owned, dict) else owned[0]
+            self._db.execute(
+                "UPDATE app_oauth_codes SET used = 1 "
+                "WHERE user_id = ? AND application_id = ? AND used = 0",
+                (user_id, app_id),
+            )
         return True
 
     def get_bot_directory(
