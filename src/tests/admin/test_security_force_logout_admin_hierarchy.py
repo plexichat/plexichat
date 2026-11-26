@@ -225,6 +225,9 @@ _EXPECTED_UID_MUTATIONS = {
     ("security.py", "force_logout", "log_admin_mutation"),
     ("security.py", "admin_lock_user", "log_admin_mutation"),
     ("security.py", "admin_unlock_user", "log_admin_mutation"),
+    # Benign audit-sink call on a reviewed-ungated handler: records the
+    # force-username-change mutation but grants no privilege.
+    ("lifecycle.py", "admin_force_username_change", "log_admin_mutation"),
 } | _REVIEWED_UNGATED_UID_MUTATIONS
 
 

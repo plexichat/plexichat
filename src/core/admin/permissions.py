@@ -827,6 +827,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # request-scoped admin authorization snapshots were never dropped.
         "license.apply",
         "license.check",
+        # Forcing a username change (optionally blacklisting the current
+        # username) is a privileged account-state mutation recorded as
+        # ``force_username_change``. It used to be audited through a bespoke
+        # best-effort ``log_user_action`` call in a swallow-all try/except, so
+        # a disabled DB-audit configuration or a logging failure could leave no
+        # queryable row and stale request-scoped admin authorization snapshots
+        # were never dropped.
+        "force_username_change",
     }
 )
 

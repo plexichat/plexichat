@@ -19,6 +19,7 @@ from .admin_users import (
     _load_admin_hierarchy,
 )
 from .base import AdminUsersRouterProtocol
+from .._audit import log_admin_mutation
 import utils.logger as logger
 
 
@@ -44,22 +45,20 @@ class LifecycleMixin(AdminUsersRouterProtocol):
                     )
             admin.force_username_change(uid, True)
 
-            # SECURITY: audit trail for admin-initiated username changes.
-            try:
-                from src.core.admin.logging import get_admin_logger
-                import src.api as _api
-
-                _db = _api.get_db()
-                if _db is not None:
-                    get_admin_logger().log_user_action(
-                        _db,
-                        admin_id=admin_id,
-                        action="force_username_change",
-                        target_user_id=uid,
-                        details=body.reason or None,
-                    )
-            except Exception:
-                logger.warning("Failed to audit force_username_change", exc_info=True)
+            # SECURITY: audit trail for admin-initiated username changes. A
+            # forced change mutates account state (the target is blocked from
+            # normal access until they change their username, and the current
+            # username may be blacklisted), so route it through the shared
+            # privileged sink. That forces the row into the DB audit table and
+            # drops stale request-scoped admin authorization snapshots.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "force_username_change",
+                "user",
+                uid,
+                {"message": body.reason} if body.reason else None,
+            )
 
             return SuccessResponse(
                 success=True, message="Username change forced successfully"
