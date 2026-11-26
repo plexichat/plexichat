@@ -504,8 +504,10 @@ async def apply_license(request: Request, body: Optional[LicenseKey] = None):
     # else is a placeholder / random string from the self-test generator,
     # so we treat it as a no-op rather than failing the endpoint.
     try:
-        decoded_text = decoded.decode("utf-8")
-        json.loads(decoded_text)
+        # Decode/parse the document through the shared per-request memo so
+        # the apply below reuses this derivation instead of paying for a
+        # second base64 decode + JSON parse of the identical bytes.
+        licensing_module.parse_license_document_for_request(decoded)
     except (UnicodeDecodeError, ValueError):
         return {
             "message": "license_key is not a valid license JSON payload; staying in current license state",

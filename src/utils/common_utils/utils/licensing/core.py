@@ -41,6 +41,26 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
+from src.core.database.cache.request_local import coalesced_cache_get
+
+# The admin apply route validates the submitted license document (base64
+# decode + JSON parse) before handing the identical bytes to
+# ``apply_license_from_base64`` -> ``load_from_base64``, which parsed them
+# again. Memoise the JSON derivation by a digest of the decoded bytes so
+# one request pays a single parse. The key never holds the secret material,
+# and malformed documents still raise at the call sites.
+_LICENSE_DOCUMENT_PARSE_PREFIX = "license:document-parse:"
+
+
+def parse_license_document_for_request(decoded_bytes: bytes) -> Any:
+    """JSON-decode one license document at most once per request."""
+    digest = hashlib.sha256(decoded_bytes).hexdigest()
+    return coalesced_cache_get(
+        _LICENSE_DOCUMENT_PARSE_PREFIX + digest,
+        loader=lambda: json.loads(decoded_bytes.decode("utf-8")),
+    )
+
+
 # Features that are always available regardless of license (base platform
 # functionality that must never be gated behind a commercial license).
 BASE_FEATURES = frozenset({"messaging"})
@@ -349,7 +369,7 @@ class LicenseManager:
         """
         try:
             json_bytes = base64.b64decode(base64_data)
-            data = json.loads(json_bytes.decode("utf-8"))
+            data = parse_license_document_for_request(json_bytes)
         except Exception as e:
             raise InvalidLicenseError(f"Cannot decode base64 license data: {e}")
 

@@ -106,6 +106,7 @@ from typing import Any, Optional, Dict, List
 import utils.logger as logger
 
 from .core import (
+    parse_license_document_for_request as parse_license_document_for_request,
     License,
     LicenseManager,
     LicenseValidationResult,

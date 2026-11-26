@@ -1,6 +1,7 @@
 """licensing utility - proxy to common_utils so ``utils.licensing`` resolves in the app."""
 
 from .common_utils.utils.licensing import (
+    parse_license_document_for_request as parse_license_document_for_request,
     setup as setup,
     is_valid as is_valid,
     is_free_tier as is_free_tier,
