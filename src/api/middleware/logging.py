@@ -141,6 +141,13 @@ def _safe_log_path(scope: Scope, raw_path: str) -> str:
     # the log sink (same fail-closed class as the webhook/invite rules above).
     if len(parts) >= 4 and parts[-3] == "push" and parts[-2] == "tokens":
         return "/".join(parts[:-1]) + "/{token_value}"
+    # ``/applications/interactions/{interaction_token}/callback`` is anonymous:
+    # the interaction token in the path is the sole bearer credential the
+    # caller presents. AuthenticationMiddleware logs paths BEFORE routing, so
+    # no route template is available there; mask the token segment directly
+    # instead of writing a live credential to the sink (CWE-532).
+    if len(parts) >= 4 and parts[-3] == "interactions" and parts[-1] == "callback":
+        return "/".join(parts[:-2]) + "/{interaction_token}/callback"
     return raw_path
 
 
