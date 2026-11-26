@@ -807,6 +807,7 @@ class ApiTokenMixin(AuthManagerProtocol):
                 ),
                 "scope_match": self._match_api_access_token_scope(ip_address, scopes),
                 "has_scopes": bool(scopes),
+                "ip_address": ip_address,
                 "last_used_at": row.get("last_used_at") or 0,
                 "first_used_at": row.get("first_used_at"),
             }
@@ -827,7 +828,11 @@ class ApiTokenMixin(AuthManagerProtocol):
         account-level revocation and must deny a warm verdict on this worker
         too, not just a token-row revoke. Rotation leaves the old row revoked
         (no in-place secret mutation), so this single check also denies a
-        rotated-away secret with no grace window.
+        rotated-away secret with no grace window. The token's *network
+        scope* policy is re-read alongside those checks: an admin can
+        tighten ``scope_mode`` or add an IP/CIDR scope without revoking
+        the row, and a warm verdict bound to the old (looser) policy must
+        not keep granting access from a newly disallowed network.
         """
         token_id = verdict.get("token_id")
         if not isinstance(token_id, int):
@@ -860,6 +865,37 @@ class ApiTokenMixin(AuthManagerProtocol):
             return False
         if not self._api_token_owner_active(dict(owner or {})):
             return False
+        # Peer workers can also tighten this token's network policy
+        # without revoking it (switch scope_mode to "enforce" or add an
+        # IP/CIDR scope). That mutation cannot clear THIS worker's
+        # process-local verdict cache, so re-read the authoritative
+        # scope policy on every cache hit and recompute the IP binding.
+        # A warm verdict must never grant more than the token's current
+        # scope. Fail closed on any unreadable/malformed policy.
+        try:
+            policy = self._db.fetch_one(
+                "SELECT scope_mode FROM auth_api_access_tokens WHERE id = ?",
+                (token_id,),
+            )
+            scopes = self.list_api_access_token_scopes(token_id)
+        except Exception as exc:
+            logger.debug(f"api token verify: scope recheck failed: {exc}")
+            return False
+        if not policy:
+            return False
+        policy = dict(policy)
+        try:
+            scope_mode = self._normalize_access_token_scope_mode(
+                policy.get("scope_mode") or "none"
+            )
+        except Exception as exc:
+            logger.debug(f"api token verify: scope-mode recheck failed: {exc}")
+            return False
+        verdict["scope_mode"] = scope_mode
+        verdict["scope_match"] = self._match_api_access_token_scope(
+            verdict.get("ip_address"), scopes
+        )
+        verdict["has_scopes"] = bool(scopes)
         return True
 
     def verify_api_access_token(

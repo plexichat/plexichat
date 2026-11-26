@@ -57,6 +57,10 @@ class _DB:
         # unrevoked authoritative row; the cache-hit re-check must see it.
         return {"revoked": 0}
 
+    def fetch_all(self, sql, params):
+        # The re-check also re-reads the (empty) scope table.
+        return []
+
 
 def _mixin():
     m = object.__new__(ApiTokenMixin)

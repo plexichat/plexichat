@@ -64,6 +64,10 @@ class _DB:
         # Satisfies the cache-hit authoritative-recheck (a live, unrevoked row).
         return {"revoked": 0}
 
+    def fetch_all(self, sql, params):
+        # The re-check also re-reads the (empty) scope table.
+        return []
+
     def execute(self, sql, params):
         self.executes.append((sql, tuple(params)))
 
