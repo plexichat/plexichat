@@ -179,13 +179,19 @@ async def admin_list_artifacts(request: Request) -> Dict[str, Any]:
             # to report a total from, so fall back to the explicit count.
             artifacts = manager.list_with_filters(filters=filters)
             total = manager.count(filters)
-        return {
-            "total": total,
-            "items": [
-                ArtifactResponse.model_validate(a).model_dump(mode="json")
-                for a in artifacts
-            ],
-        }
+        items = []
+        for a in artifacts:
+            item = ArtifactResponse.model_validate(a).model_dump(mode="json")
+            # Artifact title/summary are author-supplied free text stored
+            # verbatim in ``artifacts``. Write-time scrubbing cannot clean
+            # historical rows, so scrub them on read before an admin holding
+            # this oversight scope sees them. Other fields (ids, enums, the
+            # structured payload) are left untouched.
+            for field in ("title", "summary"):
+                if isinstance(item.get(field), str):
+                    item[field] = redact_secrets(item[field])
+            items.append(item)
+        return {"total": total, "items": items}
     except HTTPException:
         raise
     except Exception as e:
