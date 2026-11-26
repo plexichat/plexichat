@@ -6,6 +6,8 @@ from typing import BinaryIO, Tuple, Optional
 
 import utils.logger as logger
 
+from src.core.security.hardening import HardeningViolation, require_http_url
+
 from .base import StorageBackendBase
 from ..exceptions import (
     StorageError,
@@ -14,6 +16,27 @@ from ..exceptions import (
     StorageReadError,
     StorageDeleteError,
 )
+
+
+def _validate_endpoint_url(endpoint_url: Optional[str]) -> Optional[str]:
+    """Run configured S3 endpoint URLs through the shared URL shape gate.
+
+    ``media.s3_endpoint`` is operator config, but it is an outbound URL all the
+    same: boto3 connects to it (the constructor issues a HeadBucket probe) and
+    :meth:`S3Storage.get_url` writes a URL derived from it into client replies.
+    Without a gate, a value with a non-http scheme, embedded credentials,
+    control characters or a backslash in the authority reaches both sinks, where
+    ``urlparse`` and the downstream HTTP client disagree about the host that is
+    actually contacted. Private endpoints remain allowed on purpose: local
+    S3-compatible services (RustFS, SeaweedFS, MinIO) are a documented mode, so
+    this applies the shared structural gate and not a public-IP-only policy.
+    """
+    if not endpoint_url:
+        return None
+    try:
+        return require_http_url(endpoint_url, "S3 endpoint URL")
+    except HardeningViolation as exc:
+        raise StorageError("Invalid S3 endpoint URL", backend="s3") from exc
 
 
 class S3Storage(StorageBackendBase):
@@ -43,6 +66,7 @@ class S3Storage(StorageBackendBase):
             public_url: Public URL prefix for serving files
             path_prefix: Prefix for all stored paths
         """
+        endpoint_url = _validate_endpoint_url(endpoint_url)
         self._bucket = bucket
         self._region = region
         self._endpoint_url = endpoint_url
