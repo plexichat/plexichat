@@ -30,7 +30,7 @@ from src.core.servers.exceptions import (
 )
 
 
-from src.api.routes.messages.helpers import require_snowflake
+from src.api.routes.messages.helpers import _set_attr, require_snowflake
 
 # Reuse the canonical live channel-view gate already enforced by the
 # get-message-by-id route. Without it, conversation participation (granted to
@@ -109,6 +109,14 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                     metadata = json.loads(metadata)
                 except Exception:
                     metadata = None
+                # ``_message_to_response`` derives this same metadata
+                # projection again while building the tombstone response.
+                # Cache the one parsed dict back on the message so the delete
+                # request pays a single derivation per stored value (build
+                # stage here + projection in the serializer). The dict is a
+                # faithful projection of the stored JSON, so the tombstone
+                # response bytes and poll/authz decisions are unchanged.
+                _set_attr(msg, "metadata", metadata)
 
             if isinstance(metadata, dict) and metadata.get("poll_id"):
                 polls_module = api.get_polls()
