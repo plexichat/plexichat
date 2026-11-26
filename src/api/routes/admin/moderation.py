@@ -345,23 +345,34 @@ def _message_report_to_response(report) -> MessageReportResponse:
 
 
 def _user_report_to_response(report) -> UserReportResponse:
-    return UserReportResponse(
-        id=str(report.id),
-        reported_user_id=str(report.reported_user_id),
-        reporter_id=str(report.reporter_id),
-        reason=report.reason,
-        category=report.category,
-        details=report.details,
-        evidence_message_ids=[str(i) for i in (report.evidence_message_ids or [])],
-        status=report.status.value
+    data = {
+        "id": str(report.id),
+        "reported_user_id": str(report.reported_user_id),
+        "reporter_id": str(report.reporter_id),
+        "reason": report.reason,
+        "category": report.category,
+        "details": report.details,
+        "evidence_message_ids": [
+            str(i) for i in (report.evidence_message_ids or [])
+        ],
+        "status": report.status.value
         if hasattr(report.status, "value")
         else str(report.status),
-        reported_at=report.reported_at,
-        reviewed_at=report.reviewed_at,
-        reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
-        admin_notes=report.admin_notes,
-        action_taken=report.action_taken,
-    )
+        "reported_at": report.reported_at,
+        "reviewed_at": report.reviewed_at,
+        "reviewed_by": str(report.reviewed_by)
+        if report.reviewed_by is not None
+        else None,
+        "admin_notes": report.admin_notes,
+        "action_taken": report.action_taken,
+    }
+    # Same read-time guard as the message-report serializer: these legacy rows
+    # predate write-time scrubbing, so a credential pasted into any free-text
+    # column must not reach an authorized reviewer through this list endpoint.
+    for field in _MESSAGE_REPORT_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return UserReportResponse(**data)
 
 
 @router.get(
