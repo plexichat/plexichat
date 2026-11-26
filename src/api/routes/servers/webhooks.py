@@ -11,6 +11,9 @@ from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import WebhookResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse
 from src.core.security.hardening import parse_id
+# Non-admin list reads echo the stored webhook ``name`` verbatim; scrub
+# a credential pasted into an older row so it cannot reach a regular user.
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 
@@ -67,7 +70,7 @@ async def get_server_webhooks(
                 creator_id=SnowflakeID(w.creator_id)
                 if getattr(w, "creator_id", 0)
                 else None,
-                name=w.name,
+                name=redact_secrets(w.name),
                 avatar_url=w.avatar_url,
                 created_at=w.created_at,
             )
