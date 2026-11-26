@@ -180,6 +180,7 @@ _AUTH_STATE_TABLES = (
     "auth_external_accounts",
     "admin_users",
     "app_oauth_tokens",
+    "app_applications",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
