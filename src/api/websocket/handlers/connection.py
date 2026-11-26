@@ -351,6 +351,20 @@ class ConnectionHandler:
         except Exception:
             return None
 
+        # Mirror the composed HTTP path's account-state gate (get_current_user):
+        # verify_token can return a still-valid TokenInfo for an account that a
+        # failed-login lockout marked account_locked=1 -- that lockout does not
+        # revoke sessions -- so the gateway must not bind that principal. A bot
+        # verdict carries its owner's state at verification time and defaults
+        # to active here, so legitimate bots are unchanged. Fail closed on a
+        # missing or unknown deletion state.
+        if bool(getattr(token_info, "account_locked", False)):
+            return None
+        if str(
+            getattr(token_info, "deletion_status", "active") or "active"
+        ).lower() not in ("active", "none", ""):
+            return None
+
         # Bind only AFTER a successful verification, and only when a connection
         # was supplied. Never bind on the failure paths below.
         # ``session_id`` is Optional (bot tokens carry None); read it defensively
