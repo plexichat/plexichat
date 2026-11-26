@@ -505,20 +505,44 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         # one may be compromised. Every OAuth token in app_oauth_tokens was
         # minted on the strength of that secret, so leaving those rows live
         # would let a party holding a stolen secret and a stolen bearer token
-        # keep acting as the application's users after rotation. Consume all
-        # outstanding tokens first: if that write fails the rotation aborts
-        # (fail closed) rather than leaving valid tokens behind, and a later
-        # failure can only revoke tokens needlessly (which is safe). The
-        # conditional ``revoked = 0`` keeps the write bounded/idempotent.
-        self._db.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 "
-            "WHERE application_id = ? AND revoked = 0",
-            (application_id,),
+        # keep acting as the application's users after rotation. The hash write
+        # and the token revocation are ONE credential mutation and must commit
+        # atomically: SQLite commits every execute() immediately, so two
+        # separate autocommit writes left a window where the new secret was live
+        # while tokens minted under the old one still authenticated (or a crash
+        # left a half-rotation). Hold both writes in one transaction so a failure
+        # in either rolls back the other. Fall back to legacy autocommit only
+        # for DB doubles/drivers that do not expose transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        self._db.execute(
-            "UPDATE app_applications SET client_secret_hash = ?, updated_at = ? WHERE id = ?",
-            (secret_hash, self._get_timestamp(), application_id),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "UPDATE app_oauth_tokens SET revoked = 1 "
+                "WHERE application_id = ? AND revoked = 0",
+                (application_id,),
+            )
+            self._db.execute(
+                "UPDATE app_applications SET client_secret_hash = ?, updated_at = ? WHERE id = ?",
+                (secret_hash, self._get_timestamp(), application_id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "client secret rotation rollback failed for app %s: %s",
+                        application_id,
+                        rb_exc,
+                    )
+            raise
 
         logger.info(f"Client secret regenerated for application: {application_id}")
         # updated_at is part of the cached metadata snapshot.
