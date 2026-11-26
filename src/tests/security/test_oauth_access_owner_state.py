@@ -193,14 +193,30 @@ def test_committed_tree_access_owner_guard_present(commit_sha: str) -> None:
     assert ok, f"committed tree fails the pin: {detail}"
 
 
+def _function_node(source: str, name: str):
+    tree = ast.parse(source)
+    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OAuth2Flow"), None)
+    assert cls is not None, "OAuth2Flow missing from committed blob"
+    fn = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    assert fn is not None, f"{name} missing from committed blob"
+    return fn
+
+
 def test_pin_is_falsifiable(commit_sha: str) -> None:
-    """A synthetic revert of the guard must be caught by the evaluator."""
+    """A synthetic revert of the guard must be caught by the evaluator.
+
+    The call line is textually identical to refresh_token's, so a whole-file
+    ``str.replace(..., 1)`` would revert the WRONG method. Revert only the
+    committed verify_access_token source segment.
+    """
     flows = _committed(commit_sha, _FLOWS_PATH)
-    reverted = flows.replace(
-        '        _require_code_owner_active(self._db, token_record["user_id"])\n',
-        "",
-        1,
-    )
-    assert reverted != flows, "owner-gate revert fixture no longer matches source"
+    fn = _function_node(flows, "verify_access_token")
+    segment = ast.get_source_segment(flows, fn)
+    assert segment and "_require_code_owner_active" in segment
+    call = '        _require_code_owner_active(self._db, token_record["user_id"])\n'
+    reverted_segment = segment.replace(call, "", 1)
+    assert reverted_segment != segment, "owner-gate call missing from the method segment"
+    reverted = flows.replace(segment, reverted_segment, 1)
+    assert reverted != flows, "method segment could not be replaced in committed source"
     ok, _ = _evaluate_sources(reverted)
     assert not ok, "removing verify_access_token's owner gate was not caught"
