@@ -53,6 +53,11 @@ _MAX_CURSOR_COMPONENT = 2**63 - 1
 # INSERT + UPDATE per peer.
 _TRAFFIC_BATCH_SIZE = 64
 
+# Every forwarded artifact op fans out to all active federation links. Resolve
+# the whole link set with one bounded ``IN`` query per chunk instead of issuing
+# ``get_connection`` (one SELECT + one AEAD decrypt) once per peer.
+_CONNECTION_LOOKUP_CHUNK_SIZE = 500
+
 
 def _parse_connection_cursor(before: Any) -> Tuple[int, int]:
     """Return ``(created_at, id)`` for a keyset cursor, or raise."""
@@ -371,6 +376,54 @@ class PlexiJoinManager:
         # Read-only/admin path: no shared_key is emitted, so skip the AEAD
         # decrypt entirely (see ``list_connections``).
         return row
+
+    def get_connections_bulk(self, connection_ids) -> Dict[int, Dict[str, Any]]:
+        """Resolve many federation connections in bounded ``IN`` chunks.
+
+        ``HttpFederationTransport`` fans every artifact op/event out to all
+        active links. Calling :meth:`get_connection` once per link issued one
+        ``SELECT ... WHERE id = ?`` (plus one AEAD decrypt) for each peer, so a
+        single op cost N round trips for N links. This helper collapses that to
+        ``ceil(N / _CONNECTION_LOOKUP_CHUNK_SIZE)`` queries while keeping every
+        bind list below the backend parameter ceiling.
+
+        Malformed ids are skipped exactly as in ``record_traffic_batch``. Rows
+        are keyed by their own id, but a row outside the requested set is
+        discarded (fail closed): a caller can never widen the fan-out by asking
+        for one id and receiving another. A chunk whose read fails simply
+        contributes no connections, mirroring the old per-id ``None`` on error
+        so a transient store outage cannot break the delivery loop.
+        """
+        ids: List[int] = []
+        for value in connection_ids or []:
+            try:
+                ids.append(bound_id(value, "connection_id"))
+            except HardeningViolation:
+                continue
+        requested = set(ids)
+        by_id: Dict[int, Dict[str, Any]] = {}
+        if not requested:
+            return by_id
+        for start in range(0, len(ids), _CONNECTION_LOOKUP_CHUNK_SIZE):
+            chunk = ids[start : start + _CONNECTION_LOOKUP_CHUNK_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            try:
+                rows = self.db.fetch_all(
+                    f"SELECT * FROM plexijoin_connections WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+            except Exception as exc:  # pragma: no cover - transient store
+                logger.debug("plexijoin: bulk connection lookup failed: %s", exc)
+                continue
+            for row in rows or []:
+                try:
+                    cid = bound_id(row["id"], "connection_id")
+                except (HardeningViolation, KeyError, TypeError):
+                    continue
+                if cid not in requested:  # fail closed: never widen the fan-out
+                    continue
+                by_id[cid] = self._materialize_connection(dict(row))
+        return by_id
 
     def _materialize_connection(self, row: Dict[str, Any]) -> Dict[str, Any]:
         """Decrypt the shared_key in-place for a connection row."""

@@ -181,6 +181,30 @@ class HttpFederationTransport:
         except Exception:  # pragma: no cover - defensive
             return None
 
+    def _connections(self, connection_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Resolve every fan-out target in one bounded bulk read.
+
+        The shipped ``PlexiJoinManager`` exposes ``get_connections_bulk`` (one
+        bounded ``IN`` query per chunk). Managers that predate it keep the
+        original per-id path, so alternate/embedded deployments behave exactly
+        as before. An unexpected bulk result or a failing bulk method degrades
+        to the per-id fallback rather than dropping the delivery.
+        """
+        bulk = getattr(self._plexijoin, "get_connections_bulk", None)
+        if callable(bulk):
+            try:
+                resolved = bulk(connection_ids) or {}
+                if isinstance(resolved, dict):
+                    return {int(cid): conn for cid, conn in resolved.items()}
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug(f"federation bulk connection lookup failed: {exc}")
+        fallback: Dict[int, Dict[str, Any]] = {}
+        for cid in connection_ids or []:
+            conn = self._connection(cid)
+            if conn is not None:
+                fallback[int(cid)] = conn
+        return fallback
+
     def __call__(
         self,
         artifact_id: int,
@@ -189,8 +213,11 @@ class HttpFederationTransport:
         connection_ids: List[int],
     ) -> None:
         path = FEDERATION_EVENT_PATH if "event_type" in payload else FEDERATION_OP_PATH
+        # Resolve the whole link set once. The old per-id get_connection() loop
+        # was a DB N+1 across the artifact fan-out (one SELECT per peer).
+        connections = self._connections(connection_ids)
         for conn_id in connection_ids:
-            conn = self._connection(conn_id)
+            conn = connections.get(int(conn_id))
             if not conn:
                 continue
             remote_url = conn.get("remote_url")
