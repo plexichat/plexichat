@@ -33,6 +33,19 @@ router = APIRouter(prefix="/license", tags=["Admin", "Licensing"])
 # route so the whole module has one authorization boundary that cannot drift.
 _LICENSE_SCOPE = "admin.license.manage"
 
+# A failed license apply is returned as ``{"success": False, "error": str(e)}``
+# by the licensing core (and a bad signature's message is derived from
+# ``str(e)`` too). That exception text can carry SQL fragments, a DSN or an
+# absolute config path (CWE-209), and the route copied it verbatim into the
+# ``error`` field of its JSON body. Keep the detail in the server/audit log;
+# return a stable, non-sensitive value to the admin client.
+_CLIENT_LICENSE_APPLY_ERROR = "License validation failed"
+
+
+def _safe_license_apply_error(error: object) -> str | None:
+    """Return a client-safe license-apply error value, never raw exception text."""
+    return _CLIENT_LICENSE_APPLY_ERROR if error else None
+
 
 # GET /admin/license/features rebuilds the whole license feature matrix on every
 # admin-panel poll: a fixed catalogue of features, three licensing accessors each
@@ -476,7 +489,7 @@ async def apply_license(request: Request, body: Optional[LicenseKey] = None):
             "message": "License payload could not be validated; staying in current license state",
             "applied": False,
             "free_tier": licensing_module.is_free_tier(),
-            "error": result.get("error"),
+            "error": _safe_license_apply_error(result.get("error")),
         }
     after_state = licensing_module.to_dict()
     after_valid = licensing_module.is_valid()
