@@ -1,5 +1,6 @@
 from src.core.security.hardening import require_https_url
 import base64
+import hashlib
 import hmac as hmac_module
 import json as _json
 import re
@@ -35,6 +36,7 @@ from src.core.auth.oauth import (
     verify_oauth_nonce,
     verify_pkce,
 )
+from src.core.database.cache.request_local import coalesced_cache_get
 
 try:
     import jwt as _jwt  # PyJWT -- pinned ID-token signature verification
@@ -420,6 +422,35 @@ def _id_token_segment(segment: str) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("id_token segment is not a JSON object")
     return value
+
+
+_ID_TOKEN_DECODE_CACHE_PREFIX = "oauth:id-token-decode:"
+
+
+def _decode_id_token_for_request(
+    id_token: Any,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Decode one ID token at most once per request.
+
+    The nonce-bound callback derives the token twice: the live nonce gate
+    decodes its base64url JSON segments, then claim validation and the
+    trusted ``sub`` projection decode the identical token again. Both need
+    the same ``(header, claims)``, so the parse is memoized in the
+    per-request store. The key is a digest of the token rather than the
+    token itself, so the bearer is never retained in the request memo.
+    A malformed token still raises before anything is cached, leaving the
+    nonce, signature and claim gates exactly as strict as before.
+    """
+    if (
+        not isinstance(id_token, str)
+        or len(id_token) > MAX_ID_TOKEN_LENGTH
+    ):
+        return _decode_id_token(id_token)
+    digest = hashlib.sha256(id_token.encode("utf-8")).hexdigest()
+    return coalesced_cache_get(
+        _ID_TOKEN_DECODE_CACHE_PREFIX + digest,
+        loader=lambda: _decode_id_token(id_token),
+    )
 
 
 def _decode_id_token(id_token: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -1218,7 +1249,7 @@ async def oauth_callback(
                         }
                     },
                 )
-            header, claims = _decode_id_token(id_token)
+            header, claims = _decode_id_token_for_request(id_token)
             presented_nonce = claims.get("nonce")
             if stored_nonce_hash:
                 nonce_ok = verify_oauth_nonce(stored_nonce_hash, presented_nonce)
@@ -1246,7 +1277,7 @@ async def oauth_callback(
         # and rejecting alg confusion, wrong audience/issuer and unbounded or
         # expired time claims before login.
         if id_token:
-            header, claims = _decode_id_token(id_token)
+            header, claims = _decode_id_token_for_request(id_token)
             _validate_id_token_claims(header, claims, provider, client_id, id_token)
             # The subject carried by the signed ID token is now trusted; bind
             # the userinfo-derived external id to it below.
