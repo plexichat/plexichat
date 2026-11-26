@@ -755,6 +755,11 @@ def can_manage_role(db, admin_id: int, role_id: int) -> bool:
 # other.
 PRIVILEGE_MUTATING_ACTIONS = frozenset(
     {
+        # Every rejected admin login is the signal for a credential-stuffing
+        # campaign. The login route emits this action through the forced sink
+        # with a success/failed status; without the entry a file-only audit
+        # configuration would silently drop the failed-attempt rows.
+        "login",
         # Legacy/direct callers that still use scope-style identifiers.
         "users.force_purge",
         "users.delete",

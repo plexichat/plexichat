@@ -90,18 +90,39 @@ async def admin_login(request: Request, login_data: AdminLoginRequest):
 
         # SECURITY: audit every login attempt (success and failure)
         # so that brute-force campaigns and credential-stuffing are
-        # visible in the admin audit trail.
+        # visible in the *queryable* admin audit trail.
+        #
+        # Every failed core login result leaves ``user_id`` at its None
+        # default, so the old ``if ... result.user_id`` gate silently
+        # dropped all rejected attempts. Route failures through the shared
+        # privileged sink instead of a bespoke best-effort logger call:
+        # that sink forces the row into the DB audit table even when an
+        # operator has switched to file-only audit logging.
         try:
             from src.core.admin.logging import get_admin_logger
+            from src.core.admin.permissions import log_admin_action
 
             _admin_db = api.get_db()
-            if _admin_db is not None and result.user_id:
-                get_admin_logger().log_login(
-                    _admin_db,
-                    admin_id=result.user_id,
-                    success=result.success and bool(result.token),
-                    ip_address=client_ip,
-                )
+            _login_ok = bool(result.success and result.token)
+            if _admin_db is not None:
+                if _login_ok:
+                    get_admin_logger().log_login(
+                        _admin_db,
+                        admin_id=result.user_id,
+                        success=True,
+                        ip_address=client_ip,
+                    )
+                else:
+                    log_admin_action(
+                        _admin_db,
+                        result.user_id or 0,
+                        "login",
+                        "admin_user",
+                        result.user_id,
+                        None,
+                        client_ip,
+                        status="failed",
+                    )
         except Exception:
             logger.warning("Failed to record admin login audit", exc_info=True)
 
