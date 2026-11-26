@@ -54,12 +54,14 @@ def test_user_request_page_query_is_hard_capped():
     assert params == (VIEWER, 25, 7)
 
 
-def test_over_cap_limit_is_clamped_to_page_max():
+def test_over_cap_values_are_rejected_before_any_db_read():
     db = _CountingDB()
     mgr = DSARManager(db)
-    mgr.get_user_requests(VIEWER, limit=10**9, offset=10**9)
-    _query, params = db.calls[0]
-    assert params == (VIEWER, MAX_USER_PAGE_SIZE, MAX_USER_OFFSET)
+    with pytest.raises(HardeningViolation):
+        mgr.get_user_requests(VIEWER, limit=MAX_USER_PAGE_SIZE + 1)
+    with pytest.raises(HardeningViolation):
+        mgr.get_user_requests(VIEWER, offset=MAX_USER_OFFSET + 1)
+    assert db.calls == []
 
 
 def test_internal_no_limit_path_is_preserved():
@@ -78,13 +80,27 @@ def test_bounded_int_rejects_bad_limits(bad):
         mgr.get_user_requests(VIEWER, limit=bad)
 
 
+def _bounds(query):
+    found = {}
+    for marker in query.metadata:
+        for name in ("ge", "le", "gt", "lt"):
+            value = getattr(marker, name, None)
+            if value is not None:
+                found[name] = value
+    return found
+
+
 def test_route_declares_bounded_pagination_and_forwards_it():
     sig = inspect.signature(routes.DataExportMixin.get_data_export_requests)
     assert "limit" in sig.parameters and "offset" in sig.parameters
-    assert sig.parameters["limit"].default.ge == 1
-    assert sig.parameters["limit"].default.le == MAX_USER_PAGE_SIZE
-    assert sig.parameters["offset"].default.ge == 0
-    assert sig.parameters["offset"].default.le == MAX_USER_OFFSET
+    assert sig.parameters["limit"].default.default == 100
+    assert _bounds(sig.parameters["limit"].default) == {
+        "ge": 1, "le": MAX_USER_PAGE_SIZE
+    }
+    assert sig.parameters["offset"].default.default == 0
+    assert _bounds(sig.parameters["offset"].default) == {
+        "ge": 0, "le": MAX_USER_OFFSET
+    }
 
     fake = Mock(return_value=[])
     with patch.object(routes, "get_user_requests", fake):
