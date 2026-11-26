@@ -85,8 +85,11 @@ def test_patch_me_forwards_only_allowlisted_fields_even_if_model_yields_extras()
     auth.update_user.return_value = _FakeUser()
     auth.get_user.return_value = _FakeUser()
 
-    injected = {"username": "alice", **PRIVILEGED}
+    # A username change now needs a challenge; supply one so this test keeps
+    # proving the field allowlist rather than the (separately tested) gate.
+    injected = {"username": "alice", "current_password": "pw", **PRIVILEGED}
     body = UserUpdateRequest()
+    auth.verify_user_password.return_value = True
 
     with (
         patch.object(UserUpdateRequest, "model_dump", return_value=injected),
@@ -98,7 +101,7 @@ def test_patch_me_forwards_only_allowlisted_fields_even_if_model_yields_extras()
     auth.update_user.assert_called_once_with(tok.user_id, username="alice", email=None)
     kwargs = auth.update_user.call_args.kwargs
     assert not (set(kwargs) & set(PRIVILEGED))
-    auth.verify_user_password.assert_not_called()
+    auth.verify_user_password.assert_called_once_with(tok.user_id, "pw")
 
 
 # ---------------------------------------------------------------------------

@@ -156,13 +156,17 @@ class ProfileMixin:
                 if "current_password" in update_data:
                     del update_data["current_password"]
 
-            # M2 FIX: an email change is a sensitive account operation. It
-            # requires a current-password challenge (like password change) and
-            # the manager forces email_verified=0 so the new address must
-            # complete the verification flow before it is trusted. A current-
-            # password challenge already satisfied by a password change in the
-            # same request counts.
-            if update_data.get("email") and not password_challenge_verified:
+            # M2 FIX / N25: a change to a sensitive account credential
+            # (email or username) requires a current-password challenge, just
+            # like a password change. The auth manager additionally forces
+            # email_verified=0 for a new address so it must be re-verified
+            # before being trusted. A password change in the same request
+            # already proves possession of the credential and counts as the
+            # challenge.
+            sensitive_change = bool(
+                update_data.get("email") or update_data.get("username")
+            )
+            if sensitive_change and not password_challenge_verified:
                 if not update_data.get("current_password"):
                     raise HTTPException(
                         status_code=400,
@@ -170,7 +174,8 @@ class ProfileMixin:
                             "error": {
                                 "code": 400,
                                 "message": (
-                                    "Current password required to change email"
+                                    "Current password required to change "
+                                    "email or username"
                                 ),
                             }
                         },
@@ -182,7 +187,8 @@ class ProfileMixin:
                 except Exception as e:
                     logger.warning(
                         f"Password re-check failed for user "
-                        f"{current_user.user_id} during email change: {e}"
+                        f"{current_user.user_id} during sensitive-field "
+                        f"change: {e}"
                     )
                     verified = False
                 if not verified:
