@@ -669,6 +669,29 @@ async def update_role(
         # Scope hierarchy applies to updates as well as creation: editing a
         # low-position role must not become a privilege-escalation backdoor.
         if not can_delegate_permissions(db, admin_id, permissions):
+            # A rejected delegation is an attempted privilege escalation: the
+            # caller tried to widen a role with scopes it does not hold. The
+            # success path writes a role.update row through the forced sink,
+            # so the refusal must leave the same queryable operator trail.
+            # Emit a failed privileged action with a fixed reason only: no
+            # submitted permission payload, no email and no raw IP.
+            try:
+                from src.core.admin.permissions import log_admin_action
+
+                log_admin_action(
+                    db,
+                    admin_id,
+                    "role.update",
+                    "admin_role",
+                    role_id,
+                    {"reason": "permission_delegation_rejected"},
+                    status="failed",
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to record role update delegation audit",
+                    exc_info=True,
+                )
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -968,6 +991,29 @@ async def assign_role(request: Request, assignment: RoleAssignment):
     if not isinstance(role_permissions, dict) or not can_delegate_permissions(
         db, admin_id, role_permissions
     ):
+        # A rejected role grant is an attempted privilege escalation: the
+        # caller tried to delegate scopes it does not hold. The success path
+        # writes a role.assign row through the forced sink, so the refusal
+        # must leave the same queryable operator trail. Emit a failed
+        # privileged action with a fixed reason only: no role permission
+        # payload, no email and no raw IP.
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                db,
+                admin_id,
+                "role.assign",
+                "admin_user",
+                target_admin_id,
+                {"reason": "permission_delegation_rejected"},
+                status="failed",
+            )
+        except Exception:
+            logger.warning(
+                "Failed to record role assignment delegation audit",
+                exc_info=True,
+            )
         raise HTTPException(
             status_code=403,
             detail={
