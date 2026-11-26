@@ -547,8 +547,14 @@ class PasskeyManager:
         probe = username.strip() if isinstance(username, str) else username
         if probe:
             email_index = self._crypto.blind_index(probe, "user_email")
+            # Registration permits exactly one account per LOWER(username),
+            # and both password-login paths resolve the principal with
+            # LOWER(username) = LOWER(?). Match that rule here: a differently
+            # cased spelling of the same stored name must find its real
+            # passkeys instead of taking the unknown-user dummy-credential
+            # branch (which made discovery disagree with every other auth path).
             user_row = self._db.fetch_one(
-                "SELECT id, webauthn_user_handle FROM auth_users WHERE username = ? OR email_index = ?",
+                "SELECT id, webauthn_user_handle FROM auth_users WHERE LOWER(username) = LOWER(?) OR email_index = ?",
                 (probe, email_index),
             )
             if user_row:
