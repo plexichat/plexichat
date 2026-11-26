@@ -13,6 +13,43 @@ import utils.logger as logger
 
 router = APIRouter(prefix="/storage", tags=["Storage"])
 
+# A failed background malware scan stores ``str(e)`` (or raw scanner output)
+# under ``media_files.scan_result`` with ``scan_status = "error"``. That text
+# can embed an absolute filesystem path, a scanner URL/DSN, SQL fragments or
+# credential detail (CWE-209). ``GET /storage/files`` returned each row
+# verbatim in a 200 body that the HTTP error middleware's 5xx sanitizer never
+# touches. Keep the diagnostic in the server DB; return a stable value to the
+# client on ERROR rows while preserving CLEAN/INFECTED/SKIPPED metadata.
+_CLIENT_SCAN_ERROR = "Scan unavailable"
+
+
+def _safe_scan_results(payload: object) -> object:
+    """Replace raw scan error text on ERROR rows with a client-safe value."""
+    if not isinstance(payload, dict):
+        return payload
+    files = payload.get("files")
+    if not isinstance(files, list):
+        return payload
+    safe_files: list = []
+    changed = False
+    for row in files:
+        if (
+            isinstance(row, dict)
+            and str(row.get("scan_status")) == "error"
+            and row.get("scan_result")
+        ):
+            scrubbed = dict(row)
+            scrubbed["scan_result"] = _CLIENT_SCAN_ERROR
+            safe_files.append(scrubbed)
+            changed = True
+        else:
+            safe_files.append(row)
+    if not changed:
+        return payload
+    safe = dict(payload)
+    safe["files"] = safe_files
+    return safe
+
 
 @router.get("/quota", summary="Get my storage usage and limit")
 async def get_my_storage_quota(
@@ -66,12 +103,14 @@ async def list_my_storage_files(
     """
     require_user_token(current_user)
     try:
-        return get_manager().list_user_files(
-            current_user.user_id,
-            limit=limit,
-            offset=offset,
-            path_prefix=path,
-            before_id=before_id,
+        return _safe_scan_results(
+            get_manager().list_user_files(
+                current_user.user_id,
+                limit=limit,
+                offset=offset,
+                path_prefix=path,
+                before_id=before_id,
+            )
         )
     except HardeningViolation as exc:
         raise HTTPException(
