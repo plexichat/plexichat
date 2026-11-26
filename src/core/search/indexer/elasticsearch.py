@@ -61,12 +61,13 @@ class ElasticsearchIndexer(BaseIndexer):
                     validator.validate_url_for_request(h)
             except Exception as _es_host_exc:
                 import utils.logger as _es_logger
+                from src.core.telemetry.scrubbing import redact_secrets
 
                 _es_logger.critical(
                     "Elasticsearch host list %r failed SSRF "
                     "validation; aborting indexer construction: %s",
-                    candidate_hosts,
-                    _es_host_exc,
+                    redact_secrets(candidate_hosts),
+                    redact_secrets(str(_es_host_exc)),
                 )
                 raise SearchBackendError(
                     f"Elasticsearch host failed SSRF validation: {_es_host_exc}",

@@ -60,12 +60,13 @@ class MeilisearchIndexer(BaseIndexer):
                 URLValidator().validate_url_for_request(host)
             except Exception as _meili_host_exc:
                 import utils.logger as _meili_logger
+                from src.core.telemetry.scrubbing import redact_secrets
 
                 _meili_logger.critical(
                     "Meilisearch host %r failed SSRF validation; "
                     "aborting indexer construction: %s",
-                    host,
-                    _meili_host_exc,
+                    redact_secrets(host),
+                    redact_secrets(str(_meili_host_exc)),
                 )
                 raise SearchBackendError(
                     f"Meilisearch host failed SSRF validation: {_meili_host_exc}",
