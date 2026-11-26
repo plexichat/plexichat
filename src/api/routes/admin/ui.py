@@ -149,8 +149,17 @@ async def admin_chart_js(request: Request):
         )
 
     _check_admin_asset_size(js_path, "chart")
-    with open(js_path, "rb") as f:
-        js_content = f.read()
+    # The vendored bundle is static at runtime. Re-reading ~200 KB from
+    # disk on every dashboard load is file IO on the request thread; cache
+    # the bytes and re-read only when the on-disk bundle mtime changes.
+    signature = (str(js_path), js_path.stat().st_mtime_ns)
+    if _ADMIN_CHART_JS_CACHE["signature"] == signature:
+        js_content = _ADMIN_CHART_JS_CACHE["content"]
+    else:
+        with open(js_path, "rb") as f:
+            js_content = f.read()
+        _ADMIN_CHART_JS_CACHE["signature"] = signature
+        _ADMIN_CHART_JS_CACHE["content"] = js_content
 
     headers = {
         "Content-Type": "application/javascript; charset=utf-8",
@@ -196,6 +205,7 @@ async def admin_dashboard_css(request: Request):
 
 _ADMIN_DASHBOARD_JS_CACHE = {"signature": None, "content": ""}
 _ADMIN_DASHBOARD_CSS_CACHE = {"signature": None, "content": ""}
+_ADMIN_CHART_JS_CACHE = {"signature": None, "content": b""}
 
 # A concatenated dashboard is ~150 KB today; cap the read so a runaway part
 # cannot turn every request into a multi-megabyte allocation.
