@@ -1059,13 +1059,27 @@ def emit_invite_delete(server_id: int, code: str) -> None:
 # --------------------------------------------------------------------------
 @_non_raising
 def emit_webhooks_update(server_id: int, channel_id: Optional[int] = None) -> None:
+    """Notify the channel's viewers that its webhooks changed.
+
+    WEBHOOKS_UPDATE carries a channel id. Dispatching it with only a
+    ``server_id`` lets the router widen the audience to every member of the
+    server, announcing webhook activity in a restricted/private channel to
+    members who cannot view it -- the same leak CHANNEL_CREATE had. Scope to
+    the channel's actual viewers (``channels.view``) via the shared resolver,
+    which fails closed, and carry the authoritative scope onto the Event so
+    intent filtering stays correct. An unresolvable channel yields no
+    recipients instead of a server-wide fan-out.
+    """
+    recipients = resolve_channel_event_recipients(channel_id, guild_id=server_id)
     _emit(
         EventType.WEBHOOKS_UPDATE,
         {
             "guild_id": str(server_id),
             "channel_id": str(channel_id) if channel_id is not None else None,
         },
+        user_ids=recipients,
         server_id=server_id,
+        channel_id=channel_id,
     )
 
 
