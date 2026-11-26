@@ -509,7 +509,7 @@ class ChannelInvitesMixin(ChannelBase):
         self,
         invite_code: str,
         current_user: TokenInfo = Depends(get_current_user),
-        request: Optional[Request] = None,  # type: ignore[assignment]
+        request: Request = None,  # type: ignore[assignment]
     ) -> InviteInfoResponse:
         servers_mod = api.get_servers()
         if not servers_mod:
