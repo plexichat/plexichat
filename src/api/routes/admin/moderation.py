@@ -839,7 +839,11 @@ async def get_blocked_hashes(
     return [
         BlockedHashResponse(
             hash_value=h.hash_value,
-            reason=h.reason,
+            # Moderation reasons are admin-supplied free text stored verbatim
+            # in media_blocked_hashes. Write-time scrubbing cannot clean rows
+            # written before it landed, so scrub on read to keep a historical
+            # credential from reaching an authorized reviewer.
+            reason=redact_secrets(h.reason),
             blocked_at=h.blocked_at,
             blocked_by=h.blocked_by,
             auto_blocked=h.auto_blocked,
@@ -964,8 +968,13 @@ async def get_blocked_users(
     return [
         BlockedUserResponse(
             user_id=str(u.user_id),
-            username=u.username,
-            reason=u.reason,
+            # Username and block reason are free text stored verbatim in
+            # media_blocked_users (joined from auth_users for the username).
+            # A credential pasted into either reached any admin with the
+            # matching read grant, including rows written before write-time
+            # scrubbing landed. Scrub both on read.
+            username=redact_secrets(u.username),
+            reason=redact_secrets(u.reason),
             blocked_at=u.blocked_at,
             blocked_by=str(u.blocked_by) if u.blocked_by is not None else None,
             expires_at=u.expires_at,
