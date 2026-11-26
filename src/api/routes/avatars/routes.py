@@ -727,7 +727,10 @@ async def upload_server_icon(
                 )
 
             # Check if user is owner or has permission
-            is_owner = server.owner_id == current_user.user_id
+            # A malformed-but-coercible owner row (e.g. 7.0 or True) must not
+            # attest ownership for a non-owner; require a genuine int id.
+            owner_id = server.owner_id
+            is_owner = type(owner_id) is int and owner_id == current_user.user_id
             has_permission = False
 
             if not is_owner:
@@ -903,7 +906,10 @@ async def delete_server_icon(
                     detail={"error": {"code": 404, "message": "Server not found"}},
                 )
 
-            is_owner = server.owner_id == current_user.user_id
+            # A malformed-but-coercible owner row (e.g. 7.0 or True) must not
+            # attest ownership for a non-owner; require a genuine int id.
+            owner_id = server.owner_id
+            is_owner = type(owner_id) is int and owner_id == current_user.user_id
             has_permission = False
 
             if not is_owner:
