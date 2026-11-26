@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 import utils.logger as logger
 from utils.logger import sanitize_data
 from src.core.security.hardening import HardeningViolation
+from src.core.telemetry.scrubbing import redact_secrets
 
 from .protocol import QueryBuilderProtocol
 from .sql_safety import sql_identifier
@@ -193,10 +194,15 @@ class Query(ABC, QueryBuilderProtocol):
 
         sql, params = self.build()
 
-        # Sanitize params for logging
-        sanitized_params = [
-            sanitize_data(p.value if isinstance(p, Parameter) else p) for p in params
-        ]
+        # Sanitize params for logging. This base executor serves UPDATE and
+        # DELETE, whose params are a bare list of bound values with no column
+        # names attached, so the shared sanitizer's sensitive-key rules cannot
+        # fire and credentials in a bound value reached the debug log. Apply
+        # the canonical recursive redactor to the values too (the INSERT path
+        # logs a column-keyed dict and is already covered by sanitize_data()).
+        sanitized_params = redact_secrets(
+            [sanitize_data(p.value if isinstance(p, Parameter) else p) for p in params]
+        )
         logger.debug(f"Executing query: {sql} with params: {sanitized_params}")
 
         try:
