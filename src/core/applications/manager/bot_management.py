@@ -711,51 +711,80 @@ class BotManagementMixin(ApplicationManagerProtocol):
         # across SQLite / Postgres because it avoids ``RETURNING``
         # and ``DELETE … WHERE id=`` semantics that differ across
         # drivers.
-        cursor = self._db.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND user_id = ?",
-            (token_id, user_id),
+        # SECURITY: the grant-state write and the authorization-code
+        # revocation are ONE credential transition. SQLite commits each
+        # execute() immediately, so back-to-back autocommit writes left a
+        # window where the token was revoked but a pre-issued bearer code
+        # could still mint a fresh grant that never sees revoked = 1. Hold
+        # both writes in one transaction and roll back on any failure;
+        # fall back to autocommit only for DB doubles/drivers without
+        # transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
         try:
-            rows = cursor.rowcount
+            cursor = self._db.execute(
+                "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND user_id = ?",
+                (token_id, user_id),
+            )
+            try:
+                rows = cursor.rowcount
+            except Exception:
+                rows = None  # pragma: no cover -- drivers without rowcount
+            try:
+                cursor.close()
+            except Exception as close_error:
+                logger.debug(f"bot management cursor close failed: {close_error}")
+            logger.info(
+                f"Authorized app token {token_id} revoked by user {user_id} "
+                f"(rows affected: {rows if rows is not None else 'unknown'})"
+            )
+            if rows is not None and rows == 0:
+                # Surface this as a hard failure so the API layer can
+                # return 404 instead of accepting a no-op revocation.
+                from ..exceptions import ApplicationNotFoundError
+
+                raise ApplicationNotFoundError(
+                    f"No authorized app token {token_id} for user {user_id}"
+                )
+
+            # SECURITY: revoking a grant must also consume authorization codes
+            # already issued to this user for the same application. A pre-issued
+            # code is a bearer credential that mints a BRAND NEW grant; leaving
+            # it live lets the client exchange it after the revoke and obtain a
+            # fresh access/refresh pair that never sees ``revoked = 1``. This
+            # mirrors the code revokes performed on password change, 2FA disable
+            # and admin lock. Only touch codes after the owned-token UPDATE above
+            # succeeded, so a non-owner can never consume someone else's codes.
+            owned = self._db.fetch_one(
+                "SELECT application_id FROM app_oauth_tokens "
+                "WHERE id = ? AND user_id = ?",
+                (token_id, user_id),
+            )
+            if owned is not None:
+                app_id = owned["application_id"] if isinstance(owned, dict) else owned[0]
+                self._db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE user_id = ? AND application_id = ? AND used = 0",
+                    (user_id, app_id),
+                )
+            if supports_txn:
+                self._db.commit()
         except Exception:
-            rows = None  # pragma: no cover -- drivers without rowcount
-        try:
-            cursor.close()
-        except Exception as close_error:
-            logger.debug(f"bot management cursor close failed: {close_error}")
-        logger.info(
-            f"Authorized app token {token_id} revoked by user {user_id} "
-            f"(rows affected: {rows if rows is not None else 'unknown'})"
-        )
-        if rows is not None and rows == 0:
-            # Surface this as a hard failure so the API layer can
-            # return 404 instead of accepting a no-op revocation.
-            from ..exceptions import ApplicationNotFoundError
-
-            raise ApplicationNotFoundError(
-                f"No authorized app token {token_id} for user {user_id}"
-            )
-
-        # SECURITY: revoking a grant must also consume authorization codes
-        # already issued to this user for the same application. A pre-issued
-        # code is a bearer credential that mints a BRAND NEW grant; leaving
-        # it live lets the client exchange it after the revoke and obtain a
-        # fresh access/refresh pair that never sees ``revoked = 1``. This
-        # mirrors the code revokes performed on password change, 2FA disable
-        # and admin lock. Only touch codes after the owned-token UPDATE above
-        # succeeded, so a non-owner can never consume someone else's codes.
-        owned = self._db.fetch_one(
-            "SELECT application_id FROM app_oauth_tokens "
-            "WHERE id = ? AND user_id = ?",
-            (token_id, user_id),
-        )
-        if owned is not None:
-            app_id = owned["application_id"] if isinstance(owned, dict) else owned[0]
-            self._db.execute(
-                "UPDATE app_oauth_codes SET used = 1 "
-                "WHERE user_id = ? AND application_id = ? AND used = 0",
-                (user_id, app_id),
-            )
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Authorized-app revoke rollback failed for token %s: %s",
+                        token_id,
+                        rb_exc,
+                    )
+            raise
         return True
 
     def get_bot_directory(
