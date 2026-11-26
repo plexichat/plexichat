@@ -27,6 +27,19 @@ router = APIRouter()
 # secret never reaches an authorized admin response.
 _PLEXIJOIN_READ_TEXT_FIELDS = ("remote_url", "requested_by", "note")
 
+# ``manager.test_connection`` returns ``str(e)`` under ``error`` for a
+# blocked SSRF target or any outbound exception. That text can embed the
+# remote URL, a resolved internal address, a proxy/DSN fragment or a
+# filesystem path (CWE-209). Keep the detail in the server log; return a
+# stable, non-sensitive value to the admin client. This is a 200 response
+# body, so the error middleware's 5xx sanitizer does not apply here.
+_CLIENT_CONNECTION_TEST_ERROR = "Connection test failed"
+
+
+def _safe_connection_test_error(error: object) -> str | None:
+    """Return a client-safe connection-test error, never raw exception text."""
+    return _CLIENT_CONNECTION_TEST_ERROR if error else None
+
 
 #: The client-facing ``/Join/request`` route caps its body at 64 KiB (see
 #: ``src.api.routes.join.MAX_JOIN_BODY``). ``Request.json()`` buffers the whole
@@ -489,6 +502,9 @@ async def test_connection(request: Request, connection_id: SnowflakeIDParam):
         manager = _get_plexijoin_manager(request)
         result = await manager.test_connection(connection_id)
 
+        if isinstance(result, dict) and "error" in result:
+            result = dict(result)
+            result["error"] = _safe_connection_test_error(result["error"])
         return result
     except HTTPException:
         raise
