@@ -494,36 +494,68 @@ def lock_user(
     # from the password change/reset path covered in PasswordMixin. Fail closed:
     # run the revoke BEFORE the lock write so a failed revoke aborts the disable
     # instead of leaving a "locked" account holding live bearer credentials.
-    db.execute(
-        "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
-        (user_id,),
+    #
+    # The grant/code/bot revokes, the account_locked state write and the session
+    # revocation (``auth_module.logout_all``) are ONE credential transition.
+    # SQLite runs with isolation_level=None (each execute() commits
+    # immediately), so the old back-to-back autocommit writes left a
+    # half-transition: a crash or a failed session revoke AFTER the lock write
+    # left a "locked" account whose pre-lock bearer sessions still had full
+    # access, and a failed grant revoke mid-sequence left some credentials dead
+    # while the account was still live. Hold every write in ONE transaction so
+    # a failure anywhere rolls the whole disable back. Fall back to legacy
+    # autocommit only for DB doubles/drivers without transaction control.
+    supports_txn = (
+        hasattr(db, "begin_transaction")
+        and hasattr(db, "commit")
+        and hasattr(db, "rollback")
     )
-    # Consume the authorization codes that mint those grants, too. Revoking
-    # only the live tokens leaves a code issued before the lock free to be
-    # exchanged afterwards, which would mint a brand-new grant for the disabled
-    # account. The ``used = 0`` guard keeps the write bounded/idempotent, and it
-    # runs before the lock write so a failed revoke aborts the disable.
-    db.execute(
-        "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ? AND used = 0",
-        (user_id,),
-    )
-    # Bot tokens are another long-lived bearer credential minted by the target
-    # and delegated from their authority. _verify_bot_token enforces the owner's
-    # live account state from the DB, but retire the bot rows here as well so
-    # the disable is authoritative at both layers and a re-enable cannot be
-    # skipped by a stale verdict. Run before the lock write (fail closed): a
-    # failed revoke aborts the disable instead of leaving a "locked" account
-    # holding live bot credentials. The disabled=0 guard keeps it idempotent.
-    db.execute(
-        "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
-        (user_id,),
-    )
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
-        (locked_until, user_id),
-    )
-    if auth_module:
-        auth_module.logout_all(user_id)
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        db.execute(
+            "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+            (user_id,),
+        )
+        # Consume the authorization codes that mint those grants, too. Revoking
+        # only the live tokens leaves a code issued before the lock free to be
+        # exchanged afterwards, which would mint a brand-new grant for the disabled
+        # account. The ``used = 0`` guard keeps the write bounded/idempotent, and it
+        # runs before the lock write so a failed revoke aborts the disable.
+        db.execute(
+            "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ? AND used = 0",
+            (user_id,),
+        )
+        # Bot tokens are another long-lived bearer credential minted by the target
+        # and delegated from their authority. _verify_bot_token enforces the owner's
+        # live account state from the DB, but retire the bot rows here as well so
+        # the disable is authoritative at both layers and a re-enable cannot be
+        # skipped by a stale verdict. Run before the lock write (fail closed): a
+        # failed revoke aborts the disable instead of leaving a "locked" account
+        # holding live bot credentials. The disabled=0 guard keeps it idempotent.
+        db.execute(
+            "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
+            (user_id,),
+        )
+        db.execute(
+            "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
+            (locked_until, user_id),
+        )
+        if auth_module:
+            auth_module.logout_all(user_id)
+        if supports_txn:
+            db.commit()
+    except Exception:
+        if supports_txn:
+            try:
+                db.rollback()
+            except Exception as rb_exc:  # pragma: no cover - driver failure
+                logger.critical(
+                    "account lock rollback failed for user %s: %s",
+                    user_id,
+                    rb_exc,
+                )
+        raise
     # The lock is a privilege revocation, not just a session kill. Besides the
     # cached TokenInfo (``token_verify:*``), the auth manager memoises the entire
     # auth_users row -- account_locked AND the permission map -- under
