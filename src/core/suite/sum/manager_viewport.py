@@ -121,29 +121,12 @@ class SumManagerViewport(SumManagerProtocol):
                 int(used["max_col"]) + 1 if used and used["max_col"] is not None else 0
             )
 
-            hidden_rows = []
+            hidden_rows: List[int] = []
             if filters:
-                by_row = {}
+                by_row: Dict[int, List[Dict[str, Any]]] = {}
                 for cell in cells:
                     by_row.setdefault(int(cell["row"]), []).append(cell)
-                visible = {}
-                for row_index in sorted(by_row):
-                    row_cells = by_row[row_index]
-                    matches = True
-                    for criterion in filters:
-                        column_index = int(criterion["column"])
-                        cell = next(
-                            (c for c in row_cells if int(c["column"]) == column_index),
-                            None,
-                        )
-                        value = self._filter_cell_value(cell)
-                        if not self._matches_filter(
-                            value, criterion["operator"], criterion.get("value")
-                        ):
-                            matches = False
-                            break
-                    visible[row_index] = matches
-                hidden_rows = [r for r in sorted(by_row) if not visible[r]]
+                hidden_rows = self._hidden_rows_for_filters(by_row, filters)
 
             metadata = self._read_viewport_metadata(
                 conn, str(sheet_id), row_start, row_end, column_start, column_end
@@ -181,6 +164,40 @@ class SumManagerViewport(SumManagerProtocol):
                 self._close_sqlite_memory(connection)
             else:
                 self._close_sqlite(connection, path)
+
+    @staticmethod
+    def _hidden_rows_for_filters(
+        by_row: Dict[int, List[Dict[str, Any]]],
+        filters: List[Dict[str, Any]],
+    ) -> List[int]:
+        """Return the rows failing any criterion, ordering them only once.
+
+        Both viewport read paths used to call ``sorted(by_row)`` twice per
+        request -- once to walk the criteria and once to collect the hidden
+        rows -- and linearly rescan a row's cells for every criterion.  With
+        the 5,000-cell viewport cap and up to 50 criteria that was repeated
+        sorting plus O(rows * criteria * cells_per_row) ``int()`` conversions
+        on a single poll.  Build one ordered row list and a column index per
+        row so the work is O(cells + rows * criteria).  The shared
+        ``_filter_cell_value`` / ``_matches_filter`` helpers are unchanged, so
+        filter semantics stay identical.
+        """
+        ordered_rows = sorted(by_row)
+        hidden_rows: List[int] = []
+        for row_index in ordered_rows:
+            by_column = {int(cell["column"]): cell for cell in by_row[row_index]}
+            matches = True
+            for criterion in filters:
+                cell = by_column.get(int(criterion["column"]))
+                value = SumManagerViewport._filter_cell_value(cell)
+                if not SumManagerViewport._matches_filter(
+                    value, criterion["operator"], criterion.get("value")
+                ):
+                    matches = False
+                    break
+            if not matches:
+                hidden_rows.append(row_index)
+        return hidden_rows
 
     @staticmethod
     def _filter_cell_value(cell: Optional[Dict[str, Any]]) -> Any:
@@ -626,26 +643,9 @@ class SumManagerViewport(SumManagerProtocol):
                 by_row: Dict[int, List[Dict[str, Any]]] = {}
                 for cell in cells:
                     by_row.setdefault(int(cell["row"]), []).append(cell)
-                visible: Dict[int, bool] = {}
-                for row_index in sorted(by_row):
-                    row_cells = by_row[row_index]
-                    matches = True
-                    for criterion in normalized_filters:
-                        column_index = int(criterion["column"])
-                        cell: Optional[Dict[str, Any]] = next(
-                            (c for c in row_cells if int(c["column"]) == column_index),
-                            None,
-                        )
-                        value = self._filter_cell_value(cell)
-                        if not self._matches_filter(
-                            value, criterion["operator"], criterion.get("value")
-                        ):
-                            matches = False
-                            break
-                    visible[row_index] = matches
-                hidden_rows = [
-                    row_index for row_index in sorted(by_row) if not visible[row_index]
-                ]
+                hidden_rows = self._hidden_rows_for_filters(
+                    by_row, normalized_filters
+                )
 
             metadata = self._read_viewport_metadata(
                 connection,
