@@ -129,7 +129,11 @@ class ThreadPermissionMixin(ThreadProtocol):
         if thread.locked:
             return self.can_manage_thread(user_id, thread_id)
 
-        if not self.can_view_thread(user_id, thread_id):
+        # Reuse the thread row already loaded above. can_view_thread(user_id,
+        # thread_id) would re-read the same ``thread_threads`` row via
+        # _get_thread_internal (and decrypt its name again) only to make the
+        # identical visibility decision on this message-send hot path.
+        if not self._can_view_thread_row(user_id, thread):
             return False
 
         return self._check_permission(
