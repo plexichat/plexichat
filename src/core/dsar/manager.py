@@ -3,6 +3,7 @@ import time
 from typing import List, Optional, Dict, Any
 
 import utils.logger as logger
+from src.core.auth.tokens import is_expired
 from src.utils.encryption import generate_snowflake_id
 from src.core.security.hardening import bounded_int
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
@@ -15,6 +16,33 @@ from .security import bound_export_data, validate_export_id
 # taken by the sibling admin routes (see src/api/routes/admin/audit.py) and
 # caps direct core callers that bypass the route.
 MAX_ADMIN_PAGE_SIZE = 200
+
+
+# DSAR export retention expiries are epoch *seconds* (see ``request_export``,
+# which adds ``retention_days * 86400``), unlike the epoch-millisecond
+# expiries used by auth credentials. Route them through the shared bounded
+# ``is_expired`` gate after converting to ms: a zero/falsy/malformed or
+# units-mismatched expiry must never buy a permanent download of a full
+# personal-data export. ``None`` is the documented "no expiry" sentinel.
+def export_expired(expires_at: Any, now_s: Optional[int] = None) -> bool:
+    """Whether a DSAR export retention window has closed (fail closed)."""
+    if expires_at is None:
+        return False
+    if isinstance(expires_at, bool):
+        return True
+    if isinstance(expires_at, int):
+        exp_s = expires_at
+    elif isinstance(expires_at, str) and expires_at.isascii() and expires_at.isdigit():
+        exp_s = int(expires_at)
+    else:
+        return True
+    if exp_s < 1:
+        return True
+    if now_s is None:
+        now_s = int(time.time())
+    if isinstance(now_s, bool) or not isinstance(now_s, int) or now_s < 1:
+        return True
+    return is_expired(exp_s * 1000, now_s * 1000)
 
 # GET /users/@me/data-export used to SELECT every dsar_requests row the
 # caller had ever created with no LIMIT. The HTTP route supplies capped
@@ -324,7 +352,7 @@ class DSARManager:
             return None
 
         now = int(time.time())
-        if request["expires_at"] and request["expires_at"] < now:
+        if export_expired(request.get("expires_at"), now):
             # SECURITY: the previous implementation merely flipped
             # the row to ``expired`` but did not delete the file.
             # Expired DSAR exports accumulate forever on disk and

@@ -28,6 +28,7 @@ from src.core.dsar import (
     get_export_file,
     mark_export_downloaded,
 )
+from src.core.dsar.manager import export_expired as dsar_export_expired
 from src.core.ratelimit.decorators import custom_rate_limit
 from src.core.ratelimit.models import RateLimitConfig
 from .helpers import require_user_token
@@ -340,10 +341,7 @@ class DataExportMixin:
                     },
                 )
 
-            from time import time
-
-            expires_at = request_data.get("expires_at")
-            if expires_at and expires_at < int(time()):
+            if dsar_export_expired(request_data.get("expires_at")):
                 raise HTTPException(
                     status_code=410,
                     detail={
