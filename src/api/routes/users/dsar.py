@@ -34,6 +34,30 @@ from .helpers import require_user_token
 
 
 class DataExportMixin:
+    @staticmethod
+    def _cross_site_state_change_blocked(request) -> bool:
+        """Reject a cross-site GET to the DSAR download state change.
+
+        ``GET /@me/data-export/{request_id}/download`` calls
+        ``mark_export_downloaded`` after streaming the bytes: a persistent
+        ``UPDATE dsar_requests SET status = 'downloaded'`` plus a DOWNLOADED
+        audit event. It is a write behind a read verb. The session cookie is
+        SameSite=Lax (still sent on a top-level cross-site navigation) and the
+        middleware's cookie-CSRF gate skips GET entirely, so a hostile page
+        could downgrade the victim's export with a mere navigation.
+        ``Sec-Fetch-Site`` is set by the browser and cannot be forged by the
+        attacking page, so denying only the ``cross-site`` value closes that
+        navigation path while leaving same-origin fetches and non-browser
+        clients (which send no fetch metadata) untouched.
+        """
+        if request is None:
+            return False
+        try:
+            value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        except Exception:
+            return False
+        return value == "cross-site"
+
     def _verify_password(self, user_id: int, password: str) -> bool:
         # Auth must be available (same 500 contract as the rest of the route).
         if not api.get_auth():
@@ -269,9 +293,20 @@ class DataExportMixin:
     async def download_data_export(
         self,
         request_id: str,
+        request: Request = None,
         current_user: TokenInfo = Depends(get_current_user),
     ):
         require_user_token(current_user)
+        if self._cross_site_state_change_blocked(request):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "code": 403,
+                        "message": "Cross-site state-changing request rejected",
+                    }
+                },
+            )
         try:
             user_id = int(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
