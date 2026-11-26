@@ -718,7 +718,16 @@ async def review_bot_request(
 
 
 @router.get(
-  async def get_bot_profile(
+    "/profiles/{application_id}",
+    response_model=BotProfileResponse,
+    summary="Get a bot's public profile",
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid application ID"},
+        404: {"model": ErrorResponse, "description": "Profile not found"},
+        500: {"model": ErrorResponse, "description": "Internal server error"},
+    },
+)
+async def get_bot_profile(
     application_id: SnowflakeIDParam,
     current_user: Optional[TokenInfo] = Depends(get_optional_user),
 ):
@@ -770,15 +779,6 @@ async def review_bot_request(
 
 
 @router.put(
-    "/profiles/{application_id}",
-    response_model=BotProfileResponse,
-    summary="Update a bot's profile",
-    responses={
-        401: {"model": ErrorResponse, "description": "Invalid or expired token"},
-        403: {"model": ErrorResponse, "description": "Permission denied"},
-        404: {"model": ErrorResponse, "description": "Application not found"},
-    },
-)
     "/profiles/{application_id}",
     response_model=BotProfileResponse,
     summary="Update a bot's profile",
