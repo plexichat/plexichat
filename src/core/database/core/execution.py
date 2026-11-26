@@ -220,6 +220,12 @@ _AUTH_STATE_TABLES = (
     # worker consuming a challenge cannot evict this instance's cached
     # used=0 row, so a dead challenge stays usable for the cache TTL.
     "auth_2fa_challenges",
+    # Passkey ceremony challenges are single-use bearer credentials: the
+    # ``used`` flag in auth_passkey_challenges gates registration/authentication
+    # verification through cacheable fetch_one reads. A peer worker consuming a
+    # challenge cannot evict this instance's cached ``used = 0`` row, so a burned
+    # challenge stays replayable for the cache TTL. Re-read the authoritative row.
+    "auth_passkey_challenges",
     # WebSocket gateway tickets are single-use bearer credentials: the
     # used flag gates the gateway handshake in _verify_ws_ticket (and its
     # lifecycle mirror). A peer worker consuming a ticket cannot evict this
