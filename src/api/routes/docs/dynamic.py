@@ -184,14 +184,19 @@ def get_permissions_docs_data() -> Dict[str, Any]:
         )
 
         categories = get_permission_categories()
-        category_rows = [
-            {
-                "name": category,
-                "count": len(sorted(perms)),
-                "permissions": sorted(perms),
-            }
-            for category, perms in sorted(categories.items())
-        ]
+        # Sort each category's permission list once and reuse the ordered
+        # copy for both the count and the rendered list. The old form called
+        # ``sorted(perms)`` twice per category on every docs render.
+        category_rows = []
+        for category, perms in sorted(categories.items()):
+            ordered_perms = sorted(perms)
+            category_rows.append(
+                {
+                    "name": category,
+                    "count": len(ordered_perms),
+                    "permissions": ordered_perms,
+                }
+            )
         permission_rows = [
             {
                 "name": name,
