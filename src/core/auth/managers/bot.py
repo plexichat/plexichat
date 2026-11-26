@@ -52,12 +52,22 @@ class BotMixin(AuthManagerProtocol):
             )
             raise PermissionDeniedError("Missing required permission: bots.create")
 
+        # Registration and the ``idx_auth_users_username_lower`` unique index
+        # admit exactly one principal per LOWER(username), and the login paths
+        # fold leading/trailing whitespace into that principal. Canonicalize
+        # the collision probe the same way so a case- or whitespace-variant
+        # spelling resolves to that same account. Without this it slips past a
+        # case-sensitive check and either collides with the unique index
+        # (unhandled IntegrityError -> 500 / account-existence oracle against
+        # the clean 409 for an exact spelling) or mints a second addressable
+        # spelling of an existing principal.
+        principal = username.strip() if isinstance(username, str) else username
         if self._db.fetch_one(
-            "SELECT 1 FROM auth_users WHERE username = ?", (username,)
+            "SELECT 1 FROM auth_users WHERE LOWER(username) = LOWER(?)", (principal,)
         ):
             raise UserExistsError("Bot creation failed")
         if self._db.fetch_one(
-            "SELECT 1 FROM auth_bots WHERE username = ?", (username,)
+            "SELECT 1 FROM auth_bots WHERE LOWER(username) = LOWER(?)", (principal,)
         ):
             raise UserExistsError("Bot creation failed")
 
@@ -104,7 +114,7 @@ class BotMixin(AuthManagerProtocol):
                 (
                     bot_id,
                     "bot",
-                    username,
+                    principal,
                     "!",
                     permissions_to_json(perms),
                     now,
@@ -117,7 +127,7 @@ class BotMixin(AuthManagerProtocol):
                 (
                     bot_id,
                     owner_id,
-                    username,
+                    principal,
                     display_name,
                     self.crypto.encrypt_data(display_name, context=f"bot:{bot_id}"),
                     token_hash,
@@ -136,7 +146,7 @@ class BotMixin(AuthManagerProtocol):
         return Bot(
             id=bot_id,
             owner_id=owner_id,
-            username=username,
+            username=principal,
             display_name=display_name,
             permissions=perms.copy(),
             created_at=self._get_timestamp(),
