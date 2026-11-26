@@ -13,14 +13,27 @@ import pytest
 
 import src.core.database as db_pkg
 from src.core.auth.managers.profile import (
-    PROFILE_BULK_SQL_CHUNK,
+    _PROFILE_BULK_SQL_CHUNK,
     ProfileMixin,
 )
 from src.core.database import invalidate_pattern
 
 pytestmark = [pytest.mark.unit]
 
-N = PROFILE_BULK_SQL_CHUNK * 2 + 7  # deliberately spans three chunks
+N = _PROFILE_BULK_SQL_CHUNK * 2 + 7  # deliberately spans three chunks
+
+
+def _row(uid: int) -> dict:
+    """A row that satisfies both bulk resolvers' result construction."""
+    return {
+        "id": uid,
+        "username": f"user_{uid}",
+        "created_at": 1000 + uid,
+        "updated_at": 1000 + uid,
+        "permissions": "{}",
+        "account_type": "user",
+        "badges": None,
+    }
 
 
 class _CountingDB:
@@ -29,7 +42,7 @@ class _CountingDB:
 
     def fetch_all(self, sql, params=()):
         self.calls.append((sql, tuple(params)))
-        return [{"id": uid} for uid in params]
+        return [_row(uid) for uid in params]
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +66,7 @@ def test_user_profiles_bulk_sql_in_is_bounded(monkeypatch):
 
     assert set(result) == {str(uid) for uid in ids}
     assert len(db.calls) == 3
-    assert all(0 < len(params) <= PROFILE_BULK_SQL_CHUNK for _, params in db.calls)
+    assert all(0 < len(params) <= _PROFILE_BULK_SQL_CHUNK for _, params in db.calls)
     assert [uid for _, params in db.calls for uid in params] == ids
 
 
@@ -70,5 +83,5 @@ def test_users_bulk_sql_in_is_bounded():
 
     assert set(result) == set(ids)
     assert len(db.calls) == 3
-    assert all(0 < len(params) <= PROFILE_BULK_SQL_CHUNK for _, params in db.calls)
+    assert all(0 < len(params) <= _PROFILE_BULK_SQL_CHUNK for _, params in db.calls)
     assert [uid for _, params in db.calls for uid in params] == ids
