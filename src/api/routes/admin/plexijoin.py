@@ -11,6 +11,7 @@ from .utils import (
     check_host_restriction,
     require_admin_permission,
 )
+from ._audit import log_admin_mutation
 from src.api.request_guards import read_body_capped
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam
 from src.core.plexijoin.validation import validate_shared_key
@@ -384,6 +385,20 @@ async def create_connection(request: Request):
             user_agent=request.headers.get("user-agent"),
         )
 
+        # Minting a connection stores an HMAC shared signing key (a
+        # credential) and persists cross-instance trust state. The manager's
+        # injected AdminLogger call is a best-effort audit; force a queryable
+        # DB row and drop stale admin authorization snapshots via the shared
+        # privileged sink.
+        log_admin_mutation(
+            request,
+            _admin,
+            "plexijoin.create",
+            "connection",
+            connection["id"],
+            {"remote_instance_id": remote_instance_id},
+        )
+
         # ``connection_id`` is the row's INTEGER PRIMARY KEY rowid and stays
         # numeric, matching _serialize_connection.
         return {"success": True, "connection_id": connection["id"]}
@@ -432,6 +447,17 @@ async def delete_connection(request: Request, connection_id: SnowflakeIDParam):
                 status_code=404,
                 detail={"error": {"code": 404, "message": "Connection not found"}},
             )
+
+        # Severing a federation link mutates persisted cross-instance state;
+        # route the audit through the shared privileged sink.
+        log_admin_mutation(
+            request,
+            _admin,
+            "plexijoin.delete",
+            "connection",
+            connection_id,
+            None,
+        )
 
         return {"success": True}
     except HTTPException:
@@ -552,6 +578,18 @@ async def approve_request(request: Request, request_id: SnowflakeIDParam):
             user_agent=request.headers.get("user-agent"),
         )
 
+        # Approving an inbound federation request grants cross-instance trust.
+        # PlexiJoinManager's injected AdminLogger call is best-effort; force a
+        # queryable DB row and drop stale admin authorization snapshots.
+        log_admin_mutation(
+            request,
+            _admin,
+            "plexijoin.approve_request",
+            "inbound_request",
+            result["id"],
+            {"remote_instance_id": result["remote_instance_id"]},
+        )
+
         return {"success": True, "request": _serialize_inbound_request(result)}
     except HTTPException:
         raise
@@ -592,6 +630,17 @@ async def deny_request(request: Request, request_id: SnowflakeIDParam):
             admin_id=_admin,
             ip_address=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
+        )
+
+        # Denying an inbound federation request is an approval decision that
+        # withholds cross-instance access; force a queryable privileged row.
+        log_admin_mutation(
+            request,
+            _admin,
+            "plexijoin.deny_request",
+            "inbound_request",
+            result["id"],
+            {"remote_instance_id": result["remote_instance_id"]},
         )
 
         return {"success": True, "request": _serialize_inbound_request(result)}

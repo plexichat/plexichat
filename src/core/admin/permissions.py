@@ -842,6 +842,19 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # configuration or an alert failure could leave no queryable row and
         # stale request-scoped admin authorization snapshots were never dropped.
         "user.tier.update",
+        # PlexiJoin federation admin routes persist cross-instance trust state:
+        # minting a connection stores an HMAC shared signing key (a credential),
+        # deleting a connection severs the link, and approving/denying an inbound
+        # request grants or refuses federation access. These routes used to
+        # record their audit through a bespoke best-effort ``AdminLogger`` call
+        # injected into ``PlexiJoinManager``, so a disabled DB-audit configuration
+        # or a logging failure could leave no queryable row and stale request-
+        # scoped admin authorization snapshots were never dropped. Route them
+        # through ``log_admin_mutation`` and declare them privileged.
+        "plexijoin.create",
+        "plexijoin.delete",
+        "plexijoin.approve_request",
+        "plexijoin.deny_request",
     }
 )
 
