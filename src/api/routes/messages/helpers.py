@@ -221,9 +221,20 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
                 has_file_id = "file_id" in metadata
             elif isinstance(metadata, str):
                 try:
-                    has_file_id = "file_id" in json.loads(metadata)
+                    metadata = json.loads(metadata)
                 except (TypeError, ValueError):
-                    pass
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                # ``_message_to_response`` reads this same stored blob again
+                # while projecting the attachment into the client response,
+                # and the bulk hydration pass below needs the same projection.
+                # Cache the one parsed dict back on the attachment so the
+                # whole request pays a single derivation per stored value.
+                # The dict is a faithful projection of the stored JSON, so
+                # serialized response bytes are unchanged.
+                _set_attr(att, "metadata", metadata)
+                has_file_id = "file_id" in metadata
             url = _get_attr(att, "url")
             if not has_file_id and isinstance(url, str) and url:
                 filenames.add(url.split("/")[-1])
@@ -263,14 +274,9 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
             if fname not in file_map:
                 continue
             metadata = _get_attr(att, "metadata")
-            if isinstance(metadata, str):
-                try:
-                    metadata = json.loads(metadata)
-                except (TypeError, ValueError):
-                    metadata = None
             if not isinstance(metadata, dict):
                 metadata = {}
-            _set_attr(att, "metadata", metadata)
+                _set_attr(att, "metadata", metadata)
             metadata["file_id"] = file_map[fname].id
 
 
