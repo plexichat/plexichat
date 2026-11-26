@@ -6,6 +6,11 @@ import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
 from src.api.routes.users.helpers import require_user_token
+# Read-time scrub: ``changes``/``reason`` are moderator free text stored
+# verbatim in srv_audit_log (write-time scrubbing only protects new rows).
+# A pasted credential in an older row must not reach a user with the
+# server.view_audit_log permission through this non-admin read.
+from src.core.telemetry.scrubbing import redact_secrets
 from .common import parse_id, raise_forbidden, raise_internal
 
 router = APIRouter()
@@ -167,8 +172,8 @@ async def get_user_audit_logs(
                     "target_id": str(data.get("target_id"))
                     if data.get("target_id") is not None
                     else None,
-                    "changes": data.get("changes"),
-                    "reason": data.get("reason"),
+                    "changes": redact_secrets(data.get("changes")),
+                    "reason": redact_secrets(data.get("reason")),
                     "created_at": data.get("created_at"),
                 }
             )

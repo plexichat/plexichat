@@ -4,6 +4,11 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
+# Read-time scrub: srv_audit_log stores moderator-supplied ``changes`` and
+# ``reason`` verbatim, so a historical row can carry a pasted credential.
+# Admin audit reads scrub the equivalent fields; this user-facing read
+# must do the same.
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.schemas.servers import AuditLogEntryResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse
 from src.core.security.hardening import parse_id
@@ -125,8 +130,8 @@ async def get_audit_log(
                     if getattr(e, "target_id", None)
                     else None,
                     target_name=target_name,
-                    changes=getattr(e, "changes", None),
-                    reason=getattr(e, "reason", None),
+                    changes=redact_secrets(getattr(e, "changes", None)),
+                    reason=redact_secrets(getattr(e, "reason", None)),
                     created_at=getattr(e, "created_at", None),
                 )
             )
