@@ -621,6 +621,35 @@ def _validate_id_token_claims(
             detail={"error": {"code": 401, "message": "Invalid id_token audience"}},
         )
 
+    # OIDC Core 1.0 section 2: when ``aud`` lists more than one audience the
+    # token is only acceptable if an ``azp`` (authorized party) claim is
+    # present and names THIS client. The exact ``expected_aud in audiences``
+    # check above is not enough on its own -- a token minted for a different
+    # client that merely lists our client_id as a secondary audience would
+    # otherwise be accepted at the callback (audience confusion / token
+    # substitution). Single-audience tokens remain bound by the check above.
+    if len(audiences) > 1:
+        azp = claims.get("azp")
+        azp_ok = (
+            isinstance(azp, str)
+            and isinstance(client_id, str)
+            and bool(azp)
+            and len(azp) <= MAX_ID_TOKEN_CLAIM_LENGTH
+            and azp.isascii()
+            and client_id.isascii()
+            and hmac_module.compare_digest(azp, client_id)
+        )
+        if not azp_ok:
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": {
+                        "code": 401,
+                        "message": "Invalid id_token authorized party",
+                    }
+                },
+            )
+
     now = int(time.time())
     exp = cast(int, _claim_int(claims, "exp"))
     iat = cast(int, _claim_int(claims, "iat"))
