@@ -613,6 +613,25 @@ class TwoFactorMixin(AuthManagerProtocol):
             username=user["username"],
         )
 
+    def _audit_failed_2fa_setup(self, user_id: int, reason: str) -> None:
+        """Record a rejected MFA-setup confirmation in the encrypted sink.
+
+        ``POST /2fa/confirm`` collapses every refusal into a uniform 400/401
+        (429 on the guessing budget) and only logs it, while the successful
+        confirmation writes a TWO_FACTOR_ENABLED row. Without this row a
+        brute-forced, replayed or malformed setup code left no operator-trail
+        record. Emit a failed TWO_FACTOR_ENABLED row with a fixed reason only:
+        no submitted code, no email and no raw IP in the encrypted details.
+        The public response is unchanged, so this operator-only row cannot
+        become an account-existence oracle.
+        """
+        self._log_audit(
+            AuditEventType.TWO_FACTOR_ENABLED,
+            user_id,
+            False,
+            details={"reason": reason},
+        )
+
     def confirm_2fa(
         self,
         user_id: int,
@@ -623,13 +642,19 @@ class TwoFactorMixin(AuthManagerProtocol):
             "SELECT totp_secret_encrypted FROM auth_users WHERE id = ?", (user_id,)
         )
         if not user:
+            self._audit_failed_2fa_setup(user_id, "mfa_setup_user_not_found")
             raise UserNotFoundError("User not found")
         if not user.get("totp_secret_encrypted"):
+            self._audit_failed_2fa_setup(user_id, "mfa_setup_not_initiated")
             raise AuthError("2FA not initiated")
         secret = totp_module.decrypt_totp_secret(
             user["totp_secret_encrypted"], user_id=user_id
         )
-        self._check_and_record_2fa_attempt(user_id)
+        try:
+            self._check_and_record_2fa_attempt(user_id)
+        except TwoFactorInvalidError:
+            self._audit_failed_2fa_setup(user_id, "mfa_setup_attempts_exceeded")
+            raise
         ok = totp_module.verify_totp_code(
             secret,
             code,
@@ -638,6 +663,7 @@ class TwoFactorMixin(AuthManagerProtocol):
             acting_user_id=user_id,
         )
         if not ok:
+            self._audit_failed_2fa_setup(user_id, "mfa_setup_invalid_code")
             raise TwoFactorInvalidError("Invalid code")
 
         # Enabling 2FA is a credential transition just like disabling it: every
