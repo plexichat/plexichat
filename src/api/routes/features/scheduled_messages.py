@@ -9,6 +9,9 @@ from src.core.events.snowflakes import stringify_snowflake_ids
 from src.core.messaging.services.scheduled import ScheduledMessageService
 from src.core.security.hardening import reject_control_characters
 from src.api.routes.users.helpers import require_user_token
+# Non-admin list reads echo stored scheduled-message content verbatim; scrub
+# pasted credentials on read so a legacy row cannot leak back to the author.
+from src.core.telemetry.scrubbing import redact_secrets
 from .common import parse_id, call_or_raise, resolve_participant_service
 
 router = APIRouter()
@@ -99,6 +102,12 @@ async def list_scheduled_messages(
     svc = ScheduledMessageService(db)
     conv_id = parse_id(conversation_id, "conversation ID") if conversation_id else None
     results = svc.list_scheduled_messages(current_user.user_id, conv_id, status, limit)
+    # Read-time scrub: ``content`` is free text written without scrubbing, so
+    # a credential pasted into an older row must not reach the author through
+    # this non-admin list endpoint.
+    for row in results or []:
+        if isinstance(row, dict) and "content" in row:
+            row["content"] = redact_secrets(row["content"])
     return {"scheduled_messages": stringify_snowflake_ids(results or [])}
 
 
