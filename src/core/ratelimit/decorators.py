@@ -26,6 +26,30 @@ def _decorator_route(method: str, path: str) -> str:
     return f"decorator:{method} {path}"
 
 
+def _decorator_client_ip(request: Request) -> str:
+    """Trusted client address for anonymous decorator buckets.
+
+    The ASGI middleware charges unauthenticated route buckets on the resolved
+    client IP. Decorators must do the same: with no principal the manager's
+    bucket key contains only the route, so every anonymous caller on every
+    address shares ONE budget and a single actor can spend it for everyone.
+    ``get_client_ip`` honours X-Forwarded-For only when the direct peer is a
+    configured trusted proxy; the socket peer is the authoritative fallback.
+    Invalid/unknown sources fold onto one bounded principal downstream.
+    """
+    try:
+        from src.utils.net import get_client_ip
+
+        ip = get_client_ip(request)
+    except Exception:
+        ip = None
+    if not ip:
+        client = getattr(request, "client", None)
+        ip = getattr(client, "host", None) if client else None
+    return ip or "unknown"
+
+
+
 def rate_limit(
     requests: int,
     window_seconds: float,
@@ -107,6 +131,10 @@ def rate_limit(
             # Internal/self-test requests are marked by AuthenticationMiddleware;
             # surface the flag so the manager bypass applies to decorated routes.
             is_internal = bool(getattr(request.state, "is_internal", False))
+            # Anonymous decorator buckets are per trusted client IP, not one
+            # route-wide bucket any caller can exhaust for everybody else.
+            # Authenticated principals ignore this component downstream.
+            ip_address = _decorator_client_ip(request) if user_id is None else None
             resource_id = None
             if per_resource:
                 resource_id = kwargs.get(resource_param)
@@ -123,6 +151,7 @@ def rate_limit(
             # already removed and fall back to the generic default limit.
             result = await ratelimit.acheck_rate_limit(
                 user_id=user_id,
+                ip_address=ip_address,
                 route=route,
                 resource_id=resource_id,
                 is_bot=is_bot,
@@ -200,6 +229,10 @@ def custom_rate_limit(
             # Internal/self-test requests are marked by AuthenticationMiddleware;
             # surface the flag so the manager bypass applies to decorated routes.
             is_internal = bool(getattr(request.state, "is_internal", False))
+            # Anonymous decorator buckets are per trusted client IP, not one
+            # route-wide bucket any caller can exhaust for everybody else.
+            # Authenticated principals ignore this component downstream.
+            ip_address = _decorator_client_ip(request) if user_id is None else None
             resource_id = None
             if get_resource_id:
                 resource_id = get_resource_id(request, kwargs)
@@ -211,6 +244,7 @@ def custom_rate_limit(
             # shared ``_route_configs`` map that is popped in ``finally``.
             result = await ratelimit.acheck_rate_limit(
                 user_id=user_id,
+                ip_address=ip_address,
                 route=route,
                 resource_id=resource_id,
                 is_bot=is_bot,
