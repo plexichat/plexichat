@@ -114,14 +114,47 @@ class AccountReaper:
                         entry, scheduled_at, grace_days
                     )
 
-                    self._db.execute(
-                        "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
-                        (deletion_at, user_id),
+                    # SECURITY: re-freezing a "zombie" account is ONE credential
+                    # transition: the freeze state write (``deletion_status`` /
+                    # ``deletion_at``) and retiring every auth session
+                    # (``self._auth.logout_all``) must commit atomically. SQLite
+                    # runs with isolation_level=None (each execute() commits
+                    # immediately), so the old back-to-back autocommit writes
+                    # left a half-transition: a failure or crash after the
+                    # freeze but before the session revoke left a "frozen"
+                    # account whose pre-freeze bearer sessions still had full
+                    # access. Hold both writes in ONE transaction so a failure
+                    # anywhere rolls the whole transition back. Fall back to
+                    # legacy autocommit only for DB doubles / drivers that do
+                    # not expose transaction control.
+                    supports_txn = (
+                        hasattr(self._db, "begin_transaction")
+                        and hasattr(self._db, "commit")
+                        and hasattr(self._db, "rollback")
                     )
-
-                    # Clear sessions again for safety
-                    if self._auth:
-                        self._auth.logout_all(user_id)
+                    if supports_txn:
+                        self._db.begin_transaction()
+                    try:
+                        self._db.execute(
+                            "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
+                            (deletion_at, user_id),
+                        )
+                        # Clear sessions again for safety
+                        if self._auth:
+                            self._auth.logout_all(user_id)
+                        if supports_txn:
+                            self._db.commit()
+                    except Exception:
+                        if supports_txn:
+                            try:
+                                self._db.rollback()
+                            except Exception as rb_exc:  # pragma: no cover - driver failure
+                                logger.critical(
+                                    "reaper re-freeze rollback failed for user %s: %s",
+                                    user_id,
+                                    rb_exc,
+                                )
+                        raise
             except Exception as e:
                 logger.error(
                     f"Reaper: Rollback protection failed for user {user_id}: {e}"
