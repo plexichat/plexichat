@@ -760,6 +760,10 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # with a success/failed status; without the entry a file-only audit
         # configuration would silently drop the failed-attempt rows.
         "login",
+        # Every rejected admin OTP challenge is a second-factor refusal.
+        # The verify route emits this action through the forced sink with a
+        # failed status so the row stays queryable under file-only auditing.
+        "otp_verify",
         # Legacy/direct callers that still use scope-style identifiers.
         "users.force_purge",
         "users.delete",

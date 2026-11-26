@@ -214,6 +214,29 @@ async def verify_otp(request: Request, otp_data: OTPVerifyRequest):
             else admin.verify_otp(admin_id, otp_data.code, otp_data.challenge_token)
         )
         if not result.success:
+            # A rejected admin OTP challenge (invalid/expired or replayed
+            # token, wrong code, reused code or exhausted budget) is a
+            # security-relevant second-factor refusal. The route used to
+            # answer 401/429 with only the uniform public error, leaving no
+            # operator-trail row. Emit a failed privileged action through the
+            # shared forced sink, with a fixed reason only: no submitted
+            # code, challenge token, email or raw IP.
+            try:
+                from src.core.admin.permissions import log_admin_action
+
+                _otp_db = api.get_db()
+                if _otp_db is not None:
+                    log_admin_action(
+                        _otp_db,
+                        admin_id,
+                        "otp_verify",
+                        "admin_user",
+                        admin_id,
+                        {"reason": "otp_challenge_rejected"},
+                        status="failed",
+                    )
+            except Exception:
+                logger.warning("Failed to record admin OTP audit", exc_info=True)
             raise _otp_failure(result.error)
 
         response = AdminLoginResponse(status="success", token=result.token)
