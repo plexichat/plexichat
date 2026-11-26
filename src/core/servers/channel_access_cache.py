@@ -54,6 +54,17 @@ DEFAULT_MAX_ENTRIES = 2048
 #: same cadence as before.
 DEFAULT_TTL_SECONDS = 10.0
 
+#: Per-scope RBAC epochs are the other half of the cache identity. They used to
+#: live in plain dicts that gained one entry per distinct server and per
+#: distinct (server, user) that ever saw a mutation, with no eviction at all --
+#: an unbounded, process-lifetime accumulation on the RBAC mutation path. Keep
+#: them as hard-capped LRUs. Evicting an epoch is safe because epochs are drawn
+#: from one process-wide monotonic high-water mark: a missing scope is bound to
+#: the current high-water, which is always strictly greater than any epoch
+#: previously handed out (see ``version`` / ``bump``), so a decision made under
+#: an evicted epoch can never be revived.
+DEFAULT_MAX_EPOCH_ENTRIES = 4096
+
 _MISSING = object()
 
 # (user_id, channel_id, permission, role_version)
@@ -70,6 +81,7 @@ class ChannelAccessCache:
         max_entries: int = DEFAULT_MAX_ENTRIES,
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         clock: Optional[Callable[[], float]] = None,
+        max_epoch_entries: Optional[int] = None,
     ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._ttl = float(ttl_seconds)
@@ -87,9 +99,20 @@ class ChannelAccessCache:
         # matches the live entry's (see ``_prune_locked``).
         self._expiry_heap: List[Tuple[float, int, _Key]] = []
         self._seq = 0
-        # Epochs start at 0 and only ever increase.
-        self._server_epochs: Dict[int, int] = {}
-        self._user_epochs: Dict[Tuple[int, int], int] = {}
+        # Epochs start at 0 and only ever increase. They are the bounded half
+        # of the cache identity: one LRU entry per live server / (server,user)
+        # scope, never one per scope ever mutated.
+        self._max_epoch_entries = max(
+            1, int(max_epoch_entries or DEFAULT_MAX_EPOCH_ENTRIES)
+        )
+        self._server_epochs: "OrderedDict[int, int]" = OrderedDict()
+        self._user_epochs: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
+        # Monotonic high-water mark for every epoch ever handed out. A scope
+        # with no resident epoch is bound to this value, which is >= every
+        # epoch previously assigned, so eviction can never revive a stale
+        # decision. It is a single int, not a growing registry.
+        self._epoch_seq = 0
+        self._epoch_evictions = 0
         self._hits = 0
         self._misses = 0
         self._puts = 0
@@ -104,9 +127,14 @@ class ChannelAccessCache:
         """
         sid, uid = int(server_id), int(user_id)
         with self._lock:
+            # A scope with no resident epoch (never bumped, or evicted from a
+            # capped LRU) binds to the current high-water mark instead of 0.
+            # That value is greater than any epoch previously handed out, so a
+            # decision cached under an evicted epoch can never match again.
+            # Reads never insert, so ``version`` cannot grow either registry.
             return (
-                self._server_epochs.get(sid, 0),
-                self._user_epochs.get((sid, uid), 0),
+                self._server_epochs.get(sid, self._epoch_seq),
+                self._user_epochs.get((sid, uid), self._epoch_seq),
             )
 
     def bump(self, server_id: int, user_id: Optional[int] = None) -> None:
@@ -114,14 +142,29 @@ class ChannelAccessCache:
 
         Call from every role / membership / override / ownership mutation.
         Old-version entries become unreachable immediately; they are pruned
-        lazily by TTL/LRU, so this stays O(1) on the hot mutation path.
+        lazily by TTL/LRU, so this stays O(1) on the hot mutation path. The
+        per-scope epoch registries are hard-capped LRUs: one entry per live
+        scope, not one per scope ever mutated.
         """
         sid = int(server_id)
         with self._lock:
-            self._server_epochs[sid] = self._server_epochs.get(sid, 0) + 1
+            # Draw a FRESH process-wide epoch. Incrementing before any LRU
+            # eviction guarantees the high-water mark seen by evicted scopes is
+            # strictly greater than the epoch that was just dropped.
+            self._epoch_seq += 1
+            epoch = self._epoch_seq
+            self._server_epochs[sid] = epoch
+            self._server_epochs.move_to_end(sid)
+            while len(self._server_epochs) > self._max_epoch_entries:
+                self._server_epochs.popitem(last=False)
+                self._epoch_evictions += 1
             if user_id is not None:
                 key = (sid, int(user_id))
-                self._user_epochs[key] = self._user_epochs.get(key, 0) + 1
+                self._user_epochs[key] = epoch
+                self._user_epochs.move_to_end(key)
+                while len(self._user_epochs) > self._max_epoch_entries:
+                    self._user_epochs.popitem(last=False)
+                    self._epoch_evictions += 1
         # Every RBAC mutation funnels through here, so this is the one place
         # that can also evict response caches whose body was computed behind
         # an authorization gate but carries no RBAC version of its own. The
@@ -253,6 +296,11 @@ class ChannelAccessCache:
                 "hits": self._hits,
                 "misses": self._misses,
                 "puts": self._puts,
+                "server_epoch_entries": len(self._server_epochs),
+                "user_epoch_entries": len(self._user_epochs),
+                "max_epoch_entries": self._max_epoch_entries,
+                "epoch_evictions": self._epoch_evictions,
+                "epoch_high_water": self._epoch_seq,
             }
 
 
