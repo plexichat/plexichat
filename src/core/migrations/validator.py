@@ -6,6 +6,7 @@ This module provides validators for migration files, checksums, and safety check
 
 import hashlib
 import os
+import stat
 import logging
 import importlib.util
 import inspect
@@ -246,14 +247,23 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
     Raises:
         NotADirectoryError: If migrations directory doesn't exist
     """
-    if not os.path.isdir(migrations_dir):
-        logger.error(f"Migrations directory not found: {migrations_dir}")
-        raise NotADirectoryError(f"Migrations directory not found: {migrations_dir}")
-
+    # One stat serves both the directory check and the cache version key.
+    # ``os.path.isdir`` used to stat ``migrations_dir`` for the existence gate,
+    # then the explicit ``os.stat`` below stat'd the same path again on every
+    # admin migration status/detail poll.
     try:
-        stamp = os.stat(migrations_dir).st_mtime_ns
+        dir_stat = os.stat(migrations_dir)
     except OSError:
-        stamp = None
+        logger.error(f"Migrations directory not found: {migrations_dir}")
+        raise NotADirectoryError(
+            f"Migrations directory not found: {migrations_dir}"
+        )
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        logger.error(f"Migrations directory not found: {migrations_dir}")
+        raise NotADirectoryError(
+            f"Migrations directory not found: {migrations_dir}"
+        )
+    stamp = dir_stat.st_mtime_ns
     with _FILES_CACHE_LOCK:
         cached = _FILES_CACHE.get(migrations_dir)
         if cached is not None and cached[0] == stamp:
