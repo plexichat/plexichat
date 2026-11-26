@@ -365,6 +365,9 @@ body {
 .header-avatar-info {
     display: none;
     flex-direction: column;
+    /* The signed-in admin username is unbounded; let this flex column shrink
+       so a long name cannot force the fixed-height header past the viewport. */
+    min-width: 0;
 }
 
 @media (min-width: 768px) {
@@ -376,6 +379,12 @@ body {
 .header-avatar-name {
     font-size: 13px;
     font-weight: 500;
+    /* Long usernames are unbreakable; ellipsize inside the avatar column
+       instead of overflowing the header and clipping the header controls. */
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .header-avatar-role {
