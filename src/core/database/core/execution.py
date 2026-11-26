@@ -213,6 +213,12 @@ _AUTH_STATE_TABLES = (
     # worker consuming a challenge cannot evict this instance's cached
     # used=0 row, so a dead challenge stays usable for the cache TTL.
     "auth_2fa_challenges",
+    # WebSocket gateway tickets are single-use bearer credentials: the
+    # used flag gates the gateway handshake in _verify_ws_ticket (and its
+    # lifecycle mirror). A peer worker consuming a ticket cannot evict this
+    # instance's cached used=0 row, so a burned ticket stays replayable for
+    # the cache TTL. Re-read the authoritative row on every verification.
+    "auth_ws_tickets",
     # Stash share links are bearer credentials: a revoked link
     # (revoked_at set) must not keep granting access on a peer worker whose
     # per-instance query cache still holds the live row. Re-read the row.
