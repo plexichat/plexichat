@@ -17,7 +17,7 @@ be serialized into an export that is handed to the wrong user.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, Optional, Set, Tuple
 
 # Placeholder written wherever a third party's personal data was removed.
 REDACTED = "[redacted]"
@@ -433,6 +433,7 @@ def enforce_export_quotas(
     max_records_per_category: int,
     max_total_records: int,
     max_export_bytes: int,
+    envelope_bytes: Optional[bytes] = None,
 ) -> None:
     """Fail closed if ``data`` would produce an oversized export.
 
@@ -459,7 +460,14 @@ def enforce_export_quotas(
             f"max_total_records={max_total_records}"
         )
 
-    size = _export_serialized_size(data)
+    # The generation caller may already hold the exact serialized artifact
+    # bytes; reuse that length instead of pretty-printing the whole payload a
+    # second time purely to measure it. Standalone callers keep the probe.
+    size = (
+        len(envelope_bytes)
+        if envelope_bytes is not None
+        else _export_serialized_size(data)
+    )
     if size > max_export_bytes:
         raise ExportQuotaExceeded(
             f"export payload is {size} bytes, exceeding "
@@ -485,10 +493,15 @@ def assert_export_complete(data: Dict[str, Any]) -> None:
         )
 
 
-def assert_export_ready(data: Dict[str, Any], quotas: Dict[str, int]) -> None:
+def assert_export_ready(
+    data: Dict[str, Any],
+    quotas: Dict[str, int],
+    *,
+    envelope_bytes: Optional[bytes] = None,
+) -> None:
     """All pre-generation gates in one call: complete + within quotas."""
     assert_export_complete(data)
-    enforce_export_quotas(data, **quotas)
+    enforce_export_quotas(data, **quotas, envelope_bytes=envelope_bytes)
 
 
 __all__ = [

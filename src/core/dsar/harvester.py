@@ -5,7 +5,7 @@ from typing import Optional
 import utils.config as config
 import utils.logger as logger
 from .collector import DataCollector
-from .export_formats import ExportFormatGenerator
+from .export_formats import ExportFormatGenerator, build_json_envelope_bytes
 from .config import export_quotas, get_dsar_config
 from .privacy import assert_export_ready
 
@@ -384,7 +384,15 @@ class DSARHarvester:
             data = collector.collect_all(user_id)
             # Bound generation and fail closed on partial collection. An
             # over-quota or incomplete export leaves the row 'failed'.
-            assert_export_ready(data, export_quotas(effective_config))
+            # One full serialization for both the quota size gate and the
+            # JSON writer (the old path pretty-printed the payload twice).
+            generated_at = int(time.time())
+            envelope_bytes = build_json_envelope_bytes(
+                data, request_id, user_id, generated_at
+            )
+            assert_export_ready(
+                data, export_quotas(effective_config), envelope_bytes=envelope_bytes
+            )
 
             generator = ExportFormatGenerator(db=self._db)
 
@@ -397,7 +405,7 @@ class DSARHarvester:
                 )
             else:
                 storage_path, checksum, file_size = generator.generate_json(
-                    data, request_id, user_id
+                    data, request_id, user_id, envelope_bytes=envelope_bytes
                 )
 
             # SECURITY (M3): the completion update must be conditional on

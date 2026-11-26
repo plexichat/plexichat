@@ -6,6 +6,7 @@ import utils.logger as logger
 from src.utils.encryption import generate_snowflake_id
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import assert_export_ready
+from .export_formats import build_json_envelope_bytes
 from .security import bound_export_data, validate_export_id
 
 
@@ -460,7 +461,16 @@ class DSARManager:
             # payload into the artifact writer; truncating marks the export
             # incomplete, which the gate below refuses to write.
             bound_export_data(data)
-            assert_export_ready(data, export_quotas(effective_config))
+            # Derive the exact JSON artifact bytes once: the quota size gate
+            # and the JSON writer need the same serialization of the whole
+            # collected payload. The old path pretty-printed it twice.
+            generated_at = int(time.time())
+            envelope_bytes = build_json_envelope_bytes(
+                data, request_id, user_id, generated_at
+            )
+            assert_export_ready(
+                data, export_quotas(effective_config), envelope_bytes=envelope_bytes
+            )
 
             generator = ExportFormatGenerator(db=self._db)
 
@@ -475,7 +485,7 @@ class DSARManager:
                 )
             else:
                 storage_path, checksum, file_size = generator.generate_json(
-                    data, request_id, user_id
+                    data, request_id, user_id, envelope_bytes=envelope_bytes
                 )
 
             # SECURITY (M3): conditional completion update. If the user

@@ -150,23 +150,33 @@ class ExportFormatGenerator:
         return hashlib.sha256(data).hexdigest()
 
     def generate_json(
-        self, data: Dict, request_id: int, user_id: int
+        self,
+        data: Dict,
+        request_id: int,
+        user_id: int,
+        *,
+        envelope_bytes: Optional[bytes] = None,
     ) -> Tuple[str, str, int]:
         """
         Generate a JSON export and store it via the configured backend.
 
         Returns (storage_path, checksum, file_size).
         """
-        envelope = {
-            "export_type": "dsar_json",
-            "export_version": "1.0",
-            "request_id": request_id,
-            "user_id": user_id,
-            "generated_at": int(time.time()),
-            "data": data,
-        }
+        # The generation caller may already have serialized this exact envelope
+        # for the quota size gate. Reuse those bytes instead of paying a second
+        # full pretty-print of the whole collected payload on the request path.
+        if envelope_bytes is None:
+            envelope = {
+                "export_type": "dsar_json",
+                "export_version": "1.0",
+                "request_id": request_id,
+                "user_id": user_id,
+                "generated_at": int(time.time()),
+                "data": data,
+            }
+            envelope_bytes = json.dumps(envelope, indent=2, default=str).encode("utf-8")
 
-        json_content = json.dumps(envelope, indent=2, default=str).encode("utf-8")
+        json_content = envelope_bytes
         checksum = self._checksum(json_content)
         content_type = "application/json"
 
@@ -247,3 +257,26 @@ class ExportFormatGenerator:
     @property
     def backend_name(self) -> str:
         return self._media_config.get("storage_backend", "local")
+
+
+def build_json_envelope_bytes(
+    data: Dict, request_id: int, user_id: int, generated_at: int
+) -> bytes:
+    """Serialize the DSAR JSON artifact envelope once per generation request.
+
+    The quota gate needs the byte size of the exact artifact the generator is
+    about to write, and ``generate_json`` needs those same bytes to store. The
+    old path pretty-printed the whole collected payload twice -- once in the
+    size probe (immediately discarded) and once in the writer. Build the
+    envelope once in the generation caller and thread the bytes through both
+    sinks so a large export pays a single full serialization.
+    """
+    envelope = {
+        "export_type": "dsar_json",
+        "export_version": "1.0",
+        "request_id": request_id,
+        "user_id": user_id,
+        "generated_at": generated_at,
+        "data": data,
+    }
+    return json.dumps(envelope, indent=2, default=str).encode("utf-8")
