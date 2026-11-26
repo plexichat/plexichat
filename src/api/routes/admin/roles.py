@@ -481,6 +481,26 @@ async def create_role(request: Request, role_data: RoleCreate):
 
     # Scope hierarchy: never let a caller grant privileges it does not hold.
     if not can_delegate_permissions(db, admin_id, permissions):
+        # A rejected delegation is an attempted privilege escalation: the
+        # caller tried to mint a role carrying scopes it does not hold. The
+        # route used to answer 403 with only the uniform public error, leaving
+        # no operator-trail row while the success path writes role.create.
+        # Emit a failed privileged action through the forced sink with a fixed
+        # reason only: no submitted permission payload, email or raw IP.
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                db,
+                admin_id,
+                "role.create",
+                "admin_role",
+                None,
+                {"reason": "permission_delegation_rejected"},
+                status="failed",
+            )
+        except Exception:
+            logger.warning("Failed to record role delegation audit", exc_info=True)
         raise HTTPException(
             status_code=403,
             detail={
