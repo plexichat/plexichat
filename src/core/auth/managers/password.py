@@ -221,6 +221,18 @@ class PasswordMixin(AuthManagerProtocol):
             # nonexistent one (which pays the dummy KDF above), turning the
             # cap itself into an account-existence oracle after three probes.
             self.crypto.verify_password("x", self._dummy_password_hash)
+            # A throttled reset request is a security-relevant refusal
+            # (mail-bomb / account-recovery abuse). Record it in the encrypted
+            # audit sink with a fixed reason only: never the submitted email
+            # and no raw IP. The user id is safe here because the HTTP response
+            # stays uniform -- the row is operator-only and cannot become an
+            # account-existence oracle. The public result is unchanged.
+            self._log_audit(
+                AuditEventType.PASSWORD_RESET_REQUEST,
+                user["id"],
+                False,
+                details={"reason": "per_email_reset_throttle"},
+            )
             return True
         tid = self._generate_id()
         token, token_hash = create_email_token(tid)
