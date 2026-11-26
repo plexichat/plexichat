@@ -506,7 +506,10 @@ class ChannelInvitesMixin(ChannelBase):
             )
 
     async def _get_invite_info(
-        self, invite_code: str, current_user: TokenInfo = Depends(get_current_user)
+        self,
+        invite_code: str,
+        current_user: TokenInfo = Depends(get_current_user),
+        request: Optional[Request] = None,  # type: ignore[assignment]
     ) -> InviteInfoResponse:
         servers_mod = api.get_servers()
         if not servers_mod:
@@ -520,6 +523,14 @@ class ChannelInvitesMixin(ChannelBase):
 
         try:
             try:
+                # The info route resolves the SAME bearer credential as the
+                # redemption route and reports valid (200 + metadata) vs
+                # invalid (404). Charging the guess budget only on redemption
+                # let a caller scan the code space through this alias at the
+                # generic transport rate, bypassing the per-source and
+                # instance-wide guessing limits. Spend one guess BEFORE any
+                # format validation or lookup so both routes share one budget.
+                _enforce_invite_redeem_guess_limit(current_user.user_id, request)
                 invite_code = require_invite_code(invite_code)
                 invite = servers_mod.get_invite(invite_code)
                 if not invite:
