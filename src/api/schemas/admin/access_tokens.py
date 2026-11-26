@@ -13,6 +13,11 @@ class AccessTokenCreateRequest(BaseModel):
     name: Optional[UIText] = Field(None, max_length=100)
     description: Optional[str] = Field(None, max_length=500)
     token: Optional[str] = Field(None, min_length=32, max_length=128)
+    # Step-up re-authentication for a secret-minting mutation. Optional at
+    # the schema level so older clients still parse the body and receive a
+    # uniform, actionable auth error instead of a 422; the route requires it
+    # server-side. Same 200-char ceiling as other admin password fields.
+    confirm_password: Optional[str] = Field(None, max_length=200)
     expires_at: Optional[int] = Field(
         None, description="Unix timestamp when token expires"
     )

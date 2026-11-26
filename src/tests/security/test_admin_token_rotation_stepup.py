@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from src.api.schemas.admin import AccessTokenRotateRequest
+from src.api.schemas.admin import AccessTokenCreateRequest, AccessTokenRotateRequest
 from src.api.schemas.common import SnowflakeIDParam
 
 ADMIN_ID = 7331
@@ -170,5 +170,99 @@ class TestTokenRotationStepUp:
     def test_failure_detail_never_contains_confirmation_secret(self):
         with _gate(password_result=(False, None, "Incorrect current password")):
             _resp, exc, _rotate = _call_rotate(SECRET)
+        assert exc is not None
+        assert SECRET not in str(exc.detail)
+
+
+def _build_create_request() -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/security/access-tokens",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "query_string": b"",
+        }
+    )
+
+
+def _call_create(confirm_password):
+    """Invoke the real create route; return (response, exception, create_mock)."""
+    from src.api.routes.admin import security as security_routes
+
+    body = AccessTokenCreateRequest(
+        name="t", description=None, token=None, confirm_password=confirm_password
+    )
+    with (
+        patch.object(security_routes, "check_host_restriction"),
+        patch.object(security_routes, "require_admin_permission", return_value=ADMIN_ID),
+        patch.object(security_routes, "log_admin_mutation"),
+        patch(
+            "src.core.auth.create_api_access_token", return_value=_fake_token()
+        ) as create,
+    ):
+        try:
+            response = asyncio.run(
+                security_routes.create_access_token(_build_create_request(), body)
+            )
+            return response, None, create
+        except HTTPException as exc:
+            return None, exc, create
+
+
+class TestTokenCreationStepUp:
+    """Creating a token mints the same fresh bearer secret as rotating one.
+
+    A rotate-only step-up is bypassable by creating a replacement token
+    instead, so the same gate must cover creation. These tests drive the real
+    create route with only the low-level primitives stubbed.
+    """
+
+    def test_missing_confirmation_refuses_without_creating(self):
+        with _gate() as (_db, budget, verify):
+            _resp, exc, create = _call_create(None)
+        assert exc is not None and exc.status_code == 401
+        assert exc.detail["error"]["message"] == "Step-up authentication required"
+        verify.assert_not_called()
+        budget.assert_not_called()
+        create.assert_not_called()
+
+    def test_wrong_confirmation_refuses_without_creating(self):
+        with _gate(password_result=(False, None, "Incorrect current password")) as (
+            _db,
+            _budget,
+            verify,
+        ):
+            _resp, exc, create = _call_create(SECRET)
+        assert exc is not None and exc.status_code == 401
+        assert exc.detail["error"]["message"] == "Step-up authentication required"
+        verify.assert_called_once()
+        assert verify.call_args.args[2] == SECRET
+        create.assert_not_called()
+
+    def test_exhausted_budget_refuses_without_creating(self):
+        with _gate(budget_ok=False) as (_db, budget, verify):
+            _resp, exc, create = _call_create(SECRET)
+        assert exc is not None and exc.status_code == 429
+        budget.assert_called_once()
+        verify.assert_not_called()
+        create.assert_not_called()
+
+    def test_valid_confirmation_allows_creation(self):
+        with _gate() as (_db, _budget, verify):
+            response, exc, create = _call_create(SECRET)
+        assert exc is None
+        assert response.token == "server-generated-replacement-secret"
+        verify.assert_called_once()
+        create.assert_called_once()
+        supplied = create.call_args.args[2]
+        assert supplied and supplied != SECRET
+
+    def test_failure_detail_never_contains_secret(self):
+        with _gate(password_result=(False, None, "Incorrect current password")):
+            _resp, exc, _create = _call_create(SECRET)
         assert exc is not None
         assert SECRET not in str(exc.detail)

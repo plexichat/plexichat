@@ -261,6 +261,13 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
                 }
             },
         )
+    # Creating a token mints and returns a fresh bearer secret just like
+    # rotation does. Without the same step-up the rotation gate is trivially
+    # bypassable by creating a replacement token instead of rotating one: a
+    # stolen admin session + scope is then enough to exfiltrate a usable
+    # secret. Placed after the client-token contract guard so that guard
+    # still returns its original 400.
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
