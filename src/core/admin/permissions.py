@@ -835,6 +835,13 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # queryable row and stale request-scoped admin authorization snapshots
         # were never dropped.
         "force_username_change",
+        # Changing a user's account tier (e.g. standard -> premium) alters
+        # their entitlements/account state and is recorded as
+        # ``user.tier.update``. The route only emitted a best-effort
+        # ``record_system_alert`` side channel, so a disabled DB-audit
+        # configuration or an alert failure could leave no queryable row and
+        # stale request-scoped admin authorization snapshots were never dropped.
+        "user.tier.update",
     }
 )
 

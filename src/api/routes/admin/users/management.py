@@ -14,6 +14,7 @@ from src.api.schemas.admin import (
 from src.api.schemas.common import SuccessResponse
 from src.core.telemetry.scrubbing import redact_secrets
 from ..utils import check_host_restriction, require_admin_permission
+from .._audit import log_admin_mutation
 from .base import AdminUsersRouterProtocol
 
 
@@ -203,6 +204,21 @@ class ManagementMixin(AdminUsersRouterProtocol):
                 import utils.logger as logger
 
                 logger.debug(f"admin user management alert failed: {alert_error}")
+
+            # A tier change alters the target's entitlements/account state. The
+            # system alert above is a best-effort dashboard notification, not a
+            # queryable admin audit row. Route the audit through the shared
+            # privileged sink so the row is forced to the DB audit table even with
+            # DB logging disabled, and stale request-scoped admin authorization
+            # snapshots are dropped just like for other privilege mutations.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.tier.update",
+                "user",
+                uid,
+                {"new_tier": update.tier},
+            )
 
             return SuccessResponse(
                 success=True, message="User tier updated successfully"
