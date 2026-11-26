@@ -63,6 +63,8 @@ class _DisableDB:
 def _mixin(monkeypatch, db, secret):
     row = dict(db.row)
     monkeypatch.setattr(osm, "_verify_admin_password", lambda *a, **k: (True, row, ""))
+    # This test pins the homoglyph replay gate, not password budgeting.
+    monkeypatch.setattr(osm, "_check_admin_password_budget", lambda *a, **k: True)
     monkeypatch.setattr(osm, "_check_admin_otp_budget", lambda *a, **k: True)
     monkeypatch.setattr(oh, "_check_otp_attempt_limit", lambda *a, **k: True)
     obj = object.__new__(osm.OTPSetupMixin)

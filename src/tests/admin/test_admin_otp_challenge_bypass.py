@@ -131,6 +131,9 @@ def test_disable_flow_uses_the_shared_account_budget(monkeypatch, fake_limits):
     monkeypatch.setattr(
         osm.pyotp, "TOTP", lambda secret: MagicMock(verify=lambda *a, **k: False)
     )
+    # This test pins the OTP account budget; the account password budget that
+    # disable_otp now shares is covered by test_admin_otp_sibling_password_budget.
+    monkeypatch.setattr(osm, "_check_admin_password_budget", lambda *a, **k: True)
     mixin = object.__new__(osm.OTPSetupMixin)
     mixin._db = MagicMock()
 

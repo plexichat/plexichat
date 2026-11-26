@@ -67,6 +67,11 @@ def test_disable_otp_reads_admin_row_once():
     auth = AdminAuth(db)
     with (
         patch("src.utils.encryption.verify_password", return_value=True),
+        # This test counts admin row reads, not password-guess budgeting.
+        patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        ),
         patch(
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
             return_value=True,
@@ -87,6 +92,11 @@ def test_regenerate_backup_codes_reads_admin_row_once():
     with (
         patch("src.utils.encryption.verify_password", return_value=True),
         patch("src.core.auth.totp.hash_backup_codes", return_value=["h"]),
+        # This test counts admin row reads, not password-guess budgeting.
+        patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        ),
     ):
         ok, codes, _msg = auth.regenerate_backup_codes(1, "current")
 

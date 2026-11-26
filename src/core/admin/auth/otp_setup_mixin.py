@@ -79,6 +79,19 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str, code: str
     ) -> Tuple[bool, str]:
         """Disable OTP for the current admin after password and OTP verification."""
+        # This endpoint re-verifies the current password from an already
+        # authenticated admin session, which bypasses the shared per-route
+        # limiter. Charge the same account-scoped, fail-closed password budget
+        # as login/begin_otp_setup before spending Argon2 on the guess, or a
+        # stolen session could brute-force the credential here. Deny with the
+        # same message and ballast work as a wrong password so the budget
+        # state stays unobservable to the caller.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return False, "Incorrect current password"
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -243,6 +256,15 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str
     ) -> Tuple[bool, List[str], str]:
         """Regenerate admin backup codes after password verification."""
+        # Same password re-check surface as begin_otp_setup/disable_otp: charge
+        # the account-scoped fail-closed budget before any Argon2 work so this
+        # endpoint cannot be used to multiply the admin password guesses.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return False, [], "Incorrect current password"
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )

@@ -73,6 +73,11 @@ class TestAdminAuthSecurity:
     def test_disable_otp_consumes_plaintext_backup_code_with_tuple_params(self, mocker):
         from src.core.admin import auth as admin_auth
 
+        # This test covers plaintext backup-code consumption, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         mock_db = MagicMock()
         mock_db.fetch_one.side_effect = [
             {
@@ -135,6 +140,11 @@ class TestAdminAuthSecurity:
     def test_regenerate_backup_codes_requires_enabled_otp(self, mocker):
         from src.core.admin import auth as admin_auth
 
+        # This test covers the OTP-enabled guard, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         mock_db = MagicMock()
         mock_db.fetch_one.side_effect = [
             {
@@ -170,6 +180,11 @@ class TestAdminAuthSecurity:
         from src.core.admin import auth as admin_auth
         from src.utils.encryption import encrypt_data
 
+        # This test covers the secret encryption round trip, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         admin_id = 7
         mock_db = MagicMock()
         mocker.patch(
@@ -216,6 +231,11 @@ class TestAdminAuthSecurity:
         from src.core.admin import auth as admin_auth
         from src.utils.encryption import encrypt_data
 
+        # This test covers the secret AAD mismatch guard, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         admin_id = 7
         mock_db = MagicMock()
         mocker.patch(

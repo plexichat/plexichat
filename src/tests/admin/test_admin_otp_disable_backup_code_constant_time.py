@@ -52,6 +52,8 @@ def mixin(monkeypatch):
         return True, row_seed.get("row"), ""
 
     monkeypatch.setattr(osm, "_verify_admin_password", _verify_pw)
+    # Constant-time comparison is under test here, not password budgeting.
+    monkeypatch.setattr(osm, "_check_admin_password_budget", lambda *a, **k: True)
     monkeypatch.setattr(osm, "_check_admin_otp_budget", lambda *a, **k: True)
     monkeypatch.setattr(admin_helpers, "_check_otp_attempt_limit", lambda *a, **k: True)
     monkeypatch.setattr("src.utils.encryption.verify_password", lambda *a, **k: False)
