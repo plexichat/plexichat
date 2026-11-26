@@ -12,6 +12,11 @@ from .security import MalwareScanner
 
 logger = logging.getLogger(__name__)
 
+# Bound the IN(...) chunks used by the scan-infected fan-out. 100
+# placeholders stay well below SQLite's 999-parameter ceiling and keep
+# the read count at O(ceil(N / 100)) instead of one pair per message.
+_BROADCAST_QUERY_BATCH = 100
+
 
 class _ScanningMixin:
     """Malware-scanning methods mixed into MediaManager."""
@@ -242,22 +247,39 @@ class _ScanningMixin:
                 if not user_ids:
                     return
 
-                for msg_id in message_ids:
+                # Prefetch both row sets in bounded IN(...) chunks rather
+                # than issuing two SELECTs per message (2N round trips).
+                # Payloads are unchanged: a message with no row is skipped,
+                # and only non-deleted attachments ride along with the update.
+                msg_ids = list(message_ids)
+                rows_by_id = {}
+                atts_by_message = {}
+                for start in range(0, len(msg_ids), _BROADCAST_QUERY_BATCH):
+                    chunk = msg_ids[start : start + _BROADCAST_QUERY_BATCH]
+                    placeholders = ",".join("?" for _ in chunk)
                     try:
-                        # Fetch updated message data
-                        row = self._db.fetch_one(
-                            "SELECT * FROM msg_messages WHERE id = ?",
-                            (msg_id,),
-                        )
-                        if not row:
-                            continue
+                        for row in self._db.fetch_all(
+                            f"SELECT * FROM msg_messages WHERE id IN ({placeholders})",
+                            tuple(chunk),
+                        ):
+                            rows_by_id[row["id"]] = row
+                        for att in self._db.fetch_all(
+                            "SELECT * FROM msg_attachments "
+                            f"WHERE message_id IN ({placeholders}) AND deleted = 0",
+                            tuple(chunk),
+                        ):
+                            atts_by_message.setdefault(
+                                att["message_id"], []
+                            ).append(att)
+                    except Exception as e:
+                        logger.warning(f"Failed to prefetch scan-infected rows: {e}")
 
-                        # Fetch remaining attachments
-                        atts = self._db.fetch_all(
-                            "SELECT * FROM msg_attachments WHERE message_id = ? AND deleted = 0",
-                            (msg_id,),
-                        )
-
+                for msg_id in msg_ids:
+                    row = rows_by_id.get(msg_id)
+                    if not row:
+                        continue
+                    atts = atts_by_message.get(msg_id, ())
+                    try:
                         event_data = {
                             "id": str(msg_id),
                             "content": row.get("content", ""),
