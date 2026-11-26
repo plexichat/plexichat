@@ -1311,7 +1311,14 @@ input[type="checkbox"] {
   transform: translateY(-12px);
   transition: opacity 0.25s ease, transform 0.25s ease;
 }
-.toast-message { pointer-events: none; flex: 1; }
+.toast-message {
+  pointer-events: none;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .toast-dismiss {
   pointer-events: auto;
   background: none;
