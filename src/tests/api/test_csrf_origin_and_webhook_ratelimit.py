@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 
+from src.api.middleware import policy_cache
 from src.api.middleware.authentication import (
     AuthenticationMiddleware,
 )
@@ -20,6 +21,12 @@ from src.core.webhooks.manager.execute import (
     WebhookExecutionMixin,
     DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_cached_cors_allowlist():
+    """The CORS allowlist is version-cached; each test's patched getter must be seen."""
+    policy_cache.clear_static_policy_cache()
 
 
 class _FakeRequest:

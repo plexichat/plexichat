@@ -14,7 +14,7 @@ import src.api as api
 from src.core.auth.models import TokenInfo
 from src.core.auth.exceptions import AuthError
 
-from .policy_cache import get_admin_paths, get_static_policy
+from .policy_cache import get_admin_paths, get_cors_origins, get_static_policy
 from .logging import _safe_log_path
 from .request_context import (
     bind_current_context,
@@ -582,11 +582,9 @@ class AuthenticationMiddleware:
         - either header's scheme+host matches a configured CORS origin.
         """
         try:
-            import utils.config as config
-
-            cors_origins = config.get("api", {}).get("cors_origins", []) or []
+            cors_origins = get_cors_origins()
         except Exception:
-            cors_origins = []
+            cors_origins = ()
         if isinstance(cors_origins, str):
             cors_origins = [cors_origins]
 

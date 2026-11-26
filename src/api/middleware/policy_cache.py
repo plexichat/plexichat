@@ -198,6 +198,7 @@ def clear_static_policy_cache() -> None:
     _policy_snapshot.invalidate()
     _admin_paths_snapshot.invalidate()
     _rate_limit_bypass_snapshot.invalidate()
+    _cors_origins_snapshot.invalidate()
 
 
 def _build_admin_paths() -> Tuple[str, ...]:
@@ -300,10 +301,74 @@ def get_rate_limit_bypass_secret() -> Optional[str]:
     return snapshot[0]
 
 
+def _cors_origins_version() -> Tuple[Any, ...]:
+    """Version token for the cached CSRF CORS origins allowlist.
+
+    Mirrors the rate-limit bypass token: fold the identity of ``utils.config.get``
+    into the shared policy version so a monkeypatched getter is picked up on the
+    next access instead of leaking a stale allowlist into a later request.
+    """
+    base = _config_version()
+    try:
+        import utils.config as config
+
+        getter = getattr(config, "get", None)
+    except Exception:
+        getter = None
+    # Hold the getter object itself rather than ``id(getter)``: a pytest
+    # monkeypatch installs a fresh callable per test, and an ``id`` can be
+    # recycled once the previous callable is collected, which would make a
+    # different patched allowlist look unchanged and leak a stale gate.
+    # Keeping the object alive both prevents id recycling and makes the
+    # version compare by function identity.
+    return base + (getter,)
+
+
+def _build_cors_origins() -> Tuple[str, ...]:
+    """Derive the request-invariant CORS origins allowlist from static config.
+
+    ``AuthenticationMiddleware._origin_allowed`` used to read ``api.cors_origins``
+    from config on every cookie-authenticated mutating request before matching
+    the presented Origin/Referer. That input is static until configuration
+    changes, so derive it once in a version-keyed snapshot. The exact-match
+    comparison itself stays in the middleware and still runs on every request.
+    """
+    try:
+        import utils.config as config
+
+        origins = config.get("api", {}).get("cors_origins", []) or []
+    except Exception:
+        return ()
+    if isinstance(origins, str):
+        origins = [origins]
+    if not isinstance(origins, (list, tuple)):
+        return ()
+    return tuple(str(o) for o in origins if o)
+
+
+_cors_origins_snapshot = VersionedConfigSnapshot(
+    cast(Callable[[], Tuple[str, ...]], _build_cors_origins),
+    version_fn=_cors_origins_version,
+    max_age=_POLICY_MAX_AGE_SECONDS,
+)
+
+
+def get_cors_origins() -> Tuple[str, ...]:
+    """Return the cached, request-invariant CORS origins allowlist."""
+    return cast(Tuple[str, ...], _cors_origins_snapshot.snapshot())
+
+
+def clear_cors_origins_cache() -> None:
+    """Drop the cached allowlist so the next access re-reads config."""
+    _cors_origins_snapshot.invalidate()
+
+
 __all__ = [
     "StaticPolicy",
+    "clear_cors_origins_cache",
     "clear_static_policy_cache",
     "get_admin_paths",
+    "get_cors_origins",
     "get_rate_limit_bypass_secret",
     "get_static_policy",
     "warm_static_policy_cache",

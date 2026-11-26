@@ -24,9 +24,16 @@ from __future__ import annotations
 
 import pytest
 
+from src.api.middleware import policy_cache
 from src.api.middleware.authentication import AuthenticationMiddleware
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
+
+
+@pytest.fixture(autouse=True)
+def _clear_cached_cors_allowlist():
+    """The CORS allowlist is version-cached; each test's patched getter must be seen."""
+    policy_cache.clear_static_policy_cache()
 
 _ALLOWED_ORIGIN = "https://app.plexichat.com"
 
