@@ -537,6 +537,21 @@ def lock_user(
             "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
             (user_id,),
         )
+        # SECURITY (account-disable revocation): password-reset and email-
+        # verification links are single-use credentials whose redeemers
+        # (reset_password / verify_email) validate ONLY the token row -- they
+        # never re-check account_locked or deletion_status. A link captured
+        # before the ban therefore stays live and can still rewrite the
+        # password or flip email_verified after the disable, including after
+        # a timed lock expires. Retire both token types in the SAME
+        # transaction as the lock write, mirroring the admin password-change
+        # sync. The used = 0 guard keeps the write bounded and idempotent.
+        db.execute(
+            "UPDATE auth_email_tokens SET used = 1 "
+            "WHERE user_id = ? AND token_type IN ('reset_password', 'verify_email') "
+            "AND used = 0",
+            (user_id,),
+        )
         db.execute(
             "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
             (locked_until, user_id),
