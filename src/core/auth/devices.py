@@ -9,9 +9,11 @@ from .models import Device
 from ._lazy import _get_auth_manager
 
 
-def get_devices(user_id: int) -> List[Device]:
-    """Get all known devices for a user."""
-    return _get_auth_manager().get_instance().get_devices(user_id)
+def get_devices(user_id: int, limit: int | None = None, offset: int = 0) -> List[Device]:
+    """Get one bounded page of known devices for a user."""
+    return _get_auth_manager().get_instance().get_devices(
+        user_id, limit=limit, offset=offset
+    )
 
 
 def rename_device(user_id: int, device_id: int, name: str) -> bool:

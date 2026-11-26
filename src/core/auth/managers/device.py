@@ -3,6 +3,7 @@ from typing import Dict, List, Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
+from src.core.security.hardening import bounded_int
 
 from ..gateway_revocation import close_session_gateway_connections
 from ..models import AuditEventType, Device
@@ -41,6 +42,13 @@ def invalidate_trusted_device_schema_cache() -> None:
 # within PostgreSQL's. The admin device overview walks up to MAX_OVERVIEW_USERS
 # ids; one bounded IN chunk per batch replaces its former two queries *per
 # user* without changing the generated SQL shape as the user set grows.
+# GET /devices used to issue ``SELECT * FROM auth_devices WHERE user_id = ?``
+# with no LIMIT and decrypt every row, so an account that accumulated many
+# devices could turn one listing into an unbounded read. Cap both the page
+# size and how deep a caller may page.
+MAX_DEVICES_PAGE = 200
+MAX_DEVICES_OFFSET = 1_000_000
+
 _BULK_IN_CHUNK = 500
 
 
@@ -76,9 +84,26 @@ class DeviceMixin(AuthManagerProtocol):
             last_seen_at=r["last_seen_at"],
         )
 
-    def get_devices(self, user_id: int) -> List[Device]:
+    def get_devices(
+        self, user_id: int, limit: int | None = None, offset: int = 0
+    ) -> List[Device]:
+        """Return one bounded page of the user's devices, newest first.
+
+        Both bounds are validated against fixed ceilings, so neither a direct
+        caller nor the listing route can force an unbounded scan or an
+        arbitrarily deep walk. ``None`` means the page-size ceiling.
+        """
+        safe_limit = bounded_int(
+            limit, "limit", minimum=1, maximum=MAX_DEVICES_PAGE,
+            default=MAX_DEVICES_PAGE,
+        )
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0, maximum=MAX_DEVICES_OFFSET, default=0
+        )
         rows = self._db.fetch_all(
-            "SELECT * FROM auth_devices WHERE user_id = ?", (user_id,)
+            "SELECT * FROM auth_devices WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (user_id, safe_limit, safe_offset),
         )
         return [self._device_from_row(r) for r in rows]
 

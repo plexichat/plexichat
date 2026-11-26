@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 import src.api as api
@@ -50,12 +50,12 @@ def _get_auth():
     return auth
 
 
-def _get_devices(user_id: int):
+def _get_devices(user_id: int, limit: int | None = None, offset: int = 0):
     # Only the listing endpoint needs the rows. Callers that just mutate a
     # device use _get_auth() directly so they do not pay for a full
     # SELECT * FROM auth_devices plus a decrypt of every device's PII fields.
     auth = _get_auth()
-    return auth, auth.get_devices(user_id)
+    return auth, auth.get_devices(user_id, limit=limit, offset=offset)
 
 
 @router.get(
@@ -69,9 +69,13 @@ def _get_devices(user_id: int):
 )
 async def list_devices(
     current_user: TokenInfo = Depends(get_current_user),
+    # A device list is unbounded in size (one row per login device). Bound
+    # both the page and the walk depth so one request cannot dump every row.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ) -> List[DeviceResponse]:
     require_user_token(current_user)
-    _, devices = _get_devices(current_user.user_id)
+    _, devices = _get_devices(current_user.user_id, limit=limit, offset=offset)
     return [
         DeviceResponse(
             id=SnowflakeID(d.id),

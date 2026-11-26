@@ -49,9 +49,11 @@ class CountingAuth:
         self.get_devices_users = []
         self.mutations = []
 
-    def get_devices(self, user_id):
+    def get_devices(self, user_id, limit=None, offset=0):
         self.get_devices_calls += 1
         self.get_devices_users.append(user_id)
+        self.limit = limit
+        self.offset = offset
         return []
 
     def rename_device(self, user_id, device_id, name):
