@@ -900,11 +900,83 @@ def emit_guild_ban_remove(server_id: int, user_id: int) -> None:
 # --------------------------------------------------------------------------
 # Invites
 # --------------------------------------------------------------------------
+def _invite_event_recipients(
+    server_id: int, invite: Dict[str, Any]
+) -> List[int]:
+    """Audience for INVITE_CREATE: the inviter and invite-authorized members.
+
+    An invite code is a bearer credential -- anyone holding it can join the
+    server. Dispatching INVITE_CREATE with only a ``server_id`` lets the
+    router widen it to every member, handing a freshly minted code to a user
+    whose ``invites.create`` grant was revoked. Resolve an explicit audience
+    instead: the actor (already authorized at the REST layer) plus members
+    who can create or manage invites. If the permission source is unavailable
+    only the actor is retained (fail closed); an explicit ``user_ids`` list
+    can never be widened to the whole server by the router.
+    """
+    recipients: List[int] = []
+    actor = _coerce_scope_id(invite.get("inviter_id"))
+    if actor is not None:
+        recipients.append(actor)
+
+    sid = _coerce_scope_id(server_id)
+    if sid is None:
+        return recipients
+    channel_id = _coerce_scope_id(invite.get("channel_id"))
+    try:
+        import src.api as api
+
+        servers = api.get_servers()
+    except Exception:
+        servers = None
+    if servers is None:
+        return recipients
+    has_permission = getattr(servers, "has_permission", None)
+    if not callable(has_permission):
+        return recipients
+    try:
+        member_ids = servers.get_member_user_ids(sid) or []
+    except Exception:
+        member_ids = []
+
+    for uid in member_ids:
+        # Only genuine ints from the raw member projection are admitted.
+        if type(uid) is not int:
+            continue
+        allowed = False
+        try:
+            allowed = bool(has_permission(uid, sid, "invites.manage"))
+        except Exception:
+            allowed = False
+        if not allowed:
+            try:
+                allowed = bool(
+                    has_permission(uid, sid, "invites.create", channel_id)
+                )
+            except Exception:
+                allowed = False
+        if allowed:
+            recipients.append(uid)
+
+    seen: set = set()
+    ordered: List[int] = []
+    for uid in recipients:
+        if type(uid) is int and uid not in seen:
+            seen.add(uid)
+            ordered.append(uid)
+    return ordered
+
+
 @_non_raising
 def emit_invite_create(server_id: int, invite: Dict[str, Any]) -> None:
+    # The code is a live bearer credential: scope the audience to the inviter
+    # and invite-authorized members instead of letting the router expand
+    # ``server_id`` to every member of the server.
+    recipients = _invite_event_recipients(server_id, invite)
     _emit(
         EventType.INVITE_CREATE,
         {"guild_id": str(server_id), "invite": stringify_snowflake_ids(invite)},
+        user_ids=recipients,
         server_id=server_id,
     )
 
