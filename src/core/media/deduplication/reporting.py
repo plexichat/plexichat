@@ -66,6 +66,16 @@ class ReportingMixin:
                 if not phash_value:
                     phash_value = row.get("phash_value")
 
+        # Fold the digest exactly as compute_hash()/compute_phash() and the
+        # admin manual-block route do. media_blocked_hashes.hash_value is a
+        # case-/whitespace-sensitive PRIMARY KEY and the reporter dedup and
+        # auto-block count queries match it exactly, so a variant spelling
+        # would fork a second addressable row, split the auto-block count, and
+        # store a block the lowercase computed digest can never match.
+        hash_value = hash_value.strip().lower()
+        if phash_value:
+            phash_value = phash_value.strip().lower()
+
         report_id = generate_snowflake_id()
 
         self._db.execute(
