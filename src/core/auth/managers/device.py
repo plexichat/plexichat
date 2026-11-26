@@ -304,6 +304,16 @@ class DeviceMixin(AuthManagerProtocol):
     def untrust_device(self, user_id: int, fingerprint: Optional[str]) -> bool:
         """Remove trust from a device. Idempotent."""
         if not fingerprint:
+            # Refusing to remove trust without a fingerprint is an
+            # authorization boundary: record the refusal through the encrypted
+            # auth sink with a fixed reason only -- no fingerprint, email or
+            # raw IP reaches the audit row.
+            self._log_audit(
+                AuditEventType.DEVICE_UNTRUSTED,
+                user_id,
+                False,
+                details={"reason": "missing_device_fingerprint"},
+            )
             return False
         self._ensure_trusted_device_columns()
         # SECURITY: a trusted device is a persistent 2FA-skip second factor.
@@ -329,6 +339,18 @@ class DeviceMixin(AuthManagerProtocol):
             if getattr(cursor, "rowcount", 0) == 0:
                 if supports_txn:
                     self._db.commit()
+                # Removing trust from a device the account never trusted is
+                # the authorization decision being refused. The success path
+                # writes DEVICE_UNTRUSTED; the refusal used to answer False
+                # with no operator-trail row. Emit a failed row through the
+                # encrypted sink with a fixed reason only -- no fingerprint,
+                # email or raw IP.
+                self._log_audit(
+                    AuditEventType.DEVICE_UNTRUSTED,
+                    user_id,
+                    False,
+                    details={"reason": "device_not_trusted"},
+                )
                 return False
             # Sessions on this fingerprint are about to be revoked; record them so
             # only their sockets are closed, not sessions on other devices.
