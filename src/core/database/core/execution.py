@@ -208,6 +208,10 @@ _AUTH_STATE_TABLES = (
     # worker consuming a challenge cannot evict this instance's cached
     # used=0 row, so a dead challenge stays usable for the cache TTL.
     "auth_2fa_challenges",
+    # Stash share links are bearer credentials: a revoked link
+    # (revoked_at set) must not keep granting access on a peer worker whose
+    # per-instance query cache still holds the live row. Re-read the row.
+    "stash_share_links",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
