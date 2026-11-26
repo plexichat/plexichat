@@ -645,22 +645,51 @@ class OAuth2Flow:
         # the refresh single-use: exactly one caller can flip revoked from 0
         # to 1, and everyone else fails. Fail closed when the driver does not
         # expose rowcount so the single-use guarantee can never be bypassed.
-        cursor = self._db.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
-            (parsed["id"],),
+        # SECURITY: consuming the refresh token and minting its replacement is
+        # ONE credential transition. SQLite runs with isolation_level=None, so
+        # each execute() commits immediately: back-to-back autocommit writes
+        # left a window where the bearer refresh token was already burned but
+        # the new grant did not exist. A failure in the new-token INSERT then
+        # left the client with no way to refresh, and every concurrent refresh
+        # of that grant failed as "already used". Hold the consume and the
+        # new-token write in ONE transaction and roll back on any failure;
+        # fall back to autocommit only for DB doubles/drivers without
+        # transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        rowcount = getattr(cursor, "rowcount", None)
-        if rowcount is None:
-            raise InvalidGrantError("Refresh token could not be atomically consumed")
-        if rowcount == 0:
-            raise InvalidGrantError("Refresh token already used")
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
+                (parsed["id"],),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            if rowcount is None:
+                raise InvalidGrantError(
+                    "Refresh token could not be atomically consumed"
+                )
+            if rowcount == 0:
+                raise InvalidGrantError("Refresh token already used")
 
-        scopes = json.loads(token_record["scopes"])
-        new_token = self._create_token(
-            application_id,
-            token_record["user_id"],
-            scopes,
-        )
+            scopes = json.loads(token_record["scopes"])
+            new_token = self._create_token(
+                application_id,
+                token_record["user_id"],
+                scopes,
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical("OAuth refresh rollback failed: %s", rb_exc)
+            raise
 
         logger.info(
             f"Token refreshed: app {application_id}, user {token_record['user_id']}"
