@@ -185,6 +185,11 @@ _AUTH_STATE_TABLES = (
     # cannot clear this instance's query cache, so a cached
     # revoked_at IS NULL grant would keep granting access after removal.
     "stash_grants",
+    # Collection-inherited stash grants are authorization state too: a peer
+    # worker revoking a stash_collection_grants row cannot clear this
+    # instance's query cache, so a cached revoked_at IS NULL grant would
+    # keep handing out inherited edit/share permissions after removal.
+    "stash_collection_grants",
     # Server membership is authorization state: a peer worker's
     # kick/ban/leave cannot clear this instance's query cache, so a
     # cached srv_servers JOIN srv_members grant (e.g. a server icon
