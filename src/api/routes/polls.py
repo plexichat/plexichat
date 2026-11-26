@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from src.core.polls.limits import validate_option_ids
 from src.core.security.hardening import HardeningViolation, parse_id
 from src.core.database import cached, invalidate_pattern
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.routes.users.helpers import authenticated_cache_key
 
 import src.api as api
@@ -76,11 +77,14 @@ def _invalidate_poll_read_cache() -> None:
 
 
 def _poll_to_response(poll, include_vote_counts: bool = False) -> PollResponse:
+    # Read-time scrub: question and option text are stored free text written
+    # without credential scrubbing, so a secret pasted into an older row must
+    # never reach a viewer of this non-admin poll read surface.
     options = [
         PollOptionResponse(
             id=opt.id,
             poll_id=opt.poll_id,
-            text=opt.text,
+            text=redact_secrets(opt.text),
             position=opt.position,
             vote_count=opt.vote_count if include_vote_counts else None,
         )
@@ -89,7 +93,7 @@ def _poll_to_response(poll, include_vote_counts: bool = False) -> PollResponse:
     return PollResponse(
         id=poll.id,
         message_id=poll.message_id,
-        question=poll.question,
+        question=redact_secrets(poll.question),
         created_by=poll.created_by,
         created_at=poll.created_at,
         ends_at=poll.ends_at,
@@ -110,7 +114,7 @@ def _results_to_response(results) -> PollResultsResponse:
         PollOptionResponse(
             id=opt.id,
             poll_id=opt.poll_id,
-            text=opt.text,
+            text=redact_secrets(opt.text),
             position=opt.position,
             vote_count=opt.vote_count,
         )
