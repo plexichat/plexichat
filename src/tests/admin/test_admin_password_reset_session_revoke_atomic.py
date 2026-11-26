@@ -78,7 +78,7 @@ class _GapDB:
             self.hash = params[0]
         elif sql.startswith("UPDATE auth_sessions SET revoked"):
             target = params[0]
-            self.sessions = [t for t in self.sessions if t != target]
+            self.sessions = [row for row in self.sessions if row[0] != target]
 
 
 def _wire(monkeypatch):
@@ -87,7 +87,7 @@ def _wire(monkeypatch):
 
 def test_hash_write_and_session_revoke_share_one_transaction(monkeypatch):
     _wire(monkeypatch)
-    db = _GapDB(sessions=["token-7", "token-9"])
+    db = _GapDB(sessions=[(7, "token-7"), (9, "token-9")])
 
     helpers._sync_password_to_auth_users(db, "admin", "newhash")
 
@@ -107,12 +107,12 @@ def test_hash_write_and_session_revoke_share_one_transaction(monkeypatch):
     # post-commit-only revoke is precisely the stale-credential gap.
     assert hash_writes and all(hash_writes), hash_writes
     assert revoke_writes and all(revoke_writes), revoke_writes
-    assert db.sessions == ["token-9"]
+    assert db.sessions == [(9, "token-9")]
 
 
 def test_failed_revoke_rolls_back_hash_write(monkeypatch):
     _wire(monkeypatch)
-    db = _GapDB(sessions=["token-7"], fail_revoke=True)
+    db = _GapDB(sessions=[(7, "token-7")], fail_revoke=True)
 
     # The helper logs and swallows DB failures (legacy contract); the invariant
     # is that neither write is applied when the revoke fails.
@@ -121,4 +121,4 @@ def test_failed_revoke_rolls_back_hash_write(monkeypatch):
     assert db.rolled_back is True
     assert db.committed is False
     assert db.hash == "oldhash"
-    assert db.sessions == ["token-7"]
+    assert db.sessions == [(7, "token-7")]
