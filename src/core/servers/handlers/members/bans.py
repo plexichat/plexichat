@@ -89,65 +89,90 @@ class MemberBanMixin:
                 raise RoleHierarchyError(
                     "Cannot ban a member with equal or higher role"
                 )
-            self.db.execute(
-                "DELETE FROM srv_member_roles WHERE member_id = ?", (member.id,)
-            )
-            self.db.execute(
-                "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
-                (server_id, member_user_id),
-            )
-        # Ban must mirror kick/leave: drop the banned user from every
-        # server-channel conversation. Joining a server seeds a direct
-        # participant row per channel, and the messaging membership oracle
-        # short-circuits on that row without re-checking server membership.
-        # Without this cleanup a banned member keeps editing/deleting (and,
-        # for a channel creator/OWNER participant, deleting other users'
-        # messages) inside a server they can no longer access. Removing the
-        # participant also invalidates the messaging participant cache.
-        if self.manager._messaging:
-            try:
-                channels = self.db.fetch_all(
-                    "SELECT conversation_id FROM srv_channels WHERE server_id = ? AND deleted = 0",
-                    (server_id,),
+        # SECURITY: the membership deletions and the srv_bans INSERT used to
+        # be separate autocommit writes (SQLite runs with isolation_level=None).
+        # A failure after the deletions committed removed the member (and their
+        # role grants) without recording the ban, so a user who should be
+        # sanctioned could rejoin the server immediately -- a ban that never
+        # took effect. Hold the whole sanction in ONE transaction so a failed
+        # write rolls every mutation back. DB doubles without transaction
+        # control keep the legacy autocommit behaviour.
+        supports_txn = (
+            hasattr(self.db, "begin_transaction")
+            and hasattr(self.db, "commit")
+            and hasattr(self.db, "rollback")
+        )
+        if supports_txn:
+            self.db.begin_transaction()
+        try:
+            if member:
+                self.db.execute(
+                    "DELETE FROM srv_member_roles WHERE member_id = ?", (member.id,)
                 )
-                conv_ids = [
-                    ch["conversation_id"] for ch in channels if ch["conversation_id"]
-                ]
-                if conv_ids and hasattr(
-                    self.manager._messaging, "remove_participant_from_conversations"
-                ):
-                    self.manager._messaging.remove_participant_from_conversations(
-                        member_user_id, conv_ids
+                self.db.execute(
+                    "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
+                    (server_id, member_user_id),
+                )
+
+            # Ban must mirror kick/leave: drop the banned user from every
+            # server-channel conversation. Joining a server seeds a direct
+            # participant row per channel, and the messaging membership oracle
+            # short-circuits on that row without re-checking server membership.
+            # Without this cleanup a banned member keeps editing/deleting (and,
+            # for a channel creator/OWNER participant, deleting other users'
+            # messages) inside a server they can no longer access. Removing the
+            # participant also invalidates the messaging participant cache.
+            if self.manager._messaging:
+                try:
+                    channels = self.db.fetch_all(
+                        "SELECT conversation_id FROM srv_channels WHERE server_id = ? AND deleted = 0",
+                        (server_id,),
                     )
-            except Exception as e:
-                logger.error(
-                    f"Error removing banned member {member_user_id} from server conversations: {e}"
-                )
+                    conv_ids = [
+                        ch["conversation_id"] for ch in channels if ch["conversation_id"]
+                    ]
+                    if conv_ids and hasattr(
+                        self.manager._messaging, "remove_participant_from_conversations"
+                    ):
+                        self.manager._messaging.remove_participant_from_conversations(
+                            member_user_id, conv_ids
+                        )
+                except Exception as e:
+                    logger.error(
+                        f"Error removing banned member {member_user_id} from server conversations: {e}"
+                    )
 
-        self.manager._invalidate_member_caches(server_id, member_user_id)
+            self.manager._invalidate_member_caches(server_id, member_user_id)
 
-        now = self.manager._get_timestamp()
-        ban_id = self.manager._generate_id()
-        self.db.execute(
-            "INSERT INTO srv_bans (id, server_id, user_id, banned_by, reason, reason_encrypted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                ban_id,
+            now = self.manager._get_timestamp()
+            ban_id = self.manager._generate_id()
+            self.db.execute(
+                "INSERT INTO srv_bans (id, server_id, user_id, banned_by, reason, reason_encrypted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ban_id,
+                    server_id,
+                    member_user_id,
+                    user_id,
+                    reason,
+                    encrypt_data(reason, context=f"ban:{ban_id}") if reason else None,
+                    now,
+                ),
+            )
+            self.manager._log_audit(
                 server_id,
-                member_user_id,
                 user_id,
-                reason,
-                encrypt_data(reason, context=f"ban:{ban_id}") if reason else None,
-                now,
-            ),
-        )
-        self.manager._log_audit(
-            server_id,
-            user_id,
-            AuditLogAction.MEMBER_BAN,
-            "member",
-            member_user_id,
-            reason=reason,
-        )
+                AuditLogAction.MEMBER_BAN,
+                "member",
+                member_user_id,
+                reason=reason,
+            )
+            if supports_txn:
+                self.db.commit()
+        except Exception:
+            if supports_txn:
+                self.db.rollback()
+            raise
+
         return Ban(
             id=ban_id,
             server_id=server_id,
