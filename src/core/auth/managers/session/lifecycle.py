@@ -1011,9 +1011,14 @@ class LifecycleMixin(AuthManagerProtocol):
         """
         query = "SELECT * FROM auth_sessions WHERE user_id = ? AND revoked = 0"
         params: tuple = (user_id,)
-        if limit is not None:
+        # Enforce the offset ceiling even when no limit was supplied:
+        # a bare offset must never bypass the bound (and must not be
+        # silently ignored). revoke-all passes neither and keeps the
+        # historical unbounded read.
+        if limit is not None or offset:
+            effective_limit = MAX_SESSIONS_PAGE if limit is None else limit
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
+                effective_limit, "limit", minimum=1,
                 maximum=MAX_SESSIONS_PAGE, default=MAX_SESSIONS_PAGE,
             )
             safe_offset = bounded_int(
