@@ -51,7 +51,7 @@ class ChannelMixin:
 
     async def get_notes_channel(
         self,
-        request: Optional[Request] = None,
+        request: Request = None,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> NotesChannelResponse:
         require_user_token(current_user)
