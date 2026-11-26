@@ -681,6 +681,12 @@ td {
     padding: 12px 16px;
     border-bottom: 1px solid var(--border);
     color: var(--foreground);
+    /* Audit details, federation instance URLs and object IDs are
+       unbounded API strings with no whitespace break opportunity.
+       Without a wrap rule the auto-layout table grows past the card
+       and .main-content (overflow:hidden) clips it with no horizontal
+       scroll on most tables, hiding the right-hand columns. */
+    overflow-wrap: anywhere;
 }
 
 tr:hover td {
