@@ -601,17 +601,42 @@ class AppCRUDMixin(ApplicationManagerProtocol):
             raise ApplicationAccessDeniedError(
                 "Could not generate unique bot username, please rename the application"
             )
-        bot = self._auth.create_bot(
-            owner_id=user_id,
-            username=bot_username,
-            display_name=app.name,
-            permissions=permissions,
+        # SECURITY: minting the bot credential and linking it to the
+        # application are ONE transition. auth.create_bot() commits the
+        # auth_users / auth_bots rows (long-lived token hash plus the granted
+        # permission map) on its own; the separate autocommit UPDATE below used
+        # to fail AFTER that commit, leaving a live bot credential with no
+        # app_applications.bot_id -- a token nobody ever received, an owner
+        # quota slot consumed, and a credential that app deletion never
+        # retires. Hold both writes in ONE transaction so a failed link rolls
+        # the credential back. The production DB nests create_bot()'s own
+        # transaction via savepoints; DB doubles without transaction control
+        # keep the legacy autocommit behaviour.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            bot = self._auth.create_bot(
+                owner_id=user_id,
+                username=bot_username,
+                display_name=app.name,
+                permissions=permissions,
+            )
 
-        self._db.execute(
-            "UPDATE app_applications SET bot_id = ?, updated_at = ? WHERE id = ?",
-            (bot.id, self._get_timestamp(), application_id),
-        )
+            self._db.execute(
+                "UPDATE app_applications SET bot_id = ?, updated_at = ? WHERE id = ?",
+                (bot.id, self._get_timestamp(), application_id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         logger.info(f"Bot created for application {application_id}: {bot.id}")
         # Setting bot_id is what makes an application appear in the directory.
