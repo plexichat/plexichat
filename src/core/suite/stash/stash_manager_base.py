@@ -512,6 +512,11 @@ class StashManagerBase(StashManagerProtocol):
                 raise StashValidationError("Too many visible collections")
             result.update(pending)
             next_frontier: List[int] = []
+            # Keep deterministic chunk order in a list, but dedup children in a
+            # hash set: a ``child not in next_frontier`` scan would make a wide
+            # tree (up to _MAX_VISIBLE_COLLECTIONS children) cost O(n^2) on
+            # every listing request.
+            next_frontier_ids: set = set()
             for start in range(0, len(pending), _COLLECTION_TREE_LOOKUP_CHUNK):
                 chunk = pending[start : start + _COLLECTION_TREE_LOOKUP_CHUNK]
                 placeholders = ", ".join("?" for _ in chunk)
@@ -522,7 +527,8 @@ class StashManagerBase(StashManagerProtocol):
                 )
                 for row in rows:
                     child = int(row["id"])
-                    if child not in result and child not in next_frontier:
+                    if child not in result and child not in next_frontier_ids:
+                        next_frontier_ids.add(child)
                         next_frontier.append(child)
             frontier = next_frontier
         return result
