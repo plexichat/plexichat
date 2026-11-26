@@ -69,6 +69,13 @@ class ManagementMixin(AdminUsersRouterProtocol):
             # The status snapshot already reads the override row; asking it to
             # include the audit fields avoids a second identical SELECT.
             status = manager.get_status(uid, include_override=True)
+            # The override note is admin-supplied free text stored verbatim in
+            # the quota row. Write-time bounds cannot clean historical rows,
+            # so scrub pasted credentials on read before an authorized reviewer
+            # sees them through this GET.
+            override = status.get("override")
+            if isinstance(override, dict) and isinstance(override.get("note"), str):
+                override["note"] = redact_secrets(override["note"])
             return {
                 "user_id": str(uid),
                 **status,
