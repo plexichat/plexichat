@@ -244,6 +244,13 @@ _AUTH_STATE_TABLES = (
     # (revoked_at set) must not keep granting access on a peer worker whose
     # per-instance query cache still holds the live row. Re-read the row.
     "stash_share_links",
+    # Stash download tickets are single-use bearer credentials: the
+    # ``redeemed_at`` flag gates _ticket_target / resolve_download_ticket's
+    # cacheable fetch_one. A peer worker redeeming a ticket cannot evict
+    # this instance's cached redeemed_at IS NULL row, so a burned ticket
+    # keeps resolving its media target for the cache TTL. Re-read the
+    # authoritative row on every resolution.
+    "stash_download_tickets",
     # PlexiSum workbook grants are authorization state: _grant_permissions /
     # _authorized_user_ids read sum_grants.revoked_at through fetch_all, and a
     # peer worker revoking a grant cannot clear this instance's query cache. A
