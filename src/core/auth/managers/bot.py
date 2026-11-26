@@ -162,6 +162,15 @@ class BotMixin(AuthManagerProtocol):
         if not bot_row:
             raise UserNotFoundError("Bot not found")
         if int(bot_row["owner_id"]) != int(owner_id):
+            # Rotating another user's bot token is a credential-boundary
+            # failure: record the refusal through the encrypted audit sink
+            # with a fixed reason, never a token or permission payload.
+            self._log_audit(
+                AuditEventType.BOT_TOKEN_REGENERATED,
+                owner_id,
+                False,
+                details={"bot_id": str(bot_id), "reason": "not_owner"},
+            )
             raise PermissionDeniedError("Bot not found or not owned by you")
         token, token_hash = create_bot_token(bot_id)
         cursor = self._db.execute(
