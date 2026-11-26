@@ -286,6 +286,14 @@ _AUTH_STATE_TABLES = (
     # query cache, so a cached premium tier would keep granting elevated
     # limits and gated features after the revoke. Re-read every call.
     "user_features",
+    # Interaction callback tokens are single-use bearer credentials: the
+    # ``responded`` flag gates the one-shot original response in
+    # InteractionHandler.respond, which reads the row through a cacheable
+    # fetch_one in get_interaction/verify_interaction_token. A peer worker
+    # consuming a callback cannot evict this instance's cached
+    # ``responded = 0`` row, so a burned interaction token keeps its live
+    # verdict for the cache TTL. Re-read the authoritative row every time.
+    "app_interactions",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
