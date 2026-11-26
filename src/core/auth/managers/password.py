@@ -15,6 +15,27 @@ import utils.logger as logger
 
 from .protocol import AuthManagerProtocol
 
+from src.core.security.hardening import HardeningViolation, require_http_url
+
+
+def _validated_reset_client_url(reset_cfg: dict) -> str:
+    """Run the configured reset-link origin through the shared URL shape gate.
+
+    ``authentication.reset_password.client_url`` is operator config, but the
+    value becomes the origin of a password-reset link that carries a live token
+    and is delivered to the requester. Without the shared gate, a value with a
+    non-http(s) scheme, embedded credentials, a backslash in the authority or
+    control characters reaches that credential-bearing reply verbatim. Fail
+    closed instead of emitting a ``user:pass@host`` link or a non-http target.
+    """
+    raw = str(reset_cfg.get("client_url") or "").strip()
+    if not raw:
+        return ""
+    try:
+        return require_http_url(raw, "Password reset client URL").rstrip("/")
+    except HardeningViolation as exc:
+        raise ValueError("Invalid password reset client URL") from exc
+
 
 class PasswordMixin(AuthManagerProtocol):
     def _invalidate_trusted_devices(self, user_id: int) -> None:
@@ -275,7 +296,7 @@ class PasswordMixin(AuthManagerProtocol):
             # A malformed reset_password block falls back to the defaults below.
             logger.debug(f"reset_password config unusable, using defaults: {exc}")
         reset_path = str(reset_cfg.get("path") or "/reset-password").lstrip("/")
-        client_url = str(reset_cfg.get("client_url") or "").rstrip("/")
+        client_url = _validated_reset_client_url(reset_cfg)
         reset_url = (
             f"{client_url}/{reset_path}?token={token}"
             if client_url
