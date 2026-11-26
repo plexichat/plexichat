@@ -198,6 +198,11 @@ _AUTH_STATE_TABLES = (
     # its old (looser) network grant. Re-read the authoritative rows every
     # call.
     "auth_api_access_token_scopes",
+    # Password-reset tokens carry single-use credential state: a peer
+    # worker redeeming/superseding a token (used=1) cannot evict this
+    # instance's cached used=0 row, so a consumed reset link stays
+    # replayable for the cache TTL.
+    "auth_email_tokens",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
