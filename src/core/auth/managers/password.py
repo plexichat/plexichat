@@ -313,68 +313,85 @@ class PasswordMixin(AuthManagerProtocol):
         # verification). Re-read the clock here so the guarded UPDATE fails
         # closed if the token is no longer live when the claim lands.
         consume_now = self._get_timestamp()
-        cursor = self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE id = ? AND used = 0 AND token_type = 'reset_password' "
-            "AND expires_at > ?",
-            (rec["id"], consume_now),
-        )
-        # Fail closed if the driver cannot report an affected-row count: an
-        # unknown rowcount (DB-API ``None``/``-1``) is NOT proof that we won the
-        # single-use claim. Treating it as "not zero" let every replay rotate
-        # the credential (OAuth code exchange and poll voting already deny on
-        # an unknown rowcount for this reason). Only an affirmative ``>= 1``
-        # may proceed past the guarded UPDATE.
-        rowcount = getattr(cursor, "rowcount", None)
-        if not isinstance(rowcount, int) or rowcount < 1:
-            raise TokenInvalidError("Invalid token")
-        # A successful reset is a credential change: retire every other
-        # outstanding reset link for this user. The single-active-token
-        # invariant is normally enforced when tokens are issued, but tokens
-        # minted by older builds (or by a caller that bypasses the request
-        # path) can still exist and must not survive a completed reset.
-        self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE user_id = ? AND token_type = 'reset_password' "
-            "AND used = 0 AND id != ?",
-            (rec["user_id"], rec["id"]),
-        )
-        # The reset is a credential transition: consume every live OAuth grant
-        # before the hash write (fail closed if the revoke cannot be written).
-        self._revoke_oauth_tokens(rec["user_id"])
-        # Same transition must consume unspent authorization codes, or the
-        # recovered account immediately gains a fresh grant via a stale code.
-        self._revoke_oauth_codes(rec["user_id"])
-        self._db.execute(
-            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-            (self.crypto.hash_password(new_password), rec["user_id"]),
-        )
-        # Revoke all existing sessions so a compromised/reset credential cannot persist.
-        self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
-        )
-        # SECURITY: an admin-privileged account can also reset its password
-        # through this user-facing route. Its admin-panel sessions live in
-        # ``admin_sessions`` and are validated only by token hash + expiry
-        # (there is no password-version check), so revoking ``auth_sessions``
-        # alone leaves a live admin bearer token that keeps working on every
-        # worker. Retire those sessions too, fail-closed. Resolve the matching
-        # admin row by username -- the same link ``_sync_password_to_auth_users``
-        # uses when syncing the other direction -- and also match the id-equality
-        # mapping used by accounts created from the admin panel. This does not
-        # touch the admin -> auth sync itself; it only adds the missing reverse
-        # revocation on this path.
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
-            "SELECT a.id FROM admin_users a "
-            "JOIN auth_users u ON u.username = a.username "
-            "WHERE u.id = ?)",
-            (rec["user_id"], rec["user_id"]),
-        )
-        # A password reset must also retire remembered devices: otherwise a
-        # stolen/lost device (or a leaked trusted fingerprint) still skips 2FA
-        # with the newly reset password, defeating the recovery entirely.
-        self._invalidate_trusted_devices(rec["user_id"])
+        # The whole credential transition must be atomic. SQLite runs with
+        # isolation_level=None (each execute() commits immediately), so
+        # without an explicit transaction a failure in any revocation that
+        # follows the password-hash write leaves the credential rotated while
+        # a bearer session / OAuth grant / trusted device / admin session is
+        # still live -- and the single-use token already burned. Mirror the
+        # atomicity change_password() already enforces: roll everything back
+        # on any failure so a partial reset can never leave stale credentials.
+        self._db.begin_transaction()
+        try:
+            consume_now = self._get_timestamp()
+            cursor = self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE id = ? AND used = 0 AND token_type = 'reset_password' "
+                "AND expires_at > ?",
+                (rec["id"], consume_now),
+            )
+            # Fail closed if the driver cannot report an affected-row count: an
+            # unknown rowcount (DB-API ``None``/``-1``) is NOT proof that we won the
+            # single-use claim. Treating it as "not zero" let every replay rotate
+            # the credential (OAuth code exchange and poll voting already deny on
+            # an unknown rowcount for this reason). Only an affirmative ``>= 1``
+            # may proceed past the guarded UPDATE.
+            rowcount = getattr(cursor, "rowcount", None)
+            if not isinstance(rowcount, int) or rowcount < 1:
+                raise TokenInvalidError("Invalid token")
+            # A successful reset is a credential change: retire every other
+            # outstanding reset link for this user. The single-active-token
+            # invariant is normally enforced when tokens are issued, but tokens
+            # minted by older builds (or by a caller that bypasses the request
+            # path) can still exist and must not survive a completed reset.
+            self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE user_id = ? AND token_type = 'reset_password' "
+                "AND used = 0 AND id != ?",
+                (rec["user_id"], rec["id"]),
+            )
+            # The reset is a credential transition: consume every live OAuth grant
+            # before the hash write (fail closed if the revoke cannot be written).
+            self._revoke_oauth_tokens(rec["user_id"])
+            # Same transition must consume unspent authorization codes, or the
+            # recovered account immediately gains a fresh grant via a stale code.
+            self._revoke_oauth_codes(rec["user_id"])
+            self._db.execute(
+                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                (self.crypto.hash_password(new_password), rec["user_id"]),
+            )
+            # Revoke all existing sessions so a compromised/reset credential cannot persist.
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
+            )
+            # SECURITY: an admin-privileged account can also reset its password
+            # through this user-facing route. Its admin-panel sessions live in
+            # ``admin_sessions`` and are validated only by token hash + expiry
+            # (there is no password-version check), so revoking ``auth_sessions``
+            # alone leaves a live admin bearer token that keeps working on every
+            # worker. Retire those sessions too, fail-closed. Resolve the matching
+            # admin row by username -- the same link ``_sync_password_to_auth_users``
+            # uses when syncing the other direction -- and also match the id-equality
+            # mapping used by accounts created from the admin panel. This does not
+            # touch the admin -> auth sync itself; it only adds the missing reverse
+            # revocation on this path.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+                "SELECT a.id FROM admin_users a "
+                "JOIN auth_users u ON u.username = a.username "
+                "WHERE u.id = ?)",
+                (rec["user_id"], rec["user_id"]),
+            )
+            # A password reset must also retire remembered devices: otherwise a
+            # stolen/lost device (or a leaked trusted fingerprint) still skips 2FA
+            # with the newly reset password, defeating the recovery entirely.
+            self._invalidate_trusted_devices(rec["user_id"])
+        except Exception:
+            if self._db.in_transaction:
+                self._db.rollback()
+            raise
+        else:
+            self._db.commit()
         invalidate_pattern("token_verify:*")
         # A reset revokes every session: close live gateway sockets server-side
         # so the old credential cannot keep using an already-authenticated one.
