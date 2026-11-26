@@ -683,12 +683,20 @@ def get_bot_requests(
     server_id: Optional[int] = None,
     requester_id: Optional[int] = None,
     status: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
 ) -> List[BotRequest]:
-    """Get bot requests with optional filters."""
+    """Return one bounded page of bot requests.
+
+    ``limit=None`` preserves the historical full-list read for internal
+    callers; the HTTP route always supplies a capped limit/offset.
+    """
     return _get_manager().get_bot_requests(
         server_id=server_id,
         requester_id=requester_id,
         status=status,
+        limit=limit,
+        offset=offset,
     )
 
 

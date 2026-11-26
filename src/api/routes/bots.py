@@ -554,6 +554,12 @@ async def enable_bot(
 async def list_bot_requests(
     server_id: str,
     status_filter: Optional[str] = None,
+    # SECURITY: app_bot_requests is attacker-growable (one row per submitted
+    # request, and reviewed rows are never purged) and this route serialized
+    # every row on the server. Bound both the page size and how deep a caller
+    # may page. Internal callers that omit ``limit`` are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """Get bot requests for a server (server managers only)."""
@@ -564,6 +570,8 @@ async def list_bot_requests(
         requests = applications.get_bot_requests(
             server_id=sid,
             status=status_filter,
+            limit=limit,
+            offset=offset,
         )
         return [_bot_request_to_response(req) for req in requests]
     except Exception:

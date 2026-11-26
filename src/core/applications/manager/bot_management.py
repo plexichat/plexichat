@@ -37,6 +37,7 @@ from ..validation import (
 from .row_mappers import row_to_approved_bot, row_to_bot_request, row_to_bot_profile
 from .protocol import ApplicationManagerProtocol
 from .lookup_cache import CACHE_MISS, BoundedTTLCache
+from src.core.security.hardening import bounded_int
 
 
 # Bot directory pages are clamped on both sides. ``limit`` used to reach SQL
@@ -44,6 +45,14 @@ from .lookup_cache import CACHE_MISS, BoundedTTLCache
 # as *unlimited* -- so a negative limit dumped every public bot instead of an
 # empty page. The route clamps too, but the manager backs internal callers.
 MAX_DIRECTORY_PAGE_SIZE = 100
+
+# GET /bots/servers/{id}/requests used to SELECT every app_bot_requests row
+# for a server with no LIMIT (the table is attacker-growable: one row per
+# submitted request, and reviewed rows are never purged) and serialize all of
+# them on each call. The HTTP route supplies capped limit/offset;
+# ``limit=None`` keeps the full-list read for internal callers.
+MAX_BOT_REQUEST_PAGE = 200
+MAX_BOT_REQUEST_OFFSET = 1_000_000
 
 
 def _escape_like(text: str) -> str:
@@ -465,9 +474,11 @@ class BotManagementMixin(ApplicationManagerProtocol):
         server_id: Optional[SnowflakeID] = None,
         requester_id: Optional[SnowflakeID] = None,
         status: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[BotRequest]:
         conditions = []
-        params = []
+        params: List[Any] = []
 
         if server_id:
             conditions.append("server_id = ?")
@@ -481,13 +492,30 @@ class BotManagementMixin(ApplicationManagerProtocol):
 
         where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
 
-        rows = self._db.fetch_all(
-            f"""SELECT id, server_id, application_id, requester_id, reason, status,
-                      reviewed_by, review_reason, created_at, updated_at
-               FROM app_bot_requests{where_clause}
-               ORDER BY created_at DESC""",
-            tuple(params),
+        # Reject oversized bounds before any DB read. SQLite treats a negative
+        # LIMIT as unlimited, so clamp through bounded_int rather than
+        # interpolating a raw query value. ``None`` preserves the historical
+        # unbounded read for internal callers working as before.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_BOT_REQUEST_PAGE, default=MAX_BOT_REQUEST_PAGE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0,
+            maximum=MAX_BOT_REQUEST_OFFSET, default=0,
         )
+
+        query = f"""SELECT id, server_id, application_id, requester_id, reason, status,
+                           reviewed_by, review_reason, created_at, updated_at
+                    FROM app_bot_requests{where_clause}
+                    ORDER BY created_at DESC"""
+        if safe_limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params = [*params, safe_limit, safe_offset]
+        rows = self._db.fetch_all(query, tuple(params))
 
         return [row_to_bot_request(row) for row in rows]
 
