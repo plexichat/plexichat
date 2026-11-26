@@ -13,6 +13,7 @@ and coarse metadata.
 from typing import Any, Dict, List
 
 import utils.logger as logger
+from src.core.telemetry.scrubbing import redact_secrets
 
 # Config fallbacks mirrored from src/config_defaults_authentication.py so the
 # overview reports the *effective* policy even when the config block is sparse.
@@ -187,7 +188,11 @@ def get_device_trust_overview(
                 # hold a 64-bit id exactly, so a numeric id would be rounded
                 # by the client and subsequent lookups would miss.
                 "id": str(d.id),
-                "name": d.name,
+                # Device names are user-supplied free text (``rename_device``
+                # stores them verbatim). Scrub on read so a credential pasted
+                # into a name cannot reach an authorized reviewer, including
+                # on rows written before write-time scrubbing landed.
+                "name": redact_secrets(d.name),
                 "device_type": d.device_type,
                 "trusted": bool(d.trusted),
                 "trusted_at": d.trusted_at,
