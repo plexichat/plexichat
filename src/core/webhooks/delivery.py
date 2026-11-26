@@ -225,6 +225,12 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     delivery.
     """
     deny = set(_HOP_BY_HOP_HEADERS) | _SENSITIVE_HEADERS | _STRUCTURAL_HEADERS
+    # The delivery engine authors X-Plexichat-Event-Id itself, immediately
+    # after this filter (see deliver()). HTTP header names are case-insensitive,
+    # so a tampered/stale queue row carrying a case variant of that name would
+    # survive this filter and be POSTed alongside the server-authored key --
+    # letting a receiver read the forged value and dedupe the wrong delivery.
+    deny.add(IDEMPOTENCY_HEADER.lower())
     pairs = list((headers or {}).items())
 
     # RFC 7230: a sender may list extra hop-by-hop headers in Connection.

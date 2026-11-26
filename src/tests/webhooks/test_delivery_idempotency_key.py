@@ -86,3 +86,27 @@ def test_stored_metadata_cannot_spoof_or_strip_idempotency_key(retry_queue):
     deliverer.deliver(record)
 
     assert client.calls[0]["headers"][IDEMPOTENCY_HEADER] == str(record["id"])
+
+
+def test_case_variant_metadata_cannot_spoof_idempotency_key(retry_queue):
+    # HTTP header names are case-insensitive. A tampered/stale queue row may
+    # carry a lowercase copy of the key; it must not survive sanitization and
+    # be POSTed alongside the server-authored value, or a receiver reading the
+    # first value would dedupe the wrong tenant's delivery.
+    record = _claim(
+        retry_queue,
+        headers={
+            IDEMPOTENCY_HEADER.lower(): "spoofed",
+            "X-Plexichat-Signature": "sig",
+            "X-Plexichat-Timestamp": str(int(time.time() * 1000)),
+        },
+    )
+    client = _RecorderClient()
+    deliverer = WebhookDeliverer(client=client)
+
+    deliverer.deliver(record)
+
+    captured = client.calls[0]["headers"]
+    event_id_keys = [k for k in captured if k.lower() == IDEMPOTENCY_HEADER.lower()]
+    assert event_id_keys == [IDEMPOTENCY_HEADER]
+    assert captured[IDEMPOTENCY_HEADER] == str(record["id"])
