@@ -170,7 +170,11 @@ class DatabaseStorage(StorageBackendBase):
             max_size: Maximum file size in bytes (default 512KB)
         """
         self._db = db
-        self._base_url = base_url.rstrip("/")
+        # media.database_url is operator config that becomes the origin of
+        # every client-facing link from get_url(); gate it like other URLs.
+        self._base_url = validate_media_base_url(
+            base_url, "/api/v1/media/blob", "Media database base URL", "database"
+        ).rstrip("/")
         self._max_size = max_size
 
         # Dedupe accelerator caches. ``_checksum_index`` maps a full SHA-256

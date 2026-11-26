@@ -31,7 +31,11 @@ class LocalStorage(StorageBackendBase):
             base_url: Base URL prefix for serving files
         """
         self._base_path = os.path.abspath(base_path)
-        self._base_url = base_url.rstrip("/")
+        # media.local_url is operator config that becomes the origin of every
+        # client-facing link from get_url(); gate it like other configured URLs.
+        self._base_url = validate_media_base_url(
+            base_url, "/media", "Media local base URL", "local"
+        ).rstrip("/")
 
         os.makedirs(self._base_path, exist_ok=True)
         logger.debug(f"LocalStorage initialized at {self._base_path}")
