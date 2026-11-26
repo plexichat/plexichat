@@ -328,9 +328,11 @@ class DataCollector:
                 """
                 SELECT id, initiator_id, consented_participants
                 FROM voice_calls
-                WHERE initiator_id = ? OR consented_participants IS NOT NULL
+                WHERE initiator_id = ?
+                   OR (consented_participants IS NOT NULL
+                       AND consented_participants LIKE '%' || ? || '%')
                 """,
-                (user_id,),
+                (user_id, str(user_id)),
             )
             count = 0
             for row in rows or []:
