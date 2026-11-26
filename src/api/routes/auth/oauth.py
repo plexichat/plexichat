@@ -696,6 +696,30 @@ def _validate_id_token_claims(
         )
 
 
+def _assert_id_token_subject_binding(external_id: Any, id_token_sub: Any) -> None:
+    """Bind the signed ID-token ``sub`` to the identity used for linking.
+
+    OIDC Core 1.0 section 5.3.2 requires the ``sub`` returned by the UserInfo
+    endpoint to match the ``sub`` in the ID token.  The ID token is the only
+    signature-verified assertion of the subject; the UserInfo payload is
+    fetched with a bearer token and can diverge (token substitution or an
+    IdP/userinfo misconfiguration).  When a validated ID token is present the
+    external identity that drives ``oauth_login`` MUST be that same subject.
+
+    ``id_token_sub is None`` means a plain-OAuth flow with no ID token, where
+    there is nothing to bind against and the check is skipped.
+    """
+    if id_token_sub is None:
+        return
+    if not isinstance(external_id, str) or not hmac_module.compare_digest(
+        external_id, id_token_sub
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": 401, "message": "id_token subject mismatch"}},
+        )
+
+
 def _oauth_cookie_params(max_age: int) -> dict:
     from src.api.config import get_api_config
 
@@ -1174,6 +1198,9 @@ async def oauth_callback(
         # Placed OUTSIDE the token exchange try/except so an HTTPException is
         # not remapped to a generic token-exchange failure.
         id_token = token_result.get("id_token")
+        # Authoritative, signature-verified subject from a validated ID token.
+        # Populated after _validate_id_token_claims below; None for plain OAuth.
+        id_token_sub = None
         stored_nonce_hash = getattr(state_record, "nonce", None)
         legacy_nonce_raw = getattr(state_record, "nonce_value", None)
         if stored_nonce_hash or legacy_nonce_raw:
@@ -1221,6 +1248,9 @@ async def oauth_callback(
         if id_token:
             header, claims = _decode_id_token(id_token)
             _validate_id_token_claims(header, claims, provider, client_id, id_token)
+            # The subject carried by the signed ID token is now trusted; bind
+            # the userinfo-derived external id to it below.
+            id_token_sub = claims.get("sub")
 
         user_info_headers = {"Authorization": f"Bearer {access_token}"}
         try:
@@ -1372,6 +1402,17 @@ async def oauth_callback(
             # Only an address actually accepted above counts as verified; never
             # let an inner OIDC flag alone mark a rejected/mismatched address.
             email_verified = email is not None
+
+        # OIDC Core 1.0 section 5.3.2: for providers that identify the user by
+        # an OIDC ``sub`` claim, the UserInfo-derived external id MUST equal the
+        # subject in the signature-verified ID token.  A mismatch means the
+        # access token / UserInfo response does not describe the person the ID
+        # token authenticated (token substitution), so never link the login.
+        # Kept OUTSIDE the provider try/except blocks so a refusal cannot be
+        # swallowed and logged as a benign verification warning.  Plain OAuth
+        # (no ID token) and oid-identified providers (Microsoft) are unaffected.
+        if provider in ("google", "gitlab"):
+            _assert_id_token_subject_binding(external_id, id_token_sub)
 
         if not external_id:
             logger.error(f"Could not identify user from {provider} response")
