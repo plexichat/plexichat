@@ -134,6 +134,21 @@ class BanUserAction(BaseAction):
         if not violation.server_id:
             return False, "No server ID available"
 
+        # A delayed/system ban runs under an elevated __system_context__ flag
+        # (automod.schedule_ai_check -> process_violation), which bypasses the
+        # permission-checked ban_member path. The target id is captured when the
+        # AI check is queued, so re-check that the target is STILL a member of
+        # this server at execution time: a member who left (or was removed by a
+        # moderator) while the job was pending must not be banned from a server
+        # they no longer belong to. Kick and timeout already apply this live
+        # gate; ban must match. Fail closed if the membership row is unreadable.
+        member = self._db.fetch_one(
+            "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+            (violation.server_id, violation.user_id),
+        )
+        if not member:
+            return False, "User is not a member of the server"
+
         existing_ban = self._db.fetch_one(
             "SELECT 1 FROM srv_bans WHERE server_id = ? AND user_id = ?",
             (violation.server_id, violation.user_id),

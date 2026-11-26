@@ -23,6 +23,10 @@ def _ban_action(owner_id):
     def fetch_one(sql, params):
         if "srv_bans" in sql:
             return None
+        if "srv_members" in sql:
+            # The delayed ban gate re-checks live membership at execution
+            # time; model the target as a current member here.
+            return {"id": 1}
         if "srv_servers" in sql:
             return {"owner_id": owner_id}
         return None
