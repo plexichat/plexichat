@@ -642,28 +642,58 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
                             }
                         },
                     )
-                db.execute(
-                    "DELETE FROM admin_role_assignments WHERE admin_id = ?", (uid,)
+                # Removing the old assignment and attaching the new one are
+                # ONE privilege transition. SQLite runs with isolation_level=None
+                # (each execute() commits immediately), so the DELETE used to
+                # commit before the guarded INSERT. A failed INSERT -- a DB
+                # error, or the CAS guard missing after a concurrent widening
+                # (the HTTPException 409 path) -- left the target admin with NO
+                # role while cached auth context still carried the old scopes.
+                # Hold both writes in ONE transaction and roll the whole
+                # retarget back on failure. Fall back to legacy autocommit only
+                # for DB doubles/drivers without transaction control.
+                supports_txn = (
+                    hasattr(db, "begin_transaction")
+                    and hasattr(db, "commit")
+                    and hasattr(db, "rollback")
                 )
-                guard_sql, guard_params = _role_permission_write_guard(
-                    role_id, _perm_snapshot.get("permissions")
-                )
-                cursor = db.execute(
-                    "INSERT INTO admin_role_assignments "
-                    "(admin_id, role_id, assigned_at, assigned_by) "
-                    "SELECT ?, ?, ?, ? WHERE 1=1" + guard_sql,
-                    (uid, role_id, int(time.time() * 1000), admin_id, *guard_params),
-                )
-                if _write_missed(cursor):
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": {
-                                "code": 409,
-                                "message": "Role changed concurrently, retry",
-                            }
-                        },
+                if supports_txn:
+                    db.begin_transaction()
+                try:
+                    db.execute(
+                        "DELETE FROM admin_role_assignments WHERE admin_id = ?", (uid,)
                     )
+                    guard_sql, guard_params = _role_permission_write_guard(
+                        role_id, _perm_snapshot.get("permissions")
+                    )
+                    cursor = db.execute(
+                        "INSERT INTO admin_role_assignments "
+                        "(admin_id, role_id, assigned_at, assigned_by) "
+                        "SELECT ?, ?, ?, ? WHERE 1=1" + guard_sql,
+                        (
+                            uid,
+                            role_id,
+                            int(time.time() * 1000),
+                            admin_id,
+                            *guard_params,
+                        ),
+                    )
+                    if _write_missed(cursor):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "error": {
+                                    "code": 409,
+                                    "message": "Role changed concurrently, retry",
+                                }
+                            },
+                        )
+                    if supports_txn:
+                        db.commit()
+                except Exception:
+                    if supports_txn:
+                        db.rollback()
+                    raise
                 changed["role"] = requested_role
                 # The admin's effective privileges changed via this alternate
                 # role-assignment path too; refresh cached auth context.
