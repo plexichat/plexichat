@@ -46,6 +46,7 @@ class AuditEventType(Enum):
     PASSWORD_RESET_REQUEST = _audit_value("reset_request")
     PASSWORD_RESET = _audit_value("reset")
     EMAIL_VERIFIED = "email_verified"
+    EMAIL_VERIFICATION_REQUEST = "verification_request"
     TWO_FACTOR_ENABLED = "2fa_enabled"
     TWO_FACTOR_DISABLED = "2fa_disabled"
     TWO_FACTOR_BACKUP_USED = "2fa_backup_used"

@@ -390,6 +390,18 @@ class RegistrationMixin(AuthManagerProtocol):
             (row["id"], self._get_timestamp() - 3600 * 1000),
         )
         if recent and recent["cnt"] >= 3:
+            # A throttled resend is a security-relevant refusal (mail-bomb
+            # abuse on a public route). Record it in the encrypted audit sink
+            # with a fixed reason only: never the submitted email and no raw
+            # IP. The user id is safe here because the HTTP response stays
+            # uniform -- the row is operator-only and cannot become an
+            # account-existence oracle. The public result is unchanged.
+            self._log_audit(
+                AuditEventType.EMAIL_VERIFICATION_REQUEST,
+                row["id"],
+                False,
+                details={"reason": "per_email_resend_throttle"},
+            )
             # The throttle is only reached for an address that exists, but it
             # is still a silent early return on an enumeration-safe endpoint:
             # without the ballast, a capped address answers faster than a
