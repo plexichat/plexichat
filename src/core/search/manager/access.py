@@ -1,4 +1,4 @@
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from src.core.servers.permission_utils import has_permission as _check_permission
 
@@ -96,6 +96,26 @@ class AccessControlMixin(SearchManagerBase):
             [conversation_id]
         )
 
+    def _can_access_channel_row(
+        self, user_id: int, channel_id: int, channel: Dict[str, Any]
+    ) -> bool:
+        """messages.read gate for a channel row the caller already holds.
+
+        ``_get_accessible_conversations`` loads the ``srv_channels`` row to map
+        a channel to its conversation; ``_can_access_channel`` used to re-read
+        that identical row only to obtain ``server_id``. This mirrors the gate
+        exactly, minus the fetch: a missing servers module or an unproven
+        server id fails closed.
+        """
+        if not self._servers:
+            return False
+        return self._servers.has_permission(
+            user_id,
+            channel["server_id"],
+            "messages.read",
+            channel_id,
+        )
+
     def _can_access_channel(self, user_id: int, channel_id: int) -> bool:
         # A missing server/permission dependency is not proof of access.
         # Fail closed rather than allowing a search to bypass channel ACLs.
@@ -108,12 +128,7 @@ class AccessControlMixin(SearchManagerBase):
         if not channel:
             return False
 
-        return self._servers.has_permission(
-            user_id,
-            channel["server_id"],
-            "messages.read",
-            channel_id,
-        )
+        return self._can_access_channel_row(user_id, channel_id, channel)
 
     def _can_access_conversations_bulk(
         self, user_id: int, conversation_ids: Iterable[int]
@@ -224,11 +239,15 @@ class AccessControlMixin(SearchManagerBase):
             return []
 
         if channel_id:
+            # One srv_channels point read supplies both the conversation alias
+            # and the server scope of the messages.read gate. Calling
+            # _can_access_channel here re-read this same row just for
+            # server_id; _can_access_channel_row reuses the row in hand.
             channel = self._db.fetch_one(
-                "SELECT conversation_id FROM srv_channels WHERE id = ?",
+                "SELECT conversation_id, server_id FROM srv_channels WHERE id = ?",
                 (channel_id,),
             )
-            if channel and self._can_access_channel(user_id, channel_id):
+            if channel and self._can_access_channel_row(user_id, channel_id, channel):
                 conv_id = channel["conversation_id"]
                 if conv_id is not None and conv_id in self._tombstoned_conversation_ids(
                     [conv_id]
