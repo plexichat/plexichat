@@ -403,6 +403,35 @@ class WebhookCRUDMixin(WebhookManagerTrait):
         assert result is not None
         return result
 
+    def _audit_webhook_denial(
+        self,
+        user_id: SnowflakeID,
+        action: str,
+        webhook_id: SnowflakeID,
+        reason: str,
+    ) -> None:
+        """Record a refused webhook-management write in the admin audit sink.
+
+        A caller who lacks ``webhooks.manage`` trying to delete a webhook is an
+        authorization boundary failure worth tracing. Only a fixed, sanitized
+        reason reaches the sink -- never a token, endpoint URL or permission
+        map -- and a failed audit write never turns the denial into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self._db,
+                user_id,
+                action,
+                "webhook",
+                webhook_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as e:
+            logger.warning(f"Failed to audit webhook denial ({action}): {e}")
+
     def delete_webhook(self, user_id: SnowflakeID, webhook_id: SnowflakeID) -> bool:
         """Delete a webhook."""
         row = self._db.fetch_one(
@@ -415,6 +444,12 @@ class WebhookCRUDMixin(WebhookManagerTrait):
         if not self._check_manage_webhooks_permission(
             user_id, row["server_id"], row["channel_id"]
         ):
+            # A refused webhook deletion is a security-relevant authorization
+            # boundary: record the refusal through the admin audit sink with a
+            # fixed reason, never a token or permission payload.
+            self._audit_webhook_denial(
+                user_id, "webhook.delete", webhook_id, "not_allowed"
+            )
             raise PermissionDeniedError(
                 "Missing permission to manage webhooks", "webhooks.manage"
             )
