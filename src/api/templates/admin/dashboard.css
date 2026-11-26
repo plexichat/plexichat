@@ -421,6 +421,14 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
+    /* Card headers are constrained flex rows with non-shrinking action
+       controls. Dynamic titles (token names, PlexiJoin instance URLs,
+       usernames) can be long; allow the title flex item to shrink and
+       ellipsize instead of spilling out of the card. */
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .card-title svg {
