@@ -320,11 +320,61 @@ class BotMixin(AuthManagerProtocol):
                 details={"bot_id": str(bot_id), "reason": "not_owner"},
             )
             raise PermissionDeniedError("Bot not found or not owned by you")
-        cursor = self._db.execute(
-            "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?", (bot_id, owner_id)
+        # SECURITY: an application's OAuth grants are derived artifacts of the
+        # bot that backs it. Deleting the bot must retire every access/refresh
+        # grant and pending authorization code minted for that application.
+        # verify_access_token()/refresh_token() validate only the token row,
+        # never bot existence, so leaving those rows live lets a holder of a
+        # token issued while the bot was alive keep acting as the authorizing
+        # user after the bot is gone. app_applications.bot_id is ON DELETE SET
+        # NULL, so the owning application ids must be captured BEFORE the bot
+        # row is removed. The delete and both revokes land in one transaction:
+        # a failure anywhere rolls the whole deletion back instead of leaving
+        # a deleted bot with live grants (or revoked grants for a live bot).
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        if cursor.rowcount == 0:
-            raise PermissionDeniedError("Bot not found or not owned by you")
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            app_rows = self._db.fetch_all(
+                "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+            )
+            app_ids = []
+            for row in app_rows or []:
+                try:
+                    app_ids.append(int(row["id"] if isinstance(row, dict) else row[0]))
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+            cursor = self._db.execute(
+                "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?", (bot_id, owner_id)
+            )
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise PermissionDeniedError("Bot not found or not owned by you")
+            for app_id in app_ids:
+                self._db.execute(
+                    "UPDATE app_oauth_tokens SET revoked = 1 "
+                    "WHERE application_id = ? AND revoked = 0",
+                    (app_id,),
+                )
+                self._db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE application_id = ? AND used = 0",
+                    (app_id,),
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "bot delete rollback failed for bot %s: %s", bot_id, rb_exc
+                    )
+            raise
         # A deleted bot must stop authenticating immediately, not when the
         # stale cached TokenInfo finally expires.
         invalidate_pattern("token_verify:*")
