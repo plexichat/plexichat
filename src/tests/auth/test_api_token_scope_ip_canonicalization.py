@@ -36,7 +36,7 @@ def _manager():
     return _get_auth_manager().get_instance()
 
 
-def test_mapped_ipv4_does_not_satisfy_ipv6_only_scope():
+def test_mapped_ipv4_does_not_satisfy_ipv6_only_scope(auth_manager):
     mgr = _manager()
     token = mgr.create_api_access_token(
         "scope-v6-only", created_by=1, scope_mode="enforce"
@@ -63,7 +63,7 @@ def test_mapped_ipv4_does_not_satisfy_ipv6_only_scope():
     )
 
 
-def test_mapped_ipv4_still_matches_its_ipv4_scope():
+def test_mapped_ipv4_still_matches_its_ipv4_scope(auth_manager):
     mgr = _manager()
     token = mgr.create_api_access_token("scope-v4", created_by=1, scope_mode="enforce")
     mgr.add_api_access_token_scope(token.id, "cidr", "198.51.100.0/24", 1)
