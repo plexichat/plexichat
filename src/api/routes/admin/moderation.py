@@ -1085,12 +1085,16 @@ def _rule_to_response(rule) -> AutomodRuleResponse:
     return AutomodRuleResponse(
         id=str(rule.id),
         server_id=str(rule.server_id),
-        name=rule.name,
+        name=redact_secrets(rule.name),
         rule_type=rule.rule_type.value
         if hasattr(rule.rule_type, "value")
         else str(rule.rule_type),
         enabled=bool(rule.enabled),
-        config=rule.config,
+        # Free-text fields below are admin-supplied and stored verbatim in
+        # the rule table. Write-time scrubbing cannot clean rows written
+        # before it landed, so scrub on read to keep a historical
+        # credential from reaching any admin holding automod.read.
+        config=redact_secrets(rule.config),
         actions=[
             AutomodRuleAction(
                 action_type=cast(
@@ -1100,9 +1104,9 @@ def _rule_to_response(rule) -> AutomodRuleResponse:
                     else str(a.action_type),
                 ),
                 duration_seconds=a.duration_seconds,
-                reason=a.reason,
+                reason=redact_secrets(a.reason),
                 notify_user=a.notify_user,
-                metadata=a.metadata or {},
+                metadata=redact_secrets(a.metadata or {}),
             )
             for a in (rule.actions or [])
         ],
