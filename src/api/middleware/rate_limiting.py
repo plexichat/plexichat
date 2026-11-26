@@ -6,12 +6,16 @@ from typing import Optional, Dict, Any, Callable, Type
 
 from fastapi import Request
 
-import utils.config as config
+# Retained deliberately: tests monkeypatch ``rate_limiting.config.get`` to
+# supply their own config; the cached value in policy_cache reads the same
+# module attribute, so those patches still take effect.
+import utils.config as config  # noqa: F401
 from src.core.ratelimit import RateLimitMiddlewareASGI as RateLimitMiddleware
 from src.core.ratelimit.manager.principals import resolve_credential_principal
 from src.core.ratelimit.middleware import extract_route_info
 from src.utils.net import get_client_ip
 
+from .policy_cache import get_rate_limit_bypass_secret
 from .request_context import cached_client_ip, cached_is_self_test
 
 import utils.logger as logger
@@ -106,9 +110,10 @@ def get_user_info_from_request(request: Request) -> Dict[str, Any]:
             if not user_info["user_id"]:
                 user_info["user_id"] = admin_id
 
-    # Secure bypass check — requires non-empty bypass_secret.
-    rl_config = config.get("rate_limiting", {})
-    bypass_secret = rl_config.get("bypass_secret")
+    # Secure bypass check — requires non-empty bypass_secret. The secret is
+    # static config; take it from the version-keyed snapshot instead of
+    # re-reading (and re-parsing) it on every request.
+    bypass_secret = get_rate_limit_bypass_secret()
     if bypass_secret:
         bypass_header = request.headers.get("X-RateLimit-Bypass")
         # SECURITY: compare UTF-8 encodings — hmac.compare_digest raises

@@ -194,9 +194,10 @@ def warm_static_policy_cache() -> None:
 
 
 def clear_static_policy_cache() -> None:
-    """Drop cached policy (including admin paths) so the next access re-derives it."""
+    """Drop cached policy (including admin paths and the rate-limit bypass) so the next access re-derives it."""
     _policy_snapshot.invalidate()
     _admin_paths_snapshot.invalidate()
+    _rate_limit_bypass_snapshot.invalidate()
 
 
 def _build_admin_paths() -> Tuple[str, ...]:
@@ -242,10 +243,68 @@ def get_admin_paths() -> Tuple[str, ...]:
     return cast(Tuple[str, ...], _admin_paths_snapshot.snapshot())
 
 
+def _rate_limit_bypass_version() -> Tuple[Any, ...]:
+    """Version token for the cached rate-limit bypass secret.
+
+    The shared policy version already covers the config loader, its file and
+    the API config value. Fold in the identity of ``utils.config.get`` as well:
+    a monkeypatched getter supplies its own config, and the cached secret must
+    follow that swap immediately instead of leaking the previous value into a
+    later request.
+    """
+    base = _config_version()
+    try:
+        import utils.config as config
+
+        getter = getattr(config, "get", None)
+    except Exception:
+        getter = None
+    return base + (id(getter),)
+
+
+def _build_rate_limit_bypass_secret() -> Tuple[Optional[str], ...]:
+    """Derive the static rate-limit bypass secret from config.
+
+    ``get_user_info_from_request`` used to read ``rate_limiting.bypass_secret``
+    from config on every request only to compare it with the client's
+    ``X-RateLimit-Bypass`` header. The secret is static until config changes,
+    so derive it once in a version-keyed snapshot. The constant-time comparison
+    itself stays in the middleware and still runs on every request.
+
+    The secret is wrapped in a one-element tuple because an unset secret is
+    ``None`` and a snapshot treats a ``None`` value as "not cached yet"; the
+    wrapper lets the common no-secret configuration be cached as a hit.
+    """
+    try:
+        import utils.config as config
+
+        rl_config = config.get("rate_limiting", {}) or {}
+        secret = rl_config.get("bypass_secret")
+    except Exception:
+        return (None,)
+    return (cast(Optional[str], secret) if secret else None,)
+
+
+_rate_limit_bypass_snapshot = VersionedConfigSnapshot(
+    cast(Callable[[], Tuple[Optional[str], ...]], _build_rate_limit_bypass_secret),
+    version_fn=_rate_limit_bypass_version,
+    max_age=_POLICY_MAX_AGE_SECONDS,
+)
+
+
+def get_rate_limit_bypass_secret() -> Optional[str]:
+    """Return the cached, request-invariant rate-limit bypass secret."""
+    snapshot = cast(
+        Tuple[Optional[str], ...], _rate_limit_bypass_snapshot.snapshot()
+    )
+    return snapshot[0]
+
+
 __all__ = [
     "StaticPolicy",
     "clear_static_policy_cache",
     "get_admin_paths",
+    "get_rate_limit_bypass_secret",
     "get_static_policy",
     "warm_static_policy_cache",
 ]
