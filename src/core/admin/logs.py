@@ -10,12 +10,11 @@ from collections import OrderedDict, deque
 from itertools import islice
 import io
 import re
-import time
+import stat
 
 import utils.config as config
 import zstandard
 
-from src.core.config.snapshot import file_version
 from src.core.telemetry.scrubbing import redact_secrets, scrub_control_characters
 
 _COMPRESSED_LOG_SUFFIXES = (".log.zst", ".log.zip")
@@ -40,36 +39,6 @@ _MAX_INDEXED_FILTERS = 32
 _LOG_FILTER_INDEX: "OrderedDict[Tuple[Any, ...], Tuple[int, List[Dict[str, Any]]]]" = (
     OrderedDict()
 )
-
-# ``read_log_lines`` polls the same small set of log files. Its composite
-# index is keyed by ``file_version`` (an ``os.stat`` of the log file), so an
-# unchanged file was re-stat'd on every poll even though the parsed result was
-# cached. Memoise only that stat for a short window, keyed by the resolved
-# path, mirroring the tier-config and proxy-policy version throttles. The
-# memo is LRU-bounded to the fixed set of recently viewed logs; a real edit
-# is observed once the window elapses and ``clear_log_filter_index`` drops it
-# immediately for rotations/tests.
-_LOG_VERSION_MAX_AGE_SECONDS = 5.0
-_LOG_VERSION_CACHE_MAX = 16
-_log_version_cache: "OrderedDict[str, Tuple[float, Tuple[Any, ...]]]" = OrderedDict()
-
-
-def _log_file_version(log_path: Path) -> Tuple[Any, ...]:
-    """Return a throttled ``file_version`` token for one log path."""
-    key = str(log_path)
-    now = time.monotonic()
-    cached = _log_version_cache.get(key)
-    if cached is not None and (now - cached[0]) < _LOG_VERSION_MAX_AGE_SECONDS:
-        _log_version_cache.move_to_end(key)
-        return cached[1]
-    version = file_version(key)
-    _log_version_cache[key] = (now, version)
-    _log_version_cache.move_to_end(key)
-    while len(_log_version_cache) > _LOG_VERSION_CACHE_MAX:
-        _log_version_cache.popitem(last=False)
-    return version
-
-
 
 def _is_compressed_log(name: str) -> bool:
     return name.endswith(_COMPRESSED_LOG_SUFFIXES)
@@ -278,9 +247,8 @@ def _indexed_filtered(
 
 
 def clear_log_filter_index() -> None:
-    """Drop cached filtered reads and version tokens (rotation/tests)."""
+    """Drop cached filtered log reads (e.g. after a log rotation or in tests)."""
     _LOG_FILTER_INDEX.clear()
-    _log_version_cache.clear()
 
 
 def index_stats() -> Dict[str, int]:
@@ -313,7 +281,16 @@ def read_log_lines(
     except ValueError:
         raise FileNotFoundError(f"Log file {filename} not found")
 
-    if not log_path.exists() or not log_path.is_file():
+    # Reuse one stat for the existence checks and the version key. The old
+    # Path.exists() + Path.is_file() + the version helper stat'd this file
+    # three times per admin poll. The version is still derived fresh from
+    # (mtime_ns, size), so an on-disk edit invalidates the bounded filter
+    # index immediately -- no staleness window.
+    try:
+        file_stat = os.stat(log_path)
+    except OSError:
+        raise FileNotFoundError(f"Log file {filename} not found")
+    if not stat.S_ISREG(file_stat.st_mode):
         raise FileNotFoundError(f"Log file {filename} not found")
 
     if limit < 1:
@@ -323,7 +300,7 @@ def read_log_lines(
     if offset < 0:
         offset = 0
 
-    version = _log_file_version(log_path)
+    version = ((file_stat.st_mtime_ns, file_stat.st_size),)
     total_count, processed_lines = _indexed_filtered(
         log_path, filename, version, level_filter, search
     )
