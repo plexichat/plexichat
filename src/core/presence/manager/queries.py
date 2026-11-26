@@ -16,6 +16,23 @@ from .base import PresenceManagerBase
 from ..models import UserStatus
 
 
+# The DB fallback below binds one parameter per user id. Both inputs are
+# attacker-growable: a server roster grows with every account that joins, and
+# a friend list grows with every accepted request. The @here fan-out reaches
+# ``get_online_server_members`` with user_id=0 on a normal message send, so a
+# single large roster used to build one ``user_id IN (?, ?, ...)`` with no
+# ceiling and crossed SQLite's bind-variable cap, failing the whole send.
+# Chunk well under both SQLite and Postgres parameter ceilings; the union of
+# the chunk results is identical to the original single statement.
+_ONLINE_ID_CHUNK_SIZE = 500
+
+
+def _iter_online_id_chunks(ids):
+    """Yield bounded slices of ``ids`` for ``IN (...)`` binding."""
+    for start in range(0, len(ids), _ONLINE_ID_CHUNK_SIZE):
+        yield ids[start : start + _ONLINE_ID_CHUNK_SIZE]
+
+
 class OnlineQueryMixin(PresenceManagerBase):
     """Mixin providing online friend and server member queries."""
 
@@ -52,17 +69,18 @@ class OnlineQueryMixin(PresenceManagerBase):
             UserStatus.DND.value,
         ]
 
-        placeholders = ",".join("?" * len(friend_ids))
         status_placeholders = ",".join("?" * len(online_statuses))
-
-        rows = self._db.fetch_all(
-            f"""SELECT user_id FROM pres_presence
-                WHERE user_id IN ({placeholders})
-                AND status IN ({status_placeholders})""",
-            tuple(friend_ids) + tuple(online_statuses),
-        )
-
-        return [row["user_id"] for row in rows]
+        online_ids: List[int] = []
+        for chunk in _iter_online_id_chunks(list(friend_ids)):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._db.fetch_all(
+                f"""SELECT user_id FROM pres_presence
+                    WHERE user_id IN ({placeholders})
+                    AND status IN ({status_placeholders})""",
+                tuple(chunk) + tuple(online_statuses),
+            )
+            online_ids.extend(row["user_id"] for row in rows)
+        return online_ids
 
     def get_online_server_members(self, user_id: int, server_id: int) -> List[int]:
         """
@@ -121,14 +139,15 @@ class OnlineQueryMixin(PresenceManagerBase):
             UserStatus.DND.value,
         ]
 
-        placeholders = ",".join("?" * len(member_ids))
         status_placeholders = ",".join("?" * len(online_statuses))
-
-        rows = self._db.fetch_all(
-            f"""SELECT user_id FROM pres_presence
-                WHERE user_id IN ({placeholders})
-                AND status IN ({status_placeholders})""",
-            tuple(member_ids) + tuple(online_statuses),
-        )
-
-        return [row["user_id"] for row in rows]
+        online_ids: List[int] = []
+        for chunk in _iter_online_id_chunks(list(member_ids)):
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._db.fetch_all(
+                f"""SELECT user_id FROM pres_presence
+                    WHERE user_id IN ({placeholders})
+                    AND status IN ({status_placeholders})""",
+                tuple(chunk) + tuple(online_statuses),
+            )
+            online_ids.extend(row["user_id"] for row in rows)
+        return online_ids
