@@ -39,6 +39,17 @@ class BotMixin(AuthManagerProtocol):
             raise UserNotFoundError("User not found")
         owner_perms = permissions_from_json(owner_row["permissions"])
         if not has_permission(owner_perms, "bots.create"):
+            # Minting a bot issues a long-lived credential that can act on
+            # the owner's behalf, so refusing a caller without the base
+            # ``bots.create`` right is a security-relevant boundary failure.
+            # Record it through the encrypted audit sink with a fixed reason:
+            # no username, requested permission map or token reaches the sink.
+            self._log_audit(
+                AuditEventType.BOT_CREATED,
+                owner_id,
+                False,
+                details={"reason": "missing_bots_create_permission"},
+            )
             raise PermissionDeniedError("Missing required permission: bots.create")
 
         if self._db.fetch_one(
