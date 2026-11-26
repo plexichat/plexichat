@@ -279,6 +279,13 @@ _AUTH_STATE_TABLES = (
     # replayable (login CSRF / code interception) for the cache TTL.
     # Re-read the authoritative row on every verification.
     "auth_oauth_states",
+    # User feature entitlements (rate_limit_tier / badges, gated by the
+    # ``expires_at`` flag) are authorization state: get_user_tier() and
+    # has_feature() read the row through a cacheable fetch_one. A peer
+    # worker downgrading/expiring a grant cannot evict this instance's
+    # query cache, so a cached premium tier would keep granting elevated
+    # limits and gated features after the revoke. Re-read every call.
+    "user_features",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
