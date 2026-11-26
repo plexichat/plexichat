@@ -103,6 +103,26 @@ def _live_channel_exists(servers: Any, channel_id: int) -> bool:
     return exists
 
 
+def _is_server_channel_scope(servers: Any, channel_id: int) -> Optional[bool]:
+    """Whether ``channel_id`` names a server channel (membership-agnostic).
+
+    ``None`` means the authoritative source could not answer, so callers keep
+    their existing fallback policy. A producer that omits ``Event.server_id``
+    (``emit_poll_update`` is one) leaves a real server channel indistinguishable
+    from a DM to the re-auth gates: ``is_participant`` answers True for every
+    member of the channel's server regardless of ``channels.view``, so a viewer
+    who lost view access would still pass the DM arm. The memoized,
+    membership-agnostic existence probe disambiguates before that arm runs.
+    """
+    channel_exists = getattr(servers, "channel_exists", None) if servers else None
+    if not callable(channel_exists):
+        return None
+    try:
+        return bool(_live_channel_exists(servers, channel_id))
+    except Exception:
+        return None
+
+
 #: ``SECURITY_ALERT`` actions that actually revoke the principal's sessions.
 #: These events arrive from sibling workers over the trusted Valkey event bus
 #: (never from a gateway client) and must therefore close the receiving
@@ -894,6 +914,19 @@ class GatewayDispatcher:
                 logger.debug(f"Replay channel re-auth failed for user {user_id}: {e}")
                 return False
 
+        # A frame recorded without ``server_id`` but addressing a real server
+        # channel must use the authoritative channel-view gate on RESUME too.
+        # The DM participant check below vouches for every member of the
+        # channel's server, not for ``channels.view``.
+        if _is_server_channel_scope(servers, channel_id) is True:
+            if not callable(get_channel):
+                return False
+            try:
+                return bool(get_channel(channel_id, user_id))
+            except Exception as e:
+                logger.debug(f"Replay channel re-auth failed for user {user_id}: {e}")
+                return False
+
         # No explicit server scope: either a genuine DM conversation, or a
         # scope derived from ``d`` for a producer that omitted Event.server_id
         # (a server channel id can be present in ``d`` without a server id).
@@ -969,6 +1002,25 @@ class GatewayDispatcher:
         )
         if not callable(get_channel) and not callable(is_participant):
             return True
+
+        # A producer that omitted ``Event.server_id`` (POLL_UPDATE, reaction
+        # and read-receipt routes, ...) leaves a real server channel
+        # indistinguishable from a DM here. ``is_participant`` vouches for
+        # every member of the channel's server, NOT for ``channels.view``, so
+        # the DM arm below would grant a viewer who had since lost view access.
+        # Probe membership-agnostically first and use the authoritative
+        # channel-view gate for server channels. Fail open only when the gate
+        # itself is unavailable, matching the surrounding fallback policy.
+        if server_id is None and _is_server_channel_scope(servers, channel_id) is True:
+            if not callable(get_channel):
+                return True
+            try:
+                return bool(get_channel(channel_id, user_id))
+            except Exception as e:
+                logger.debug(
+                    f"Live dispatch server-channel re-auth failed for user {user_id}: {e}"
+                )
+                return True
 
         if server_id is not None and callable(get_channel):
             # A membership-agnostic existence probe distinguishes "no such
