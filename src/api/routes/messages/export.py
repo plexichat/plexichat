@@ -130,6 +130,34 @@ def _require_export_channel_view(servers_mod, cid, user_id) -> None:
     # access is gated by the participation check in the caller.
 
 
+def _require_export_download_access(servers_mod, db, cid: int, user_id: int) -> None:
+    """Re-check *live* channel/membership access when a stored export is downloaded.
+
+    Request-time authorization is a point-in-time membership snapshot. A member
+    kicked from the server, denied ``channels.view`` or removed from the
+    conversation afterwards would otherwise keep downloading the transcript for
+    the rest of its TTL on nothing but record ownership. Re-run the same live
+    gates the request path uses: a directly viewable server channel is a live
+    grant; otherwise require the conversation-id alias to have no private
+    backing channel and require current conversation participation. Anything
+    that cannot be proven denies.
+    """
+    if servers_mod:
+        get_channel = getattr(servers_mod, "get_channel", None)
+        if callable(get_channel):
+            try:
+                channel = get_channel(cid, user_id)
+            except Exception:
+                channel = None
+            if channel is not None:
+                return  # live view grant on the addressed channel
+    _require_export_channel_view(servers_mod, cid, user_id)
+    from src.core.messaging.repositories.participant import ParticipantRepository
+
+    if db is None or not ParticipantRepository(db).exists(cid, user_id):
+        raise _export_not_found()
+
+
 @router.post(
     "/channels/{channel_id}/messages/export",
     response_model=TranscriptExportResponse,
@@ -485,7 +513,7 @@ async def download_transcript_export(
     # value is used as the ownership gate. For a bot that is the owner, so a
     # bot credential could otherwise download the owner's private transcript.
     require_user_token(current_user)
-    require_snowflake(channel_id, "channel_id", "Invalid channel ID")
+    cid = require_snowflake(channel_id, "channel_id", "Invalid channel ID")
     export_id = _validate_export_id(export_id)
     try:
         db = api.get_db()
@@ -501,9 +529,17 @@ async def download_transcript_export(
             )
             file_path = svc.get_export_file_path(export_id, str(current_user.user_id))
             status = svc.get_export_status(export_id)
+            # Re-authorize against CURRENT membership/channel grants. Request
+            # time access is only a snapshot; a revoked member must not keep
+            # downloading the stored transcript for the remainder of its TTL.
+            _require_export_download_access(
+                api.get_servers(), db, cid, current_user.user_id
+            )
         finally:
             if db:
                 db.close()
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Export download failed: {e}", exc_info=True)
         raise HTTPException(
