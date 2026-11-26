@@ -537,6 +537,49 @@ def lock_user(
             "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
             (user_id,),
         )
+
+        # SECURITY: a bot disabled by this bulk owner-disable still backs its
+        # application. disable_bot()/delete_bot() retire every grant and code
+        # minted for that application in the same transition, but this path
+        # writes auth_bots.disabled directly. Without the same cleanup here a
+        # token (or unspent authorization code) issued to ANOTHER user stays
+        # live: OAuth verification checks only the AUTHORIZING user's account
+        # state, never the application's bot or the bot's owner. Retire those
+        # grants/codes inside THIS transaction, before the lock write, so a
+        # failed revoke aborts the disable instead of leaving a locked owner's
+        # application authorizing requests. The revoked = 0 / used = 0 guards
+        # keep the writes bounded and idempotent.
+        if hasattr(db, "fetch_all"):
+            bot_rows = db.fetch_all(
+                "SELECT id FROM auth_bots WHERE owner_id = ?", (user_id,)
+            ) or ()
+            for bot_row in bot_rows:
+                try:
+                    bot_id = int(
+                        bot_row["id"] if isinstance(bot_row, dict) else bot_row[0]
+                    )
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+                app_rows = db.fetch_all(
+                    "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+                ) or ()
+                for app_row in app_rows:
+                    try:
+                        app_id = int(
+                            app_row["id"] if isinstance(app_row, dict) else app_row[0]
+                        )
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+                    db.execute(
+                        "UPDATE app_oauth_tokens SET revoked = 1 "
+                        "WHERE application_id = ? AND revoked = 0",
+                        (app_id,),
+                    )
+                    db.execute(
+                        "UPDATE app_oauth_codes SET used = 1 "
+                        "WHERE application_id = ? AND used = 0",
+                        (app_id,),
+                    )
         # SECURITY (account-disable revocation): password-reset and email-
         # verification links are single-use credentials whose redeemers
         # (reset_password / verify_email) validate ONLY the token row -- they
