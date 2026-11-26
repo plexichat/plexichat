@@ -806,6 +806,12 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # so its creation must leave a DB-reachable audit row like other
         # token lifecycle mutations.
         "migrations.emergency_override",
+        # Platform-wide config toggles (e.g. the global automod enable/
+        # disable switch) persist state via config.set and are recorded
+        # as ``config.update``. They must force a DB audit row and drop
+        # stale request-scoped admin authorization snapshots just like
+        # role/credential mutations do.
+        "config.update",
     }
 )
 
