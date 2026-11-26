@@ -370,6 +370,21 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                     "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
                     (user_id,),
                 )
+                # SECURITY: the admin password-change paths (change_password,
+                # set_password, change_admin_password) reach this sync when the
+                # admin also has a main-app ``auth_users`` row. That row may
+                # still carry an outstanding password-reset link delivered to
+                # the address on file. Without retiring it here, a link captured
+                # before the rotation stays valid and can overwrite the new
+                # hash through the user-facing reset endpoint. Keep the
+                # retirement inside the same transaction as the hash write so a
+                # failed revoke aborts the rotation rather than leaving a live
+                # stale link. Other token types are deliberately untouched.
+                db.execute(
+                    "UPDATE auth_email_tokens SET used = 1 "
+                    "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
+                    (user_id,),
+                )
                 if supports_txn:
                     db.commit()
             except Exception:
