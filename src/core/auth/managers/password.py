@@ -115,21 +115,27 @@ class PasswordMixin(AuthManagerProtocol):
         pwd_val = validate_pwd(new)
         if not pwd_val.valid:
             raise WeakPasswordError(f"Weak: {pwd_val.issues}", pwd_val.issues)
-        # Retire OAuth grants BEFORE the hash write so a failed revoke aborts
-        # the change rather than leaving a stale bearer credential live.
-        self._revoke_oauth_tokens(user_id)
-        # A password change also retires outstanding authorization codes: a
-        # code issued under the old credential could otherwise be redeemed
-        # after the change and mint a fresh grant that escapes the revoke above.
-        self._revoke_oauth_codes(user_id)
-        # The hash write and every session / trusted-device / reset-token
-        # revoke must land together. SQLite runs with isolation_level=None
-        # (each execute() commits immediately), so a failure in a later
-        # revoke would otherwise leave the password rotated while a live
-        # bearer session keeps authenticating. Roll the whole transition
-        # back on any failure.
+        # The OAuth revoke, the hash write, and every session /
+        # trusted-device / reset-token revoke must land in ONE transaction.
+        # SQLite runs with isolation_level=None (each execute() commits
+        # immediately). Leaving the OAuth revokes outside the transaction both
+        # (a) let a later revoke failure roll the password back while the
+        # grants stay dead, and (b) left a window where a grant minted after
+        # the standalone revoke but before the hash-write commit survived the
+        # change. Revoking inside the transaction closes both gaps: a failure
+        # at any statement rolls the whole transition back.
         self._db.begin_transaction()
         try:
+            # Retire OAuth grants BEFORE the hash write so a failed revoke
+            # aborts the change instead of leaving a stale bearer credential
+            # live; the shared transaction makes that revoke atomic with the
+            # credential write.
+            self._revoke_oauth_tokens(user_id)
+            # A password change also retires outstanding authorization codes:
+            # a code issued under the old credential could otherwise be
+            # redeemed after the change and mint a fresh grant that escapes
+            # the revoke above.
+            self._revoke_oauth_codes(user_id)
             self._db.execute(
                 "UPDATE auth_users SET password_hash = ? WHERE id = ?",
                 (self.crypto.hash_password(new), user_id),
