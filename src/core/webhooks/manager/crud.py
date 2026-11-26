@@ -327,17 +327,16 @@ class WebhookCRUDMixin(WebhookManagerTrait):
             "SELECT * FROM webhook_webhooks WHERE server_id = ? ORDER BY created_at"
         )
         params: List[Any] = [server_id]
+        # Validate offset at this boundary even on the internal no-limit path:
+        # an abusive value must be rejected, never silently ignored.
+        bounded_offset = bounded_int(
+            offset, "offset", minimum=0, maximum=_MAX_SERVER_WEBHOOKS_OFFSET
+        )
         if limit is not None:
-            params.append(
-                bounded_int(
-                    limit, "limit", minimum=1, maximum=_MAX_SERVER_WEBHOOKS_PAGE
-                )
+            bounded_limit = bounded_int(
+                limit, "limit", minimum=1, maximum=_MAX_SERVER_WEBHOOKS_PAGE
             )
-            params.append(
-                bounded_int(
-                    offset, "offset", minimum=0, maximum=_MAX_SERVER_WEBHOOKS_OFFSET
-                )
-            )
+            params.extend([bounded_limit, bounded_offset])
             query += " LIMIT ? OFFSET ?"
 
         rows = self._db.fetch_all(query, tuple(params))

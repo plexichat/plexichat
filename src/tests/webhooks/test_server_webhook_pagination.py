@@ -17,12 +17,24 @@ from src.core.webhooks.manager.crud import WebhookCRUDMixin
 class TestRouteBounds:
     def test_query_parameters_declared(self):
         params = inspect.signature(get_server_webhooks).parameters
-        for name in ("limit", "offset"):
-            assert isinstance(params[name].default, QueryParam)
-        assert params["limit"].default.ge == 1
-        assert params["limit"].default.le == MAX_SERVER_WEBHOOKS_PAGE
-        assert params["offset"].default.ge == 0
-        assert params["offset"].default.le == MAX_SERVER_WEBHOOKS_OFFSET
+        for name, default in (("limit", 50), ("offset", 0)):
+            query = params[name].default
+            assert isinstance(query, QueryParam)
+            assert query.default == default
+            kinds = [type(m).__name__ for m in query.metadata]
+            assert "Ge" in kinds and "Le" in kinds
+        limit_meta = params["limit"].default.metadata
+        offset_meta = params["offset"].default.metadata
+        assert next(m.ge for m in limit_meta if type(m).__name__ == "Ge") == 1
+        assert (
+            next(m.le for m in limit_meta if type(m).__name__ == "Le")
+            == MAX_SERVER_WEBHOOKS_PAGE
+        )
+        assert next(m.ge for m in offset_meta if type(m).__name__ == "Ge") == 0
+        assert (
+            next(m.le for m in offset_meta if type(m).__name__ == "Le")
+            == MAX_SERVER_WEBHOOKS_OFFSET
+        )
         assert MAX_SERVER_WEBHOOKS_PAGE == 100
         assert MAX_SERVER_WEBHOOKS_OFFSET >= MAX_SERVER_WEBHOOKS_PAGE
         assert "limit=limit, offset=offset" in inspect.getsource(get_server_webhooks)
@@ -88,4 +100,4 @@ class TestManagerPagination:
         source = inspect.getsource(WebhookCRUDMixin.get_server_webhooks)
         assert "LIMIT ? OFFSET ?" in source
         assert "bounded_int" in source
-        assert "limit is None" in source
+        assert "limit is not None" in source
