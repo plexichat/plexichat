@@ -44,9 +44,9 @@ def _channel_to_response(channel) -> ChannelResponse:
     return ChannelResponse(
         id=SnowflakeID(channel.id),
         server_id=SnowflakeID(channel.server_id),
-        name=channel.name,
+        name=redact_secrets(channel.name),
         channel_type=channel_type or "text",
-        topic=getattr(channel, "topic", None),
+        topic=redact_secrets(getattr(channel, "topic", None)),
         position=getattr(channel, "position", 0),
         category_id=SnowflakeID(channel.category_id)
         if getattr(channel, "category_id", None)
