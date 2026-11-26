@@ -43,6 +43,7 @@ from src.core.security.hardening import (
     HardeningViolation,
     reject_control_characters,
 )
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -85,6 +86,11 @@ def _safe_join_message_error(error: object) -> str:
 #: arbitrary amount of memory before any field was validated.
 MAX_JOIN_BODY = 64 * 1024
 MAX_NOTE_LEN = 512
+# Free-text columns served by the admin-scoped ``GET /Join/list`` read.  These
+# are the same federation fields the admin PlexiJoin reads scrub on read; a
+# historical row can still carry a pasted credential, so redact them here too
+# before they reach an authorized reviewer through this client-facing surface.
+_JOIN_READ_TEXT_FIELDS = ("remote_url", "note")
 MAX_MESSAGE_TYPE_LEN = 128
 MAX_PAYLOAD_BYTES = 32 * 1024
 MAX_PAYLOAD_KEYS = 128
@@ -244,7 +250,7 @@ def _require_manage(request: Request, current_user: TokenInfo) -> int:
 
 def _serialize_join(conn: Dict[str, Any]) -> Dict[str, Any]:
     """Client-contract shape: join.js keys on ``Join_id``."""
-    return {
+    data = {
         # Snowflakes as strings: a JS Number rounds 64-bit ids.
         "Join_id": str(conn["id"]),
         "id": str(conn["id"]),
@@ -257,6 +263,13 @@ def _serialize_join(conn: Dict[str, Any]) -> Dict[str, Any]:
         "note": conn.get("note"),
         "created_at": conn.get("created_at"),
     }
+    # Same read-time guard as the admin PlexiJoin serializers: ``remote_url``
+    # and ``note`` are admin-supplied free text stored verbatim, so a pasted
+    # credential in an older row must not leak through this listing read.
+    for field in _JOIN_READ_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return data
 
 
 def _error(status_code: int, message: str) -> JoinApiError:
