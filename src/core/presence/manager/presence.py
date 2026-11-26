@@ -176,7 +176,9 @@ class PresenceMixin(PresenceManagerBase):
             return []
 
         results_map: Dict[int, Presence] = {}
-        missing_ids = list(user_ids)
+        # Track cache misses in a set: removing every cached uid from
+        # a list made a fully-cached roster O(n**2) in linear scans.
+        missing_ids = set(user_ids)
 
         try:
             from src.core.database.cache import get_bulk_presence
@@ -185,7 +187,7 @@ class PresenceMixin(PresenceManagerBase):
             for uid, data in cached_data.items():
                 try:
                     results_map[uid] = self._dict_to_presence(data)
-                    missing_ids.remove(uid)
+                    missing_ids.discard(uid)
                 except Exception as decode_error:
                     # A corrupt cache entry is re-read from the database below.
                     logger.debug(f"presence cache entry unreadable: {decode_error}")
@@ -199,7 +201,10 @@ class PresenceMixin(PresenceManagerBase):
         # per chunk per backing table keeps the statement size constant even
         # for a roster larger than the 500-id budget; the alternative (one
         # ``get_presence`` call per member) cost several round trips per user.
-        for chunk in _chunk_user_ids(missing_ids):
+        # Rebuild the miss list in the caller's first-seen order before
+        # the bounded IN (...) batches.
+        missing_ordered = [uid for uid in user_ids if uid in missing_ids]
+        for chunk in _chunk_user_ids(missing_ordered):
             placeholders = ",".join("?" * len(chunk))
             presence_rows = self._db.fetch_all(
                 f"SELECT * FROM pres_presence WHERE user_id IN ({placeholders})",
