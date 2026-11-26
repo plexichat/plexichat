@@ -133,7 +133,7 @@
                         <div class="stat-card"><div class="stat-card-header"><span class="stat-card-label">Error Rate</span><svg class="stat-card-icon" style="color:var(--warning);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div><div class="stat-card-value" id="stat-error-rate">0.0%</div><div class="stat-card-change positive" id="stat-error-change">Below 1% threshold</div></div>
                     </div>
 
-                    <div class="grid-2" style="display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(500px,1fr));margin-bottom:24px;">
+                    <div class="grid-2" style="display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%, 500px),1fr));margin-bottom:24px;">
                         <div class="metric-tile"><div class="tile-header"><span class="tile-title">Transactions & DB Intensity</span></div><div class="tile-body"><canvas id="chart-tps"></canvas></div></div>
                         <div class="metric-tile"><div class="tile-header"><span class="tile-title">Response Latency (ms)</span></div><div class="tile-body"><canvas id="chart-latency"></canvas></div></div>
                     </div>
