@@ -181,6 +181,11 @@ _AUTH_STATE_TABLES = (
     "admin_users",
     "app_oauth_tokens",
     "app_applications",
+    # Server membership is authorization state: a peer worker's
+    # kick/ban/leave cannot clear this instance's query cache, so a
+    # cached srv_servers JOIN srv_members grant (e.g. a server icon
+    # media grant in check_file_access) would outlive the removal.
+    "srv_members",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
