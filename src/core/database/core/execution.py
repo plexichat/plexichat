@@ -264,6 +264,14 @@ _AUTH_STATE_TABLES = (
     # keeps handing out the invite (and the membership it grants) after
     # removal. Re-read the authoritative row on every resolution.
     "srv_invites",
+    # Emergency migration override tokens are single-use bearer
+    # credentials: the ``used_at`` flag gates the
+    # can_run_irreversible_migration verdict through
+    # MigrationTracker._peek_emergency_override's cacheable fetch_one. A
+    # peer worker consuming a token cannot evict this instance's cached
+    # unused row, so a burned override keeps reporting as active for the
+    # cache TTL. Re-read the authoritative row on every gate check.
+    "emergency_override_tokens",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
