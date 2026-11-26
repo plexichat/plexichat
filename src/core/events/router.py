@@ -390,6 +390,43 @@ class EventRouter:
         effective_server_id = server_id or event.server_id
         effective_channel_id = channel_id or event.channel_id
 
+        # SCOPE GATE: a channel id is authoritative about whether this is
+        # a server channel. An event naming a DM conversation can carry a
+        # stale/incorrect server id (a producer copied ``guild_id`` from a
+        # deleted/converted channel, or a replayed envelope carried a stale
+        # scope). Widening such an event to every member of the claimed
+        # server bypasses DM-participant resolution entirely and discloses
+        # the private conversation's audience to non-participants. Probe
+        # membership-agnostically first; only a definitive "not a server
+        # channel" downgrades to the DM arm (keeps the surrounding fallback
+        # when the authoritative source cannot answer). The authoritative
+        # per-socket channel-view gate is unchanged. Downgrade only on
+        # positive DM evidence (participants for that channel); an unknown
+        # channel keeps the surrounding fallback policy.
+        if (
+            effective_server_id
+            and effective_channel_id is not None
+            and self._servers
+        ):
+            channel_exists = getattr(self._servers, "channel_exists", None)
+            if callable(channel_exists):
+                try:
+                    if not channel_exists(effective_channel_id):
+                        messaging = self._messaging
+                        get_participants = (
+                            getattr(messaging, "get_participant_ids", None)
+                            if messaging
+                            else None
+                        )
+                        if callable(get_participants):
+                            try:
+                                if get_participants(effective_channel_id):
+                                    effective_server_id = None
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
         if effective_server_id:
             # A server-scoped event may ONLY be widened to the server's
             # members. The old ``if ... and self._servers / elif`` shape
