@@ -32,6 +32,20 @@ _reindex_lock = threading.Lock()
 _cancel_event = threading.Event()
 
 
+# A failed reindex stores ``str(e)`` in the status dict from a broad
+# ``except Exception`` around ``reindex_all``. A search-backend exception can
+# carry a Postgres/Elasticsearch/Meilisearch DSN or URL, SQL fragments or an
+# absolute config path (CWE-209), and ``reindex_status`` returned that field
+# verbatim to the admin client. Keep the detail in the server log; return a
+# stable, non-sensitive value to clients.
+_CLIENT_REINDEX_ERROR = "Reindex failed"
+
+
+def _safe_reindex_error(error: object) -> str | None:
+    """Return a client-safe reindex error value, never raw exception text."""
+    return _CLIENT_REINDEX_ERROR if error else None
+
+
 class ReindexRequest(BaseModel):
     force: bool = False
     # A full rebuild rewrites the whole index and re-decrypts every message;
@@ -249,7 +263,7 @@ async def reindex_status(request: Request):
         "last_count": status["last_count"],
         "last_duration_ms": status.get("last_duration_ms", 0),
         "last_incremental": status.get("last_incremental", True),
-        "last_error": status["last_error"],
+        "last_error": _safe_reindex_error(status["last_error"]),
         "indexed_so_far": status.get("indexed_so_far", 0),
         "cancel_requested": status.get("cancel_requested", False),
     }
