@@ -417,6 +417,20 @@ async def create_upload_session(
         )
 
 
+# A failed chunk write is returned as ``ChunkUploadResult.error`` by the
+# chunked-upload manager (``error=f"Write failed: {e}"``) and was copied
+# verbatim into ``ChunkUploadResponse.error``. That exception text carries an
+# internal filesystem path (and can embed SQL/DSN fragments), readable by any
+# authenticated uploader (CWE-209). Keep the detail in the server log; return
+# a stable, non-sensitive value to clients.
+_CLIENT_CHUNK_UPLOAD_ERROR = "Chunk upload failed"
+
+
+def _safe_chunk_upload_error(error: object) -> str | None:
+    """Return a client-safe chunk error value, never raw exception text."""
+    return _CLIENT_CHUNK_UPLOAD_ERROR if error else None
+
+
 @router.post(
     "/upload/chunk/{session_id}",
     response_model=ChunkUploadResponse,
@@ -476,7 +490,7 @@ async def upload_chunk(
             total_chunks=result.total_chunks,
             progress_percent=result.progress_percent,
             is_complete=result.is_complete,
-            error=result.error,
+            error=_safe_chunk_upload_error(result.error),
         )
     except ValueError as e:
         logger.warning(
