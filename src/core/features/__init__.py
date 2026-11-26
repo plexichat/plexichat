@@ -77,6 +77,11 @@ import utils.logger as logger
 import utils.config as config
 
 from src.core.security.hardening import SNOWFLAKE_MAX, bounded_int
+# Fail closed on a corrupt/zero/units-mismatched grant expiry: the
+# documented 'permanent' sentinel is NULL only. is_expired() denies
+# falsy, malformed and out-of-range values instead of treating them
+# as a never-expiring premium entitlement.
+from src.core.auth.tokens import is_expired
 from src.core.config.snapshot import VersionedConfigSnapshot, file_version
 
 from .models import (
@@ -680,7 +685,9 @@ def get_user_tier(user_id: int) -> str:
     features = get_user_features(user_id)
     if features:
         # Check if expired
-        if features.expires_at and features.expires_at < int(time.time() * 1000):
+        if features.expires_at is not None and is_expired(
+            features.expires_at, int(time.time() * 1000)
+        ):
             return get_default_tier()
         return features.rate_limit_tier
     return get_default_tier()
@@ -720,7 +727,9 @@ def has_feature(user_id: int, feature: str) -> bool:
         return False
 
     # Check expiration
-    if features.expires_at and features.expires_at < int(time.time() * 1000):
+    if features.expires_at is not None and is_expired(
+        features.expires_at, int(time.time() * 1000)
+    ):
         return False
 
     # Only an actual boolean ``True`` grants a flag. Returning the raw
