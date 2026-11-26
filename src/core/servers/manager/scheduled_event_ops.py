@@ -654,7 +654,6 @@ class ScheduledEventManager:
         except Exception:
             raise ScheduledEventError("Invalid RRULE format")
 
-        instances: List[ScheduledEvent] = []
         duration = (event.end_time - event.start_time) if event.end_time else 3600000
 
         # All instances of one fan-out share a single request timestamp:
@@ -662,10 +661,11 @@ class ScheduledEventManager:
         # so re-reading the clock per row only scaled syscall cost.
         now = self._get_timestamp()
 
+        instance_ids: List[int] = []
         for i, dt in enumerate(rule):
             if i == 0:
                 continue
-            if len(instances) >= count:
+            if len(instance_ids) >= count:
                 break
 
             start_ms = int(dt.timestamp() * 1000)
@@ -698,9 +698,32 @@ class ScheduledEventManager:
                     now,
                 ),
             )
-            instance = self.get_event(instance_id, user_id)
-            if instance:
-                instances.append(instance)
+            instance_ids.append(instance_id)
+
+        # Bounded batch read: the old loop called get_event() once per inserted
+        # instance (a SELECT plus a member lookup), so the read count grew
+        # linearly with ``count``.  Every generated row shares the parent's
+        # server/creator and the same requesting user, so the membership gate
+        # is identical for all of them: one SELECT and one membership check
+        # are enough.  Rows are mapped back by id to keep rrule order.
+        instances: List[ScheduledEvent] = []
+        if instance_ids:
+            placeholders = ", ".join("?" for _ in instance_ids)
+            rows = (
+                self._db.fetch_all(
+                    "SELECT * FROM srv_scheduled_events WHERE id IN ("
+                    + placeholders
+                    + ")",
+                    tuple(instance_ids),
+                )
+                or []
+            )
+            by_id = {row["id"]: row for row in rows}
+            if self._server_manager.get_member(event.server_id, user_id) is not None:
+                for instance_id in instance_ids:
+                    row = by_id.get(instance_id)
+                    if row is not None:
+                        instances.append(self._row_to_event(row))
 
         return instances
 
