@@ -59,9 +59,13 @@ _ALLOWED_STATES = frozenset(state.value for state in CapabilityStateFilter)
 # voice-transcription evaluator imports the provider factory and probes the
 # backend. That work is identical for every caller and only changes when the
 # license/config changes (the core already memoizes single-feature lookups for
-# 5s). Cache the fully serialized, scrubbed map for the same short TTL so a
-# burst of launcher polls collapses into one evaluation. A short TTL bounds
-# staleness after a license hot-swap; filters are still applied per request.
+# 5s). Cache the fully evaluated map for the same short TTL so a burst of
+# launcher polls collapses into one evaluation. A short TTL bounds staleness
+# after a license hot-swap; filters are still applied per request.
+#
+# ``details`` are scrubbed to launcher-safe JSON scalars exactly once, in
+# ``bound_capabilities`` while the response is built. Scrubbing them here as
+# well recomputed the same serialized config a second time on every build.
 _CAPABILITIES_PAYLOAD_TTL_SECONDS = 5.0
 _capabilities_payload_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 
@@ -71,9 +75,7 @@ def _build_capabilities_payload() -> Dict[str, Any]:
     capabilities = get_artifact_capabilities()
     result: Dict[str, Any] = {}
     for name, info in capabilities.items():
-        payload = capability_to_dict(info)
-        payload["details"] = scrub_details(payload.get("details"))
-        result[name] = payload
+        result[name] = capability_to_dict(info)
     return result
 
 
