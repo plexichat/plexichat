@@ -2,6 +2,7 @@
 OTP setup management mixin providing begin_otp_setup, disable_otp, and regenerate_backup_codes.
 """
 
+import hashlib
 import json
 import secrets
 import time
@@ -16,7 +17,28 @@ from .helpers import (
     _verify_admin_password,
 )
 from .otp_mixin import _check_admin_otp_budget, _is_canonical_totp_code
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.security.secrets import constant_time_compare
+
+# The OTP-disable request derives the stored ``admin_users.backup_codes_hash``
+# blob twice: the live gate matches the presented code against its digests,
+# then the projection builds the remaining digests for the single-use
+# compare-and-set update. Both need the identical list, so the parse is
+# memoized in the per-request cache. The key is a digest of the blob, never
+# the stored secret material; malformed blobs still raise at the call sites,
+# so verification and fail-closed behaviour are unchanged.
+_BACKUP_CODES_HASH_DECODE_PREFIX = "admin:otp-backup-codes-hash:"
+
+
+def _backup_codes_hashed_for_request(backup_codes_hashed: Any) -> Any:
+    """Deserialize one stored admin backup-code hash blob per request."""
+    if not isinstance(backup_codes_hashed, str):
+        return json.loads(backup_codes_hashed)
+    digest = hashlib.sha256(backup_codes_hashed.encode("utf-8")).hexdigest()
+    return coalesced_cache_get(
+        _BACKUP_CODES_HASH_DECODE_PREFIX + digest,
+        loader=lambda: json.loads(backup_codes_hashed),
+    )
 
 
 class OTPSetupMixin:
@@ -175,7 +197,7 @@ class OTPSetupMixin:
         if not verified:
             if backup_codes_hashed:
                 try:
-                    hashed_list = json.loads(backup_codes_hashed)
+                    hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
                     for i, h in enumerate(hashed_list):
                         h_str = str(h)
                         # Backup-code digests are secret-derived values: route
@@ -209,7 +231,7 @@ class OTPSetupMixin:
 
         if verified_backup_index is not None and backup_codes_hashed:
             try:
-                hashed_list = json.loads(backup_codes_hashed)
+                hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
             except (json.JSONDecodeError, TypeError):
                 hashed_list = []
             if verified_backup_index >= len(hashed_list):
