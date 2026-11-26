@@ -321,7 +321,19 @@ class OnboardingManager:
             from ..permission_utils import can_manage_role, check_permissions_grantable
 
             server = self._server_manager.get_server(server_id, user_id)
-            is_owner = server is not None and server.owner_id == user_id
+            # SECURITY: only a genuine int owner id from the authoritative row
+            # may attest to ownership. A malformed-but-coercible value (e.g.
+            # ``5.0`` for actor 5 or ``True`` for actor 1) compares equal to a
+            # non-owner's id and would make ``is_owner`` True, letting a low-
+            # ranked whitelist author bypass the role rank ceiling (and, on
+            # completion, hand the role to any joining member). ``type()`` (not
+            # ``isinstance``) also rejects bool, which is an int subclass.
+            owner_id = server.owner_id if server is not None else None
+            is_owner = (
+                server is not None
+                and type(owner_id) is int
+                and owner_id == int(user_id)
+            )
             user_roles = self._server_manager._get_member_role_rows(server_id, user_id)
             creator_permissions = self._server_manager.get_permissions(
                 user_id, server_id
