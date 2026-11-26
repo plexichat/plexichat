@@ -35,6 +35,13 @@ from .registration import MAX_EMAIL_LENGTH
 # bytes; the short TTL additionally bounds cross-worker staleness.
 PROFILE_BULK_L1_TTL_SECONDS = 10
 
+# Bound the SQL fallback of the two bulk user-lookup resolvers. A cold listing
+# can fan out well past one page (e.g. read-receipt ids for a busy channel);
+# one unbounded ``IN (...)`` would blow the backend bind-variable cap and turn
+# into an oversized scan. Chunking keeps each statement bounded. The union of
+# chunk results is identical, so callers see byte-identical data.
+_PROFILE_BULK_SQL_CHUNK = 500
+
 # Observability counters for the L1 tier (also used by the query-count
 # regression tests).  Never part of the response contract.
 # ``valkey_gets`` counts shared-cache *keys* requested (to show how much the L1
@@ -548,14 +555,17 @@ class ProfileMixin(AuthManagerProtocol):
                     missing_ids.append(uid)
 
         if missing_ids:
-            placeholders = ",".join("?" for _ in missing_ids)
-            query = f"""
-                SELECT u.id, u.username, u.created_at, u.permissions, u.account_type, f.badges
-                FROM auth_users u
-                LEFT JOIN user_features f ON u.id = f.user_id
-                WHERE u.id IN ({placeholders})
-            """
-            rows = self._db.fetch_all(query, tuple(missing_ids))
+            rows = []
+            for start in range(0, len(missing_ids), _PROFILE_BULK_SQL_CHUNK):
+                chunk = missing_ids[start : start + _PROFILE_BULK_SQL_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                query = f"""
+                    SELECT u.id, u.username, u.created_at, u.permissions, u.account_type, f.badges
+                    FROM auth_users u
+                    LEFT JOIN user_features f ON u.id = f.user_id
+                    WHERE u.id IN ({placeholders})
+                """
+                rows.extend(self._db.fetch_all(query, tuple(chunk)))
 
             for row in rows:
                 user_id = row["id"]
@@ -608,18 +618,21 @@ class ProfileMixin(AuthManagerProtocol):
         if not user_ids:
             return {}
 
-        placeholders = ",".join("?" for _ in user_ids)
-        query = f"""
-            SELECT
-                u.*,
-                f.rate_limit_tier AS tier,
-                f.badges,
-                CASE WHEN u.account_type = 'bot' THEN 1 ELSE 0 END AS is_bot
-            FROM auth_users u
-            LEFT JOIN user_features f ON u.id = f.user_id
-            WHERE u.id IN ({placeholders})
-        """
-        rows = self._db.fetch_all(query, tuple(user_ids))
+        rows = []
+        for start in range(0, len(user_ids), _PROFILE_BULK_SQL_CHUNK):
+            chunk = user_ids[start : start + _PROFILE_BULK_SQL_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            query = f"""
+                SELECT
+                    u.*,
+                    f.rate_limit_tier AS tier,
+                    f.badges,
+                    CASE WHEN u.account_type = 'bot' THEN 1 ELSE 0 END AS is_bot
+                FROM auth_users u
+                LEFT JOIN user_features f ON u.id = f.user_id
+                WHERE u.id IN ({placeholders})
+            """
+            rows.extend(self._db.fetch_all(query, tuple(chunk)))
 
         result = {}
         for row in rows:
