@@ -4,6 +4,7 @@ from typing import List, Optional, Dict, Any
 
 import utils.logger as logger
 from src.utils.encryption import generate_snowflake_id
+from src.core.security.hardening import bounded_int
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import assert_export_ready
 from .export_formats import build_json_envelope_bytes
@@ -14,6 +15,13 @@ from .security import bound_export_data, validate_export_id
 # taken by the sibling admin routes (see src/api/routes/admin/audit.py) and
 # caps direct core callers that bypass the route.
 MAX_ADMIN_PAGE_SIZE = 200
+
+# GET /users/@me/data-export used to SELECT every dsar_requests row the
+# caller had ever created with no LIMIT. The HTTP route supplies capped
+# limit/offset; ``limit=None`` keeps the full list read for internal
+# callers, exactly as before.
+MAX_USER_PAGE_SIZE = 200
+MAX_USER_OFFSET = 1_000_000
 
 
 class DSARManager:
@@ -253,16 +261,39 @@ class DSARManager:
 
         return self._get_request_by_id(request_id)
 
-    def get_user_requests(self, user_id: int) -> List[Dict[str, Any]]:
-        """List all DSAR requests for a user."""
-        requests = self._db.fetch_all(
-            """
-            SELECT * FROM dsar_requests
-            WHERE user_id = ?
-            ORDER BY requested_at DESC
-            """,
-            (user_id,),
+    def get_user_requests(
+        self, user_id: int, *, limit: Optional[int] = None, offset: int = 0
+    ) -> List[Dict[str, Any]]:
+        """List a bounded page of DSAR requests for a user.
+
+        ``limit=None`` preserves the historical unbounded read for
+        internal callers.
+        """
+        # Validate before any DB read. SQLite reads a negative LIMIT as
+        # *unlimited*, so route through bounded_int instead of trusting
+        # raw values. ``None`` keeps the internal unbounded read.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1, maximum=MAX_USER_PAGE_SIZE,
+                default=MAX_USER_PAGE_SIZE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0, maximum=MAX_USER_OFFSET,
+            default=0,
         )
+
+        query = (
+            "SELECT * FROM dsar_requests "
+            "WHERE user_id = ? "
+            "ORDER BY requested_at DESC"
+        )
+        params: tuple = (user_id,)
+        if safe_limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params += (safe_limit, safe_offset)
+        requests = self._db.fetch_all(query, params)
         return [dict(r) for r in requests]
 
     def get_request_status(

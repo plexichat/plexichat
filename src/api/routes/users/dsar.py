@@ -4,7 +4,7 @@ DSAR (Data Subject Access Request) mixin - Data export route handlers.
 
 from src.core.security.hardening import parse_id
 
-from fastapi import HTTPException, Depends, Request
+from fastapi import HTTPException, Depends, Request, Query
 from fastapi.responses import StreamingResponse
 
 import src.api as api
@@ -154,12 +154,18 @@ class DataExportMixin:
 
     async def get_data_export_requests(
         self,
+        # SECURITY: dsar_requests is attacker-growable (one row per
+        # export request) and this /@me route loaded/serialized every
+        # row the caller had ever made on each request. Bound both the
+        # page size and walk depth; internal no-limit callers intact.
+        limit: int = Query(100, ge=1, le=200),
+        offset: int = Query(0, ge=0, le=1_000_000),
         current_user: TokenInfo = Depends(get_current_user),
     ) -> DSARRequestListResponse:
         require_user_token(current_user)
         try:
             user_id = int(current_user.user_id)
-            requests = get_user_requests(user_id)
+            requests = get_user_requests(user_id, limit=limit, offset=offset)
 
             request_responses = []
             for req in requests:

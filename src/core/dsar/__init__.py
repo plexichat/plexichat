@@ -110,17 +110,29 @@ def request_data_export(
     return _get_manager().request_export(user_id, format, categories)
 
 
-def get_user_requests(user_id: int) -> List[Dict[str, Any]]:
+def get_user_requests(
+    user_id: int,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
     """
-    Get all DSAR requests for a user.
+    Get a bounded page of DSAR requests for a user.
+
+    ``limit=None`` keeps the historical unbounded read for internal
+    callers.
 
     Args:
         user_id: The user ID
+        limit: Maximum rows to return; None means all (internal use).
+        offset: Number of rows to skip.
 
     Returns:
         List of DSAR requests
     """
-    return _get_manager().get_user_requests(user_id)
+    return _get_manager().get_user_requests(
+        user_id, limit=limit, offset=offset
+    )
 
 
 def get_request_status(request_id: int, user_id: int) -> Optional[Dict[str, Any]]:
