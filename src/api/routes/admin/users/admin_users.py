@@ -456,44 +456,75 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
                     },
                 )
 
-            user = auth.register(
-                username=user_data.username,
-                email=user_data.email,
-                password=user_data.password,
+            # Creating the credential and attaching its role are ONE admin
+            # transition. SQLite runs with isolation_level=None (each execute()
+            # commits immediately), so the old back-to-back autocommit writes
+            # left a half-created admin when the guarded role INSERT failed --
+            # a DB error, or the CAS guard missing after a concurrent widening
+            # (the HTTPException 409 path). The caller was told creation failed,
+            # yet a live admin credential with a known password hash and
+            # must_setup_otp remained with NO role assignment. Hold both writes
+            # in ONE transaction and roll the whole creation back on failure.
+            # Fall back to legacy autocommit only for DB doubles/drivers
+            # without transaction control.
+            supports_txn = (
+                hasattr(db, "begin_transaction")
+                and hasattr(db, "commit")
+                and hasattr(db, "rollback")
             )
-            password_row = db.fetch_one(
-                "SELECT password_hash FROM auth_users WHERE id = ?", (user.id,)
-            )
-            password_hash = _row_value(password_row, "password_hash", 0)
-            if not password_hash:
-                raise RuntimeError("Created admin has no password hash")
-
-            now_ms = int(time.time() * 1000)
-            db.execute(
-                """INSERT INTO admin_users
-                   (id, username, password_hash, email, created_at, must_setup_otp)
-                   VALUES (?, ?, ?, ?, ?, 1)""",
-                (user.id, user_data.username, password_hash, user_data.email, now_ms),
-            )
-            guard_sql, guard_params = _role_permission_write_guard(
-                role_id, _perm_snapshot.get("permissions")
-            )
-            cursor = db.execute(
-                "INSERT INTO admin_role_assignments "
-                "(admin_id, role_id, assigned_at, assigned_by) "
-                "SELECT ?, ?, ?, ? WHERE 1=1" + guard_sql,
-                (user.id, role_id, now_ms, admin_id, *guard_params),
-            )
-            if _write_missed(cursor):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": {
-                            "code": 409,
-                            "message": "Role changed concurrently, retry",
-                        }
-                    },
+            if supports_txn:
+                db.begin_transaction()
+            try:
+                user = auth.register(
+                    username=user_data.username,
+                    email=user_data.email,
+                    password=user_data.password,
                 )
+                password_row = db.fetch_one(
+                    "SELECT password_hash FROM auth_users WHERE id = ?", (user.id,)
+                )
+                password_hash = _row_value(password_row, "password_hash", 0)
+                if not password_hash:
+                    raise RuntimeError("Created admin has no password hash")
+
+                now_ms = int(time.time() * 1000)
+                db.execute(
+                    """INSERT INTO admin_users
+                       (id, username, password_hash, email, created_at, must_setup_otp)
+                       VALUES (?, ?, ?, ?, ?, 1)""",
+                    (
+                        user.id,
+                        user_data.username,
+                        password_hash,
+                        user_data.email,
+                        now_ms,
+                    ),
+                )
+                guard_sql, guard_params = _role_permission_write_guard(
+                    role_id, _perm_snapshot.get("permissions")
+                )
+                cursor = db.execute(
+                    "INSERT INTO admin_role_assignments "
+                    "(admin_id, role_id, assigned_at, assigned_by) "
+                    "SELECT ?, ?, ?, ? WHERE 1=1" + guard_sql,
+                    (user.id, role_id, now_ms, admin_id, *guard_params),
+                )
+                if _write_missed(cursor):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": {
+                                "code": 409,
+                                "message": "Role changed concurrently, retry",
+                            }
+                        },
+                    )
+                if supports_txn:
+                    db.commit()
+            except Exception:
+                if supports_txn:
+                    db.rollback()
+                raise
             log_admin_action(
                 db,
                 admin_id,
