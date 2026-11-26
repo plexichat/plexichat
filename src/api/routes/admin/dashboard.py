@@ -3,7 +3,6 @@ Admin dashboard and system metrics routes.
 """
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,6 +18,7 @@ from .utils import (
     check_host_restriction,
     require_admin_permission,
 )
+from ._audit import log_admin_mutation
 from . import _summary_cache
 from ._summary_cache import get_or_compute
 from src.core.security.hardening.text import strip_control_characters
@@ -322,38 +322,21 @@ async def patch_cross_worker_tuning(request: Request, body: _TuningPatch):
         logger.warning(f"Cross-worker tuning update error: {e}")
         raise HTTPException(status_code=500, detail="Failed to update tuning")
 
-    # Audit log — best-effort, must not affect the response.
-    try:
-        import src.api as _api
-
-        db = _api.get_db()
-        if db is not None:
-            ip = request.client.host if request.client else "unknown"
-            from src.core.admin.logging import AdminLogEntry, get_admin_logger
-
-            # Resolve admin username for the audit trail.
-            username = None
-            row = db.fetch_one(
-                "SELECT username FROM admin_users WHERE id = ?", (admin_id,)
-            )
-            if row:
-                username = row.get("username") if isinstance(row, dict) else row[0]
-
-            changes = {
-                k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates
-            }
-            entry = AdminLogEntry(
-                admin_id=admin_id,
-                action="cross_worker_tuning_update",
-                target_type="system",
-                details=json.dumps(changes),
-                ip_address=ip,
-                user_agent=request.headers.get("user-agent"),
-                metadata={"admin_username": username} if username else None,
-            )
-            get_admin_logger().log_action(db, entry)
-    except Exception:
-        logger.debug("Cross-worker tuning audit log write failed (non-fatal)")
+    # Audit log. This is a privileged config mutation: route it through the
+    # shared sink so the row is forced to the DB even when an operator disabled
+    # DB audit logging, and stale request-scoped admin authorization snapshots
+    # are dropped just like for role/credential mutations.
+    changes = {
+        k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates
+    }
+    log_admin_mutation(
+        request,
+        admin_id,
+        "cross_worker_tuning_update",
+        "system",
+        None,
+        changes,
+    )
 
     return result
 

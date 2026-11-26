@@ -812,6 +812,13 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # stale request-scoped admin authorization snapshots just like
         # role/credential mutations do.
         "config.update",
+        # Runtime cross-worker tuning (poll/backoff/timeout constants) is a
+        # privileged config mutation that persists platform-wide via
+        # ``update_poll_tuning`` and is recorded as
+        # ``cross_worker_tuning_update``. It must force a DB audit row and drop
+        # stale request-scoped admin authorization snapshots just like the
+        # other config mutations do.
+        "cross_worker_tuning_update",
     }
 )
 
