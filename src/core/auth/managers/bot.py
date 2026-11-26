@@ -193,14 +193,64 @@ class BotMixin(AuthManagerProtocol):
             )
             raise PermissionDeniedError("Bot not found or not owned by you")
         token, token_hash = create_bot_token(bot_id)
-        cursor = self._db.execute(
-            "UPDATE auth_bots SET token_hash = ? WHERE id = ? AND owner_id = ?",
-            (token_hash, bot_id, owner_id),
+        # SECURITY: a bot token is rotated precisely because the old one may
+        # be compromised. The OAuth grants and unspent authorization codes
+        # minted for the application this bot backs are paired credentials:
+        # verify_access_token()/refresh_token() validate only the token row,
+        # never the bot's token_hash. Leaving those rows live lets a holder of
+        # a pre-rotation grant -- or a pre-rotation code that mints a BRAND NEW
+        # grant -- keep acting as the authorizing user after the rotated bot
+        # token dies. Mirror disable_bot/delete_bot: retire both credential
+        # types in the SAME transaction as the hash write, so a failure rolls
+        # the whole rotation back instead of leaving a rotated token with live
+        # derived grants.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        if cursor.rowcount == 0:
-            raise PermissionDeniedError("Bot not found or not owned by you")
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE auth_bots SET token_hash = ? WHERE id = ? AND owner_id = ?",
+                (token_hash, bot_id, owner_id),
+            )
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise PermissionDeniedError("Bot not found or not owned by you")
+            app_rows = self._db.fetch_all(
+                "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+            )
+            app_ids = []
+            for row in app_rows or []:
+                try:
+                    app_ids.append(int(row["id"] if isinstance(row, dict) else row[0]))
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+            for app_id in app_ids:
+                self._db.execute(
+                    "UPDATE app_oauth_tokens SET revoked = 1 "
+                    "WHERE application_id = ? AND revoked = 0",
+                    (app_id,),
+                )
+                self._db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE application_id = ? AND used = 0",
+                    (app_id,),
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "bot token rotation rollback failed for bot %s: %s", bot_id, rb_exc
+                    )
+            raise
         # The rotated-away token stays usable while its old ``TokenInfo``
-        # lingers in the verify cache. Drop it AFTER the write so a concurrent
+        # lingers in the verify cache. Drop it AFTER the commit so a concurrent
         # verification cannot re-cache the pre-rotation bot row.
         invalidate_pattern("token_verify:*")
         self._log_audit(AuditEventType.BOT_TOKEN_REGENERATED, owner_id, True)
