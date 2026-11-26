@@ -65,6 +65,20 @@ class JoinApiError(Exception):
         self.message = message
 
 
+# ``PlexiJoinManager._post_signed`` returns ``{"success": False, "error":
+# str(e)}`` from a broad ``except Exception`` around an outbound httpx call.
+# That exception text can carry a peer URL with embedded credentials (a DSN),
+# a local CA-bundle path, or SQL/DSN fragments (CWE-209). The client contract
+# exposes the message verbatim as ``body.error.message``, so keep the detail
+# in the server log only and return a stable, non-sensitive value.
+_CLIENT_JOIN_MESSAGE_ERROR = "Federated message could not be delivered"
+
+
+def _safe_join_message_error(error: object) -> str:
+    """Return a client-safe federated-message error, never raw exception text."""
+    return _CLIENT_JOIN_MESSAGE_ERROR if error else "Failed to send federated message"
+
+
 # --- Join payload boundaries ----------------------------------------------
 #: A signed join request carries little more than a URL and a note. Reading a
 #: whole JSON body unchecked let a hostile admin-session client allocate an
@@ -458,7 +472,7 @@ async def send_join_message(
             error = result.get("error", "")
             if "not found" in error.lower():
                 raise _error(404, "Join not found")
-            raise _error(400, error or "Failed to send federated message")
+            raise _error(400, _safe_join_message_error(error))
         return {"success": True}
     except JoinApiError:
         raise
