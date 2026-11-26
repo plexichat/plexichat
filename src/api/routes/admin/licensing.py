@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
@@ -59,6 +60,21 @@ _CLIENT_LICENSE_VALIDATE_ERROR = "License validation failed"
 def _safe_license_validate_error(error: object) -> str | None:
     """Return a client-safe license-validate error, never raw exception text."""
     return _CLIENT_LICENSE_VALIDATE_ERROR if error else None
+
+
+# ``get_validation_result()`` exposes the cached LicenseValidationResult whose
+# ``error_message`` is built from ``str(e)`` when signature verification raises
+# (see the licensing core ``validate()`` / ``_verify_signature()``). The status
+# route returns that object in the ``validation`` field of a 200 body that the
+# HTTP error middleware never scrubs; the text can carry SQL fragments, a DSN
+# or an absolute config path (CWE-209). Keep the diagnostic in the server-side
+# verdict and return a stable value to the admin client.
+_CLIENT_LICENSE_STATUS_ERROR = "License validation failed"
+
+
+def _safe_license_status_error(error: object) -> str | None:
+    """Return a client-safe license-status error, never raw exception text."""
+    return _CLIENT_LICENSE_STATUS_ERROR if error else None
 
 
 # GET /admin/license/features rebuilds the whole license feature matrix on every
@@ -324,6 +340,15 @@ async def get_license_status(request: Request):
             days_remaining = _days_remaining(expiry_ts)
 
         validation_result = licensing_module.get_validation_result()
+        if validation_result is not None and getattr(
+            validation_result, "error_message", None
+        ):
+            validation_result = replace(
+                validation_result,
+                error_message=_safe_license_status_error(
+                    validation_result.error_message
+                ),
+            )
 
         provisional = licensing_module.is_provisional()
         tier = "provisional" if provisional else ("free" if free_tier else "enterprise")
