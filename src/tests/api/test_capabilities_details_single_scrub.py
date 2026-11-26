@@ -20,7 +20,7 @@ def _info():
             feature="editor",
             state=CapabilityState.AVAILABLE,
             message="ok",
-            details={"reason": "fine", "provider": "do-not-leak"},
+            details={"ttl_days": 30, "provider": "do-not-leak"},
         )
     }
 
@@ -50,7 +50,7 @@ def test_details_serialized_exactly_once_per_response(monkeypatch):
     # one scrub total (pre-fix this was two scrubs for one capability).
     assert built_calls == 0
     assert len(calls) == 1
-    assert response["editor"]["details"] == {"reason": "fine"}
+    assert response["editor"]["details"] == {"ttl_days": 30}
 
 
 def test_warm_response_also_serializes_once(monkeypatch):
