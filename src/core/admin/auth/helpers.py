@@ -439,6 +439,34 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
             except Exception as cache_error:
                 # The DB transition already committed; the cache TTL is the floor.
                 logger.debug(f"admin user cache invalidate failed: {cache_error}")
+            # SECURITY: this rotation revokes every auth session of the
+            # linked main-app account (and its OAuth grants/codes/email
+            # tokens) inside the transaction above. The gateway
+            # authenticates only at IDENTIFY/RESUME, so an already-open
+            # socket on THIS worker -- and on every sibling worker -- stays
+            # authenticated and usable after the rotation unless it is
+            # closed server-side. Publish a cross-worker revocation so
+            # sibling workers close their local sockets, and close this
+            # worker's sockets directly. Both are best-effort: the hash
+            # write and session revoke have already committed.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id,
+                    "password_change",
+                    detail={"revoke": True, "reason": "admin_password_change"},
+                )
+            except Exception as exc:
+                logger.debug(f"admin password-change revocation alert failed: {exc}")
+            try:
+                from src.core.auth.gateway_revocation import (
+                    close_user_gateway_connections,
+                )
+
+                close_user_gateway_connections(user_id, "Password changed")
+            except Exception as exc:
+                logger.debug(f"admin password-change socket close failed: {exc}")
         else:
             logger.warning(
                 "No auth_users row for admin '%s' — password not synced", username
