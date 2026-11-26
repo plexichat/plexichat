@@ -180,6 +180,13 @@ _AUTH_STATE_TABLES = (
     "auth_external_accounts",
     "admin_users",
     "app_oauth_tokens",
+    # OAuth2 authorization codes are single-use bearer credentials: the
+    # ``used`` flag gates exchange in OAuth2Flow.exchange_code, which reads
+    # the code row with a cacheable fetch_one. A peer worker consuming a
+    # code (used=1) cannot evict this instance's cached used=0 row, so a
+    # burned authorization code stays redeemable for the cache TTL. Re-read
+    # the authoritative row on every exchange.
+    "app_oauth_codes",
     "app_applications",
     # Stash share grants are authorization state: a peer worker's revoke
     # cannot clear this instance's query cache, so a cached
