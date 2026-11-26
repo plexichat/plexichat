@@ -47,6 +47,20 @@ def _safe_license_apply_error(error: object) -> str | None:
     return _CLIENT_LICENSE_APPLY_ERROR if error else None
 
 
+# ``validate_license_payload`` returns ``{"error": str(e)}`` from a broad
+# ``except Exception``. The validate route copies the whole result into the
+# ``details`` field of a 200 body, which the HTTP error middleware never
+# scrubs; the exception text can carry SQL fragments, a DSN or an absolute
+# config path (CWE-209). Keep the diagnostic in the server log; return a
+# stable, non-sensitive value to the admin client.
+_CLIENT_LICENSE_VALIDATE_ERROR = "License validation failed"
+
+
+def _safe_license_validate_error(error: object) -> str | None:
+    """Return a client-safe license-validate error, never raw exception text."""
+    return _CLIENT_LICENSE_VALIDATE_ERROR if error else None
+
+
 # GET /admin/license/features rebuilds the whole license feature matrix on every
 # admin-panel poll: a fixed catalogue of features, three licensing accessors each
 # (~48 calls for the 16 entries below). Every accessor re-enters the license
@@ -390,6 +404,11 @@ async def validate_license_key(request: Request, body: LicenseKey):
 
         result = licensing_module.validate_license_payload(decoded)
 
+        # The licensing core returns ``{"error": str(e)}`` on a broad failure;
+        # sanitize it before echoing the result into the 200 client body.
+        if isinstance(result, dict) and "error" in result:
+            result = dict(result)
+            result["error"] = _safe_license_validate_error(result["error"])
         return {"valid": result.get("valid", False), "details": result}
     except HTTPException:
         raise
