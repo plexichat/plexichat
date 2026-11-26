@@ -160,6 +160,13 @@ def batch_poll_results(messages, viewer_user_id, polls_mod=None) -> Dict[int, An
                 metadata = json.loads(metadata)
             except (TypeError, ValueError):
                 continue
+            # ``_message_to_response`` derives this same metadata projection
+            # again while building the client response. Cache the one parsed
+            # dict back on the row so each stored JSON blob is deserialized
+            # once per request (batch build + projection), not twice. The
+            # value is a faithful projection of the stored JSON, so response
+            # bytes and poll/authz decisions are unchanged.
+            _set_attr(msg, "metadata", metadata)
         if not isinstance(metadata, dict):
             continue
         raw_id = metadata.get("poll_id")
