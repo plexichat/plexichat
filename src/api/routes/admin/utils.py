@@ -629,7 +629,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # 'consumed' so a second gated execution (even by another admin holding
     # the scope) cannot reuse it. The conditional UPDATE + rowcount check
     # makes the claim race-free against concurrent executions. Re-stating the
-    # expiry, target and requester predicates on the authoritative write (they
+    # action, expiry, target and requester predicates on the authoritative write (they
     # were already on the SELECT) means a row that changed between the two
     # cannot authorize an operation it was never granted for.
     # SECURITY: a DB failure while consuming the approval must surface the
@@ -652,6 +652,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
         WHERE id = ? AND status = 'approved' AND expires_at > ?
           AND (? IS NULL OR target_id = ?)
           AND (? IS NULL OR requested_by = ?)
+          AND action_type = ?
         """,
             (
                 consume_now_ms,
@@ -661,6 +662,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
                 target_id,
                 acting_admin_id,
                 acting_admin_id,
+                action_type,
             ),
         )
     except Exception as e:
