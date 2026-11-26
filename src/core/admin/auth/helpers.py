@@ -379,10 +379,13 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                 # hash through the user-facing reset endpoint. Keep the
                 # retirement inside the same transaction as the hash write so a
                 # failed revoke aborts the rotation rather than leaving a live
-                # stale link. Other token types are deliberately untouched.
+                # stale link. The same is true of an outstanding email-verification
+                # link for that auth account: after the rotation it could still be
+                # redeemed to flip ``email_verified``. Retire both single-use token
+                # types inside the same transaction; no other token types are touched.
                 db.execute(
                     "UPDATE auth_email_tokens SET used = 1 "
-                    "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
+                    "WHERE user_id = ? AND token_type IN ('reset_password', 'verify_email') AND used = 0",
                     (user_id,),
                 )
                 if supports_txn:
