@@ -29,6 +29,7 @@ from src.api.schemas.artifacts import (
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam
 from src.core.artifacts.repository import row_to_artifact
+from src.core.telemetry.scrubbing import redact_secrets
 
 
 ALLOWED_FEATURES = {"plexiscribe", "plexiscript", "plexiboard", "whiteboard", "voice"}
@@ -377,6 +378,11 @@ async def admin_get_feature_settings(
         raise HTTPException(status_code=400, detail=f"Unknown feature: {feature}")
     manager = _get_manager()
     settings = manager.get_feature_settings(server_id, feature)
+    # Feature settings are admin-supplied free text stored verbatim in
+    # server_artifact_feature_settings. Write-time scrubbing cannot clean rows
+    # written before it landed, so scrub the values on read to keep a pasted
+    # credential from reaching another admin holding this scope.
+    settings = redact_secrets(settings)
     # Snowflake as a decimal string (project convention), even though it echoed
     # an int-typed path parameter.
     return {"server_id": str(server_id), "feature": feature, "settings": settings}
