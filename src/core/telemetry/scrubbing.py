@@ -106,6 +106,10 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 # intact for the committed-tree pins. Each branch is ``\\?`` (one optional
 # literal backslash) followed by the same bounded single-separator class, so
 # the scan remains linear-time with no nested quantifier.
+# A standalone ``key`` (and ``public_key`` / ``access_key`` / ``license_key``,
+# whose stem is consumed by the optional qualifier) names a credential too. The
+# dict-key path already treats ``key`` as sensitive (b77e61fc4) but the inline
+# value path had no ``key`` branch, so free-text ``key=SECRET`` log lines leaked.
 _INLINE_SECRET_RE = re.compile(
     r"\b((?:[A-Za-z][A-Za-z0-9]*[_-])?"
     r"(password(?:[._-]?hash)?|password\\?[._-]?hash|passwd|pwd|"
@@ -119,7 +123,7 @@ _INLINE_SECRET_RE = re.compile(
     r"auth[._-]?token|auth\\?[._-]?token|"
     r"id[._-]?token|id\\?[._-]?token|"
     r"encryption[._-]?key|encryption\\?[._-]?key|"
-    r"signing[._-]?key|signing\\?[._-]?key)\b[\]]*)"
+    r"signing[._-]?key|signing\\?[._-]?key|key)\b[\]]*)"
     r"[\"']?\s*(?:(?:(?:->|[:=])|;)|\|)\s*(?!\[REDACTED\])"
     r"(\"[^\"]*\"|'[^']*'|[^\s,;}&)\]]+)",
     re.IGNORECASE,
