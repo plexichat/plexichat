@@ -60,6 +60,49 @@ class PasswordMixin:
     _db: Any
 
     """Password policy and change management."""
+    def _rotate_admin_password_and_revoke_sessions(
+        self, admin_id: int, new_hash: str, now: int
+    ) -> None:
+        """Write a new password hash and evict every admin session atomically.
+
+        SECURITY: the hash write and the ``admin_sessions`` eviction are ONE
+        credential transition. Admin bearer tokens are verified by token hash
+        and expiry only -- there is no password-version check -- so a stolen
+        token survives a rotation unless its row is deleted. SQLite runs with
+        isolation_level=None (each execute() commits immediately), so the old
+        back-to-back writes left a window where the new hash was live while a
+        pre-rotation admin token still authenticated. Hold both writes in one
+        transaction so a failure in either rolls the whole rotation back; fall
+        back to autocommit only for DB doubles/drivers without transaction
+        control.
+        """
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
+                (new_hash, now, admin_id),
+            )
+            self._db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Admin password rotation rollback failed for admin %s: %s",
+                        admin_id,
+                        rb_exc,
+                    )
+            raise
+
 
     def check_password_change_required(self, admin_id: int) -> bool:
         """Check if admin is required to change password."""
@@ -177,16 +220,9 @@ class PasswordMixin:
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
 
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
-        )
-        # Password rotation invalidates every existing admin session, so a
-        # stolen session cannot survive credential replacement.
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ?",
-            (admin_id,),
-        )
+        # Password rotation invalidates every existing admin session; the
+        # hash write and the session eviction commit together (see helper).
+        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
 
         username = _row["username"] if _row and isinstance(_row, dict) else "admin"
         if username:
@@ -216,11 +252,7 @@ class PasswordMixin:
 
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
-        )
-        self._db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
+        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
 
         username = row.get("username") if isinstance(row, dict) else row[0]
         if username:
@@ -256,14 +288,7 @@ class PasswordMixin:
 
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
-        )
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ?",
-            (admin_id,),
-        )
+        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
 
         admin_row = self._db.fetch_one(
             "SELECT username FROM admin_users WHERE id = ?", (admin_id,)
