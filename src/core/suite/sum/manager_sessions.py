@@ -17,6 +17,7 @@ from .schema import (
 from . import _shared as _shared_state
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
+    SUM_SESSION_LOCKS_MAX_ENTRIES,
     SUM_SESSION_MAX_ENTRIES,
     SumConflictError,
     SumNotFoundError,
@@ -28,6 +29,32 @@ from ._shared import (
     _WORKBOOK_SESSION_LOCKS,
     _WORKBOOK_SESSIONS,
 )
+
+
+def _prune_session_locks_locked(keep_wid: int) -> None:
+    """Reclaim idle per-workbook mutexes past the cap.
+
+    Caller holds ``_SESSION_GUARD``. Only locks with no live session and no
+    active holder are evicted, so an in-flight session creator never loses
+    the mutex that serializes it. Live sessions are already capped by
+    ``SUM_SESSION_MAX_ENTRIES``, so this bounds the registry by the cap plus
+    concurrent use rather than by the number of workbooks ever touched.
+    """
+    while len(_WORKBOOK_SESSION_LOCKS) > SUM_SESSION_LOCKS_MAX_ENTRIES:
+        for wid in list(_WORKBOOK_SESSION_LOCKS):
+            if wid == keep_wid or wid in _WORKBOOK_SESSIONS:
+                continue
+            lock = _WORKBOOK_SESSION_LOCKS[wid]
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                _WORKBOOK_SESSION_LOCKS.pop(wid, None)
+            finally:
+                lock.release()
+            break
+        else:
+            # Every retained lock is live; that is bounded by concurrency.
+            return
 
 
 class SumManagerSessions(SumManagerProtocol):
@@ -121,9 +148,9 @@ class SumManagerSessions(SumManagerProtocol):
         definition not the least-recently-used candidate).
         """
         with _SESSION_GUARD:
-            lock = _WORKBOOK_SESSION_LOCKS.setdefault(
-                int(workbook_id), threading.RLock()
-            )
+            wid = int(workbook_id)
+            lock = _WORKBOOK_SESSION_LOCKS.setdefault(wid, threading.RLock())
+            _prune_session_locks_locked(wid)
         session = _WORKBOOK_SESSIONS.get(int(workbook_id))
         if session is not None:
             session.last_access_ms = int(time.time() * 1000)

@@ -151,6 +151,12 @@ _PRESENCE_LOCK = threading.RLock()
 # instances and is shared across the process's workers.
 
 SUM_SESSION_MAX_ENTRIES = 32  # live in-memory workbook copies per process
+# The per-workbook mutex registry is process-global and keyed by workbook id.
+# Only live sessions were capped: touching many distinct workbooks left one
+# idle RLock per workbook forever. Bound the idle half too; a lock with a
+# live session (or an active holder) is never evicted, so serialization and
+# eviction safety are unchanged.
+SUM_SESSION_LOCKS_MAX_ENTRIES = 128  # idle per-workbook mutexes retained
 SUM_FLUSH_MAX_OPS = 25  # unflushed ops before a forced flush
 SUM_FLUSH_MAX_MS = 2000  # age of the oldest unflushed op before flush
 

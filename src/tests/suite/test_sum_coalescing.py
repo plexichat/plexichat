@@ -483,3 +483,23 @@ def test_multi_worker_flush_cas_prevents_clobbering(
     viewport = fresh.read_viewport(owner.id, workbook_id, int(sheet_id), 0, 30, 0, 2)
     values = {int(c["row"]): c["value"] for c in viewport["cells"] if c["column"] == 0}
     assert values == {i: i for i in range(sum_manager_module.SUM_FLUSH_MAX_OPS)}
+
+
+@pytest.mark.unit
+def test_idle_session_lock_registry_is_bounded(db, two_users, server_manager, tmp_path):
+    """Per-workbook mutexes for touched-but-idle workbooks are reclaimed.
+
+    ``_session_lock`` runs on every workbook access and used to insert one
+    permanent RLock per distinct workbook id; unlike live sessions (capped at
+    ``SUM_SESSION_MAX_ENTRIES``) nothing ever reclaimed those mutexes.
+    """
+    create_sum_tables(db)
+    manager = SumManager(db, servers_module=server_manager, storage_dir=str(tmp_path))
+    cap = getattr(sum_shared_module, "SUM_SESSION_LOCKS_MAX_ENTRIES", 128)
+
+    # No live sessions are created here: every lock would otherwise stay for
+    # the whole process lifetime as the manager touches more workbooks.
+    for wid in range(1, cap + 25):
+        manager._session_lock(wid)
+
+    assert len(sum_shared_module._WORKBOOK_SESSION_LOCKS) <= cap
