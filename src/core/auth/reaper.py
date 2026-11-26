@@ -567,6 +567,31 @@ class AccountReaper:
         """
         logger.info(f"Reaper: Purging user {user_id} ({username})")
 
+        # AUDIT-FIRST: mirror ``force_purge_account`` -- an irreversible
+        # erasure must never proceed without a tamper-evident deletion-audit
+        # record. ``DeletionLog.log_event`` reports a failed append (missing
+        # chain key or write error) by returning ``None``. The final PURGED
+        # event below is written only AFTER every erasure side effect, so
+        # checking that result alone cannot prevent an unaudited purge.
+        # Write and verify a preflight audit row BEFORE touching any data so
+        # both the scheduled-harvest path and direct purge callers fail closed
+        # when the deletion-audit backing store is unavailable.
+        audit_checksum = self._log.log_event(
+            user_id,
+            "PURGE_STARTED",
+            f"user:{user_id}",
+            {"username": username},
+        )
+        if not audit_checksum:
+            logger.error(
+                "AUDIT-MISMATCH: reaper could not write the deletion audit "
+                "row for user %s; refusing erasure",
+                user_id,
+            )
+            raise RuntimeError(
+                "Deletion audit log unavailable; purge refused"
+            )
+
         try:
             # 1. Anonymize Messages (author_id has NOT NULL constraint, keep it)
             if self._config.get("anonymize_content", True):
