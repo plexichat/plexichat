@@ -2,6 +2,7 @@ from typing import Optional, List, Dict, Set
 import json
 import utils.logger as logger
 from src.core.base import SnowflakeID
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.servers.permission_utils import (
     calculate_base_permissions,
     apply_channel_overrides,
@@ -17,6 +18,24 @@ from .protocol import ReactionProtocol
 # bind-variable cap. One chunk costs a fixed number of set-based queries no
 # matter how many members the server has.
 _BULK_READ_AUDIENCE_CHUNK = 500
+
+
+# Reaction reads derive this same stored value twice: the live access gate
+# (can_access_message -> _is_participant) decodes
+# ``msg_conversations.metadata`` to resolve the backing server, then the
+# response build (get_reactions -> _is_participant) decodes the identical
+# blob again. Both are read-only for the life of a request, so the parse is
+# memoized in the per-request cache. The participant and server-member
+# probes still run on every call, so authorization is unchanged.
+_REACTION_CONV_METADATA_KEY = "reaction:conversation-metadata:"
+
+
+def _conversation_metadata_for_request(conversation_id, raw_metadata):
+    """Deserialize a stored ``msg_conversations.metadata`` blob once/request."""
+    if not isinstance(raw_metadata, str):
+        return raw_metadata
+    key = f"{_REACTION_CONV_METADATA_KEY}{conversation_id}"
+    return coalesced_cache_get(key, loader=lambda: json.loads(raw_metadata))
 
 
 def _is_int(value) -> bool:
@@ -428,10 +447,8 @@ class ReactionPermissionsMixin(ReactionProtocol):
             )
             if metadata_str:
                 try:
-                    metadata = (
-                        json.loads(metadata_str)
-                        if isinstance(metadata_str, str)
-                        else metadata_str
+                    metadata = _conversation_metadata_for_request(
+                        conversation_id, metadata_str
                     )
                     server_id = (
                         metadata.get("server_id")
