@@ -625,6 +625,19 @@ class OAuth2Flow:
         if not verify_token_hash(parsed["secret"], token_record["refresh_token_hash"]):
             raise InvalidGrantError("Invalid refresh token")
 
+        # A refresh token is a long-lived bearer credential that mints BRAND
+        # NEW grants, so it needs the same owner-state gate as authorization
+        # code exchange. The admin status-toggle disable writes
+        # ``account_locked = 1`` straight into ``auth_users`` without revoking
+        # ``app_oauth_tokens`` rows; without this check a grant minted before
+        # the disable can be refreshed into a fresh grant for the disabled /
+        # being-deleted account on any worker. Re-read the authoritative owner
+        # row and fail closed on a missing/malformed state (no cross-worker
+        # cache is involved here). Checked BEFORE the consume so a rejected
+        # refresh does not burn a credential the owner may legitimately reuse
+        # after a re-enable.
+        _require_code_owner_active(self._db, token_record["user_id"])
+
         # SECURITY: consume the refresh token atomically. The ``revoked``
         # check above is only a fast-fail — two concurrent refreshes can both
         # read ``revoked = 0`` before either writes. The conditional UPDATE
