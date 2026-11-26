@@ -720,18 +720,44 @@ class TwoFactorMixin(AuthManagerProtocol):
         # under the second factor cannot be redeemed afterwards to mint a
         # fresh grant that escapes the disable. Fail closed: a failed
         # revoke aborts the disable rather than leaving a live code behind.
-        self._revoke_oauth_codes(user_id)
-        # An already-issued OAuth grant and a remembered device are bearer
-        # credentials too: neither re-reads 2FA state. Retire them with the
-        # codes so a grant minted under the second factor cannot keep acting
-        # as the user after the disable, and a device trusted under 2FA cannot
-        # retain its bypass. Fail closed: both run before totp_enabled flips.
-        self._revoke_oauth_tokens(user_id)
-        self._invalidate_trusted_devices(user_id)
-        self._db.execute(
-            "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
-            (user_id,),
+        # The code/grant revokes, trusted-device invalidation and the
+        # secret-state write are ONE credential mutation. SQLite runs with
+        # isolation_level=None (each execute() commits immediately), so two
+        # separate autocommit writes left a window where the TOTP secret/hash
+        # was cleared while a grant minted under the second factor still
+        # authenticated (or a crash left a half-transition). Hold all of them
+        # in one transaction so a failure in any rolls back the whole
+        # transition. Fall back to legacy autocommit only for DB doubles /
+        # drivers that do not expose transaction control. Session revocation
+        # below stays best-effort by design (it warns and succeeds on failure).
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._revoke_oauth_codes(user_id)
+            self._revoke_oauth_tokens(user_id)
+            self._invalidate_trusted_devices(user_id)
+            self._db.execute(
+                "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
+                (user_id,),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "2FA disable rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
         invalidate_pattern("user_data:*")
         # F8: emit audit log entry for 2FA disable; policy: revoke other
         # sessions or at least re-challenge. We emit audit and revoke all
