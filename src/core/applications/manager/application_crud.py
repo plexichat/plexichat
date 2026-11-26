@@ -505,8 +505,12 @@ class AppCRUDMixin(ApplicationManagerProtocol):
         # one may be compromised. Every OAuth token in app_oauth_tokens was
         # minted on the strength of that secret, so leaving those rows live
         # would let a party holding a stolen secret and a stolen bearer token
-        # keep acting as the application's users after rotation. The hash write
-        # and the token revocation are ONE credential mutation and must commit
+        # keep acting as the application's users after rotation. An unspent
+        # authorization code is the paired credential that mints a BRAND NEW
+        # grant, so leaving those rows live lets a pre-rotation code be redeemed
+        # with the newly installed secret and escape the revocation. The hash
+        # write, code consume and token revocation are ONE credential mutation
+        # and must commit
         # atomically: SQLite commits every execute() immediately, so two
         # separate autocommit writes left a window where the new secret was live
         # while tokens minted under the old one still authenticated (or a crash
@@ -524,6 +528,21 @@ class AppCRUDMixin(ApplicationManagerProtocol):
             self._db.execute(
                 "UPDATE app_oauth_tokens SET revoked = 1 "
                 "WHERE application_id = ? AND revoked = 0",
+                (application_id,),
+            )
+            # SECURITY: revoking the grants is not enough. An authorization
+            # code issued under the old secret is a paired bearer credential
+            # that mints a BRAND NEW grant when exchanged. Leaving those rows
+            # live lets a pre-rotation code be redeemed with the newly
+            # installed secret, reconstituting a grant the rotation had just
+            # revoked -- the escape route the authorized-app, bot, password and
+            # lock paths already close. Consume every outstanding code for this
+            # application in the SAME transaction as the token revocation and
+            # hash write, before the commit. The used = 0 guard keeps the write
+            # bounded and idempotent.
+            self._db.execute(
+                "UPDATE app_oauth_codes SET used = 1 "
+                "WHERE application_id = ? AND used = 0",
                 (application_id,),
             )
             self._db.execute(
