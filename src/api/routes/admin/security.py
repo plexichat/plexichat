@@ -51,6 +51,13 @@ _ACCESS_TOKEN_TEXT_FIELDS = (
 _ACCESS_TOKEN_SCOPE_TEXT_FIELDS = ("value",)
 _ACCESS_TOKEN_EVENT_TEXT_FIELDS = ("path", "user_agent")
 
+# ``reason`` on a blocked-IP row is admin-supplied free text. The core
+# blacklist stores and decrypts it verbatim (it is deliberately kept out of
+# the application log because a pasted credential can ride along in a ban
+# reason), so a historical row still reaches an authorized reviewer intact.
+# Redact it on read, matching the access-token and report read paths.
+_BLOCKED_IP_TEXT_FIELDS = ("reason",)
+
 # These three lists sit on attacker-growable tables: any holder of the matching
 # security scope can create rows without a server-side cap. Serving the whole
 # table in one request let a single admin turn a bloated table into an
@@ -200,19 +207,19 @@ async def get_blocked_ips(
     require_admin_permission(request, "admin.security.ipblock")
     from src.core import auth
 
-    # blocked_by is the blocking admin's snowflake id; stringify it so the
-    # response keeps the project-wide "ids are strings in JSON" contract.
-    return [
-        BlockedIPResponse(
-            **{
-                **ip,
-                "blocked_by": (
-                    str(ip["blocked_by"]) if ip.get("blocked_by") is not None else None
-                ),
-            }
+    items = []
+    for ip in auth.get_blocked_ips(limit=limit, offset=offset):
+        data = dict(ip)
+        # blocked_by is the blocking admin's snowflake id; stringify it so the
+        # response keeps the project-wide "ids are strings in JSON" contract.
+        data["blocked_by"] = (
+            str(data["blocked_by"]) if data.get("blocked_by") is not None else None
         )
-        for ip in auth.get_blocked_ips(limit=limit, offset=offset)
-    ]
+        for field in _BLOCKED_IP_TEXT_FIELDS:
+            if field in data:
+                data[field] = redact_secrets(data[field])
+        items.append(BlockedIPResponse(**data))
+    return items
 
 
 @router.post(
