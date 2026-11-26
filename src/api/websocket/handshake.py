@@ -259,11 +259,20 @@ def reset_handshake_state() -> None:
 
 
 def _peer_key(websocket: Any) -> str:
-    """Best-effort client IP for flood keying; unknown peers share a bucket."""
+    """Canonical client IP for flood keying; unknown peers share a bucket.
+
+    A dual-stack peer can surface as ``a.b.c.d`` on one listener and
+    ``::ffff:a.b.c.d`` on another, and an IPv6 peer can carry a zone id. Those
+    spellings name one host and must share a single sliding-window budget:
+    keying on the raw wire form gives one source a fresh flood allowance per
+    spelling and evades the pre-upgrade handshake ceiling.
+    """
+    from src.core.auth.ip_canonical import canonicalize_ip_address
+
     client = getattr(websocket, "client", None)
     host = getattr(client, "host", None)
     if isinstance(host, str) and host:
-        return host
+        return canonicalize_ip_address(host) or "unknown"
     return "unknown"
 
 
