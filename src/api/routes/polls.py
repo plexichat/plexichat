@@ -2,7 +2,7 @@
 Poll routes - Message poll endpoints.
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 from src.core.polls.limits import validate_option_ids
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -350,6 +350,13 @@ async def get_poll_results(
 )
 async def get_poll_voters(
     poll_id: str,
+    # SECURITY: poll_voters is attacker-growable (one row per vote)
+    # and this route serialized the entire roster on every request.
+    # Bound both the page size and how deep a caller may page so a
+    # single listing cannot materialize every voter row. Internal
+    # no-limit callers are untouched.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> List[SnowflakeID]:
     """
@@ -370,7 +377,9 @@ async def get_poll_voters(
     pid = _parse_poll_id(poll_id)
 
     try:
-        voters = polls_module.get_voters(pid, current_user.user_id)
+        voters = polls_module.get_voters(
+            pid, current_user.user_id, limit=limit, offset=offset
+        )
         return [SnowflakeID(str(v)) for v in voters]
     except PollNotFoundError:
         raise HTTPException(

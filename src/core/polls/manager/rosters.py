@@ -8,13 +8,26 @@ from ..exceptions import PermissionDeniedError, PollNotFoundError
 from ..models import PollResultsVisibility, PollVote
 from .base import PollManagerBase
 from .reading import _can_view_poll_message  # shared live channel-access gate
+from src.core.security.hardening import bounded_int
+
+# GET /polls/{id}/voters used to run ``SELECT user_id FROM poll_voters
+# WHERE poll_id = ? ORDER BY user_id`` with no LIMIT, so one request
+# loaded every voter row (the table grows by one row per vote). The
+# listing route supplies capped limit/offset; limit=None keeps the
+# unbounded read needed by internal callers.
+MAX_POLL_VOTERS_PAGE = 200
+MAX_POLL_VOTERS_OFFSET = 1_000_000
 
 
 class RosterMixin(PollManagerBase):
     """Expose voter rosters under the creator/moderator permission gate."""
 
     def get_voters(
-        self, poll_id: SnowflakeID, user_id: SnowflakeID
+        self,
+        poll_id: SnowflakeID,
+        user_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[SnowflakeID]:
         """Return the discrete list of user IDs that voted on `poll_id`.
 
@@ -27,6 +40,22 @@ class RosterMixin(PollManagerBase):
 
         Raises :class:`PollNotFoundError` if the poll itself does not exist.
         """
+        # Reject oversized bounds before any DB read so a page request
+        # cannot turn into an unbounded scan. The offset cap applies
+        # independently of limit; ``None`` keeps the full-roster read
+        # used by internal callers working as before.
+        if limit is not None:
+            safe_limit = bounded_int(
+                limit, "limit", minimum=1,
+                maximum=MAX_POLL_VOTERS_PAGE, default=MAX_POLL_VOTERS_PAGE,
+            )
+        else:
+            safe_limit = None
+        safe_offset = bounded_int(
+            offset, "offset", minimum=0,
+            maximum=MAX_POLL_VOTERS_OFFSET, default=0,
+        )
+
         # The roster decision needs only the poll's own metadata (creator,
         # visibility, end-time).  Hydrating a full Poll via ``get_poll`` used
         # to fetch the option list *and* run the voter-headcount aggregate,
@@ -69,10 +98,12 @@ class RosterMixin(PollManagerBase):
             if not is_ended:
                 return []
 
-        rows = self._db.fetch_all(
-            "SELECT user_id FROM poll_voters WHERE poll_id = ? ORDER BY user_id",
-            (poll_id,),
-        )
+        query = "SELECT user_id FROM poll_voters WHERE poll_id = ? ORDER BY user_id"
+        params: tuple = (poll_id,)
+        if safe_limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params = (poll_id, safe_limit, safe_offset)
+        rows = self._db.fetch_all(query, params)
         return [int(row["user_id"]) for row in rows]
 
     def get_user_votes(

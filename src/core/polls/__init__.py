@@ -185,15 +185,17 @@ def delete_poll(user_id: int, poll_id: int) -> bool:
     return _get_manager().delete_poll(user_id, poll_id)
 
 
-def get_voters(poll_id: int, user_id: int) -> List[int]:
-    """Return the discrete voter roster for a poll.
+def get_voters(
+    poll_id: int, user_id: int, limit: Optional[int] = None, offset: int = 0
+) -> List[int]:
+    """Return one bounded page of a poll's voter roster.
 
-    Creator- or moderator-gated and visibility-aware (see
-    :meth:`PollManager.get_voters`); raises :class:`PollNotFoundError`
-    for unknown polls and :class:`PermissionDeniedError` for callers
-    outside the roster's permission boundary.
+    ``limit=None`` preserves the historical unbounded read for internal
+    callers; the API listing route supplies capped limit/offset values.
     """
-    return _get_manager().get_voters(poll_id, user_id)
+    return _get_manager().get_voters(
+        poll_id, user_id, limit=limit, offset=offset
+    )
 
 
 def check_expired_polls() -> int:
