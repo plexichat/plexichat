@@ -196,6 +196,16 @@ class PasswordMixin(AuthManagerProtocol):
                 "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
                 (user_id,),
             )
+            # A pending 2FA login challenge is a single-use bearer credential
+            # minted only after a successful password check. Leaving it live
+            # lets a challenge obtained under the old password be exchanged for
+            # a fresh session after the credential rotation. Retire every
+            # outstanding challenge inside the SAME transaction as the hash
+            # write; the used = 0 guard keeps the write idempotent.
+            self._db.execute(
+                "UPDATE auth_2fa_challenges SET used = 1 WHERE user_id = ? AND used = 0",
+                (user_id,),
+            )
         except Exception:
             self._db.rollback()
             raise
@@ -425,6 +435,12 @@ class PasswordMixin(AuthManagerProtocol):
             # stolen/lost device (or a leaked trusted fingerprint) still skips 2FA
             # with the newly reset password, defeating the recovery entirely.
             self._invalidate_trusted_devices(rec["user_id"])
+            # Same single-use 2FA challenge retirement on a password reset: the
+            # pending challenge was minted under the credential being replaced.
+            self._db.execute(
+                "UPDATE auth_2fa_challenges SET used = 1 WHERE user_id = ? AND used = 0",
+                (rec["user_id"],),
+            )
         except Exception:
             if self._db.in_transaction:
                 self._db.rollback()
