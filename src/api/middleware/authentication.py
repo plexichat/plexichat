@@ -14,7 +14,7 @@ import src.api as api
 from src.core.auth.models import TokenInfo
 from src.core.auth.exceptions import AuthError
 
-from .policy_cache import get_static_policy
+from .policy_cache import get_admin_paths, get_static_policy
 from .logging import _safe_log_path
 from .request_context import (
     bind_current_context,
@@ -185,23 +185,14 @@ class AuthenticationMiddleware:
                 await self.app(scope, receive, send)
                 return
 
-            # Skip for admin routes which manage their own sessions.
-            admin_paths = ["/admin"]
-            admin_path = "/admin"
-            try:
-                import utils.config as config
-
-                admin_path = config.get("admin_ui", {}).get("path", "/admin")
-            except Exception:
-                admin_path = "/admin"
-            if not admin_path.startswith("/"):
-                admin_path = f"/{admin_path}"
-            admin_paths.append(admin_path)
-            if api_prefix:
-                admin_paths.append(f"{api_prefix}{admin_path}")
+            # Skip for admin routes which manage their own sessions. The
+            # configured admin path and its prefix-scoped form are static until
+            # configuration changes, so take them from the cached, version-keyed
+            # snapshot instead of re-reading config and rebuilding the candidate
+            # tuple on every request.
             is_admin_path = any(
                 path == candidate or path.startswith(f"{candidate}/")
-                for candidate in admin_paths
+                for candidate in get_admin_paths()
             )
 
             docs_path = policy.docs_path

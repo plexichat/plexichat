@@ -16,7 +16,7 @@ the cache immediately instead of leaking a stale policy into a later test.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, FrozenSet, Optional, cast
+from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple, cast
 
 from src.core.config.snapshot import VersionedConfigSnapshot, file_version
 
@@ -194,13 +194,58 @@ def warm_static_policy_cache() -> None:
 
 
 def clear_static_policy_cache() -> None:
-    """Drop the cached policy so the next access re-derives it."""
+    """Drop cached policy (including admin paths) so the next access re-derives it."""
     _policy_snapshot.invalidate()
+    _admin_paths_snapshot.invalidate()
+
+
+def _build_admin_paths() -> Tuple[str, ...]:
+    """Derive the request-invariant admin path candidates from static config.
+
+    ``AuthenticationMiddleware`` used to read ``admin_ui.path`` and rebuild the
+    prefix-scoped candidate tuple on every request. Both inputs are static until
+    configuration changes, so derive them once in a snapshot keyed by the same
+    config version token as the rest of the routing policy. The result is a
+    tuple, so no caller can mutate the cached gate.
+    """
+    admin_path: Any = "/admin"
+    try:
+        import utils.config as config
+
+        admin_path = config.get("admin_ui", {}).get("path", "/admin")
+    except Exception:
+        admin_path = "/admin"
+    try:
+        if not admin_path.startswith("/"):
+            admin_path = f"/{admin_path}"
+    except Exception:
+        admin_path = "/admin"
+    try:
+        prefix = _api_config().api_prefix.rstrip("/") or _DEFAULT_PREFIX
+    except Exception:
+        prefix = _DEFAULT_PREFIX
+    candidates = ["/admin", admin_path]
+    if prefix:
+        candidates.append(f"{prefix}{admin_path}")
+    return tuple(dict.fromkeys(candidates))
+
+
+_admin_paths_snapshot = VersionedConfigSnapshot(
+    cast(Callable[[], Tuple[str, ...]], _build_admin_paths),
+    version_fn=_config_version,
+    max_age=_POLICY_MAX_AGE_SECONDS,
+)
+
+
+def get_admin_paths() -> Tuple[str, ...]:
+    """Return the cached, request-invariant admin path candidates."""
+    return cast(Tuple[str, ...], _admin_paths_snapshot.snapshot())
 
 
 __all__ = [
     "StaticPolicy",
     "clear_static_policy_cache",
+    "get_admin_paths",
     "get_static_policy",
     "warm_static_policy_cache",
 ]
