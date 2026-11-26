@@ -178,6 +178,7 @@ _AUTH_STATE_TABLES = (
     "auth_passkeys",
     "auth_devices",
     "auth_external_accounts",
+    "app_oauth_tokens",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
