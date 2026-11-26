@@ -159,9 +159,20 @@ def get_channel_webhooks(user_id: int, channel_id: int) -> List[Webhook]:
     return _get_manager().get_channel_webhooks(user_id, channel_id)
 
 
-def get_server_webhooks(user_id: int, server_id: int) -> List[Webhook]:
-    """Get all webhooks for a server."""
-    return _get_manager().get_server_webhooks(user_id, server_id)
+def get_server_webhooks(
+    user_id: int,
+    server_id: int,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Webhook]:
+    """Get a bounded page of webhooks for a server.
+
+    ``limit=None`` keeps the historical unbounded read for internal callers.
+    """
+    return _get_manager().get_server_webhooks(
+        user_id, server_id, limit=limit, offset=offset
+    )
 
 
 def update_webhook(

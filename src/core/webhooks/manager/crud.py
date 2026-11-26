@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
+from src.core.security.hardening import bounded_int
 from src.core.webhooks.models import Webhook, WebhookType
 from src.core.webhooks.exceptions import (
     ChannelNotFoundError,
@@ -19,6 +20,12 @@ from src.core.webhooks.exceptions import (
 from src.utils.encryption import encrypt_data, generate_key_pair
 
 from .base import WebhookManagerTrait
+
+
+# HTTP-facing page bounds for the server webhook listing. Internal callers
+# pass ``limit=None`` to keep the historical unbounded read.
+_MAX_SERVER_WEBHOOKS_PAGE = 100
+_MAX_SERVER_WEBHOOKS_OFFSET = 100_000
 
 
 def verify_webhook_owner_active(db: Any, creator_id: Any) -> None:
@@ -292,9 +299,21 @@ class WebhookCRUDMixin(WebhookManagerTrait):
         return [self._row_to_webhook(row, include_token=False) for row in rows]
 
     def get_server_webhooks(
-        self, user_id: SnowflakeID, server_id: SnowflakeID
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> List[Webhook]:
-        """Get all webhooks for a server."""
+        """Get webhooks for a server, optionally as a bounded page.
+
+        ``limit=None`` preserves the historical unbounded read for internal
+        callers. HTTP callers pass a bounded ``limit``/``offset``; both are
+        validated here so a direct core caller cannot smuggle a negative
+        ``LIMIT`` (SQLite reads ``LIMIT -1`` as unlimited) or an oversized
+        page into the query.
+        """
         server = self._get_server(server_id)
         if not server:
             raise WebhookNotFoundError("Server not found")
@@ -304,10 +323,24 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                 "Missing permission to view webhooks", "webhooks.manage"
             )
 
-        rows = self._db.fetch_all(
-            "SELECT * FROM webhook_webhooks WHERE server_id = ? ORDER BY created_at",
-            (server_id,),
+        query = (
+            "SELECT * FROM webhook_webhooks WHERE server_id = ? ORDER BY created_at"
         )
+        params: List[Any] = [server_id]
+        if limit is not None:
+            params.append(
+                bounded_int(
+                    limit, "limit", minimum=1, maximum=_MAX_SERVER_WEBHOOKS_PAGE
+                )
+            )
+            params.append(
+                bounded_int(
+                    offset, "offset", minimum=0, maximum=_MAX_SERVER_WEBHOOKS_OFFSET
+                )
+            )
+            query += " LIMIT ? OFFSET ?"
+
+        rows = self._db.fetch_all(query, tuple(params))
 
         return [self._row_to_webhook(row, include_token=False) for row in rows]
 

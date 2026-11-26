@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -16,6 +16,10 @@ import utils.logger as logger
 
 router = APIRouter()
 
+# Listing is a bounded page, not "every webhook row for this server".
+MAX_SERVER_WEBHOOKS_PAGE = 100
+MAX_SERVER_WEBHOOKS_OFFSET = 100_000
+
 
 @router.get(
     "/{server_id}/webhooks",
@@ -30,7 +34,10 @@ router = APIRouter()
     },
 )
 async def get_server_webhooks(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+    limit: int = Query(50, ge=1, le=MAX_SERVER_WEBHOOKS_PAGE),
+    offset: int = Query(0, ge=0, le=MAX_SERVER_WEBHOOKS_OFFSET),
 ) -> List[WebhookResponse]:
     require_user_token(current_user)
     webhooks_mod = api.get_webhooks()
@@ -49,7 +56,9 @@ async def get_server_webhooks(
                 detail={"error": {"code": 400, "message": "Invalid server ID"}},
             )
 
-        webhooks = webhooks_mod.get_server_webhooks(current_user.user_id, sid)
+        webhooks = webhooks_mod.get_server_webhooks(
+            current_user.user_id, sid, limit=limit, offset=offset
+        )
         return [
             WebhookResponse(
                 id=SnowflakeID(w.id),
