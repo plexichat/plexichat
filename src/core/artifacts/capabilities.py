@@ -19,6 +19,20 @@ from typing import Any, Callable, Dict, Optional
 
 from src.core.bounded_lru import BoundedLRU
 
+# ``_eval_voice_transcription`` used to copy ``str(exc)`` from the provider
+# factory verbatim into ``CapabilityInfo.message``. The authenticated
+# ``GET /api/v1/capabilities/artifacts`` 200 body relays that field with only a
+# length bound, so a provider/backend failure carrying a credential-bearing
+# URL, a DSN, a filesystem path, or SQL fragments reached any token holder
+# (CWE-209). Keep the diagnostic server-side; return a stable value to clients.
+_CLIENT_TRANSCRIPTION_CONFIG_ERROR = "Voice transcription is misconfigured"
+
+
+def _safe_transcription_config_error(error: object) -> str:
+    """Return a client-safe transcription config error, never raw exception text."""
+    return _CLIENT_TRANSCRIPTION_CONFIG_ERROR if error else "Invalid transcription configuration"
+
+
 
 class CapabilityState(str, Enum):
     """Availability state for a single capability/feature."""
@@ -295,7 +309,7 @@ def _eval_voice_transcription(artifacts: Dict[str, Any]) -> CapabilityInfo:
             return CapabilityInfo(
                 feature="voice_transcription",
                 state=CapabilityState.MISCONFIGURED,
-                message=str(exc),
+                message=_safe_transcription_config_error(exc),
                 details=details,
             )
         if not prov.is_available():
