@@ -534,27 +534,53 @@ class OAuth2Flow:
             if not verify_pkce_challenge(presented, stored_challenge):
                 raise InvalidGrantError("PKCE verification failed")
 
-        cursor = self._db.execute(
-            "UPDATE app_oauth_codes SET used = 1 WHERE id = ? AND used = 0",
-            (parsed["id"],),
+        # SECURITY: consuming the authorization code and minting its grant is
+        # ONE credential transition. SQLite runs with isolation_level=None, so
+        # each execute() commits immediately: back-to-back autocommit writes
+        # left a window where the bearer code was already burned but the new
+        # grant did not exist. A failure in the new-token INSERT then left the
+        # client with a code that is "already used" and no way to retry. Hold
+        # the consume and the new-token write in ONE transaction and roll back
+        # on any failure; fall back to autocommit only for DB doubles/drivers
+        # without transaction control. Mirrors refresh_token's rotation guard.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-        # SECURITY: fail closed. If the driver does not expose rowcount we
-        # cannot prove the single-use guard fired, so the exchange MUST
-        # fail rather than risk double-spending the code.
-        rowcount = getattr(cursor, "rowcount", None)
-        if rowcount is None:
-            raise InvalidGrantError(
-                "Authorization code could not be atomically consumed"
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE app_oauth_codes SET used = 1 WHERE id = ? AND used = 0",
+                (parsed["id"],),
             )
-        if rowcount == 0:
-            raise InvalidGrantError("Authorization code already used")
+            # SECURITY: fail closed. If the driver does not expose rowcount we
+            # cannot prove the single-use guard fired, so the exchange MUST
+            # fail rather than risk double-spending the code.
+            rowcount = getattr(cursor, "rowcount", None)
+            if rowcount is None:
+                raise InvalidGrantError(
+                    "Authorization code could not be atomically consumed"
+                )
+            if rowcount == 0:
+                raise InvalidGrantError("Authorization code already used")
 
-        scopes = json.loads(code_record["scopes"])
-        token = self._create_token(
-            application_id,
-            code_record["user_id"],
-            scopes,
-        )
+            scopes = json.loads(code_record["scopes"])
+            token = self._create_token(
+                application_id,
+                code_record["user_id"],
+                scopes,
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical("OAuth code exchange rollback failed: %s", rb_exc)
+            raise
 
         logger.info(
             f"Code exchanged for tokens: app {application_id}, user {code_record['user_id']}"
