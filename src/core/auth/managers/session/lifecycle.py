@@ -887,6 +887,14 @@ class LifecycleMixin(AuthManagerProtocol):
                 )
                 if (
                     keep_row
+                    # SECURITY: only a genuine int owner id from the
+                    # authoritative auth_sessions row may attest that the
+                    # except_token session belongs to the caller. A
+                    # malformed-but-coercible value (7.0 for caller 7,
+                    # True for caller 1) compares equal to a non-owner and
+                    # would keep a stranger's session alive through a mass
+                    # revocation. type() also rejects bool, an int subclass.
+                    and type(keep_row["user_id"]) is int
                     and keep_row["user_id"] == user_id
                     and verify_token_hash(parsed["secret"], keep_row["token_hash"])
                 ):
