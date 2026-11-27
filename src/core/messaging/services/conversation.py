@@ -354,20 +354,46 @@ class ConversationService(BaseService):
         conv_id = self._generate_id()
         encrypted = get_encrypt_messages_default()
 
-        self._repo.create(
-            conv_id,
-            ConversationType.GROUP,
-            now,
-            name=content_result.sanitized_content,
-            owner_id=owner_id,
-            max_participants=max_parts,
-            encrypted=encrypted,
+        # SECURITY: the conversation header and its participant rows are ONE
+        # logical creation. SQLite runs with isolation_level=None (every
+        # execute() autocommits), so back-to-back autocommit writes could leave
+        # a half-created group when a later participant INSERT failed: the
+        # conversation (and earlier members) stayed live while the caller was
+        # told creation failed. Hold the header write and every participant
+        # write in ONE transaction and roll the whole group back on any
+        # failure. Fall back to legacy autocommit only for DB doubles/drivers
+        # without transaction control.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._repo.create(
+                conv_id,
+                ConversationType.GROUP,
+                now,
+                name=content_result.sanitized_content,
+                owner_id=owner_id,
+                max_participants=max_parts,
+                encrypted=encrypted,
+            )
 
-        # Add participants
-        for uid in participants:
-            role = ParticipantRole.OWNER if uid == owner_id else ParticipantRole.MEMBER
-            self._participant_svc.add_participant(conv_id, uid, role)
+            # Add participants
+            for uid in participants:
+                role = (
+                    ParticipantRole.OWNER
+                    if uid == owner_id
+                    else ParticipantRole.MEMBER
+                )
+                self._participant_svc.add_participant(conv_id, uid, role)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         logger.debug(
             f"Created group conversation {conv_id} with {len(participants)} participants"
