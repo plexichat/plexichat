@@ -691,6 +691,19 @@ class TwoFactorMixin(AuthManagerProtocol):
         if supports_txn:
             self._db.begin_transaction()
         try:
+            # Capture the sessions about to be revoked so the cross-worker
+            # revocation can close exactly those sockets on every worker.
+            if except_session_id is not None:
+                revoked_rows = self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0 AND id != ?",
+                    (user_id, except_session_id),
+                )
+            else:
+                revoked_rows = self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+            revoked_ids = [int(r["id"]) for r in revoked_rows]
             if except_session_id is not None:
                 self._db.execute(
                     "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0 AND id != ?",
@@ -731,6 +744,24 @@ class TwoFactorMixin(AuthManagerProtocol):
         # the connection does not record the auth-session id; forcing a fresh
         # authenticated handshake here is the fail-closed choice.
         close_user_gateway_connections(user_id, "Two-factor enabled")
+        # SECURITY: the close above is worker-local. The two_factor_enabled
+        # alert is only a client-side hint and is deliberately classified as
+        # informational by the cross-worker dispatcher, so it does not close
+        # sockets. Publish a cross-worker revocation bound to the exact
+        # sessions just revoked so sibling workers close their own sockets
+        # server-side. Gateway auth happens only at IDENTIFY/RESUME, so a
+        # pre-2FA socket on another worker stays authenticated without this.
+        # Best-effort: the credential transition has already committed.
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            emit_security_alert(
+                user_id,
+                "session_revoked",
+                detail={"revoke": True, "session_ids": revoked_ids},
+            )
+        except Exception as e:
+            logger.warning(f"2FA-enable cross-worker revocation alert failed: {e}")
         self._log_audit(AuditEventType.TWO_FACTOR_ENABLED, user_id, True)
         try:
             from src.core.events.gateway_emit import emit_security_alert
