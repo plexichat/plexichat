@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict
 
 import utils.logger as logger
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.admin._audit import log_admin_mutation
 from src.core.artifacts.export.security import (
     UnsafeExportInput,
     bound_export_text,
@@ -58,6 +59,7 @@ async def _export_artifact_impl(
     artifact_id: str,
     export_format: str = Query("html", alias="export_format", max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ) -> Response:
     """Export an artifact as a downloadable file in the requested format.
 
@@ -169,6 +171,20 @@ async def _export_artifact_impl(
 
         def _chunk_iter() -> Any:
             yield from bounded_chunks(data, chunk_size=_EXPORT_CHUNK_BYTES)
+
+        # Exporting materialises the artifact's full content into a downloaded
+        # file: leave a queryable privileged-action row so the actor (the
+        # server-authenticated token identity, never a caller-supplied value),
+        # the artifact and the requested format stay recoverable. The shared
+        # sink writes before any bytes are streamed and never logs content.
+        log_admin_mutation(
+            request,
+            int(current_user.user_id),
+            "artifact.export",
+            "artifact",
+            aid,
+            details={"format": export_format, "artifact_type": artifact_type_value},
+        )
 
         return StreamingResponse(
             _chunk_iter(),
