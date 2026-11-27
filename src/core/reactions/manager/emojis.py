@@ -312,6 +312,16 @@ class EmojiOpsMixin(ReactionProtocol):
             if not is_postgres:
                 self._db.begin_transaction()
 
+            # SECURITY: the ``server.manage`` verdict from the early gate was
+            # computed BEFORE this transaction/lock and across the media
+            # upload. Role/permission changes (``update_role``) take advisory
+            # namespaces 142/143, which are NOT shared with the emoji quota
+            # lock (100/101), so the actor can lose the grant in the
+            # check->write gap and still mint an emoji. Re-derive the verdict
+            # from authoritative permission state under the held transaction,
+            # at the same scope as the early gate, and fail closed.
+            self._require_manage_server(user_id, server_id)
+
             # The UNIQUE(server_id, name) constraint is authoritative for name
             # collisions: a concurrent creator that slipped past the early read
             # is translated to EmojiNameExistsError by the UNIQUE handler in the
