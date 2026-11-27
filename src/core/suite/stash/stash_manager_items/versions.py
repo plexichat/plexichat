@@ -1,5 +1,5 @@
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .._shared import (
     StashNotFoundError,
@@ -43,7 +43,7 @@ class ItemVersionMixin(StashManagerProtocol):
         self._audit("edit", "version", version_id, user_id, {"item_id": int(item_id)})
         if media_object_id is not None:
             self._index_item_text(int(item_id), media_object_id)
-        return self.get_version(user_id, item_id, version_id)
+        return self.get_version(user_id, item_id, version_id, item=row)
 
     def list_versions(
         self, user_id: int, item_id: int, limit: int = 50
@@ -64,11 +64,25 @@ class ItemVersionMixin(StashManagerProtocol):
         ]
 
     def get_version(
-        self, user_id: int, item_id: int, version_id: int
+        self,
+        user_id: int,
+        item_id: int,
+        version_id: int,
+        item: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        item = self._db.fetch_one(
-            "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (int(item_id),)
-        )
+        """Get a version's projection.
+
+        ``item`` is the stash_items row the caller already loaded and
+        authorized against. Reusing it removes a second point read of the same
+        row on mutation-then-read paths (e.g. ``create_version``). Callers
+        without a row keep the authoritative lookup, so behavior is unchanged
+        for direct readers.
+        """
+        if item is None:
+            item = self._db.fetch_one(
+                "SELECT * FROM stash_items WHERE id = ? AND deleted = 0",
+                (int(item_id),),
+            )
         if not item:
             raise StashNotFoundError("Stash item not found")
         self._authorize(item, user_id, "view_metadata")
