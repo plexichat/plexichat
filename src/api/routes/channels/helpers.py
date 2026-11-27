@@ -17,6 +17,7 @@ from src.core.security.hardening import (
 )
 from src.core.security.hardening.text import strip_control_characters
 from src.core.security.policies import RejectUICharacters
+from src.core.telemetry.scrubbing import redact_secrets
 
 DEFAULT_UPLOAD_LIMIT = 10 * 1024 * 1024
 
@@ -376,10 +377,17 @@ def _channel_to_response(
         # through an unvalidated path (legacy row, admin tool, import) must not
         # become a reflected control-character or unbounded-length payload in
         # every channel read. Input validation stays the primary defence.
-        safe_name = strip_control_characters(name)[:MAX_CHANNEL_NAME_LENGTH]
+        # Read-time scrub (mirrors servers/helpers.py): write-time guards
+        # only protect new rows, so a legacy group-DM name or channel topic
+        # carrying a pasted credential must be redacted on every read.
+        safe_name = redact_secrets(
+            strip_control_characters(name)[:MAX_CHANNEL_NAME_LENGTH]
+        )
         raw_topic = getattr(channel, "topic", None)
         safe_topic = (
-            strip_control_characters(raw_topic)[:MAX_CHANNEL_TOPIC_LENGTH]
+            redact_secrets(
+                strip_control_characters(raw_topic)[:MAX_CHANNEL_TOPIC_LENGTH]
+            )
             if raw_topic is not None
             else None
         )
