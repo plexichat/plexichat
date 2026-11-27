@@ -34,3 +34,21 @@ GRANT_ISSUER_ACTIVE_SQL = (
     "AND COALESCE(u.account_locked, 0) = 0 "
     "AND LOWER(COALESCE(u.deletion_status, 'active')) IN ('active', 'none', ''))"
 )
+
+
+# A stash grant's SUBJECT (``subject_id``) is the collaborator who consumes
+# the capability. The grant row's ``revoked_at`` / ``expires_at`` flags are not
+# an authorization decision on that grantee: the admin status-toggle writes
+# ``account_locked = 1`` and the deletion freeze writes
+# ``deletion_status = 'frozen'`` straight into ``auth_users`` without touching
+# ``stash_grants`` / ``stash_collection_grants``. Manager entry points can be
+# reached with a subject id supplied by a cached credential or an internal
+# caller, so the authoritative subject state must be re-read at every grant
+# consumption point, inside SQL so there is no cross-worker cache to clear.
+# Fail closed on a missing, locked, frozen or malformed subject row. Unqualified
+# ``subject_id`` binds to the outer grant row in each caller.
+GRANT_SUBJECT_ACTIVE_SQL = (
+    "EXISTS (SELECT 1 FROM auth_users su WHERE su.id = subject_id "
+    "AND COALESCE(su.account_locked, 0) = 0 "
+    "AND LOWER(COALESCE(su.deletion_status, 'active')) IN ('active', 'none', ''))"
+)
