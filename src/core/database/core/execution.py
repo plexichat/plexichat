@@ -390,6 +390,16 @@ _AUTH_STATE_TABLES = (
     # on every serving/access gate.
     "media_files",
     "msg_conversations",
+    # Spreadsheet range permissions are authorization state: the
+    # ``permission`` column (read_only / editable) gates cell mutation and
+    # whole-file upload integrity. SumManagerBase and
+    # manager_workbooks._ensure_no_protected_cell_changes resolve the
+    # read-only bands through cacheable fetch_all reads over
+    # ``sum_range_permissions`` alone. A sibling worker adding or revoking a
+    # read-only range cannot evict this instance's per-instance query cache,
+    # so a cached empty (or pre-revoke) verdict kept protected cells writable
+    # for the cache TTL. Re-read the authoritative rows on every gate check.
+    "sum_range_permissions",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
