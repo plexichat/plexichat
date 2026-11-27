@@ -97,26 +97,26 @@ _MAX_PAYLOAD_SIZE_CACHE_KEY_BYTES = MAX_DELIVERY_PAYLOAD_BYTES * 4
 
 
 class _PayloadSizeCache:
-    """Bounded LRU of ``canonical payload JSON -> compact byte size``."""
+    """Bounded LRU of ``canonical payload JSON -> (size, canonical bytes)``."""
 
     def __init__(self, max_entries: int = MAX_PAYLOAD_SIZE_CACHE_ENTRIES) -> None:
         self._max_entries = max(1, int(max_entries))
-        self._entries: "OrderedDict[str, int]" = OrderedDict()
+        self._entries: "OrderedDict[str, tuple]" = OrderedDict()
         self._hits = 0
         self._misses = 0
 
-    def get(self, key: str) -> Optional[int]:
-        """Return the cached size, or ``None`` on a miss (also counted)."""
-        size = self._entries.get(key)
-        if size is None:
+    def get(self, key: str) -> Optional[tuple]:
+        """Return ``(size, bytes)``, or ``None`` on a miss (also counted)."""
+        entry = self._entries.get(key)
+        if entry is None:
             self._misses += 1
             return None
         self._hits += 1
         self._entries.move_to_end(key)
-        return size
+        return entry
 
-    def put(self, key: str, size: int) -> None:
-        self._entries[key] = size
+    def put(self, key: str, size: int, body: bytes) -> None:
+        self._entries[key] = (size, body)
         if len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
 
@@ -133,15 +133,16 @@ class _PayloadSizeCache:
 _PAYLOAD_SIZE_CACHE = _PayloadSizeCache()
 
 
-def _payload_serialized_size(payload: Dict[str, Any], raw_json: Any = None) -> int:
-    """Return the byte count of the canonical serialization used for the bound.
+def _payload_canonical_bytes(payload: Dict[str, Any], raw_json: Any = None) -> bytes:
+    """Return the canonical bytes used for the size gate AND the wire body.
 
     The computation on a miss is byte-for-byte the original
     ``json.dumps(payload, sort_keys=True, separators=(",", ":"))`` call, so the
     security bound is unchanged. ``raw_json`` is only a cache key — never a
     substitute for the computation — and is used only when it is a bounded
-    string. Callers without a canonical string (direct ``deliver`` calls)
-    simply bypass the cache and always compute, as before.
+    string. The derived bytes are kept beside the size so delivery can POST
+    the very bytes it just measured instead of letting the HTTP client
+    re-encode the whole payload a second time.
     """
     key: Optional[str] = None
     if (
@@ -152,14 +153,38 @@ def _payload_serialized_size(payload: Dict[str, Any], raw_json: Any = None) -> i
         key = raw_json
         cached = _PAYLOAD_SIZE_CACHE.get(key)
         if cached is not None:
-            return cached
+            return cached[1]
 
-    size = len(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    )
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if key is not None:
-        _PAYLOAD_SIZE_CACHE.put(key, size)
-    return size
+        _PAYLOAD_SIZE_CACHE.put(key, len(body), body)
+    return body
+
+
+def _payload_serialized_size(payload: Dict[str, Any], raw_json: Any = None) -> int:
+    """Byte count of the canonical serialization used for the bound."""
+    return len(_payload_canonical_bytes(payload, raw_json))
+
+
+def _post_accepts_content(session: Any) -> bool:
+    """True when the injected client exposes httpx's ``content=`` POST kwarg.
+
+    Test seams and legacy clients only accept ``json=``; they keep that path.
+    """
+    kind = type(session)
+    cached = _CONTENT_PARAM_CACHE.get(kind)
+    if cached is None:
+        try:
+            import inspect
+
+            cached = "content" in inspect.signature(session.post).parameters
+        except (TypeError, ValueError):
+            cached = False
+        _CONTENT_PARAM_CACHE[kind] = cached
+    return cached
+
+
+_CONTENT_PARAM_CACHE: Dict[type, bool] = {}
 
 
 # RFC 7230 hop-by-hop headers: these govern the connection itself, never the
@@ -379,7 +404,11 @@ class WebhookDeliverer:
             return self._client
 
     def _effective_signing_headers(
-        self, webhook_id: Any, payload: Dict[str, Any], stored: Dict[str, str]
+        self,
+        webhook_id: Any,
+        payload: Dict[str, Any],
+        stored: Dict[str, str],
+        payload_bytes: Optional[bytes] = None,
     ) -> Dict[str, str]:
         """Return signing headers fit for THIS delivery attempt.
 
@@ -403,7 +432,11 @@ class WebhookDeliverer:
 
         if self._signer is not None:
             try:
-                refreshed = self._signer(webhook_id, payload) or {}
+                sign_bytes = getattr(self._signer, "sign_payload_bytes", None)
+                if callable(sign_bytes) and payload_bytes is not None:
+                    refreshed = sign_bytes(webhook_id, payload_bytes) or {}
+                else:
+                    refreshed = self._signer(webhook_id, payload) or {}
                 if refreshed:
                     return refreshed
             except Exception as exc:  # signing is best-effort; never block delivery
@@ -421,8 +454,17 @@ class WebhookDeliverer:
         payload: Dict[str, Any],
         headers: Dict[str, str],
         extensions: Dict[str, Any],
+        body: Optional[bytes] = None,
     ) -> Any:
         """Issue one POST. The extension kwarg is omitted for plain HTTP."""
+        # Send the canonical bytes already derived for the size gate/signature
+        # so the large payload is encoded once per delivery, not twice.
+        if body is not None and _post_accepts_content(session):
+            if extensions:
+                return session.post(
+                    request_url, content=body, headers=headers, extensions=extensions
+                )
+            return session.post(request_url, content=body, headers=headers)
         if extensions:
             return session.post(
                 request_url, json=payload, headers=headers, extensions=extensions
@@ -499,11 +541,12 @@ class WebhookDeliverer:
         # fan-out of one event to N endpoints encodes the shared payload once,
         # not N times; the size itself is still derived from ``payload``.
         try:
-            payload_size = _payload_serialized_size(
+            payload_bytes = _payload_canonical_bytes(
                 payload, record.get("payload_raw_json")
             )
         except (TypeError, ValueError) as exc:
             raise WebhookDeliveryError("payload is not JSON serializable") from exc
+        payload_size = len(payload_bytes)
         if payload_size > MAX_DELIVERY_PAYLOAD_BYTES:
             raise WebhookDeliveryError(
                 f"payload exceeds maximum delivery size "
@@ -530,7 +573,7 @@ class WebhookDeliverer:
         metadata = record.get("metadata") or {}
         original = metadata.get("original_signing_headers") or {}
         effective = self._effective_signing_headers(
-            record.get("webhook_id"), payload, original
+            record.get("webhook_id"), payload, original, payload_bytes
         )
 
         logical_url = endpoint_url  # hostname-bearing URL for redirect resolution
@@ -551,7 +594,7 @@ class WebhookDeliverer:
         for hop in range(MAX_REDIRECTS + 1):
             try:
                 response = self._post(
-                    session, request_url, payload, headers, extensions
+                    session, request_url, payload, headers, extensions, payload_bytes
                 )
             except Exception as exc:
                 # F6: redact credentials/query tokens before the URL hits logs.
