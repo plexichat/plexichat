@@ -41,8 +41,12 @@ from src.api.websocket.artifacts import (
     send_artifact_sync,
 )
 from src.core.artifacts.repository import get_artifact
-from src.core.artifacts.capabilities import capability_allows_artifact
+from src.core.artifacts.capabilities import (
+    artifact_type_capability,
+    capability_allows_artifact,
+)
 from src.core.artifacts.revision import payload_revision
+from src.core.database.cache.request_local import coalesced_cache_get
 
 if TYPE_CHECKING:
     from src.api.websocket.dispatcher import GatewayDispatcher
@@ -82,6 +86,38 @@ def scope_claims_match(data: Optional[Dict[str, Any]], artifact: Any) -> bool:
     return True
 
 
+#: Request-local key prefix for the artifact capability gate. The suffix is a
+#: closed capability name (``artifact_type_capability``), so the key space is
+#: bounded and never carries a user id or artifact id.
+_ARTIFACT_CAPABILITY_KEY = "artifact-capability:"
+
+
+def _artifact_capability_usable(artifact_type: Any) -> bool:
+    """Resolve one artifact capability gate per request, not per artifact.
+
+    ``_has_artifact_access`` passes an explicit artifacts config snapshot to
+    ``capability_allows_artifact``; that path deliberately bypasses
+    ``get_capability``'s process-wide cache (see ``get_capability``). A
+    WebSocket re-authorization pass checks every live subscription, so a
+    connection holding many artifacts of the same type used to re-run the
+    full config/license evaluation once per artifact for the identical
+    verdict. Coalesce that verdict in the request-local store: the result is
+    a boolean (immutable), the key is the closed capability vocabulary, and
+    the store's freshness window/scope guarantee nothing outlives the ASGI
+    request. Different artifact types that map to the same capability share
+    one verdict, which is exactly how the evaluator itself behaves.
+    """
+    feature = artifact_type_capability(artifact_type)
+    return bool(
+        coalesced_cache_get(
+            f"{_ARTIFACT_CAPABILITY_KEY}{feature}",
+            loader=lambda: capability_allows_artifact(
+                artifact_type, config.get("artifacts", {}) or {}
+            ),
+        )
+    )
+
+
 class ArtifactHandler:
     """Handles artifact-related real-time opcodes.
 
@@ -106,9 +142,7 @@ class ArtifactHandler:
         """
         if not connection.user_id or artifact is None:
             return False
-        if not capability_allows_artifact(
-            artifact.artifact_type, config.get("artifacts", {}) or {}
-        ):
+        if not _artifact_capability_usable(artifact.artifact_type):
             return False
 
         server_id = artifact.server_id
