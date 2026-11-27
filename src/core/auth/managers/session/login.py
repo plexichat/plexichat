@@ -2,6 +2,7 @@
 
 import datetime
 import ipaddress
+from functools import lru_cache
 from typing import Dict, Optional
 
 import utils.logger as logger
@@ -30,6 +31,12 @@ _GLOBAL_IP_SENTINEL_USER_ID = -1
 DEFAULT_CREDENTIAL_STUFFING_IP_LIMIT = 50
 
 
+# Canonicalisation is a pure function of the presented address, and one login
+# derives it from the same source IP several times (global budget check, global
+# failure record, per-user throttle and failed-login bookkeeping). Hoist the
+# ipaddress parse out of those repeats with a bounded cache: the key is
+# attacker-controlled X-Forwarded-For text, so it must not be unbounded.
+@lru_cache(maxsize=4096)
 def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     """Return one stable textual form for a source address.
 
