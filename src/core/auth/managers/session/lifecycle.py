@@ -965,10 +965,46 @@ class LifecycleMixin(AuthManagerProtocol):
         return len(revoked_ids)
 
     def logout_all_users(self) -> int:
+        # Capture every live session by owner BEFORE the bulk revoke. The DB
+        # write and the local gateway close are worker-local: the gateway
+        # authenticates only at IDENTIFY/RESUME, so an already-open socket on
+        # a sibling worker stays authenticated after a site-wide purge unless
+        # every worker receives a cross-worker revocation bound to the exact
+        # sessions that were revoked.
+        by_user: dict = {}
+        try:
+            rows = self._db.fetch_all(
+                "SELECT id, user_id FROM auth_sessions WHERE revoked = 0"
+            )
+        except Exception as exc:  # pragma: no cover - DB double without fetch_all
+            logger.debug(f"site-wide logout session enumeration failed: {exc}")
+            rows = []
+        for row in rows or []:
+            try:
+                uid = int(row["user_id"])
+                sid = int(row["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            by_user.setdefault(uid, []).append(sid)
+
         self._db.execute("UPDATE auth_sessions SET revoked = 1 WHERE revoked = 0")
         # Invalidate after the write so a concurrent verify_token cannot
         # re-cache a still-valid row in between (as in logout_all above).
         invalidate_pattern("token_verify:*")
+        for uid, session_ids in by_user.items():
+            # Best-effort: the authoritative revoke has already committed.
+            # Bind the close to the exact revoked ids so a replay cannot
+            # close a socket established under a newer session.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    uid,
+                    "session_revoked",
+                    detail={"revoke": True, "session_ids": session_ids},
+                )
+            except Exception as exc:
+                logger.debug(f"site-wide logout session_revoked alert failed: {exc}")
         logger.info("Site-wide session purge: all users logged out")
         return 1
 
