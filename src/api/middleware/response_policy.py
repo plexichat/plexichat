@@ -27,13 +27,13 @@ PERMISSIONS_POLICY_VALUE = (
     b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 )
 
-CSP_API = b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+CSP_API = b"default-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
 CSP_MEDIA = (
-    b"default-src 'none'; img-src 'self' data: blob: *; "
+    b"default-src 'none'; object-src 'none'; img-src 'self' data: blob: *; "
     b"media-src 'self' *; frame-ancestors *"
 )
 CSP_SPA = (
-    b"default-src 'self'; "
+    b"default-src 'self'; object-src 'none'; "
     b"script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
     b"style-src 'self' 'unsafe-inline'; "
     b"img-src 'self' data: blob:; "
