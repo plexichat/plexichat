@@ -149,38 +149,50 @@ class MemberCrudMixin:
         now = self.manager._get_timestamp()
         member_id = self.manager._generate_id()
 
+        # A membership and its default-role grant are one privilege transition.
+        # Database.execute() auto-commits outside an explicit transaction, so a
+        # failure on the role INSERT used to leave a member row with no default
+        # role (and therefore no baseline permissions). Commit both writes
+        # together so a failed grant undoes the membership.
+        self.db.begin_transaction()
         try:
-            self.db.execute(
-                """INSERT INTO srv_members (id, server_id, user_id, joined_at, updated_at, inviter_id, is_temporary)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    member_id,
-                    server_id,
-                    user_id,
-                    now,
-                    now,
-                    inviter_id,
-                    1 if temporary else 0,
-                ),
-            )
-        except Exception as e:
-            if "UniqueViolation" in type(e).__name__ or "duplicate key" in str(e):
-                # Race condition: member was added between check and insert
-                result = self.get_member(server_id, user_id)
-                if result:
-                    return result
-            raise
+            try:
+                self.db.execute(
+                    """INSERT INTO srv_members (id, server_id, user_id, joined_at, updated_at, inviter_id, is_temporary)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        member_id,
+                        server_id,
+                        user_id,
+                        now,
+                        now,
+                        inviter_id,
+                        1 if temporary else 0,
+                    ),
+                )
+            except Exception as e:
+                if "UniqueViolation" in type(e).__name__ or "duplicate key" in str(e):
+                    # Race condition: member was added between check and insert
+                    self.db.rollback()
+                    result = self.get_member(server_id, user_id)
+                    if result:
+                        return result
+                raise
 
-        default_role = self.db.fetch_one(
-            "SELECT id FROM srv_roles WHERE server_id = ? AND is_default = 1",
-            (server_id,),
-        )
-        if default_role:
-            self.db.execute(
-                """INSERT INTO srv_member_roles (id, member_id, role_id, assigned_at)
-                   VALUES (?, ?, ?, ?)""",
-                (self.manager._generate_id(), member_id, default_role["id"], now),
+            default_role = self.db.fetch_one(
+                "SELECT id FROM srv_roles WHERE server_id = ? AND is_default = 1",
+                (server_id,),
             )
+            if default_role:
+                self.db.execute(
+                    """INSERT INTO srv_member_roles (id, member_id, role_id, assigned_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (self.manager._generate_id(), member_id, default_role["id"], now),
+                )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         self.manager._log_audit(
             server_id, user_id, AuditLogAction.MEMBER_JOIN, "member", user_id
