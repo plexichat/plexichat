@@ -216,6 +216,58 @@ def _enforce_invite_redeem_guess_limit(user_id, request: Optional[Request]) -> N
         )
 
 
+def _invite_issuer_authority_is_live(servers_mod, invite_code: str) -> bool:
+    """Re-derive the inviter's ``invites.create`` grant before redemption.
+
+    An invite code is a bearer credential minted under the issuer's LIVE
+    channel-scoped ``invites.create`` grant. The mint path checks that grant,
+    but the redemption path used to trust only the invite row's
+    revoked/expiry/uses state: a code stayed redeemable after the issuer lost
+    the role or permission that authorised creating it (a check/use TOCTOU
+    with no actor binding at accept time). Resolve the issuer from the row and
+    re-check the SAME permission against current permission rows before the
+    credential is consumed.
+
+    A denied grant, malformed ids or a lookup fault fail closed (False). An
+    invite that does NOT resolve returns True and is left to the authoritative
+    core redemption: that keeps the guess budget in front of every unknown
+    code, so this recheck never becomes a code-space scanning shortcut. The
+    production servers module always exposes both helpers; the capability
+    probe exists only so a narrow in-test double that exposes just
+    ``use_invite`` still exercises the core redemption path, exactly like the
+    membership probe in ``_viewer_is_server_member`` defers to ``get_server``
+    when unavailable.
+    """
+    lookup = getattr(servers_mod, "get_invite", None)
+    perm_check = getattr(servers_mod, "has_permission", None)
+    if lookup is None or perm_check is None:
+        return True
+    try:
+        invite = lookup(invite_code)
+    except Exception as exc:
+        logger.debug(f"invite issuer lookup failed: {exc}")
+        return False
+    if not invite:
+        # Let the authoritative core path spend the guess budget first and
+        # return its own uniform 404; never short-circuit unknown codes here.
+        return True
+    try:
+        inviter_id = int(getattr(invite, "inviter_id", None))
+        server_id = int(getattr(invite, "server_id", None))
+        channel_id = int(getattr(invite, "channel_id", None))
+    except (TypeError, ValueError):
+        return False
+    if inviter_id <= 0 or server_id <= 0 or channel_id <= 0:
+        return False
+    try:
+        return bool(
+            perm_check(inviter_id, server_id, "invites.create", channel_id)
+        )
+    except Exception as exc:
+        logger.debug(f"invite issuer permission recheck failed: {exc}")
+        return False
+
+
 def _viewer_is_server_member(servers_mod, server_id, user_id) -> Optional[bool]:
     """Cheap, live membership verdict for a warm invite-metadata entry.
 
@@ -614,6 +666,23 @@ class ChannelInvitesMixin(ChannelBase):
         try:
             try:
                 invite_code = require_invite_code(invite_code)
+                # Bind this bearer credential to the issuer's live authority.
+                # Without the recheck a code minted while the issuer held
+                # ``invites.create`` stays cashable after that grant (or the
+                # issuer's membership/role) is revoked. Fail closed with the
+                # same static 404 every other unusable invite state uses, so
+                # the recheck adds no code-validity oracle. Unknown codes are
+                # deferred to the core so the budget below still guards them.
+                if not _invite_issuer_authority_is_live(servers_mod, invite_code):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {
+                                "code": 404,
+                                "message": "Invite not found or expired",
+                            }
+                        },
+                    )
                 # Bound online guessing of this bearer credential BEFORE any
                 # code lookup. Wrong guesses consume the same budget as real
                 # attempts; the shared counter is keyed on the authoritative
