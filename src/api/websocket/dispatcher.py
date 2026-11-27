@@ -1409,6 +1409,22 @@ class GatewayDispatcher:
                 continue
             if not filter_event_by_intents(event, conn.intents):
                 continue
+            # LIVE choke-point re-check. The member ids resolved above are a
+            # routing snapshot: a member removed from the guild after that
+            # lookup still received this private server-scoped frame on an
+            # open socket. Every other private LIVE fan-out re-checks the
+            # recipient here; use the channel-less guild scope so CURRENT
+            # membership is verified per connection. A verified removal
+            # withholds the frame; an authority that cannot be consulted
+            # keeps the established LIVE fallback policy.
+            if not self._live_dispatch_authorized(
+                getattr(conn, "user_id", None), (server_id, None)
+            ):
+                logger.debug(
+                    f"Dropping live server broadcast for connection "
+                    f"{conn.connection_id}: no longer a member of server {server_id}"
+                )
+                continue
 
             payload = self._build_dispatch_payload(conn, event, data_key=data_key)
             tasks.append(self._send_to_connection(conn, payload))
