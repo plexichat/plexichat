@@ -321,6 +321,19 @@ _AUTH_STATE_TABLES = (
     # channel kept granting channel-scoped access for the cache TTL.
     # Re-read the authoritative row on every gate check.
     "srv_channels",
+    # Automod rules carry moderation-authorization state: the ``enabled`` flag
+    # gates whether a rule fires. AutoModManager._get_server_rules reads the
+    # enabled set through a cacheable fetch_all over automod_rules alone
+    # (``... WHERE server_id = ? AND enabled = 1``). A peer worker disabling a
+    # rule cannot evict this instance's cached enabled=1 row, so a revoked rule
+    # keeps sanctioning messages for the cache TTL. Re-read on every evaluation.
+    "automod_rules",
+    # Automod exemptions are authorization grants: a channel/role exemption row
+    # makes ExemptionMixin._is_exempt return True through a cacheable fetch_one
+    # over automod_exemptions alone. A peer worker removing the exemption cannot
+    # evict this instance's cached row, so a revoked exemption keeps letting that
+    # target bypass automod for the cache TTL. Re-read on every check.
+    "automod_exemptions",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
