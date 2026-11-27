@@ -446,7 +446,7 @@ async def get_export_status(
     # gate. For a bot credential ``user_id`` is the owner, so without this
     # guard a bot passes the gate and reads the owner's private export status.
     require_user_token(current_user)
-    require_snowflake(channel_id, "channel_id", "Invalid channel ID")
+    cid = require_snowflake(channel_id, "channel_id", "Invalid channel ID")
     export_id = _validate_export_id(export_id)
     try:
         db = api.get_db()
@@ -461,9 +461,19 @@ async def get_export_status(
                 db, MessageRepository(db), ParticipantRepository(db)
             )
             status = svc.get_export_status(export_id)
+            # Re-authorize against CURRENT membership/channel grants. Record
+            # ownership is a point-in-time snapshot: a viewer denied view on
+            # the backing channel must not keep reading the stored export
+            # message metadata (count, file_url) for the rest of its TTL.
+            # Same fail-closed gate the download route already applies.
+            _require_export_download_access(
+                api.get_servers(), db, cid, current_user.user_id
+            )
         finally:
             if db:
                 db.close()
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Export status check failed: {e}", exc_info=True)
         raise HTTPException(
