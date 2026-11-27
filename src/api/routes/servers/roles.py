@@ -12,6 +12,7 @@ from src.api.schemas.servers import (
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core.database import cached, invalidate_pattern
 from src.core.security.hardening import parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 from src.core.events.gateway_emit import (
@@ -165,7 +166,11 @@ async def get_server_roles(
             RoleResponse(
                 id=SnowflakeID(r.id),
                 server_id=SnowflakeID(sid),
-                name=r.name,
+                # Read-time scrub: the stored role name is administrator- or
+                # role-manager-supplied free text. Write-time UIText guards only
+                # new rows, so a legacy row carrying a pasted credential would
+                # otherwise be echoed verbatim by this member-facing role list.
+                name=redact_secrets(r.name),
                 color=getattr(r, "color", None),
                 position=getattr(r, "position", 0),
                 permissions=getattr(r, "permissions", {}),
