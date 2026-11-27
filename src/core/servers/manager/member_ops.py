@@ -232,15 +232,34 @@ class MemberOpsMixin(ServerProtocol):
         if not member:
             raise MemberNotFoundError("Not a member of this server")
 
-        self._db.execute(
-            "DELETE FROM srv_member_roles WHERE member_id = ?",
-            (member.id,),
+        # SECURITY: the role-grant deletion and the membership deletion used
+        # to be separate autocommit writes (SQLite runs with isolation_level=None).
+        # A failure after the role grants were deleted left the member in the
+        # server with none of their grants -- a half-applied leave. Hold both
+        # deletions in ONE transaction so a failed write rolls both back. DB
+        # doubles without transaction control keep the legacy autocommit path.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-
-        self._db.execute(
-            "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
-            (server_id, user_id),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "DELETE FROM srv_member_roles WHERE member_id = ?",
+                (member.id,),
+            )
+            self._db.execute(
+                "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (server_id, user_id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         if self._messaging:
             try:
