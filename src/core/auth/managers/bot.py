@@ -131,6 +131,27 @@ class BotMixin(AuthManagerProtocol):
 
         self._db.begin_transaction()
         try:
+            # SECURITY: the ``bots.create`` verdict and the delegation
+            # ceiling were derived BEFORE this transaction, across the
+            # username/quota probes and validation. A permission revocation
+            # can land in that gap and still mint a long-lived bot
+            # credential. Re-derive the owner authority from the table under
+            # the held transaction and fail closed.
+            fresh_owner_row = self._db.fetch_one(
+                "SELECT permissions FROM auth_users WHERE id = ?", (owner_id,)
+            )
+            fresh_owner_perms = (
+                permissions_from_json(fresh_owner_row["permissions"])
+                if fresh_owner_row
+                else {}
+            )
+            if not has_permission(fresh_owner_perms, "bots.create"):
+                raise PermissionDeniedError("Missing required permission: bots.create")
+            for permission, allowed in requested_perms.items():
+                if allowed and not has_permission(fresh_owner_perms, permission):
+                    raise PermissionDeniedError(
+                        f"Cannot grant bot permission not held by owner: {permission}"
+                    )
             self._db.execute(
                 "INSERT INTO auth_users (id, account_type, username, password_hash, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
