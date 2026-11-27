@@ -15,6 +15,21 @@ from src.core.embeds.models import Embed, EmbedType
 from .protocol import EmbedManagerProtocol
 
 
+def _is_embed_creator(creator_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` creator id from the authoritative row proves ownership.
+
+    ``_row_to_embed`` copies ``embed_embeds.created_by`` verbatim, so a
+    malformed-but-coercible value (a float id such as ``7.0``, or ``True``)
+    compares equal to a *different* caller's genuine integer id. The loose
+    ``!=`` owner checks let a stranger rewrite or delete somebody else's
+    embed. Fail closed when the row cannot attest to an integer creator.
+    ``type()`` (not ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(creator_id) is not int:
+        return False
+    return creator_id == int(user_id)
+
+
 class EmbedCRUDMixin(EmbedManagerProtocol):
     """
     Mixin providing create, update, and delete operations for embeds.
@@ -245,7 +260,7 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
         if not embed:
             raise EmbedNotFoundError("Embed not found")
 
-        if embed.created_by != user_id:
+        if not _is_embed_creator(embed.created_by, user_id):
             raise PermissionDeniedError("Can only update own embeds")
 
         embed_data = {
@@ -437,7 +452,7 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
         if not embed:
             raise EmbedNotFoundError("Embed not found")
 
-        if embed.created_by != user_id:
+        if not _is_embed_creator(embed.created_by, user_id):
             raise PermissionDeniedError("Can only delete own embeds")
 
         self._db.execute("DELETE FROM embed_fields WHERE embed_id = ?", (embed_id,))
