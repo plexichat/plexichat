@@ -175,12 +175,16 @@ class SettingsMixin(NotificationProtocol):
 
         if server_id is not None:
             existing = self._db.fetch_one(
-                "SELECT id FROM notif_settings WHERE user_id = ? AND server_id = ?",
+                "SELECT id, level, dm_notifications, suppress_everyone, "
+                "suppress_roles, mobile_push FROM notif_settings "
+                "WHERE user_id = ? AND server_id = ?",
                 (user_id, server_id),
             )
         else:
             existing = self._db.fetch_one(
-                "SELECT id FROM notif_settings WHERE user_id = ? AND server_id IS NULL",
+                "SELECT id, level, dm_notifications, suppress_everyone, "
+                "suppress_roles, mobile_push FROM notif_settings "
+                "WHERE user_id = ? AND server_id IS NULL",
                 (user_id,),
             )
 
@@ -188,12 +192,25 @@ class SettingsMixin(NotificationProtocol):
         if isinstance(level, str):
             level = NotificationLevel(level)
 
-        dm_notifications = kwargs.get("dm_notifications", True)
-        suppress_everyone = kwargs.get("suppress_everyone", False)
-        suppress_roles = kwargs.get("suppress_roles", False)
-        mobile_push = kwargs.get("mobile_push", True)
+        dm_notifications = bool(kwargs.get("dm_notifications", True))
+        suppress_everyone = bool(kwargs.get("suppress_everyone", False))
+        suppress_roles = bool(kwargs.get("suppress_roles", False))
+        mobile_push = bool(kwargs.get("mobile_push", True))
 
         if existing:
+            # Identical re-save (autosave/retry/page reload) used to rewrite the
+            # row, bump updated_at, evict notif_settings:* and rebuild it on the
+            # very next read. Skip all of that when nothing actually changed.
+            unchanged = (
+                NotificationLevel(existing["level"]) == level
+                and bool(existing["dm_notifications"]) == dm_notifications
+                and bool(existing["suppress_everyone"]) == suppress_everyone
+                and bool(existing["suppress_roles"]) == suppress_roles
+                and bool(existing["mobile_push"]) == mobile_push
+            )
+            if unchanged:
+                return self.get_notification_settings(user_id, server_id)
+
             self._db.execute(
                 """UPDATE notif_settings SET
                    level = ?, dm_notifications = ?, suppress_everyone = ?,
