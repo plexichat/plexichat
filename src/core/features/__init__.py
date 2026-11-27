@@ -853,6 +853,22 @@ def set_user_features(
             updates.append("notes = ?")
             params.append(notes)
 
+        # PERF-ZA133: an admin re-save that changes nothing used to rewrite
+        # the row (bumping granted_by/granted_at) and evict every cached
+        # GET for this user. The very next tier or rate-limit check rebuilt
+        # the cache and re-read the row. Short-circuit identical values
+        # before any write or invalidation; a genuine change still writes
+        # and evicts exactly once, and a new key still takes the INSERT
+        # path below.
+        unchanged = (
+            (rate_limit_tier is None or rate_limit_tier == existing.rate_limit_tier)
+            and (expires_at is None or expires_at == existing.expires_at)
+            and (notes is None or notes == existing.notes)
+        )
+        if unchanged:
+            logger.info(f"User {user_id} features unchanged; skipping no-op write")
+            return existing
+
         updates.append("granted_by = ?")
         params.append(admin_id)
         updates.append("granted_at = ?")
