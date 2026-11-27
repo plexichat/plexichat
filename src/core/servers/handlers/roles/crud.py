@@ -460,6 +460,36 @@ class RoleCrudMixin(RoleHandlerProtocol):
                 if not is_postgres:
                     self.db.begin_transaction()
 
+                # SECURITY: the ``roles.manage`` verdict, the editor's permission
+                # payload and the role-edit hierarchy decision were all resolved
+                # BEFORE this transaction acquired the shared 142 -> 143 advisory
+                # locks. A peer ``update_role`` (serialized on those same locks)
+                # can revoke the editor's authority in that gap, yet the write
+                # below only CAS-checks the role's position -- not the editor's
+                # authority. Re-derive the whole verdict under the held lock,
+                # immediately before the privileged permissions UPDATE, so a
+                # revocation that landed in the gap is observed and fails closed.
+                self.manager.require_permission(
+                    user_id, role.server_id, "roles.manage"
+                )
+                fresh_editor_perms = self.get_permissions(user_id, role.server_id)
+                if permissions is not None:
+                    check_permissions_grantable(fresh_editor_perms, permissions)
+                fresh_user_roles = self.manager._get_member_role_rows(
+                    role.server_id, user_id
+                )
+                fresh_server = self.manager.get_server(role.server_id, user_id)
+                if not role_edit_decision(
+                    user_id=user_id,
+                    user_roles=fresh_user_roles,
+                    target_position=role.position,
+                    permissions=fresh_editor_perms,
+                    is_owner=_is_genuine_owner(fresh_server, user_id),
+                ):
+                    raise RoleHierarchyError(
+                        "Cannot modify a role at or above your highest role"
+                    )
+
                 cursor = self.db.execute(query, (*set_params, role_id, role.position))
                 rowcount = getattr(cursor, "rowcount", None)
                 if isinstance(rowcount, int) and rowcount <= 0:
