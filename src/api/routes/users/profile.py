@@ -2,7 +2,7 @@
 Profile mixin - User profile CRUD route handlers.
 """
 
-from fastapi import HTTPException, Depends
+from fastapi import HTTPException, Depends, Request
 
 import src.api as api
 import utils.logger as logger
@@ -31,6 +31,13 @@ from .helpers import (
     authenticated_cache_key,
     require_user_token,
 )
+
+# Self-service profile changes (email, privacy fields, account deletion
+# state) are security-relevant state transitions. Record successful
+# mutations in the shared audit sink with the server-authenticated actor --
+# the verified token's user id, never an id supplied by the caller. Mirrors
+# the device-trust routes.
+from src.api.routes.admin._audit import log_admin_mutation
 
 
 class ProfileMixin:
@@ -106,6 +113,7 @@ class ProfileMixin:
         self,
         body: UserUpdateRequest,
         current_user: TokenInfo = Depends(get_current_user),
+        request: Request = None,
     ) -> UserResponse:
         require_user_token(current_user)
         auth = api.get_auth()
@@ -118,6 +126,12 @@ class ProfileMixin:
 
         try:
             update_data = body.model_dump(exclude_unset=True)
+            # Snapshot requested field names before the handler pops keys
+            # into the auth/profile-manager calls. Only names are audited,
+            # never values (which may include a new password).
+            audit_fields = sorted(
+                key for key in update_data if key != "current_password"
+            )
             password_challenge_verified = False
 
             if "password" in update_data and update_data["password"]:
@@ -299,6 +313,20 @@ class ProfileMixin:
                 )
             except Exception as ge:
                 logger.debug(f"emit_user_update failed: {ge}")
+
+            # AUDIT: a successful self-service profile mutation is a
+            # security-relevant state change. Exactly one queryable row is
+            # written with the server-authenticated actor (int token user id)
+            # and the changed field names. A refused mutation raises before
+            # this point and is therefore never recorded as a success.
+            log_admin_mutation(
+                request,
+                int(current_user.user_id),
+                "user.profile.update",
+                "user",
+                int(current_user.user_id),
+                details={"fields": audit_fields},
+            )
             return _user_to_response(user, include_private=True)
         except HTTPException:
             raise
@@ -430,6 +458,7 @@ class ProfileMixin:
         self,
         body: UserDeletionRequest,
         current_user: TokenInfo = Depends(get_current_user),
+        request: Request = None,
     ) -> SuccessResponse:
         require_user_token(current_user)
         auth = api.get_auth()
@@ -450,6 +479,18 @@ class ProfileMixin:
                 user_id=current_user.user_id,
                 password=body.password,
                 totp_code=body.code,
+            )
+
+            # AUDIT: scheduling deletion freezes the account and starts the
+            # grace-period countdown. Bind the row to the server-authenticated
+            # actor, never a caller-supplied id.
+            log_admin_mutation(
+                request,
+                int(current_user.user_id),
+                "account.deletion.schedule",
+                "user",
+                int(current_user.user_id),
+                details={"action": "SCHEDULED"},
             )
 
             logger.info(f"User {current_user.user_id} scheduled account deletion")
