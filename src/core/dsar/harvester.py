@@ -1,13 +1,19 @@
+import os
+import re
 import time
 import threading
+from pathlib import Path
 from typing import Optional
 
 import utils.config as config
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, safe_join
+
 from .collector import DataCollector
 from .export_formats import ExportFormatGenerator
 from .config import export_quotas, get_dsar_config
 from .privacy import assert_export_ready
+from .security import InvalidExportInput, validate_export_id
 
 
 def _export_subject_is_active(db, user_id) -> bool:
@@ -270,6 +276,41 @@ class DSARHarvester:
             )
         return count
 
+    def _expired_export_path_is_safe(self, request) -> bool:
+        """Confine an expired export's stored path to the DSAR export root.
+
+        ``dsar_requests.storage_path`` is read back from a table shared with
+        other workers, so the TTL sweep treats it as untrusted. The scrub's
+        legacy local fallback deletes absolute paths verbatim; a tampered row
+        could otherwise turn expiry cleanup into an arbitrary-file delete, or
+        delete another subject's artifact by guessing its request id.
+        """
+        storage_path = request.get("storage_path")
+        if not storage_path:
+            return True
+        storage_path = str(storage_path)
+        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
+        try:
+            export_root = Path(
+                config.get("dsar", {}).get("local_path", default_local)
+            ).expanduser().resolve()
+            # resolve() + realpath comparison rejects ".." traversal, symlink
+            # escapes and absolute paths pointing outside the export store.
+            safe_join(str(export_root), storage_path)
+        except (OSError, ValueError, HardeningViolation):
+            return False
+
+        # Id binding: when the artifact name uses the current DSAR scheme it
+        # must carry this row's own id, never a guessed subject's id.
+        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
+        if match:
+            try:
+                if int(match.group(1)) != validate_export_id(request.get("id")):
+                    return False
+            except (InvalidExportInput, ValueError):
+                return False
+        return True
+
     def _cleanup_expired(self):
         """Expire ready requests whose retention window has passed.
 
@@ -297,14 +338,22 @@ class DSARHarvester:
                 manager = DSARManager(self._db)
                 ids = []
                 for req in expired:
+                    row = dict(req)
+                    if not self._expired_export_path_is_safe(row):
+                        logger.warning(
+                            f"Harvester: skipping expired export for request "
+                            f"{row.get('id')}: storage_path escapes the export "
+                            f"root or is not bound to this request id"
+                        )
+                        continue
                     try:
-                        manager._scrub_export_files(dict(req))
+                        manager._scrub_export_files(row)
                     except Exception as scrub_err:
                         logger.error(
                             f"Harvester: failed to delete expired export "
-                            f"file for request {req.get('id')}: {scrub_err}"
+                            f"file for request {row.get('id')}: {scrub_err}"
                         )
-                    ids.append(req["id"])
+                    ids.append(row["id"])
 
                 # Chunked IN() keeps the statement under SQLite's variable cap
                 # while still collapsing a typical expiry batch to one query.
