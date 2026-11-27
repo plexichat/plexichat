@@ -452,6 +452,19 @@ class StickerManager(StickerUsageDiscoveryMixin):
         try:
             if atomic_sql is not None and not is_postgres:
                 self._db.begin_transaction()
+            # SECURITY: the ``server.manage`` verdict computed by the early
+            # ``_check_server_permission`` call was derived BEFORE this
+            # transaction/lock. Role/permission changes run on advisory
+            # namespaces 141/142/143, disjoint from this pack quota lock
+            # (121/122), so the actor can lose the grant in the check->write
+            # gap and still mint a pack. Re-derive the verdict under the held
+            # transaction/lock and fail closed.
+            if pack_type == PackType.SERVER and not self._check_server_permission(
+                user_id, server_id
+            ):
+                raise PermissionDeniedError(
+                    "Missing permission to manage server", "server.manage"
+                )
             if atomic_sql is not None:
                 cursor = self._db.execute(atomic_sql, insert_params + guard_params)
                 # rowcount 0 means the authoritative guard found the bucket
