@@ -27,6 +27,10 @@ MAX_EXEMPT_IDS = 256
 #: it is documented as a local compose service (``http://shieldstral:8080``) and
 #: must keep reaching internal addresses.
 MAX_AI_URL_LENGTH = 2048
+
+#: Only the four known AI backends plus a few toggles belong in
+#: this map; the admin config route merges it into a persisted JSON blob.
+MAX_AI_CONFIG_KEYS = 16
 _AI_BACKEND_URL_FIELDS = {
     "custom": ("endpoint_url", False),
     "openai": ("api_url", True),
@@ -184,7 +188,9 @@ class AutomodConfigUpdateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     enabled: Optional[bool] = None
-    ai: Optional[Dict[str, Any]] = None
+    ai: Optional[Dict[str, Any]] = Field(
+        None, max_length=MAX_AI_CONFIG_KEYS, description="AI backend config"
+    )
 
     @field_validator("ai")
     @classmethod
