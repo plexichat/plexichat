@@ -281,6 +281,11 @@ class RolePermissionMixin(RoleHandlerProtocol):
                     "voice.connect",
                     "messages.attach_files",
                     "messages.embed_links",
+                    # A timed-out member is suspended from interacting with
+                    # the server. Minting fresh bearer invitations is an
+                    # interaction: without this gate a suspended member can
+                    # keep onboarding new accounts for the whole timeout.
+                    "invites.create",
                 ]
                 for perm in restricted_perms:
                     result[perm] = False
