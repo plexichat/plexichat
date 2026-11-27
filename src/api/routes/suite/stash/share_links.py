@@ -6,6 +6,7 @@ import logging
 from fastapi import Depends, HTTPException, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashDownloadTicketResponse,
@@ -100,6 +101,7 @@ async def create_share_link(
     body: StashShareLinkCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashShareLinkResponse:
+    require_user_token(current_user)
     """Create an opaque, optionally password-protected read-only link."""
     try:
         link = _manager().create_share_link(
@@ -130,6 +132,7 @@ async def list_share_links(
     item_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashShareLinkListResponse:
+    require_user_token(current_user)
     try:
         links = _manager().list_share_links(
             current_user.user_id, parse_stash_id(item_id, "item id")
@@ -157,6 +160,7 @@ async def revoke_share_link(
     link_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    require_user_token(current_user)
     try:
         _manager().revoke_share_link(
             current_user.user_id, parse_stash_id(link_id, "share link id")
@@ -182,6 +186,7 @@ async def resolve_share_link(
     request: Request = None,  # type: ignore[assignment]
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashShareLinkResolveResponse:
+    require_user_token(current_user)
     """Resolve a share link to its target media object (read-only)."""
     # Gate BEFORE the manager's password check so wrong guesses consume the
     # budget too; otherwise only successful logins would be counted. Charge the
@@ -214,6 +219,7 @@ async def share_link_download(
     request: Request = None,  # type: ignore[assignment]
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashDownloadTicketResponse:
+    require_user_token(current_user)
     """Issue a download ticket to a share-link recipient (read-only).
 
     The share link's token + password are the recipient's authorization. The

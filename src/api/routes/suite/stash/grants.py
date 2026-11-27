@@ -8,6 +8,7 @@ import src.api as api
 from fastapi import Depends, HTTPException, Query, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashDownloadRedeemRequest,
@@ -192,6 +193,7 @@ async def grant_item(
     body: StashGrantRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashGrantResponse:
+    require_user_token(current_user)
     try:
         grant = _manager().grant(
             current_user.user_id,
@@ -225,6 +227,7 @@ async def create_download_ticket(
     ttl_seconds: int = Query(300, ge=1, le=300),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashDownloadTicketResponse:
+    require_user_token(current_user)
     """Create a short-lived opaque ticket after checking download permission."""
     try:
         ticket = _manager().create_download_ticket(
@@ -260,6 +263,7 @@ async def redeem_download_ticket(
     current_user: TokenInfo = Depends(get_current_user),
     request: Request = None,  # type: ignore[assignment]
 ) -> StashDownloadRedeemResponse:
+    require_user_token(current_user)
     """Redeem a ticket once and recheck item authorization at use time."""
     try:
         # Bound online guessing of this bearer credential BEFORE any ticket
@@ -338,6 +342,7 @@ async def revoke_grant(
     grant_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    require_user_token(current_user)
     """Revoke a share grant; revoked grants cannot redeem future tickets."""
     try:
         _manager().revoke_grant(

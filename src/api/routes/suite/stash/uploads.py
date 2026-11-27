@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException, status
 from starlette.concurrency import run_in_threadpool
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashFileUploadRequest,
@@ -48,6 +49,7 @@ async def upload_file(
     body: StashFileUploadRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     """Upload file bytes to Stash: store a media object, then reference it.
 
     The bytes go through the existing media storage boundary (which owns

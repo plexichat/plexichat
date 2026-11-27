@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import Depends, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, NullableSnowflakeIDParam
 from src.api.schemas.stash import (
     StashItemCreateRequest,
@@ -43,6 +44,7 @@ async def list_items(
     pinned: Optional[bool] = Query(None),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemListResponse:
+    require_user_token(current_user)
     """List metadata visible to the current user, with bounded search/paging.
 
     ``cursor`` is the opaque ``next_cursor``-style offset issued by the
@@ -103,6 +105,7 @@ async def create_item(
     body: StashItemCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     """Create a Stash item without accepting a filesystem path."""
     try:
         item = _manager().create_item(

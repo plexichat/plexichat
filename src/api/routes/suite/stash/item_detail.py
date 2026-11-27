@@ -3,6 +3,7 @@
 from fastapi import Depends, HTTPException, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashItemResponse,
@@ -30,6 +31,7 @@ async def get_item(
     item_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     try:
         return _item_response(
             _manager().get_item(
@@ -57,6 +59,7 @@ async def update_item(
     body: StashItemUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     try:
         fields = body.model_dump(exclude_unset=True)
         if "collection_id" in fields and fields["collection_id"] is not None:
@@ -87,6 +90,7 @@ async def pin_item(
     body: StashPinRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     try:
         return _item_response(
             _manager().set_pinned(
@@ -113,6 +117,7 @@ async def delete_item(
     item_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    require_user_token(current_user)
     try:
         _manager().delete_item(current_user.user_id, parse_stash_id(item_id, "item id"))
     except (ValueError, TypeError) as exc:
@@ -135,6 +140,7 @@ async def restore_item(
     item_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     """Restore a soft-deleted item after rechecking ownership/management access."""
     try:
         return _item_response(

@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Query
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashVersionDiffResponse,
@@ -31,6 +32,7 @@ async def diff_versions(
     ),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashVersionDiffResponse:
+    require_user_token(current_user)
     """Return a structured diff between two stored versions."""
     try:
         diff = _manager().diff_versions(

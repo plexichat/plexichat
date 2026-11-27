@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashCollectionCreateRequest,
@@ -38,6 +39,7 @@ async def list_collections(
     server_id: Optional[str] = Query(None, max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionListResponse:
+    require_user_token(current_user)
     try:
         parsed_server = (
             parse_stash_id(server_id, "server id") if server_id is not None else None
@@ -75,6 +77,7 @@ async def create_collection(
     body: StashCollectionCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionResponse:
+    require_user_token(current_user)
     try:
         collection = _manager().create_collection(
             current_user.user_id,
@@ -103,6 +106,7 @@ async def grant_collection(
     body: StashCollectionGrantRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionGrantResponse:
+    require_user_token(current_user)
     """Share a collection; contained items inherit the grant."""
     try:
         grant = _manager().grant_collection(
@@ -135,6 +139,7 @@ async def list_collection_grants(
     collection_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionGrantListResponse:
+    require_user_token(current_user)
     try:
         grants = _manager().list_collection_grants(
             current_user.user_id, parse_stash_id(collection_id, "collection id")
@@ -168,6 +173,7 @@ async def revoke_collection_grant(
     grant_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    require_user_token(current_user)
     try:
         _manager().revoke_collection_grant(
             current_user.user_id, parse_stash_id(grant_id, "grant id")
