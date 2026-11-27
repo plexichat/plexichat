@@ -25,11 +25,13 @@ from src.core.security.hardening import (
     reject_control_characters,
 )
 from src.core.artifacts.capabilities import (
+    artifact_type_capability,
     capability_allows_artifact,
     get_capability,
     is_usable,
 )
 from src.core.artifacts.models import Artifact
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.suite.registry.schema import AppManifest, CapabilityProjection
 from src.core.suite.registry.service import (
     SUITE_MANIFESTS,
@@ -370,6 +372,33 @@ def _member_server_ids(user_id: int, limit: int = 100) -> List[int]:
     return ids
 
 
+#: Request-local key prefix for the shared-feed artifact capability gate. The
+#: suffix is a closed capability name (``artifact_type_capability``), so the key
+#: space is bounded and never carries a user id or artifact id. A distinct
+#: prefix from the WebSocket gate keeps the two loaders' verdicts separate.
+_SHARED_CAPABILITY_KEY = "suite-shared-artifact-capability:"
+
+
+def _shared_capability_allows(artifact_type: Any) -> bool:
+    """Resolve one config-derived artifact capability verdict per request.
+
+    The shared Suite feed applies ``capability_allows_artifact`` to every row.
+    The verdict depends only on the artifact type (mapped through the closed
+    ``artifact_type_capability`` vocabulary) and the process config, both fixed
+    for the life of a request. Different types that map to the same capability
+    share one verdict, exactly as the evaluator itself does. The request-local
+    store holds an immutable bool under a bounded key space and cannot outlive
+    the ASGI request, so no user/scope boundary is crossed.
+    """
+    feature = artifact_type_capability(artifact_type)
+    return bool(
+        coalesced_cache_get(
+            f"{_SHARED_CAPABILITY_KEY}{feature}",
+            loader=lambda: capability_allows_artifact(artifact_type),
+        )
+    )
+
+
 def _shared_artifacts(
     user_id: int,
     server_ids: List[int],
@@ -415,7 +444,7 @@ def _shared_artifacts(
     items = [
         _artifact_home_item(artifact)
         for artifact in _suite_artifacts(artifacts)
-        if capability_allows_artifact(artifact.artifact_type)
+        if _shared_capability_allows(artifact.artifact_type)
         and authorized(artifact.server_id)
     ]
     return _sort_and_bound(items, int(limit))
