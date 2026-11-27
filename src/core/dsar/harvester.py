@@ -10,6 +10,40 @@ from .config import export_quotas, get_dsar_config
 from .privacy import assert_export_ready
 
 
+def _export_subject_is_active(db, user_id) -> bool:
+    """Re-check the live state of an approved export's target subject.
+
+    A ``dsar_requests`` approval is a deferred capability consumed by this
+    worker outside HTTP auth, while the admin lock/status-toggle and the
+    deletion-freeze paths write ``auth_users`` directly. A subject can
+    therefore be locked, frozen, purged or deleted after approval. Fail
+    closed when the owner row is missing, unreadable, locked or not active,
+    so no fresh PII artifact is generated for an account that can no longer
+    act.
+    """
+    try:
+        row = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (user_id,),
+        )
+    except Exception as exc:
+        logger.warning(
+            f"Harvester: export subject state lookup failed for {user_id}: {exc}"
+        )
+        return False
+    if not row:
+        return False
+    if hasattr(row, "get"):
+        locked = row.get("account_locked")
+        deletion_status = row.get("deletion_status")
+    else:
+        locked = row[0] if len(row) > 0 else None
+        deletion_status = row[1] if len(row) > 1 else None
+    if bool(locked):
+        return False
+    return str(deletion_status or "active").lower() in ("active", "none", "")
+
+
 class DSARHarvester:
     """
     Automated background worker for processing DSAR requests.
@@ -358,6 +392,17 @@ class DSARHarvester:
         logger.info(
             f"Harvester: Processing DSAR request {request_id} for user {user_id}"
         )
+
+        # SECURITY: the approval row was filed while the subject was active,
+        # but it is consumed asynchronously and without HTTP auth. Re-read
+        # the authoritative auth_users state before claiming the row or
+        # collecting any PII; leave inactive approvals queued, not failed.
+        if not _export_subject_is_active(self._db, user_id):
+            logger.info(
+                f"Harvester: skipping request {request_id}: subject {user_id} "
+                "is locked, deleted or no longer active"
+            )
+            return
 
         # SECURITY (M3): the transition to 'generating' must be
         # conditional. If the user cancelled while this request sat in
