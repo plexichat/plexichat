@@ -9,6 +9,28 @@ from ..exceptions import ExemptionError
 from .protocol import AutoModProtocol
 
 
+# PERF: the role set resolved for a member is attacker-growable -- roles can be
+# created and assigned in bulk. The exemption checks below sit on the
+# per-message automod hot path and used to bind one ``?`` per held role, so a
+# sufficiently large role set crossed the repo-wide bind ceiling and failed the
+# whole message check. Chunk every id list so each statement stays within the
+# budget. The ``automod_exemptions`` lookups also bind a server id (and, for
+# the rule-scoped one, a rule id) beside the role chunk, hence the two smaller
+# sizes. Chunking preserves results: every id is still queried and a hit in any
+# chunk yields the same exemption verdict.
+_MAX_BIND_PARAMS = 500
+_ROLE_PERMISSION_CHUNK = _MAX_BIND_PARAMS            # srv_roles: id IN (...) only
+_GLOBAL_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 1          # + server_id
+_RULE_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 2            # + server_id + rule_id
+
+
+def _iter_chunks(items, size: int):
+    """Yield consecutive slices of at most ``size`` items."""
+    values = list(items)
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
 class ExemptionMixin(AutoModProtocol):
     def _get_user_role_ids(
         self, server_id: SnowflakeID, user_id: SnowflakeID
@@ -70,28 +92,30 @@ class ExemptionMixin(AutoModProtocol):
         )
 
         if role_ids:
-            placeholders = ",".join("?" * len(role_ids))
-            role_rows = self._db.fetch_all(
-                f"SELECT permissions FROM srv_roles WHERE id IN ({placeholders}) AND deleted = 0",
-                tuple(role_ids),
-            )
-            for rr in role_rows:
-                try:
-                    perms = json.loads(rr.get("permissions") or "{}")
-                except Exception:
-                    perms = {}
-                if isinstance(perms, dict) and perms.get("administrator") is True:
-                    return True
+            for role_chunk in _iter_chunks(role_ids, _ROLE_PERMISSION_CHUNK):
+                placeholders = ",".join("?" * len(role_chunk))
+                role_rows = self._db.fetch_all(
+                    f"SELECT permissions FROM srv_roles WHERE id IN ({placeholders}) AND deleted = 0",
+                    tuple(role_chunk),
+                )
+                for rr in role_rows:
+                    try:
+                        perms = json.loads(rr.get("permissions") or "{}")
+                    except Exception:
+                        perms = {}
+                    if isinstance(perms, dict) and perms.get("administrator") is True:
+                        return True
 
         if role_ids:
-            placeholders = ",".join("?" * len(role_ids))
-            role_exempt = self._db.fetch_one(
-                f"""SELECT id FROM automod_exemptions
-                    WHERE server_id = ? AND target_type = 'role' AND target_id IN ({placeholders}) AND rule_id IS NULL""",
-                (server_id, *role_ids),
-            )
-            if role_exempt:
-                return True
+            for role_chunk in _iter_chunks(role_ids, _GLOBAL_EXEMPT_CHUNK):
+                placeholders = ",".join("?" * len(role_chunk))
+                role_exempt = self._db.fetch_one(
+                    f"""SELECT id FROM automod_exemptions
+                        WHERE server_id = ? AND target_type = 'role' AND target_id IN ({placeholders}) AND rule_id IS NULL""",
+                    (server_id, *role_chunk),
+                )
+                if role_exempt:
+                    return True
 
         return False
 
@@ -131,14 +155,15 @@ class ExemptionMixin(AutoModProtocol):
             return True
 
         if held_roles:
-            placeholders = ",".join("?" * len(held_roles))
-            role_exempt = self._db.fetch_one(
-                f"""SELECT id FROM automod_exemptions
-                    WHERE server_id = ? AND target_type = 'role' AND target_id IN ({placeholders}) AND rule_id = ?""",
-                (rule.server_id, *held_roles, rule.id),
-            )
-            if role_exempt:
-                return True
+            for role_chunk in _iter_chunks(held_roles, _RULE_EXEMPT_CHUNK):
+                placeholders = ",".join("?" * len(role_chunk))
+                role_exempt = self._db.fetch_one(
+                    f"""SELECT id FROM automod_exemptions
+                        WHERE server_id = ? AND target_type = 'role' AND target_id IN ({placeholders}) AND rule_id = ?""",
+                    (rule.server_id, *role_chunk, rule.id),
+                )
+                if role_exempt:
+                    return True
 
         return False
 
