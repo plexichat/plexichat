@@ -54,6 +54,22 @@ AND (SELECT COUNT(DISTINCT CASE WHEN rr.user_id = ? THEN rr.emoji END)
 """
 
 
+def _is_genuine_conversation_owner(owner_id, user_id) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+    Both reaction-wipe paths used a loose ``conv["owner_id"] != user_id``
+    comparison. A malformed-but-coercible value in that column (a float id such
+    as ``7.0``, or ``True``) compares equal to a non-owner's integer id, so a
+    member-role participant is treated as the group owner and may wipe every
+    reaction on a message. Require a genuine integer from the row and fail
+    closed otherwise. ``type()`` (not ``isinstance``) also rejects ``bool``, an
+    ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 class ReactionOpsMixin(ReactionProtocol):
     def add_reaction(
         self, user_id: SnowflakeID, message_id: SnowflakeID, emoji: str
@@ -373,7 +389,7 @@ class ReactionOpsMixin(ReactionProtocol):
                 raise PermissionDeniedError(
                     "Cannot verify permissions to remove all reactions"
                 )
-            if conv["owner_id"] != user_id:
+            if not _is_genuine_conversation_owner(conv["owner_id"], user_id):
                 participant = self._db.fetch_one(
                     "SELECT role FROM msg_participants WHERE conversation_id = ? AND user_id = ?",
                     (msg["conversation_id"], user_id),
@@ -429,7 +445,7 @@ class ReactionOpsMixin(ReactionProtocol):
                 raise PermissionDeniedError(
                     "Cannot verify permissions to remove reactions"
                 )
-            if conv["owner_id"] != user_id:
+            if not _is_genuine_conversation_owner(conv["owner_id"], user_id):
                 participant = self._db.fetch_one(
                     "SELECT role FROM msg_participants WHERE conversation_id = ? AND user_id = ?",
                     (msg["conversation_id"], user_id),
