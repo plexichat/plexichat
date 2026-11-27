@@ -14,6 +14,7 @@ from src.api.schemas.sum import (
     SumWorkbookListResponse,
     SumWorkbookResponse,
 )
+from src.core.telemetry.scrubbing import redact_secrets
 from .helpers import _error, resolve_manager as _manager
 from .router import router
 
@@ -46,7 +47,12 @@ async def list_workbooks(
             search=search.strip() or None,
         )
         return SumWorkbookListResponse(
-            items=[SumWorkbookResponse.model_validate(item) for item in items],
+            items=[
+                SumWorkbookResponse.model_validate(
+                    {**item, "title": redact_secrets(item.get("title"))}
+                )
+                for item in items
+            ],
             total=total,
             has_more=offset + len(items) < total,
         )
@@ -191,10 +197,11 @@ async def get_workbook(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
     try:
+        workbook = _manager().get_workbook(
+            current_user.user_id, parse_id(workbook_id, "workbook_id")
+        )
         return SumWorkbookResponse.model_validate(
-            _manager().get_workbook(
-                current_user.user_id, parse_id(workbook_id, "workbook_id")
-            )
+            {**workbook, "title": redact_secrets(workbook.get("title"))}
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid workbook id") from exc
