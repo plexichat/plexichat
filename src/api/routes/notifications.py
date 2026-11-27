@@ -17,6 +17,7 @@ from src.api.schemas.notifications import NotificationsResponse, NotificationInf
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.notifications.exceptions import NotificationNotFoundError
 from src.core.security.hardening import HardeningViolation, parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 
 router = APIRouter(tags=["Notifications"])
 
@@ -63,12 +64,16 @@ def _notif_to_response(notif) -> NotificationInfo:
     elif notif.conversation_id:
         link = f"/channels/@me/{notif.conversation_id}/{notif.message_id}"
 
+    # Read-time scrub: write-time guards only cover new rows, so a legacy
+    # preview carrying a pasted credential must be scrubbed on every read.
+    preview = redact_secrets(notif.content_preview or "")
+
     return NotificationInfo(
         id=str(notif.id),
         type=notif_type,
         title=title,
-        content=notif.content_preview or "",
-        content_preview=notif.content_preview or "",
+        content=preview,
+        content_preview=preview,
         read=bool(notif.read),
         created_at=notif.created_at,
         link=link,
