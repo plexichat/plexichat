@@ -477,8 +477,14 @@ async def update_artifact(
                 # ensure_ascii=True). A compact ``ensure_ascii=False`` form
                 # undercounts non-ASCII payloads, which are escaped to
                 # ``\uXXXX`` (up to ~3x) once stored, defeating the 1 MB cap.
-                merged_size = len(json.dumps(update_fields["payload"]).encode("utf-8"))
+                # Serialize the merged payload ONCE and hand the string to the
+                # repository: ``_json_dumps`` passes a ``str`` through
+                # unchanged, so the byte gate and the persisted row share one
+                # derivation of a payload that can reach 1 MB.
+                merged_json = json.dumps(update_fields["payload"])
+                merged_size = len(merged_json.encode("utf-8"))
             except (TypeError, ValueError):
+                merged_json = None
                 merged_size = -1
             if merged_size > 1024 * 1024:
                 raise HTTPException(
@@ -490,6 +496,10 @@ async def update_artifact(
                         }
                     },
                 )
+            if merged_json is not None:
+                # The serialized string IS the representation the repository
+                # persists; no second full serialization of this payload.
+                update_fields["payload"] = merged_json
         if body.recorded is not None:
             update_fields["recorded"] = body.recorded
         if body.has_transcript is not None:
