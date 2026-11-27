@@ -350,6 +350,68 @@ def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bo
         return False
 
 
+#: Sentinel for ``_live_dispatch_authorized(thread_members=...)``: the caller
+#: did not pre-resolve the private-thread roster, so the gate resolves it once
+#: for its own connection. Explicit ``None`` means "not a private thread".
+_THREAD_MEMBERS_UNSET = object()
+
+
+def _private_thread_type(value: Any) -> bool:
+    """True only for an explicitly private thread type (enum/str/int forms)."""
+    if hasattr(value, "value"):
+        value = value.value
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() == "private"
+    return False
+
+
+def _live_private_thread_members(channel_id: Optional[int]) -> Optional[set]:
+    """CURRENT private-thread roster at the live delivery boundary.
+
+    ``get_channel`` verifies guild membership + ``channels.view`` only. It does
+    not know about the separate ``thread_members`` table, so a channel-scoped
+    private-thread frame carries a ``(guild_id, thread_id)`` scope whose live
+    re-check omits the thread-membership permission dimension. A member removed
+    from the thread after the audience snapshot but still present in the guild
+    therefore kept receiving typing / read-receipt / reaction / poll frames.
+
+    Returns the live member set for a private thread, ``None`` when no
+    authoritative thread source can answer (the surrounding LIVE fallback
+    policy), and an EMPTY set (fail closed) when the source says "private" but
+    its roster lookup raises -- an unverifiable roster must never widen the
+    audience.
+    """
+    if channel_id is None:
+        return None
+    try:
+        from src.core import threads as _threads
+
+        if not getattr(_threads, "_setup_complete", True):
+            return None
+        get_type = getattr(_threads, "get_thread_type_value", None)
+        get_members = getattr(_threads, "get_thread_member_user_ids", None)
+    except Exception:
+        return None
+    if not callable(get_type) or not callable(get_members):
+        return None
+    try:
+        thread_type = get_type(channel_id)
+    except Exception as e:
+        logger.debug(f"Live thread-type probe failed for {channel_id}: {e}")
+        return None
+    if not _private_thread_type(thread_type):
+        return None
+    try:
+        return {
+            uid for uid in (get_members(channel_id) or []) if type(uid) is int
+        }
+    except Exception as e:
+        logger.debug(f"Live thread member re-auth failed for {channel_id}: {e}")
+        return set()
+
+
 class GatewayDispatcher:
     """Dispatches events to connected WebSocket clients."""
 
@@ -504,6 +566,15 @@ class GatewayDispatcher:
         # after being removed from the channel/conversation. Derive the
         # authoritative scope once and re-check every recipient below.
         live_scope = _event_replay_scope(event)
+        # A private thread's channel scope omits the thread-membership
+        # permission dimension (get_channel only checks the guild). Resolve the
+        # invariant roster ONCE for the whole fan-out; the gate applies it per
+        # recipient so a member removed after the audience snapshot is dropped.
+        live_thread_members = (
+            _live_private_thread_members(live_scope[1])
+            if live_scope is not None and live_scope[1] is not None
+            else None
+        )
         # The actor (message author / typing sender / read-receipt owner) is
         # consumed by the LIVE DM gate's two-way block re-check. Derive once
         # for the whole fan-out; a missing/malformed id leaves that arm inert.
@@ -522,7 +593,10 @@ class GatewayDispatcher:
                 continue
 
             if not self._live_dispatch_authorized(
-                getattr(connection, "user_id", None), live_scope, live_actor_id
+                getattr(connection, "user_id", None),
+                live_scope,
+                live_actor_id,
+                thread_members=live_thread_members,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -803,6 +877,11 @@ class GatewayDispatcher:
         # an entirely unavailable authority keeps the surrounding LIVE
         # fallback policy (the producer's audience is trusted).
         live_scope = _raw_dispatch_scope(data)
+        live_thread_members = (
+            _live_private_thread_members(live_scope[1])
+            if live_scope is not None and live_scope[1] is not None
+            else None
+        )
         live_actor_id = None
         if isinstance(data, dict):
             for _actor_key in ("user_id", "from_user_id", "actor_id"):
@@ -832,7 +911,10 @@ class GatewayDispatcher:
             # With no scope and no verified block the gate returns True, so
             # benign scope-less frames and the LIVE fallback policy are intact.
             if not self._live_dispatch_authorized(
-                getattr(connection, "user_id", None), live_scope, live_actor_id
+                getattr(connection, "user_id", None),
+                live_scope,
+                live_actor_id,
+                thread_members=live_thread_members,
             ):
                 logger.debug(
                     f"Dropping live raw opcode {int(opcode)} for connection "
@@ -1083,7 +1165,11 @@ class GatewayDispatcher:
 
     @staticmethod
     def _live_dispatch_authorized(
-        user_id: Optional[int], scope: Optional[tuple], actor_id: Optional[int] = None
+        user_id: Optional[int],
+        scope: Optional[tuple],
+        actor_id: Optional[int] = None,
+        *,
+        thread_members: Any = _THREAD_MEMBERS_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1125,6 +1211,20 @@ class GatewayDispatcher:
             return False
         server_id = _replay_scope_id(scope[0])
         channel_id = _replay_scope_id(scope[1])
+
+        def _thread_ok() -> bool:
+            """Per-recipient private-thread membership check at the final gate."""
+            nonlocal thread_members
+            if thread_members is _THREAD_MEMBERS_UNSET:
+                thread_members = _live_private_thread_members(channel_id)
+            if thread_members is None:
+                return True
+            return (
+                isinstance(user_id, int)
+                and not isinstance(user_id, bool)
+                and user_id in thread_members
+            )
+
         if channel_id is None:
             if server_id is None:
                 # Genuinely scope-less frame (READY, status, user alerts).
@@ -1190,12 +1290,15 @@ class GatewayDispatcher:
             if not callable(get_channel):
                 return True
             try:
-                return bool(get_channel(channel_id, user_id))
+                allowed = bool(get_channel(channel_id, user_id))
             except Exception as e:
                 logger.debug(
                     f"Live dispatch server-channel re-auth failed for user {user_id}: {e}"
                 )
                 return True
+            if not allowed:
+                return False
+            return _thread_ok()
 
         if server_id is not None and callable(get_channel):
             # A membership-agnostic existence probe distinguishes "no such
@@ -1214,12 +1317,15 @@ class GatewayDispatcher:
                 except Exception:
                     return True
             try:
-                return bool(get_channel(channel_id, user_id))
+                allowed = bool(get_channel(channel_id, user_id))
             except Exception as e:
                 logger.debug(
                     f"Live dispatch channel re-auth failed for user {user_id}: {e}"
                 )
                 return True
+            if not allowed:
+                return False
+            return _thread_ok()
 
         # DM / payload-derived scope: accept only on a positive verdict.
         # (The verified two-way block re-check now runs at the top of this
