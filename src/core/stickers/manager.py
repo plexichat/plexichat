@@ -558,8 +558,31 @@ class StickerManager(StickerUsageDiscoveryMixin):
         sticker_rows = self._db.fetch_all(
             "SELECT url FROM sticker_stickers WHERE pack_id = ?", (pack_id,)
         )
-        self._db.execute("DELETE FROM sticker_stickers WHERE pack_id = ?", (pack_id,))
-        self._db.execute("DELETE FROM sticker_packs WHERE id = ?", (pack_id,))
+        # SECURITY: the sticker rows (and their cascaded message-usage rows)
+        # and the pack row are ONE logical delete. SQLite runs with
+        # isolation_level=None (every execute() autocommits), so the old
+        # back-to-back autocommit DELETEs left a half-deleted pack when the
+        # second DELETE failed: the stickers were already gone while the pack
+        # row stayed live. Hold both DELETEs in ONE transaction and roll the
+        # whole pack back on any failure. Fall back to legacy autocommit only
+        # for DB doubles/drivers without transaction control.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "DELETE FROM sticker_stickers WHERE pack_id = ?", (pack_id,)
+            )
+            self._db.execute("DELETE FROM sticker_packs WHERE id = ?", (pack_id,))
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
         # Drop the resolved pack ids of every sticker that just disappeared.
         self._sticker_pack_id_cache().invalidate_pack(pack_id)
         for row in sticker_rows:
@@ -771,13 +794,35 @@ class StickerManager(StickerUsageDiscoveryMixin):
                 )
         elif not self._user_owns_pack(user_id, pack):
             raise PermissionDeniedError("Can only remove stickers from own packs")
-        self._db.execute("DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,))
+        # SECURITY: removing a sticker and stamping its parent pack are ONE
+        # logical delete. SQLite autocommits every execute(), so a failure on
+        # the pack UPDATE after the sticker DELETE left the sticker gone while
+        # the pack metadata still claimed it was current. Hold both writes in
+        # ONE transaction and roll the sticker removal back on any failure.
+        # Fall back to legacy autocommit only for DB doubles without transaction
+        # control.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,)
+            )
+            self._db.execute(
+                "UPDATE sticker_packs SET updated_at = ? WHERE id = ?",
+                (self._get_timestamp(), pack.id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
         # Evict the warm verdict before any caller can reuse the deleted id.
         self._sticker_pack_id_cache().invalidate_sticker(sticker_id)
-        self._db.execute(
-            "UPDATE sticker_packs SET updated_at = ? WHERE id = ?",
-            (self._get_timestamp(), pack.id),
-        )
         self._purge_sticker_media(user_id, sticker.url)
         logger.debug("Sticker %s deleted by user %s", sticker_id, user_id)
         return True
