@@ -230,11 +230,40 @@ class ChannelHandler:
         now = self.manager._get_timestamp()
         cat_id = self.manager._generate_id()
 
-        self.db.execute(
-            """INSERT INTO srv_categories (id, server_id, name, position, created_at, updated_at)
+        # SECURITY: ``channels.manage`` was resolved above, before the
+        # position probe and id generation. ``update_role`` rewrites permission
+        # bits under the shared 142 -> 143 advisory locks, so a revocation can
+        # land in that gap and still mint a category with lost authority.
+        # Re-derive the verdict under the shared namespace-143 lock held by
+        # the transaction immediately before the INSERT, exactly as
+        # ``update_channel`` does, and fail closed.
+        is_postgres = getattr(self.db, "type", "") == "postgres"
+        if is_postgres:
+            self.db.begin_transaction()
+            try:
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self.db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self.db.begin_transaction()
+
+            self.manager.require_permission(
+                user_id, server_id, "channels.manage"
+            )
+            self.db.execute(
+                """INSERT INTO srv_categories (id, server_id, name, position, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            (cat_id, server_id, name, position, now, now),
-        )
+                (cat_id, server_id, name, position, now, now),
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         row = self.db.fetch_one("SELECT * FROM srv_categories WHERE id = ?", (cat_id,))
         return _row_to_category(row)
