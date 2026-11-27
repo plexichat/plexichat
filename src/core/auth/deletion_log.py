@@ -488,8 +488,16 @@ class DeletionLog:
                         prev_hash, content, self._current_key_id
                     )
                     entry["checksum"] = checksum
+                    # PERF: derive the bulky, metadata-bearing entry once. The
+                    # chain checksum preimage and the on-disk record previously
+                    # each serialized the whole entry. Splice the checksum into
+                    # that one canonical encoding. verify_chain re-derives the
+                    # same preimage after popping ``checksum`` from the row.
+                    record_line = (
+                        content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
+                    )
 
-                    f.write(json.dumps(entry) + "\n")
+                    f.write(record_line + "\n")
                     f.flush()
                     try:
                         os.fsync(f.fileno())
