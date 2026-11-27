@@ -38,6 +38,13 @@ from ...tokens import create_ws_ticket
 # binds per query keeps the admin overview's fan-out constant in the user set.
 _SESSION_BULK_IN_CHUNK = 500
 
+# revoke-all forwards every live session id for the caller; a user can
+# mint sessions without limit (one per login), so one request can exceed
+# the backend bind-variable ceiling. Bind at most this many ids per
+# statement; the union of the chunked writes/reads is identical to the
+# original single-statement result.
+_SESSION_REVOKE_CHUNK_SIZE = 500
+
 # GET /sessions used to issue ``SELECT * FROM auth_sessions WHERE
 # user_id = ? AND revoked = 0`` with no LIMIT and decrypt every row's
 # IP/UA, so an account with many sessions could turn one listing into
@@ -1140,12 +1147,13 @@ class LifecycleMixin(AuthManagerProtocol):
         session_ids: List[int],
         except_session_id: Optional[int] = None,
     ) -> int:
-        """Revoke many of a user's sessions in one write.
+        """Revoke many of a user's sessions in bounded ``IN (...)`` chunks.
 
         Used by the ``revoke-all`` route, which used to issue one UPDATE, one
         cache invalidation, one audit insert and one security alert *per*
-        session. All revocations are now a single ``UPDATE ... IN (...)`` with
-        one post-write invalidation, while keeping every security invariant:
+        session. All revocations now run in bounded ``UPDATE ... IN (...)``
+        chunks with one post-write invalidation, while keeping every security
+        invariant:
 
         * only rows owned by ``user_id`` are touched (same predicate as
           :meth:`revoke_session`);
@@ -1167,19 +1175,31 @@ class LifecycleMixin(AuthManagerProtocol):
                 continue
             targets.append(sid)
 
+        # The IN predicate is set-based: a repeated id cannot change which
+        # rows are touched. Dedupe in first-seen order so one id cannot inflate
+        # the bind count, then slice into bounded chunks.
+        targets = list(dict.fromkeys(targets))
         if not targets:
             return 0
 
-        placeholders = ",".join("?" for _ in targets)
-        cursor = self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 "
-            f"WHERE user_id = ? AND revoked = 0 AND id IN ({placeholders})",
-            (user_id, *targets),
-        )
-        revoked = int(getattr(cursor, "rowcount", 0) or 0)
+        chunks = [
+            targets[start : start + _SESSION_REVOKE_CHUNK_SIZE]
+            for start in range(0, len(targets), _SESSION_REVOKE_CHUNK_SIZE)
+        ]
+
+        revoked = 0
+        for chunk in chunks:
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 "
+                f"WHERE user_id = ? AND revoked = 0 AND id IN ({placeholders})",
+                (user_id, *chunk),
+            )
+            revoked += int(getattr(cursor, "rowcount", 0) or 0)
+
         if revoked:
-            # Invalidate after the write so a concurrent verify_token cannot
-            # re-cache a still-valid row in between.
+            # Invalidate once after all writes so a concurrent verify_token
+            # cannot re-cache a still-valid row in between.
             invalidate_pattern("token_verify:*")
             self._log_audit(
                 AuditEventType.SESSION_REVOKED,
@@ -1188,15 +1208,19 @@ class LifecycleMixin(AuthManagerProtocol):
                 details={"revoked_count": revoked},
             )
             # Only sessions that are now actually revoked are targeted. Resolve
-            # them once: the ids drive both the local socket closure and the
-            # cross-worker revocation payload, so a sibling worker closes the
-            # exact same sockets server-side instead of relying on a hint.
-            now_revoked = self._db.fetch_all(
-                "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 1 "
-                f"AND id IN ({placeholders})",
-                (user_id, *targets),
-            )
-            revoked_ids = [int(row["id"]) for row in now_revoked]
+            # them over the same bounded chunks: the ids drive both the local
+            # socket closure and the cross-worker revocation payload, so a
+            # sibling worker closes the exact same sockets server-side instead
+            # of relying on a hint.
+            revoked_ids: List[int] = []
+            for chunk in chunks:
+                placeholders = ",".join("?" for _ in chunk)
+                now_revoked = self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 1 "
+                    f"AND id IN ({placeholders})",
+                    (user_id, *chunk),
+                )
+                revoked_ids.extend(int(row["id"]) for row in now_revoked)
             try:
                 from src.core.events.gateway_emit import emit_security_alert
 
