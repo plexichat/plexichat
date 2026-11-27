@@ -26,6 +26,13 @@ from ._shared import (
 # cache lookup on every call.
 _MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]{2,32})")
 
+# A single comment body may contribute well over a thousand @mentions
+# (max_length=5000, tokens as short as three characters). Binding one
+# placeholder per token crossed SQLite's variable ceiling and silently
+# dropped every mention toast. Bind in bounded chunks instead; de-duping
+# the case-folded names preserves the exact IN result set.
+_MENTION_LOOKUP_CHUNK_SIZE = 500
+
 
 class SumManagerBase(SumManagerProtocol):
     def __init__(
@@ -254,19 +261,32 @@ class SumManagerBase(SumManagerProtocol):
             usernames = self._extract_mentions(comment.get("body"))
             if not usernames:
                 return mentioned_ids
-            placeholders = ",".join("?" for _ in usernames)
-            rows = self._db.fetch_all(
-                f"SELECT id FROM auth_users WHERE LOWER(username) IN ({placeholders}) "
-                "AND deletion_status = 'active'",
-                [name.lower() for name in usernames],
-            )
-            author_id = int(comment.get("author_id") or 0)
-
-            for row in rows:
-                target_id = int(row["id"])
-                if target_id == author_id:
+            # De-duplicate case-folded names in first-seen order: IN is
+            # set-based, so repeated tokens cannot add result rows but used to
+            # inflate the bind count. Then bind in bounded chunks so a single
+            # attacker-composed comment cannot exceed the backend bind cap.
+            seen = set()
+            unique_names: List[str] = []
+            for name in usernames:
+                lowered = name.lower()
+                if lowered in seen:
                     continue
-                mentioned_ids.append(target_id)
+                seen.add(lowered)
+                unique_names.append(lowered)
+            author_id = int(comment.get("author_id") or 0)
+            for start in range(0, len(unique_names), _MENTION_LOOKUP_CHUNK_SIZE):
+                chunk = unique_names[start : start + _MENTION_LOOKUP_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    f"SELECT id FROM auth_users WHERE LOWER(username) IN ({placeholders}) "
+                    "AND deletion_status = 'active'",
+                    chunk,
+                )
+                for row in rows:
+                    target_id = int(row["id"])
+                    if target_id == author_id:
+                        continue
+                    mentioned_ids.append(target_id)
         except Exception:
             import utils.logger as logger
 
