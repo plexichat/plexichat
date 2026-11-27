@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Depends
 
 import src.api as api
 from src.core.database import cached, invalidate_pattern
-from src.api.routes.users.helpers import authenticated_cache_key
+from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.core.presence.validation import (
     validate_emoji,
     validate_status,
@@ -187,6 +187,9 @@ async def update_presence(
 
     Sets the user's online status and custom status message.
     """
+    # A bot token's ``user_id`` is its owner, so without this guard a bot
+    # credential could overwrite the human owner's presence status.
+    require_user_token(current_user)
     # Every route path validates status, text and emoji through the shared
     # helpers, not just the schema layer, so a direct or internal caller cannot
     # smuggle a control character, an unbounded token or a multi-KB status into
