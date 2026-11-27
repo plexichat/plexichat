@@ -212,3 +212,97 @@ def test_update_event_allowed_when_permission_unchanged(server_manager, two_user
         "SELECT name FROM srv_scheduled_events WHERE id = ?", (event.id,)
     )
     assert row["name"] == "Renamed by actor"
+
+
+def _zb222_extra_member(server_manager, auth_manager, pii_gen, server):
+    """Register and join a third user who can serve as the moderation target."""
+    import uuid
+    from unittest.mock import patch
+
+    from src.utils import encryption
+
+    with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
+        target = auth_manager.register(
+            username=f"zb222_target_{uuid.uuid4().hex[:8]}",
+            email=pii_gen.email(),
+            password="TestPass123!",
+        )
+    server_manager.add_member(server.id, target.id)
+    return target
+
+
+def _zb222_nickname_row(server_manager, server, target_id):
+    row = server_manager._db.fetch_one(
+        "SELECT nickname FROM srv_members WHERE server_id = ? AND user_id = ?",
+        (server.id, target_id),
+    )
+    return row["nickname"] if isinstance(row, dict) else row[0]
+
+
+_ZB222_GRANT = {
+    "administrator": False,
+    "members.manage_nicknames": True,
+    "server.manage": True,
+}
+_ZB222_REVOKED = {
+    "administrator": False,
+    "members.manage_nicknames": False,
+    "server.manage": True,
+}
+
+
+def test_update_member_nickname_denied_when_permission_revoked_in_gap(
+    server_manager, two_users, auth_manager, pii_gen
+):
+    """update_member must re-derive manage_nicknames under the held lock.
+
+    Before the fix the single pre-write check left the member UPDATE running
+    with revoked authority; a revocation in the check->write gap renamed the
+    target anyway.
+    """
+    server, owner, actor, role = _setup_manager_with_actor_role(
+        server_manager, two_users, dict(_ZB222_GRANT)
+    )
+    target = _zb222_extra_member(server_manager, auth_manager, pii_gen, server)
+    assert (
+        server_manager.has_permission(
+            actor.id, server.id, "members.manage_nicknames"
+        )
+        is True
+    )
+
+    real_require, calls = _revoke_in_gap(
+        server_manager,
+        "members.manage_nicknames",
+        owner,
+        role,
+        dict(_ZB222_REVOKED),
+    )
+    try:
+        with pytest.raises(PermissionDeniedError):
+            server_manager.update_member(
+                actor.id, server.id, target.id, nickname="Hijacked"
+            )
+        assert calls["n"] >= 2, "permission was never re-checked before the write"
+    finally:
+        server_manager.require_permission = real_require
+
+    assert _zb222_nickname_row(server_manager, server, target.id) != "Hijacked"
+
+
+def test_update_member_nickname_allowed_when_permission_unchanged(
+    server_manager, two_users, auth_manager, pii_gen
+):
+    """Guard against over-hardening: an unchanged grant still renames."""
+    server, _owner, actor, _role = _setup_manager_with_actor_role(
+        server_manager, two_users, dict(_ZB222_GRANT)
+    )
+    target = _zb222_extra_member(server_manager, auth_manager, pii_gen, server)
+
+    updated = server_manager.update_member(
+        actor.id, server.id, target.id, nickname="Renamed by actor"
+    )
+    assert updated.nickname == "Renamed by actor"
+    assert (
+        _zb222_nickname_row(server_manager, server, target.id) == "Renamed by actor"
+    )

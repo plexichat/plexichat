@@ -405,7 +405,58 @@ class MemberCrudMixin:
                 + set_clause
                 + " WHERE server_id = ? AND user_id = ?"
             )
-            self.db.execute(query, (*set_params, server_id, member_user_id))
+            # SECURITY: every authority verdict above -- the nickname,
+            # mute, deafen and timeout permission checks and the
+            # owner/hierarchy decision -- was computed BEFORE any
+            # transaction/lock. Role changes (``update_role``) take
+            # advisory namespaces 142/143 on the same server, so a
+            # revocation (or a promotion of the target) can land in the
+            # check->write gap and still let a de-authorized actor modify
+            # another member. Hold namespace 142 -- the same guard used
+            # by ``update_role``/``delete_event``/``update_server`` --
+            # across an authoritative re-derivation of each verdict and
+            # the write, and fail closed on a revoked grant. SQLite
+            # serialises writers with its own write lock.
+            is_postgres = getattr(self.db, "type", "") == "postgres"
+            if is_postgres:
+                self.db.begin_transaction()
+                try:
+                    self.db.execute(
+                        "SELECT pg_advisory_xact_lock(?, ?)",
+                        (142, int(server_id) & 0x3FFFFFFF),
+                    )
+                except Exception:
+                    self.db.rollback()
+                    raise
+            try:
+                if not is_postgres:
+                    self.db.begin_transaction()
+                # Re-derive every verdict that gates a column in this
+                # UPDATE, under the held lock, immediately before the
+                # write. The early checks remain for clean error ordering.
+                if nickname is not None and user_id != member_user_id:
+                    self.manager.require_permission(
+                        user_id, server_id, "members.manage_nicknames"
+                    )
+                if muted is not None:
+                    self.manager.require_permission(
+                        user_id, server_id, "voice.mute_members"
+                    )
+                if deafened is not None:
+                    self.manager.require_permission(
+                        user_id, server_id, "voice.deafen_members"
+                    )
+                if (
+                    timeout_until is not None or timeout_reason is not None
+                ) and user_id != 0:
+                    self.manager.require_permission(
+                        user_id, server_id, "members.manage_roles"
+                    )
+                self.db.execute(query, (*set_params, server_id, member_user_id))
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
             if user_id != member_user_id:
                 self.manager._log_audit(
                     server_id,
