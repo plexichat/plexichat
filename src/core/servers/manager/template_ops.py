@@ -27,6 +27,23 @@ from ..exceptions import (
 )
 
 
+def _is_template_creator(creator_id: Any, user_id: Optional[int]) -> bool:
+    """Only a genuine ``int`` creator id from the authoritative row proves ownership.
+
+    ``ServerTemplate.creator_id`` is copied verbatim by ``_row_to_template``
+    from the ``srv_templates`` row, so a malformed-but-coercible value (a float
+    id such as ``7.0``, or ``True``) compares equal to a *different* caller's
+    genuine integer id. The private-template read gate and the creator-only
+    update/delete paths used loose ``==``/``!=`` checks, letting a stranger
+    read, rewrite or delete somebody else's private template. Fail closed when
+    the row cannot attest to an integer creator. ``type()`` (not
+    ``isinstance``) also rejects ``bool``, which is an ``int`` subclass.
+    """
+    if type(creator_id) is not int or user_id is None:
+        return False
+    return creator_id == int(user_id)
+
+
 class TemplateManager:
     """Manages server templates."""
 
@@ -237,7 +254,7 @@ class TemplateManager:
         # authorizes access, so an omitted/unknown user (``None``) must not be
         # treated as a wildcard grant. Previously the truthiness check let
         # every caller that omitted ``user_id`` read any private template.
-        if not row["is_public"] and (user_id is None or row["creator_id"] != user_id):
+        if not row["is_public"] and not _is_template_creator(row["creator_id"], user_id):
             logger.debug(
                 f"Template access denied: creator {row['creator_id']} != user {user_id}"
             )
@@ -256,7 +273,7 @@ class TemplateManager:
         if not row:
             return None
 
-        if not row["is_public"] and row["creator_id"] != user_id:
+        if not row["is_public"] and not _is_template_creator(row["creator_id"], user_id):
             return None
 
         return self._row_to_template(row)
@@ -399,7 +416,7 @@ class TemplateManager:
             raise TemplateNotFoundError("Template not found")
         template = self._row_to_template(row)
 
-        if template.creator_id != user_id:
+        if not _is_template_creator(template.creator_id, user_id):
             raise PermissionDeniedError(
                 "Only the creator can delete this template", "templates.manage"
             )
@@ -452,7 +469,7 @@ class TemplateManager:
             raise TemplateNotFoundError("Template not found")
         template = self._row_to_template(row)
 
-        if template.creator_id != user_id:
+        if not _is_template_creator(template.creator_id, user_id):
             raise PermissionDeniedError(
                 "Only the creator can update this template", "templates.manage"
             )
