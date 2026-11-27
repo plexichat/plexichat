@@ -31,6 +31,20 @@ import utils.logger as logger
 
 security = HTTPBearer(auto_error=False)
 
+# Only genuine reads may skip the cookie-authenticated Origin/CSRF gate.
+# A whitelist of *mutating* verbs is fail-open: a non-standard verb, an
+# oddly-cased verb, or a wire GET rewritten by an upstream method-override
+# shim was silently treated as a safe read and skipped the host/Origin
+# check. Derive the decision from the closed set of read-only methods so
+# no verb can downgrade past the gate.
+_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# A method-override header is itself proof of a reinterpreted verb; treat
+# it as mutating even when the wire method looks like a safe read.
+_METHOD_OVERRIDE_HEADERS = frozenset(
+    {b"x-http-method-override", b"x-method-override"}
+)
+
 # ``re.fullmatch(pattern_string, ...)`` rebuilds the cache key and routes
 # through the module-level wrapper on every call. Keep the compiled pattern
 # once; the restrictive Bearer/Bot grammar itself still lives inside
@@ -453,7 +467,7 @@ class AuthenticationMiddleware:
                         csrf_ok = False
                 cookie_token = request.cookies.get("plexichat_token")
                 if cookie_token:
-                    mutating = scope.get("method") in ("POST", "PUT", "PATCH", "DELETE")
+                    mutating = self._csrf_mutating(scope)
                     if mutating and not csrf_ok:
                         scope["state"]["auth_error"] = "CSRF validation failed"
                         logger.warning(
@@ -526,6 +540,27 @@ class AuthenticationMiddleware:
             )
 
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _csrf_mutating(scope: Scope) -> bool:
+        """Whether a cookie-authenticated request must pass the CSRF gate.
+
+        Fail closed: only the exact, closed set of read-only methods is
+        safe. Every other verb -- non-standard or oddly-cased -- is treated
+        as state-changing, so the Origin/marker check can never be skipped
+        by verb tampering. A method-override header is itself proof of a
+        reinterpreted write and is also treated as mutating.
+        """
+        method = scope.get("method")
+        if not isinstance(method, str) or method not in _CSRF_SAFE_METHODS:
+            return True
+        for name, _value in scope.get("headers", ()) or ():
+            if (
+                isinstance(name, (bytes, bytearray))
+                and bytes(name).lower() in _METHOD_OVERRIDE_HEADERS
+            ):
+                return True
+        return False
 
     @staticmethod
     def _origin_allowed(request) -> bool:
