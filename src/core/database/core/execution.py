@@ -217,6 +217,14 @@ _AUTH_STATE_TABLES = (
     # cached srv_servers JOIN srv_members grant (e.g. a server icon
     # media grant in check_file_access) would outlive the removal.
     "srv_members",
+    # Server bans carry server-access state: the presence of a row gates
+    # joining/remaining in a server. MemberCrudMixin.add_member resolves the
+    # ban through a cacheable fetch_one over srv_bans alone. A sibling worker
+    # banning or unbanning the user cannot evict this instance's per-instance
+    # query cache, so a cached verdict (e.g. a stale banned row after a peer
+    # unban) kept refusing or granting server access for the cache TTL.
+    # Re-read the authoritative row on every gate check.
+    "srv_bans",
     "admin_roles",
     # Server roles carry authorization state: the ``permissions`` payload
     # grants granular channel/server actions (and the ``administrator`` flag
