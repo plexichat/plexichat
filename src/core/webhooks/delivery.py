@@ -627,12 +627,136 @@ def _apply_outcome(
         _mark_failed(retry_queue, record, None, "delivery error")
 
 
+def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop queued deliveries whose webhook owner is no longer authorized.
+
+    A retry row captures ``webhook_id``, the endpoint and the signed payload at
+    ENQUEUE time. The scheduled delivery job runs later, so that id is stale
+    authority: the webhook may have been deleted and the creator may have been
+    locked/suspended or deleted in the meantime. The synchronous execution
+    path re-reads the owner's live state on every call via
+    :func:`verify_webhook_owner_active`; the async retry path did not, so a
+    queued payload carrying private event data kept being POSTed after the
+    owner lost entitlement. The webhook's channel and server scopes are stale
+    authority too -- neither deletion cascades to the webhook or retry rows.
+    Re-check owner, channel and server LIVE at execution time and FAIL CLOSED:
+    any missing/inactive owner, removed channel/server, or lookup error
+    suppresses the delivery entirely.
+    """
+    from src.core.webhooks.manager.crud import verify_webhook_owner_active
+
+    allowed: List[Dict[str, Any]] = []
+    for record in records:
+        webhook_id = record.get("webhook_id")
+        try:
+            if webhook_id is None:
+                raise ValueError("queued delivery has no webhook id")
+            row = db.fetch_one(
+                "SELECT creator_id, channel_id, server_id FROM webhook_webhooks "
+                "WHERE id = ?",
+                (webhook_id,),
+            )
+            if not row:
+                raise ValueError("webhook no longer exists")
+            if hasattr(row, "get"):
+                creator_id = row["creator_id"]
+                channel_id = row["channel_id"]
+                server_id = row["server_id"]
+            else:
+                creator_id = row[0]
+                channel_id = row[1]
+                server_id = row[2]
+            # SECURITY: the queued row captured the webhook id at enqueue;
+            # its channel target is stale authority too. Channel deletion
+            # removes/soft-deletes the srv_channels row without cascading
+            # to webhook or retry rows, so without this LIVE check a queued
+            # payload keeps POSTing after the channel was removed. Fail
+            # closed on a missing/invalid channel or a raising lookup.
+            if channel_id is not None:
+                channel_row = db.fetch_one(
+                    "SELECT deleted FROM srv_channels WHERE id = ?",
+                    (channel_id,),
+                )
+                if channel_row is not None:
+                    deleted = (
+                        channel_row["deleted"]
+                        if hasattr(channel_row, "get")
+                        else channel_row[0]
+                    )
+                    if deleted:
+                        raise ValueError("webhook delivery channel was removed")
+                # A missing channel row is ambiguous (legacy deployments and
+                # fixtures have webhook rows with no srv_channels row), so
+                # keep the surrounding owner-reauth fallback rather than
+                # silencing every such delivery. A soft-deleted row above is
+                # a VERIFIED removal and fails closed; a raising lookup is
+                # caught by the outer fail-closed arm.
+            # SECURITY: the channel row stays live (deleted = 0) when its
+            # SERVER is soft-deleted: delete_server tombstones only srv_servers
+            # and leaves channels, webhooks and queued retry rows intact. The
+            # channel-state check above therefore vouches for a channel whose
+            # whole scope is gone, and a queued payload carrying private event
+            # data keeps being POSTed after the server was removed. Re-read the
+            # webhook's authoritative server row LIVE at delivery and fail
+            # closed on a missing/tombstoned server or a raising lookup, just
+            # like the owner and channel checks.
+            server_row = db.fetch_one(
+                "SELECT deleted FROM srv_servers WHERE id = ?", (server_id,)
+            )
+            if server_row is not None:
+                server_deleted = (
+                    server_row["deleted"]
+                    if hasattr(server_row, "get")
+                    else server_row[0]
+                )
+                if server_deleted:
+                    raise ValueError("webhook delivery server was removed")
+                # A missing server row is ambiguous (legacy deployments and
+                # fixtures have webhook rows with no srv_servers row), so keep
+                # the surrounding owner-reauth fallback exactly as the channel
+                # check does. A VERIFIED tombstone above fails closed; a
+                # raising lookup is caught by the outer fail-closed arm.
+            verify_webhook_owner_active(db, creator_id)
+            # SECURITY: the webhook's audience is the creator's access to the
+            # target server, proven at creation by
+            # ``_check_manage_webhooks_permission`` (an active server
+            # membership carrying ``webhooks.manage``). Kick/leave/ban deletes
+            # the ``srv_members`` row and its role grants but never cascades
+            # to the webhook or its queued retry rows, so a queued payload
+            # carrying private event data would keep being POSTed to the
+            # former member's endpoint after they lost access to the server.
+            # Re-read the authoritative membership LIVE at delivery and fail
+            # closed on a VERIFIED removal (or a raising lookup). A server
+            # with NO membership rows at all is a legacy fixture, not a
+            # verified removal, so keep the existing ambiguous-row fallback.
+            member_row = db.fetch_one(
+                "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (server_id, creator_id),
+            )
+            if not member_row:
+                any_member = db.fetch_one(
+                    "SELECT 1 FROM srv_members WHERE server_id = ? LIMIT 1",
+                    (server_id,),
+                )
+                if any_member:
+                    raise ValueError("webhook creator is no longer a server member")
+        except Exception as exc:
+            logger.warning(
+                f"Suppressing queued webhook delivery {record.get('id')}: "
+                f"owner re-authorization failed: {exc}"
+            )
+            continue
+        allowed.append(record)
+    return allowed
+
+
 def process_due_retries(
     retry_queue: Any,
     deliverer: Optional[WebhookDeliverer] = None,
     limit: int = 100,
     *,
     max_concurrency: int = 1,
+    require_live_owner: bool = False,
 ) -> Dict[str, int]:
     """Deliver all due retry records and update the queue.
 
@@ -648,6 +772,9 @@ def process_due_retries(
             always run on the calling thread in ``due`` order, so DB writes
             keep their original order and no queue state is shared. Every
             delivery still executes the full SSRF and signing gates.
+        require_live_owner: When true, re-read every queued delivery's
+            owner/channel/server/member authority from the DB at execution
+            time and fail closed (drop the record) if any is no longer valid.
 
     Returns:
         Summary dict with ``processed``, ``delivered``, ``failed`` and
@@ -669,6 +796,17 @@ def process_due_retries(
 
     due = retry_queue.get_pending_retries(limit=limit)
     stats = {"processed": 0, "delivered": 0, "failed": 0, "transport_errors": 0}
+    if require_live_owner:
+        # The scheduled worker must prove CURRENT ownership at execution time;
+        # the queued row only carries stale enqueue-time authority. Without a
+        # DB handle nothing can be proven, so drop the whole batch.
+        db = getattr(retry_queue, "_db", None)
+        if db is None:
+            logger.warning(
+                "Webhook delivery skipped: no database for owner re-authorization"
+            )
+            return stats
+        due = filter_authorized_deliveries(db, due)
     if not due:
         return stats
 
@@ -793,6 +931,7 @@ class WebhookDeliveryJob:
             retry_queue,
             WebhookDeliverer(signer=signer),
             max_concurrency=self._concurrency(),
+            require_live_owner=True,
         )
         # Expired-record cleanup piggybacks on the delivery cycle (the
         # queue self-throttles via CLEANUP_INTERVAL_MS) so delivered/

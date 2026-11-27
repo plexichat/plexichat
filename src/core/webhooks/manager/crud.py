@@ -5,6 +5,7 @@ Webhook CRUD operations.
 import base64
 from typing import Any, Dict, List, Optional
 
+import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.webhooks.models import Webhook, WebhookType
 from src.core.webhooks.exceptions import (
@@ -18,6 +19,47 @@ from src.core.webhooks.exceptions import (
 from src.utils.encryption import encrypt_data, generate_key_pair
 
 from .base import WebhookManagerTrait
+
+
+def verify_webhook_owner_active(db: Any, creator_id: Any) -> None:
+    """Deny a webhook whose creator account is missing, locked or deleted.
+
+    A webhook token is a bearer credential minted by the webhook's creator.
+    Verifying only the token row's hash is not enough: an admin lock/suspend
+    (``account_locked = 1``) or a deletion freeze (``deletion_status`` other
+    than ``active``) must retire the credential on EVERY worker. The admin
+    status-toggle and deletion-freeze paths write ``auth_users`` directly and
+    never touch webhook rows, so the authoritative owner state has to be
+    re-read from the DB on every verification -- there is no cross-worker
+    cache to invalidate. Fail closed when the owner row is missing, unreadable
+    or its state is unknown, mirroring the bot-token owner check in
+    ``src/core/auth/managers/session/verification.py``.
+    """
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (creator_id,),
+        )
+    except Exception as exc:
+        # A DB error must never turn into "allow": without the owner row we
+        # cannot prove the creator is still entitled to use this token.
+        logger.warning(f"Webhook owner state lookup failed for {creator_id}: {exc}")
+        raise InvalidWebhookTokenError("Invalid webhook token")
+
+    if not owner:
+        raise InvalidWebhookTokenError("Invalid webhook token")
+
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        deletion_status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        deletion_status = owner[1] if len(owner) > 1 else None
+
+    if bool(locked):
+        raise InvalidWebhookTokenError("Invalid webhook token")
+    if str(deletion_status or "active").lower() not in ("active", "none", ""):
+        raise InvalidWebhookTokenError("Invalid webhook token")
 
 
 # One statement re-checks both webhook quotas at the instant of the insert. The
@@ -220,6 +262,10 @@ class WebhookCRUDMixin(WebhookManagerTrait):
 
         if not self._verify_token(parsed["secret"], row["token_hash"]):
             raise InvalidWebhookTokenError("Invalid webhook token")
+
+        # A valid token hash is not sufficient: the creator's authoritative
+        # account state must still permit the credential to be used.
+        verify_webhook_owner_active(self._db, row["creator_id"])
 
         return self._row_to_webhook(row, include_token=False)
 
