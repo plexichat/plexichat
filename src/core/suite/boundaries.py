@@ -266,6 +266,24 @@ def bound_cell_value(
     return value
 
 
+class CanonicalJSONDict(dict):
+    """A bounded workspace dict that carries its canonical persisted text.
+
+    ``bound_workspace_json`` already computes the exact compact JSON string
+    that the PlexiSum ``_json`` helper writes. Keeping that string on the
+    returned dict lets the write path reuse the single derivation instead of
+    serializing the same (potentially large) style once per cell. A plain
+    ``dict`` subclass keeps every existing caller working: equality, iteration
+    and ``json.dumps`` all observe an ordinary dict.
+    """
+
+    __slots__ = ("canonical_json",)
+
+    def __init__(self, value: dict, canonical_json: str) -> None:
+        super().__init__(value)
+        self.canonical_json = canonical_json
+
+
 def bound_workspace_json(
     value: Any,
     *,
@@ -325,7 +343,10 @@ def bound_workspace_json(
     encoded = json.dumps(value, separators=(",", ":"))
     if len(encoded) > MAX_WORKSPACE_JSON_SERIALIZED_LENGTH:
         raise error_cls(f"{field} exceeds {MAX_WORKSPACE_JSON_SERIALIZED_LENGTH} bytes")
-    return value
+    # Reuse the size-gate serialization on the write path: PlexiSum's ``_json``
+    # persists exactly these compact bytes, so returning a plain dict would make
+    # it re-encode this style for every cell/row in the same write request.
+    return CanonicalJSONDict(value, encoded)
 
 
 def bound_workspace_payload(

@@ -307,6 +307,12 @@ class SumManagerBase(SumManagerProtocol):
 
     @staticmethod
     def _json(value: Any, fallback: Any = None) -> str:
+        # A bounded workspace dict already carries the exact compact JSON the
+        # size gate computed. Persist those bytes instead of re-serializing the
+        # same (potentially large) style for every cell in a write batch.
+        canonical = getattr(value, "canonical_json", None)
+        if isinstance(canonical, str):
+            return canonical
         try:
             return json.dumps(
                 value if value is not None else fallback, separators=(",", ":")
