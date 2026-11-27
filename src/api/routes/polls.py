@@ -179,6 +179,9 @@ async def create_poll(
     """
     Create a new interactive poll attached to a message.
     """
+    # A bot token's ``user_id`` is its human owner. Poll creation is an
+    # owner-scoped decision and must not be taken with a delegated credential.
+    require_user_token(current_user)
     polls_module = api.get_polls()
     messaging = api.get_messaging()
     if not polls_module:
@@ -424,6 +427,9 @@ async def vote_on_poll(
     """
     Cast or update a vote on a specific poll.
     """
+    # A bot token's ``user_id`` is its human owner. Casting a vote is an
+    # owner-scoped decision and must not be taken with a delegated credential.
+    require_user_token(current_user)
     polls_module = api.get_polls()
     if not polls_module:
         raise HTTPException(
@@ -490,6 +496,9 @@ async def change_vote_on_poll(
     """
     Replace the current user's existing vote on a poll with a new selection.
     """
+    # A bot token's ``user_id`` is its human owner. Revising a vote is an
+    # owner-scoped decision and must not be taken with a delegated credential.
+    require_user_token(current_user)
     polls_module = api.get_polls()
     if not polls_module:
         raise HTTPException(
