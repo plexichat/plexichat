@@ -22,6 +22,23 @@ from .security import bound_export_data, validate_export_id
 MAX_ADMIN_PAGE_SIZE = 200
 
 
+def _is_genuine_request_owner(owner_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+    ``cancel_request`` used a loose ``request["user_id"] != user_id``
+    comparison against the authoritative ``dsar_requests.user_id`` column. A
+    malformed-but-coercible value there (a float id such as ``7.0``, or
+    ``True``) compares equal to a *different* caller's genuine integer id, so
+    that caller is treated as the owner and can cancel somebody else's
+    personal-data export request (and scrub its export files). Require a
+    genuine integer from the row and fail closed otherwise. ``type()`` (not
+    ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 # DSAR export retention expiries are epoch *seconds* (see ``request_export``,
 # which adds ``retention_days * 86400``), unlike the epoch-millisecond
 # expiries used by auth credentials. Route them through the shared bounded
@@ -260,7 +277,10 @@ class DSARManager:
         if not request:
             raise ValueError(f"DSAR request {request_id} not found")
 
-        if request["user_id"] != user_id:
+        # SECURITY: a coercible-but-non-int owner id (7.0 / True) compares
+        # equal to a stranger's genuine int id and used to grant the cancel.
+        # Only a genuine int from the authoritative row may attest ownership.
+        if not _is_genuine_request_owner(request["user_id"], user_id):
             raise PermissionError("Cannot cancel another user's request")
 
         if request["status"] in ("ready", "downloaded", "expired", "failed"):
