@@ -24,6 +24,7 @@ import functools
 import hmac
 import mimetypes
 import re
+import stat
 from dataclasses import dataclass
 from email.utils import formatdate
 from pathlib import Path
@@ -604,14 +605,24 @@ class StaticClientMiddleware:
         except ValueError:
             return None
 
-        if candidate.is_file():
-            return self._classify(candidate)
-
-        if candidate.is_dir():
-            index = candidate / "index.html"
-            if index.is_file():
-                return self._classify(index)
-            return None
+        # One stat serves both the file gate and the directory check.
+        # ``is_file()`` followed by ``is_dir()`` stat'd this same resolved
+        # path twice on every asset request (and could observe two different
+        # snapshots if the file was replaced in between). A missing or
+        # unreadable candidate is treated as neither, matching the old False
+        # results of both helpers.
+        try:
+            candidate_stat = candidate.stat()
+        except (OSError, ValueError):
+            candidate_stat = None
+        if candidate_stat is not None:
+            if stat.S_ISREG(candidate_stat.st_mode):
+                return self._classify(candidate)
+            if stat.S_ISDIR(candidate_stat.st_mode):
+                index = candidate / "index.html"
+                if index.is_file():
+                    return self._classify(index)
+                return None
 
         for matcher, html_file in self._spa_matchers:
             if matcher.match(path):
