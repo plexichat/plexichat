@@ -44,6 +44,20 @@ def _setup(monkeypatch):
     db.fetch_one.return_value = _rows()[0]
     monkeypatch.setattr(admin_core, "_db", db)
     monkeypatch.setattr(admin_core, "_setup_complete", True)
+    # The core package-level wrapper predates the list route's
+    # ``include_internal_notes`` opt-out and rejects that keyword. This test is
+    # about read-time redaction, so shim the wrapper to the core loader call the
+    # route wants rather than depending on that unrelated plumbing.
+    core_loader = admin_core.tickets.get_feedback_tickets
+    monkeypatch.setattr(
+        admin_core,
+        "get_feedback_tickets",
+        lambda status_filter=None, limit=50, offset=0, include_internal_notes=True:
+            core_loader(
+                db, status_filter, limit, offset,
+                include_internal_notes=include_internal_notes,
+            ),
+    )
     monkeypatch.setattr(route_mod, "check_host_restriction", lambda r: None)
     monkeypatch.setattr(route_mod, "require_admin_permission", lambda r, p: 1)
     return route_mod
