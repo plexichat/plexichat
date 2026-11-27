@@ -84,33 +84,47 @@ class ThreadCreationMixin(ThreadProtocol):
             except Exception as e:
                 logger.warning(f"Failed to create conversation for thread: {e}")
 
-        self._db.execute(
-            """INSERT INTO thread_threads 
-               (id, channel_id, server_id, owner_id, name, name_encrypted, thread_type, state, 
-                auto_archive_duration, message_count, member_count, created_at, conversation_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                thread_id,
-                channel_id,
-                server_id,
-                user_id,
-                stored_name,
-                name_encrypted,
-                thread_type.value,
-                ThreadState.ACTIVE.value,
-                auto_archive_duration.value,
-                0,
-                1,
-                now,
-                conversation_id,
-            ),
-        )
+        # The thread row and the creator's membership row are one
+        # state: committing only the first would leave an active
+        # thread whose member_count claims a member that does not
+        # exist.
+        self._db.begin_transaction()
+        try:
+            self._db.execute(
+                """INSERT INTO thread_threads 
+                   (id, channel_id, server_id, owner_id, name, name_encrypted, thread_type, state, 
+                    auto_archive_duration, message_count, member_count, created_at, conversation_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    thread_id,
+                    channel_id,
+                    server_id,
+                    user_id,
+                    stored_name,
+                    name_encrypted,
+                    thread_type.value,
+                    ThreadState.ACTIVE.value,
+                    auto_archive_duration.value,
+                    0,
+                    1,
+                    now,
+                    conversation_id,
+                ),
+            )
 
-        self._db.execute(
-            """INSERT INTO thread_members (thread_id, user_id, joined_at)
-               VALUES (?, ?, ?)""",
-            (thread_id, user_id, now),
-        )
+            self._db.execute(
+                """INSERT INTO thread_members (thread_id, user_id, joined_at)
+                   VALUES (?, ?, ?)""",
+                (thread_id, user_id, now),
+            )
+            self._db.commit()
+        except Exception:
+            try:
+                self._db.rollback()
+            except Exception as rollback_exc:
+                logger.error(f"Failed to rollback thread creation: {rollback_exc}")
+                raise
+            raise
 
         logger.debug(
             f"Thread {thread_id} created by user {user_id} in channel {channel_id}"
@@ -229,35 +243,49 @@ class ThreadCreationMixin(ThreadProtocol):
             except Exception as e:
                 logger.warning(f"Failed to create conversation for thread: {e}")
 
-        self._db.execute(
-            """INSERT INTO thread_threads 
-               (id, channel_id, server_id, owner_id, name, name_encrypted, thread_type, state,
-                parent_message_id, auto_archive_duration, message_count, member_count, 
-                created_at, conversation_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                thread_id,
-                channel_id,
-                server_id,
-                user_id,
-                stored_name,
-                name_encrypted,
-                thread_type.value,
-                ThreadState.ACTIVE.value,
-                message_id,
-                auto_archive_duration.value,
-                0,
-                1,
-                now,
-                conversation_id,
-            ),
-        )
+        # The thread row and the creator's membership row are one
+        # state: committing only the first would leave an active
+        # thread whose member_count claims a member that does not
+        # exist.
+        self._db.begin_transaction()
+        try:
+            self._db.execute(
+                """INSERT INTO thread_threads 
+                   (id, channel_id, server_id, owner_id, name, name_encrypted, thread_type, state,
+                    parent_message_id, auto_archive_duration, message_count, member_count, 
+                    created_at, conversation_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    thread_id,
+                    channel_id,
+                    server_id,
+                    user_id,
+                    stored_name,
+                    name_encrypted,
+                    thread_type.value,
+                    ThreadState.ACTIVE.value,
+                    message_id,
+                    auto_archive_duration.value,
+                    0,
+                    1,
+                    now,
+                    conversation_id,
+                ),
+            )
 
-        self._db.execute(
-            """INSERT INTO thread_members (thread_id, user_id, joined_at)
-               VALUES (?, ?, ?)""",
-            (thread_id, user_id, now),
-        )
+            self._db.execute(
+                """INSERT INTO thread_members (thread_id, user_id, joined_at)
+                   VALUES (?, ?, ?)""",
+                (thread_id, user_id, now),
+            )
+            self._db.commit()
+        except Exception:
+            try:
+                self._db.rollback()
+            except Exception as rollback_exc:
+                logger.error(f"Failed to rollback thread creation: {rollback_exc}")
+                raise
+            raise
 
         logger.debug(
             f"Thread {thread_id} created from message {message_id} by user {user_id}"
