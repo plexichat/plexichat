@@ -67,6 +67,52 @@ from .validation import (
 
 router = APIRouter(tags=["Avatars"])
 
+# Per-user budget for expensive avatar/icon image transforms. Each accepted
+# upload re-decodes and resizes the image inside the manager and rewrites the
+# stored row plus its Valkey caches; the global request limiter's per-user
+# ceiling (10k/min) is far too high to bound that CPU/I/O amplification. Spend
+# a dedicated, bounded counter before entering the image pipeline.
+MAX_AVATAR_UPLOADS_PER_MINUTE = 10
+AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_avatar_upload_rate_limit(user_id: int, scope: str) -> None:
+    """Charge a per-user bucket before an expensive avatar/image upload.
+
+    Uses the shared rate-limit helper (which keeps a bounded in-memory counter
+    when Valkey is unavailable) and fails closed if the limiter itself errors,
+    so a store outage cannot silently reopen an unbounded upload corridor.
+    """
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"avatars:{scope}:upload:{user_id}",
+            MAX_AVATAR_UPLOADS_PER_MINUTE,
+            AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Avatar upload rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Avatar uploads temporarily unavailable",
+                }
+            },
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many avatar uploads. Please slow down.",
+                }
+            },
+        )
+
 
 def _not_available() -> HTTPException:
     return HTTPException(
@@ -334,6 +380,11 @@ async def upload_my_avatar(
             status_code=400,
             detail={"error": {"code": 400, "message": "File must be an image"}},
         )
+
+    # Bound repeated expensive uploads before the manager decodes/resizes.
+    # Cheap rejections above (bad type, oversized body, failed validation)
+    # leave the budget untouched.
+    _check_avatar_upload_rate_limit(current_user.user_id, "user")
 
     try:
         try:
@@ -791,6 +842,10 @@ async def upload_server_icon(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "File must be an image"}},
             )
+
+        # Same bounded budget for server icons (separate key so alternating
+        # between the two endpoints cannot double the allowance).
+        _check_avatar_upload_rate_limit(current_user.user_id, "server")
 
         try:
             result = avatars.upload_server_icon(
