@@ -1,3 +1,5 @@
+import inspect
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -142,7 +144,8 @@ async def get_channel_slowmode(
     if not db:
         raise_internal("Database not available")
     row = db.fetch_one(
-        "SELECT id, server_id, slowmode_seconds FROM srv_channels WHERE id = ?",
+        "SELECT id, server_id, slowmode_seconds FROM srv_channels "
+        "WHERE id = ? AND deleted = 0",
         (cid,),
     )
     if not row:
@@ -159,7 +162,27 @@ async def get_channel_slowmode(
 
     can_view = False
     try:
-        can_view = servers_mod.get_channel(cid, current_user.user_id) is not None
+        # Reuse the authoritative srv_channels row loaded above for the
+        # membership + channels.view decision. get_channel(cid, user_id)
+        # used to issue a second point read of this identical row solely
+        # as a visibility gate. The row-accepting gate makes the same live
+        # decision without that read. Stub servers modules that predate
+        # the helper keep the authoritative get_channel path.
+        visible = None
+        row_gate = getattr(servers_mod, "channel_row_visible", None)
+        if callable(row_gate):
+            try:
+                takes_row = "channel_row" in inspect.signature(row_gate).parameters
+            except (TypeError, ValueError):
+                takes_row = False
+            if takes_row:
+                try:
+                    visible = bool(row_gate(row, current_user.user_id))
+                except Exception:
+                    visible = None
+        if visible is None:
+            visible = servers_mod.get_channel(cid, current_user.user_id) is not None
+        can_view = bool(visible)
     except Exception:
         can_view = False
     if not can_view:
