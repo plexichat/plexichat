@@ -238,34 +238,35 @@ class AccountReaper:
             )
             audit_has_target_col = None
 
-        for user in purge_list:
-            # Per-account error isolation: a single account whose erasure
-            # raises must not abort the whole harvest cycle, or every other
-            # scheduled deletion behind it is starved (a denial of service
-            # on GDPR erasure). Record the failure as a tamper-evident audit
-            # event naming the account with a fixed reason, then continue.
-            uid = user["id"]
-            try:
-                self.purge_user(
-                    uid,
-                    user["username"],
-                    audit_has_target_col=audit_has_target_col,
-                )
-            except Exception as exc:
-                self._log.log_event(
-                    uid,
-                    "PURGE_FAILED",
-                    f"user:{uid}",
-                    {"reason": "harvest_purge_exception"},
-                )
-                logger.error(
-                    "Reaper: Purge failed for user %s (%s) during harvest; "
-                    "continuing batch: %s",
-                    uid,
-                    user["username"],
-                    exc,
-                )
-                continue
+        self._batch_audit_has_target_col = audit_has_target_col
+        try:
+            for user in purge_list:
+                # Per-account error isolation: a single account whose erasure
+                # raises must not abort the whole harvest cycle, or every other
+                # scheduled deletion behind it is starved (a denial of service
+                # on GDPR erasure). Record the failure as a tamper-evident audit
+                # event naming the account with a fixed reason, then continue.
+                uid = user["id"]
+                try:
+                    self.purge_user(uid, user["username"])
+                except Exception as exc:
+                    self._log.log_event(
+                        uid,
+                        "PURGE_FAILED",
+                        f"user:{uid}",
+                        {"reason": "harvest_purge_exception"},
+                    )
+                    logger.error(
+                        "Reaper: Purge failed for user %s (%s) during harvest; "
+                        "continuing batch: %s",
+                        uid,
+                        user["username"],
+                        exc,
+                    )
+                    continue
+        finally:
+            # Direct purge callers must resolve this probe themselves.
+            self._batch_audit_has_target_col = None
 
     def _cleanup_ws_tickets(self):
         """Purge expired single-use gateway tickets.
@@ -604,18 +605,13 @@ class AccountReaper:
             )
         return unswept
 
-    def purge_user(
-        self,
-        user_id: int,
-        username: str,
-        audit_has_target_col: bool | None = None,
-    ):
+    def purge_user(self, user_id: int, username: str):
         """
         Performs a full idempotent erasure of a user account.
 
-        ``audit_has_target_col`` carries the batch-hoisted schema probe
-        from ``harvest``. Direct callers (admin force-purge, cron, tests)
-        omit it and still probe per call, preserving their behaviour.
+        ``harvest`` binds the batch-invariant schema probe on the instance
+        for the duration of the batch; direct callers see no binding and
+        still probe per call, preserving their behaviour and signature.
         """
         logger.info(f"Reaper: Purging user {user_id} ({username})")
 
@@ -749,8 +745,11 @@ class AccountReaper:
                 "DELETE FROM message_reports WHERE reporter_id = ? OR reported_user_id = ?",
                 (user_id, user_id),
             )
+            audit_has_target_col = getattr(
+                self, "_batch_audit_has_target_col", None
+            )
             if audit_has_target_col is None:
-                # Direct caller without a hoisted value: preserve the
+                # Direct caller outside a harvest batch: preserve the
                 # legacy per-account probe inside the purge try/except.
                 audit_has_target_col = self._db.column_exists(
                     "admin_audit_log", "target_user_id"

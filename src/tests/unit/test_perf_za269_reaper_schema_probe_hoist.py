@@ -4,8 +4,9 @@
 call ``self._db.column_exists("admin_audit_log", "target_user_id")`` for every
 account, even though the schema is fixed for the whole batch and the probe
 issues real SQL (table lookup plus column lookup). The result is now resolved
-once per harvest and forwarded to every purge. Direct callers still probe per
-call, so their behaviour and output are unchanged. All assertions are scalar.
+once per harvest and bound on the instance for that batch only. The
+``purge_user(user_id, username)`` signature is unchanged, so existing two-arg
+monkeypatch overrides keep working. All assertions are scalar.
 
 Run with::
 
@@ -82,7 +83,6 @@ def _make_reaper(db, monkeypatch):
     reaper._log = _FakeLog()
     reaper._config = dict(reaper._config)
     reaper._config["anonymize_content"] = True
-    # Cleanup sweeps and optional-domain purges are not what this test probes.
     reaper._cleanup_passkey_challenges = lambda: None
     reaper._cleanup_ws_tickets = lambda: None
     reaper._cleanup_suite_tickets = lambda: None
@@ -120,12 +120,10 @@ def _column_exists_calls(fn):
 
 
 def test_harvest_resolves_the_schema_probe_once_per_batch():
-    """Structural scalar check: one probe in harvest, not one per account."""
     assert len(_column_exists_calls(_method("harvest"))) == 1
 
 
 def test_purge_user_keeps_only_the_guarded_fallback_probe():
-    """Direct callers keep the legacy probe; it is guarded by ``is None``."""
     fn = _method("purge_user")
     calls = _column_exists_calls(fn)
     assert len(calls) == 1
@@ -144,6 +142,12 @@ def test_purge_user_keeps_only_the_guarded_fallback_probe():
     assert any(calls[0] in list(ast.walk(g)) for g in guards)
 
 
+def test_purge_user_signature_has_exactly_two_parameters():
+    """The hoist must not change the public call shape."""
+    args = _method("purge_user").args.args
+    assert [a.arg for a in args] == ["self", "user_id", "username"]
+
+
 def test_batch_of_three_pays_exactly_one_probe(monkeypatch):
     db = _CountingDB([11, 12, 13], has_target_col=True)
     reaper = _make_reaper(db, monkeypatch)
@@ -154,25 +158,26 @@ def test_batch_of_three_pays_exactly_one_probe(monkeypatch):
     assert len(db.both_predicate_deletes()) == 3
 
 
-def test_hoisted_value_is_forwarded_to_every_purge(monkeypatch):
+def test_two_arg_purge_user_overrides_still_work(monkeypatch):
+    """Existing tests/repo callers may replace purge_user with a 2-arg fn."""
     db = _CountingDB([21, 22], has_target_col=False)
     reaper = _make_reaper(db, monkeypatch)
     forwarded = []
 
-    def _record(user_id, username, audit_has_target_col=None):
-        forwarded.append((user_id, audit_has_target_col))
+    def _record(user_id, username):
+        forwarded.append((user_id, username))
 
     monkeypatch.setattr(reaper, "purge_user", _record)
     reaper.harvest()
     assert db.probes == 1
-    assert forwarded == [(21, False), (22, False)]
+    assert forwarded == [(21, "u21"), (22, "u22")]
+    assert getattr(reaper, "_batch_audit_has_target_col", None) is None
 
 
 def test_failed_hoisted_probe_falls_back_per_account(monkeypatch):
     db = _CountingDB([31, 32], has_target_col=True, fail_probe_times=1)
     reaper = _make_reaper(db, monkeypatch)
     reaper.harvest()
-    # 1 failed batch probe + 2 guarded per-account fallback probes.
     assert db.probes == 3
     assert len(reaper._log.events) == 2
 
