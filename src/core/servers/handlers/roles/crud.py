@@ -564,6 +564,16 @@ class RoleCrudMixin(RoleHandlerProtocol):
         if position >= user_highest and not is_owner:
             raise RoleHierarchyError("Cannot move role above your highest role")
 
+        # A repeated move to the role's current position changes nothing. The
+        # unconditional write below used to bump updated_at and retire every
+        # cached permission snapshot for the whole server, forcing a full
+        # rebuild on the next permission check even though no ordering (and
+        # therefore no verdict) changed. Every authorization check above still
+        # runs; skip only the redundant write, invalidation and second read,
+        # returning the row already fetched for those checks.
+        if int(position) == int(role.position):
+            return role
+
         # Re-assert the position the hierarchy decision was made against at
         # write time, mirroring update_role and delete_role. Without this CAS
         # predicate the read-then-write window lets a concurrent promotion turn
