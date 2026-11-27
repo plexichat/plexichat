@@ -140,17 +140,19 @@ class StashManagerBase(StashManagerProtocol):
         return media_file
 
     @staticmethod
-    def _bound_metadata(metadata: Any) -> Dict[str, Any]:
+    def _bound_metadata(metadata: Any) -> Tuple[Dict[str, Any], str]:
         """Validate and bound the free-form per-item metadata object.
 
-        Returns a plain dict suitable for persistence. Unlike title/description/
-        tags, metadata has no schema-level size ceiling (``Dict[str, Any]``), so
+        Returns ``(metadata, metadata_json)``: the plain dict suitable for
+        persistence plus the one compact serialization used for both the size
+        gate and the ``metadata_json`` column. Unlike title/description/tags,
+        metadata has no schema-level size ceiling (``Dict[str, Any]``), so
         without this check a client could persist multi-megabyte JSON that is
         re-decoded on every read, nest it deeply enough to blow parser recursion,
         or smuggle control characters into stored metadata and audit records.
         """
         if metadata is None:
-            return {}
+            return {}, "{}"
         if not isinstance(metadata, dict):
             raise StashValidationError("metadata must be a JSON object")
 
@@ -194,13 +196,19 @@ class StashManagerBase(StashManagerProtocol):
                 raise StashValidationError("metadata contains an unsupported value")
 
         walk(metadata, 0)
-        # ``_json`` rejects non-serializable values; also cap the on-disk size.
-        if (
-            len(json.dumps(metadata, separators=(",", ":")))
-            > MAX_METADATA_SERIALIZED_LENGTH
-        ):
+        # Serialize ONCE with the exact compact form ``_json`` would persist,
+        # then use that one string for both the on-disk size cap and the
+        # caller's metadata_json write. A create/update previously encoded the
+        # whole metadata blob twice: once here for the size gate and again in
+        # ``_json`` for the stored column. The two-step ``str`` + ``len`` idiom
+        # keeps the measured representation (compact separators) identical.
+        try:
+            metadata_json = json.dumps(metadata, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise StashValidationError("Metadata must be JSON serializable") from exc
+        if len(metadata_json) > MAX_METADATA_SERIALIZED_LENGTH:
             raise StashValidationError("metadata is too large")
-        return metadata
+        return metadata, metadata_json
 
     @staticmethod
     def _validate_link_metadata(

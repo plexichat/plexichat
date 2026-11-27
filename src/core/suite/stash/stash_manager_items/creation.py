@@ -62,7 +62,7 @@ class ItemCreationMixin(StashManagerProtocol):
         ):
             raise StashPermissionError("You are not a member of this server")
         self._validate_collection(user_id, collection_id, scope, server_id)
-        metadata = self._bound_metadata(metadata)
+        metadata, metadata_json = self._bound_metadata(metadata)
         self._validate_link_metadata(item_type, metadata)
         self._resolve_media_object(media_object_id, user_id)
         now = int(time.time() * 1000)
@@ -80,7 +80,7 @@ class ItemCreationMixin(StashManagerProtocol):
                 server_id,
                 collection_id,
                 media_object_id,
-                self._json(metadata, {}),
+                metadata_json,
                 self._json(clean_tags, []),
                 now,
                 now,
