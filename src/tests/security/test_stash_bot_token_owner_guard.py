@@ -52,7 +52,7 @@ def _call(method, **kwargs):
 @pytest.mark.parametrize(
     "module, handler, kwargs",
     [
-        ("grants", "grant_item", {"body": None}),
+        ("grants", "grant_item", {"item_id": "1", "body": None}),
         ("grants", "revoke_grant", {"grant_id": "1"}),
         ("item_detail", "delete_item", {"item_id": "1"}),
         ("item_detail", "update_item", {"item_id": "1", "body": None}),
