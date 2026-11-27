@@ -472,19 +472,53 @@ class ChannelHandler:
             set_params.append(now)
             set_clause = ", ".join(f"{col} = ?" for col in set_columns)
             query = "UPDATE srv_channels SET " + set_clause + " WHERE id = ?"
-            self.db.execute(query, (*set_params, channel_id))
 
-            self.manager._cache_invalidate(
-                self.manager._channel_cache_prefix, channel_id
-            )
-            self.manager._log_audit(
-                channel.server_id,
-                user_id,
-                AuditLogAction.CHANNEL_UPDATE,
-                "channel",
-                channel_id,
-                changes,
-            )
+            # ``channels.manage`` is a server-scoped permission resolved from
+            # cached role/permission state. The early gate above can go stale:
+            # a peer revoking the grant with ``update_role`` (which takes the
+            # shared 142 -> 143 advisory locks) in the check->write gap would
+            # leave this UPDATE running with revoked authority. Re-run the
+            # gate under the same per-server advisory lock immediately before
+            # the write, exactly as ``update_server`` does for
+            # ``server.manage``. Namespace 143 is the server-scoped permission
+            # guard shared with update_role/update_server; gated writers take
+            # only one lock, so there is no order cycle with 142 -> 143.
+            is_postgres = getattr(self.db, "type", "") == "postgres"
+            if is_postgres:
+                self.db.begin_transaction()
+                try:
+                    self.db.execute(
+                        "SELECT pg_advisory_xact_lock(?, ?)",
+                        (143, int(channel.server_id) & 0x3FFFFFFF),
+                    )
+                except Exception:
+                    self.db.rollback()
+                    raise
+            try:
+                if not is_postgres:
+                    self.db.begin_transaction()
+
+                self.manager.require_permission(
+                    user_id, channel.server_id, "channels.manage"
+                )
+
+                self.db.execute(query, (*set_params, channel_id))
+
+                self.manager._cache_invalidate(
+                    self.manager._channel_cache_prefix, channel_id
+                )
+                self.manager._log_audit(
+                    channel.server_id,
+                    user_id,
+                    AuditLogAction.CHANNEL_UPDATE,
+                    "channel",
+                    channel_id,
+                    changes,
+                )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
 
         invalidate_pattern(f"server_channels:*{channel.server_id}*")
         result = self.manager.get_channel(channel_id, user_id)
