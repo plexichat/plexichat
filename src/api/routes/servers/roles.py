@@ -162,10 +162,11 @@ async def get_server_roles(
 
     try:
         roles = servers_mod.get_roles(current_user.user_id, sid)
+        server_id_value = SnowflakeID(sid)
         return [
             RoleResponse(
                 id=SnowflakeID(r.id),
-                server_id=SnowflakeID(sid),
+                server_id=server_id_value,
                 # Read-time scrub: the stored role name is administrator- or
                 # role-manager-supplied free text. Write-time UIText guards only
                 # new rows, so a legacy row carrying a pasted credential would
