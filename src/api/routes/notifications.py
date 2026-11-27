@@ -76,6 +76,54 @@ def _notif_to_response(notif) -> NotificationInfo:
     )
 
 
+def _filter_notifications_by_live_view(notifications, user_id):
+    """Drop channel-scoped rows the caller can no longer view (fail closed).
+
+    The list is authorized by the caller's user token and its query is
+    owner-scoped, but each row carries a private message content preview and a
+    channel deep link. A recipient can lose ``channels.view`` on a channel
+    after the notification was created (kick, role revoke, channel override);
+    the creation-time and push-delivery checks are snapshots and do not guard
+    this read-time serialization. Re-authorize every channel-scoped row LIVE,
+    and fail closed when no permission authority is available. DM/group rows
+    carry no channel and stay participant-scoped at creation.
+    """
+    scoped = [
+        n
+        for n in notifications
+        if getattr(n, "server_id", None) is not None
+        and getattr(n, "channel_id", None) is not None
+    ]
+    if not scoped:
+        return list(notifications)
+
+    servers = api.get_servers()
+    has_permission = getattr(servers, "has_permission", None)
+    if not callable(has_permission):
+        # Unverifiable audience gets no channel-scoped preview.
+        return [
+            n
+            for n in notifications
+            if getattr(n, "server_id", None) is None
+            or getattr(n, "channel_id", None) is None
+        ]
+
+    allowed = []
+    for n in notifications:
+        sid = getattr(n, "server_id", None)
+        cid = getattr(n, "channel_id", None)
+        if sid is None or cid is None:
+            allowed.append(n)
+            continue
+        try:
+            granted = bool(has_permission(user_id, sid, "channels.view", cid))
+        except Exception:
+            granted = False
+        if granted:
+            allowed.append(n)
+    return allowed
+
+
 @router.get(
     "/users/@me/notifications",
     response_model=NotificationsResponse,
@@ -115,6 +163,12 @@ async def get_notifications(
             run_in_threadpool(notif_mod.get_unread_totals, current_user.user_id),
         )
 
+        # Read-time, per-item fail-closed view gate: the list query is
+        # owner-scoped, but each row must still earn its place in this
+        # cross-channel response against a LIVE channels.view grant.
+        notifications = _filter_notifications_by_live_view(
+            notifications, current_user.user_id
+        )
         return NotificationsResponse(
             notifications=[_notif_to_response(n) for n in notifications],
             unread_count=int(getattr(unread_totals, "mention_count", 0) or 0),
