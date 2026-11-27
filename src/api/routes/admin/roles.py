@@ -17,7 +17,7 @@ from src.api.schemas.common import (
     SuccessResponse,
 )
 from .utils import check_host_restriction, require_admin_permission
-from src.api.schemas.policy_types import UIText
+from src.api.schemas.policy_types import UIText, UIText500
 from src.core.auth.privilege_cache import invalidate_privilege_caches
 from src.core.security.hardening import HardeningViolation, parse_id
 from src.core.admin.read_cache import (
@@ -312,7 +312,7 @@ class RoleCreate(BaseModel):
     """Request to create a new admin role."""
 
     name: UIText = Field(..., min_length=1, max_length=50)
-    description: str = Field(..., max_length=500)
+    description: UIText500 = Field(..., max_length=500)
     permissions: dict = Field(...)
     position: Optional[int] = Field(None, ge=0, le=99)
 
@@ -320,7 +320,7 @@ class RoleCreate(BaseModel):
 class RoleUpdate(BaseModel):
     """Request to update an admin role."""
 
-    description: Optional[str] = Field(None, max_length=500)
+    description: Optional[UIText500] = Field(None, max_length=500)
     permissions: Optional[dict] = None
 
 
