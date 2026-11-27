@@ -1068,13 +1068,23 @@ class PlexiJoinManager:
             }
 
         envelope = {"message_type": message_type, "payload": payload}
-        result = await self._post_signed(
-            connection["remote_url"],
-            connection.get("shared_key") or "",
-            FEDERATION_MESSAGE_PATH,
-            envelope,
-            body_bytes,
-        )
+        # Pass the shared bytes only when the caller supplied them: the common
+        # direct-call path (and its 4-argument test doubles) stays unchanged.
+        if body_bytes is None:
+            result = await self._post_signed(
+                connection["remote_url"],
+                connection.get("shared_key") or "",
+                FEDERATION_MESSAGE_PATH,
+                envelope,
+            )
+        else:
+            result = await self._post_signed(
+                connection["remote_url"],
+                connection.get("shared_key") or "",
+                FEDERATION_MESSAGE_PATH,
+                envelope,
+                body_bytes=body_bytes,
+            )
         # Feed the traffic counters on success so messages_today /
         # get_traffic_data reflect real federated messaging.
         if result.get("success"):
