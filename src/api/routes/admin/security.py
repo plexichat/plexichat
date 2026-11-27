@@ -129,6 +129,41 @@ def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
         raise _deny()
 
 
+def _audit_access_token_scope_denial(request: Request, action: str, reason: str) -> None:
+    """Record a refused API-token scope mutation in the forced DB audit sink.
+
+    A caller without ``admin.security.tokens`` used to receive a uniform
+    401/403 with no operator-trail row, while every successful scope change
+    writes a forced ``security.token.scope.*`` row. Emit one failed row with a
+    single fixed reason: never the submitted scope value, token id or raw
+    client IP, and a failed audit write must never turn the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+        from .utils import get_admin_from_token
+        import src.api as api
+
+        try:
+            db = api.get_db()
+        except Exception:
+            db = None
+        try:
+            admin_id = get_admin_from_token(request)
+        except Exception:
+            admin_id = None
+        log_admin_action(
+            db,
+            admin_id,
+            action,
+            "access_token",
+            None,
+            {"reason": reason},
+            status="failed",
+        )
+    except Exception:
+        logger.warning("Failed to record API-token scope denial audit", exc_info=True)
+
+
 def _serialize_access_token(token) -> AccessTokenResponse:
     # Build the payload as a dict so the free-text columns can be scrubbed on
     # read before the response model is constructed (see constants above).
@@ -552,7 +587,14 @@ async def add_access_token_scope(
 ):
     """Add an IP or CIDR scope rule to an API access token."""
     check_host_restriction(request)
-    admin_id = require_admin_permission(request, "admin.security.tokens")
+    try:
+        admin_id = require_admin_permission(request, "admin.security.tokens")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            _audit_access_token_scope_denial(
+                request, "security.token.scope.add", "access_token_scope_add_denied"
+            )
+        raise
     from src.core import auth
 
     try:
@@ -602,7 +644,14 @@ async def remove_access_token_scope(
 ):
     """Remove an IP or CIDR scope rule from an API access token."""
     check_host_restriction(request)
-    admin_id = require_admin_permission(request, "admin.security.tokens")
+    try:
+        admin_id = require_admin_permission(request, "admin.security.tokens")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            _audit_access_token_scope_denial(
+                request, "security.token.scope.remove", "access_token_scope_remove_denied"
+            )
+        raise
     from src.core import auth
 
     success = auth.remove_api_access_token_scope(token_id, scope_id)
