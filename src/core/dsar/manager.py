@@ -7,7 +7,10 @@ from src.core.auth.tokens import is_expired
 from src.utils.encryption import generate_snowflake_id
 from src.core.security.hardening import bounded_int
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
-from .privacy import assert_export_ready
+from .privacy import (
+    assert_export_ready,
+    assert_export_subject_active,
+)
 from .export_formats import (
     build_json_envelope_bytes,
     build_zip_export_parts,
@@ -499,6 +502,12 @@ class DSARManager:
             raise ValueError(
                 f"Cannot generate for request in status: {request['status']}"
             )
+
+        # SECURITY: the approved dsar_requests row is a capability granted
+        # for this user. Manual generation runs outside HTTP auth, so re-check
+        # the approval target's live account state at consumption time and
+        # fail closed if the subject was locked, frozen, deleted or unreadable.
+        assert_export_subject_active(self._db, request["user_id"])
 
         # SECURITY (M3): transitions are guarded so a concurrent cancel
         # cannot be overwritten. If the row is no longer pending/approved

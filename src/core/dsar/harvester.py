@@ -13,7 +13,11 @@ from .export_formats import (
     zip_serialized_size,
 )
 from .config import export_quotas, get_dsar_config
-from .privacy import assert_export_ready
+from .privacy import (
+    assert_export_ready,
+    assert_export_subject_active,
+    ExportSubjectInactiveError,
+)
 
 
 class DSARHarvester:
@@ -372,6 +376,21 @@ class DSARHarvester:
         logger.info(
             f"Harvester: Processing DSAR request {request_id} for user {user_id}"
         )
+
+        # SECURITY: this approval record was granted while the subject was
+        # active, but this worker consumes it later and bypasses HTTP auth.
+        # Re-check the target account's live state before claiming the row or
+        # collecting any PII; a locked, frozen, deleted or unreadable subject
+        # must never get a fresh export artifact. Leave the approval queued
+        # (do not flip it to 'generating'/'failed') and skip this cycle.
+        try:
+            assert_export_subject_active(self._db, user_id)
+        except ExportSubjectInactiveError as e:
+            logger.info(
+                f"Harvester: skipping request {request_id} because its subject "
+                f"is no longer active: {e}"
+            )
+            return
 
         # SECURITY (M3): the transition to 'generating' must be
         # conditional. If the user cancelled while this request sat in

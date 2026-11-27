@@ -514,6 +514,45 @@ def assert_export_ready(
     )
 
 
+class ExportSubjectInactiveError(ValueError):
+    """Raised when an approved export's data subject is no longer active."""
+
+
+def assert_export_subject_active(db, user_id) -> None:
+    """Re-check the live state of an approved export's target subject.
+
+    A ``dsar_requests`` row is an approval record: it is filed and approved
+    while the data subject is active, then consumed later by the background
+    harvester or by admin-triggered manual generation, both of which bypass
+    HTTP authentication. The subject may have been locked
+    (``account_locked = 1``), deletion-frozen/purged, or deleted outright
+    between approval and consumption. Reading only the request row's status
+    then writes a fresh PII archive for an account that can no longer act and
+    resurrects data a completed deletion was supposed to remove. Re-read the
+    authoritative ``auth_users`` row at every consumption point and fail
+    closed on a missing, locked, non-active or unreadable subject row.
+    """
+    try:
+        row = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (user_id,),
+        )
+    except Exception as exc:
+        raise ExportSubjectInactiveError("Cannot verify export subject state") from exc
+    if row is None:
+        raise ExportSubjectInactiveError("Export subject no longer exists")
+    if isinstance(row, dict):
+        locked = row.get("account_locked")
+        deletion_status = row.get("deletion_status")
+    else:
+        locked = row[0] if len(row) > 0 else None
+        deletion_status = row[1] if len(row) > 1 else None
+    if bool(locked):
+        raise ExportSubjectInactiveError("Export subject is locked")
+    if str(deletion_status or "active").lower() not in ("active", "none", ""):
+        raise ExportSubjectInactiveError("Export subject account is not active")
+
+
 __all__ = [
     "REDACTED",
     "THIRD_PARTY_PII_FIELDS",
@@ -531,4 +570,6 @@ __all__ = [
     "enforce_export_quotas",
     "assert_export_complete",
     "assert_export_ready",
+    "ExportSubjectInactiveError",
+    "assert_export_subject_active",
 ]
