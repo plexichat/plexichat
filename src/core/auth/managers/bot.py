@@ -1,4 +1,4 @@
-from typing import Optional, Dict, List
+from typing import Any, Optional, Dict, List
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
@@ -22,6 +22,24 @@ from ..tokens import create_bot_token
 
 
 from .protocol import AuthManagerProtocol
+
+
+def _is_genuine_bot_owner(owner_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves owner.
+
+    ``regenerate_bot_token`` / ``update_bot_permissions`` / ``delete_bot`` used
+    a loose ``int(bot_row["owner_id"]) != int(owner_id)`` comparison against the
+    authoritative ``auth_bots.owner_id`` column. A malformed-but-coercible value
+    there (a float id such as ``100.0``, ``True``, or numeric text like
+    ``"100"``) coerces to a non-owner's integer id, so a stranger is treated as
+    the bot owner and may rotate the bot's token, rewrite its permission map, or
+    delete the bot. Require a genuine integer from the row and fail closed
+    otherwise. ``type()`` (not ``isinstance``) also rejects ``bool``, which is
+    an ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
 
 
 class BotMixin(AuthManagerProtocol):
@@ -158,7 +176,7 @@ class BotMixin(AuthManagerProtocol):
         )
         if not bot_row:
             raise UserNotFoundError("Bot not found")
-        if int(bot_row["owner_id"]) != int(owner_id):
+        if not _is_genuine_bot_owner(bot_row["owner_id"], owner_id):
             raise PermissionDeniedError("Bot not found or not owned by you")
         token, token_hash = create_bot_token(bot_id)
         cursor = self._db.execute(
@@ -181,7 +199,7 @@ class BotMixin(AuthManagerProtocol):
         )
         if not bot_row:
             raise UserNotFoundError("Bot not found")
-        if int(bot_row["owner_id"]) != int(owner_id):
+        if not _is_genuine_bot_owner(bot_row["owner_id"], owner_id):
             raise PermissionDeniedError("Bot not found or not owned by you")
         valid, issues = validate_permissions(permissions, is_bot=True)
         if not valid:
@@ -249,7 +267,7 @@ class BotMixin(AuthManagerProtocol):
         )
         if not bot_row:
             raise UserNotFoundError("Bot not found")
-        if int(bot_row["owner_id"]) != int(owner_id):
+        if not _is_genuine_bot_owner(bot_row["owner_id"], owner_id):
             raise PermissionDeniedError("Bot not found or not owned by you")
         cursor = self._db.execute(
             "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?", (bot_id, owner_id)
