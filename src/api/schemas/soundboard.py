@@ -4,7 +4,8 @@ Soundboard schemas - Pydantic models for soundboard endpoints.
 
 from typing import Optional
 from typing_extensions import Annotated
-from pydantic import BaseModel, Field, ConfigDict, BeforeValidator
+from pydantic import BaseModel, Field, ConfigDict, BeforeValidator, field_validator
+from src.core.telemetry.scrubbing import redact_secrets
 from .policy_types import UIText
 from .common import SnowflakeID
 
@@ -37,6 +38,16 @@ class SoundResponse(BaseModel):
     )
     created_at: int = Field(..., description="Creation timestamp")
     usage_count: int = Field(0, description="Total play count")
+
+    # Read-time scrub: names and related emoji are stored free text rendered to
+    # every server member through the sound library, single-sound and playback
+    # reads. Write-time UIText guards only reject UI metacharacters and control
+    # characters, so a legacy row carrying a pasted credential would otherwise
+    # be echoed verbatim on every read.
+    @field_validator("name", "emoji", mode="after")
+    @classmethod
+    def _scrub_stored_text(cls, value):
+        return redact_secrets(value) if value is not None else value
 
 
 class SoundUpdateRequest(BaseModel):
