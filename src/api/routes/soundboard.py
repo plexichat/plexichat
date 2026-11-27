@@ -52,6 +52,7 @@ from src.core.soundboard.exceptions import (
     SoundboardError,
 )
 from src.core.soundboard.models import SOUNDBOARD_MANAGE_PERMISSION
+from src.core.soundboard.manager import SOUNDS_LIST_CACHE_PREFIX
 
 router = APIRouter(tags=["Soundboard"])
 
@@ -65,7 +66,7 @@ _HTTP_UPLOAD_CEILING_BYTES = 10 * 1024 * 1024
 # the cold path and the cache is dropped on every sound mutation and on member
 # kick/ban/leave (servers/members.py::_invalidate_member_access_caches).
 _SOUNDS_LIST_CACHE_TTL = 10
-_SOUNDS_LIST_CACHE_PREFIX = "server_sounds_api"
+_SOUNDS_LIST_CACHE_PREFIX = SOUNDS_LIST_CACHE_PREFIX
 
 
 def _bounded_sound_size(value: object) -> int:
@@ -533,7 +534,8 @@ async def update_sound(
             volume=body.volume,
             cooldown=body.cooldown,
         )
-        invalidate_pattern(f"{_SOUNDS_LIST_CACHE_PREFIX}:*")
+        # The manager evicts server_sounds_api:* only when a value actually
+        # changed; an identical config PATCH no longer rebuilds the library.
         return _sound_to_response(sound)
     except SoundboardError as e:
         raise _map_soundboard_error(e)

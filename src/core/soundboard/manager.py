@@ -22,6 +22,12 @@ from src.core.avatars.manager.url_guard import is_safe_media_url
 from src.core.base import BaseManager
 from src.core.bounded_lru import BoundedLRU
 from src.core.security.hardening import clamp_finite_float
+from src.core.database import invalidate_pattern
+
+# Namespace of the cached HTTP sound-library pages. The core mutation
+# path evicts this namespace after a genuine metadata change, so the
+# shared prefix lives in one place (the API route imports this constant).
+SOUNDS_LIST_CACHE_PREFIX = "server_sounds_api"
 
 from .models import (
     Sound,
@@ -886,12 +892,28 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         if not updates:
             return sound
 
+        # PERF-ZA163: a manage PATCH that resubmits the sound's current
+        # metadata used to emit an identical UPDATE and evict the cached
+        # server library, so the next list read rebuilt every Sound from the
+        # database. Validation above still normalises/rejects input; only a
+        # genuinely changed value is written and evicts. ``cooldown`` is
+        # deliberately excluded: a NULL column is projected as 0 by
+        # ``_row_to_sound`` but still means "use the global default", so an
+        # explicit 0 must keep writing NULL -> 0.
+        if "cooldown_seconds" not in updates and all(
+            value == getattr(sound, col, None) for col, value in updates.items()
+        ):
+            return sound
+
         set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
         params.append(sound_id)
         self._db.execute(
             f"UPDATE soundboard_sounds SET {set_clause} WHERE id = ?",
             tuple(params),
         )
+        # Only a real mutation retires the cached library pages; a no-op save
+        # above leaves them warm instead of forcing a rebuild on the next GET.
+        invalidate_pattern(f"{SOUNDS_LIST_CACHE_PREFIX}:*")
         logger.debug("Sound %s updated by user %s", sound_id, user_id)
         refreshed = self.get_sound(sound_id, user_id)
         assert refreshed is not None
