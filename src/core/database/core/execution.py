@@ -294,6 +294,16 @@ _AUTH_STATE_TABLES = (
     # ``responded = 0`` row, so a burned interaction token keeps its live
     # verdict for the cache TTL. Re-read the authoritative row every time.
     "app_interactions",
+    # PlexiJoin federation connections carry credential state:
+    # shared_key_encrypted is the inter-instance bearer key and the
+    # ``status`` flag (active/broken) gates outbound federation in
+    # PlexiJoinManager.send_message, which reads the row through a
+    # cacheable fetch_one in get_connection. A sibling worker marking
+    # a link broken/removing it cannot evict this instance's cached
+    # active row, so a dead link keeps signing and sending federated
+    # messages with the cached key for the cache TTL. Re-read every
+    # call. Re-read the authoritative row on every federation send.
+    "plexijoin_connections",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
