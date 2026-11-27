@@ -22,6 +22,11 @@ from .protocol import AutoModProtocol
 _BULK_LOOKUP_CHUNK = 500
 
 
+def _same_snowflake_id(left: Any, right: Any) -> bool:
+    """Exact id equality: malformed/coerced values never prove a binding."""
+    return type(left) is int and type(right) is int and left == right
+
+
 class EvaluationMixin(AutoModProtocol):
     def check_message(
         self,
@@ -252,9 +257,40 @@ class EvaluationMixin(AutoModProtocol):
             for row in rows:
                 messages_by_id[row["id"]] = row
 
+        # SECURITY: ``message_ids`` are caller-supplied. A global id lookup
+        # does not prove a row belongs to ``server_id`` / ``channel_id``;
+        # without a binding a caller could feed ids from another server and
+        # run this server's rules against that server's messages. Resolve
+        # each distinct conversation through the servers module's
+        # authoritative reverse lookup (which handles both the linked
+        # conversation id and the channel-id alias form) and skip every row
+        # that cannot be proven to belong to THIS channel and server. A
+        # missing or broken lookup binds nothing, so the scan fails closed.
+        servers = getattr(self, "_servers", None)
+        lookup = getattr(servers, "get_channel_by_conversation", None)
+        scope_cache: Dict[Any, bool] = {}
+
+        def _bound(conversation_id: Any) -> bool:
+            if not callable(lookup):
+                return False
+            if conversation_id not in scope_cache:
+                bound = False
+                try:
+                    info = lookup(conversation_id)
+                    if isinstance(info, dict):
+                        bound = _same_snowflake_id(
+                            info.get("id"), channel_id
+                        ) and _same_snowflake_id(info.get("server_id"), server_id)
+                except Exception:
+                    bound = False
+                scope_cache[conversation_id] = bound
+            return scope_cache[conversation_id]
+
         for message_id in message_ids:
             msg = messages_by_id.get(message_id)
             if msg is None:
+                continue
+            if not _bound(msg.get("conversation_id")):
                 continue
 
             content = msg.get("content", "")
