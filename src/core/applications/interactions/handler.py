@@ -152,6 +152,47 @@ def _validate_interaction_data(data: Any) -> None:
         )
 
 
+
+def _require_interaction_issuer_active(db: Any, user_id: Any) -> None:
+    """Deny a callback whose interaction issuer is missing, locked or deleted.
+
+    An ``int.<id>.<secret>`` interaction token is a bearer credential minted
+    for the user who triggered the interaction and handed to the bot through
+    INTERACTION_CREATE. The callback route is anonymous: the token in the URL
+    is the sole credential. Resolving it checked the token hash and expiry but
+    never re-read the issuer's LIVE account state. The admin status-toggle
+    writes ``account_locked = 1`` and the deletion freeze writes
+    ``deletion_status = 'frozen'`` straight into ``auth_users`` without
+    touching ``app_interactions``, so a token minted while the issuer was
+    active kept letting a bot respond on every worker for its whole TTL.
+    Re-run the issuer-state gate at resolve time and fail closed to the static
+    not-found error on any denial or lookup fault, mirroring the invite,
+    webhook, OAuth-code and share-link issuer gates.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (uid,),
+        )
+    except Exception as exc:
+        raise InteractionNotFoundError("Invalid interaction issuer") from exc
+    if not owner:
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    if str(status or "active").lower() not in ("active", "none", ""):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+
 class InteractionHandler:
     """Handles interaction processing and responses."""
 
@@ -327,6 +368,12 @@ class InteractionHandler:
         expiry = self._config.get("interaction_timeout", INTERACTION_TOKEN_EXPIRY)
         if self._current_time() > interaction.created_at + expiry * 1000:
             raise InteractionExpiredError("Interaction token has expired")
+
+        # The token's own gates above are not an authorization decision on
+        # their own: re-check the issuer's LIVE account state at resolve time
+        # and fail closed on a locked / frozen / missing issuer or a state
+        # lookup fault. All callback consumers share this resolver.
+        _require_interaction_issuer_active(self._db, interaction.user_id)
 
         return interaction
 
