@@ -932,6 +932,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # auditing, with one fixed reason code and no submitted channel name,
         # topic/payload or raw client IP.
         "server_channel.create",
+        # A refused server-settings update is a managed write refusal: a
+        # caller without server-wide server.manage is denied with a 403 while
+        # the success path writes a SERVER_UPDATE row to srv_audit_log. The
+        # failed ``server.update`` row emitted on that denial must reach the
+        # queryable DB audit table even under file-only auditing, with one
+        # fixed reason code and no submitted server name, description, icon
+        # URL, changes payload or raw client IP.
+        "server.update",
     }
 )
 

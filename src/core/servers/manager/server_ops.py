@@ -57,6 +57,32 @@ def _is_genuine_server_owner(server: Any, user_id: SnowflakeID) -> bool:
 class ServerOpsMixin(ServerProtocol):
     """Mixin for server CRUD operations."""
 
+    def _audit_server_update_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused server-settings update in the forced DB audit sink.
+
+        Successful updates write a ``SERVER_UPDATE`` row to ``srv_audit_log``;
+        the refusal used to be silent. Only one fixed reason reaches the sink
+        -- never a submitted server name, description, icon URL, changes
+        payload or raw IP -- and a failed audit write must never turn the
+        refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self._db,
+                user_id,
+                "server.update",
+                "server",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit server-update denial: {exc}")
+
     def create_server(
         self,
         owner_id: SnowflakeID,
@@ -404,7 +430,15 @@ class ServerOpsMixin(ServerProtocol):
         # immediately before the write (see the ``if updates`` block below),
         # because a role JSON / owner / override gate cannot be re-asserted with
         # a WHERE predicate the way the creator/owner guards can.
-        self.require_permission(user_id, server_id, "server.manage")
+        try:
+            self.require_permission(user_id, server_id, "server.manage")
+        except Exception:
+            # A caller without a server-wide server.manage grant is refused
+            # here. The success path writes a SERVER_UPDATE row, so the
+            # refusal must leave the same forced-DB operator trail with a
+            # single fixed reason instead of an invisible 403.
+            self._audit_server_update_denial(user_id, server_id, "server_update_denied")
+            raise
 
         updates = []
         params = []
