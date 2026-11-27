@@ -129,6 +129,81 @@ async def _convert_upload_impl(
                 },
             )
 
+        # ``msg_attachments.size`` is copied verbatim from the client's
+        # message attachment request (``AttachmentRequest.size``), so it is
+        # only a hint. A caller can attach a large server-side media object
+        # yet declare a one-byte size, slipping past the cap above. Resolve
+        # the authoritative byte count from the media row that the attachment
+        # repository canonicalized into ``metadata["file_id"]`` (it only
+        # writes that id after verifying the media row exists) and enforce
+        # the same cap against the larger of the two values.
+        attachment_metadata = attachment.get("metadata")
+        if isinstance(attachment_metadata, str):
+            try:
+                attachment_metadata = json.loads(attachment_metadata)
+            except (TypeError, ValueError):
+                attachment_metadata = None
+        media_file_id = None
+        if isinstance(attachment_metadata, dict):
+            media_file_id = attachment_metadata.get(
+                "file_id", attachment_metadata.get("media_file_id")
+            )
+        if media_file_id is not None:
+            try:
+                media_file_id = bounded_int(
+                    media_file_id,
+                    "attachment media file id",
+                    minimum=1,
+                    maximum=2**63 - 1,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": {
+                            "code": 400,
+                            "message": "Invalid attachment media reference",
+                        }
+                    },
+                ) from exc
+            media_row = db.fetch_one(
+                "SELECT size FROM media_files WHERE id = ? AND deleted = 0",
+                (media_file_id,),
+            )
+            if media_row and media_row.get("size") is not None:
+                try:
+                    authoritative_size = bounded_int(
+                        media_row["size"],
+                        "media file size",
+                        minimum=0,
+                        maximum=2**63 - 1,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail={
+                            "error": {
+                                "code": 500,
+                                "message": "Media size is invalid",
+                            }
+                        },
+                    ) from exc
+                if authoritative_size > attachment_size:
+                    attachment_size = authoritative_size
+                if attachment_size > max_size_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "error": {
+                                "code": 400,
+                                "message": (
+                                    f"Attachment exceeds maximum size of "
+                                    f"{max_size_mb} MB"
+                                ),
+                            }
+                        },
+                    )
+
         msg_row = db.fetch_one(
             "SELECT conversation_id, author_id FROM msg_messages WHERE id = ? AND deleted = 0",
             (attachment["message_id"],),
