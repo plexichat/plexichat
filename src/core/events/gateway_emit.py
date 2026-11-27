@@ -668,6 +668,10 @@ def emit_message_delete_bulk(
             "message_ids": [str(mid) for mid in message_ids],
             "server_id": sid,
             "guild_id": sid,
+            # The audience is a snapshot filtered for blocks at resolve
+            # time; stamp the actor so the dispatcher's LIVE gate can
+            # re-check every recipient at the delivery choke point.
+            "user_id": str(actor_id) if actor_id is not None else None,
         },
         user_ids=recipients,
         channel_id=channel_id,
