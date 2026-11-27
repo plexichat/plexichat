@@ -12,13 +12,25 @@ from ..exceptions import (
     InvalidPermissionError,
 )
 from ..models import User, AccountType
-from ..permissions import permissions_to_json, permissions_from_json
+from ..permissions import (
+    PERMISSIONS,
+    BOT_RESTRICTED_PERMISSIONS,
+    permissions_to_json,
+    permissions_from_json,
+)
 from ..passwords import validate_username, validate_email
 from src.core.database import cached, invalidate_pattern
 
 
 from .protocol import AuthManagerProtocol
 from .registration import MAX_EMAIL_LENGTH
+
+# ``valid_prefixes`` is derived from the static ``PERMISSIONS`` catalog and is
+# identical on every call.  It used to be rebuilt with a set comprehension on
+# every ``update_user`` permission edit (every grant/revoke and every admin
+# provisioning call).  Hoist the vocabulary to import time; a frozenset keeps
+# the membership-only use read-only and makes the single derivation explicit.
+_VALID_PERMISSION_PREFIXES = frozenset(p.split(".")[0] for p in PERMISSIONS)
 
 
 # ``get_user_profiles_bulk`` is the shared username/display-name resolver for
@@ -212,9 +224,7 @@ class ProfileMixin(AuthManagerProtocol):
                 # ``user_data``/``token_verify`` invalidations below, so a warm
                 # cache cannot resurrect the pre-transition identity either.
         if permissions is not None:
-            from ..permissions import PERMISSIONS, BOT_RESTRICTED_PERMISSIONS
-
-            valid_prefixes = {p.split(".")[0] for p in PERMISSIONS}
+            valid_prefixes = _VALID_PERMISSION_PREFIXES
             current_user_for_perms = self.get_user(user_id)
             is_bot = bool(
                 current_user_for_perms is not None
