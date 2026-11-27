@@ -356,6 +356,15 @@ _AUTH_STATE_TABLES = (
     # evict this instance's cached row, so a revoked exemption keeps letting that
     # target bypass automod for the cache TTL. Re-read on every check.
     "automod_exemptions",
+    # Conversation soft-delete is an access gate: artifact scope validation
+    # (_conversation_server_id_uncached / _authorize_scope in
+    # src/api/routes/artifacts_helpers.py) and the message-list / reaction
+    # readers use cacheable fetch_one reads over msg_conversations that
+    # filter deleted = 0. A peer worker soft-delete (deleted = 1) cannot
+    # evict this instance's per-instance query cache, so a cached live row
+    # kept the deleted conversation authorizing artifact/message/reaction
+    # access for the cache TTL. Re-read the authoritative row every call.
+    "msg_conversations",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
