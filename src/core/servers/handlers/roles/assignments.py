@@ -331,6 +331,57 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             if not is_postgres:
                 self.db.begin_transaction()
 
+            # N840 follow-up: ``is_owner`` and the ``_guard_member_target``
+            # verdict above were captured BEFORE these 142 -> 143 advisory
+            # locks were taken. ``transfer_ownership`` is CAS-guarded but
+            # deliberately does NOT take these locks, so the actor can lose
+            # ownership in the check->write gap and the pre-lock verdict goes
+            # stale. A stale ``is_owner=True`` makes ``can_manage_role`` and
+            # ``can_manage_member`` return True unconditionally, letting a
+            # now-former owner strip a role at/above their (now lower) rank.
+            # Re-derive owner and role position from the authoritative rows
+            # under the lock and re-assert BOTH hierarchy decisions, failing
+            # closed on a missing or malformed row.
+            fresh_role_row = self.db.fetch_one(
+                "SELECT position FROM srv_roles WHERE id = ? AND deleted = 0",
+                (role_id,),
+            )
+            if not fresh_role_row:
+                raise RoleNotFoundError("Role not found")
+            fresh_owner = self.db.fetch_one(
+                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                (server_id,),
+            )
+            if not fresh_owner:
+                raise RoleHierarchyError(
+                    "Cannot remove role: server not found at write time"
+                )
+            fresh_owner_id = fresh_owner["owner_id"]
+            if type(fresh_owner_id) is not int:
+                raise RoleHierarchyError(
+                    "Cannot remove role: malformed server owner row"
+                )
+            fresh_is_owner = fresh_owner_id == int(user_id)
+            fresh_user_roles = self.manager._get_member_role_rows(server_id, user_id)
+            if not can_manage_role(
+                fresh_user_roles, {"position": fresh_role_row["position"]}, fresh_is_owner
+            ):
+                raise RoleHierarchyError(
+                    "Cannot remove a role at or above your highest role"
+                )
+            fresh_target_is_owner = fresh_owner_id == int(member_user_id)
+            if fresh_target_is_owner:
+                raise RoleHierarchyError("Cannot manage the roles of the server owner")
+            fresh_target_roles = self.manager._get_member_role_rows(
+                server_id, member_user_id
+            )
+            if not can_manage_member(
+                fresh_user_roles, fresh_target_roles, fresh_is_owner, fresh_target_is_owner
+            ):
+                raise RoleHierarchyError(
+                    "Cannot manage the roles of a member at or above your own rank"
+                )
+
             self.db.execute(
                 "DELETE FROM srv_member_roles WHERE member_id = ? AND role_id = ?",
                 (member.id, role_id),
