@@ -13,6 +13,7 @@ from .schema import (
 )
 from .stash_manager_protocol import StashManagerProtocol
 from ._shared import (
+    GRANT_ISSUER_ACTIVE_SQL,
     StashPermissionError,
     StashStorageError,
     StashValidationError,
@@ -386,7 +387,8 @@ class StashManagerBase(StashManagerProtocol):
         row = self._db.fetch_one(
             "SELECT permissions_json, expires_at FROM stash_grants "
             "WHERE item_id = ? AND subject_type = 'user' AND subject_id = ? "
-            "AND revoked_at IS NULL",
+            "AND revoked_at IS NULL "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL,
             (item_id, str(user_id)),
         )
         if not row or (
@@ -457,7 +459,8 @@ class StashManagerBase(StashManagerProtocol):
                 "SELECT collection_id, permissions_json, expires_at "
                 "FROM stash_collection_grants "
                 f"WHERE collection_id IN ({placeholders}) "
-                "AND subject_id = ? AND revoked_at IS NULL",
+                "AND subject_id = ? AND revoked_at IS NULL "
+                "AND " + GRANT_ISSUER_ACTIVE_SQL,
                 (*chunk, str(user_id)),
             )
             for row in rows:
@@ -547,7 +550,8 @@ class StashManagerBase(StashManagerProtocol):
         grant_rows = self._db.fetch_all(
             "SELECT collection_id FROM stash_collection_grants "
             "WHERE subject_id = ? AND revoked_at IS NULL "
-            "AND (expires_at IS NULL OR expires_at > ?)",
+            "AND (expires_at IS NULL OR expires_at > ?) "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL,
             (str(user_id), now),
         )
         if not grant_rows:
@@ -693,7 +697,8 @@ class StashManagerBase(StashManagerProtocol):
         grant_rows = self._db.fetch_all(
             f"SELECT item_id, permissions_json, expires_at FROM stash_grants "
             f"WHERE subject_type = 'user' AND subject_id = ? "
-            f"AND revoked_at IS NULL AND item_id IN ({placeholders})",
+            f"AND revoked_at IS NULL AND item_id IN ({placeholders}) "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL,
             (str(user_id), *item_ids),
         )
         exposed_by_grant: set = set()
