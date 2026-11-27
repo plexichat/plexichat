@@ -287,19 +287,21 @@ def _iter_strings(value: Any) -> Iterator[str]:
             yield from _iter_strings(child)
 
 
-def _collect_pii_values(
-    value: Any, fields: FrozenSet[str], legally_required: FrozenSet[str]
-) -> Set[str]:
+def _collect_pii_values(value: Any, fields: FrozenSet[str]) -> Set[str]:
     """Find the concrete third-party values present in PII fields.
 
     These values (a friend's username, a reporter's email, ...) are also
     scrubbed from free-text fields so a message body that quotes or mentions
     the third party cannot smuggle their identity back into the export.
+
+    ``fields`` is already the effective field set (denylist minus the
+    legally-required opt-ins), derived once per call by the public entry
+    point, so no per-mapping membership re-check is needed here.
     """
     found: Set[str] = set()
     for mapping in _iter_mappings(value):
         for field in fields:
-            if field in legally_required or field not in mapping:
+            if field not in mapping:
                 continue
             candidate = mapping[field]
             if isinstance(candidate, str) and len(candidate) >= 3:
@@ -330,36 +332,41 @@ def scrub_third_party_pii(
     The input is never mutated: a new structure of the same shape is returned.
     """
     required = frozenset(legally_required)
-    pii_values = _collect_pii_values(value, fields, required) if scrub_inline else set()
+    # ``fields`` and ``required`` are fixed for the whole export. Derive the
+    # effective scrub set once here instead of re-checking every third-party
+    # field name against ``legally_required`` for every row and every key in
+    # the recursive walk. ``fields - required`` is exactly the old predicate
+    # ``field in fields and field not in legally_required``, so output is
+    # unchanged. Accept any iterable of field names for ``fields`` as before.
+    scrub_fields: FrozenSet[str] = frozenset(fields) - required
+    pii_values = (
+        _collect_pii_values(value, scrub_fields) if scrub_inline else set()
+    )
     # Longest first so an overlapping value cannot leave a longer name behind
     # after a shorter prefix has already been replaced.
     tokens: Tuple[str, ...] = tuple(sorted(pii_values, key=len, reverse=True))
-    return _scrub(value, fields, required, redacted, tokens)
+    return _scrub(value, scrub_fields, redacted, tokens)
 
 
 def _scrub(
     value: Any,
     fields: FrozenSet[str],
-    legally_required: FrozenSet[str],
     redacted: str,
     tokens: Tuple[str, ...],
 ) -> Any:
+    """Recursively redact the effective field set and inline PII tokens."""
     if isinstance(value, dict):
         result: Dict[str, Any] = {}
         for key, child in value.items():
-            if key in fields and key not in legally_required:
+            if key in fields:
                 result[key] = redacted
             else:
-                result[key] = _scrub(child, fields, legally_required, redacted, tokens)
+                result[key] = _scrub(child, fields, redacted, tokens)
         return result
     if isinstance(value, list):
-        return [
-            _scrub(child, fields, legally_required, redacted, tokens) for child in value
-        ]
+        return [_scrub(child, fields, redacted, tokens) for child in value]
     if isinstance(value, tuple):
-        return tuple(
-            _scrub(child, fields, legally_required, redacted, tokens) for child in value
-        )
+        return tuple(_scrub(child, fields, redacted, tokens) for child in value)
     if isinstance(value, str):
         scrubbed = value
         for token in tokens:
