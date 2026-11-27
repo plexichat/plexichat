@@ -74,7 +74,19 @@ def _parse_channel_id(channel_id: str) -> int:
 
 
 def _require_channel_access(cid: int, user_id: int) -> None:
-    """Raise ``HTTPException`` unless ``user_id`` can see the channel."""
+    """Raise ``HTTPException`` unless ``user_id`` can still see the channel.
+
+    Fail-closed live-authority gate for both ratchet key reads. ``get_channel``
+    re-checks server membership and ``channels.view`` on every call, but a
+    viewer who loses that grant usually remains a *participant* in the linked
+    conversation (participation is seeded on join and is not a view grant).
+    Treating a denied channel read as "maybe this is a DM" and falling through
+    to ``get_conversation`` would hand the wrapped interval key -- and with it
+    the ability to decrypt past messages -- to a revoked viewer on the strength
+    of that stale participation verdict. Probe ``channel_exists`` so a genuine
+    channel denial is final, and never let a warm membership/role cache stand
+    in for the live decision.
+    """
     messaging = api.get_messaging()
     servers_mod = api.get_servers()
     if messaging is None and servers_mod is None:
@@ -88,29 +100,45 @@ def _require_channel_access(cid: int, user_id: int) -> None:
             },
         )
 
-    has_access = False
     try:
         if servers_mod is not None and hasattr(servers_mod, "get_channel"):
             channel = servers_mod.get_channel(cid, user_id)
             if channel is not None:
-                has_access = True
-    except Exception as exc:
-        logger.debug(f"channel access probe failed: {exc}")
+                return
+            # The channel row exists but the live membership/view probe denied.
+            # That verdict is authoritative: do not fall through to the
+            # participation-based DM path, where a stale participant row can
+            # still grant access after the role was revoked.
+            exists_probe = getattr(servers_mod, "channel_exists", None)
+            if callable(exists_probe) and exists_probe(cid):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": 403, "message": "Channel access denied"}},
+                )
 
-    if not has_access and messaging is not None:
-        try:
+        if messaging is not None and hasattr(messaging, "get_conversation"):
             conv = messaging.get_conversation(cid, user_id)
             if conv is not None:
-                has_access = True
-        except Exception as exc:
-            logger.debug(f"conversation probe failed: {exc}")
+                return
 
-    if not has_access:
         raise HTTPException(
             status_code=404,
             detail={"error": {"code": 404, "message": "Channel not found"}},
         )
-
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A failing live probe must never be read as a grant.
+        logger.debug(f"channel access probe failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": 500,
+                    "message": "Failed to verify channel access",
+                }
+            },
+        ) from exc
 
 def _resolve_db() -> Any:
     try:
