@@ -8,6 +8,8 @@ import time
 import utils.config as config
 from typing import Any, Dict, List, Optional
 
+from src.core.database.cache.request_local import coalesced_cache_get
+
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
     LocalBlobStore,
@@ -32,6 +34,16 @@ _MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]{2,32})")
 # dropped every mention toast. Bind in bounded chunks instead; de-duping
 # the case-folded names preserves the exact IN result set.
 _MENTION_LOOKUP_CHUNK_SIZE = 500
+
+#: Request-local coalescing keys for the workbook-listing viewer authority.
+#: ``list_workbooks`` projects ``my_permissions`` once per row; for rows from
+#: one server the viewer id and server id are identical, so the membership
+#: lookup and the ``server.manage`` verdict are the same question N times.
+#: Both memos carry the full (viewer, server) identity, live only in the ASGI
+#: request cache (bounded LRU, no cross-request survival), and are never
+#: shared with another viewer or server.
+_SUM_VIEWER_MEMBER_KEY = "sum-viewer-server-member:"
+_SUM_VIEWER_MANAGE_KEY = "sum-viewer-server-manage:"
 
 
 class SumManagerBase(SumManagerProtocol):
@@ -510,17 +522,40 @@ class SumManagerBase(SumManagerProtocol):
         def is_server_member() -> bool:
             nonlocal member
             if member is None:
+                # The viewer/server pair is fixed for every workbook from
+                # the same server on this page. Coalesce the backing
+                # membership lookup so N rows cost one get_member, keyed by
+                # the full (viewer, server) identity; a different viewer or
+                # server never borrows the verdict and a revocation is seen
+                # on the next request.
                 member = (
                     workbook.get("scope") == "server"
                     and server_id is not None
-                    and self._is_member(uid, int(server_id))
+                    and bool(
+                        coalesced_cache_get(
+                            f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{int(server_id)}",
+                            loader=lambda: bool(self._is_member(uid, int(server_id))),
+                        )
+                    )
                 )
             return bool(member)
 
         if not can_edit and is_server_member():
             try:
-                if self._servers and self._servers.has_permission(
-                    uid, int(server_id) if server_id is not None else 0, "server.manage"
+                sid = int(server_id) if server_id is not None else 0
+                # Same request-invariant (viewer, server, permission) gate as
+                # the membership lookup above. Coalesce it in the request-local
+                # store so a page of view-only workbooks from one server pays
+                # one permission walk instead of one per row. Exceptions are
+                # never memoised (coalesced_cache_get only stores loader
+                # results), so the surrounding fail-closed arm is unchanged.
+                if self._servers and bool(
+                    coalesced_cache_get(
+                        f"{_SUM_VIEWER_MANAGE_KEY}{uid}:{sid}",
+                        loader=lambda: bool(
+                            self._servers.has_permission(uid, sid, "server.manage")
+                        ),
+                    )
                 ):
                     can_edit = True
             except Exception as grant_error:
