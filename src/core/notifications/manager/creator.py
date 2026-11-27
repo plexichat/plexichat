@@ -720,6 +720,13 @@ class NotificationCreatorMixin(NotificationProtocol):
                         server_id, channel_id, message_id
                     ),
                     "sender_id": str(notification.author_id),
+                    # Authoritative scope for the notification delivery
+                    # boundary's LIVE recipient re-check (and the gateway's
+                    # live/replay gate). The link above is a display path, not
+                    # a verifiable scope; these ids are what access is checked
+                    # against. DM frames carry None and are left unscoped.
+                    "server_id": str(server_id) if server_id is not None else None,
+                    "channel_id": str(channel_id) if channel_id is not None else None,
                 },
             )
             self._queue_push_delivery([notification])
@@ -944,6 +951,14 @@ class NotificationCreatorMixin(NotificationProtocol):
                         notif.server_id, notif.channel_id, notif.message_id
                     ),
                     "sender_id": str(notif.author_id),
+                    # Authoritative channel scope for the delivery-boundary
+                    # LIVE recipient re-check; None for DM/user-only frames.
+                    "server_id": (
+                        str(notif.server_id) if notif.server_id is not None else None
+                    ),
+                    "channel_id": (
+                        str(notif.channel_id) if notif.channel_id is not None else None
+                    ),
                 },
             )
 
