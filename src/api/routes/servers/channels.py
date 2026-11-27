@@ -278,6 +278,7 @@ async def create_server_channel(
                             event_type=EventType.CHANNEL_CREATE,
                             data=response.model_dump(),
                             server_id=sid,
+                            channel_id=channel.id,
                         )
                         await dispatcher.dispatch_event(event, user_ids)
             except Exception as e:
