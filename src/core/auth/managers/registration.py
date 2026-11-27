@@ -58,13 +58,36 @@ class RegistrationMixin(AuthManagerProtocol):
             if verification_type == "dob":
                 if not dob:
                     raise AuthError("Date of birth is required", "dob")
+                if not isinstance(dob, str):
+                    # A non-string DOB made strptime raise TypeError (a 500)
+                    # instead of a validation error. Every registration entry
+                    # point shares this mixin, so fail closed here.
+                    raise AuthError("Invalid date format. Use YYYY-MM-DD", "dob")
                 try:
                     from datetime import datetime, timezone
 
                     birth_date = datetime.strptime(dob, "%Y-%m-%d")
+                    # strptime accepts non-zero-padded spellings ("2003-5-2").
+                    # Require the canonical YYYY-MM-DD form so the value that
+                    # is age-checked is the same value persisted/returned and
+                    # no malformed-but-accepted string slips through.
+                    canonical = (
+                        f"{birth_date.year:04d}-"
+                        f"{birth_date.month:02d}-"
+                        f"{birth_date.day:02d}"
+                    )
+                    if canonical != dob:
+                        raise AuthError(
+                            "Invalid date format. Use YYYY-MM-DD", "dob"
+                        )
                     # UTC date so the age gate answers the same day on every
                     # host regardless of each server's local zone.
                     today = datetime.now(timezone.utc)
+                    if birth_date.date() > today.date():
+                        # A future birth date can never satisfy a sane
+                        # minimum age; reject it explicitly rather than
+                        # relying on a negative computed age.
+                        raise AuthError("Invalid date of birth", "dob")
                     calc_age = (
                         today.year
                         - birth_date.year
@@ -83,6 +106,14 @@ class RegistrationMixin(AuthManagerProtocol):
                     raise AuthError("Invalid date format. Use YYYY-MM-DD", "dob")
             else:
                 if age is not None:
+                    # ``age`` is caller-supplied at every entry point (REST,
+                    # OAuth, admin/internal helpers). A coercible non-int such
+                    # as float('nan') compares >= minimum_age, so the old code
+                    # set age_verified=1 and let an underage caller through the
+                    # gate; strings/bools raised TypeError or were misread.
+                    # Require a genuine integer and fail closed otherwise.
+                    if isinstance(age, bool) or not isinstance(age, int):
+                        raise AuthError("Invalid age", "age")
                     if age < min_age:
                         raise AuthError(
                             f"Minimum age requirement not met ({min_age})", "age"
