@@ -957,6 +957,11 @@ async def send_thread_message(
     body: ThreadMessageRequest = Body(...),
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id). Thread replies are authored as that id, so a delegated
+    # credential would post as the owner. Reject it before any backend
+    # access, mirroring the owner-scoped message send/edit/delete routes.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
         tid = parse_id(thread_id, "thread_id")
