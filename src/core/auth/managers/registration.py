@@ -31,6 +31,11 @@ from .protocol import AuthManagerProtocol
 # "email" passes validation and is blind-indexed, encrypted and persisted.
 MAX_EMAIL_LENGTH = 254
 
+# DEFAULT_USER_PERMISSIONS is a fixed module-level policy table, so every
+# new user is stored with the same permissions JSON. Serialize it once at
+# import instead of re-encoding the same dict on each registration request.
+_DEFAULT_USER_PERMISSIONS_JSON = permissions_to_json(DEFAULT_USER_PERMISSIONS)
+
 
 class RegistrationMixin(AuthManagerProtocol):
     def register(
@@ -207,7 +212,7 @@ class RegistrationMixin(AuthManagerProtocol):
                     email_index,
                     email_encrypted,
                     password_hash,
-                    permissions_to_json(DEFAULT_USER_PERMISSIONS),
+                    _DEFAULT_USER_PERMISSIONS_JSON,
                     now,
                     now,
                     1 if not require_ver else 0,
