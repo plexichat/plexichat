@@ -157,3 +157,58 @@ def test_update_server_allowed_when_permission_unchanged(server_manager, two_use
         "SELECT name FROM srv_servers WHERE id = ?", (server.id,)
     )
     assert row["name"] == "Renamed by actor"
+
+
+def test_update_event_denied_when_permission_revoked_in_gap(server_manager, two_users):
+    """update_event must re-derive events.manage under the held lock.
+
+    Before the fix the single pre-write check left the UPDATE running with
+    revoked authority; a revocation in the check->write gap rewrote the event.
+    """
+    server, owner, actor, role = _setup_manager_with_actor_role(
+        server_manager,
+        two_users,
+        {"administrator": False, "events.manage": True, "server.manage": True},
+    )
+    event = _make_event(server_manager, owner, server)
+    # Warm the grant: the original check must be a genuine allow.
+    assert server_manager.has_permission(actor.id, server.id, "events.manage") is True
+
+    real_require, calls = _revoke_in_gap(
+        server_manager,
+        "events.manage",
+        owner,
+        role,
+        {"administrator": False, "events.manage": False, "server.manage": True},
+    )
+    try:
+        with pytest.raises(PermissionDeniedError):
+            server_manager.update_scheduled_event(actor.id, event.id, name="Hijacked")
+        # Non-vacuous: the fix must actually re-run the gate before the write.
+        assert calls["n"] >= 2, "permission was never re-checked before the write"
+    finally:
+        server_manager.require_permission = real_require
+
+    row = server_manager._db.fetch_one(
+        "SELECT name FROM srv_scheduled_events WHERE id = ?", (event.id,)
+    )
+    assert row["name"] == "Revoked-authority event"
+
+
+def test_update_event_allowed_when_permission_unchanged(server_manager, two_users):
+    """Guard against over-hardening: an unchanged grant still updates."""
+    server, owner, actor, _role = _setup_manager_with_actor_role(
+        server_manager,
+        two_users,
+        {"administrator": False, "events.manage": True, "server.manage": True},
+    )
+    event = _make_event(server_manager, owner, server)
+
+    updated = server_manager.update_scheduled_event(
+        actor.id, event.id, name="Renamed by actor"
+    )
+    assert updated.name == "Renamed by actor"
+    row = server_manager._db.fetch_one(
+        "SELECT name FROM srv_scheduled_events WHERE id = ?", (event.id,)
+    )
+    assert row["name"] == "Renamed by actor"

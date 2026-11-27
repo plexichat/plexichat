@@ -418,7 +418,37 @@ class ScheduledEventManager:
             set_params.append(now)
             set_clause = ", ".join(f"{col} = ?" for col in set_columns)
             query = "UPDATE srv_scheduled_events SET " + set_clause + " WHERE id = ?"
-            self._db.execute(query, (*set_params, event_id))
+
+            # SECURITY: the ``events.manage`` verdict above was computed BEFORE
+            # any transaction/lock. Role/permission changes (``update_role``)
+            # take advisory namespaces 142/143, which are NOT shared with the
+            # create-event quota namespace 140, so a revocation can land in the
+            # check->write gap and still let a de-authorized actor rewrite a
+            # scheduled event. Hold the per-server 142 guard already used by
+            # ``delete_event`` across an authoritative re-check and the write,
+            # and fail closed on a revoked grant.
+            is_postgres = getattr(self._db, "type", "") == "postgres"
+            if is_postgres:
+                self._db.begin_transaction()
+                try:
+                    self._db.execute(
+                        "SELECT pg_advisory_xact_lock(?, ?)",
+                        (142, int(event.server_id) & 0x3FFFFFFF),
+                    )
+                except Exception:
+                    self._db.rollback()
+                    raise
+            try:
+                if not is_postgres:
+                    self._db.begin_transaction()
+                self._server_manager.require_permission(
+                    user_id, event.server_id, "events.manage"
+                )
+                self._db.execute(query, (*set_params, event_id))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
 
             self._log_audit(
                 event.server_id,
