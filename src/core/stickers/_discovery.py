@@ -340,8 +340,11 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
             return True
         if pack_type == PackType.SERVER and server_id:
             return self._is_server_member(user_id, server_id)
-        # SERVER (no server) and PERSONAL packs require ownership.
-        return created_by == user_id
+        # SERVER (no server) and PERSONAL packs require ownership. The
+        # creator id is DB-sourced: only a genuine int may attest to it.
+        if type(created_by) is not int:
+            return False
+        return created_by == int(user_id)
 
     def send_sticker(
         self, user_id: int, message_id: int, sticker_id: int

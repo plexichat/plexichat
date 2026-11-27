@@ -297,8 +297,16 @@ class StickerManager(StickerUsageDiscoveryMixin):
         return self._servers.has_permission(user_id, server_id, "server.manage")
 
     def _user_owns_pack(self, user_id: int, pack: "StickerPack") -> bool:
-        """True when ``user_id`` created the pack (personal / purchased packs)."""
-        return pack.created_by == user_id
+        """True when ``user_id`` created the pack (personal / purchased packs).
+
+        SECURITY: ``created_by`` is DB-sourced. A malformed-but-coercible
+        value (``7.0``, ``True``, ``"7"``) must never attest to ownership;
+        require a genuine int (``type()`` also rejects ``bool``).
+        """
+        creator_id = pack.created_by
+        if type(creator_id) is not int:
+            return False
+        return creator_id == int(user_id)
 
     def _is_server_member(self, user_id: int, server_id: int) -> bool:
         """Check server membership for pack visibility/usage.
