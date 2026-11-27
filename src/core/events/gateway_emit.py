@@ -1086,6 +1086,37 @@ def emit_webhooks_update(server_id: int, channel_id: Optional[int] = None) -> No
 # --------------------------------------------------------------------------
 # Threads
 # --------------------------------------------------------------------------
+def _thread_recipients_live_authorized(
+    thread_id: Optional[int], user_ids: Optional[List[int]]
+) -> List[int]:
+    """Re-authorize a private-thread audience LIVE at the delivery boundary.
+
+    ``_thread_audience`` resolves the thread's member set once and hands it to
+    ``dispatch`` as an explicit snapshot. A private-thread frame carries only
+    ``guild_id`` in ``d``, so the dispatcher's LIVE gate derives a
+    ``(guild_id, None)`` scope: it re-checks guild membership but has no thread
+    dimension to re-check. A member removed from the thread between that
+    snapshot and the actual socket send still received the private frame (its
+    name, owner and existence) on their open socket. Re-resolve the thread's
+    CURRENT member set here and keep only principals still present. Fail
+    closed: an unwired authority, a raising lookup, or a malformed member id
+    withholds the fan-out so a broken source can never hand private thread
+    metadata to a former member.
+    """
+    if thread_id is None or not user_ids:
+        return []
+    try:
+        from src.core import threads as _threads
+
+        if not _threads.is_setup():
+            return []
+        current = set(_threads.get_thread_member_user_ids(thread_id))
+    except Exception as e:
+        logger.debug(f"Live thread member re-auth failed for {thread_id}: {e}")
+        return []
+    return [uid for uid in user_ids if type(uid) is int and uid in current]
+
+
 @_non_raising
 def emit_thread_create(thread: Dict[str, Any]) -> None:
     # A private thread's payload (name, owner, existence) must never be
@@ -1094,6 +1125,11 @@ def emit_thread_create(thread: Dict[str, Any]) -> None:
     tid = _coerce_routing_id(thread.get("id"))
     recipients = _thread_audience(tid, thread.get("thread_type"))
     if recipients is not None:
+        # SECURITY: the member list is a resolution-time snapshot and the
+        # frame has no thread scope for the dispatcher's live gate. Re-check
+        # CURRENT membership at this delivery boundary so a removed member
+        # cannot still receive the private thread's name/existence.
+        recipients = _thread_recipients_live_authorized(tid, recipients)
         _emit(
             EventType.THREAD_CREATE,
             stringify_snowflake_ids(thread),
@@ -1113,6 +1149,10 @@ def emit_thread_update(thread: Dict[str, Any]) -> None:
     tid = _coerce_routing_id(thread.get("id"))
     recipients = _thread_audience(tid, thread.get("thread_type"))
     if recipients is not None:
+        # SECURITY: re-check CURRENT thread membership at delivery; the
+        # (guild_id, None) scope derived from ``d`` only re-checks guild
+        # membership at the dispatcher's live gate.
+        recipients = _thread_recipients_live_authorized(tid, recipients)
         _emit(
             EventType.THREAD_UPDATE,
             stringify_snowflake_ids(thread),
@@ -1146,6 +1186,12 @@ def emit_thread_delete(
     }
     recipients = _thread_audience(_coerce_routing_id(thread_id), thread_type)
     if recipients is not None:
+        # SECURITY: re-check CURRENT thread membership at delivery; the
+        # (guild_id, None) scope derived from ``payload`` only re-checks guild
+        # membership at the dispatcher's live gate.
+        recipients = _thread_recipients_live_authorized(
+            _coerce_routing_id(thread_id), recipients
+        )
         _emit(EventType.THREAD_DELETE, payload, user_ids=recipients)
         return
     _emit(
