@@ -23,6 +23,37 @@ from .._audit import log_admin_mutation
 import utils.logger as logger
 
 
+def _audit_force_purge_denial(
+    db, admin_id: int, target_id: int, reason: str
+) -> None:
+    """Record a refused force-purge in the forced DB audit sink.
+
+    A successful purge records a ``FORCE_PURGED`` deletion-log entry, but
+    every refusal of the execution decision (missing ``users.force_purge``,
+    a target at/above the actor's position, or a missing second-admin
+    approval) used to be a silent 401/403. Emit one failed
+    ``users.force_purge`` row through the forced admin audit sink so the
+    attempt stays queryable even under file-only auditing. Only a single
+    fixed reason reaches the sink -- never target details, a submitted
+    payload or the raw client IP -- and an audit failure must never turn
+    the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+
+        log_admin_action(
+            db,
+            admin_id,
+            "users.force_purge",
+            "user",
+            target_id,
+            {"reason": reason},
+            status="failed",
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to audit force-purge denial: {exc}")
+
+
 class LifecycleMixin(AdminUsersRouterProtocol):
     async def admin_force_username_change(
         self, request: Request, user_id: str, body: ForceUsernameChangeRequest
@@ -169,39 +200,49 @@ class LifecycleMixin(AdminUsersRouterProtocol):
             # target at or above the actor's position. Refuse here too, fail
             # closed on lookup errors, and re-assert at write time against a
             # concurrent promotion/revocation.
-            hierarchy = _load_admin_hierarchy(db, int(admin_id), uid)
-            if hierarchy["target_exists"] and not _can_manage_admin_at(
-                int(admin_id), uid, hierarchy["current_pos"], hierarchy["target_pos"]
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "code": 403,
-                            "message": "Cannot purge admins at or above your own position",
-                        }
-                    },
-                )
-            if hierarchy["target_exists"]:
-                _assert_hierarchy_at_write(db, int(admin_id), uid)
+            # Every refusal of the execution decision below is a managed
+            # destructive-write refusal whose success path records
+            # ``FORCE_PURGED``. Leave one queryable failed row with a single
+            # fixed reason instead of a silent 403.
+            try:
+                hierarchy = _load_admin_hierarchy(db, int(admin_id), uid)
+                if hierarchy["target_exists"] and not _can_manage_admin_at(
+                    int(admin_id), uid, hierarchy["current_pos"], hierarchy["target_pos"]
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": {
+                                "code": 403,
+                                "message": "Cannot purge admins at or above your own position",
+                            }
+                        },
+                    )
+                if hierarchy["target_exists"]:
+                    _assert_hierarchy_at_write(db, int(admin_id), uid)
 
-            # ``users.force_purge`` is a canonical approval-required action
-            # (see APPROVAL_REQUIRED_ACTIONS and docs/admin/user-management.md):
-            # in a multi-admin deployment a single admin must not be able to
-            # irreversibly erase an account -- especially a privileged one --
-            # without the documented second-admin approval. Every other
-            # approval-required destructive route enforces this gate; the
-            # force-purge route was the lone exception. Place it after the
-            # hierarchy checks so a blocked upward/self purge cannot consume
-            # a valid approval, but before any erasure side effect.
-            # Bind the single-use approval to the exact account being purged
-            # and to this acting admin: approval to purge user X must not be
-            # spent purging a different user Y (or by a different admin). The
-            # scope/hierarchy checks above are the execution-time privilege
-            # check.
-            require_approved_request(
-                "users.force_purge", target_context=(uid, int(admin_id))
-            )
+                # ``users.force_purge`` is a canonical approval-required action
+                # (see APPROVAL_REQUIRED_ACTIONS and docs/admin/user-management.md):
+                # in a multi-admin deployment a single admin must not be able to
+                # irreversibly erase an account -- especially a privileged one --
+                # without the documented second-admin approval. Every other
+                # approval-required destructive route enforces this gate; the
+                # force-purge route was the lone exception. Place it after the
+                # hierarchy checks so a blocked upward/self purge cannot consume
+                # a valid approval, but before any erasure side effect.
+                # Bind the single-use approval to the exact account being purged
+                # and to this acting admin: approval to purge user X must not be
+                # spent purging a different user Y (or by a different admin). The
+                # scope/hierarchy checks above are the execution-time privilege
+                # check.
+                require_approved_request(
+                    "users.force_purge", target_context=(uid, int(admin_id))
+                )
+            except Exception:
+                _audit_force_purge_denial(
+                    db, int(admin_id), uid, "force_purge_denied"
+                )
+                raise
 
             auth.force_purge_account(uid, admin_id=int(admin_id))
             logger.warning(f"Admin {admin_id} force-purged user {uid}")
