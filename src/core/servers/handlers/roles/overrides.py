@@ -284,8 +284,42 @@ class RoleOverrideMixin(RoleHandlerProtocol):
         # Same transition as set_channel_override: the delete and its audit
         # row must commit together, otherwise a failed audit INSERT revokes a
         # privilege without leaving any operator trail.
-        self.db.begin_transaction()
+        #
+        # SECURITY: both authority gates above -- the server-scoped
+        # ``channels.manage`` verdict and the override-target hierarchy
+        # decision -- were resolved BEFORE this transaction. A peer
+        # ``update_role`` (serialized on the shared 142 -> 143 advisory locks)
+        # can revoke the actor's authority or promote the target in that
+        # check->write gap, yet the privileged DELETE below still landed on
+        # the stale verdict. Hold the same locks as the already-fixed
+        # ``set_channel_override`` and re-derive BOTH verdicts under them,
+        # immediately before the write, failing closed.
+        is_postgres = getattr(self.db, "type", "") == "postgres"
+        if is_postgres:
+            self.db.begin_transaction()
+            try:
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (142, int(channel.server_id) & 0x3FFFFFFF),
+                )
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(channel.server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self.db.rollback()
+                raise
         try:
+            if not is_postgres:
+                self.db.begin_transaction()
+
+            self.manager.require_permission(
+                user_id, channel.server_id, "channels.manage"
+            )
+            self._guard_override_target(
+                user_id, channel.server_id, target_type, target_id
+            )
+
             self.db.execute(
                 """DELETE FROM srv_channel_overrides 
                    WHERE channel_id = ? AND target_type = ? AND target_id = ?""",
