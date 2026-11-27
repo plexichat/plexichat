@@ -895,6 +895,24 @@ class TwoFactorMixin(AuthManagerProtocol):
         # A SECURITY_ALERT is a client-side hint only. Close the sockets of the
         # sessions we just revoked, by auth-session id, so the surviving
         # current session (when except_session_id was supplied) stays usable.
+        revoked_ids = [int(row["id"]) for row in to_close]
+        # SECURITY: the per-session close above is worker-local. The
+        # two_factor_disabled alert alone cannot tell sibling workers which
+        # sessions were revoked, and the broad dispatcher action would even
+        # close the preserved current session's socket. Publish a cross-worker
+        # revocation bound to the exact sessions just revoked so every worker
+        # closes only those sockets server-side. Best-effort: the credential
+        # transition has already committed.
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            emit_security_alert(
+                user_id,
+                "session_revoked",
+                detail={"revoke": True, "session_ids": revoked_ids},
+            )
+        except Exception as e:
+            logger.warning(f"2FA-disable cross-worker revocation alert failed: {e}")
         for row in to_close:
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
