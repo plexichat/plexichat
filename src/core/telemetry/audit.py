@@ -45,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -207,6 +208,16 @@ class AuditChain:
         """Load (or first create) the restricted local HMAC key sidecar."""
         key_path = self._local_key_path()
         try:
+            # Fail closed on a permissive or non-regular key sidecar. The
+            # local key is the chain's trust anchor: a group/world-readable
+            # file (or a symlink planted at the path) leaks the HMAC secret
+            # to any local actor, who can then forge the whole audit trail.
+            # Creation already uses 0600; enforce the same discipline on load.
+            if os.name == "posix":
+                st = os.lstat(key_path)
+                if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077):
+                    self._key_error = "audit chain key sidecar has unsafe permissions"
+                    return "", ""
             raw = key_path.read_bytes()
             text = raw.decode("ascii").strip()
             if not text or len(text) > _MAX_KEY_CHARS:
