@@ -617,6 +617,13 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # expiry, target and requester predicates on the authoritative write (they
     # were already on the SELECT) means a row that changed between the two
     # cannot authorize an operation it was never granted for.
+    #
+    # SECURITY: re-read the clock at the atomic consume. The SELECT above
+    # checked expiry against an earlier ``now_ms``; carrying that stale value
+    # into the authoritative write would let a ticket that expired during the
+    # SELECT -> UPDATE window still authorize the destructive action. A fresh
+    # timestamp drives both ``updated_at`` and the re-stated expiry predicate.
+    consume_now_ms = int(time.time() * 1000)
     cursor = db.execute(
         """
         UPDATE admin_approvals
@@ -626,9 +633,9 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
           AND (CAST(? AS BIGINT) IS NULL OR requested_by = CAST(? AS BIGINT))
         """,
         (
-            now_ms,
+            consume_now_ms,
             approval_id,
-            now_ms,
+            consume_now_ms,
             target_id,
             target_id,
             acting_admin_id,
