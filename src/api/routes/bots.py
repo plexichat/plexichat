@@ -36,6 +36,11 @@ from src.api.schemas.common import (
     SnowflakeIDParam,
 )
 from src.core import applications
+# Public bot-profile reads return developer-supplied free text (and URLs
+# whose userinfo can carry credentials) verbatim from app_bot_profiles.
+# Write-time validation only protects new rows, so scrub at read time
+# before an anonymous viewer can see a stale stored credential.
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.security.hardening import parse_id
 from src.core.applications.exceptions import (
     ApplicationNotFoundError,
@@ -743,13 +748,13 @@ async def get_bot_profile(
             )
         return BotProfileResponse(
             application_id=str(profile.application_id),
-            description=profile.description,
-            short_description=profile.short_description,
-            avatar_url=profile.avatar_url,
-            banner_url=profile.banner_url,
-            website_url=profile.website_url,
-            support_url=profile.support_url,
-            github_url=profile.github_url,
+            description=redact_secrets(profile.description),
+            short_description=redact_secrets(profile.short_description),
+            avatar_url=redact_secrets(profile.avatar_url),
+            banner_url=redact_secrets(profile.banner_url),
+            website_url=redact_secrets(profile.website_url),
+            support_url=redact_secrets(profile.support_url),
+            github_url=redact_secrets(profile.github_url),
             tags=profile.tags,
             nsfw=profile.nsfw,
             private=profile.private,
