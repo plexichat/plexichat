@@ -594,24 +594,25 @@ class MemberInviteMixin:
 
         return member
 
-    def delete_invite(self, user_id: SnowflakeID, code: str) -> bool:
-        """Revoke an invite (soft-revoke).
+    @staticmethod
+    def _invite_identity(row: Any, key: str) -> Any:
+        """Read an identity column from a raw row mapping or an Invite model."""
+        if isinstance(row, dict):
+            return row.get(key) if key == "inviter_id" else row[key]
+        return getattr(row, key, None)
 
-        The row is kept with ``revoked = 1`` — every read path
-        (``get_invite``, ``get_invites``, ``use_invite``) filters
-        ``revoked = 0`` — so historical audit references survive.
+    def _delete_invite_row(self, user_id: SnowflakeID, code: str, row: Any) -> bool:
+        """Soft-revoke using the srv_invites row the caller already loaded.
+
+        ``ChannelInvitesMixin._delete_invite`` loads the invite first so it can
+        emit INVITE_DELETE with the real guild id. Passing that row here avoids
+        a second identical ``SELECT * FROM srv_invites WHERE code = ? AND
+        revoked = 0``. Authorization is unchanged: both ids must be genuine
+        integers from the authoritative row/object.
         """
-        row = self.db.fetch_one(
-            "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0",
-            (hash_invite_code(code),),
-        )
-        if not row:
-            raise InviteNotFoundError("Invite not found")
-
-        server_id = row["server_id"]
-        invite_id = row["id"]
-
-        inviter_id = row.get("inviter_id")
+        server_id = MemberInviteMixin._invite_identity(row, "server_id")
+        invite_id = MemberInviteMixin._invite_identity(row, "id")
+        inviter_id = MemberInviteMixin._invite_identity(row, "inviter_id")
         # SECURITY: both ids are authoritative identities -- inviter_id is
         # projected from the srv_invites row and owner_id from the srv_servers
         # row. Loose ``!=`` let a malformed-but-coercible id (2.0, True) compare
@@ -639,3 +640,25 @@ class MemberInviteMixin:
             server_id, user_id, AuditLogAction.INVITE_DELETE, "invite", invite_id
         )
         return True
+
+    def delete_invite(
+        self, user_id: SnowflakeID, code: str, invite: Optional[Any] = None
+    ) -> bool:
+        """Revoke an invite (soft-revoke).
+
+        The row is kept with ``revoked = 1`` — every read path
+        (``get_invite``, ``get_invites``, ``use_invite``) filters
+        ``revoked = 0`` — so historical audit references survive.
+
+        ``invite`` may carry the row already resolved by a caller (the delete
+        route reads it to attribute the gateway event); when supplied, no
+        second srv_invites point read is issued.
+        """
+        if invite is None:
+            invite = self.db.fetch_one(
+                "SELECT * FROM srv_invites WHERE code = ? AND revoked = 0",
+                (hash_invite_code(code),),
+            )
+            if not invite:
+                raise InviteNotFoundError("Invite not found")
+        return MemberInviteMixin._delete_invite_row(self, user_id, code, invite)

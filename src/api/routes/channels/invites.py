@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import ipaddress
 import time
 from collections import OrderedDict
@@ -873,7 +874,21 @@ class ChannelInvitesMixin(ChannelBase):
                 except Exception:
                     server_id = None
 
-                servers_mod.delete_invite(current_user.user_id, invite_code)
+                # Reuse the invite already resolved above for the guild-id
+                # event. delete_invite used to re-read this same srv_invites
+                # row only to authorize the revoke. The signature guard keeps
+                # stub servers modules accepting only (user_id, code) working.
+                delete_invite = servers_mod.delete_invite
+                try:
+                    takes_invite = "invite" in inspect.signature(
+                        delete_invite
+                    ).parameters
+                except (TypeError, ValueError):
+                    takes_invite = False
+                if takes_invite:
+                    delete_invite(current_user.user_id, invite_code, invite=inv)
+                else:
+                    delete_invite(current_user.user_id, invite_code)
                 try:
                     from src.core.events.gateway_emit import emit_invite_delete
 

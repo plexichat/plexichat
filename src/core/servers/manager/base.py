@@ -674,9 +674,11 @@ class ServerManager(
         """Use an invite to join a server."""
         return self.member_handler.use_invite(user_id, code)
 
-    def delete_invite(self, user_id: SnowflakeID, code: str) -> bool:
-        """Delete an invite."""
-        return self.member_handler.delete_invite(user_id, code)
+    def delete_invite(
+        self, user_id: SnowflakeID, code: str, invite: Any = None
+    ) -> bool:
+        """Delete an invite, reusing ``invite`` when the caller already read it."""
+        return self.member_handler.delete_invite(user_id, code, invite=invite)
 
     def purge_temporary_members(self, user_id: SnowflakeID) -> List[SnowflakeID]:
         """Revoke a user's temporary-invite memberships (Agent 16 F9).

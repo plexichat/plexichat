@@ -48,6 +48,6 @@ class InviteMixin:
         """Use an invite to join a server."""
         return self._manager.use_invite(user_id, code)
 
-    def delete_invite(self, user_id: SnowflakeID, code: str) -> bool:
-        """Delete an invite."""
-        return self._manager.delete_invite(user_id, code)
+    def delete_invite(self, user_id: SnowflakeID, code: str, invite=None) -> bool:
+        """Delete an invite, reusing ``invite`` when already resolved."""
+        return self._manager.delete_invite(user_id, code, invite=invite)

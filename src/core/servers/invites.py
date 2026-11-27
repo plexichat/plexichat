@@ -54,6 +54,6 @@ def use_invite(user_id: SnowflakeID, code: str) -> Member:
     return _get_manager().use_invite(user_id, code)
 
 
-def delete_invite(user_id: SnowflakeID, code: str) -> bool:
-    """Delete an invite."""
-    return _get_manager().delete_invite(user_id, code)
+def delete_invite(user_id: SnowflakeID, code: str, invite=None) -> bool:
+    """Delete an invite, reusing ``invite`` when already resolved."""
+    return _get_manager().delete_invite(user_id, code, invite=invite)
