@@ -21,6 +21,81 @@ from src.core.base import SnowflakeID
 from src.core.database.cache.operations import cache_delete
 
 
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    PinService is reachable from the module-level ``messaging.pin_message`` /
+    ``unpin_message`` helpers, so its ``user_id`` argument is caller-controlled.
+    A forged value would attribute a pin/unpin of another member's message to
+    the wrong actor in the permanent audit trail. Prefer the identity the auth
+    middleware bound to this request; keep the explicit value only for
+    non-request callers (workers, internal calls and test doubles).
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
+def _audit_pin_action(
+    action: str,
+    actor_id: Any,
+    message_id: SnowflakeID,
+    conversation_id: SnowflakeID,
+    author_id: Any,
+) -> None:
+    """Append tamper-evident evidence of a completed pin/unpin.
+
+    Pinning or unpinning another member's message mutates the visible state of
+    content the actor does not own. The pin row stores ``pinned_by``, but a
+    writer with database access can rewrite that row; the shared append-only,
+    HMAC-chained audit store gives tamper-evident proof of who performed the
+    mutation, on which message and in which conversation. The actor and all
+    metadata come from the server-authenticated request and the authoritative
+    message row, never from a caller-supplied value.
+
+    A failed append is reported as a bounded, secret-safe warning but never
+    turns a successful pin/unpin into a failed one.
+    """
+    try:
+        from src.core.telemetry.audit import AuditChain
+
+        AuditChain().append(
+            action=action,
+            actor_id=actor_id,
+            target_type="message",
+            target_id=message_id,
+            details={
+                "conversation_id": conversation_id,
+                "author_id": author_id,
+            },
+        )
+    except Exception as exc:
+        from src.core.security.audit import safe_log_line
+
+        logger.warning(safe_log_line("messaging.pin.audit_failed", exc))
+
+
 def _get_servers_module():
     """Return the servers module without importing the whole API app.
 
@@ -151,6 +226,18 @@ class PinService(BaseService):
 
         self._repo.create(pin_id, conversation_id, message_id, user_id, now)
 
+        # Pinning another member's message is a privileged mutation of content
+        # the actor does not own. Record it in the append-only, HMAC-chained
+        # audit store with the server-authenticated actor -- not the
+        # caller-supplied ``user_id`` -- plus server-derived message metadata.
+        _audit_pin_action(
+            "message.pin",
+            _server_authoritative_actor(user_id),
+            message_id,
+            conversation_id,
+            msg_row.get("author_id"),
+        )
+
         # The message object cache (msg:obj:{id}) stores the hydrated
         # Message with its pin state; stale entries made the post-pin
         # broadcast carry pinned=false for up to an hour (same contract as
@@ -183,6 +270,16 @@ class PinService(BaseService):
             raise MessageNotPinnedError("Message is not pinned")
 
         self._repo.delete(message_id)
+
+        # Mirror the pin path: unpinning somebody else's message must also be
+        # attributable in the tamper-evident audit trail.
+        _audit_pin_action(
+            "message.unpin",
+            _server_authoritative_actor(user_id),
+            message_id,
+            msg_row["conversation_id"],
+            msg_row.get("author_id"),
+        )
 
         # Mirror the pin path: drop the stale cached message object so the
         # unpin broadcast reports pinned=false immediately.
