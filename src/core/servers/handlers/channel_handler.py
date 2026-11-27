@@ -468,10 +468,46 @@ class ChannelHandler:
         self.manager.require_permission(user_id, channel.server_id, "channels.manage")
 
         now = self.manager._get_timestamp()
-        self.db.execute(
-            "UPDATE srv_channels SET deleted = 1, deleted_at = ? WHERE id = ?",
-            (now, channel_id),
+
+        # SECURITY: the channel tombstone, its permission-override cleanup and
+        # the linked conversation tombstone used to be three separate
+        # autocommit writes, with the latter two swallowing failures. A failed
+        # override/conversation cleanup therefore left a channel tombstoned
+        # while its overrides still granted access (and its messages stayed
+        # readable through the orphaned conversation). Hold all three writes
+        # in ONE transaction so a failure rolls the whole delete back. The
+        # thread cascade below nests as a savepoint and keeps its own rollback
+        # contract. DB doubles without transaction control keep the legacy
+        # autocommit path.
+        supports_txn = (
+            hasattr(self.db, "begin_transaction")
+            and hasattr(self.db, "commit")
+            and hasattr(self.db, "rollback")
         )
+        if supports_txn:
+            self.db.begin_transaction()
+        try:
+            self.db.execute(
+                "UPDATE srv_channels SET deleted = 1, deleted_at = ? WHERE id = ?",
+                (now, channel_id),
+            )
+            self.db.execute(
+                "DELETE FROM srv_channel_overrides WHERE channel_id = ?",
+                (channel_id,),
+            )
+            conversation_id = getattr(channel, "conversation_id", None)
+            if conversation_id:
+                self.db.execute(
+                    "UPDATE msg_conversations SET deleted = 1 "
+                    "WHERE id = ? AND deleted = 0",
+                    (conversation_id,),
+                )
+            if supports_txn:
+                self.db.commit()
+        except Exception:
+            if supports_txn:
+                self.db.rollback()
+            raise
 
         # Cascade thread cleanup: every thread of this channel is
         # atomically tombstoned (links + members removed, starter linkage
@@ -487,31 +523,6 @@ class ChannelHandler:
                 )
         except Exception as e:
             logger.warning(f"Thread cascade skipped for channel {channel_id}: {e}")
-
-        # L3: tombstoning the channel used to orphan its permission-override
-        # rows AND its messaging conversation (whose messages remain readable
-        # through the orphaned conversation id). Clean both up now.
-        try:
-            self.db.execute(
-                "DELETE FROM srv_channel_overrides WHERE channel_id = ?",
-                (channel_id,),
-            )
-        except Exception as e:
-            logger.warning(
-                f"Channel override cleanup failed for channel {channel_id}: {e}"
-            )
-        conversation_id = getattr(channel, "conversation_id", None)
-        if conversation_id:
-            try:
-                self.db.execute(
-                    "UPDATE msg_conversations SET deleted = 1 "
-                    "WHERE id = ? AND deleted = 0",
-                    (conversation_id,),
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Conversation cleanup failed for channel {channel_id}: {e}"
-                )
 
         self.manager._cache_invalidate(self.manager._channel_cache_prefix, channel_id)
         if valkey_available():
