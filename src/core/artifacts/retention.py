@@ -21,7 +21,11 @@ from src.core.security.hardening import HardeningViolation, bounded_int
 import utils.logger as logger
 
 
-def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
+def purge_expired(
+    db: Any,
+    config: Optional[Dict[str, Any]] = None,
+    actor_id: Any = None,
+) -> int:
     """Delete artifacts whose retention window has elapsed.
 
     ``config`` controls ``default_retention_days`` and
@@ -40,6 +44,9 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
     Args:
         db: A connected database instance.
         config: Optional artifacts config dict.
+        actor_id: Authenticated actor that requested the purge, when one
+            exists (the admin route). Background cycles leave it unset and
+            are recorded under the ``system`` actor.
 
     Returns:
         The number of artifact rows removed.
@@ -64,6 +71,7 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
                 logger.warning(f"Failed to purge artifact {row['id']}: {exc}")
         if removed:
             logger.info(f"Purged {removed} expired artifact(s)")
+            _audit_purge(removed, now, actor_id)
         return removed
     except Exception as e:  # pragma: no cover - defensive
         logger.error(f"Failed to purge expired artifacts: {e}", exc_info=True)
@@ -73,6 +81,37 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
 def _now_ms() -> int:
     """Current epoch timestamp in milliseconds."""
     return int(time.time() * 1000)
+
+
+def _audit_purge(removed: int, cutoff_ms: int, actor_id: Any = None) -> None:
+    """Append tamper-evident evidence of a completed artifact purge.
+
+    A retention purge destroys rows (and cascaded media) across the whole
+    instance. The unstructured info line above can be edited or removed by
+    anyone who can write the process logs, so on its own it is not evidence.
+    Record the operation through the shared append-only, HMAC-chained audit
+    store so an investigator can prove the purge ran, which actor (or the
+    background system identity) requested it, how many rows were removed, and
+    the server-computed eligibility cutoff. No caller-controlled value or
+    artifact payload is written to the chain.
+
+    A failed append is reported as a bounded, secret-safe warning but never
+    turns a successful purge into a failed one: scheduled cleanup stays
+    resilient while the audit failure itself remains visible.
+    """
+    try:
+        from src.core.telemetry.audit import AuditChain
+
+        AuditChain().append(
+            action="artifact.retention_purge",
+            actor_id=actor_id if actor_id is not None else "system",
+            target_type="artifact",
+            details={"purged": removed, "cutoff_ms": cutoff_ms},
+        )
+    except Exception as exc:
+        from src.core.security.audit import safe_log_line
+
+        logger.warning(safe_log_line("retention.purge.audit_failed", exc))
 
 
 def _get_artifacts_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
