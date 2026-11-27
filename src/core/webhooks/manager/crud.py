@@ -393,16 +393,22 @@ class WebhookCRUDMixin(WebhookManagerTrait):
 
         if name is not None:
             name = self._validate_name(name)
-            sets.append("name = ?")
-            params.append(name)
+            # Only persist fields whose stored value actually changes.
+            if name != row["name"]:
+                sets.append("name = ?")
+                params.append(name)
 
         if avatar_url is not None:
             if avatar_url == "":
-                sets.append("avatar_url = NULL")
+                avatar_url = None
             else:
                 avatar_url = self._validate_avatar_url(avatar_url)
-                sets.append("avatar_url = ?")
-                params.append(avatar_url)
+            if avatar_url != row["avatar_url"]:
+                sets.append(
+                    "avatar_url = NULL" if avatar_url is None else "avatar_url = ?"
+                )
+                if avatar_url is not None:
+                    params.append(avatar_url)
 
         if channel_id is not None and channel_id != row["channel_id"]:
             new_channel = self._get_channel(channel_id)
@@ -436,8 +442,10 @@ class WebhookCRUDMixin(WebhookManagerTrait):
             params.append(channel_id)
 
         if require_signed_deliveries is not None:
-            sets.append("require_signed_deliveries = ?")
-            params.append(1 if require_signed_deliveries else 0)
+            signed = 1 if require_signed_deliveries else 0
+            if signed != row["require_signed_deliveries"]:
+                sets.append("require_signed_deliveries = ?")
+                params.append(signed)
 
         # SECURITY: the ``webhooks.manage`` verdict above was computed BEFORE
         # any transaction/lock. Role/permission changes (``update_role``) take
@@ -472,13 +480,11 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                     "Missing permission to manage webhooks", "webhooks.manage"
                 )
 
-            now = self._get_timestamp()
-            if not sets:
-                self._db.execute(
-                    "UPDATE webhook_webhooks SET updated_at = ? WHERE id = ?",
-                    (now, webhook_id),
-                )
-            else:
+            # No field changed: skip the identical rewrite that used to bump
+            # updated_at on every no-op config save. The authoritative
+            # permission re-check above still runs on this path.
+            if sets:
+                now = self._get_timestamp()
                 sets.append("updated_at = ?")
                 params.append(now)
                 params.append(webhook_id)
