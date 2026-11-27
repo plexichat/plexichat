@@ -80,6 +80,9 @@ _QUOTA_LOCKS = {
     # Per-user chunked-upload active-session cap. Namespace 160 is exclusive to
     # this quota and disjoint from every other quota and shared guard.
     "chunked-session": ("core/media/chunked.py", {160}),
+    # Per-user template-creation cap. Namespace 170 is exclusive to this
+    # quota and disjoint from every other quota and shared permission guard.
+    "template": ("core/servers/manager/template_ops.py", {170}),
     "bookmark": ("core/messaging/services/bookmarks.py", {0x424F4B4D}),
     # Per-message attachment count quota. Namespace 0x41545443 ('ATTC') is
     # exclusive to this quota and disjoint from every other quota namespace.

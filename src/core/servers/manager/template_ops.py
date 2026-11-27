@@ -26,6 +26,22 @@ from ..exceptions import (
     PermissionDeniedError,
 )
 
+# Per-user template cap: the old create_template ran a separate
+# ``SELECT COUNT(*)`` and then issued a bare ``INSERT``. Two concurrent
+# creators could both read a below-cap count and both insert, pushing the
+# user past ``max_templates_per_user`` (a TOCTOU quota bypass). The guarded
+# INSERT re-counts inside the write, so only one caller can take the last
+# slot; ``rowcount == 0`` is an authoritative "limit reached" signal. SQLite
+# serialises the single statement; PostgreSQL needs the advisory xact lock
+# in create_template because READ COMMITTED would let two statements both
+# observe a stale count.
+_ATOMIC_TEMPLATE_INSERT_SQL = """
+INSERT INTO srv_templates
+    (id, name, description, creator_id, source_server_id, code, created_at, updated_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE (SELECT COUNT(*) FROM srv_templates WHERE creator_id = ?) < ?
+"""
+
 
 def _is_template_creator(creator_id: Any, user_id: Optional[int]) -> bool:
     """Only a genuine ``int`` creator id from the authoritative row proves ownership.
@@ -122,12 +138,57 @@ class TemplateManager:
         template_id = self._generate_id()
         code = self._generate_template_code()
 
-        self._db.execute(
-            """INSERT INTO srv_templates 
-               (id, name, description, creator_id, source_server_id, code, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (template_id, name, description, user_id, server_id, code, now, now),
-        )
+        # The COUNT read above is only advisory fast-fail feedback: two
+        # concurrent creators can both observe a free slot. The authoritative
+        # check is the guarded INSERT below, which re-counts at write time.
+        #
+        # PostgreSQL READ COMMITTED would let two concurrent guarded INSERTs
+        # both see a stale count. Serialise per creator with an advisory xact
+        # lock. Namespace 170 stays clear of the invite (1/2), emoji (100/101),
+        # sticker (102), reaction (103), soundboard (120), pack (121/122),
+        # webhook (130), event (140), role (141), application (150), command
+        # (151) and chunked-session (160) quota locks; masking to 30 bits keeps
+        # the second key in signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (170, int(user_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            cursor = self._db.execute(
+                _ATOMIC_TEMPLATE_INSERT_SQL,
+                (
+                    template_id,
+                    name,
+                    description,
+                    user_id,
+                    server_id,
+                    code,
+                    now,
+                    now,
+                    user_id,
+                    max_templates,
+                ),
+            )
+            # rowcount 0 means the count guard found this creator already at
+            # (or over) the cap at insert time -- a concurrent creator lost
+            # the race. Roll back and surface the same quota error the
+            # advisory check would have raised.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise TemplateError(f"Maximum templates ({max_templates}) reached")
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
 
         self._snapshot_server(template_id, server_id, user_id)
 
