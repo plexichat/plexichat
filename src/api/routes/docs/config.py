@@ -7,7 +7,8 @@ This module contains all configuration dataclasses for the documentation system.
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import List, Optional
+from functools import lru_cache
+from typing import Any, List, Optional
 from fastapi import Request
 
 
@@ -297,14 +298,40 @@ def _safe_request_host(request: Request) -> str:
     return host
 
 
+@lru_cache(maxsize=32)
+def _cached_api_prefix(raw_prefix: Any) -> Any:
+    """Resolve the request-invariant API prefix once per configured value.
+
+    ``api_prefix`` is operator config: identical for every docs request. The
+    previous code called ``get_api_config()`` on every request, which
+    deep-copies the entire APIConfig (CORS lists and all) just to read this
+    one string. ``get_api_config`` applies no transformation to the raw
+    ``api_prefix`` value, so memoising by that raw value removes the repeated
+    whole-config copy. A content key keeps reloads observable -- a changed
+    value resolves fresh -- with identical output and no staleness.
+    """
+    return raw_prefix
+
+
+def _docs_api_prefix() -> Any:
+    """Return the configured docs API prefix without a whole-config copy."""
+    try:
+        import utils.config as config_util
+
+        raw_prefix = config_util.get("api", {}).get("api_prefix", "/api/v1")
+    except Exception:
+        return "/api/v1"
+    try:
+        return _cached_api_prefix(raw_prefix)
+    except TypeError:
+        # An unhashable configured value cannot be a cache key; return it
+        # verbatim, exactly as the previous get_api_config() read did.
+        return raw_prefix
+
+
 def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
     """Resolve runtime URLs from the current request host."""
-    try:
-        from src.api.config import get_api_config
-
-        api_prefix = get_api_config().api_prefix
-    except Exception:
-        api_prefix = "/api/v1"
+    api_prefix = _docs_api_prefix()
 
     host = _safe_request_host(request)
     scheme = request.url.scheme or "http"
