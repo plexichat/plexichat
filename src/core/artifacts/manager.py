@@ -426,6 +426,13 @@ class ArtifactManager(BaseManager):
                     "artifact_type": artifact.artifact_type.value,
                     "status": artifact.status.value,
                     "title": artifact.title,
+                    # The participant list is a snapshot resolved before the
+                    # send. Stamp the author so the dispatcher's LIVE block
+                    # re-check can withhold this private frame from a party
+                    # who blocked the author (or was blocked by them).
+                    "user_id": str(artifact.author_id)
+                    if artifact.author_id is not None
+                    else None,
                 },
                 server_id=artifact.server_id,
                 channel_id=artifact.channel_id,
