@@ -16,6 +16,7 @@ from src.core import admin
 
 from src.api.schemas.admin import ForceUsernameChangeRequest
 from src.api.schemas.common import SuccessResponse
+from .._audit import log_admin_mutation
 from ..utils import (
     check_host_restriction,
     require_admin_permission,
@@ -211,6 +212,20 @@ class LifecycleMixin(AdminUsersRouterProtocol):
             )
 
             auth.force_purge_account(uid, admin_id=int(admin_id))
+
+            # A force purge irreversibly erases the account. Record it in the
+            # shared DB-backed admin audit sink with the server-authenticated
+            # actor, never a caller-supplied value. The purge cascade deletes
+            # admin audit rows keyed to the target, so write the row after the
+            # erasure to keep the acting admin recoverable.
+            log_admin_mutation(
+                request,
+                int(admin_id),
+                "users.force_purge",
+                "user",
+                uid,
+                {"reason": "Admin force purge"},
+            )
             logger.warning(f"Admin {admin_id} force-purged user {uid}")
 
             try:
