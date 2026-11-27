@@ -17,6 +17,7 @@ from src.api.routes.admin._audit import log_admin_mutation
 from src.api.schemas.artifacts import ArtifactResponse, ConvertUploadRequest
 from src.api.schemas.common import ErrorResponse
 from src.core.artifacts.models import ArtifactType
+from src.core.security.audit import safe_log_line
 from src.core.security.hardening import bounded_int
 
 from ..validation import parse_snowflake_id
@@ -33,6 +34,20 @@ from ...artifacts_helpers import (
 )
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
+
+
+def _audit_rejected_upload(reason: str) -> None:
+    """Leave a bounded, secret-safe operator trail for a refused upload.
+
+    Only a fixed reason code reaches the log. Attachment ids, titles,
+    sizes, file names and exception text are caller-controlled or
+    sensitive, so none of them is included here. A sink failure must not
+    change the caller's response.
+    """
+    try:
+        logger.warning(safe_log_line("artifact.upload.rejected", reason))
+    except Exception:
+        pass
 
 
 @lru_cache(maxsize=16)
@@ -74,7 +89,11 @@ async def _convert_upload_impl(
     # A bot token's user_id is its human owner. Without this gate a narrow
     # bot credential wields the owner's server/conversation authority through
     # _authorize_scope and authors the converted row as the owner.
-    require_user_token(current_user)
+    try:
+        require_user_token(current_user)
+    except HTTPException:
+        _audit_rejected_upload("user_token_required")
+        raise
     try:
         conversation_id = (
             int(body.conversation_id) if body.conversation_id is not None else None
@@ -84,6 +103,7 @@ async def _convert_upload_impl(
 
         db = api.get_db()
         if db is None:
+            _audit_rejected_upload("database_unavailable")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": {"code": 500, "message": "Database unavailable"}},
@@ -91,6 +111,7 @@ async def _convert_upload_impl(
 
         attachment_id = parse_snowflake_id(body.attachment_id, "attachment ID")
         if attachment_id is None:
+            _audit_rejected_upload("invalid_attachment_id")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": {"code": 400, "message": "Invalid attachment ID"}},
@@ -100,6 +121,7 @@ async def _convert_upload_impl(
             (attachment_id,),
         )
         if not row:
+            _audit_rejected_upload("attachment_not_found")
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": {"code": 404, "message": "Attachment not found"}},
@@ -119,6 +141,7 @@ async def _convert_upload_impl(
             maximum=2**63 - 1,
         )
         if attachment_size > max_size_bytes:
+            _audit_rejected_upload("quota_exceeded")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -157,6 +180,7 @@ async def _convert_upload_impl(
                     maximum=2**63 - 1,
                 )
             except ValueError as exc:
+                _audit_rejected_upload("invalid_media_reference")
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
@@ -179,6 +203,7 @@ async def _convert_upload_impl(
                         maximum=2**63 - 1,
                     )
                 except ValueError as exc:
+                    _audit_rejected_upload("invalid_media_size")
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                         detail={
@@ -191,6 +216,7 @@ async def _convert_upload_impl(
                 if authoritative_size > attachment_size:
                     attachment_size = authoritative_size
                 if attachment_size > max_size_bytes:
+                    _audit_rejected_upload("quota_exceeded")
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail={
@@ -209,6 +235,7 @@ async def _convert_upload_impl(
             (attachment["message_id"],),
         )
         if not msg_row:
+            _audit_rejected_upload("source_message_not_found")
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": {"code": 404, "message": "Source message not found"}},
@@ -223,6 +250,7 @@ async def _convert_upload_impl(
         # isinstance) also rejects bool, which is an int subclass.
         author_id = msg_data["author_id"]
         if type(author_id) is not int or author_id != int(current_user.user_id):
+            _audit_rejected_upload("not_authorized")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": {"code": 403, "message": "Not authorized"}},
@@ -240,6 +268,7 @@ async def _convert_upload_impl(
             if not _require_server_permission(
                 current_user.user_id, server_id, "artifact.create", auth_cache
             ):
+                _audit_rejected_upload("not_authorized")
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail={"error": {"code": 403, "message": "Not authorized"}},
@@ -250,6 +279,7 @@ async def _convert_upload_impl(
         # IDs lets a caller move an attachment across conversations.
         source_conv_id = msg_data.get("conversation_id")
         if source_conv_id is None:
+            _audit_rejected_upload("invalid_scope")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -261,6 +291,7 @@ async def _convert_upload_impl(
             )
         source_conv_id = int(source_conv_id)
         if conversation_id is not None and conversation_id != source_conv_id:
+            _audit_rejected_upload("scope_mismatch")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -281,6 +312,7 @@ async def _convert_upload_impl(
                 if isinstance(parsed_metadata, dict):
                     conversation_metadata = parsed_metadata
             except (TypeError, ValueError):
+                _audit_rejected_upload("invalid_conversation_metadata")
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail={
@@ -297,6 +329,7 @@ async def _convert_upload_impl(
             and source_server_id is not None
             and int(server_id) != int(source_server_id)
         ):
+            _audit_rejected_upload("scope_mismatch")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -311,6 +344,7 @@ async def _convert_upload_impl(
             and source_channel_id is not None
             and int(channel_id) != int(source_channel_id)
         ):
+            _audit_rejected_upload("scope_mismatch")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -340,7 +374,11 @@ async def _convert_upload_impl(
         )
 
         manager = _get_manager()
-        _require_artifact_capability(ArtifactType.UPLOAD)
+        try:
+            _require_artifact_capability(ArtifactType.UPLOAD)
+        except HTTPException:
+            _audit_rejected_upload("artifact_capability_unavailable")
+            raise
         artifact = manager.convert_upload_to_artifact(
             attachment=attachment,
             conversation_id=conversation_id,
@@ -379,6 +417,7 @@ async def _convert_upload_impl(
     except HTTPException:
         raise
     except Exception as e:
+        _audit_rejected_upload("conversion_failed")
         logger.error(f"Failed to convert upload: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
