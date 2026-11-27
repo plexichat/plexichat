@@ -268,15 +268,21 @@ def _payloads_grant(payloads, required_permission: str) -> bool:
     This reproduces the three checks in ``check_permission`` verbatim: a
     super-admin ``*``, a wildcard ``scope.*`` prefix, then the exact scope.
     """
+    # ``scope_prefix`` depends only on the requested scope, not on the role
+    # payloads being scanned. An admin usually holds several roles, so the
+    # identical split/format was repeated for every payload on every gate.
+    # Resolve it once here; the three grant checks below are unchanged.
+    if "." in required_permission:
+        scope_prefix = required_permission.split(".")[0] + ".*"
+    else:
+        scope_prefix = None
     for permissions in payloads:
         if not isinstance(permissions, dict):
             continue
         if _is_granted(permissions.get("*")):
             return True
-        if "." in required_permission:
-            scope_prefix = required_permission.split(".")[0] + ".*"
-            if _is_granted(permissions.get(scope_prefix)):
-                return True
+        if scope_prefix is not None and _is_granted(permissions.get(scope_prefix)):
+            return True
         if _is_granted(permissions.get(required_permission)):
             return True
     return False
