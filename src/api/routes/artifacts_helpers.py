@@ -22,6 +22,7 @@ from src.core.artifacts.capabilities import (
     is_usable,
 )
 from src.core.artifacts.models import ArtifactType
+from src.core.telemetry.scrubbing import redact_secrets
 
 # Re-exported for ``routes/artifacts.py`` (stable import surface).
 # because the helpers are only consumed by the route module, not here.
@@ -604,6 +605,13 @@ def _artifact_response(
     shares the permission/membership lookups across every item in a listing.
     """
     response = ArtifactResponse.model_validate(artifact)
+    # Read-time scrub: write-time guards only cover new rows, so a legacy
+    # PlexiScribe/Scribe document title or summary carrying a pasted
+    # credential must be scrubbed on every user-facing read. Both the
+    # artifact list and detail GETs funnel through this serializer.
+    response.title = redact_secrets(response.title)
+    if response.summary is not None:
+        response.summary = redact_secrets(response.summary)
     response.my_permissions = _my_permissions(user_id, artifact, auth_cache)
 
     raw_author_id = getattr(artifact, "author_id", None)
