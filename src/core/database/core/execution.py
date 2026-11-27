@@ -225,6 +225,15 @@ _AUTH_STATE_TABLES = (
     # unban) kept refusing or granting server access for the cache TTL.
     # Re-read the authoritative row on every gate check.
     "srv_bans",
+    # Sound permissions carry an RBAC authorization grant: the ``can_use``
+    # rows in soundboard_permissions are an allow-list gating whether a member
+    # may play a server sound. SoundboardManager._compute_can_use_sound reads
+    # them through a cacheable fetch_all. A sibling worker's
+    # set_sound_permission() UPDATEs can_use but cannot evict this instance's
+    # per-instance query cache, so a cached can_use=1 row kept a revoked sound
+    # playable (and a cached can_use=0 row kept refusing a re-granted one) for
+    # the cache TTL. Re-read the authoritative rows on every gate evaluation.
+    "soundboard_permissions",
     "admin_roles",
     # Server roles carry authorization state: the ``permissions`` payload
     # grants granular channel/server actions (and the ``administrator`` flag
