@@ -468,6 +468,50 @@ class MemberCrudMixin:
         if supports_txn:
             self.db.begin_transaction()
         try:
+            # N840 follow-up: the owner/hierarchy verdicts above were computed
+            # BEFORE this transaction. transfer_ownership / move_role /
+            # assign_role are CAS- or advisory-locked on their own but take no
+            # lock shared with this sanction, so the actor can lose ownership
+            # (or the target gain rank) in the check->write gap. A stale
+            # ``owner_id == user_id`` makes can_manage_member return True
+            # unconditionally. Re-derive ownership from the authoritative row
+            # under the lock and re-assert BOTH owner-untouchable and hierarchy
+            # decisions; fail closed on a malformed authoritative row. DB
+            # doubles that cannot answer the query keep the pre-lock verdict.
+            fresh_is_owner = owner_id == user_id
+            fresh_owner = None
+            if hasattr(self.db, "fetch_one"):
+                try:
+                    candidate = self.db.fetch_one(
+                        "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                        (server_id,),
+                    )
+                except Exception:
+                    candidate = None
+                if candidate is not None:
+                    try:
+                        fresh_owner = candidate["owner_id"]
+                    except (TypeError, KeyError, IndexError):
+                        fresh_owner = None
+            if fresh_owner is not None:
+                if type(fresh_owner) is not int:
+                    raise CannotModifyOwnerError(
+                        "Cannot verify server owner identity at write time"
+                    )
+                fresh_is_owner = fresh_owner == int(user_id)
+                if fresh_owner == int(member_user_id):
+                    raise CannotModifyOwnerError("Cannot kick the server owner")
+            fresh_user_roles = self.manager._get_member_role_rows(server_id, user_id)
+            fresh_target_roles = self.manager._get_member_role_rows(
+                server_id, member_user_id
+            )
+            if not can_manage_member(
+                fresh_user_roles, fresh_target_roles, fresh_is_owner, False
+            ):
+                raise RoleHierarchyError(
+                    "Cannot kick a member with equal or higher role"
+                )
+
             self.db.execute(
                 "DELETE FROM srv_member_roles WHERE member_id = ?", (member.id,)
             )
