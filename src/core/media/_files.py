@@ -717,6 +717,7 @@ class _FilesMixin:
         fails closed.
         """
         channel_id: Optional[int] = None
+        backing_row: Any = None
 
         # Server-channel conversations carry ``channel_id`` in their metadata
         # (the same source ``is_participant`` consults). Prefer it: it needs no
@@ -767,6 +768,9 @@ class _FilesMixin:
                         channel_id = int(raw)
                     except (TypeError, ValueError):
                         return False
+                    # The reverse lookup's projection is the full srv_channels
+                    # row (id + server_id); keep it for the view gate below.
+                    backing_row = backing
             if channel_id is None:
                 exists = getattr(servers, "channel_exists", None)
                 if callable(exists):
@@ -788,13 +792,29 @@ class _FilesMixin:
                 servers = None
         if not servers:
             return False
-        get_channel = getattr(servers, "get_channel", None)
-        if not callable(get_channel):
-            return False
-        try:
-            return get_channel(channel_id, user_id) is not None
-        except Exception:
-            return False
+        # Reuse the srv_channels row the reverse lookup already loaded. The
+        # row-accepting gate makes the same live membership + channels.view
+        # decision as get_channel(channel_id, user_id) without a second
+        # ``SELECT * FROM srv_channels`` of the identical row. Stub servers
+        # modules that predate the row gate keep the authoritative get_channel
+        # path, so no access is loosened.
+        visible: Optional[bool] = None
+        if backing_row is not None:
+            row_gate = getattr(servers, "channel_row_visible", None)
+            if callable(row_gate):
+                try:
+                    visible = bool(row_gate(backing_row, user_id))
+                except Exception:
+                    visible = None
+        if visible is None:
+            get_channel = getattr(servers, "get_channel", None)
+            if not callable(get_channel):
+                return False
+            try:
+                return get_channel(channel_id, user_id) is not None
+            except Exception:
+                return False
+        return visible
 
     def check_file_access(self, filename: str, user_id: int) -> bool:
         """Check if a user has permission to access a media file.
