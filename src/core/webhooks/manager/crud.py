@@ -167,6 +167,21 @@ class WebhookCRUDMixin(WebhookManagerTrait):
             if not is_postgres:
                 self._db.begin_transaction()
 
+            # SECURITY: the ``webhooks.manage`` verdict above was computed
+            # BEFORE this transaction/lock. Role/permission changes
+            # (``update_role``) take advisory namespaces 142/143, which are
+            # NOT shared with this webhook quota lock (130), so the actor can
+            # lose the grant in the check->write gap and still mint a webhook.
+            # Re-derive the verdict from the authoritative permission state
+            # under the held transaction, at the same server scope as the
+            # early gate, and fail closed.
+            if not self._check_manage_webhooks_permission(
+                user_id, server_id, channel_id
+            ):
+                raise PermissionDeniedError(
+                    "Missing permission to manage webhooks", "webhooks.manage"
+                )
+
             cursor = self._db.execute(
                 _ATOMIC_WEBHOOK_INSERT_SQL,
                 (
