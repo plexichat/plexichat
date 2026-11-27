@@ -9,11 +9,62 @@ This helper centralises the existing :func:`log_admin_action` sink so a route
 cannot forget it.  The regression suite enumerates the mutating routes and
 verifies each one reaches a sink, and verifies this helper really calls the
 shared logger rather than being a no-op.
+
+The actor written to the row is bound to the identity the server authenticated
+for the request, never to a value a caller supplies to this shared helper.
 """
 
 from typing import Any, Dict, Optional
 
 from fastapi import Request
+
+
+def _server_authoritative_actor(request: Request, admin_id: int) -> int:
+    """Resolve the actor the server authenticated for ``request``.
+
+    A shared audit sink cannot trust the caller for the actor id: a forged
+    ``admin_id`` would attribute a privileged mutation to a different admin.
+    ``get_admin_from_token`` / ``require_admin_permission`` cache the verified
+    admin id on the request, bound to the credential that produced it; reuse
+    that cache so a bare or planted ``_pcs_verified_admin_id`` is never trusted.
+    Routes that authenticate a normal user dependency instead fall back to the
+    authenticated ``request.state.user``.  Only requests with neither (unit-test
+    doubles and internal calls) keep the caller's value.
+    """
+    state = getattr(request, "state", None)
+    if state is None:
+        return admin_id
+
+    # Admin session routes: credential-bound verified admin id.
+    try:
+        from src.api.routes.admin.utils import (
+            _cached_admin_id,
+            _credential_binding,
+        )
+
+        verified = _cached_admin_id(request, _credential_binding(request))
+        if verified is not None:
+            return verified
+    except Exception:  # pragma: no cover - non-request test doubles
+        pass
+
+    # Token-authenticated routes may carry no admin-session cache.
+    user = getattr(state, "user", None)
+    if user is None:
+        try:
+            user = request.scope.get("state", {}).get("user")
+        except Exception:  # pragma: no cover - non-request test doubles
+            user = None
+    user_id = getattr(user, "user_id", None) if user is not None else None
+    if user_id is not None and not isinstance(user_id, bool):
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            user_id = None
+        if user_id is not None and user_id > 0:
+            return user_id
+
+    return admin_id
 
 
 def log_admin_mutation(
@@ -26,13 +77,18 @@ def log_admin_mutation(
 ) -> bool:
     """Record a successful admin mutation in the shared audit log.
 
-    The actor is ``admin_id``, the target is ``target_type``/``target_id``, the
-    caller IP is taken from the request, and the timestamp is added by
-    ``AdminLogger`` when it writes the entry.  Imports are local to avoid the
-    admin-router import cycle at module-import time (the same pattern the
-    roles/approvals routers use).
+    The actor is bound to the identity the server authenticated for this
+    request (see :func:`_server_authoritative_actor`) rather than trusted from
+    the caller, so a forged ``admin_id`` cannot attribute a mutation to another
+    admin.  The target is ``target_type``/``target_id``, the caller IP is taken
+    from the request, and the timestamp is added by ``AdminLogger`` when it
+    writes the entry.  Imports are local to avoid the admin-router import cycle
+    at module-import time (the same pattern the roles/approvals routers use).
     """
     from src.core.admin.permissions import log_admin_action
+
+    # The caller-supplied value is only a fallback for request doubles.
+    actor_id = _server_authoritative_actor(request, admin_id)
 
     db = None
     try:
@@ -48,7 +104,7 @@ def log_admin_mutation(
     ip_address = getattr(client, "host", None) or "unknown"
     return log_admin_action(
         db,
-        admin_id,
+        actor_id,
         action,
         target_type,
         target_id,
