@@ -35,6 +35,10 @@ _MAX_ATTACHMENT_URL_LEN = 2048
 # reach storage or a query. 128 leaves room for other digest widths while still
 # rejecting a multi-megabyte token that only fits inside the body cap.
 _MAX_HASH_LEN = 128
+# Attachment metadata is persisted inside msg_attachments.metadata as JSON
+# and replayed to every client that renders the message. Pydantic builds it
+# before the send route's token/channel gates run; cap the entry count here.
+MAX_ATTACHMENT_METADATA_ENTRIES = 64
 
 
 def _reject_control_chars(value: str, field_name: str) -> str:
@@ -61,7 +65,11 @@ class AttachmentRequest(BaseModel):
         max_length=_MAX_HASH_LEN,
         description="SHA-256 hash for content reporting",
     )
-    metadata: Optional[Dict[str, Any]] = Field(None, description="Attachment metadata")
+    metadata: Optional[Dict[str, Any]] = Field(
+        None,
+        max_length=MAX_ATTACHMENT_METADATA_ENTRIES,
+        description="Attachment metadata",
+    )
 
     @field_validator("filename", "content_type", "url")
     @classmethod
