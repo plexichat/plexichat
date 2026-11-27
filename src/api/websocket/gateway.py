@@ -246,6 +246,13 @@ async def _dispatch_offline_presence(
             except Exception as e:
                 logger.debug(f"Failed to clear typing on disconnect: {e}")
 
+        # The audience above is a snapshot resolved at disconnect time. Re-check
+        # every recipient LIVE before sending this scope-less frame.
+        from src.api.routes.presence import _presence_recipients_live_authorized
+
+        target_user_ids = _presence_recipients_live_authorized(
+            user_id, target_user_ids
+        )
         if not target_user_ids:
             return
 

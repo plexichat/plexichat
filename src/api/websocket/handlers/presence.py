@@ -573,9 +573,13 @@ class PresenceHandler:
             from src.api.routes.presence import (
                 _get_presence_targets,
                 _build_presence_event_data,
+                _presence_recipients_live_authorized,
             )
 
-            target_user_ids = _get_presence_targets(user_id)
+            # Cached audience is a snapshot; re-authorize LIVE at delivery.
+            target_user_ids = _presence_recipients_live_authorized(
+                user_id, _get_presence_targets(user_id)
+            )
 
             if not target_user_ids:
                 return

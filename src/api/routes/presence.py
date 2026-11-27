@@ -72,6 +72,42 @@ def _build_presence_event_data(
     }
 
 
+def _presence_recipients_live_authorized(subject_id, recipients):
+    """Re-authorize a PRESENCE_UPDATE audience LIVE at the delivery boundary.
+
+    ``target_user_ids`` is a cached SNAPSHOT (friends + shared-server members)
+    resolved at emit time. PRESENCE_UPDATE is a scope-less gateway frame, so
+    the dispatcher's live fan-out gate has no scope to re-check and would
+    deliver the subject's real status/custom status to a viewer whose
+    friendship or shared-server membership was revoked in the meantime. The
+    REST read path applies ``_can_view_presence`` on every request; apply the
+    same authoritative gate here, at the final push boundary. The check is
+    made from the SUBJECT's side (subject as viewer, recipient as target) to
+    match how the snapshot audience itself was resolved; friendship and
+    shared-server membership are symmetric.
+
+    Genuine-int recipients only. When no relationship/server authority is
+    wired at all, the producer's audience is preserved (the same fallback the
+    gateway's other live gates use); a wired authority that denies withholds
+    the frame.
+    """
+    relationships = api.get_relationships()
+    servers = api.get_servers()
+    if relationships is None and servers is None:
+        return list(recipients)
+    allowed = []
+    for uid in recipients:
+        if type(uid) is not int:
+            continue
+        if _can_view_presence(subject_id, uid):
+            allowed.append(uid)
+        else:
+            logger.debug(
+                f"Withholding PRESENCE_UPDATE for {uid}: no live view of {subject_id}"
+            )
+    return allowed
+
+
 async def _dispatch_presence_event(
     user_id: int, presence_data: dict, target_user_ids: list
 ):
@@ -85,6 +121,13 @@ async def _dispatch_presence_event(
 
         if ws_is_setup() and target_user_ids:
             dispatcher = get_dispatcher()
+            # SECURITY: the audience is a cached snapshot and this frame is
+            # scope-less, so re-authorize every recipient LIVE here.
+            target_user_ids = _presence_recipients_live_authorized(
+                user_id, target_user_ids
+            )
+            if not target_user_ids:
+                return
             event = Event(event_type=EventType.PRESENCE_UPDATE, data=presence_data)
             # Send to all users who should see this presence update
             await dispatcher.dispatch_event(event, target_user_ids)

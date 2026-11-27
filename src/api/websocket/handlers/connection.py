@@ -538,10 +538,15 @@ class ConnectionHandler:
     ) -> None:
         """Dispatch presence update to friends and server members."""
         try:
-            from src.api.routes.presence import _get_presence_targets
+            from src.api.routes.presence import (
+                _get_presence_targets,
+                _presence_recipients_live_authorized,
+            )
 
-            # Use the robust, cached target selection logic from the presence route
-            target_user_ids = _get_presence_targets(user_id)
+            # Use the cached target selection logic, then re-authorize LIVE.
+            target_user_ids = _presence_recipients_live_authorized(
+                user_id, _get_presence_targets(user_id)
+            )
 
             if not target_user_ids:
                 return
