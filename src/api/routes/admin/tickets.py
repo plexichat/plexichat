@@ -17,6 +17,7 @@ from src.api.schemas.common import (
 )
 from .utils import check_host_restriction, require_admin_permission
 import utils.logger as logger
+from src.core.telemetry.scrubbing import redact_secrets
 
 router = APIRouter()
 
@@ -80,7 +81,7 @@ async def get_tickets(
                 id=str(t.id),
                 user_id=str(t.user_id),
                 username=t.username,
-                content=t.content,
+                content=redact_secrets(t.content),
                 category=t.category,
                 rating=t.rating,
                 status=t.status,
@@ -124,7 +125,7 @@ async def get_ticket(ticket_id: SnowflakeIDParam, request: Request):
         id=str(ticket.id),
         user_id=str(ticket.user_id),
         username=ticket.username,
-        content=ticket.content,
+        content=redact_secrets(ticket.content),
         category=ticket.category,
         rating=ticket.rating,
         status=ticket.status,
