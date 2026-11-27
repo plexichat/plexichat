@@ -154,19 +154,50 @@ class RoleOverrideMixin(RoleHandlerProtocol):
             self.get_permissions(user_id, channel.server_id), allow
         )
 
-        now = self.manager._get_timestamp()
-        existing = self.db.fetch_one(
-            """SELECT id FROM srv_channel_overrides 
-               WHERE channel_id = ? AND target_type = ? AND target_id = ?""",
-            (channel_id, target_type, target_id),
-        )
-
-        # The override row and its audit row are one state transition:
-        # Database.execute() auto-commits outside an explicit transaction, so
-        # a failed audit INSERT would otherwise leave a granted/revoked
-        # privilege with no audit trail. Keep both writes atomic.
-        self.db.begin_transaction()
+        # The override row and its audit row are one state transition.
+        # SECURITY: the ``channels.manage`` gate, the override-target
+        # hierarchy decision and the grantability ceiling above were all
+        # computed BEFORE this transaction/lock. Role updates rewrite the
+        # permission bits under the shared 142 -> 143 advisory locks, so a
+        # revocation can land in the check->write gap and still let a
+        # de-authorized actor write this override. Hold the same locks across
+        # an authoritative re-derivation of every verdict and the write, and
+        # fail closed. SQLite serialises writers with its own write lock.
+        is_postgres = getattr(self.db, "type", "") == "postgres"
+        if is_postgres:
+            self.db.begin_transaction()
+            try:
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (142, int(channel.server_id) & 0x3FFFFFFF),
+                )
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(channel.server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self.db.rollback()
+                raise
         try:
+            if not is_postgres:
+                self.db.begin_transaction()
+
+            self.manager.require_permission(
+                user_id, channel.server_id, "channels.manage"
+            )
+            self._guard_override_target(
+                user_id, channel.server_id, target_type, target_id
+            )
+            check_permissions_grantable(
+                self.get_permissions(user_id, channel.server_id), allow
+            )
+
+            now = self.manager._get_timestamp()
+            existing = self.db.fetch_one(
+                """SELECT id FROM srv_channel_overrides 
+               WHERE channel_id = ? AND target_type = ? AND target_id = ?""",
+                (channel_id, target_type, target_id),
+            )
             if existing:
                 self.db.execute(
                     """UPDATE srv_channel_overrides 
