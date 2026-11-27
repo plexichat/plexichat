@@ -891,6 +891,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # no submitted IP, admin-supplied reason or raw client IP.
         "security.ip.block",
         "security.ip.unblock",
+        # A refused automod rule edit is a managed write refusal: a caller
+        # without admin.moderation.rules is denied with a 401/403 while the
+        # success path writes a ``moderation.rule.update`` row through the
+        # shared audit sink. The failed row emitted on the denial must reach
+        # the queryable DB audit table even under file-only auditing, with one
+        # fixed reason code and no submitted rule name/config/actions or raw
+        # client IP.
+        "moderation.rule.update",
     }
 )
 

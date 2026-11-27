@@ -83,6 +83,42 @@ _MESSAGE_REPORT_TEXT_FIELDS = (
 )
 
 
+def _audit_automod_rule_denial(request: Request, action: str, reason: str) -> None:
+    """Record a refused automod rule edit in the forced DB audit sink.
+
+    A caller without ``admin.moderation.rules`` used to receive a uniform
+    401/403 with no operator-trail row, while every successful rule edit writes
+    a ``moderation.rule.update`` row through the shared audit sink. Emit one
+    failed row with a single fixed reason: never the submitted rule name,
+    config or actions, the caller's free-text reason, or a raw client IP, and a
+    failed audit write must never turn the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+        from .utils import get_admin_from_token
+        import src.api as api
+
+        try:
+            db = api.get_db()
+        except Exception:
+            db = None
+        try:
+            admin_id = get_admin_from_token(request)
+        except Exception:
+            admin_id = None
+        log_admin_action(
+            db,
+            admin_id,
+            action,
+            "automod_rule",
+            None,
+            {"reason": reason},
+            status="failed",
+        )
+    except Exception:
+        logger.warning("Failed to record automod rule denial audit", exc_info=True)
+
+
 def _scrub_report_item(item: Dict[str, Any]) -> None:
     """Redact secrets in one report row's free-text fields, in place."""
     for field in _REPORT_TEXT_FIELDS:
@@ -1263,7 +1299,14 @@ async def update_automod_rule(
     Update an existing AutoMod rule.
     """
     check_host_restriction(request)
-    admin_id = require_admin_permission(request, "admin.moderation.rules")
+    try:
+        admin_id = require_admin_permission(request, "admin.moderation.rules")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            _audit_automod_rule_denial(
+                request, "moderation.rule.update", "automod_rule_update_denied"
+            )
+        raise
     from src.core import automod
 
     try:
