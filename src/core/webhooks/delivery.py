@@ -627,11 +627,31 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
             if webhook_id is None:
                 raise ValueError("queued delivery has no webhook id")
             row = db.fetch_one(
-                "SELECT creator_id FROM webhook_webhooks WHERE id = ?", (webhook_id,)
+                "SELECT creator_id, channel_id FROM webhook_webhooks WHERE id = ?",
+                (webhook_id,),
             )
             if not row:
                 raise ValueError("webhook no longer exists")
-            creator_id = row["creator_id"] if hasattr(row, "get") else row[0]
+            if hasattr(row, "get"):
+                creator_id = row["creator_id"]
+                channel_id = row["channel_id"]
+            else:
+                creator_id = row[0]
+                channel_id = row[1]
+            # SECURITY: the queued row captured the webhook id at enqueue;
+            # its channel target is stale authority too. Channel deletion
+            # removes/soft-deletes the srv_channels row without cascading
+            # to webhook or retry rows, so without this LIVE check a queued
+            # payload keeps POSTing after the channel was removed. Fail
+            # closed on a missing/invalid channel or a raising lookup.
+            if channel_id is None:
+                raise ValueError("webhook has no delivery channel")
+            channel_row = db.fetch_one(
+                "SELECT id FROM srv_channels WHERE id = ? AND deleted = 0",
+                (channel_id,),
+            )
+            if not channel_row:
+                raise ValueError("webhook delivery channel no longer exists")
             verify_webhook_owner_active(db, creator_id)
         except Exception as exc:
             logger.warning(
