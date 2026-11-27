@@ -375,6 +375,16 @@ _AUTH_STATE_TABLES = (
     # channel kept granting channel-scoped access for the cache TTL.
     # Re-read the authoritative row on every gate check.
     "srv_channels",
+    # Channel permission overrides carry channel-access authorization state:
+    # the ``allow`` / ``deny`` blobs gate view/send/manage permissions for a
+    # member or role on a channel. RolePermissionMixin and
+    # ServersManager.resolve_channel_view read them through cacheable
+    # fetch_one/fetch_all reads over ``srv_channel_overrides`` alone. A peer
+    # worker adding/updating/removing an override cannot evict this instance's
+    # per-instance query cache, so a cached permissive override kept granting
+    # access after a peer deny (and a cached deny kept refusing after a peer
+    # grant) for the cache TTL. Re-read the authoritative rows on every gate.
+    "srv_channel_overrides",
     # Automod rules carry moderation-authorization state: the ``enabled`` flag
     # gates whether a rule fires. AutoModManager._get_server_rules reads the
     # enabled set through a cacheable fetch_all over automod_rules alone
