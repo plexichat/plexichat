@@ -22,7 +22,7 @@ pytestmark = [pytest.mark.security, pytest.mark.unit]
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
 def test_world_readable_key_sidecar_fails_closed(tmp_path):
     log_path = tmp_path / "audit.jsonl"
-    key_path = tmp_path / "audit.jsonl.head.key"
+    key_path = tmp_path / "audit.head.key"
     key_path.write_text("a" * 64 + "\n", encoding="ascii")
     os.chmod(key_path, 0o644)
 
@@ -38,7 +38,7 @@ def test_world_readable_key_sidecar_fails_closed(tmp_path):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
 def test_group_readable_key_sidecar_fails_closed(tmp_path):
     log_path = tmp_path / "audit.jsonl"
-    key_path = tmp_path / "audit.jsonl.head.key"
+    key_path = tmp_path / "audit.head.key"
     key_path.write_text("b" * 64 + "\n", encoding="ascii")
     os.chmod(key_path, 0o640)
 
@@ -51,7 +51,7 @@ def test_group_readable_key_sidecar_fails_closed(tmp_path):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks only")
 def test_symlinked_key_sidecar_fails_closed(tmp_path):
     log_path = tmp_path / "audit.jsonl"
-    key_path = tmp_path / "audit.jsonl.head.key"
+    key_path = tmp_path / "audit.head.key"
     target = tmp_path / "outside.key"
     target.write_text("c" * 64 + "\n", encoding="ascii")
     os.chmod(target, 0o600)
@@ -66,7 +66,7 @@ def test_symlinked_key_sidecar_fails_closed(tmp_path):
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
 def test_private_key_sidecar_still_loads_and_chains(tmp_path):
     log_path = tmp_path / "audit.jsonl"
-    key_path = tmp_path / "audit.jsonl.head.key"
+    key_path = tmp_path / "audit.head.key"
     key_path.write_text("d" * 64 + "\n", encoding="ascii")
     os.chmod(key_path, 0o600)
 
