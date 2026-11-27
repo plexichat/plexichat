@@ -357,7 +357,46 @@ class ArtifactManager(BaseManager):
                     )
             if emit_event:
                 self._emit_lifecycle_event("delete", artifact)
+            self._audit_delete(artifact, purging_user_id)
         return deleted
+
+    def _audit_delete(
+        self, artifact: Artifact, actor_id: Optional[SnowflakeID]
+    ) -> None:
+        """Leave tamper-evident evidence of a successful artifact delete.
+
+        ``delete`` is the shared core choke point: the REST route, retention
+        cleanup and internal callers all reach it. Recording the privileged
+        action here through the same dual file/DB admin audit sink the
+        route-level export/upload paths now use closes the gap where a
+        core-level delete erased an artifact without an attributable row.
+        The sink binds ``actor_id`` to the identity the server authenticated
+        for the request, so a caller cannot attribute the delete to somebody
+        else; non-request callers keep the supplied (or ``system``) actor.
+
+        Best effort: an audit failure must never turn a successful delete into
+        a reported failure, but the failure is logged as a warning so the gap
+        stays visible.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self._db,
+                actor_id if actor_id is not None else "system",
+                "artifact.delete",
+                "artifact",
+                int(artifact.id),
+                {
+                    "artifact_type": getattr(
+                        artifact.artifact_type, "value", artifact.artifact_type
+                    )
+                },
+            )
+        except Exception as exc:  # pragma: no cover - audit is best-effort
+            from src.core.security.audit import safe_log_line
+
+            logger.warning(safe_log_line("artifact.delete.audit_failed", exc))
 
     @staticmethod
     def _events_enabled() -> bool:
