@@ -441,11 +441,21 @@ class BotManagementMixin(ApplicationManagerProtocol):
         status = "approved" if approve else "denied"
         now = self._get_timestamp()
 
-        self._db.execute(
+        # SECURITY (SEC-ZB213): consume the single-use pending request with a
+        # conditional single-writer UPDATE. The read-side ``status != 'pending'``
+        # check above is advisory only: two concurrent reviews could both read
+        # 'pending', both flip the row to 'approved' and both grant a bot (the
+        # grant INSERT has no UNIQUE(server_id, application_id) guard). Guarding
+        # the transition on the live status and requiring an affirmative
+        # rowcount makes exactly one review win; the loser raises here and never
+        # reaches approve_bot.
+        cursor = self._db.execute(
             """UPDATE app_bot_requests SET status = ?, reviewed_by = ?, review_reason = ?,
-               updated_at = ? WHERE id = ?""",
+               updated_at = ? WHERE id = ? AND status = 'pending'""",
             (status, reviewer_id, review_reason, now, request_id),
         )
+        if getattr(cursor, "rowcount", 0) != 1:
+            raise BotRequestError("Request already reviewed", request_id)
 
         if approve:
             try:
