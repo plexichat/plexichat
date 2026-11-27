@@ -641,7 +641,7 @@ async def run_migration(
         )
         delay_hours = delay_days * 24
         can_run, can_run_reason = manager.tracker.can_run_irreversible_migration(
-            version, delay_hours
+            version, delay_hours, metadata=metadata
         )
 
         if not can_run:
