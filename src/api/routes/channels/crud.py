@@ -275,6 +275,11 @@ class ChannelCRUDMixin(ChannelBase):
         body: ChannelUpdateRequest,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> ChannelResponse:
+        # Channel updates are bound to a human account. A bot token carries its
+        # owner's user_id, so without this live guard it could rename/edit the
+        # owner's channels using the owner's server permissions.
+        require_user_token(current_user)
+
         servers_mod = api.get_servers()
         if not servers_mod:
             logger.error("Servers module not available")
@@ -422,6 +427,11 @@ class ChannelCRUDMixin(ChannelBase):
     async def _delete_channel(
         self, channel_id: str, current_user: TokenInfo = Depends(get_current_user)
     ) -> Dict[str, bool]:
+        # Channel deletion is bound to a human account. A bot token carries its
+        # owner's user_id, so without this live guard it could delete the
+        # owner's channels using the owner's server permissions.
+        require_user_token(current_user)
+
         servers_mod = api.get_servers()
         if not servers_mod:
             logger.error("Servers module not available")
