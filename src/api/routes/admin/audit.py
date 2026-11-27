@@ -14,6 +14,7 @@ import time
 from pydantic import BeforeValidator
 
 from .utils import check_host_restriction, require_admin_permission
+from ._audit import log_admin_mutation
 from . import _summary_cache
 from ._summary_cache import get_or_compute
 from src.api.schemas.common import ErrorResponse, NullableSnowflakeIDParam
@@ -52,6 +53,16 @@ _MAX_AUDIT_DATE_RANGE_MS = _MAX_AUDIT_SCAN_DAYS * 24 * 60 * 60 * 1000
 # value stored in a signed 64-bit column, so reject anything outside that range.
 _MIN_AUDIT_TIMESTAMP_MS = 0
 _MAX_AUDIT_TIMESTAMP_MS = 2**63 - 1
+
+# Exporting the audit trail is itself a privileged, security-relevant read.
+# It used to complete without leaving any row in that trail: there was no
+# durable record of who exported it or why. Every export now leaves an
+# immutable admin_audit_log entry whose actor is the session-resolved admin id
+# (never a client-supplied field) and whose reason is a fixed, server-chosen
+# code. Caller-supplied reason text is never written to the permanent log.
+_AUDIT_EXPORT_ACTION = "admin.audit.export"
+_AUDIT_EXPORT_TARGET_TYPE = "audit_log_export"
+_AUDIT_EXPORT_REASON_CODE = "admin_audit_export"
 
 # The stats endpoint summarises today's admin_audit_log rows (three totals plus
 # one count per action family). Operators poll it from the dashboard every few
@@ -656,7 +667,7 @@ async def export_audit_logs(
     Export audit logs as CSV or JSON.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.audit.read")
+    exporter_admin_id = require_admin_permission(request, "admin.audit.read")
 
     try:
         import src.api as api
@@ -706,6 +717,24 @@ async def export_audit_logs(
         query += " ORDER BY created_at DESC, id DESC"
 
         page_size = _AUDIT_EXPORT_CHUNK_SIZE
+        # Record the export before any bytes are streamed. The actor is the
+        # admin id validated by the permission gate above (never a request
+        # field), and the reason is the server's own fixed code, so a caller
+        # cannot omit attribution or inject arbitrary text into the permanent
+        # log. The shared sink writes the dual file/DB audit trail.
+        log_admin_mutation(
+            request,
+            exporter_admin_id,
+            _AUDIT_EXPORT_ACTION,
+            _AUDIT_EXPORT_TARGET_TYPE,
+            details={
+                "reason_code": _AUDIT_EXPORT_REASON_CODE,
+                "format": format,
+                "filtered": bool(conditions),
+                "max_rows": _MAX_AUDIT_EXPORT_ROWS,
+            },
+        )
+
         # Fetch the first page eagerly: small exports still issue a single data
         # query and DB errors surface before the response starts. The remaining
         # pages are pulled lazily in bounded slices while the overall number of
