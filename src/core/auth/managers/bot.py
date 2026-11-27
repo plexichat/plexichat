@@ -70,8 +70,17 @@ class BotMixin(AuthManagerProtocol):
 
         bot_config = self._config.get("accounts", {})
         max_bots = bot_config.get("max_bots_per_user", 5)
-        current_bots = self.get_user_bots(owner_id)
-        if len(current_bots) >= max_bots:
+        # Only the number of bots matters here. The old check called
+        # get_user_bots(), which materialized one full Bot object per row
+        # (decrypted display name, parsed permissions) solely to run len().
+        # Resolve the same predicate as one bounded scalar aggregate so a
+        # user with many bots still crosses only a single row boundary.
+        count_row = self._db.fetch_one(
+            "SELECT COUNT(*) AS count FROM auth_bots WHERE owner_id = ?",
+            (owner_id,),
+        )
+        current_count = int(count_row["count"]) if count_row else 0
+        if current_count >= max_bots:
             raise BotLimitExceededError(f"User has reached the bot limit of {max_bots}")
 
         requested_perms = (
