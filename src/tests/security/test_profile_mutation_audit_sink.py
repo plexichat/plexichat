@@ -128,7 +128,9 @@ def test_profile_audit_uses_server_actor_not_body_id(monkeypatch):
     monkeypatch.setattr(profile_route.api, "get_auth", lambda: auth)
 
     profile_route.ProfileMixin().update_current_user(
-        body=UserUpdateRequest.model_construct(email="x@example.test", user_id=999999),
+        body=UserUpdateRequest.model_construct(
+            email="x@example.test", user_id=999999, current_password="pw"
+        ),
         current_user=_token(),
     )
     assert seen and seen[0][0] == 100
