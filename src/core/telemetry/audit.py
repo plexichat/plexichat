@@ -448,7 +448,10 @@ class AuditChain:
                 "extra": extra,
             }
         )
-        if len(_canonical(payload)) > MAX_PAYLOAD_CHARS:
+        # PERF: encode the (potentially large) payload once. The size gate,
+        # chained checksum and on-disk record all reuse this one derivation.
+        payload_json = _canonical(payload)
+        if len(payload_json) > MAX_PAYLOAD_CHARS:
             raise HardeningViolation("audit payload exceeds the size limit")
 
         with self._exclusive():
@@ -465,7 +468,16 @@ class AuditChain:
                 "status": clean_status,
                 "payload": payload,
             }
-            content = _canonical(entry)
+            # ``_canonical(entry)`` sorts keys, so "payload" sits between
+            # "actor" and "seq". Splice the already-encoded payload into the
+            # canonical envelope instead of re-encoding it for the checksum.
+            content = (
+                _canonical({"action": clean_action, "actor": clean_actor})[:-1]
+                + ',"payload":'
+                + payload_json
+                + ","
+                + _canonical({"seq": seq, "status": clean_status, "ts": ts})[1:]
+            )
             checksum = self._chain_checksum(
                 head["last_hash"], content, self._current_key_id
             )
@@ -478,7 +490,18 @@ class AuditChain:
                 "key_id": self._current_key_id,
                 "entry": entry,
             }
-            line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+            # Canonical record order is checksum, entry, key_id, prev. Reuse
+            # ``content`` for the bulky entry value; json.dumps over ``record``
+            # would re-encode the whole payload a third time for the file write.
+            line = (
+                _canonical({"checksum": record["checksum"]})[:-1]
+                + ',"entry":'
+                + content
+                + ","
+                + _canonical(
+                    {"key_id": record["key_id"], "prev": record["prev"]}
+                )[1:]
+            )
 
             # Append-only: the audit file is never opened in "w"/"r+" mode and
             # this class exposes no delete/update API.
