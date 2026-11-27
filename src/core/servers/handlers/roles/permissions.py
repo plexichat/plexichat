@@ -213,22 +213,35 @@ class RolePermissionMixin(RoleHandlerProtocol):
                 if role_ids:
                     if not all(isinstance(rid, int) for rid in role_ids):
                         raise ValueError("All role IDs must be integers")
-                    # One set-based lookup instead of one query per role.
-                    role_ph = ",".join("?" for _ in role_ids)
-                    override_rows = self.db.fetch_all(
-                        "SELECT * FROM srv_channel_overrides "
-                        f"WHERE channel_id = ? AND target_type = 'role' "
-                        f"AND target_id IN ({role_ph})",
-                        (channel_id, *role_ids),
-                    )
-                    # Lowest-position role first so a higher role's deny
-                    # beats a lower role's allow (apply_channel_overrides
-                    # applies them in the order given).
+                    # A member can hold an attacker-growable number of roles
+                    # (roles are created and assigned in bulk). Binding one
+                    # placeholder per role on this per-request permission path
+                    # crossed SQLite's variable ceiling and gave the planner a
+                    # giant IN list. Chunk the ids so every statement stays at
+                    # or below the shared bind budget; this query binds
+                    # channel_id plus the role chunk, hence _MEMBER_CHANNEL_CHUNK.
+                    # De-duplicate (preserving order) so an id repeated across
+                    # chunks cannot duplicate an override row in the result.
                     role_positions = {
                         int(r["id"]): int(r.get("position") or 0) for r in role_rows
                     }
-                    role_overrides = sorted(
-                        (dict(row) for row in override_rows),
+                    unique_role_ids = list(dict.fromkeys(role_ids))
+                    for role_chunk in _iter_chunks(
+                        unique_role_ids, _MEMBER_CHANNEL_CHUNK
+                    ):
+                        role_ph = ",".join("?" for _ in role_chunk)
+                        override_rows = self.db.fetch_all(
+                            "SELECT * FROM srv_channel_overrides "
+                            f"WHERE channel_id = ? AND target_type = 'role' "
+                            f"AND target_id IN ({role_ph})",
+                            (channel_id, *role_chunk),
+                        )
+                        role_overrides.extend(dict(row) for row in override_rows)
+                    # Lowest-position role first so a higher role's deny
+                    # beats a lower role's allow (apply_channel_overrides
+                    # applies them in the order given). Sorting after every
+                    # chunk is accumulated preserves the single-query order.
+                    role_overrides.sort(
                         key=lambda o: role_positions.get(
                             int(o.get("target_id") or 0), 0
                         ),
