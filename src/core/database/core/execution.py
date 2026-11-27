@@ -379,6 +379,16 @@ _AUTH_STATE_TABLES = (
     # evict this instance's per-instance query cache, so a cached live row
     # kept the deleted conversation authorizing artifact/message/reaction
     # access for the cache TTL. Re-read the authoritative row every call.
+    # Media files carry a soft-delete / malware-scan access gate: the
+    # attachment-serving path (media_serving._load_servable_metadata) and
+    # MediaManager.get_file/get_file_by_filename resolve a row through
+    # cacheable fetch_one reads filtered on ``deleted = 0`` and carrying
+    # ``scan_status``. A sibling worker soft-deleting a file (deleted = 1)
+    # or quarantining it (scan_status = 'infected') cannot evict this
+    # instance's per-instance query cache, so a deleted/unscanned file
+    # kept being served for the cache TTL. Re-read the authoritative row
+    # on every serving/access gate.
+    "media_files",
     "msg_conversations",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
