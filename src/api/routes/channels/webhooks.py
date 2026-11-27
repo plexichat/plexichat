@@ -1,4 +1,5 @@
-from typing import List, Optional
+from html import escape as html_escape
+from typing import Any, List, Optional
 
 from fastapi import HTTPException, Depends, Query
 from starlette.concurrency import run_in_threadpool
@@ -7,6 +8,8 @@ import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.servers import WebhookResponse
 from src.api.schemas.common import ErrorResponse, SnowflakeID
+from src.core.security.errors import TextRejected
+from src.core.security.policies import RejectUICharacters
 
 import utils.logger as logger
 
@@ -22,9 +25,32 @@ from .helpers import (
 from ..exception_mapping import raise_mapped
 
 
+# Stored rows can predate the write-time UIText policy or arrive from an
+# import/tool path that bypassed the request schema. The listing boundary
+# therefore re-checks the name it reflects, using the same policy the request
+# models and channel text fields use.
+_WEBHOOK_NAME_POLICY = RejectUICharacters()
+
+
+def _safe_webhook_name(name: Any) -> str:
+    """Return a stored webhook name that is safe to echo into a client UI.
+
+    Names that pass the shared UI-text policy are unchanged. A rejected value
+    is HTML-escaped instead of being reflected verbatim, so markup from a
+    legacy/imported row cannot become stored XSS in an admin view or steer an
+    outbound payload that embeds the name.
+    """
+    text = "" if name is None else str(name)
+    try:
+        return _WEBHOOK_NAME_POLICY.check(text, "webhook name")
+    except TextRejected:
+        return html_escape(text, quote=True)
+
+
 def _webhook_to_response(w) -> WebhookResponse:
     """Build a webhook response with bounded, scheme-checked fields."""
     name, avatar_url = sanitize_webhook_fields(w.name, w.avatar_url)
+    name = _safe_webhook_name(name)
     return WebhookResponse(
         id=SnowflakeID(w.id),
         channel_id=SnowflakeID(w.channel_id),
