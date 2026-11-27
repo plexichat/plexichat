@@ -140,7 +140,14 @@ async def _convert_upload_impl(
             )
         msg_data = dict(msg_row)
 
-        if current_user.user_id != msg_data["author_id"]:
+        # ``author_id`` is copied verbatim from the authoritative msg_messages
+        # row. A malformed-but-coercible value (7.0 for caller 7, True for
+        # caller 1) compares equal to a non-author's id under a loose ``!=``,
+        # letting a stranger convert somebody else's upload into an artifact.
+        # Require a genuine int author id and fail closed; type() (not
+        # isinstance) also rejects bool, which is an int subclass.
+        author_id = msg_data["author_id"]
+        if type(author_id) is not int or author_id != int(current_user.user_id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": {"code": 403, "message": "Not authorized"}},
