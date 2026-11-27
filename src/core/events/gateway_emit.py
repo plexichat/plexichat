@@ -1159,6 +1159,50 @@ def emit_thread_delete(
 # --------------------------------------------------------------------------
 # PlexiSum workbooks (realtime collaboration)
 # --------------------------------------------------------------------------
+def _workbook_update_recipients_live_authorized(
+    workbook_id: int, user_ids: Optional[List[int]]
+) -> Optional[List[int]]:
+    """Re-authorize the WORKBOOK_UPDATE audience LIVE at the delivery boundary.
+
+    ``SumManager._emit_update`` resolves its viewer audience from the workbook
+    row at mutation time and hands it here as an explicit SNAPSHOT. Unlike
+    ``SUM_OP`` relay, WORKBOOK_UPDATE is a scope-less gateway frame: it carries
+    no server/channel id, so the dispatcher's live gate and RESUME replay have
+    nothing to re-check. A viewer whose grant / server membership was revoked
+    between that snapshot and this send still received the frame, which can
+    carry private comment bodies. Re-check every recipient against the
+    authoritative Sum manager here and fail closed on a denial or a raising
+    lookup. With no Sum authority wired at all the producer's audience is
+    preserved, matching the other live gates' fallback for an unconfigured
+    source.
+    """
+    if not user_ids:
+        return user_ids
+    try:
+        from src.core.suite import sum as sum_domain
+
+        manager = sum_domain.get_manager()
+    except Exception:
+        return user_ids
+    if manager is None or not callable(getattr(manager, "get_workbook", None)):
+        return user_ids
+    allowed: List[int] = []
+    for uid in user_ids:
+        # Only genuine ints from the authoritative snapshot are principals.
+        if type(uid) is not int:
+            continue
+        try:
+            manager.get_workbook(uid, int(workbook_id))
+        except Exception:
+            logger.debug(
+                f"Withholding WORKBOOK_UPDATE for {uid}: no live access to "
+                f"workbook {workbook_id}"
+            )
+            continue
+        allowed.append(uid)
+    return allowed
+
+
 @_non_raising
 def emit_workbook_update(
     workbook_id: int,
@@ -1181,6 +1225,13 @@ def emit_workbook_update(
     payload["workbook_id"] = str(workbook_id)
     payload["revision"] = int(revision)
     payload["actor_id"] = str(actor_id)
+    # SECURITY: the explicit viewer list is a mutation-time snapshot. Re-check
+    # it LIVE at this delivery boundary: a scope-less WORKBOOK_UPDATE frame has
+    # no server/channel scope for the gateway to re-authorize.
+    if user_ids:
+        user_ids = _workbook_update_recipients_live_authorized(workbook_id, user_ids)
+        if not user_ids:
+            return
     _emit(
         EventType.WORKBOOK_UPDATE,
         # ``data`` carries opaque extras (comment bodies, mention targets);
