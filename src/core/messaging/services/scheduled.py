@@ -143,6 +143,40 @@ class ScheduledMessageService:
         except Exception:
             raise PermissionError("Cannot verify channel access")
 
+    def _assert_author_active(self, author_id: SnowflakeID) -> None:
+        """Deny dispatch when the scheduled author's account is no longer active.
+
+        HTTP writes re-check ``account_locked`` / ``deletion_status`` through
+        ``get_current_user`` on every request, but a scheduled message is
+        delivered later by a worker that bypasses HTTP authentication. An
+        admin suspension/lock (``account_locked = 1``) or a deletion freeze
+        (``deletion_status`` frozen/purged) retires the author's right to act
+        on EVERY worker and is not reflected in server membership or channel
+        permissions. Re-read the author's live state from the authoritative DB
+        at execution time and fail closed on an explicit non-active state or a
+        DB error. A genuinely missing account row leaves the membership and
+        channel gates above as the authority (a deleted user is not a member).
+        """
+        try:
+            row = self._db.fetch_one(
+                "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+                (author_id,),
+            )
+        except Exception:
+            raise PermissionError("Cannot verify scheduled-message author state")
+        if row is None:
+            return
+        if isinstance(row, dict):
+            locked = row.get("account_locked")
+            deletion_status = row.get("deletion_status")
+        else:
+            locked = row[0] if len(row) > 0 else None
+            deletion_status = row[1] if len(row) > 1 else None
+        if bool(locked):
+            raise PermissionError("Scheduled-message author is suspended")
+        if str(deletion_status or "active").lower() not in ("active", "none", ""):
+            raise PermissionError("Scheduled-message author account is not active")
+
     def create_scheduled_message(
         self,
         user_id: SnowflakeID,
@@ -446,6 +480,13 @@ class ScheduledMessageService:
                 self._assert_channel_post_access(
                     scheduled["conversation_id"], scheduled["author_id"]
                 )
+                # SECURITY: the channel gate above re-checks membership, channel
+                # view/send and timeout, but an account-level state transition
+                # is not visible there. A suspended/locked or deletion-frozen
+                # author must not get a queued post delivered after the fact;
+                # re-check the live account state and fail closed through the
+                # handler below.
+                self._assert_author_active(scheduled["author_id"])
 
                 # Build attachment data if present
                 attachments = None
