@@ -39,7 +39,7 @@ def _bundle():
             )
             .add_extension(
                 x509.KeyUsage(
-                    True, False, True, False, False, ca, ca, False, False, False
+                    True, False, True, False, False, ca, ca, False, False
                 ),
                 critical=True,
             )
