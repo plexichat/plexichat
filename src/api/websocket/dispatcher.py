@@ -308,6 +308,48 @@ def _event_replay_scope(event: Event) -> Optional[tuple]:
     return server_id, channel_id
 
 
+def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bool:
+    """Whether a two-way block exists between a LIVE DM recipient and the actor.
+
+    The router (``EventRouter._resolve_dm_participant_ids``) and the private
+    channel emitters (``resolve_channel_event_recipients``) filter two-way
+    blocks when they resolve a DM audience. That audience is a routing hint
+    resolved (and often memoized) BEFORE the send, so a block established after
+    resolution still let a just-blocked party receive the actor's private DM
+    frame on an open socket: ``_live_dispatch_authorized`` re-checks current
+    participation and channel view at the final choke point but had no block
+    arm. Re-check the two-way relation here, mirroring the emit-side gate.
+
+    Only a VERIFIED block withholds the frame. An unwired relationship module,
+    a missing checker, or a raising lookup keeps the surrounding LIVE fallback
+    policy (the producer's audience is trusted) rather than silencing every DM.
+    """
+    if not isinstance(recipient_id, int) or isinstance(recipient_id, bool):
+        return False
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return False
+    if recipient_id == actor_id:
+        return False
+    try:
+        import src.api as api
+
+        relationships = api.get_relationships() if api is not None else None
+    except Exception:
+        return False
+    check = (
+        getattr(relationships, "is_blocked_by_either", None)
+        if relationships is not None
+        else None
+    )
+    if not callable(check):
+        return False
+    try:
+        return bool(check(recipient_id, actor_id))
+    except Exception as e:
+        logger.debug(f"Live dispatch DM block re-check failed for user {recipient_id}: {e}")
+        return False
+
+
 class GatewayDispatcher:
     """Dispatches events to connected WebSocket clients."""
 
@@ -462,6 +504,15 @@ class GatewayDispatcher:
         # after being removed from the channel/conversation. Derive the
         # authoritative scope once and re-check every recipient below.
         live_scope = _event_replay_scope(event)
+        # The actor (message author / typing sender / read-receipt owner) is
+        # consumed by the LIVE DM gate's two-way block re-check. Derive once
+        # for the whole fan-out; a missing/malformed id leaves that arm inert.
+        live_actor_id = None
+        if isinstance(event.data, dict):
+            for _actor_key in ("author_id", "user_id", "actor_id"):
+                live_actor_id = _coerce_envelope_scope_id(event.data.get(_actor_key))
+                if live_actor_id is not None:
+                    break
 
         for connection in connections:
             if not filter_event_by_intents(event, connection.intents):
@@ -471,7 +522,7 @@ class GatewayDispatcher:
                 continue
 
             if not self._live_dispatch_authorized(
-                getattr(connection, "user_id", None), live_scope
+                getattr(connection, "user_id", None), live_scope, live_actor_id
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -632,8 +683,16 @@ class GatewayDispatcher:
         # Same authoritative per-dispatch gate as the fan-out path: a LIVE
         # socket must not receive a private channel/DM event after the viewer
         # lost access, even when this single-target helper is used.
+        live_actor_id = None
+        if isinstance(event.data, dict):
+            for _actor_key in ("author_id", "user_id", "actor_id"):
+                live_actor_id = _coerce_envelope_scope_id(event.data.get(_actor_key))
+                if live_actor_id is not None:
+                    break
         if not self._live_dispatch_authorized(
-            getattr(connection, "user_id", None), _event_replay_scope(event)
+            getattr(connection, "user_id", None),
+            _event_replay_scope(event),
+            live_actor_id,
         ):
             return False
 
@@ -988,7 +1047,7 @@ class GatewayDispatcher:
 
     @staticmethod
     def _live_dispatch_authorized(
-        user_id: Optional[int], scope: Optional[tuple]
+        user_id: Optional[int], scope: Optional[tuple], actor_id: Optional[int] = None
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1113,6 +1172,14 @@ class GatewayDispatcher:
                 return True
 
         # DM / payload-derived scope: accept only on a positive verdict.
+        # A two-way block can be established after the producer resolved its
+        # audience (both the router and the channel-recipient emitter filter
+        # blocks at emit time). Re-check it at this final LIVE choke point so a
+        # just-blocked party cannot keep receiving the actor's private DM frame
+        # on an already-open socket. Only a verified block withholds; an
+        # unwired/raising source keeps the surrounding LIVE fallback policy.
+        if _live_dm_blocked(user_id, actor_id):
+            return False
         # Track whether any authoritative source actually returned a verdict so
         # an entirely unavailable source does not fail every event closed.
         verified = False
