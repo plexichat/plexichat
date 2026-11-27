@@ -13,6 +13,25 @@ from src.utils.encryption import blind_index, generate_snowflake_id
 from ..exceptions import PermissionDeniedError
 from .base import PUSH_TOKEN_BLIND_INDEX_SCOPE, PushManagerBase
 
+
+def _is_genuine_token_owner(owner_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves
+    ownership of a push token.
+
+    ``register_token`` used a loose ``existing["user_id"] != user_id``
+    comparison against the authoritative ``push_tokens.user_id`` column.
+    A malformed-but-coercible value there (a float id such as ``7.0``, or
+    ``True``) compares equal to a *different* caller's genuine integer
+    id, so that caller is treated as the owner and can re-register the
+    token, hijacking another account's push notifications. Require a
+    genuine integer from the row and fail closed otherwise. ``type()``
+    (not ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 # Device credentials reach encryption, blind indexing and storage at
 # registration. Without bounds a caller could submit a multi-megabyte
 # "token"/subscription and force unbounded CPU + memory work (and a huge
@@ -251,7 +270,11 @@ class TokenMixin(PushManagerBase):
             # it. Re-registering a token that already belongs to a *different*
             # user would let account B hijack account A's notifications, so we
             # reject cross-user re-registration outright.
-            if existing["user_id"] != user_id:
+            # SECURITY: a coercible-but-non-int owner id (7.0 / True)
+            # compares equal to a stranger's genuine int id and used to
+            # pass this cross-user re-registration gate. Only a genuine
+            # int from the authoritative row may attest token ownership.
+            if not _is_genuine_token_owner(existing["user_id"], user_id):
                 raise PermissionDeniedError(
                     "This push token is already registered to another account"
                 )
