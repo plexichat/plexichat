@@ -16,6 +16,14 @@ from src.core.security.outbound import resolve_outbound_url
 MAX_AUTOMOD_ACTIONS = 32
 MAX_AUTOMOD_ID_LIST = 256
 
+# Role permission maps arrive from callers holding ``roles.manage`` and are
+# persisted as a JSON blob by the role create/update handlers. Pydantic
+# materialises the dict before those handlers call ``require_permission`` and
+# before ``validate_permission_dict`` runs, so cap the entry count at the
+# schema gate. The known SERVER_PERMISSIONS vocabulary is far smaller than
+# this ceiling; leave headroom for future additions.
+MAX_ROLE_PERMISSION_ENTRIES = 64
+
 
 def _validate_icon_url(url: Optional[str]) -> Optional[str]:
     """SSRF-gate the server icon URL through the shared outbound gate.
@@ -276,7 +284,9 @@ class RoleCreateRequest(BaseModel):
         None, pattern=r"^#[0-9A-Fa-f]{6}$", description="Role color hex"
     )
     permissions: Dict[str, Any] = Field(
-        default_factory=dict, description="Role permissions"
+        default_factory=dict,
+        max_length=MAX_ROLE_PERMISSION_ENTRIES,
+        description="Role permissions",
     )
     hoist: bool = Field(False, description="Display separately in member list")
     mentionable: bool = Field(False, description="Can be mentioned")
@@ -292,7 +302,11 @@ class RoleUpdateRequest(BaseModel):
     color: Optional[str] = Field(
         None, pattern=r"^#[0-9A-Fa-f]{6}$", description="Role color hex"
     )
-    permissions: Optional[Dict[str, Any]] = Field(None, description="Role permissions")
+    permissions: Optional[Dict[str, Any]] = Field(
+        None,
+        max_length=MAX_ROLE_PERMISSION_ENTRIES,
+        description="Role permissions",
+    )
     hoist: Optional[bool] = Field(None, description="Display separately in member list")
     mentionable: Optional[bool] = Field(None, description="Can be mentioned")
     position: Optional[int] = Field(None, ge=0, description="Role position")
