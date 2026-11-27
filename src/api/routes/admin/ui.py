@@ -36,10 +36,19 @@ _NOSNIFF = {"X-Content-Type-Options": "nosniff"}
 _MAX_ADMIN_STATIC_ASSET = 2 * 1024 * 1024
 
 
-def _check_admin_asset_size(path: Path, label: str) -> None:
-    """Fail closed when a bundled asset is larger than the read cap."""
-    if path.stat().st_size > _MAX_ADMIN_STATIC_ASSET:
+def _check_admin_asset_size(path: Path, label: str, st=None):
+    """Fail closed when a bundled asset is larger than the read cap.
+
+    Returns the single stat result so callers can reuse it for the mtime
+    cache signature instead of stat'ing the same on-disk asset again on every
+    request. ``st`` lets a caller that already stat'd the asset for its
+    existence gate hand that result in, avoiding any additional syscall.
+    """
+    if st is None:
+        st = path.stat()
+    if st.st_size > _MAX_ADMIN_STATIC_ASSET:
         raise HTTPException(status_code=500, detail=f"{label} asset too large")
+    return st
 
 
 router = APIRouter()
@@ -113,14 +122,16 @@ async def admin_favicon(request: Request):
     """Serve the Plexichat icon used by the admin panel."""
     check_host_restriction(request)
     icon_path = _admin_static_path("favicon.svg")
-    if not icon_path.exists():
+    try:
+        icon_stat = icon_path.stat()
+    except OSError:
         return HTMLResponse(
             content="<!-- icon not found -->", status_code=404, headers=_NOSNIFF
         )
-    _check_admin_asset_size(icon_path, "favicon")
+    icon_stat = _check_admin_asset_size(icon_path, "favicon", icon_stat)
     # The vendored icon is static at runtime; avoid a disk read on every
     # admin page load. Re-read only when the on-disk mtime changes.
-    signature = (str(icon_path), icon_path.stat().st_mtime_ns)
+    signature = (str(icon_path), icon_stat.st_mtime_ns)
     if _ADMIN_FAVICON_CACHE["signature"] == signature:
         icon_content = _ADMIN_FAVICON_CACHE["content"]
     else:
@@ -151,16 +162,18 @@ async def admin_chart_js(request: Request):
     nonce = generate_csp_nonce()
 
     js_path = _admin_static_path("vendor", "chart.umd.min.js")
-    if not js_path.exists():
+    try:
+        js_stat = js_path.stat()
+    except OSError:
         return HTMLResponse(
             content="/* JS file not found */", status_code=404, headers=_NOSNIFF
         )
 
-    _check_admin_asset_size(js_path, "chart")
+    js_stat = _check_admin_asset_size(js_path, "chart", js_stat)
     # The vendored bundle is static at runtime. Re-reading ~200 KB from
     # disk on every dashboard load is file IO on the request thread; cache
     # the bytes and re-read only when the on-disk bundle mtime changes.
-    signature = (str(js_path), js_path.stat().st_mtime_ns)
+    signature = (str(js_path), js_stat.st_mtime_ns)
     if _ADMIN_CHART_JS_CACHE["signature"] == signature:
         js_content = _ADMIN_CHART_JS_CACHE["content"]
     else:
@@ -188,15 +201,17 @@ async def admin_dashboard_css(request: Request):
 
     css_path = _admin_static_path("dashboard.css")
 
-    if not css_path.exists():
+    try:
+        css_stat = css_path.stat()
+    except OSError:
         return HTMLResponse(
             content="/* CSS file not found */", status_code=404, headers=_NOSNIFF
         )
 
-    _check_admin_asset_size(css_path, "dashboard.css")
+    css_stat = _check_admin_asset_size(css_path, "dashboard.css", css_stat)
     # Re-read only when the stylesheet changes; this route is hit on every
     # dashboard navigation and the file is ~28 KB.
-    signature = css_path.stat().st_mtime_ns
+    signature = css_stat.st_mtime_ns
     if _ADMIN_DASHBOARD_CSS_CACHE["signature"] != signature:
         _ADMIN_DASHBOARD_CSS_CACHE["content"] = css_path.read_text(encoding="utf-8")
         _ADMIN_DASHBOARD_CSS_CACHE["signature"] = signature
@@ -262,11 +277,13 @@ async def admin_dashboard_js(request: Request):
         js_content = _admin_dashboard_js()
     else:
         js_path = _admin_static_path("dashboard.js")
-        if not js_path.exists():
+        try:
+            js_stat = js_path.stat()
+        except OSError:
             return HTMLResponse(
                 content="/* JS file not found */", status_code=404, headers=_NOSNIFF
             )
-        _check_admin_asset_size(js_path, "dashboard.js")
+        js_stat = _check_admin_asset_size(js_path, "dashboard.js", js_stat)
         with open(js_path, "r", encoding="utf-8") as f:
             js_content = f.read()
 
