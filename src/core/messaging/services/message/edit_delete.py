@@ -853,6 +853,15 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         # usually targets one channel, and no request may drive unbounded
         # server lookups.
         view_cache: Dict[int, bool] = {}
+        # The remaining live authorization lookups are functions of the same
+        # (conversation, caller) pair: a bulk delete is scoped to one channel,
+        # so every message asks the identical participation/ownership/moderator
+        # question. Memoize them per conversation for THIS request only (never
+        # shared across requests), mirroring view_cache. Without this a
+        # 100-message batch issues 100 identical participant queries.
+        participant_cache: Dict[int, bool] = {}
+        role_cache: Dict[int, Any] = {}
+        moderator_cache: Dict[int, bool] = {}
 
         success_count = 0
         deleted_ids: List[SnowflakeID] = []
@@ -886,26 +895,38 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                 # Same strict authorship gate as delete_message; a
                 # coercible author row must not grant bulk deletion.
                 can_delete = _is_genuine_author(msg_row["author_id"], user_id)
-                if can_delete and not self._participant_svc.is_participant(
-                    msg_row["conversation_id"], user_id
-                ):
-                    # A removed author keeps no bulk-delete handle either;
-                    # mirror delete_message and report the id as failed.
-                    failed_ids.append(message_id)
-                    continue
+                if can_delete:
+                    if msg_conv not in participant_cache:
+                        participant_cache[msg_conv] = bool(
+                            self._participant_svc.is_participant(
+                                msg_row["conversation_id"], user_id
+                            )
+                        )
+                    if not participant_cache[msg_conv]:
+                        # A removed author keeps no bulk-delete handle either;
+                        # mirror delete_message and report the id as failed.
+                        failed_ids.append(message_id)
+                        continue
                 if not can_delete:
-                    participant = self._participant_svc.get_participant(
-                        msg_row["conversation_id"], user_id
-                    )
+                    if msg_conv not in role_cache:
+                        role_cache[msg_conv] = self._participant_svc.get_participant(
+                            msg_row["conversation_id"], user_id
+                        )
+                    participant = role_cache[msg_conv]
                     if participant and participant.role in [
                         ParticipantRole.OWNER,
                         ParticipantRole.ADMIN,
                     ]:
                         can_delete = True
-                if not can_delete and _is_server_message_moderator(
-                    user_id, msg_row["conversation_id"]
-                ):
-                    can_delete = True
+                if not can_delete:
+                    if msg_conv not in moderator_cache:
+                        moderator_cache[msg_conv] = bool(
+                            _is_server_message_moderator(
+                                user_id, msg_row["conversation_id"]
+                            )
+                        )
+                    if moderator_cache[msg_conv]:
+                        can_delete = True
 
                 if not can_delete:
                     failed_ids.append(message_id)
