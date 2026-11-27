@@ -33,7 +33,11 @@ async def get_db_pool_health(request: Request):
     Provides information on active, idle, and total connections.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "maintenance")
+    # Pool-health returns raw pool stats that embed internal DB locators
+    # (PostgreSQL host/port/dbname, SQLite path) and connection metadata.
+    # The generic maintenance scope is not sufficient authority for that
+    # data; require the dedicated, delegable database read scope.
+    require_admin_permission(request, "admin.database.read")
     db = api.get_db()
     if not db:
         raise HTTPException(

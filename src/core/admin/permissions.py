@@ -109,6 +109,8 @@ PERMISSION_SCOPES = {
     "data_export.process": "Approve, deny, and generate data exports",
     # Admin audit trail
     "admin.audit.read": "View and export the admin audit log",
+    # Database monitoring
+    "admin.database.read": "View database pool health and connection statistics",
     # Database migrations
     "admin.migrations.read": "View migration status, metadata, and execution logs",
     "admin.migrations.execute": "Run, apply, and roll back database migrations",
