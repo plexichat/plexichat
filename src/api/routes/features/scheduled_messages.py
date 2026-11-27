@@ -23,6 +23,56 @@ VALID_SCHEDULE_STATUSES = frozenset(
 )
 
 
+def _filter_scheduled_by_live_view(rows, user_id):
+    """Drop channel-backed rows the caller can no longer view (fail closed).
+
+    The list is authorized by the caller's user token and its query is
+    owner-scoped, but each row carries plaintext ``content`` and attachment
+    metadata for a target conversation. The create-time
+    ``_assert_channel_post_access`` check is a snapshot: a user can lose
+    ``channels.view`` on the backing server channel after scheduling (kick,
+    role revoke, channel override). This read-time serialization must
+    re-authorize every channel-backed row LIVE and fail closed when no
+    permission authority is available. Genuine DM/group rows have no backing
+    channel and stay author-scoped at creation.
+    """
+    if not rows:
+        return []
+    servers = api.get_servers()
+    lookup = getattr(servers, "get_channel_by_conversation", None)
+    has_permission = getattr(servers, "has_permission", None)
+    if not (callable(lookup) and callable(has_permission)):
+        # Without both resolvers no channel-backed row can be proven viewable.
+        return []
+    allowed = []
+    for row in rows:
+        conv_id = row.get("conversation_id") if isinstance(row, dict) else None
+        if conv_id is None:
+            continue
+        try:
+            info = lookup(int(conv_id))
+        except Exception:
+            continue  # unresolvable backing channel: fail closed
+        if not isinstance(info, dict):
+            # No backing server channel: genuine DM/group conversation.
+            allowed.append(row)
+            continue
+        channel_id = info.get("id")
+        server_id = info.get("server_id")
+        if channel_id is None or server_id is None:
+            allowed.append(row)
+            continue
+        try:
+            granted = bool(
+                has_permission(user_id, server_id, "channels.view", channel_id)
+            )
+        except Exception:
+            granted = False
+        if granted:
+            allowed.append(row)
+    return allowed
+
+
 class ScheduledMessageRequest(BaseModel):
     conversation_id: str = Field(..., description="Target conversation ID")
     content: str = Field(
@@ -102,6 +152,10 @@ async def list_scheduled_messages(
     svc = ScheduledMessageService(db)
     conv_id = parse_id(conversation_id, "conversation ID") if conversation_id else None
     results = svc.list_scheduled_messages(current_user.user_id, conv_id, status, limit)
+    # Read-time, per-item fail-closed view gate: the list query is
+    # author-scoped, but each row must still earn its place in this
+    # cross-conversation response against a LIVE channels.view grant.
+    results = _filter_scheduled_by_live_view(results or [], current_user.user_id)
     # Read-time scrub: ``content`` is free text written without scrubbing, so
     # a credential pasted into an older row must not reach the author through
     # this non-admin list endpoint.
