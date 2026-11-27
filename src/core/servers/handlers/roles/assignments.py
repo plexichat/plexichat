@@ -3,6 +3,8 @@
 import json
 from typing import Any, Dict, List, Optional
 
+import utils.logger as logger
+
 from src.core.base import SnowflakeID
 from src.core.security.hardening import HardeningViolation, parse_id
 
@@ -28,6 +30,37 @@ from .protocol import RoleHandlerProtocol
 
 
 class RoleAssignmentMixin(RoleHandlerProtocol):
+
+    def _audit_role_assign_denial(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        member_user_id: SnowflakeID,
+        reason: str,
+    ) -> None:
+        """Record a refused server-role assignment in the forced DB audit sink.
+
+        A successful assignment writes a ``MEMBER_ROLE_ADD`` row; the 403
+        refusal used to be silent. Emit exactly one failed row with a single
+        fixed reason -- never a permission name, role id/payload, member name
+        or raw client IP -- and never let a failed audit write turn the refusal
+        into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_role.assign",
+                "member",
+                member_user_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit server role-assign denial: {exc}")
+
     def _guard_member_target(
         self,
         user_id: SnowflakeID,
@@ -103,7 +136,13 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
         role_id: SnowflakeID,
     ) -> bool:
         """Assign a role to a member."""
-        self.manager.require_permission(user_id, server_id, "members.manage_roles")
+        try:
+            self.manager.require_permission(user_id, server_id, "members.manage_roles")
+        except Exception:
+            self._audit_role_assign_denial(
+                user_id, server_id, member_user_id, "role_assign_denied"
+            )
+            raise
         role = self.get_role(role_id, user_id)
         if not role or role.server_id != server_id:
             raise RoleNotFoundError("Role not found")
@@ -131,7 +170,13 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
         role_permissions = role.permissions or {}
         validate_permission_dict(role_permissions)
         editor_perms = self.get_permissions(user_id, server_id)
-        check_permissions_grantable(editor_perms, role_permissions)
+        try:
+            check_permissions_grantable(editor_perms, role_permissions)
+        except Exception:
+            self._audit_role_assign_denial(
+                user_id, server_id, member_user_id, "role_assign_denied"
+            )
+            raise
 
         existing = self.db.fetch_one(
             "SELECT 1 FROM srv_member_roles WHERE member_id = ? AND role_id = ?",

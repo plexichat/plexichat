@@ -870,6 +870,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # refusal must reach the queryable DB audit table even when an
         # operator configured file-only auditing.
         "server_role.create",
+        # A refused server-role assignment is a privilege mutation. A caller
+        # without members.manage_roles, or one trying to hand out a permission
+        # it does not itself hold, is refused with a 403 while the success path
+        # writes a MEMBER_ROLE_ADD row. The failed ``server_role.assign`` row
+        # emitted on that refusal must reach the queryable DB audit table even
+        # under file-only auditing, with one fixed reason code and no permission
+        # names, role payload or raw client IP.
+        "server_role.assign",
         # A refused channel-settings update is a managed write refusal. A
         # caller without server-wide channels.manage is denied with a 403, so
         # the failed ``server_channel.update`` row emitted on that denial must
