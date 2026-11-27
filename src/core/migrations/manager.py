@@ -95,6 +95,23 @@ def _migration_status_cache_key(manager: "MigrationManager") -> str:
     return f"migration_status:{scope}:status"
 
 
+# The status cache key is a pure function of the database instance's config,
+# which is fixed for the lifetime of a manager. The @cached key_builder ran on
+# every get_migration_status() call (cache hits included), and the integrity
+# verdict stamp re-derived it again, so a single admin status request parsed
+# the same config and resolved the same sqlite path repeatedly. Memoize the
+# derived string on the manager: the key value is unchanged, so per-database
+# isolation (M8) and the ``migration_status:*`` invalidation prefix still hold.
+def _memoized_status_cache_key(manager: "MigrationManager") -> str:
+    key = getattr(manager, "_status_cache_key", None)
+    if key is None:
+        # A benign race can compute the same key twice; it is a pure function
+        # of immutable config, so no lock is needed for correctness.
+        key = _migration_status_cache_key(manager)
+        manager._status_cache_key = key
+    return key
+
+
 class Migration:
     """Represents a single migration with metadata."""
 
@@ -134,6 +151,9 @@ class MigrationManager:
             db: Database instance from plexichat.src.core.database
         """
         self.db = db
+        # Derived lazily and reused: the DB-scoped status cache key is the
+        # same for every call on this manager (config is immutable per DB).
+        self._status_cache_key: Optional[str] = None
         self.tracker = MigrationTracker(db)
         self.migrations_dir = Path(__file__).parent / "migrations"
 
@@ -555,7 +575,7 @@ class MigrationManager:
             # Always release the lock we took above.
             self.tracker.release_lock()
 
-    @cached(ttl=15, prefix="migration_status", key_builder=_migration_status_cache_key)
+    @cached(ttl=15, prefix="migration_status", key_builder=_memoized_status_cache_key)
     def get_migration_status(self) -> Dict[str, Any]:
         """
         Get current migration status (cached for 15s to reduce admin dashboard DB load).
@@ -607,7 +627,7 @@ class MigrationManager:
             return results
 
         stamp = (
-            _migration_status_cache_key(self),
+            _memoized_status_cache_key(self),
             tuple(
                 (record.get("version"), record.get("status"), record.get("checksum"))
                 for record in records
