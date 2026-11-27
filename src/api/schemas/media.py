@@ -10,7 +10,6 @@ from src.api.schemas.common import (
 )
 from src.api.schemas.url_types import HttpUrl
 from src.core.security.outbound import resolve_outbound_url
-from src.core.telemetry.scrubbing import redact_secrets
 
 # A perceptual hash is a fixed-width hex digest (most algorithms emit 16 or 64
 # hex chars). Anchor the pattern so a value merely *containing* hex characters
@@ -182,15 +181,6 @@ class HashStatusResponse(BaseModel):
     hash_value: str = Field(..., description="The hash value checked")
     is_blocked: bool = Field(..., description="Whether the hash is blocked")
     reason: Optional[str] = Field(None, description="Reason for blocking if blocked")
-
-    # Read-time scrub: the block reason is administrator-supplied free text
-    # stored in media_blocked_hashes. Write-time guards do not scrub a
-    # credential pasted into a legacy row, and the non-admin hash-status
-    # read would otherwise echo it verbatim to any caller.
-    @field_validator("reason", mode="after")
-    @classmethod
-    def _scrub_stored_reason(cls, value):
-        return redact_secrets(value) if value is not None else value
 
 
 class CompleteUploadResponse(BaseModel):

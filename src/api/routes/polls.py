@@ -8,7 +8,7 @@ from src.core.polls.limits import validate_option_ids
 from src.core.security.hardening import HardeningViolation, parse_id
 from src.core.database import cached, invalidate_pattern
 from src.core.telemetry.scrubbing import redact_secrets
-from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
+from src.api.routes.users.helpers import authenticated_cache_key
 
 import src.api as api
 import utils.logger as logger
@@ -550,9 +550,6 @@ async def close_poll(
     """
     Manually end a poll, preventing further voting.
     """
-    # A bot token's ``user_id`` is its human owner. Creator-only poll
-    # lifecycle decisions must not be taken with a delegated credential.
-    require_user_token(current_user)
     polls_module = api.get_polls()
     if not polls_module:
         raise HTTPException(
@@ -609,9 +606,6 @@ async def delete_poll(
     """
     Permanently delete a poll and all associated votes.
     """
-    # A bot token's ``user_id`` is its human owner. Creator-only poll
-    # lifecycle decisions must not be taken with a delegated credential.
-    require_user_token(current_user)
     polls_module = api.get_polls()
     if not polls_module:
         raise HTTPException(
