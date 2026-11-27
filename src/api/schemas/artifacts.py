@@ -13,6 +13,26 @@ from src.core.artifacts.models import ArtifactType, ArtifactStatus
 _MAX_ARTIFACT_PAYLOAD_BYTES = 1024 * 1024
 
 
+class CanonicalArtifactPayload(dict):
+    """A create-request payload that carries its gate's persisted JSON text.
+
+    ``_validate_payload_size`` already derived the exact default-form
+    ``json.dumps`` string the artifact repository writes for this payload.
+    Handing that text to the repository lets the size gate and the row write
+    share one derivation of a payload that can reach 1 MB. A plain ``dict``
+    subclass keeps every existing caller working: equality, iteration and
+    ``json.dumps`` all observe an ordinary dict. The attribute name is
+    artifact-specific so a canonical dict from another subsystem (which may
+    use compact separators) can never be mistaken for this text.
+    """
+
+    __slots__ = ("artifact_persisted_json",)
+
+    def __init__(self, value: Dict[str, Any], persisted_json: str) -> None:
+        super().__init__(value)
+        self.artifact_persisted_json = persisted_json
+
+
 class ArtifactResponse(BaseModel):
     """Response model for a single artifact."""
 
@@ -77,12 +97,13 @@ class _PayloadSizeMixin:
             # a compact ``ensure_ascii=False`` form. Non-ASCII text is escaped to
             # ``\uXXXX`` (up to ~3x larger for astral chars) once stored, so a
             # compact measurement would admit payloads that blow the 1 MB row cap.
-            size = len(json.dumps(value).encode("utf-8"))
+            payload_json = json.dumps(value)
+            size = len(payload_json.encode("utf-8"))
         except (TypeError, ValueError) as exc:
             raise ValueError("payload must be JSON-serializable") from exc
         if size > _MAX_ARTIFACT_PAYLOAD_BYTES:
             raise ValueError("payload exceeds maximum size of 1 MB")
-        return value
+        return CanonicalArtifactPayload(value, payload_json)
 
 
 class ArtifactCreateRequest(_PayloadSizeMixin, BaseModel):

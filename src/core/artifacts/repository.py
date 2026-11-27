@@ -71,6 +71,14 @@ def _json_dumps(value: Any) -> Optional[str]:
         return None
     if isinstance(value, str):
         return value
+    # A create-request payload already carries the exact default-form JSON
+    # derived by the schema's 1 MB size gate. Persist those bytes instead of
+    # serializing the same (up to 1 MB) payload a second time. The attribute
+    # is artifact-specific, so a canonical dict from another subsystem (which
+    # may use compact separators) cannot leak a different representation here.
+    canonical = getattr(value, "artifact_persisted_json", None)
+    if isinstance(canonical, str):
+        return canonical
     return json.dumps(value)
 
 
