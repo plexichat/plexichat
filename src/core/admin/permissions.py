@@ -876,6 +876,13 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # reach the queryable DB audit table even when an operator configured
         # file-only auditing.
         "server_channel.update",
+        # A refused member kick is a managed write refusal. A caller without
+        # server-wide members.kick is denied with a 403, so the failed
+        # ``server_member.kick`` row emitted on that denial must reach the
+        # queryable DB audit table even under file-only auditing.
+        "server_member.kick",
+        # Same for a refused member ban (``members.ban`` at server scope).
+        "server_member.ban",
     }
 )
 

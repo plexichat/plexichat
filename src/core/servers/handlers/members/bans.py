@@ -37,6 +37,34 @@ class MemberBanMixin:
         """Provided by :class:`MemberCrudMixin` on the composed handler."""
         raise NotImplementedError
 
+    def _audit_member_ban_denial(
+        self,
+        user_id: SnowflakeID,
+        member_user_id: SnowflakeID,
+        reason: str,
+    ) -> None:
+        """Record a refused member ban in the forced DB audit sink.
+
+        The success path writes a MEMBER_BAN row; the 403 refusal used to be
+        silent. Only one fixed reason reaches the sink -- never the caller's
+        ban reason, a member name or a raw IP -- and a failed audit write
+        must never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_member.ban",
+                "member",
+                member_user_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit member-ban denial: {exc}")
+
     def ban_member(
         self,
         user_id: SnowflakeID,
@@ -70,7 +98,17 @@ class MemberBanMixin:
             raise CannotModifyOwnerError("Cannot ban the server owner")
 
         # Require ban permission
-        self.manager.require_permission(user_id, server_id, "members.ban")
+        try:
+            self.manager.require_permission(user_id, server_id, "members.ban")
+        except Exception:
+            # A caller without a server-wide members.ban grant is refused
+            # with a 403. The success path writes a MEMBER_BAN row, so the
+            # refusal must leave the same forced-DB trail with one fixed
+            # reason instead of an invisible 403.
+            self._audit_member_ban_denial(
+                user_id, member_user_id, "member_ban_denied"
+            )
+            raise
 
         existing = self.db.fetch_one(
             "SELECT 1 FROM srv_bans WHERE server_id = ? AND user_id = ?",

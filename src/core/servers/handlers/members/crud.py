@@ -419,6 +419,34 @@ class MemberCrudMixin:
         assert result is not None
         return result
 
+    def _audit_member_kick_denial(
+        self,
+        user_id: SnowflakeID,
+        member_user_id: SnowflakeID,
+        reason: str,
+    ) -> None:
+        """Record a refused member kick in the forced DB audit sink.
+
+        The success path writes a MEMBER_KICK row; the 403 refusal used to be
+        silent. Only one fixed reason reaches the sink -- never the caller's
+        kick reason, a member name or a raw IP -- and a failed audit write
+        must never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_member.kick",
+                "member",
+                member_user_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit member-kick denial: {exc}")
+
     def kick_member(
         self,
         user_id: SnowflakeID,
@@ -447,7 +475,17 @@ class MemberCrudMixin:
             raise MemberNotFoundError("Member not found")
 
         # Require kick permission for non-self kicks
-        self.manager.require_permission(user_id, server_id, "members.kick")
+        try:
+            self.manager.require_permission(user_id, server_id, "members.kick")
+        except Exception:
+            # A caller without a server-wide members.kick grant is refused
+            # with a 403. The success path writes a MEMBER_KICK row, so the
+            # refusal must leave the same forced-DB trail with one fixed
+            # reason instead of an invisible 403.
+            self._audit_member_kick_denial(
+                user_id, member_user_id, "member_kick_denied"
+            )
+            raise
 
         user_roles = self.manager._get_member_role_rows(server_id, user_id)
         target_roles = self.manager._get_member_role_rows(server_id, member_user_id)
