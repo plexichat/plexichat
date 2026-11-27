@@ -188,6 +188,13 @@ _AUTH_STATE_TABLES = (
     # the authoritative row on every exchange.
     "app_oauth_codes",
     "app_applications",
+    # Server-approved bots carry authorization state: the ``status`` flag
+    # (approved/removed) gates whether a bot is approved on a server and is
+    # read through cacheable fetch_one calls in BotManagement. A sibling
+    # worker's remove_approved_bot() sets status='removed' but cannot evict
+    # this instance's per-instance query cache, so a cached approved row
+    # kept the bot approved for the cache TTL. Re-read the authoritative row.
+    "app_approved_bots",
     # Webhook credentials carry both the inbound bearer token hash and the
     # Ed25519 signing keypair used to sign/verify deliveries. A peer worker's
     # rotate_signing_key()/regenerate_token() updates those columns but cannot
