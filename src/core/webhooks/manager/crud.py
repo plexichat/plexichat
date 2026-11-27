@@ -439,21 +439,58 @@ class WebhookCRUDMixin(WebhookManagerTrait):
             sets.append("require_signed_deliveries = ?")
             params.append(1 if require_signed_deliveries else 0)
 
-        now = self._get_timestamp()
-        if not sets:
-            self._db.execute(
-                "UPDATE webhook_webhooks SET updated_at = ? WHERE id = ?",
-                (now, webhook_id),
-            )
-        else:
-            sets.append("updated_at = ?")
-            params.append(now)
-            params.append(webhook_id)
-            placeholders = ", ".join(sets)
-            self._db.execute(
-                f"UPDATE webhook_webhooks SET {placeholders} WHERE id = ?",
-                tuple(params),
-            )
+        # SECURITY: the ``webhooks.manage`` verdict above was computed BEFORE
+        # any transaction/lock. Role/permission changes (``update_role``) take
+        # advisory namespaces 142/143, which are NOT shared with the webhook
+        # quota namespace 130, so a revocation can land in the check->write
+        # gap and still let a de-authorized actor rewrite a webhook's delivery
+        # config. Hold the same per-server advisory lock used by
+        # create_webhook across an authoritative re-check and the write, and
+        # fail closed on a revoked grant.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (130, int(row["server_id"]) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            if not self._check_manage_webhooks_permission(
+                user_id, row["server_id"], row["channel_id"]
+            ):
+                self._audit_webhook_denial(
+                    user_id, "webhook.update", webhook_id, "not_allowed"
+                )
+                raise PermissionDeniedError(
+                    "Missing permission to manage webhooks", "webhooks.manage"
+                )
+
+            now = self._get_timestamp()
+            if not sets:
+                self._db.execute(
+                    "UPDATE webhook_webhooks SET updated_at = ? WHERE id = ?",
+                    (now, webhook_id),
+                )
+            else:
+                sets.append("updated_at = ?")
+                params.append(now)
+                params.append(webhook_id)
+                placeholders = ", ".join(sets)
+                self._db.execute(
+                    f"UPDATE webhook_webhooks SET {placeholders} WHERE id = ?",
+                    tuple(params),
+                )
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
 
         result = self.get_webhook(webhook_id)
         assert result is not None
