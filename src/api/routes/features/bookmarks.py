@@ -11,6 +11,7 @@ from src.core.events.snowflakes import stringify_snowflake_ids
 from src.core.messaging.services.bookmarks import BookmarkService
 from src.core.security.hardening import reject_control_characters, require_http_url
 from src.core.database import cached, invalidate_pattern
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.routes.users.helpers import (
     authenticated_cache_key,
     require_user_token,
@@ -318,4 +319,16 @@ async def list_bookmarks(
             status_code=404,
             detail={"error": {"code": 404, "message": "Conversation not found"}},
         )
-    return {"bookmarks": results}
+    # Read-time defense: a label is free text written before redaction was
+    # enforced, and write-time UI validation never scrubs credentials. Scrub
+    # every label on the way out so a pasted secret never reaches the reader.
+    return {
+        "bookmarks": [
+            (
+                {**bookmark, "label": redact_secrets(bookmark.get("label"))}
+                if isinstance(bookmark, dict)
+                else bookmark
+            )
+            for bookmark in results
+        ]
+    }
