@@ -64,21 +64,21 @@ def _automod_rule_to_response(rule) -> AutomodRuleResponse:
     return AutomodRuleResponse(
         id=SnowflakeID(rule.id),
         server_id=SnowflakeID(rule.server_id),
-        name=rule.name,
+        name=redact_secrets(rule.name),
         rule_type=rule.rule_type.value
         if hasattr(rule.rule_type, "value")
         else str(rule.rule_type),
         enabled=bool(rule.enabled),
-        config=rule.config,
+        config=redact_secrets(rule.config),
         actions=[
             AutomodRuleAction(
                 action_type=a.action_type.value
                 if hasattr(a.action_type, "value")
                 else str(a.action_type),
                 duration_seconds=a.duration_seconds,
-                reason=a.reason,
+                reason=redact_secrets(a.reason),
                 notify_user=a.notify_user,
-                metadata=a.metadata or {},
+                metadata=redact_secrets(a.metadata or {}),
             )
             for a in (rule.actions or [])
         ],
