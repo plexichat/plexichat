@@ -326,6 +326,21 @@ class SignatureMixin(WebhookManagerTrait):
         # still accept a retired-key signature afterwards. Under the shared
         # lock a delivery observes either the old key in full or the new one.
         with _signature_lock_for(webhook_id):
+            # SECURITY: the ``webhooks.manage`` verdict from the early gate
+            # was computed BEFORE this per-webhook signature lock. Role
+            # permission changes (``update_role``) invalidate every
+            # permission cache tier on advisory namespaces 142/143, which
+            # are disjoint from this lock, so the actor can lose the grant
+            # in the check->lock gap and still rotate the signing key.
+            # Re-derive the verdict from authoritative permission state
+            # under the held lock, at the same server scope as the early
+            # gate, and fail closed.
+            if user_id is not None and not self._check_manage_webhooks_permission(
+                user_id, row["server_id"], row["channel_id"]
+            ):
+                raise PermissionDeniedError(
+                    "Missing permission to manage webhooks", "webhooks.manage"
+                )
             self._db.execute(
                 """UPDATE webhook_webhooks
                    SET signing_key_public = ?, signing_key_private_encrypted = ?,
