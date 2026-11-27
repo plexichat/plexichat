@@ -9,10 +9,11 @@ from typing import Any, Dict
 import utils.config as config
 import utils.logger as logger
 import src.api as api
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
 from src.api.routes.users.helpers import require_user_token
+from src.api.routes.admin._audit import log_admin_mutation
 from src.api.schemas.artifacts import ArtifactResponse, ConvertUploadRequest
 from src.api.schemas.common import ErrorResponse
 from src.core.artifacts.models import ArtifactType
@@ -67,6 +68,7 @@ def _bounded_max_artifact_size_mb(raw: Any) -> int:
 async def _convert_upload_impl(
     body: ConvertUploadRequest,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ) -> ArtifactResponse:
     """Convert an existing attachment into an artifact."""
     # A bot token's user_id is its human owner. Without this gate a narrow
@@ -271,6 +273,25 @@ async def _convert_upload_impl(
             title=body.title,
             server_id=server_id,
             channel_id=channel_id,
+        )
+
+        # Conversion writes a persistent artifact. Leave a queryable
+        # audit row so the server-authenticated actor and the created
+        # artifact stay recoverable during investigation; a refused
+        # conversion never reaches this point. The actor comes from
+        # the verified token, never from a caller-supplied value.
+        log_admin_mutation(
+            request,
+            int(current_user.user_id),
+            "artifact.convert_upload",
+            "artifact",
+            artifact.id,
+            details={
+                "attachment_id": attachment_id,
+                "conversation_id": conversation_id,
+                "server_id": server_id,
+                "channel_id": channel_id,
+            },
         )
 
         author = {
