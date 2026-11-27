@@ -101,7 +101,14 @@ def _bulk_channel_read_user_ids(db, user_ids, server_id, channel_id):
         )
         if not server_row:
             return allowed
-        owner_id = int(server_row["owner_id"])
+        # SECURITY: only a genuine int owner id from the authoritative
+        # srv_servers row may vouch for ownership. Coercing a
+        # malformed-but-coercible value (7.0 / True / "7" / 5.9) with
+        # int() grants the full owner permission set to a stranger whose
+        # id equals the coerced value. Mirror the strict canonical gate
+        # in PermissionOpsMixin and fail closed (type() rejects bool).
+        raw_owner_id = server_row["owner_id"]
+        owner_id = raw_owner_id if type(raw_owner_id) is int else None
     except Exception:
         return allowed
 
