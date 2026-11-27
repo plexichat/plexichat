@@ -1,3 +1,5 @@
+from typing import Any
+
 from ..exceptions import (
     UserNotFoundError,
     InvalidCredentialsError,
@@ -36,6 +38,43 @@ def _validated_reset_client_url(reset_cfg: dict) -> str:
     except HardeningViolation as exc:
         raise ValueError("Invalid password reset client URL") from exc
 
+
+def _require_reset_token_issuer_active(db: Any, user_id: Any) -> bool:
+    """Return True only when the password-reset token's issuer is a LIVE account.
+
+    A ``reset_password`` link is a bearer credential: whoever holds it can
+    rewrite the issuer's password. The token's hash, type, expiry and
+    single-use flag are not an authorization decision on their own. Re-read the
+    issuer's LIVE account state from the authoritative DB at resolve time and
+    fail closed on a lookup fault, a missing row, a locked account or any
+    non-active deletion status, mirroring the email-verification, invite,
+    webhook, OAuth-code, share-link and interaction-token issuer gates.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (uid,),
+        )
+    except Exception as exc:
+        logger.warning(f"Password-reset issuer state lookup failed for {uid}: {exc}")
+        return False
+    if not owner:
+        return False
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        return False
+    if str(status or "active").lower() not in ("active", "none", ""):
+        return False
+    return True
 
 class PasswordMixin(AuthManagerProtocol):
     def _invalidate_trusted_devices(self, user_id: int) -> None:
@@ -338,6 +377,16 @@ class PasswordMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Invalid token")
         if not verify_token_hash(parsed["secret"], rec["token_hash"]):
+            raise TokenInvalidError("Invalid token")
+        # The token's own gates above are not an authorization decision on
+        # their own: re-check the issuer's LIVE account state at resolve time
+        # and fail closed on a locked / frozen / missing issuer or a state
+        # lookup fault. The admin status-toggle writes ``account_locked = 1``
+        # and the deletion-freeze writes ``deletion_status = 'frozen'`` straight
+        # into ``auth_users``; only the admin lock path retires reset tokens, so
+        # a link minted while the issuer was active keeps rewriting the password
+        # on a frozen / disabled account on every worker.
+        if not _require_reset_token_issuer_active(self._db, rec["user_id"]):
             raise TokenInvalidError("Invalid token")
         pwd_val = validate_pwd(new_password)
         if not pwd_val.valid:
