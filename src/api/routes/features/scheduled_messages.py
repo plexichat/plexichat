@@ -12,6 +12,7 @@ from src.api.routes.users.helpers import require_user_token
 # Non-admin list reads echo stored scheduled-message content verbatim; scrub
 # pasted credentials on read so a legacy row cannot leak back to the author.
 from src.core.telemetry.scrubbing import redact_secrets
+from src.core.database.cache.request_local import coalesced_cache_get
 from .common import parse_id, call_or_raise, resolve_participant_service
 
 router = APIRouter()
@@ -21,6 +22,15 @@ MAX_SCHEDULED_AT_MS = 4102444800000  # 2100-01-01 in milliseconds
 VALID_SCHEDULE_STATUSES = frozenset(
     {"pending", "scheduled", "sent", "cancelled", "failed"}
 )
+
+#: Request-local key prefixes for the read-time live-view gate. The backing
+#: channel lookup is keyed by the normalized conversation id; the verdict key
+#: carries the full check identity (viewer, server, channel, permission), so
+#: rows from one channel share one verdict while different viewers or channels
+#: never do. Both memos live only in the ASGI request cache and are bounded by
+#: the page size, so a revocation is still observed on the next request.
+_SCHED_CONV_CHANNEL_KEY = "sched-live-conv-channel:"
+_SCHED_LIVE_VIEW_KEY = "sched-live-channel-view:"
 
 
 def _filter_scheduled_by_live_view(rows, user_id):
@@ -50,7 +60,17 @@ def _filter_scheduled_by_live_view(rows, user_id):
         if conv_id is None:
             continue
         try:
-            info = lookup(int(conv_id))
+            cid = int(conv_id)
+        except Exception:
+            continue
+        # The backing-channel lookup has one answer per conversation for the
+        # whole request. Coalesce it in the request-local store; a failed
+        # lookup is not memoized, so the row still fails closed.
+        try:
+            info = coalesced_cache_get(
+                f"{_SCHED_CONV_CHANNEL_KEY}{cid}",
+                loader=lambda: lookup(cid),
+            )
         except Exception:
             continue  # unresolvable backing channel: fail closed
         if not isinstance(info, dict):
@@ -62,9 +82,19 @@ def _filter_scheduled_by_live_view(rows, user_id):
         if channel_id is None or server_id is None:
             allowed.append(row)
             continue
+        # Viewer, server, channel and permission are fixed for every row from
+        # the same channel and cannot change mid-request. Coalesce identical
+        # checks so a page of N rows from one channel pays one live verdict;
+        # the key carries the full check identity, so no row can borrow
+        # another viewer's/channel's answer.
         try:
             granted = bool(
-                has_permission(user_id, server_id, "channels.view", channel_id)
+                coalesced_cache_get(
+                    f"{_SCHED_LIVE_VIEW_KEY}{user_id}:{server_id}:{channel_id}",
+                    loader=lambda: bool(
+                        has_permission(user_id, server_id, "channels.view", channel_id)
+                    ),
+                )
             )
         except Exception:
             granted = False
