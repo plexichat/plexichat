@@ -32,8 +32,14 @@ def _resolve_robots_txt() -> Path | None:
     static tree.
     """
     static_dir = Path(__file__).resolve().parent.parent.parent.parent / "static"
+    # ``safe_join`` already realpaths both the base and the candidate; reuse
+    # those canonical results instead of resolving the same robots.txt path a
+    # second time for the confinement check. Each ``Path.resolve()`` walks the
+    # path with ``os.lstat``, so the old pattern paid two metadata syscalls on
+    # this asset on every /robots.txt request.
+    resolved_static_dir = static_dir.resolve()
     try:
-        candidate = Path(safe_join(str(static_dir), "robots.txt"))
+        candidate = Path(safe_join(str(resolved_static_dir), "robots.txt"))
     except ValueError:
         return None
     # Allowlisted basename plus resolved-path confinement: the file served is
@@ -41,7 +47,7 @@ def _resolve_robots_txt() -> Path | None:
     # same prefix. nosniff on the response prevents content-type confusion.
     if candidate.name != "robots.txt" or not candidate.is_file():
         return None
-    if not candidate.resolve().is_relative_to(static_dir.resolve()):
+    if not candidate.is_relative_to(resolved_static_dir):
         return None
     return candidate
 
