@@ -41,6 +41,20 @@ def _scheduled_row_to_dict(row) -> Dict[str, Any]:
     return dict(zip(_SCHEDULED_COLUMNS, row))
 
 
+def _row_author_matches(author_id: Any, user_id: Any) -> bool:
+    """Whether a ``msg_scheduled`` row proves the actor wrote it.
+
+    ``author_id`` is projected straight from the authoritative
+    ``msg_scheduled.author_id`` column. A loose ``==``/``!=`` let a
+    malformed-but-coercible value (``100.0`` for actor 100, ``True`` for
+    actor 1) attest to a stranger's identity, letting them read or cancel
+    another user's scheduled message. Only a genuine integer id from the
+    row may attest to ownership; ``type()`` (not ``isinstance``) also
+    rejects ``bool``. Fail closed on every other shape.
+    """
+    return type(author_id) is int and author_id == user_id
+
+
 class ScheduledMessageService:
     """Service for managing scheduled messages."""
 
@@ -288,8 +302,8 @@ class ScheduledMessageService:
         if not row:
             return None
         data = _scheduled_row_to_dict(row)
-        # Verify ownership
-        if data["author_id"] != user_id:
+        # Verify ownership: only a genuine integer row author id proves it.
+        if not _row_author_matches(data["author_id"], user_id):
             return None
         if data.get("attachments") and isinstance(data["attachments"], str):
             try:
@@ -353,7 +367,7 @@ class ScheduledMessageService:
         # adapters (see docs/admin-hardening.md).
         author_id = row["author_id"] if isinstance(row, dict) else row[0]
         status = row["status"] if isinstance(row, dict) else row[1]
-        if author_id != user_id:
+        if not _row_author_matches(author_id, user_id):
             raise PermissionError("Not the author of this scheduled message")
         if status != "pending":
             raise ValueError("Can only cancel pending scheduled messages")
