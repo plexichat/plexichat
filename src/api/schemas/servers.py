@@ -22,6 +22,11 @@ MAX_AUTOMOD_ID_LIST = 256
 # the entry count at the schema gate.
 MAX_AUTOMOD_CONFIG_ENTRIES = 64
 
+# Action metadata maps are persisted with each rule action and replayed on
+# worker start. Pydantic materialises them before the route's permission
+# gate; cap the entry count at the schema boundary.
+MAX_ACTION_METADATA_ENTRIES = 64
+
 # Role permission maps arrive from callers holding ``roles.manage`` and are
 # persisted as a JSON blob by the role create/update handlers. Pydantic
 # materialises the dict before those handlers call ``require_permission`` and
@@ -428,7 +433,9 @@ class AutomodRuleAction(BaseModel):
     reason: Optional[str] = Field(None, max_length=512, description="Reason for action")
     notify_user: bool = Field(True, description="Whether to notify the user")
     metadata: Dict[str, Any] = Field(
-        default_factory=dict, description="Additional metadata"
+        default_factory=dict,
+        max_length=MAX_ACTION_METADATA_ENTRIES,
+        description="Additional metadata",
     )
 
 

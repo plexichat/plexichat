@@ -22,6 +22,11 @@ MAX_EXEMPT_IDS = 256
 #: the dict before require_admin_permission runs; cap entries at the gate.
 MAX_RULE_CONFIG_ENTRIES = 64
 
+#: Each rule action's free-form ``metadata`` map is persisted inside the
+#: rule row as JSON and replayed on worker start. Pydantic materialises it
+#: before require_admin_permission runs; cap entries at the schema gate.
+MAX_ACTION_METADATA_ENTRIES = 64
+
 #: AutoMod AI backend URLs are persisted into the global config and later used
 #: as outbound HTTP targets by the adapters (they POST every moderated message
 #: to them, together with the configured API key). The admin config route is
@@ -116,7 +121,9 @@ class AutomodRuleAction(BaseModel):
     duration_seconds: Optional[int] = None
     reason: Optional[str] = None
     notify_user: bool = True
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(
+        default_factory=dict, max_length=MAX_ACTION_METADATA_ENTRIES
+    )
 
 
 class AutomodRuleResponse(BaseModel):
