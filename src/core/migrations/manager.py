@@ -306,21 +306,6 @@ class MigrationManager:
             ValueError: If migration not found or validation fails
             Exception: If migration execution fails
         """
-        pending = self.get_pending_migrations()
-        migration = None
-
-        for m in pending:
-            if m.version == version:
-                migration = m
-                break
-
-        if migration is None:
-            raise ValueError(f"Migration {version} not found in pending migrations")
-
-        # Validate dependencies
-        applied = self.tracker.get_applied_migrations()
-        self.validate_dependencies(migration, applied)
-
         # Serialize single-migration runs with batch runs (same lock path).
         # Without this, an admin API apply_migration races apply_all_pending.
         if not dry_run:
@@ -330,6 +315,27 @@ class MigrationManager:
                 )
 
         try:
+            # Resolve the pending snapshot while holding the lock. Reading it
+            # before the lock allowed a caller that waited for the lock to
+            # execute a migration another worker had already applied
+            # (double-apply), or to validate dependencies against stale state
+            # (out-of-order). A version that became applied while we waited is
+            # no longer pending here and is refused.
+            applied = self.tracker.get_applied_migrations()
+            pending = self.get_pending_migrations(applied)
+            migration = None
+
+            for m in pending:
+                if m.version == version:
+                    migration = m
+                    break
+
+            if migration is None:
+                raise ValueError(f"Migration {version} not found in pending migrations")
+
+            # Validate dependencies against the same locked snapshot.
+            self.validate_dependencies(migration, applied)
+
             # Check if irreversible migration can be run (skip for dry-run).
             # The gate check only PEEKS at the emergency override so read-only
             # callers never burn it; when the gate passes via override the
