@@ -883,6 +883,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "server_member.kick",
         # Same for a refused member ban (``members.ban`` at server scope).
         "server_member.ban",
+        # A refused platform-wide IP block/unblock is a managed write refusal:
+        # a caller without admin.security.ipblock is denied with a 401/403,
+        # while the success path writes a forced ``security.ip.*`` row. The
+        # failed row emitted on the denial must reach the queryable DB audit
+        # table even under file-only auditing, with one fixed reason code and
+        # no submitted IP, admin-supplied reason or raw client IP.
+        "security.ip.block",
+        "security.ip.unblock",
     }
 )
 
