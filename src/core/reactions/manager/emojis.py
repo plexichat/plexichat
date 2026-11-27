@@ -402,6 +402,13 @@ class EmojiOpsMixin(ReactionProtocol):
 
         if name is not None:
             name = self._validate_emoji_name(name)
+            # A config save that resubmits the emoji's current name is a no-op.
+            # The validator has already normalised case/whitespace, so an equal
+            # name cannot change the row: skip both the identical UPDATE and the
+            # catalog eviction, which otherwise made every subsequent read
+            # rehydrate the server list/detail payloads from the database.
+            if name == emoji.name:
+                return emoji
 
             try:
                 self._db.begin_transaction()
