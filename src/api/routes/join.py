@@ -43,6 +43,7 @@ from src.core.security.hardening import (
     HardeningViolation,
     reject_control_characters,
 )
+from src.core.plexijoin.validation import validate_room_payload
 from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
@@ -466,21 +467,29 @@ async def send_join_message(
                 str, _bounded_text(message_type, "message_type", MAX_MESSAGE_TYPE_LEN)
             )
             validate_join_payload(payload)
-            # SECURITY: measure the exact bytes ``_post_signed`` transmits
-            # (``json.dumps(payload).encode("utf-8")``, default ensure_ascii=True).
-            # A compact ``ensure_ascii=False`` measurement undercounts non-ASCII
-            # text, which is escaped to ``\uXXXX`` on the wire; keep ``default=str``
-            # only so near-JSON values stay measurable (it cannot shrink the form).
-            if (
-                len(json.dumps(payload, default=str).encode("utf-8"))
-                > MAX_PAYLOAD_BYTES
-            ):
+            # SECURITY: the byte gate must measure the exact envelope bytes
+            # ``_post_signed`` transmits. A compact ``ensure_ascii=False``
+            # measurement undercounts non-ASCII text, which is escaped to
+            # ``\uXXXX`` on the wire; keep ``default=str`` only so near-JSON
+            # values stay measurable (it cannot shrink the form). Serialize the
+            # envelope once and thread the bytes to the sender: the old path
+            # fully serialized the large payload once for the gate and a second
+            # time for the wire.
+            if "room_id" in payload or "participants" in payload:
+                payload = validate_room_payload(payload)
+            envelope = {"message_type": message_type, "payload": payload}
+            envelope_bytes = json.dumps(envelope, default=str).encode("utf-8")
+            if len(envelope_bytes) > MAX_PAYLOAD_BYTES:
                 raise HardeningViolation("federated payload exceeds size limit")
         except HardeningViolation as exc:
             raise _error(400, str(exc))
 
         manager = _get_manager(request)
-        result = await manager.send_message(join_id, message_type, payload)
+        # Hand the writer the bytes already serialized for the size gate so
+        # one request pays a single full serialization of the payload.
+        result = await manager.send_message(
+            join_id, message_type, payload, body_bytes=envelope_bytes
+        )
         if not result.get("success"):
             error = result.get("error", "")
             if "not found" in error.lower():

@@ -948,6 +948,7 @@ class PlexiJoinManager:
         shared_key: str,
         path: str,
         payload: Dict[str, Any],
+        body_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """POST an HMAC-signed payload to the remote instance.
 
@@ -961,7 +962,15 @@ class PlexiJoinManager:
             remote_url.rstrip("/") + path, hostname, resolved_ip
         )
 
-        body = json.dumps(payload).encode("utf-8")
+        # The route may already hold the exact serialized envelope from its
+        # byte-size gate. Reuse those bytes instead of serializing the large
+        # payload again; direct callers without them keep the same default
+        # json.dumps encoding.
+        body = (
+            body_bytes
+            if body_bytes is not None
+            else json.dumps(payload).encode("utf-8")
+        )
         timestamp = str(int(time.time()))
         nonce = validate_nonce(secrets.token_urlsafe(24))
         headers = {
@@ -1039,12 +1048,15 @@ class PlexiJoinManager:
         connection_id: int,
         message_type: str,
         payload: Dict[str, Any],
+        body_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """Send a federated message over an ACTIVE connection and record traffic."""
         connection_id = bound_id(connection_id, "connection_id")
-        if isinstance(payload, dict) and (
+        if body_bytes is None and isinstance(payload, dict) and (
             "room_id" in payload or "participants" in payload
         ):
+            # The route applied the same bound before serializing the envelope;
+            # only re-derive when it did not hand us the serialized bytes.
             payload = validate_room_payload(payload)
         connection = self.get_connection(connection_id)
         if not connection:
@@ -1061,6 +1073,7 @@ class PlexiJoinManager:
             connection.get("shared_key") or "",
             FEDERATION_MESSAGE_PATH,
             envelope,
+            body_bytes,
         )
         # Feed the traffic counters on success so messages_today /
         # get_traffic_data reflect real federated messaging.

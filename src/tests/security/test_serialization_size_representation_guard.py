@@ -415,16 +415,6 @@ SITE_REGISTRY: dict[tuple[str, str, str], Site] = {
         "693f4c2a-class fix: create-request payload persists via _json_dumps (default form).",
     ),
     (
-        "src/api/routes/join.py",
-        "send_join_message",
-        "json.dumps(payload, default=str)",
-    ): Site(
-        (("default", "str"),),
-        "post_signed_body",
-        "Federated payload is sent by _post_signed's default json.dumps; default=str "
-        "cannot shrink an already-serializable value.",
-    ),
-    (
         "src/core/applications/interactions/handler.py",
         "_validate_interaction_data",
         "json.dumps(data)",
