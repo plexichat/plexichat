@@ -10,6 +10,7 @@ HTML is passed through an allowlist sanitizer before it is embedded in an
 export document, and every other branch escapes its content explicitly.
 """
 
+import hashlib
 import html as _html
 import json
 import re
@@ -17,6 +18,8 @@ import zipfile
 from html.parser import HTMLParser
 from io import BytesIO
 from typing import Any, Dict, List, Optional
+
+from src.core.database.cache.request_local import coalesced_cache_get
 
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -31,6 +34,31 @@ def _json_loads(value: Any) -> Any:
         except (TypeError, ValueError):
             return value
     return value
+
+
+def _artifact_field_for_request(prefix: str, values: tuple, loader) -> Any:
+    """Derive one stored artifact field at most once per request.
+
+    A single export request derives the same stored payload field twice: text
+    extraction (for the readable body / bounded summary) and the download
+    renderer both normalize the identical JSON blob. Memoise the derivation by
+    a digest of exactly the values the renderer reads, so one export pays a
+    single parse instead of two. The key never holds the content itself, and a
+    changed field maps to a different key, so no stale value can cross
+    requests.
+    """
+    parts: List[str] = []
+    for value in values:
+        if isinstance(value, str):
+            parts.append(value)
+        elif value is None:
+            parts.append("")
+        else:
+            parts.append(json.dumps(value, sort_keys=True, default=str))
+    key = prefix + hashlib.sha256(
+        "\x00".join(parts).encode("utf-8", "replace")
+    ).hexdigest()
+    return coalesced_cache_get(key, loader=loader)
 
 
 # === HTML sanitization (defense against stored XSS via payload content) ====
@@ -236,7 +264,7 @@ def sanitize_rich_html(value: str) -> str:
 # === Payload shape normalization ===========================================
 
 
-def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
+def _artifact_scribe_html_uncached(payload: Dict[str, Any]) -> str:
     """Return the content HTML of a plexiscribe payload across stored shapes.
 
     The editor historically stored ``payload.document`` as a serialized JSON
@@ -257,7 +285,19 @@ def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _artifact_script_text(payload: Dict[str, Any]) -> str:
+def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_scribe_html_uncached`.
+
+    Text extraction and HTML rendering of one export request share this memo.
+    """
+    return _artifact_field_for_request(
+        "artifact:scribe-html:",
+        (payload.get("document"), payload.get("content_html")),
+        lambda: _artifact_scribe_html_uncached(payload),
+    )
+
+
+def _artifact_script_text_uncached(payload: Dict[str, Any]) -> str:
     """Return the readable source of a plexiscript payload."""
     content = payload.get("content")
     if isinstance(content, str) and content:
@@ -272,7 +312,16 @@ def _artifact_script_text(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _artifact_board_text(payload: Dict[str, Any]) -> str:
+def _artifact_script_text(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_script_text_uncached`."""
+    return _artifact_field_for_request(
+        "artifact:script-text:",
+        (payload.get("content"), payload.get("source")),
+        lambda: _artifact_script_text_uncached(payload),
+    )
+
+
+def _artifact_board_text_uncached(payload: Dict[str, Any]) -> str:
     """Return readable text from a whiteboard payload's ``board`` JSON."""
     board = _json_loads(payload.get("board"))
     if not isinstance(board, dict):
@@ -291,6 +340,15 @@ def _artifact_board_text(payload: Dict[str, Any]) -> str:
         if isinstance(frame, dict) and frame.get("name"):
             parts.append(str(frame["name"]))
     return "\n".join(parts)
+
+
+def _artifact_board_text(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_board_text_uncached`."""
+    return _artifact_field_for_request(
+        "artifact:board-text:",
+        (payload.get("board"),),
+        lambda: _artifact_board_text_uncached(payload),
+    )
 
 
 def _strip_html_markup(value: str) -> str:
