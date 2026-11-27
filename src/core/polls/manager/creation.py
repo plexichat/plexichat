@@ -1,6 +1,6 @@
 """Poll creation and validation."""
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import utils.logger as logger
 from src.core.security.hardening import HardeningViolation, bounded_int
@@ -23,6 +23,22 @@ from ..limits import (
 from ..models import Poll, PollResultsVisibility
 from .base import PollManagerBase, _is_unique_violation
 from .post_gate import require_poll_post_access
+
+
+def _is_genuine_message_author(author_id: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` author id from the authoritative row proves authorship.
+
+    Poll creation used a loose ``msg.author_id != user_id`` comparison against
+    the authoritative message row. A malformed-but-coercible value in that
+    column (a float id such as ``7.0``, or ``True``) compares equal to a
+    non-author's integer id, so a stranger is treated as the message author
+    and may attach a poll to someone else's message. Require a genuine integer
+    from the row and fail closed otherwise. ``type()`` (not ``isinstance``)
+    also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(author_id) is not int:
+        return False
+    return author_id == int(user_id)
 
 
 class CreationMixin(PollManagerBase):
@@ -65,7 +81,7 @@ class CreationMixin(PollManagerBase):
         msg = messaging.get_message(user_id, message_id)
         if not msg:
             raise MessageNotFoundError("Message not found")
-        if msg.author_id != user_id:
+        if not _is_genuine_message_author(msg.author_id, user_id):
             raise PermissionDeniedError("Can only create polls on own messages")
 
         # Creation attaches a poll to a channel message: require the live
