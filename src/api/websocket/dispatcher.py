@@ -823,7 +823,15 @@ class GatewayDispatcher:
         # their per-connection envelope -- their ``s`` sequence differs.
         shared_payload: Optional[Dict[str, Any]] = None
         for connection in connections:
-            if live_scope is not None and not self._live_dispatch_authorized(
+            # Apply the SAME live choke point to every frame, scope-less ones
+            # included. The verified two-way block re-check sits at the top of
+            # ``_live_dispatch_authorized`` and covers any frame carrying an
+            # actor; gating this call on ``live_scope is not None`` skipped it
+            # entirely for a raw frame whose derived scope omits a channel,
+            # so a just-blocked party kept receiving it on an open socket.
+            # With no scope and no verified block the gate returns True, so
+            # benign scope-less frames and the LIVE fallback policy are intact.
+            if not self._live_dispatch_authorized(
                 getattr(connection, "user_id", None), live_scope, live_actor_id
             ):
                 logger.debug(
