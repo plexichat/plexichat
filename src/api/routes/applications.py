@@ -17,6 +17,7 @@ from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.security.hardening import HardeningViolation, parse_id
 from src.api.schemas.policy_types import UIText
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core import applications
 from src.core.database import check_rate_limit
 from src.core.ratelimit.manager.principals import normalise_ip_address
@@ -83,6 +84,15 @@ class ApplicationResponse(BaseModel):
     capabilities: Optional[Dict[str, bool]] = None
     allowed_scopes: List[str] = Field(default_factory=list)
     created_at: int
+
+    # Read-time scrub: name/description/icon text are stored free text rendered
+    # to the owner through application list and detail reads. Write-time guards
+    # only reject UI metacharacters/control characters, so a pasted credential
+    # in a legacy row would be echoed verbatim on every read.
+    @field_validator("name", "description", "icon_emoji", "icon_url", mode="after")
+    @classmethod
+    def _scrub_stored_text(cls, value):
+        return redact_secrets(value) if value is not None else value
 
 
 def _validate_redirect_uris(value):
