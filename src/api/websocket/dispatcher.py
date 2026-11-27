@@ -790,6 +790,26 @@ class GatewayDispatcher:
         if not connections:
             return 0
 
+        # LIVE choke-point re-check. This raw opcode fan-out (VOICE_SPEAKING
+        # and the server-initiated VOICE_SDP_OFFER are the callers) resolves its
+        # audience at emit time, and the speaking hot path memoizes that
+        # audience once per frame. Every DISPATCH path re-checks each
+        # recipient's CURRENT access in ``_live_dispatch_authorized`` before
+        # sending; this path did not, so a member who lost ``channels.view``
+        # (or DM participation / became blocked) between audience resolution
+        # and this send still received the frame on an open socket. Derive the
+        # frame's scope with the same helper used for replay recording and
+        # apply the same final gate. Scope-less raw frames stay unaffected, and
+        # an entirely unavailable authority keeps the surrounding LIVE
+        # fallback policy (the producer's audience is trusted).
+        live_scope = _raw_dispatch_scope(data)
+        live_actor_id = None
+        if isinstance(data, dict):
+            for _actor_key in ("user_id", "from_user_id", "actor_id"):
+                live_actor_id = _coerce_envelope_scope_id(data.get(_actor_key))
+                if live_actor_id is not None:
+                    break
+
         tasks = []
         # One structural freeze for the whole fan-out (see dispatch_event).
         data_key = None
@@ -803,6 +823,14 @@ class GatewayDispatcher:
         # their per-connection envelope -- their ``s`` sequence differs.
         shared_payload: Optional[Dict[str, Any]] = None
         for connection in connections:
+            if live_scope is not None and not self._live_dispatch_authorized(
+                getattr(connection, "user_id", None), live_scope, live_actor_id
+            ):
+                logger.debug(
+                    f"Dropping live raw opcode {int(opcode)} for connection "
+                    f"{connection.connection_id}: no longer authorized for its scope"
+                )
+                continue
             if not getattr(
                 connection, "is_selftest", False
             ) and not connection.check_rate_limit(self._rate_limit_per_minute):
