@@ -733,14 +733,32 @@ def _can_emit_artifact_message(conversation_id, author_id) -> bool:
     if channel_id is None or server_id is None:
         return False
 
-    get_channel = getattr(servers, "get_channel", None)
     timed_out = getattr(servers, "is_timed_out", None)
     has_permission = getattr(servers, "has_permission", None)
-    if not (callable(get_channel) and callable(timed_out) and callable(has_permission)):
+    if not (callable(timed_out) and callable(has_permission)):
         return False
     try:
-        # get_channel enforces membership + channels.view for this exact caller.
-        if get_channel(channel_id, author_id) is None:
+        # Reuse the backing-channel row the reverse lookup already loaded for
+        # the membership + channels.view gate. ``info`` is exactly the
+        # ``{id, server_id}`` projection of that srv_channels row, and
+        # channel_row_visible makes the same live decision without the second
+        # ``SELECT * FROM srv_channels`` that get_channel(channel_id, author)
+        # used to issue purely as a visibility check. A revoked view or a
+        # removed member is still denied. Stub servers modules that predate
+        # the row gate keep the authoritative get_channel path.
+        visible = None
+        row_gate = getattr(servers, "channel_row_visible", None)
+        if callable(row_gate):
+            try:
+                visible = bool(row_gate(info, author_id))
+            except Exception:
+                visible = None
+        if visible is None:
+            get_channel = getattr(servers, "get_channel", None)
+            if not callable(get_channel):
+                return False
+            visible = get_channel(channel_id, author_id) is not None
+        if not visible:
             return False
         if timed_out(author_id, server_id):
             return False
