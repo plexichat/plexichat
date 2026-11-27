@@ -998,6 +998,25 @@ def set_feature_setting(
         )
         return
 
+    # PERF-ZA142: an admin re-save that leaves the stored value unchanged used
+    # to run an unconditional UPDATE, bumping updated_at on every request.
+    # The feature-settings endpoint writes one row per key, so a panel that
+    # re-submits identical config on each load/retry rewrote every row. Read
+    # the stored value first and skip the write when it already matches; a
+    # genuine change still falls through to the UPDATE-first conditional
+    # upsert below, so the concurrent-INSERT race guard is unchanged.
+    existing = db.fetch_one(
+        "SELECT setting_value FROM server_artifact_feature_settings "
+        "WHERE server_id = ? AND feature = ? AND setting_key = ?",
+        (server_id, feature, key),
+    )
+    if existing is not None:
+        current = (
+            existing["setting_value"] if isinstance(existing, dict) else existing[0]
+        )
+        if current == value:
+            return
+
     # Conditional upsert (see set_server_retention_days): avoids the
     # SELECT-then-INSERT race where two concurrent writers both miss the
     # SELECT and one INSERT dies on UNIQUE(server_id, feature, setting_key).
