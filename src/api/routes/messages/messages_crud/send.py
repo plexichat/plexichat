@@ -12,6 +12,7 @@ from typing import Optional
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.messages import (
     MessageCreateRequest,
     MessageResponse,
@@ -119,6 +120,11 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
         Creates a new message in the specified channel.
         Works for both server channels and DM conversations.
         """
+        # A bot token's user_id is its human owner; message sends key
+        # the author, automod and spam checks off that id. Reject
+        # delegated credentials before any backend access, as the
+        # edit/delete handlers already do.
+        require_user_token(current_user)
         servers_mod = api.get_servers()
         messaging = api.get_messaging()
         auth = api.get_auth()
