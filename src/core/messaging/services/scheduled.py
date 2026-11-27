@@ -6,6 +6,7 @@ with proper validation and permission checks.
 """
 
 import time
+import inspect
 import json
 import threading
 from typing import Optional, List, Dict, Any
@@ -143,9 +144,31 @@ class ScheduledMessageService:
         if servers is None:
             raise PermissionError("Cannot verify channel access")
         try:
-            # get_channel enforces membership and channels.view for this
-            # exact caller; a restricted channel resolves to None.
-            if servers.get_channel(channel_id, user_id) is None:
+            # Reuse the srv_channels row resolved above for the visibility
+            # decision. get_channel(channel_id, user_id) used to re-read that
+            # identical row only to enforce membership + channels.view; the
+            # row-accepting gate makes the same decision without a second
+            # point read. Stub servers modules that predate the helper keep
+            # the authoritative get_channel path.
+            visible = None
+            row_gate = getattr(servers, "channel_row_visible", None)
+            if callable(row_gate):
+                try:
+                    takes_row = "channel_row" in inspect.signature(
+                        row_gate
+                    ).parameters
+                except (TypeError, ValueError):
+                    takes_row = False
+                if takes_row:
+                    try:
+                        visible = bool(row_gate(channel_row, user_id))
+                    except Exception:
+                        visible = None
+            if visible is None:
+                # get_channel enforces membership and channels.view for this
+                # exact caller; a restricted channel resolves to None.
+                visible = servers.get_channel(channel_id, user_id) is not None
+            if not visible:
                 raise PermissionError("Cannot post to this channel")
             if servers.is_timed_out(user_id, server_id):
                 raise PermissionError("Timed out in this server")

@@ -306,6 +306,33 @@ class ServerManager(
 
         return _row_to_channel(cached_row, self._encrypt_descriptions)
 
+    def channel_row_visible(self, channel_row: Any, user_id: SnowflakeID) -> bool:
+        """Visibility gate for a srv_channels row the caller already holds.
+
+        Mirrors ``get_channel``'s membership + ``channels.view`` decision
+        without its ``SELECT * FROM srv_channels WHERE id = ?`` point read. A
+        caller that already resolved the authoritative row (scheduled-message
+        dispatch, for example) reuses it here: the same live grant decides
+        access, so a revoked view or a removed member is still denied. Rows
+        are accepted as mappings or as ``(id, server_id, ...)`` tuples.
+        """
+        if not channel_row:
+            return False
+        if isinstance(channel_row, dict):
+            channel_id = channel_row.get("id")
+            server_id = channel_row.get("server_id")
+        else:
+            try:
+                channel_id = channel_row[0]
+                server_id = channel_row[1]
+            except (IndexError, KeyError, TypeError):
+                return False
+        if not channel_id or not server_id:
+            return False
+        if not self._is_member(server_id, user_id):
+            return False
+        return self.has_permission(user_id, server_id, "channels.view", channel_id)
+
     def channel_exists(self, channel_id: SnowflakeID) -> bool:
         """Membership-AGNOSTIC existence probe.
 
