@@ -620,7 +620,35 @@ def get_user_features(user_id: int) -> Optional[UserFeatures]:
             _FEATURES_CACHE_STATS["hits"] += 1
             # Detach the memoized verdict: a caller editing its copy must never
             # change the tier/flags/badges every later request observes.
-            return _copy_user_features(cached[1])
+            result = _copy_user_features(cached[1])
+            if result is not None:
+                # A permanent grant was memoized because expires_at was NULL,
+                # but a peer worker can set/shorten that expiry with
+                # set_user_features() without evicting THIS worker's memo. The
+                # cached timestamp would keep an already-expired premium tier
+                # alive for the whole TTL. Re-read the authoritative expiry
+                # under the cache lock at use time and fail closed on a
+                # vanished/unreadable row.
+                try:
+                    exp_row = db.fetch_one(
+                        "SELECT expires_at FROM user_features WHERE user_id = ?",
+                        (user_id,),
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug(f"features: authoritative expiry recheck failed: {exc}")
+                    exp_row = None
+                if not exp_row:
+                    _features_cache.pop(cache_key, None)
+                    return None
+                if hasattr(exp_row, "get"):
+                    authoritative_expiry = exp_row.get("expires_at")
+                else:
+                    try:
+                        authoritative_expiry = exp_row[0]
+                    except (TypeError, IndexError, KeyError):
+                        authoritative_expiry = None
+                result.expires_at = authoritative_expiry
+            return result
         if cached is not None:
             # Expired entries must never be served; drop them on access.
             _features_cache.pop(cache_key, None)

@@ -103,12 +103,14 @@ def test_overflow_evicts_only_lru_key(isolated_features_cache):
     assert 1 in _users_in_cache()
     assert 9 in _users_in_cache()
 
-    # A full flush would re-query these users; LRU keeps them cached.
-    db.reads = 0
+    # A full flush would recompute these users; LRU keeps them cached. Warm
+    # hits still re-read the authoritative tier-grant expiry, so assert memo
+    # service through the hit counter instead of a raw DB-read count.
+    hits_before = features.get_features_cache_stats()["hits"]
     for _ in range(100):
         features.get_user_features(1)
         features.get_user_features(3)
-    assert db.reads == 0
+    assert features.get_features_cache_stats()["hits"] - hits_before == 200
 
 
 def test_cache_is_db_scoped_and_invalidation_is_per_user(isolated_features_cache):
