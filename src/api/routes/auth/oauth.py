@@ -303,6 +303,7 @@ def _validate_id_token_claims(
     claims: Dict[str, Any],
     provider: str,
     client_id: str,
+    oauth_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Reject algorithm confusion and unbound/malformed ID token claims.
 
@@ -328,7 +329,11 @@ def _validate_id_token_claims(
             detail={"error": {"code": 401, "message": "Invalid id_token header"}},
         )
 
-    oauth_config = config_util.get("oauth", {}) if config_util else {}
+    # A callback passes the per-request snapshot so this gate does not
+    # re-read the same request-invariant config. Direct callers keep the
+    # original fallback read.
+    if oauth_config is None:
+        oauth_config = config_util.get("oauth", {}) if config_util else {}
     provider_config = (
         (oauth_config.get(provider, {}) or {}) if isinstance(oauth_config, dict) else {}
     )
@@ -722,7 +727,14 @@ async def oauth_callback(
             detail={"error": {"code": 400, "message": str(exc)}},
         ) from exc
 
-    if not _redirect_uri_is_allowed(provider, callback_data.redirect_uri):
+    # Read the request-invariant OAuth config once per callback and thread
+    # the snapshot through the allow-list check, PKCE settings, client
+    # credentials and ID-token claim validation below.
+    oauth_config = config_util.get("oauth", {}) if config_util else {}
+    if not isinstance(oauth_config, dict):
+        oauth_config = {}
+
+    if not _redirect_uri_is_allowed(provider, callback_data.redirect_uri, oauth_config):
         logger.warning(
             f"OAuth callback rejected: redirect_uri={callback_data.redirect_uri!r} "
             f"not on the allow-list for provider {provider}"
@@ -792,7 +804,6 @@ async def oauth_callback(
                     "error": {"code": 400, "message": "PKCE code_verifier required"}
                 },
             )
-        oauth_config = config_util.get("oauth", {}) if config_util else {}
         pkce_config = oauth_config.get("pkce", {})
         if not verify_pkce(
             callback_data.code_verifier, state_record.pkce_challenge, config=pkce_config
@@ -805,7 +816,6 @@ async def oauth_callback(
                 detail={"error": {"code": 400, "message": "PKCE verification failed"}},
             )
 
-    oauth_config = config_util.get("oauth", {}) if config_util else {}
     provider_config = oauth_config.get(provider, {})
     client_id = provider_config.get("client_id")
     client_secret = provider_config.get("client_secret")
@@ -935,7 +945,7 @@ async def oauth_callback(
         # audience/issuer and unbounded or expired time claims before login.
         if id_token:
             header, claims = _decode_id_token(id_token)
-            _validate_id_token_claims(header, claims, provider, client_id)
+            _validate_id_token_claims(header, claims, provider, client_id, oauth_config)
 
         user_info_headers = {"Authorization": f"Bearer {access_token}"}
         try:
