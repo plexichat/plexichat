@@ -604,6 +604,45 @@ class WebhookDeliverer:
         return status
 
 
+def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop queued deliveries whose webhook owner is no longer authorized.
+
+    A retry row captures ``webhook_id``, the endpoint and the signed payload at
+    ENQUEUE time. The scheduled delivery job runs later, so that id is stale
+    authority: the webhook may have been deleted and the creator may have been
+    locked/suspended or deleted in the meantime. The synchronous execution
+    path re-reads the owner's live state on every call via
+    :func:`verify_webhook_owner_active`; the async retry path did not, so a
+    queued payload carrying private event data kept being POSTed after the
+    owner lost entitlement. Re-check at execution time and FAIL CLOSED: any
+    missing webhook row, missing/inactive owner, or lookup error suppresses
+    the delivery entirely.
+    """
+    from src.core.webhooks.manager.crud import verify_webhook_owner_active
+
+    allowed: List[Dict[str, Any]] = []
+    for record in records:
+        webhook_id = record.get("webhook_id")
+        try:
+            if webhook_id is None:
+                raise ValueError("queued delivery has no webhook id")
+            row = db.fetch_one(
+                "SELECT creator_id FROM webhook_webhooks WHERE id = ?", (webhook_id,)
+            )
+            if not row:
+                raise ValueError("webhook no longer exists")
+            creator_id = row["creator_id"] if hasattr(row, "get") else row[0]
+            verify_webhook_owner_active(db, creator_id)
+        except Exception as exc:
+            logger.warning(
+                f"Suppressing queued webhook delivery {record.get('id')}: "
+                f"owner re-authorization failed: {exc}"
+            )
+            continue
+        allowed.append(record)
+    return allowed
+
+
 def _deliver_one(deliverer: Any, record: Dict[str, Any]) -> Tuple[str, Any]:
     """Normalize one delivery into ``(kind, value)`` without raising."""
     try:
@@ -668,6 +707,7 @@ def process_due_retries(
     limit: int = 100,
     *,
     max_concurrency: int = 1,
+    require_live_owner: bool = False,
 ) -> Dict[str, int]:
     """Deliver all due retry records and update the queue.
 
@@ -704,6 +744,17 @@ def process_due_retries(
 
     due = retry_queue.get_pending_retries(limit=limit)
     stats = {"processed": 0, "delivered": 0, "failed": 0, "transport_errors": 0}
+    if require_live_owner:
+        # The scheduled worker must prove CURRENT ownership at execution time;
+        # the queued row only carries stale enqueue-time authority. Without a
+        # DB handle nothing can be proven, so drop the whole batch.
+        db = getattr(retry_queue, "_db", None)
+        if db is None:
+            logger.warning(
+                "Webhook delivery skipped: no database for owner re-authorization"
+            )
+            return stats
+        due = filter_authorized_deliveries(db, due)
     if not due:
         return stats
 
@@ -828,6 +879,7 @@ class WebhookDeliveryJob:
             retry_queue,
             WebhookDeliverer(signer=signer),
             max_concurrency=self._concurrency(),
+            require_live_owner=True,
         )
         # Expired-record cleanup piggybacks on the delivery cycle (the
         # queue self-throttles via CLEANUP_INTERVAL_MS) so delivered/
