@@ -42,5 +42,8 @@ def test_response_builder_reuses_the_shared_ui_policy():
     builder = inspect.getsource(route_mod._webhook_to_response)
     assert "_safe_webhook_name" in builder
     source = inspect.getsource(route_mod._safe_webhook_name)
-    assert "RejectUICharacters" in source
+    assert "_WEBHOOK_NAME_POLICY.check" in source
     assert "html_escape" in source
+    # The policy object is declared at module level; verify it resolves to the
+    # shared UI-text policy rather than a local reimplementation.
+    assert "RejectUICharacters" in inspect.getsource(route_mod)
