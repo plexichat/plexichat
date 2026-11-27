@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from typing import Any, Dict
 
 import utils.config as config
@@ -31,6 +32,25 @@ from ...artifacts_helpers import (
 )
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
+
+
+@lru_cache(maxsize=16)
+def _bounded_max_artifact_size_mb(raw: Any) -> int:
+    """Validate the configured artifact size cap once per distinct value.
+
+    ``max_artifact_size_mb`` is request-invariant: it is read from config, and
+    ``bounded_int`` is a pure function of that raw value. Re-validating it on
+    every convert-upload request is repeated work. The cache is keyed on the
+    raw value rather than holding a single frozen constant, so a config reload
+    or an in-place ``config.set`` that changes the value still produces a fresh
+    parse on first use -- identical output, no staleness.
+    """
+    return bounded_int(
+        raw,
+        "max_artifact_size_mb",
+        minimum=1,
+        maximum=10240,
+    )
 
 
 @router.post(
@@ -86,11 +106,8 @@ async def _convert_upload_impl(
         attachment = dict(row)
         attachment["attachment_id"] = attachment_id
 
-        max_size_mb = bounded_int(
-            config.get("artifacts", {}).get("max_artifact_size_mb", 200),
-            "max_artifact_size_mb",
-            minimum=1,
-            maximum=10240,
+        max_size_mb = _bounded_max_artifact_size_mb(
+            config.get("artifacts", {}).get("max_artifact_size_mb", 200)
         )
         max_size_bytes = max_size_mb * 1024 * 1024
         attachment_size = bounded_int(
