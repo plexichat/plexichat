@@ -412,6 +412,57 @@ def _live_private_thread_members(channel_id: Optional[int]) -> Optional[set]:
         return set()
 
 
+#: Gateway frames whose audience is a permission-filtered SNAPSHOT that must be
+#: re-checked LIVE at the delivery boundary. An invite code is a bearer
+#: credential: anyone holding it can join the server. The emitters resolve the
+#: audience from members with invites.create / invites.manage, but the frame is
+#: channel-less and the LIVE gate's guild arm only re-checks current guild
+#: membership. A member who stays in the guild but loses their invite grant
+#: while the frame is queued would otherwise still receive the code on an open
+#: socket. Only a VERIFIED denial withholds the frame; an unwired/raising
+#: authority keeps the surrounding LIVE fallback policy.
+_INVITE_PERMISSION_FRAMES = frozenset({"INVITE_CREATE", "INVITE_DELETE"})
+
+
+def _live_invite_authorized(
+    user_id: Optional[int], server_id: int, channel_id: Optional[int] = None
+) -> bool:
+    """Re-check an invite recipient's LIVE grant at the dispatch boundary.
+
+    Mirrors the emit-side audience gate (``gateway_emit._invite_event_recipients``
+    / ``_invite_delete_recipients``): a member is authorized when they hold
+    ``invites.manage`` or ``invites.create`` (the latter scoped to the invite's
+    channel when one is available). A verified denial (both checks return
+    False) withholds the code. A missing authority or a raising lookup cannot
+    prove a denial, so it defers to the producer's audience rather than
+    silencing every invite frame.
+    """
+    if not isinstance(user_id, int) or isinstance(user_id, bool):
+        return False
+    try:
+        import src.api as api
+
+        servers = api.get_servers() if api is not None else None
+    except Exception:
+        return True
+    has_permission = getattr(servers, "has_permission", None) if servers else None
+    if not callable(has_permission):
+        return True
+    try:
+        if bool(has_permission(user_id, server_id, "invites.manage")):
+            return True
+    except Exception as e:
+        logger.debug(f"Live invite manage re-auth failed for {user_id}: {e}")
+        return True
+    try:
+        if bool(has_permission(user_id, server_id, "invites.create", channel_id)):
+            return True
+    except Exception as e:
+        logger.debug(f"Live invite create re-auth failed for {user_id}: {e}")
+        return True
+    return False
+
+
 class GatewayDispatcher:
     """Dispatches events to connected WebSocket clients."""
 
@@ -597,6 +648,7 @@ class GatewayDispatcher:
                 live_scope,
                 live_actor_id,
                 thread_members=live_thread_members,
+                event=event,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -767,6 +819,7 @@ class GatewayDispatcher:
             getattr(connection, "user_id", None),
             _event_replay_scope(event),
             live_actor_id,
+            event=event,
         ):
             return False
 
@@ -1170,6 +1223,7 @@ class GatewayDispatcher:
         actor_id: Optional[int] = None,
         *,
         thread_members: Any = _THREAD_MEMBERS_UNSET,
+        event: Optional[Event] = None,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1254,12 +1308,32 @@ class GatewayDispatcher:
             if not callable(get_server):
                 return True
             try:
-                return bool(get_server(server_id, user_id))
+                if not bool(get_server(server_id, user_id)):
+                    return False
             except Exception as e:
                 logger.debug(
                     f"Live dispatch server re-auth failed for user {user_id}: {e}"
                 )
                 return True
+            # Invite frames carry a live bearer code. Membership alone is not
+            # enough: the emit-side audience was permission-filtered, so a
+            # member whose invites.create / invites.manage grant was revoked
+            # after that snapshot must not receive the code on an open socket.
+            if event is not None:
+                etype = getattr(event.event_type, "value", event.event_type)
+                if etype in _INVITE_PERMISSION_FRAMES:
+                    invite_channel = None
+                    if isinstance(event.data, dict):
+                        invite = event.data.get("invite")
+                        if isinstance(invite, dict):
+                            invite_channel = _coerce_envelope_scope_id(
+                                invite.get("channel_id")
+                            )
+                    if not _live_invite_authorized(
+                        user_id, server_id, invite_channel
+                    ):
+                        return False
+            return True
         if not isinstance(user_id, int) or isinstance(user_id, bool):
             return True
 
