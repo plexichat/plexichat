@@ -6,6 +6,9 @@ from typing import List, Literal, Optional, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from ..policy_types import UIText
 from ..common import SnowflakeID, SnowflakeIDParam
+# Mirror the server-facing HTTP ceiling: rule actions are persisted as JSON,
+# scanned on every message check and replayed on worker start.
+from ..servers import MAX_AUTOMOD_ACTIONS
 from src.core.security.outbound import OutboundUrlRejected, parse_outbound_url
 
 #: Exempt role/channel lists are persisted in the rule row and consulted on
@@ -133,7 +136,9 @@ class AutomodRuleCreateRequest(BaseModel):
     name: UIText = Field(..., min_length=1, max_length=100)
     rule_type: RuleTypeValue
     config: Dict[str, Any]
-    actions: List[AutomodRuleAction]
+    actions: List[AutomodRuleAction] = Field(
+        ..., max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
+    )
     # Snowflake IDs, not arbitrary ints: SnowflakeIDParam rejects the bool /
     # float / negative / >64-bit values lax ``int`` silently coerced here.
     exempt_roles: Optional[List[SnowflakeIDParam]] = Field(
@@ -152,7 +157,9 @@ class AutomodRuleUpdateRequest(BaseModel):
 
     name: Optional[UIText] = Field(None, min_length=1, max_length=100)
     config: Optional[Dict[str, Any]] = None
-    actions: Optional[List[AutomodRuleAction]] = None
+    actions: Optional[List[AutomodRuleAction]] = Field(
+        None, max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
+    )
     # Snowflake IDs, not arbitrary ints: SnowflakeIDParam rejects the bool /
     # float / negative / >64-bit values lax ``int`` silently coerced here.
     exempt_roles: Optional[List[SnowflakeIDParam]] = Field(
