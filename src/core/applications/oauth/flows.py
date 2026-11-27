@@ -596,6 +596,16 @@ class OAuth2Flow:
         if supports_txn:
             self._db.begin_transaction()
         try:
+            # SECURITY: the app/owner authority verdicts above were computed
+            # BEFORE this transaction. A disable/lock committed in that gap
+            # (disable_bot, delete_bot or an admin status toggle) leaves the
+            # pre-lock verdict stale, yet the code consume + new-token mint
+            # below would still hand out a fresh grant to a dead app or a
+            # frozen owner. Re-derive both verdicts from authoritative state
+            # under the held transaction and fail closed; the early checks
+            # remain for clean error ordering.
+            _require_app_backing_bot_active(self._db, application_id)
+            _require_code_owner_active(self._db, code_record["user_id"])
             cursor = self._db.execute(
                 "UPDATE app_oauth_codes SET used = 1 WHERE id = ? AND used = 0",
                 (parsed["id"],),
