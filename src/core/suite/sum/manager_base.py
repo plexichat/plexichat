@@ -474,7 +474,17 @@ class SumManagerBase(SumManagerProtocol):
             return
         server_id = workbook.get("server_id")
         if workbook["scope"] == "server" and server_id is not None:
-            if self._is_member(uid, int(server_id)):
+            # Single-item gates run this authorize path and the viewer
+            # projection back to back with the same (viewer, server) pair.
+            # Share one request-local membership verdict with
+            # ``_viewer_permissions`` instead of reading the backing member
+            # row twice; the key and freshness bounds are identical, so a
+            # different viewer/server or a later request still rechecks.
+            member = coalesced_cache_get(
+                f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{int(server_id)}",
+                loader=lambda: bool(self._is_member(uid, int(server_id))),
+            )
+            if member:
                 if not mutation:
                     return
                 try:
