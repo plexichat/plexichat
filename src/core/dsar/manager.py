@@ -546,6 +546,32 @@ class DSARManager:
                 """,
                 (str(e), request_id),
             )
+            # SECURITY: a failed manual generation materialised no artifact,
+            # but it is still a privileged action over a user's personal data
+            # and must leave an audit trail just like approval and a successful
+            # generation do. Mirror the harvester's FAILED event so a failure
+            # can never pass unrecorded while only the DB row holds the error.
+            # ``user_id`` comes from the fetched request row and ``acting_admin``
+            # from the validated, route-authenticated admin id: both are
+            # server-authoritative, never client-supplied. A broken audit sink
+            # must not mask the original generation failure.
+            try:
+                audit_log = self._get_audit_log()
+                audit_log.log_event(
+                    user_id,
+                    "FAILED",
+                    f"user:{user_id}",
+                    {
+                        "request_id": request_id,
+                        "admin_id": acting_admin,
+                        "error": str(e),
+                    },
+                )
+            except Exception as audit_error:
+                logger.error(
+                    f"DSAR: failed to audit generation failure for "
+                    f"request {request_id}: {audit_error}"
+                )
             raise
 
     def _get_request_by_id(self, request_id: int) -> Optional[Dict[str, Any]]:
