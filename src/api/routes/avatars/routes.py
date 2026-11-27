@@ -17,6 +17,7 @@ from src.api.request_guards import MAX_AVATAR_UPLOAD, read_upload_capped
 
 from src.core.avatars.manager.upload_guard import (
     content_disposition,
+    detect_containers,
     extension_for_content_type,
 )
 
@@ -66,6 +67,37 @@ from .validation import (
 )
 
 router = APIRouter(tags=["Avatars"])
+
+
+# The stored ``content_type`` column is written from the client's declared
+# multipart type. Even though upload validation and the serve-safety check
+# reject SVG / active markup, the HTTP response must not depend on that
+# client-controlled value: derive the media type from the bytes actually
+# served instead. ``detect_containers`` is the shared classifier already used
+# by the upload/serve guards, so the mapping agrees with the format the
+# manager re-encoded.
+_SERVED_MIME_BY_MARKER: tuple[tuple[str, str], ...] = (
+    ("png", "image/png"),
+    ("gif", "image/gif"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+)
+
+
+def _served_content_type(payload: bytes) -> str:
+    """Return the raster media type implied by ``payload``'s magic bytes.
+
+    Fail closed to ``application/octet-stream``: an unrecognised or
+    uninspectable payload is never served as an active document type.
+    """
+    try:
+        markers = detect_containers(payload)
+    except Exception:
+        return "application/octet-stream"
+    for marker, mime in _SERVED_MIME_BY_MARKER:
+        if marker in markers:
+            return mime
+    return "application/octet-stream"
 
 # Per-user budget for expensive avatar/icon image transforms. Each accepted
 # upload re-decodes and resizes the image inside the manager and rewrites the
@@ -281,15 +313,19 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch avatar"}},
             )
 
-        avatar_data, content_type, checksum = result
+        avatar_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
 
+        # Never echo the stored (client-supplied) type as the response MIME;
+        # derive it from the validated bytes actually being served.
+        served_content_type = _served_content_type(avatar_data)
+
         return Response(
             content=avatar_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
                 "ETag": f'"{checksum}"',
@@ -299,7 +335,7 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
-                    f"avatar.{extension_for_content_type(content_type)}",
+                    f"avatar.{extension_for_content_type(served_content_type)}",
                     disposition="inline",
                 ),
             },
@@ -678,15 +714,19 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch icon"}},
             )
 
-        icon_data, content_type, checksum = result
+        icon_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_icon_checksum_cache, sid, checksum)
 
+        # Derive the response MIME from the validated payload, never from the
+        # stored (client-supplied) content-type column.
+        served_content_type = _served_content_type(icon_data)
+
         return Response(
             content=icon_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
                 "ETag": f'"{checksum}"',
@@ -696,7 +736,7 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
-                    f"icon.{extension_for_content_type(content_type)}",
+                    f"icon.{extension_for_content_type(served_content_type)}",
                     disposition="inline",
                 ),
             },
