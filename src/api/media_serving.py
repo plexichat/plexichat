@@ -8,6 +8,7 @@ malware-scan gating and range-aware streaming.
 
 import io
 import json
+import time
 import unicodedata
 from typing import Optional
 
@@ -44,6 +45,15 @@ _media_response_meta_cache = LRUCache(maxsize=1024)
 # control. Memory is bounded by both the entry cap and the per-file size cap.
 _MEDIA_BODY_MAX_FILE_BYTES = 1024 * 1024
 _media_body_cache = LRUCache(maxsize=32)
+
+# A signed URL is a bearer credential: its ``exp`` is an absolute timestamp
+# covered by the HMAC, so a caller able to sign (or a leaked/legacy signer) can
+# otherwise mint a credential that stays valid for years. The serving boundary
+# refuses any signature whose remaining lifetime exceeds this ceiling even when
+# the HMAC itself is valid. 24h is generous for real attachment traffic (the
+# ticket and message paths mint at most one hour) but bounds a leaked uid-less
+# link to a finite window.
+_MAX_SIGNED_URL_TTL_SECONDS = 24 * 60 * 60
 
 
 def _cors_headers(
@@ -146,6 +156,21 @@ def _signed_uid_from_query(query_string: str) -> Optional[str]:
     from urllib.parse import parse_qs
 
     values = parse_qs(query_string).get("uid", [])
+    return values[0] if values else None
+
+
+def _signed_exp_from_query(query_string: str) -> Optional[str]:
+    """Return the ``exp`` value the verifier actually validated.
+
+    ``UrlSigner.verify_url`` reads the FIRST ``exp`` value via
+    ``parse_qs(query).get("exp", [None])[0]``. Mirror that first-value
+    semantics so the TTL ceiling is applied to the same timestamp the HMAC
+    check used -- a second ``exp`` parameter must not let a caller present a
+    short-lived signed value while the route evaluates a different one.
+    """
+    from urllib.parse import parse_qs
+
+    values = parse_qs(query_string).get("exp", [])
     return values[0] if values else None
 
 
@@ -333,6 +358,31 @@ def register_attachment_route(app: FastAPI) -> None:
                 sig_valid, _ = media.verify_signed_url(
                     url_to_verify, current_user_id=current_user_id
                 )
+                if sig_valid:
+                    # A valid HMAC alone is not enough: ``expires_in`` is a
+                    # caller-supplied signing input with no ceiling of its own,
+                    # so refuse a signature whose remaining lifetime is larger
+                    # than the serving window. Without this, anyone able to
+                    # obtain a long-TTL signed URL (notably a uid-less one,
+                    # which this route serves on the signature alone) holds a
+                    # near-permanent credential. Falling through to the normal
+                    # auth/access gates below keeps the request safe.
+                    exp_raw = _signed_exp_from_query(request.url.query)
+                    try:
+                        remaining_seconds = (
+                            int(exp_raw) - int(time.time() * 1000)
+                        ) // 1000
+                    except (TypeError, ValueError):
+                        remaining_seconds = -1
+                    if (
+                        remaining_seconds < 0
+                        or remaining_seconds > _MAX_SIGNED_URL_TTL_SECONDS
+                    ):
+                        logger.warning(
+                            f"Signed URL lifetime exceeds ceiling for {filename}: "
+                            f"{remaining_seconds}s"
+                        )
+                        sig_valid = False
                 if sig_valid:
                     is_signed = True
                     # SECURITY: uid-bound signatures (uid param embedded by
