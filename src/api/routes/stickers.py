@@ -572,6 +572,13 @@ async def delete_sticker(
     sticker_id: str, current_user: TokenInfo = Depends(get_current_user)
 ):
     """Delete a sticker."""
+    # A bot token's user_id is its human owner (the bot id is account_id).
+    # This handler feeds that id to remove_sticker/get_pack, which authorize
+    # the pack by creator or server.manage for that id. Without this gate a
+    # narrowly-scoped bot token can delete its owner's stickers under the
+    # owner's identity -- the sibling create/send handlers already reject
+    # bot credentials. Reject before any stickers-module access.
+    require_user_token(current_user)
     stickers_mod = api.get_stickers()
     if not stickers_mod:
         raise HTTPException(status_code=500, detail="Stickers module not available")
