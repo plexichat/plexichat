@@ -61,7 +61,17 @@ class RoleOverrideMixin(RoleHandlerProtocol):
           allowed for onboarding/self-service flows.
         """
         server = self.manager.get_server(server_id, user_id)
-        is_owner = server is not None and server.owner_id == user_id
+        # SECURITY: a coerced-but-non-int owner id (a float such as 7.0
+        # or bool True) loosely compares equal to a non-owner's integer
+        # id and would buy owner-level authority on the role-override
+        # path, skipping the rank ceiling in override_target_decision.
+        # Fail closed unless the authoritative row attests to a genuine
+        # int. type() (not isinstance) also rejects bool, an int subclass.
+        is_owner = (
+            server is not None
+            and type(server.owner_id) is int
+            and server.owner_id == int(user_id)
+        )
 
         if target_type == "role":
             row = self.db.fetch_one(
