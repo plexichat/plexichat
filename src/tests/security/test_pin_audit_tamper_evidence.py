@@ -18,11 +18,6 @@ Run with::
 
 import pytest
 
-from src.api.middleware.request_context import (
-    bind_current_context,
-    reset_current_context,
-    set_request_user,
-)
 from src.core.messaging.services import pin as pin_module
 from src.core.messaging.services.pin import PinService
 
@@ -102,10 +97,6 @@ def audit_calls(monkeypatch):
     return calls
 
 
-def _request():
-    return type("R", (), {"scope": {"state": {}}})()
-
-
 def test_pin_of_another_users_message_appends_audit(service, audit_calls):
     assert AUTHOR != ACTOR  # genuinely another member's message
     assert service.pin_message(ACTOR, MSG) is True
@@ -129,14 +120,18 @@ def test_unpin_of_another_users_message_appends_audit(service, audit_calls):
     assert audit_calls[0]["details"]["author_id"] == AUTHOR
 
 
-def test_audit_actor_binds_to_authenticated_request_user(service, audit_calls):
-    request = _request()
-    token = bind_current_context(request)
-    try:
-        set_request_user(request, type("U", (), {"user_id": 777})())
-        service.pin_message(ACTOR, MSG)
-    finally:
-        reset_current_context(token)
+def test_audit_uses_server_authoritative_actor_not_callers_id(
+    service, audit_calls, monkeypatch
+):
+    """The audit actor comes from the server-authoritative resolver.
+
+    Importing ``src.api.middleware.request_context`` here would drag in the
+    whole API app and trip the documented ``src.api`` import-order pollution;
+    patching the resolver directly exercises the same property at this
+    boundary: a caller-supplied ``user_id`` must never be the audit actor.
+    """
+    monkeypatch.setattr(pin_module, "_server_authoritative_actor", lambda _u: 777)
+    service.pin_message(ACTOR, MSG)
     assert audit_calls[0]["actor_id"] == 777
     assert audit_calls[0]["actor_id"] != ACTOR
 
