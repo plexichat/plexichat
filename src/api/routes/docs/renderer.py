@@ -142,6 +142,42 @@ def _replace_dynamic_placeholders(text: str, conf: DocsConfig) -> str:
     return text
 
 
+# The fallback renderer resolves bare link targets (e.g. "config-api.md")
+# against this fixed map. It is request-invariant but was rebuilt inside the
+# per-link callback -- one dict allocation per link on every fallback render.
+# Hoisted to module scope; every use is a read-only lookup, so rendered output
+# is byte-for-byte unchanged.
+_FALLBACK_PATH_MAPPINGS = {
+    "getting-started": "/getting-started",
+    "configuration": "/configuration",
+    "default-config": "/default-config",
+    "config-authentication": "/config-authentication",
+    "config-database": "/config-database",
+    "config-valkey": "/config-valkey",
+    "config-media": "/config-media",
+    "config-voice": "/config-voice",
+    "config-websocket": "/config-websocket",
+    "config-search": "/config-search",
+    "config-rate-limiting": "/config-rate-limiting",
+    "config-api": "/config-api",
+    "deployment": "/deployment",
+    "features": "/features",
+    "permissions": "/permissions",
+    "security": "/security",
+    "performance": "/performance",
+    "admin-access-tokens": "/admin-access-tokens",
+    "oauth-scopes": "/oauth-scopes",
+    "rate-limits": "/rate-limits",
+    "errors": "/errors",
+    "data-types": "/data-types",
+    "security-logout": "/security-logout",
+    "access-blocked": "/access-blocked",
+    "api/index": "/reference",
+    "websocket/index": "/websocket",
+    "end-user/getting-started": "/end-user/getting-started",
+}
+
+
 def _convert_markdown_links(text: str, conf: DocsConfig, current_path: str = "") -> str:
     """Convert markdown links to proper HTML links."""
     link_pattern = r"\[([^\]]+)\]\(([^)]+)\)"
@@ -169,38 +205,8 @@ def _convert_markdown_links(text: str, conf: DocsConfig, current_path: str = "")
         if link_url.startswith("/"):
             return f'<a href="{conf.path}{link_url}">{link_text}</a>'
 
-        path_mappings = {
-            "getting-started": "/getting-started",
-            "configuration": "/configuration",
-            "default-config": "/default-config",
-            "config-authentication": "/config-authentication",
-            "config-database": "/config-database",
-            "config-valkey": "/config-valkey",
-            "config-media": "/config-media",
-            "config-voice": "/config-voice",
-            "config-websocket": "/config-websocket",
-            "config-search": "/config-search",
-            "config-rate-limiting": "/config-rate-limiting",
-            "config-api": "/config-api",
-            "deployment": "/deployment",
-            "features": "/features",
-            "permissions": "/permissions",
-            "security": "/security",
-            "performance": "/performance",
-            "admin-access-tokens": "/admin-access-tokens",
-            "oauth-scopes": "/oauth-scopes",
-            "rate-limits": "/rate-limits",
-            "errors": "/errors",
-            "data-types": "/data-types",
-            "security-logout": "/security-logout",
-            "access-blocked": "/access-blocked",
-            "api/index": "/reference",
-            "websocket/index": "/websocket",
-            "end-user/getting-started": "/end-user/getting-started",
-        }
-
-        if normalized_link in path_mappings:
-            link_url = path_mappings[normalized_link]
+        if normalized_link in _FALLBACK_PATH_MAPPINGS:
+            link_url = _FALLBACK_PATH_MAPPINGS[normalized_link]
         elif normalized_link.startswith("api/"):
             link_url = f"/reference/{normalized_link[4:]}"
         elif normalized_link.startswith("websocket/"):
