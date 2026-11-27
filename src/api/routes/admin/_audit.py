@@ -15,6 +15,15 @@ from typing import Any, Dict, Optional
 
 from fastapi import Request
 
+# Bound once at import time. ``log_admin_mutation`` used to execute
+# ``from src.core.admin.permissions import log_admin_action`` in its body,
+# so every audit write paid an identical module import dispatch for a
+# request-invariant binding. Binding the module here removes that repeated
+# per-call lookup; the attribute is still resolved at call time
+# (``_permissions.log_admin_action(...)``), so patchability and the
+# serialized audit output stay unchanged.
+from src.core.admin import permissions as _permissions
+
 
 def log_admin_mutation(
     request: Request,
@@ -28,12 +37,10 @@ def log_admin_mutation(
 
     The actor is ``admin_id``, the target is ``target_type``/``target_id``, the
     caller IP is taken from the request, and the timestamp is added by
-    ``AdminLogger`` when it writes the entry.  Imports are local to avoid the
-    admin-router import cycle at module-import time (the same pattern the
-    roles/approvals routers use).
+    ``AdminLogger`` when it writes the entry.  The permissions binding is
+    hoisted to module scope so audit writes do not repeat the identical
+    import dispatch; the call still resolves the symbol at call time.
     """
-    from src.core.admin.permissions import log_admin_action
-
     db = None
     try:
         import src.api as api
@@ -46,7 +53,7 @@ def log_admin_mutation(
     # must not break the audit write itself.
     client = getattr(request, "client", None)
     ip_address = getattr(client, "host", None) or "unknown"
-    return log_admin_action(
+    return _permissions.log_admin_action(
         db,
         admin_id,
         action,
