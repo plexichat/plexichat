@@ -60,10 +60,25 @@ def register(
 
     age = body.age
     if age is None and body.age_verified is True:
-        min_age = 13
-        if config_util:
-            min_age = config_util.get("authentication.accounts.minimum_age", 13)
-        age = min_age
+        # ``age_verified`` is caller-supplied input, not an age attestation.
+        # Honouring it fabricates a passing age (``config.get`` is a flat
+        # lookup, so the old dotted minimum_age key always fell back to 13)
+        # and lets any anonymous caller self-certify through an enabled age
+        # gate. Fail closed: only honour the flag when the authoritative
+        # server config confirms the gate is OFF; otherwise leave ``age``
+        # unset so auth.register() validates the real age/DOB and rejects
+        # underage callers.
+        auth_cfg = config_util.get("authentication", {}) if config_util else {}
+        accounts_cfg = (
+            auth_cfg.get("accounts", {}) if isinstance(auth_cfg, dict) else {}
+        )
+        gate_enabled = (
+            bool(accounts_cfg.get("age_gate_enabled", True))
+            if isinstance(accounts_cfg, dict)
+            else True
+        )
+        if not gate_enabled:
+            age = accounts_cfg.get("minimum_age", 13)
 
     is_internal = getattr(request.state, "is_internal", False)
 
