@@ -32,6 +32,22 @@ from ..exceptions import (
 _ROLE_LOOKUP_CHUNK_SIZE = 500
 
 
+# Per-server onboarding-step cap. The old create_onboarding_step ran a
+# separate ``SELECT COUNT(*) ... WHERE server_id = ?`` and then issued a bare
+# ``INSERT``. Two concurrent creators could both read a below-cap count before
+# either row landed and both insert, pushing the server past
+# ``max_onboarding_steps`` (a TOCTOU quota bypass). The guarded INSERT
+# re-counts inside the write, so only one caller can take the final slot;
+# ``rowcount == 0`` is an authoritative "limit reached" signal. SQLite
+# serialises the single statement.
+_ATOMIC_ONBOARDING_STEP_INSERT_SQL = """
+INSERT INTO srv_onboarding_steps
+    (id, server_id, step_type, title, description, position, required, options, created_at, updated_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE (SELECT COUNT(*) FROM srv_onboarding_steps WHERE server_id = ?) < ?
+"""
+
+
 def _resolve_whitelist_roles(db, role_ids, server_id):
     """Resolve many role ids with bounded, set-based queries.
 
@@ -245,10 +261,12 @@ class OnboardingManager:
         now = self._get_timestamp()
         step_id = self._generate_id()
 
-        self._db.execute(
-            """INSERT INTO srv_onboarding_steps 
-               (id, server_id, step_type, title, description, position, required, options, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        # The COUNT read above is only advisory fast-fail feedback: two
+        # concurrent creators can both observe a free slot. The authoritative
+        # guard is the INSERT below, which re-counts at write time; a losing
+        # writer gets rowcount == 0 and is rejected.
+        cursor = self._db.execute(
+            _ATOMIC_ONBOARDING_STEP_INSERT_SQL,
             (
                 step_id,
                 server_id,
@@ -260,8 +278,12 @@ class OnboardingManager:
                 json.dumps(options) if options else None,
                 now,
                 now,
+                server_id,
+                max_steps,
             ),
         )
+        if getattr(cursor, "rowcount", 0) == 0:
+            raise OnboardingError(f"Maximum {max_steps} onboarding steps allowed")
 
         self._log_audit(
             server_id, user_id, AuditLogAction.ONBOARDING_UPDATE, "step", step_id
