@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import ClassVar, Dict, Any, Optional
 
-from ..config import DocsConfig, get_docs_config, is_docs_enabled
+from ..config import DocsConfig, get_docs_config
 
 
 class DocsRouterBase:
@@ -54,13 +54,17 @@ class DocsRouterBase:
         return True
 
     def get_docs_stats(self) -> Dict[str, Any]:
+        # Config is request-invariant and already cached: read it once instead
+        # of performing the same lookup twice (is_docs_enabled() is just
+        # get_docs_config().enabled).
+        conf = get_docs_config()
         return {
             "cache": {
                 "docs_entries": len(self._docs_cache),
                 "html_entries": len(self._html_cache),
             },
             "config": {
-                "enabled": is_docs_enabled(),
-                "path": get_docs_config().path,
+                "enabled": conf.enabled,
+                "path": conf.path,
             },
         }
