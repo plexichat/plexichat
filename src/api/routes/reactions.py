@@ -22,6 +22,10 @@ from src.core import ratelimit
 from src.core.database import cached, invalidate_pattern
 from src.core.reactions.exceptions import InvalidEmojiError, MessageNotFoundError
 import utils.logger as logger
+# Bulk reaction removals are privileged/moderator-style state changes. Record
+# them in the shared audit sink with the token-authenticated actor so the actor
+# and target remain recoverable instead of living only in a transient log.
+from src.api.routes.admin._audit import log_admin_mutation
 
 router = APIRouter(tags=["Reactions"])
 
@@ -613,6 +617,22 @@ async def clear_reactions_for_emoji(
             },
         )
 
+    # Audit the successful moderator wipe. The actor is the identity the
+    # server authenticated for this request, never a caller-supplied value;
+    # the target is the message whose reactions were removed.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "reactions.remove_all_for_emoji",
+        "message",
+        target_id=mid,
+        details={
+            "channel_id": real_cid,
+            "emoji": decoded_emoji,
+            "removed": removed,
+        },
+    )
+
     _invalidate_reaction_read_cache()
 
     # Fire-and-forget WebSocket event dispatch so clients drop stale pills.
@@ -892,6 +912,17 @@ async def clear_reactions(
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to clear reactions"}},
         )
+
+    # Audit the successful clear-all. The actor is the identity the server
+    # authenticated for this request; the target is the affected message.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "reactions.clear_all",
+        "message",
+        target_id=mid,
+        details={"channel_id": real_cid},
+    )
 
     _invalidate_reaction_read_cache()
 
