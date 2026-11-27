@@ -192,6 +192,21 @@ def _validated_category(category: str) -> str:
     return category
 
 
+def _validated_target_id(value: Any, field: str) -> int:
+    """Return a genuine snowflake target id, or raise ``ValueError``.
+
+    SQLite gives ``BIGINT`` columns INTEGER affinity and quietly promotes a
+    coercible value into a *different, real* id: ``True`` -> ``1``, ``"7"`` ->
+    ``7``, ``2.0`` -> ``2`` and ``5.9`` -> ``5``. A direct caller of these core
+    helpers could therefore file a report against an account or message it
+    never named. ``type()`` (not ``isinstance``) is required so ``bool``, an
+    ``int`` subclass, is rejected too. Only plain in-range integers pass.
+    """
+    if type(value) is not int or not 1 <= value <= MAX_SNOWFLAKE_ID:
+        raise ValueError(f"invalid {field}")
+    return value
+
+
 def _validated_evidence_ids(evidence_message_ids):
     """Normalise evidence message ids, rejecting injected/oversized values.
 
@@ -292,6 +307,16 @@ def report_message(
     """
     # Validate the closed category enum before any storage side effect.
     category = _validated_category(category)
+    # Target ids land in ``BIGINT`` columns whose INTEGER affinity quietly
+    # promotes coercible values to other real ids (True -> 1, "7" -> 7,
+    # 5.9 -> 5). Validate both targets so a direct caller cannot attribute a
+    # report to a user/message it never named.
+    message_id = _validated_target_id(message_id, "message_id")
+    reported_user_id = (
+        _validated_target_id(reported_user_id, "reported_user_id")
+        if reported_user_id is not None
+        else None
+    )
     db = _get_db()
 
     report_id = generate_snowflake_id()
@@ -582,6 +607,7 @@ def report_user(
     # comma-separated column and crash the reader's ``int()`` conversion.
     category = _validated_category(category)
     validated_evidence = _validated_evidence_ids(evidence_message_ids)
+    reported_user_id = _validated_target_id(reported_user_id, "reported_user_id")
     db = _get_db()
 
     report_id = generate_snowflake_id()
