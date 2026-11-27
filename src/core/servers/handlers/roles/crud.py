@@ -112,6 +112,31 @@ class RoleCrudMixin(RoleHandlerProtocol):
         except Exception as exc:
             logger.warning(f"Failed to audit server role-create denial: {exc}")
 
+    def _audit_role_delete_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused server-role deletion in the forced DB audit sink.
+
+        Successful deletion writes a ``ROLE_DELETE`` row to ``srv_audit_log``;
+        the refusal used to be silent. Only one fixed reason reaches the sink
+        -- never a permission name, role name, payload or raw IP -- and a
+        failed audit write must never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_role.delete",
+                "server_role",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit server role-delete denial: {exc}")
+
     def create_role(
         self,
         user_id: SnowflakeID,
@@ -522,20 +547,32 @@ class RoleCrudMixin(RoleHandlerProtocol):
         role = self.get_role(role_id, user_id)
         if not role:
             raise RoleNotFoundError("Role not found")
-        self.manager.require_permission(user_id, role.server_id, "roles.manage")
+        try:
+            self.manager.require_permission(user_id, role.server_id, "roles.manage")
+            if role.is_default:
+                raise DefaultRoleError("Cannot delete the default role")
 
-        if role.is_default:
-            raise DefaultRoleError("Cannot delete the default role")
-
-        # Check hierarchy
-        user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
-        server = self.manager.get_server(role.server_id, user_id)
-        is_owner = _is_genuine_owner(server, user_id)
-
-        if not can_manage_role(user_roles, {"position": role.position}, is_owner):
-            raise RoleHierarchyError(
-                "Cannot delete a role at or above your highest role"
+            # Check hierarchy
+            user_roles = self.manager._get_member_role_rows(
+                role.server_id, user_id
             )
+            server = self.manager.get_server(role.server_id, user_id)
+            is_owner = _is_genuine_owner(server, user_id)
+
+            if not can_manage_role(
+                user_roles, {"position": role.position}, is_owner
+            ):
+                raise RoleHierarchyError(
+                    "Cannot delete a role at or above your highest role"
+                )
+        except Exception:
+            # Every refusal above is a managed write refusal whose success
+            # path writes ROLE_DELETE. Leave one queryable failed row with a
+            # single fixed reason instead of a silent 403/400.
+            self._audit_role_delete_denial(
+                user_id, role.server_id, "role_delete_denied"
+            )
+            raise
 
         # Re-assert the position the hierarchy decision was made against at
         # write time, mirroring update_role. Without this CAS predicate a

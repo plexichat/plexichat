@@ -870,6 +870,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # refusal must reach the queryable DB audit table even when an
         # operator configured file-only auditing.
         "server_role.create",
+        # A refused server-role deletion is a managed write refusal. A caller
+        # without roles.manage, a non-owner at/above the target role's rank,
+        # or a caller deleting the default role gets a 403/400 while the
+        # success path writes a ROLE_DELETE row to srv_audit_log. The failed
+        # ``server_role.delete`` row must reach the queryable DB audit table
+        # even under file-only auditing, with one fixed reason code and no
+        # permission name, role name, payload or raw client IP.
+        "server_role.delete",
         # A refused server-role assignment is a privilege mutation. A caller
         # without members.manage_roles, or one trying to hand out a permission
         # it does not itself hold, is refused with a 403 while the success path
