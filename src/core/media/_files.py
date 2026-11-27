@@ -48,6 +48,22 @@ def _is_db_lock_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "locked" in msg or "busy" in msg
 
+def _owns_file(file: Any, user_id: int) -> bool:
+    """Only a genuine ``int`` uploader id from the authoritative row proves ownership.
+
+    Both deletion paths compared the ``media_files.uploaded_by`` column (copied
+    verbatim into ``MediaFile`` by ``_row_to_media_file``) coercibly: a raw
+    ``file.uploaded_by != user_id`` on soft delete and ``int(file.uploaded_by)
+    != int(user_id)`` on permanent delete. A malformed-but-coercible value
+    (``7.0``, ``True``, ``"7"``, ``5.9``) compares equal to a non-owner's id and
+    lets a stranger delete that account's file. ``type()`` (not ``isinstance``)
+    also rejects ``bool``.
+    """
+    uploaded_by = getattr(file, "uploaded_by", None)
+    return type(uploaded_by) is int and uploaded_by == int(user_id)
+
+
+
 
 def _is_local_media_reference(url: Any, filename: str) -> bool:
     """Return True only for a same-origin path that ends in ``filename``.
@@ -235,7 +251,7 @@ class _FilesMixin:
         file = self.get_file(file_id)
         if not file:
             return False
-        if file.uploaded_by != user_id:
+        if not _owns_file(file, user_id):
             raise PermissionDeniedError("Can only delete own files")
         now = self._get_timestamp()
         self._db.execute(
@@ -480,7 +496,7 @@ class _FilesMixin:
         file = self._get_file_for_permanent_delete(file_id)
         if not file:
             return False
-        if int(file.uploaded_by) != int(user_id):
+        if not _owns_file(file, user_id):
             raise PermissionDeniedError("Can only permanently delete own files")
 
         begin = getattr(self._db, "begin_transaction", None)
