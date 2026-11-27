@@ -175,6 +175,23 @@ class AuthenticationOptions:
     options_dict: Dict[str, Any]
 
 
+def _is_genuine_challenge_owner(owner_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves owner.
+
+    ``verify_registration`` used a loose ``challenge_row["user_id"] != user_id``
+    comparison against the authoritative ``auth_passkey_challenges.user_id``
+    column. A malformed-but-coercible value there (a float id such as ``7.0``,
+    or ``True``) compares equal to a *different* caller's genuine integer id,
+    so that caller is treated as the challenge owner and can complete WebAuthn
+    registration on a challenge issued to somebody else. Require a genuine
+    integer from the row and fail closed otherwise. ``type()`` (not
+    ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 class PasskeyManager:
     """Manages WebAuthn/FIDO2 passkey operations."""
 
@@ -428,7 +445,11 @@ class PasskeyManager:
         if is_expired(challenge_row["expires_at"], self._get_timestamp()):
             raise ValueError("Challenge expired")
 
-        if challenge_row["user_id"] != user_id:
+        # SECURITY: a coercible-but-non-int owner id (7.0 / True) compares
+        # equal to a stranger's genuine int id and used to pass this
+        # challenge-ownership gate. Only a genuine int from the
+        # authoritative row may attest to challenge ownership.
+        if not _is_genuine_challenge_owner(challenge_row["user_id"], user_id):
             raise ValueError("Challenge user mismatch")
 
         challenge = challenge_row["challenge"]
