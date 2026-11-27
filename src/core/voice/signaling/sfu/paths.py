@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import os
 import re
+import stat
 from pathlib import Path
 from urllib.parse import quote
 
@@ -89,7 +90,17 @@ def resolve_recording_dir(output_dir: str) -> Path:
             raise ValueError(
                 "Recording output directory is outside the configured root"
             ) from exc
-    if path.exists() and not path.is_dir():
+    # One stat serves both the existence gate and the directory check.
+    # ``exists()`` followed by ``is_dir()`` stat'd this same output path twice
+    # on every start_recording request and could see two different snapshots
+    # if the directory was replaced in between. A missing path is still
+    # accepted (as it was when ``exists()`` was false); an existing
+    # non-directory is still rejected.
+    try:
+        path_stat = path.stat()
+    except OSError:
+        path_stat = None
+    if path_stat is not None and not stat.S_ISDIR(path_stat.st_mode):
         raise ValueError("Recording output path is not a directory")
     return path
 
