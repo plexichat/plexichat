@@ -260,15 +260,23 @@ class LocalStorage(StorageBackendBase):
         metadata = {
             "path": path,
             "full_path": full_path,
-            "exists": os.path.isfile(full_path),
+            "exists": False,
         }
 
-        if metadata["exists"]:
-            stat = os.stat(full_path)
-            metadata["size"] = stat.st_size
-            metadata["created_at"] = int(stat.st_ctime * 1000)
-            metadata["modified_at"] = int(stat.st_mtime * 1000)
-
+        # One stat serves both the existence gate and the metadata values.
+        # ``os.path.isfile`` used to stat ``full_path`` for the existence
+        # check and the explicit ``os.stat`` below stat'd the same media
+        # object a second time on every metadata lookup.
+        try:
+            st = os.stat(full_path)
+        except OSError:
+            return metadata
+        if not stat.S_ISREG(st.st_mode):
+            return metadata
+        metadata["exists"] = True
+        metadata["size"] = st.st_size
+        metadata["created_at"] = int(st.st_ctime * 1000)
+        metadata["modified_at"] = int(st.st_mtime * 1000)
         return metadata
 
     def cleanup_empty_dirs(self, path: str):
