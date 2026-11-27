@@ -328,7 +328,10 @@ class StashManagerCollections(StashManagerProtocol):
         )
         if not row:
             raise StashNotFoundError("Stash item not found")
-        self._authorize(row, user_id, "share", mutation=True)
+        request_cache: Dict[str, Any] = {}
+        self._authorize(
+            row, user_id, "share", mutation=True, request_cache=request_cache
+        )
         clean = sorted(set(permissions or ["view_metadata", "preview", "download"]))
         disallowed = set(clean) - {"view_metadata", "preview", "download"}
         if disallowed:
@@ -339,7 +342,9 @@ class StashManagerCollections(StashManagerProtocol):
         # Fail closed: creating a link delegates its permissions to whoever
         # holds the token. A share-only grantee must not be able to mint a
         # download link for an item whose bytes they cannot themselves fetch.
-        self._ensure_delegable_permissions(row, user_id, clean)
+        self._ensure_delegable_permissions(
+            row, user_id, clean, request_cache=request_cache
+        )
         now = int(time.time() * 1000)
         if expires_at is not None and int(expires_at) <= now:
             raise StashValidationError("Share link expiry must be in the future")

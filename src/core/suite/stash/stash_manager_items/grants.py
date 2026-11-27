@@ -29,7 +29,10 @@ class ItemGrantMixin(StashManagerProtocol):
         )
         if not row:
             raise StashNotFoundError("Stash item not found")
-        self._authorize(row, user_id, "share", mutation=True)
+        request_cache: Dict[str, Any] = {}
+        self._authorize(
+            row, user_id, "share", mutation=True, request_cache=request_cache
+        )
         clean = sorted(set(permissions))
         if not clean or any(
             permission not in STASH_PERMISSIONS for permission in clean
@@ -52,7 +55,9 @@ class ItemGrantMixin(StashManagerProtocol):
         # permission. A share-only grantee on a server-scoped item must not be
         # able to delegate ``delete``/``manage_versions`` (which they do not
         # hold) to themselves or a third party.
-        self._ensure_delegable_permissions(row, user_id, clean)
+        self._ensure_delegable_permissions(
+            row, user_id, clean, request_cache=request_cache
+        )
         subject = self._db.fetch_one(
             "SELECT id FROM auth_users WHERE id = ?", (int(subject_id),)
         )

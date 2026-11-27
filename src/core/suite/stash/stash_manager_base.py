@@ -309,13 +309,30 @@ class StashManagerBase(StashManagerProtocol):
             raise StashValidationError("personal items cannot include server_id")
         return normalized, int(server_id) if server_id is not None else None
 
-    def _is_member(self, user_id: int, server_id: int) -> bool:
+    def _is_member(
+        self,
+        user_id: int,
+        server_id: int,
+        *,
+        request_cache: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        # A grant/delegation request asks the same (user, server) membership
+        # question once per delegated permission. Reuse the verdict within one
+        # request; never share it across requests, so a revoked membership is
+        # observed on the next request.
+        key = ("member", int(user_id), int(server_id))
+        if request_cache is not None and key in request_cache:
+            return request_cache[key]
         if self._servers is None:
-            return False
-        try:
-            return self._servers.get_member(server_id, user_id) is not None
-        except Exception:
-            return False
+            result = False
+        else:
+            try:
+                result = self._servers.get_member(server_id, user_id) is not None
+            except Exception:
+                result = False
+        if request_cache is not None:
+            request_cache[key] = result
+        return result
 
     def _can_manage_server(self, user_id: int, server_id: int) -> bool:
         """Return whether the caller explicitly manages the server."""
@@ -383,20 +400,38 @@ class StashManagerBase(StashManagerProtocol):
         if not self._is_member(user_id, int(server_id)):
             raise StashPermissionError("You are not a member of this server")
 
-    def _grant_permissions(self, item_id: int, user_id: int, permission: str) -> bool:
-        now = int(time.time() * 1000)
-        row = self._db.fetch_one(
-            "SELECT permissions_json, expires_at FROM stash_grants "
-            "WHERE item_id = ? AND subject_type = 'user' AND subject_id = ? "
-            "AND revoked_at IS NULL "
-            "AND " + GRANT_ISSUER_ACTIVE_SQL + " " "AND " + GRANT_SUBJECT_ACTIVE_SQL,
-            (item_id, str(user_id)),
-        )
-        if not row or (
-            row.get("expires_at") is not None and int(row["expires_at"]) <= now
-        ):
-            return False
-        permissions = self._decode(row.get("permissions_json"), [])
+    def _grant_permissions(
+        self,
+        item_id: int,
+        user_id: int,
+        permission: str,
+        *,
+        request_cache: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        # Memoize the authoritative grant row (decoded vocabulary + expiry)
+        # per (item, user) for one request, so checking N delegated permissions
+        # reads the row once instead of N times. The permission-specific
+        # decision below is still evaluated for every permission.
+        key = ("grant", int(item_id), int(user_id))
+        if request_cache is not None and key in request_cache:
+            permissions = request_cache[key]
+        else:
+            now = int(time.time() * 1000)
+            row = self._db.fetch_one(
+                "SELECT permissions_json, expires_at FROM stash_grants "
+                "WHERE item_id = ? AND subject_type = 'user' AND subject_id = ? "
+                "AND revoked_at IS NULL "
+                "AND " + GRANT_ISSUER_ACTIVE_SQL + " " "AND " + GRANT_SUBJECT_ACTIVE_SQL,
+                (item_id, str(user_id)),
+            )
+            if not row or (
+                row.get("expires_at") is not None and int(row["expires_at"]) <= now
+            ):
+                permissions = []
+            else:
+                permissions = self._decode(row.get("permissions_json"), [])
+            if request_cache is not None:
+                request_cache[key] = permissions
         if permission in permissions or "*" in permissions:
             return True
         # Being able to mutate an item implies the ability to read its
@@ -471,10 +506,26 @@ class StashManagerBase(StashManagerProtocol):
         return list(permissions)
 
     def _collection_granted(
-        self, item: Dict[str, Any], user_id: int, permission: str
+        self,
+        item: Dict[str, Any],
+        user_id: int,
+        permission: str,
+        *,
+        request_cache: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Return whether ``permission`` is inherited from a collection grant."""
-        permissions = self._collection_grant_permissions(item, user_id)
+        key = (
+            "collection",
+            int(item["id"]),
+            int(user_id),
+            str(item.get("collection_id")),
+        )
+        if request_cache is not None and key in request_cache:
+            permissions = request_cache[key]
+        else:
+            permissions = self._collection_grant_permissions(item, user_id)
+            if request_cache is not None:
+                request_cache[key] = permissions
         if permission in permissions or "*" in permissions:
             return True
         if permission in ("view_metadata", "preview") and any(
@@ -596,6 +647,7 @@ class StashManagerBase(StashManagerProtocol):
         permission: str,
         *,
         mutation: bool = False,
+        request_cache: Optional[Dict[str, Any]] = None,
     ) -> None:
         if permission not in STASH_PERMISSIONS:
             raise StashValidationError("Unknown Stash permission")
@@ -609,11 +661,17 @@ class StashManagerBase(StashManagerProtocol):
         if item["scope"] == "personal":
             if (
                 owner
-                or self._grant_permissions(int(item["id"]), user_id, permission)
-                or self._collection_granted(item, user_id, permission)
+                or self._grant_permissions(
+                    int(item["id"]), user_id, permission, request_cache=request_cache
+                )
+                or self._collection_granted(
+                    item, user_id, permission, request_cache=request_cache
+                )
             ):
                 return
-        elif server_id is not None and self._is_member(user_id, int(server_id)):
+        elif server_id is not None and self._is_member(
+            user_id, int(server_id), request_cache=request_cache
+        ):
             if mutation:
                 # Edits, shares, and deletes of server-scoped content are
                 # governed by the server permission boundary. Server admins/
@@ -624,9 +682,15 @@ class StashManagerBase(StashManagerProtocol):
                 # enforced instead of merely displayed.
                 if (
                     owner
-                    or self._can_administer_server(user_id, int(server_id))
-                    or self._grant_permissions(int(item["id"]), user_id, permission)
-                    or self._collection_granted(item, user_id, permission)
+                    or self._can_administer_server(
+                        user_id, int(server_id), request_cache=request_cache
+                    )
+                    or self._grant_permissions(
+                        int(item["id"]), user_id, permission, request_cache=request_cache
+                    )
+                    or self._collection_granted(
+                        item, user_id, permission, request_cache=request_cache
+                    )
                 ):
                     return
             elif permission in ("preview", "download"):
@@ -634,8 +698,12 @@ class StashManagerBase(StashManagerProtocol):
                 # seeing metadata never implies permission to fetch bytes.
                 if (
                     owner
-                    or self._can_administer_server(user_id, int(server_id))
-                    or self._grant_permissions(int(item["id"]), user_id, permission)
+                    or self._can_administer_server(
+                        user_id, int(server_id), request_cache=request_cache
+                    )
+                    or self._grant_permissions(
+                        int(item["id"]), user_id, permission, request_cache=request_cache
+                    )
                 ):
                     return
             else:
@@ -644,7 +712,12 @@ class StashManagerBase(StashManagerProtocol):
         raise StashPermissionError("Not authorized to access this Stash item")
 
     def _ensure_delegable_permissions(
-        self, item: Dict[str, Any], user_id: int, permissions: List[str]
+        self,
+        item: Dict[str, Any],
+        user_id: int,
+        permissions: List[str],
+        *,
+        request_cache: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Fail closed: a grantor may only delegate permissions they hold.
 
@@ -659,8 +732,16 @@ class StashManagerBase(StashManagerProtocol):
         aborts the whole operation, so a partially-authorized grant is never
         created.
         """
+        if request_cache is None:
+            request_cache = {}
         for permission in permissions:
-            self._authorize(item, user_id, permission, mutation=True)
+            self._authorize(
+                item,
+                user_id,
+                permission,
+                mutation=True,
+                request_cache=request_cache,
+            )
 
     def _can_expose_storage(self, row: Dict[str, Any], user_id: int) -> bool:
         """Return whether storage/version references may be returned."""

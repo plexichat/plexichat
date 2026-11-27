@@ -1,5 +1,5 @@
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ...boundaries import (
     MAX_WORKSPACE_DESCRIPTION_LENGTH,
@@ -94,26 +94,39 @@ class ItemMutationMixin(StashManagerProtocol):
         )
         return self._project_item_after_mutation(user_id, item_id)
 
-    def _can_administer_server(self, user_id: int, server_id: int) -> bool:
+    def _can_administer_server(
+        self,
+        user_id: int,
+        server_id: int,
+        *,
+        request_cache: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Return whether the caller may perform lifecycle actions on a server.
 
         A server manager always qualifies; server admins/moderators also
         qualify so moderation/restore is consistent with the create path
         (which only requires membership).
         """
-        if self._servers is None:
-            return False
-        if self._can_manage_server(user_id, server_id):
-            return True
-        for permission in ("server.admin", "server.moderator"):
-            try:
-                if self._servers.has_permission(user_id, server_id, permission):
-                    return True
-            except Exception as permission_error:
-                import utils.logger as logger
+        key = ("admin", int(user_id), int(server_id))
+        if request_cache is not None and key in request_cache:
+            return request_cache[key]
+        result = False
+        if self._servers is not None:
+            if self._can_manage_server(user_id, server_id):
+                result = True
+            else:
+                for permission in ("server.admin", "server.moderator"):
+                    try:
+                        if self._servers.has_permission(user_id, server_id, permission):
+                            result = True
+                            break
+                    except Exception as permission_error:
+                        import utils.logger as logger
 
-                logger.debug(f"stash permission check failed: {permission_error}")
-        return False
+                        logger.debug(f"stash permission check failed: {permission_error}")
+        if request_cache is not None:
+            request_cache[key] = result
+        return result
 
     def set_pinned(self, user_id: int, item_id: int, pinned: bool) -> Dict[str, Any]:
         row = self._db.fetch_one(
