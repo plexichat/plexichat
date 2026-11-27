@@ -41,6 +41,41 @@ def _safe_connection_test_error(error: object) -> str | None:
     return _CLIENT_CONNECTION_TEST_ERROR if error else None
 
 
+def _audit_connect_denial(request: Request) -> None:
+    """Record a refused federation connect in the forced DB audit sink.
+
+    A caller without ``admin.plexijoin.manage`` used to receive a uniform 403
+    with no operator-trail row, while every successful create writes a
+    ``plexijoin.create`` row. Emit one failed row with a single fixed reason:
+    never the submitted shared key, remote URL, note or raw client IP, and a
+    failed audit write must never turn the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+        from .utils import get_admin_from_token
+        import src.api as api
+
+        try:
+            db = api.get_db()
+        except Exception:
+            db = None
+        try:
+            admin_id = get_admin_from_token(request)
+        except Exception:
+            admin_id = None
+        log_admin_action(
+            db,
+            admin_id,
+            "plexijoin.create",
+            "connection",
+            None,
+            {"reason": "plexijoin_connect_denied"},
+            status="failed",
+        )
+    except Exception as exc:
+        logger.warning("Failed to record PlexiJoin connect denial audit", exc_info=True)
+
+
 #: The client-facing ``/Join/request`` route caps its body at 64 KiB (see
 #: ``src.api.routes.join.MAX_JOIN_BODY``). ``Request.json()`` buffers the whole
 #: payload before returning, so without an endpoint-level cap a caller holding
@@ -357,7 +392,15 @@ async def get_connection(request: Request, connection_id: SnowflakeIDParam):
 async def create_connection(request: Request):
     """Create a new outbound federation connection."""
     check_host_restriction(request)
-    _admin = require_admin_permission(request, "admin.plexijoin.manage")
+    try:
+        _admin = require_admin_permission(request, "admin.plexijoin.manage")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            # The 403 used to be invisible while every successful create
+            # leaves a forced ``plexijoin.create`` row. Emit one failed row
+            # with a fixed reason so the refusal stays in the operator trail.
+            _audit_connect_denial(request)
+        raise
 
     try:
         body = await _read_admin_join_json(request)
