@@ -317,6 +317,14 @@ _AUTH_STATE_TABLES = (
     # effect and the expiry-driven DELETE erased the renewed row. Re-read
     # the authoritative row on every check.
     "media_blocked_users",
+    # Temporary IP bans carry an ``expires_at`` deadline: IpBlacklistMixin
+    # .is_ip_blocked resolves the row through a cacheable fetch_one and
+    # deletes it once the deadline has passed. A peer worker renewing the ban
+    # (block_ip with a new duration) cannot evict this instance's query cache,
+    # so a cached stale expiry kept the renewal from taking effect and the
+    # expiry-driven DELETE erased the freshly renewed row. Re-read the
+    # authoritative row on every check.
+    "auth_ip_blacklist",
     # User feature entitlements (rate_limit_tier / badges, gated by the
     # ``expires_at`` flag) are authorization state: get_user_tier() and
     # has_feature() read the row through a cacheable fetch_one. A peer
