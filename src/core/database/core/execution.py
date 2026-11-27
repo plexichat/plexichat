@@ -273,6 +273,13 @@ _AUTH_STATE_TABLES = (
     # cached revoked_at IS NULL grant would keep granting view/edit access (and
     # realtime viewer fan-out) after removal. Re-read the authoritative rows.
     "sum_grants",
+    # Workbook soft-delete is an access gate: SumManagerBase._workbook and
+    # SumManagerSessions._session_for resolve a workbook through cacheable
+    # fetch_one reads over ``sum_workbooks`` that filter ``deleted = 0``.
+    # A peer worker's soft-delete (deleted = 1) cannot evict this instance's
+    # per-instance query cache, so a cached live row kept the deleted workbook
+    # readable/editable for the cache TTL. Re-read the authoritative row.
+    "sum_workbooks",
     # Server invites are bearer credentials: the ``revoked`` flag gates
     # invite resolution and server-join in get_invite/use_invite, both
     # cacheable fetch_one reads. A peer worker revoking an invite cannot
