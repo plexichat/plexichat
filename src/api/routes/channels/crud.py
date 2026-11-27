@@ -275,6 +275,10 @@ class ChannelCRUDMixin(ChannelBase):
         body: ChannelUpdateRequest,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> ChannelResponse:
+        # The update is authorised against current_user.user_id (the bot's
+        # human owner). Reject bot credentials before any owner-scoped
+        # channel write instead of letting them rename/edit owner channels.
+        require_user_token(current_user)
         # ``channel_id`` and the update body are caller-controlled. Range/length
         # validation is a pure request-boundary concern and must run BEFORE the
         # module-state gate below: a malformed id or an out-of-range field is bad
@@ -430,6 +434,9 @@ class ChannelCRUDMixin(ChannelBase):
     async def _delete_channel(
         self, channel_id: str, current_user: TokenInfo = Depends(get_current_user)
     ) -> Dict[str, bool]:
+        # Deletion is authorised against current_user.user_id; a bot token
+        # carries its owner's id and must not delete the owner's channels.
+        require_user_token(current_user)
         servers_mod = api.get_servers()
         if not servers_mod:
             logger.error("Servers module not available")

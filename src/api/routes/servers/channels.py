@@ -195,6 +195,10 @@ async def create_server_channel(
     body: ChannelCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ChannelResponse:
+    # A bot token's user_id is its human owner; creating a channel passes
+    # that id to servers_mod.create_channel, which grants the owner's
+    # manage-channels authority. Refuse the delegated credential up front.
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
