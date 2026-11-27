@@ -172,7 +172,13 @@ class ArtifactHandler:
             except Exception:
                 return False
 
-        return connection.user_id == artifact.author_id
+        # row_to_artifact copies artifacts.author_id verbatim. Only a
+        # genuine int author id may attest ownership: a coercible row
+        # value (7.0 / True) would otherwise equal a stranger's id.
+        author_id = artifact.author_id
+        if type(author_id) is not int or type(connection.user_id) is not int:
+            return False
+        return author_id == connection.user_id
 
     def reauthorize_subscriptions(self, connection: Connection) -> list:
         """Re-check *every* live subscription of this connection right now.
