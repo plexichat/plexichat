@@ -103,10 +103,35 @@ class LifecycleMixin(PollManagerBase):
         if not is_creator:
             raise PermissionDeniedError("Only poll creator can delete the poll")
 
-        self._db.execute("DELETE FROM poll_votes WHERE poll_id = ?", (poll_id,))
-        self._db.execute("DELETE FROM poll_voters WHERE poll_id = ?", (poll_id,))
-        self._db.execute("DELETE FROM poll_options WHERE poll_id = ?", (poll_id,))
-        self._db.execute("DELETE FROM poll_polls WHERE id = ?", (poll_id,))
+        # SECURITY: the cascade is ONE logical deletion. SQLite runs with
+        # isolation_level=None (every execute() autocommits), so the old
+        # back-to-back writes could leave a half-deleted poll when a later
+        # DELETE failed -- e.g. votes/voters/options gone while the poll header
+        # stayed live, or the header gone with orphaned child rows. The caller
+        # was told the delete failed yet the stored poll was inconsistent.
+        # Hold all four writes in ONE transaction and roll the whole cascade
+        # back on any failure. Fall back to legacy autocommit only for DB
+        # doubles/drivers without transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute("DELETE FROM poll_votes WHERE poll_id = ?", (poll_id,))
+            self._db.execute("DELETE FROM poll_voters WHERE poll_id = ?", (poll_id,))
+            self._db.execute(
+                "DELETE FROM poll_options WHERE poll_id = ?", (poll_id,)
+            )
+            self._db.execute("DELETE FROM poll_polls WHERE id = ?", (poll_id,))
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         self._invalidate_poll_read_cache(poll_id)
 
