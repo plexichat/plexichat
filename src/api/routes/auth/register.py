@@ -88,10 +88,27 @@ def register(
 
     age = body.age
     if age is None and body.age_verified is True:
-        min_age = 13
+        # ``age_verified`` is caller-supplied input, not an age attestation.
+        # Honouring it while the instance-wide age gate is enabled lets any
+        # anonymous caller self-certify past that gate (and the dotted
+        # minimum_age lookup below always falls back to 13). The global gate is
+        # enforced by auth.register() against the real age/DOB, so leave age
+        # as None here and let the manager fail closed instead.
+        age_gate_enabled = False
         if config_util:
-            min_age = config_util.get("authentication.accounts.minimum_age", 13)
-        age = min_age
+            auth_cfg = config_util.get("authentication", {}) or {}
+            if isinstance(auth_cfg, dict):
+                accounts_cfg = auth_cfg.get("accounts", {}) or {}
+                if isinstance(accounts_cfg, dict):
+                    age_gate_enabled = bool(
+                        accounts_cfg.get("age_gate_enabled", False)
+                    )
+        if not age_gate_enabled:
+            age = (
+                config_util.get("authentication.accounts.minimum_age", 13)
+                if config_util
+                else 13
+            )
 
     is_internal = getattr(request.state, "is_internal", False)
 
