@@ -17,9 +17,16 @@ from src.api.schemas.notifications import NotificationsResponse, NotificationInf
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.notifications.exceptions import NotificationNotFoundError
 from src.core.security.hardening import HardeningViolation, parse_id
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.telemetry.scrubbing import redact_secrets
 
 router = APIRouter(tags=["Notifications"])
+
+#: Request-local key prefix for the live channel-view verdict. The suffix is the
+#: full check identity (viewer, server, channel, permission), so a page of rows
+#: from one channel shares one verdict while different channels stay separate.
+#: The memo lives only in the ASGI request cache and is bounded by the page size.
+_NOTIF_CHANNEL_VIEW_KEY = "notif-live-channel-view:"
 
 #: Snowflake ids are at most 19 decimal digits; bound the raw path
 #: segment before parsing so an oversized value cannot reach storage.
@@ -121,7 +128,21 @@ def _filter_notifications_by_live_view(notifications, user_id):
             allowed.append(n)
             continue
         try:
-            granted = bool(has_permission(user_id, sid, "channels.view", cid))
+            # The viewer, server, channel and permission are fixed for every
+            # row from the same channel and cannot change mid-request, yet the
+            # old path re-ran the live verdict once per row. Coalesce identical
+            # checks in the request-local cache; the key carries the full check
+            # identity, so no row can borrow another viewer's or channel's
+            # answer and a revocation is still seen on the next request.
+            key = f"{_NOTIF_CHANNEL_VIEW_KEY}{user_id}:{sid}:{cid}"
+            granted = bool(
+                coalesced_cache_get(
+                    key,
+                    loader=lambda: bool(
+                        has_permission(user_id, sid, "channels.view", cid)
+                    ),
+                )
+            )
         except Exception:
             granted = False
         if granted:
