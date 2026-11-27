@@ -17,6 +17,11 @@ from src.core.security.outbound import OutboundUrlRejected, parse_outbound_url
 #: turn each check into an unbounded scan/allocation.
 MAX_EXEMPT_IDS = 256
 
+#: Rule config is submitted by holders of ``admin.moderation.rules`` and
+#: is persisted as JSON and replayed into matchers. Pydantic materialises
+#: the dict before require_admin_permission runs; cap entries at the gate.
+MAX_RULE_CONFIG_ENTRIES = 64
+
 #: AutoMod AI backend URLs are persisted into the global config and later used
 #: as outbound HTTP targets by the adapters (they POST every moderated message
 #: to them, together with the configured API key). The admin config route is
@@ -139,7 +144,9 @@ class AutomodRuleCreateRequest(BaseModel):
     server_id: SnowflakeID
     name: UIText = Field(..., min_length=1, max_length=100)
     rule_type: RuleTypeValue
-    config: Dict[str, Any]
+    config: Dict[str, Any] = Field(
+        ..., max_length=MAX_RULE_CONFIG_ENTRIES, description="Rule configuration"
+    )
     actions: List[AutomodRuleAction] = Field(
         ..., max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
     )
@@ -160,7 +167,9 @@ class AutomodRuleUpdateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     name: Optional[UIText] = Field(None, min_length=1, max_length=100)
-    config: Optional[Dict[str, Any]] = None
+    config: Optional[Dict[str, Any]] = Field(
+        None, max_length=MAX_RULE_CONFIG_ENTRIES, description="Rule configuration"
+    )
     actions: Optional[List[AutomodRuleAction]] = Field(
         None, max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
     )

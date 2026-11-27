@@ -16,6 +16,12 @@ from src.core.security.outbound import resolve_outbound_url
 MAX_AUTOMOD_ACTIONS = 32
 MAX_AUTOMOD_ID_LIST = 256
 
+# Rule config is submitted by callers holding ``server.automod`` and is
+# stored as JSON, then replayed into matchers on worker start. Pydantic
+# materialises the dict before the route's require_permission call; cap
+# the entry count at the schema gate.
+MAX_AUTOMOD_CONFIG_ENTRIES = 64
+
 # Role permission maps arrive from callers holding ``roles.manage`` and are
 # persisted as a JSON blob by the role create/update handlers. Pydantic
 # materialises the dict before those handlers call ``require_permission`` and
@@ -462,7 +468,9 @@ class AutomodRuleCreateRequest(BaseModel):
 
     name: UIText = Field(..., min_length=1, max_length=100)
     rule_type: str = Field(..., description="Rule type")
-    config: Dict[str, Any] = Field(..., description="Rule configuration")
+    config: Dict[str, Any] = Field(
+        ..., max_length=MAX_AUTOMOD_CONFIG_ENTRIES, description="Rule configuration"
+    )
     actions: List[AutomodRuleAction] = Field(
         ..., max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
     )
@@ -488,7 +496,9 @@ class AutomodRuleUpdateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     name: Optional[UIText] = Field(None, min_length=1, max_length=100)
-    config: Optional[Dict[str, Any]] = None
+    config: Optional[Dict[str, Any]] = Field(
+        None, max_length=MAX_AUTOMOD_CONFIG_ENTRIES, description="Rule configuration"
+    )
     actions: Optional[List[AutomodRuleAction]] = Field(
         None, max_length=MAX_AUTOMOD_ACTIONS
     )
