@@ -238,15 +238,32 @@ def verify_hostname(cert: Any, hostname: Any) -> str:
     raise TLSChainError("certificate SAN does not cover the requested hostname")
 
 
-def verify_pin(cert: Any, pin: Any) -> None:
-    """Verify the leaf's DER SHA-256 fingerprint against a configured pin."""
+def _leaf_pin_digest(cert: Any) -> str:
+    """DER SHA-256 fingerprint of ``cert`` -- the value certificate pins bind to."""
     from cryptography.hazmat.primitives import serialization
 
+    return hashlib.sha256(
+        cert.public_bytes(serialization.Encoding.DER)
+    ).hexdigest()
+
+
+def verify_pin(
+    cert: Any, pin: Any, *, leaf_digest: Optional[str] = None
+) -> None:
+    """Verify the leaf's DER SHA-256 fingerprint against a configured pin.
+
+    A bundle may carry several pins, all binding to the same leaf. Callers
+    iterating over pins should derive ``leaf_digest`` once with
+    :func:`_leaf_pin_digest` and pass it here instead of making each pin
+    re-serialize and re-hash the identical DER bytes.
+    """
     try:
         expected = validate_fingerprint(pin, field="tls pin")
     except TLSConfigValidationError as exc:
         raise TLSChainError("certificate pin is malformed") from exc
-    digest = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+    digest = (
+        leaf_digest if leaf_digest is not None else _leaf_pin_digest(cert)
+    )
     if not constant_time_compare(digest, expected):
         raise TLSChainError("certificate pin does not match the leaf")
 
@@ -264,8 +281,13 @@ def validate_certificate_bundle(
     leaf = certificates[0]
     if hostname:
         verify_hostname(leaf, hostname)
-    for pin in pins:
-        verify_pin(leaf, pin)
+    pins = tuple(pins)
+    if pins:
+        # Every pin binds to the same leaf: serialize + SHA-256 its DER once
+        # rather than once per pin.
+        leaf_digest = _leaf_pin_digest(leaf)
+        for pin in pins:
+            verify_pin(leaf, pin, leaf_digest=leaf_digest)
     return ValidatedChain(
         leaf=leaf,
         certificates=tuple(certificates),
