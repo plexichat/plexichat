@@ -30,6 +30,7 @@ from src.api.schemas.common import (
 )
 from src.core.events.snowflakes import stringify_snowflake_ids
 from .utils import check_host_restriction, require_admin_permission
+from ._audit import log_admin_mutation
 from src.core.dsar import (
     get_admin_requests,
     approve_request,
@@ -213,6 +214,16 @@ async def approve_data_export(request: Request, request_id: SnowflakeIDParam):
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
     logger.info(f"Admin {admin_id} approved data-export request {req_id}")
+    # A DSAR approval is a privileged decision over another user's personal
+    # data: leave a queryable admin_audit_log row in addition to the DSAR
+    # hash-chained event written by the core.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.approve",
+        "dsar_request",
+        req_id,
+    )
     return SuccessResponse(success=True, message="Request approved")
 
 
@@ -247,6 +258,14 @@ async def deny_data_export(
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
     logger.info(f"Admin {admin_id} denied data-export request {req_id}")
+    # Same forced privileged audit trail for the denial decision.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.deny",
+        "dsar_request",
+        req_id,
+    )
     return SuccessResponse(success=True, message="Request denied")
 
 
@@ -282,4 +301,14 @@ async def generate_data_export(request: Request, request_id: SnowflakeIDParam):
             status_code=500,
             detail={"error": {"code": 500, "message": "Export generation failed"}},
         )
+    # Manual generation produces the full DSAR payload for a user: a bulk
+    # export must never complete without an attributable privileged-action
+    # row in the queryable admin audit trail.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.generate",
+        "dsar_request",
+        req_id,
+    )
     return {"success": True, "request": _serialize_request(result)}
