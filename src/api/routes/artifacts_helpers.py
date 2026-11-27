@@ -49,6 +49,7 @@ class _AuthCache:
         "memberships",
         "conversation_servers",
         "conversation_metadata",
+        "capabilities",
     )
 
     def __init__(self) -> None:
@@ -60,6 +61,14 @@ class _AuthCache:
         # validates that scope). Reuse the dict instead of deserializing the
         # identical stored JSON a second time.
         self.conversation_metadata: Dict[int, Dict[str, Any]] = {}
+        # Capability verdicts depend on the artifacts config and license, both
+        # fixed for one request. ``get_capability(feature, explicit_config)``
+        # deliberately bypasses the process cache, so an untyped listing used
+        # to re-evaluate the same "artifacts" gate for the base check and again
+        # for every non-special artifact type. Keys are the closed capability
+        # vocabulary, so this per-request memo is bounded (4 distinct features)
+        # and can never outlive the config snapshot or a license hot-swap.
+        self.capabilities: Dict[str, Any] = {}
 
 
 def _require_server_permission(
@@ -313,21 +322,45 @@ def _artifact_capability_for_type(artifact_type: ArtifactType) -> str:
     return artifact_type_capability(artifact_type)
 
 
-def _artifact_type_enabled(artifact_type: ArtifactType) -> bool:
+def _capability_verdict(feature: str, cache: Optional[_AuthCache] = None) -> Any:
+    """Resolve one artifact capability, reusing a request-local verdict.
+
+    Every gate in a listing passes the same ``config.get("artifacts")``
+    snapshot to ``get_capability``. The explicit-config path intentionally
+    bypasses the process-wide memo so callers observe the exact config they
+    pass; the repeated evaluation inside one request is therefore pure waste.
+    The cache is per request (never shared) and keyed by a closed capability
+    name, so it is bounded and cannot serve a stale license/config verdict to
+    a later request.
+    """
+    if cache is not None:
+        cached = cache.capabilities.get(feature)
+        if cached is not None:
+            return cached
+    info = get_capability(feature, config.get("artifacts", {}) or {})
+    if cache is not None:
+        cache.capabilities[feature] = info
+    return info
+
+
+def _artifact_type_enabled(
+    artifact_type: ArtifactType, cache: Optional[_AuthCache] = None
+) -> bool:
     """Whether an artifact type passed the same gate as a single-artifact GET.
 
     Shared by the untyped listing path so it cannot expose stored types whose
     license/config capability is currently unavailable.
     """
     feature = _artifact_capability_for_type(artifact_type)
-    info = get_capability(feature, config.get("artifacts", {}) or {})
-    return is_usable(info.state)
+    return is_usable(_capability_verdict(feature, cache).state)
 
 
-def _require_artifact_capability(artifact_type: ArtifactType) -> str:
+def _require_artifact_capability(
+    artifact_type: ArtifactType, cache: Optional[_AuthCache] = None
+) -> str:
     """Fail closed when the requested artifact feature is unavailable."""
     feature = _artifact_capability_for_type(artifact_type)
-    info = get_capability(feature, config.get("artifacts", {}) or {})
+    info = _capability_verdict(feature, cache)
     if not is_usable(info.state):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

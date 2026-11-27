@@ -187,9 +187,11 @@ async def list_artifacts(
         auth_id = _parse_optional_id(author_id, "author ID")
 
         # Every list request is subject to the base artifacts capability,
-        # including untyped listings.
-        _require_artifact_capability(ArtifactType.UPLOAD)
+        # including untyped listings. Share one request-local capability memo
+        # with the per-type gates below so the same config-derived verdict is
+        # evaluated once, not once for every artifact type in the listing.
         auth_cache = _AuthCache()
+        _require_artifact_capability(ArtifactType.UPLOAD, cache=auth_cache)
         if conv_id is not None or chan_id is not None or srv_id is not None:
             conv_id, chan_id, srv_id = _validate_artifact_scope(
                 conv_id, chan_id, srv_id, auth_cache
@@ -240,7 +242,7 @@ async def list_artifacts(
             # when their license/config gate was disabled, which the single
             # artifact GET correctly refuses. Same gate, no bypass.
             for artifact_type_value in types:
-                _require_artifact_capability(artifact_type_value)
+                _require_artifact_capability(artifact_type_value, cache=auth_cache)
 
         filters: Dict[str, Any] = {
             "sort_by": sort_by,
@@ -258,7 +260,7 @@ async def list_artifacts(
             # the COUNT query consistent (so pagination stays correct) instead
             # of fetching disabled-type rows and dropping them after the fact.
             filters["artifact_type"] = [
-                t for t in ArtifactType if _artifact_type_enabled(t)
+                t for t in ArtifactType if _artifact_type_enabled(t, cache=auth_cache)
             ]
         if status_filter is not None:
             valid_statuses = {s.value for s in ArtifactStatus}
