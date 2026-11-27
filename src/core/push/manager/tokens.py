@@ -8,10 +8,18 @@ from src.core.notifications.manager.push import (
     decrypt_push_token,
     encrypt_push_token,
 )
-from src.utils.encryption import blind_index, generate_snowflake_id
+from src.utils.encryption import (
+    blind_index,
+    blind_index_with_key,
+    generate_snowflake_id,
+)
 
 from ..exceptions import PermissionDeniedError
-from .base import PUSH_TOKEN_BLIND_INDEX_SCOPE, PushManagerBase
+from .base import (
+    PUSH_TOKEN_BLIND_INDEX_SCOPE,
+    PushManagerBase,
+    _FANOUT_TOKEN_INDEX_KEY,
+)
 
 
 def _is_genuine_token_owner(owner_id: Any, user_id: Any) -> bool:
@@ -149,6 +157,13 @@ class TokenMixin(PushManagerBase):
 
     @staticmethod
     def _token_blind_index(plain_token: str) -> str:
+        # Within a device fan-out the scope subkey was already derived
+        # once (see ``_fanout_push_config``); reuse it so N tokens cost N
+        # data hashes instead of N scope-key derivations. The per-token
+        # hash and the resulting index are byte-for-byte unchanged.
+        index_key = _FANOUT_TOKEN_INDEX_KEY.get()
+        if index_key is not None:
+            return blind_index_with_key(plain_token, index_key)
         return blind_index(plain_token, PUSH_TOKEN_BLIND_INDEX_SCOPE)
 
     @staticmethod

@@ -12,7 +12,13 @@ import utils.logger as logger
 
 from src.core.security.hardening import parse_id
 
-from .base import PushManagerBase
+from src.utils.encryption import blind_index_scope_key
+
+from .base import (
+    PUSH_TOKEN_BLIND_INDEX_SCOPE,
+    PushManagerBase,
+    _FANOUT_TOKEN_INDEX_KEY,
+)
 from .async_fanout import (
     DEFAULT_CONCURRENCY,
     DEFAULT_ITEM_TIMEOUT_S,
@@ -93,7 +99,13 @@ _FANOUT_PUSH_CONFIG: "ContextVar[Optional[Dict[str, Any]]]" = ContextVar(
 
 @contextmanager
 def _fanout_push_config() -> Iterator[None]:
-    """Resolve push config once and expose it to every device in the fan-out."""
+    """Resolve fan-out invariants once for every device in the fan-out.
+
+    Both the process-wide ``push_notifications`` config and the push-token
+    blind-index scope subkey are invariants of the whole fan-out. Deriving
+    the subkey here means N device tokens cost one scope derivation plus N
+    per-token hashes, instead of N scope-key derivations on top.
+    """
     try:
         import utils.config as config
 
@@ -103,11 +115,23 @@ def _fanout_push_config() -> Iterator[None]:
         # the transports see no credentials and skip delivery, never a stale
         # or partial configuration.
         push_config = {}
-    token = _FANOUT_PUSH_CONFIG.set(push_config)
+    config_token = _FANOUT_PUSH_CONFIG.set(push_config)
+    # Derive the scope subkey once. A failure leaves the ContextVar at its
+    # None default, so ``_token_blind_index`` keeps the original per-token
+    # derivation and the fan-out proceeds exactly as before.
+    key_token = None
+    try:
+        key_token = _FANOUT_TOKEN_INDEX_KEY.set(
+            blind_index_scope_key(PUSH_TOKEN_BLIND_INDEX_SCOPE)
+        )
+    except Exception:
+        key_token = None
     try:
         yield
     finally:
-        _FANOUT_PUSH_CONFIG.reset(token)
+        if key_token is not None:
+            _FANOUT_TOKEN_INDEX_KEY.reset(key_token)
+        _FANOUT_PUSH_CONFIG.reset(config_token)
 
 
 def _serialized_value_bytes(value: Any) -> int:

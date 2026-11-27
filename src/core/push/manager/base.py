@@ -7,6 +7,7 @@ contract the behaviour mixins implement, so no mixin imports another one.
 """
 
 import threading
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Tuple
 
 import utils.logger as logger
@@ -14,6 +15,21 @@ from src.core.security.hardening import require_identifier
 
 # Blind-index scope used for constant-time-ish lookup of encrypted tokens.
 PUSH_TOKEN_BLIND_INDEX_SCOPE = "push_token"
+
+# Per-fan-out push-token blind-index scope key. ``blind_index`` derives
+# ``blake2b(root_key, key=PUSH_TOKEN_BLIND_INDEX_SCOPE)`` on every call, but
+# that subkey is an invariant of the root key and the constant scope -- it
+# never depends on the individual device token. A device fan-out indexes
+# every token with the same scope, so derive the subkey once and reuse it.
+# A ContextVar keeps it request-scoped: the async fan-out hands each device
+# to ``asyncio.to_thread``, which copies the calling context, and the token
+# is reset when the fan-out ends so a later request re-reads the root key
+# after a KEK rotation instead of reusing a stale subkey. Direct callers
+# outside a fan-out see the default ``None`` and keep the original
+# per-token derivation.
+_FANOUT_TOKEN_INDEX_KEY: "ContextVar[Optional[bytes]]" = ContextVar(
+    "push_fanout_token_index_key", default=None
+)
 
 
 class PushManagerBase:
