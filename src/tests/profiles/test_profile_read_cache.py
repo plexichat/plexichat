@@ -96,6 +96,17 @@ class _CountingProfilesDB:
 
     def execute(self, sql, params=()):
         self.executed.append((sql, params))
+        # Apply simple UPDATEs so a write through the manager changes the
+        # stored row; the fake DB must not leave a stale row behind.
+        stripped = sql.lstrip().upper()
+        if stripped.startswith("UPDATE USER_PROFILES SET"):
+            assignments = sql.split("SET", 1)[1].split("WHERE", 1)[0]
+            columns = [
+                part.strip().split("=", 1)[0].strip()
+                for part in assignments.split(",")
+            ]
+            for column, value in zip(columns, tuple(params)):
+                self.profile[column] = value
         return None
 
 
@@ -224,9 +235,10 @@ async def test_profile_mutation_invalidates_cached_reads(env):
     assert len(env.db.profile_fetch_calls) == 1
 
     # A real profile write changes the stored data and must evict every
-    # credential's cached copy of this profile.
-    env.db.profile["pronouns"] = "she/her"
+    # credential's cached copy of this profile. The write goes through the
+    # manager (and the fake DB applies it), so this exercises a genuine change.
     ProfileManager(env.db).update_profile(PROFILE_UID, pronouns="she/her")
+    assert env.db.profile["pronouns"] == "she/her"
 
     after = await _read(PROFILE_UID, alice)
     assert after["profile"]["pronouns"] == "she/her"

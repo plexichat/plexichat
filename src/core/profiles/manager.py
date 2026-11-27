@@ -390,9 +390,17 @@ class ProfileManager:
         """
         self._ensure_profile_row(user_id)
 
+        # Resolve the persisted row once. It is both the unchanged-value
+        # comparison base and the response body for an idempotent PATCH, so a
+        # repeated identical settings save performs no write, no cache
+        # invalidation and no second read. Validation/normalisation below still
+        # runs for every supplied field before this short-circuit is reached.
+        current = self._get_profile_data(user_id)
+
         now = self._get_timestamp()
         sets: List[str] = ["updated_at = ?"]
         params: List[Any] = [now]
+        changed = False
 
         if bio is not None:
             bio = _bounded_text(bio, "bio", self.MAX_BIO_LENGTH)
@@ -404,8 +412,11 @@ class ProfileManager:
                 raise ValueError(f"Bio contains unsafe content: {exc}") from exc
             # Normalise empty bio to NULL so it is indistinguishable from
             # "never set", matching the other optional text fields.
-            sets.append("bio = ?")
-            params.append(bio if bio else None)
+            bio = bio if bio else None
+            if bio != current.get("bio"):
+                sets.append("bio = ?")
+                params.append(bio)
+                changed = True
 
         if banner_url is not None:
             # A single gate for both the scheme allowlist and internal hosts;
@@ -413,43 +424,60 @@ class ProfileManager:
             banner_url = _bounded_text(banner_url, "banner_url", MAX_PROFILE_URL_LENGTH)
             if banner_url:
                 banner_url = _validate_profile_url(banner_url, "banner_url")
-            sets.append("banner_url = ?")
-            params.append(banner_url if banner_url else None)
+            banner_url = banner_url if banner_url else None
+            if banner_url != current.get("banner_url"):
+                sets.append("banner_url = ?")
+                params.append(banner_url)
+                changed = True
 
         if social_links is not None:
             validated = self._validate_social_links(social_links)
-            sets.append("social_links = ?")
-            params.append(json.dumps(validated))
+            if validated != current.get("social_links"):
+                sets.append("social_links = ?")
+                params.append(json.dumps(validated))
+                changed = True
 
         if pronouns is not None:
             pronouns = _bounded_text(pronouns, "pronouns", self.MAX_PRONOUNS_LENGTH)
-            sets.append("pronouns = ?")
-            params.append(pronouns if pronouns else None)
+            pronouns = pronouns if pronouns else None
+            if pronouns != current.get("pronouns"):
+                sets.append("pronouns = ?")
+                params.append(pronouns)
+                changed = True
 
         if location is not None:
             location = _bounded_text(location, "location", self.MAX_LOCATION_LENGTH)
-            sets.append("location = ?")
-            params.append(location if location else None)
+            location = location if location else None
+            if location != current.get("location"):
+                sets.append("location = ?")
+                params.append(location)
+                changed = True
 
         if timezone is not None:
             timezone = _bounded_text(timezone, "timezone", self.MAX_TIMEZONE_LENGTH)
-            sets.append("timezone = ?")
-            params.append(timezone if timezone else None)
+            timezone = timezone if timezone else None
+            if timezone != current.get("timezone"):
+                sets.append("timezone = ?")
+                params.append(timezone)
+                changed = True
 
-        # len(params) > 1 means caller supplied at least one field
-        # beyond updated_at; otherwise this is an idempotent no-op.
-        if len(params) > 1:
+        if changed:
             params.append(user_id)
             self._db.execute(
                 f"UPDATE user_profiles SET {', '.join(sets)} WHERE user_id = ?",
                 tuple(params),
             )
+            logger.debug(f"User {user_id} updated their profile")
+            # Drop every viewer's cached copy of this profile after the write.
+            invalidate_profile_read_cache(user_id)
+            result = self.get_profile(user_id)
+            return result if result else {}
 
-        logger.debug(f"User {user_id} updated their profile")
-        # Drop every viewer's cached copy of this profile after the write.
-        invalidate_profile_read_cache(user_id)
-        result = self.get_profile(user_id)
-        return result if result else {}
+        # No supplied value differs from the stored row: nothing was written,
+        # so no viewer's cache was invalidated and the row just read is still
+        # current. Return it directly instead of resolving it a second time.
+        logger.debug(f"User {user_id} profile update was an idempotent no-op")
+        return _strip_internal_keys(current)
 
     def set_custom_status(
         self,
