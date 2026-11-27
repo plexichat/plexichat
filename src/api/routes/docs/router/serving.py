@@ -35,7 +35,10 @@ class ServingMixin:
             raise HTTPException(404, detail="Page not found")
         file_path = resolved
 
-        source_key = f"{file_path.resolve()}|{mtime_ns}"
+        # ``file_path`` is already the resolved canonical path above.
+        # Resolving it again for the cache key walked the same path a second
+        # time with lstat on every request, including HTML cache hits.
+        source_key = f"{file_path}|{mtime_ns}"
         html_key = self._build_html_cache_key(source_key, title, current_path, conf)
 
         if conf.cache.enabled and conf.cache.cache_html:
