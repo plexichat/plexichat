@@ -531,11 +531,18 @@ class DSARLog:
                         # entry be “verified” under the wrong algorithm.
                         key = self._chain_keys.get(str(entry_key_id))
                         if not key:
+                            # SECURITY: a key id is chain-internal metadata. Return
+                            # only a generic status; the identifying detail stays
+                            # server-side in the operator log.
+                            logger.error(
+                                "DSAR chain verification: unknown key id at line %d",
+                                line_num,
+                            )
                             return (
                                 False,
                                 count,
                                 f"Chain broken at line {line_num}: "
-                                f"unknown chain key id {entry_key_id!r}",
+                                f"unknown chain key id",
                             )
                         keyed_seen = True
                         calculated_checksum = hmac.new(
@@ -615,7 +622,15 @@ class DSARLog:
 
             return True, count, None
         except Exception as e:
-            return False, count, str(e)
+            # SECURITY: raw exception text is server-side only. A JSONDecodeError
+            # embeds the offending record (including its hashes) and an OSError
+            # embeds the absolute audit-log path, so neither may be returned to
+            # a caller. Scrub the detail into the log; return a generic status.
+            logger.error(
+                "DSAR audit chain verification error: %s",
+                redact_secrets(str(e)),
+            )
+            return False, count, "Chain verification failed"
 
     def get_requests_by_status(self, status: str) -> List[Dict]:
         """Reads the log to find requests with a specific status."""
