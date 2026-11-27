@@ -870,6 +870,12 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # refusal must reach the queryable DB audit table even when an
         # operator configured file-only auditing.
         "server_role.create",
+        # A refused channel-settings update is a managed write refusal. A
+        # caller without server-wide channels.manage is denied with a 403, so
+        # the failed ``server_channel.update`` row emitted on that denial must
+        # reach the queryable DB audit table even when an operator configured
+        # file-only auditing.
+        "server_channel.update",
     }
 )
 
