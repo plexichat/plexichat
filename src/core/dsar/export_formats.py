@@ -11,6 +11,7 @@ encryption on top to avoid double-encrypting and to behave like every other
 uploaded file in the system.
 """
 
+import hashlib
 import io
 import json
 import time
@@ -117,8 +118,6 @@ class ExportFormatGenerator:
         return returned_path, size
 
     def _checksum(self, data: bytes) -> str:
-        import hashlib
-
         return hashlib.sha256(data).hexdigest()
 
     def generate_json(
