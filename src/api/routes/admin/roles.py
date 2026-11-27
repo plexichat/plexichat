@@ -744,40 +744,67 @@ async def update_role(
         "WHERE id = ? AND is_system = 0 AND position < ?"
     )
     query = template.format(assignments=", ".join(updates))
-    cursor = db.execute(query, params)
-    rowcount = getattr(cursor, "rowcount", None)
-    if isinstance(rowcount, int) and rowcount <= 0:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": {
-                    "code": 409,
-                    "message": "Role changed concurrently, retry",
-                }
+
+    # The role's permission map and its operator trail are one state
+    # transition. Database.execute() auto-commits outside an explicit
+    # transaction, so a failed admin_audit_log INSERT would otherwise leave
+    # widened/narrowed scopes with no audit row. Keep both writes atomic; the
+    # sink swallows storage errors and returns False, so inspect its verdict
+    # and roll the privilege write back when the audit row did not land.
+    supports_txn = callable(getattr(db, "begin_transaction", None))
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        cursor = db.execute(query, params)
+        rowcount = getattr(cursor, "rowcount", None)
+        if isinstance(rowcount, int) and rowcount <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": {
+                        "code": 409,
+                        "message": "Role changed concurrently, retry",
+                    }
+                },
+            )
+
+        from src.core.admin.permissions import log_admin_action
+
+        logged = log_admin_action(
+            db,
+            admin_id,
+            "role.update",
+            "admin_role",
+            role_id,
+            {
+                "description": role_data.description,
+                "permissions_updated": role_data.permissions is not None,
             },
+            request.client.host if request.client else "unknown",
         )
+        if logged is False:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Failed to record role update audit",
+                    }
+                },
+            )
+        if supports_txn:
+            db.commit()
+    except Exception:
+        if supports_txn:
+            db.rollback()
+        raise
 
     # Editing a role's scopes changes the effective privileges of every
-    # holder.  Drop the cached auth context so a bearer/cookie token cannot
-    # keep answering with the pre-edit permission map.
+    # holder. Drop the cached auth context only after the privilege write and
+    # its audit row have committed together, so a token cannot keep answering
+    # with the pre-edit permission map.
     invalidate_privilege_caches()
     invalidate_admin_read_caches()
-
-    # Log the action
-    from src.core.admin.permissions import log_admin_action
-
-    log_admin_action(
-        db,
-        admin_id,
-        "role.update",
-        "admin_role",
-        role_id,
-        {
-            "description": role_data.description,
-            "permissions_updated": role_data.permissions is not None,
-        },
-        request.client.host if request.client else "unknown",
-    )
 
     return SuccessResponse(success=True, message="Role updated successfully")
 
