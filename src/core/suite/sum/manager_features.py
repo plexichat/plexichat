@@ -102,12 +102,12 @@ class SumManagerFeatures(SumManagerProtocol):
         # Criteria and message are serialized into the workbook blob and read
         # back on every viewport/list call. Without a ceiling a single rule
         # could persist an unbounded JSON string (storage/CPU DoS).
-        criteria = dict(
-            bound_workspace_json(
-                criteria, field="validation criteria", error_cls=SumValidationError
-            )
-            or {}
-        )
+        # Keep the CanonicalJSONDict the size gate returns: coercing it to a
+        # plain dict drops the exact compact JSON already derived, forcing
+        # _json to serialize the bounded criteria a second time.
+        criteria = bound_workspace_json(
+            criteria, field="validation criteria", error_cls=SumValidationError
+        ) or {}
         if message:
             message = bound_workspace_text(
                 message, "validation message", error_cls=SumValidationError
@@ -381,22 +381,19 @@ class SumManagerFeatures(SumManagerProtocol):
         # Both objects are serialized into the workbook file and echoed on
         # every list/viewport read, so apply the same JSON-object ceiling used
         # for cell styles to this unbounded metadata path too.
-        criteria = dict(
-            bound_workspace_json(
-                criteria,
-                field="conditional format criteria",
-                error_cls=SumValidationError,
-            )
-            or {}
-        )
-        style = dict(
-            bound_workspace_json(
-                style,
-                field="conditional format style",
-                error_cls=SumValidationError,
-            )
-            or {}
-        )
+        # Preserve the CanonicalJSONDict from each size gate: coercing to a
+        # plain dict discards the serialized bytes and makes _json re-encode
+        # both bounded objects a second time in this write request.
+        criteria = bound_workspace_json(
+            criteria,
+            field="conditional format criteria",
+            error_cls=SumValidationError,
+        ) or {}
+        style = bound_workspace_json(
+            style,
+            field="conditional format style",
+            error_cls=SumValidationError,
+        ) or {}
         rule_id = self._generate_id()
         now = int(time.time() * 1000)
 
