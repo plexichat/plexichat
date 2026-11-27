@@ -117,14 +117,35 @@ def _require_export_channel_view(servers_mod, cid, user_id) -> None:
                 if isinstance(backing, dict)
                 else getattr(backing, "id", None)
             )
-            if channel_id is None or not callable(get_channel):
+            if channel_id is None:
                 raise _export_not_found()
             try:
-                if get_channel(int(channel_id), user_id) is None:
+                channel_id = int(channel_id)
+            except (TypeError, ValueError):
+                raise _export_not_found()
+            # Reuse the srv_channels row the reverse lookup already loaded. The
+            # row-accepting gate makes the same live membership + channels.view
+            # decision as get_channel(channel_id, user_id) without a second
+            # ``SELECT * FROM srv_channels`` of the identical row. Stub servers
+            # modules that predate the row gate keep the authoritative get_channel
+            # path, so no access is loosened.
+            visible = None
+            row_gate = getattr(servers_mod, "channel_row_visible", None)
+            if callable(row_gate):
+                try:
+                    visible = bool(row_gate(backing, user_id))
+                except Exception:
+                    visible = None
+            if visible is None:
+                if not callable(get_channel):
                     raise _export_not_found()
-            except HTTPException:
-                raise
-            except Exception:
+                try:
+                    visible = get_channel(channel_id, user_id) is not None
+                except HTTPException:
+                    raise
+                except Exception:
+                    raise _export_not_found()
+            if not visible:
                 raise _export_not_found()
     # No server channel backs this id: a genuine DM/group conversation whose
     # access is gated by the participation check in the caller.
