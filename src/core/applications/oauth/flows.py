@@ -890,7 +890,17 @@ class OAuth2Flow:
             )
             return False
 
-        if user_id is not None and token_record["user_id"] != user_id:
+        # SECURITY: only a genuine int owner id from the authoritative
+        # ``app_oauth_tokens`` row may attest that the caller owns the
+        # token. A malformed-but-coercible value (7.0 for caller 7,
+        # True for caller 1) compares equal to a non-owner and would let
+        # them revoke someone else's token with the real secret. Require
+        # a genuine int owner id and fail closed; ``type()`` (not
+        # ``isinstance``) also rejects ``bool``, an int subclass.
+        token_owner_id = token_record["user_id"]
+        if user_id is not None and not (
+            type(token_owner_id) is int and token_owner_id == int(user_id)
+        ):
             logger.warning(
                 f"Token revocation denied for {parsed['id']}: "
                 f"user {user_id} does not own the token"
