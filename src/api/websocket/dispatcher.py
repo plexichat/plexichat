@@ -1566,6 +1566,26 @@ class GatewayDispatcher:
         for conn in connections:
             if not conn.is_authenticated:
                 continue
+            # LIVE choke-point re-check. The participant set resolved above
+            # is the audience at resolution time, but a participant can be
+            # removed before this send (and a caller may hand in a snapshot
+            # resolved even earlier). Every other private LIVE fan-out
+            # re-checks current access here in ``_live_dispatch_authorized``;
+            # this path did not, so a removed participant kept receiving
+            # private ratchet metadata on an open socket. RESUME replay of
+            # this frame already re-checks the same (None, conversation_id)
+            # scope. A verified removal withholds the frame; an unavailable
+            # authority keeps the established LIVE fallback. A ratchet frame
+            # has no actor, so only the membership arms apply.
+            if not self._live_dispatch_authorized(
+                getattr(conn, "user_id", None), (None, conversation_id)
+            ):
+                logger.debug(
+                    f"Dropping live RATCHET_UPDATE for connection "
+                    f"{conn.connection_id}: no longer a participant in "
+                    f"conversation {conversation_id}"
+                )
+                continue
             # F9: ratchet rotations must be sequenced and recorded in the
             # session replay buffer exactly like every other dispatched
             # event. Previously the frame was built once without an ``s``
