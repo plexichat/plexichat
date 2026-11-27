@@ -1,3 +1,4 @@
+import stat
 import time
 import threading
 from typing import Optional
@@ -334,7 +335,15 @@ class DSARHarvester:
 
             removed = 0
             for path in base.rglob("*"):
-                if not path.is_file():
+                # One stat serves both the regular-file gate and the
+                # retention-mtime check. ``Path.is_file()`` used to stat the
+                # candidate for the existence gate and ``path.stat()`` below
+                # stat'd the same export file again on every sweep cycle.
+                try:
+                    file_stat = path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(file_stat.st_mode):
                     continue
                 rel = str(path.relative_to(base)).replace("\\", "/")
                 # Referenced paths are stored as f"dsar/{date}/name.ext";
@@ -342,7 +351,7 @@ class DSARHarvester:
                 if any(str(ref).endswith(rel) for ref in referenced):
                     continue
                 try:
-                    if path.stat().st_mtime < cutoff:
+                    if file_stat.st_mtime < cutoff:
                         path.unlink()
                         removed += 1
                 except OSError as oe:
