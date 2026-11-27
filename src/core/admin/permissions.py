@@ -778,6 +778,11 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "approval.approve",
         "approval.reject",
         "approval.cancel",
+        # Changing a user's account tier alters entitlements/account state and
+        # is recorded as ``user.tier.update``. A disabled DB-audit config or a
+        # failed system alert must not hide the row, and stale request-scoped
+        # admin authorization snapshots must be dropped after the mutation.
+        "user.tier.update",
     }
 )
 

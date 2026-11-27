@@ -12,6 +12,7 @@ from src.api.schemas.admin import (
     UserNotesUpdate,
 )
 from src.api.schemas.common import SuccessResponse
+from .._audit import log_admin_mutation
 from ..utils import check_host_restriction, require_admin_permission
 from .base import AdminUsersRouterProtocol
 
@@ -202,6 +203,20 @@ class ManagementMixin(AdminUsersRouterProtocol):
                 import utils.logger as logger
 
                 logger.debug(f"admin user management alert failed: {alert_error}")
+
+            # Changing the target's tier alters its entitlements/account state.
+            # Record it through the shared privileged sink so the row is forced
+            # to the queryable DB audit table even under file-only auditing, and
+            # stale request-scoped admin authorization snapshots are dropped
+            # before any later check in this request.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.tier.update",
+                "user",
+                uid,
+                {"new_tier": update.tier},
+            )
 
             return SuccessResponse(
                 success=True, message="User tier updated successfully"
