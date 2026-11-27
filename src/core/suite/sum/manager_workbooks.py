@@ -21,6 +21,7 @@ from ..boundaries import (
 )
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
+    GRANT_ISSUER_ACTIVE_SQL,
     SumConflictError,
     SumNotFoundError,
     SumPermissionError,
@@ -379,7 +380,8 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "EXISTS (SELECT 1 FROM sum_grants g "
             "WHERE g.workbook_id = sum_workbooks.id AND g.subject_id = ? "
             "AND g.revoked_at IS NULL "
-            "AND (g.expires_at IS NULL OR g.expires_at > ?)))"
+            "AND (g.expires_at IS NULL OR g.expires_at > ?) "
+             "AND " + GRANT_ISSUER_ACTIVE_SQL + "))"
         )
         params: list = [1 if template else 0, user_id, user_id, user_id, now]
         if scope is not None:

@@ -20,6 +20,24 @@ MAX_SNAPSHOT_CELLS = 200_000
 MAX_CSV_ROWS = 10_000
 MAX_CSV_COLUMNS = 100
 
+# A PlexiSum workbook grant is a capability minted by ``created_by``. Issuing
+# one requires live owner/share authority (the HTTP request authenticates the
+# issuer), but the grant row's own ``revoked_at`` / ``expires_at`` flags are not
+# an authorization decision on that issuer: the admin status-toggle writes
+# ``account_locked = 1`` and the deletion freeze writes
+# ``deletion_status = 'frozen'`` straight into ``auth_users`` without touching
+# ``sum_grants``. A grant minted while the issuer was active would keep giving
+# a collaborator view/edit access (and realtime viewer fan-out) on every worker
+# after the issuer was disabled. Re-run the issuer-state gate at every grant
+# consumption point, inside SQL so there is no cross-worker cache to clear,
+# and fail closed on a missing, locked, frozen or malformed issuer row.
+# Unqualified ``created_by`` binds to the outer sum_grants row in each caller.
+GRANT_ISSUER_ACTIVE_SQL = (
+    "EXISTS (SELECT 1 FROM auth_users u WHERE u.id = created_by "
+    "AND COALESCE(u.account_locked, 0) = 0 "
+    "AND LOWER(COALESCE(u.deletion_status, 'active')) IN ('active', 'none', ''))"
+)
+
 # CSV import classifies every non-empty cell with this ASCII-only numeric
 # pattern in a tight rows x columns loop (up to MAX_CSV_ROWS * MAX_CSV_COLUMNS
 # calls per import). Compile it once at import instead of re-submitting the same

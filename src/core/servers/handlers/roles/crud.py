@@ -200,12 +200,32 @@ class RoleCrudMixin(RoleHandlerProtocol):
                     "SELECT pg_advisory_xact_lock(?, ?)",
                     (141, int(server_id) & 0x3FFFFFFF),
                 )
+                # Namespace 143 is the server-scoped permission guard shared
+                # with update_role (which always takes 142 -> 143). Taking it
+                # after the role-quota lock keeps the order ascending (141 ->
+                # 143) with no cycle, and serialises the authoritative verdict
+                # below against a concurrent roles.manage revocation.
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(server_id) & 0x3FFFFFFF),
+                )
             except Exception:
                 self.db.rollback()
                 raise
         try:
             if not is_postgres:
                 self.db.begin_transaction()
+
+            # SECURITY: the ``roles.manage`` gate and the grantability ceiling
+            # above were computed BEFORE this transaction and its advisory
+            # locks. ``update_role`` rewrites permission bits under the shared
+            # 142 -> 143 advisory locks, so a revocation can land in the
+            # check->write gap and still mint a role carrying permissions the
+            # editor no longer holds. Re-derive both verdicts from
+            # authoritative state under the held transaction and fail closed.
+            self.manager.require_permission(user_id, server_id, "roles.manage")
+            fresh_editor_perms = self.get_permissions(user_id, server_id)
+            check_permissions_grantable(fresh_editor_perms, permissions)
 
             cursor = self.db.execute(
                 _ATOMIC_ROLE_INSERT_SQL,
