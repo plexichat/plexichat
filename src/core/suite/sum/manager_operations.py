@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .schema import (
     SUM_OPERATION_TYPES,
@@ -38,10 +38,17 @@ class SumManagerOperations(SumManagerProtocol):
         sheet_id: int,
         cells: List[Dict[str, Any]],
         user_id: int,
+        workbook: Optional[Dict[str, Any]] = None,
     ) -> None:
-        workbook = self._db.fetch_one(
-            "SELECT owner_id FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
-        )
+        # Reuse the sum_workbooks row the caller already loaded with
+        # ``_workbook`` (apply_operation / sort_range / import_csv). That
+        # helper issues ``SELECT * FROM sum_workbooks WHERE id = ?``; reading
+        # owner_id here re-read the identical row on every cell mutation.
+        # Direct callers without the row keep the original lookup.
+        if workbook is None:
+            workbook = self._db.fetch_one(
+                "SELECT owner_id FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
+            )
         # SECURITY: the authoritative sum_workbooks.owner_id vouches for the
         # caller's ownership only while it is a genuine integer id. Coercing a
         # malformed-but-coercible value with int() ("05"->5, 5.9->5, True->1)
@@ -167,7 +174,8 @@ class SumManagerOperations(SumManagerProtocol):
                 raise SumStorageError("Workbook file could not be updated") from exc
 
             self._check_range_permissions(
-                int(workbook_id), int(sheet_id), normalized, user_id
+                int(workbook_id), int(sheet_id), normalized, user_id,
+                workbook=workbook,
             )
 
             self._append_op_durable(

@@ -92,7 +92,8 @@ class SumManagerData(SumManagerProtocol):
                 guard_cells.append({"row": overlap_start, "column": column_start})
         if guard_cells:
             self._check_range_permissions(
-                int(workbook_id), int(sheet_id), guard_cells, user_id
+                int(workbook_id), int(sheet_id), guard_cells, user_id,
+                workbook=workbook,
             )
 
         data = self._file_bytes(workbook_id)
@@ -419,7 +420,9 @@ class SumManagerData(SumManagerProtocol):
         current_revision = int(workbook["current_revision"])
         if int(base_revision) != current_revision:
             raise SumConflictError(f"Workbook revision is {current_revision}")
-        self._check_range_permissions(int(workbook_id), int(sheet_id), cells, user_id)
+        self._check_range_permissions(
+            int(workbook_id), int(sheet_id), cells, user_id, workbook=workbook
+        )
         # One monotonic revision per chunk keeps every acknowledged operation
         # at a distinct revision (the single-revision-per-chunk shortcut broke
         # replay determinism and the client's one-op-one-revision invariant).
