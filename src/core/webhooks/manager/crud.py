@@ -363,6 +363,12 @@ class WebhookCRUDMixin(WebhookManagerTrait):
         if not self._check_manage_webhooks_permission(
             user_id, row["server_id"], row["channel_id"]
         ):
+            # A refused webhook update is an authorization-boundary failure:
+            # the success path writes through the forced sink, so the refusal
+            # must leave the same queryable trail with one fixed reason only.
+            self._audit_webhook_denial(
+                user_id, "webhook.update", webhook_id, "not_allowed"
+            )
             raise PermissionDeniedError(
                 "Missing permission to manage webhooks", "webhooks.manage"
             )
@@ -394,6 +400,9 @@ class WebhookCRUDMixin(WebhookManagerTrait):
             if not self._check_manage_webhooks_permission(
                 user_id, row["server_id"], channel_id
             ):
+                self._audit_webhook_denial(
+                    user_id, "webhook.update", webhook_id, "not_allowed"
+                )
                 raise PermissionDeniedError(
                     "Missing permission to manage webhooks in target channel",
                     "webhooks.manage",
@@ -518,6 +527,11 @@ class WebhookCRUDMixin(WebhookManagerTrait):
         if not self._check_manage_webhooks_permission(
             user_id, row["server_id"], row["channel_id"]
         ):
+            # Token regeneration mints a fresh credential; a refusal is a
+            # credential-boundary failure and must reach the forced sink.
+            self._audit_webhook_denial(
+                user_id, "webhook.regenerate", webhook_id, "not_allowed"
+            )
             raise PermissionDeniedError(
                 "Missing permission to manage webhooks", "webhooks.manage"
             )
