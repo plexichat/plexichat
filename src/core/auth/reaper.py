@@ -222,7 +222,29 @@ class AccountReaper:
         logger.info(f"Reaper: Beginning harvest for {len(purge_list)} accounts")
 
         for user in purge_list:
-            self.purge_user(user["id"], user["username"])
+            # Per-account error isolation: a single account whose erasure
+            # raises must not abort the whole harvest cycle, or every other
+            # scheduled deletion behind it is starved (a denial of service
+            # on GDPR erasure). Record the failure as a tamper-evident audit
+            # event naming the account with a fixed reason, then continue.
+            uid = user["id"]
+            try:
+                self.purge_user(uid, user["username"])
+            except Exception as exc:
+                self._log.log_event(
+                    uid,
+                    "PURGE_FAILED",
+                    f"user:{uid}",
+                    {"reason": "harvest_purge_exception"},
+                )
+                logger.error(
+                    "Reaper: Purge failed for user %s (%s) during harvest; "
+                    "continuing batch: %s",
+                    uid,
+                    user["username"],
+                    exc,
+                )
+                continue
 
     def _cleanup_ws_tickets(self):
         """Purge expired single-use gateway tickets.
