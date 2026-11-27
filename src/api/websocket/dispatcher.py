@@ -1095,8 +1095,22 @@ class GatewayDispatcher:
         consulted at all (uninitialized module, raising lookup, no source
         wired), the frame falls back to the primary audience derivation at emit
         time rather than failing every channel-scoped event closed.
-        Scope-less events (user alerts, READY, status, ...) are unaffected.
+        Scope-less events (user alerts, READY, status, ...) skip the
+        channel/DM arms; only a verified two-way block withholds them.
         """
+        # A two-way block can be established after the producer resolved its
+        # audience: the router and private-channel emitters filter blocks at
+        # emit time, as do server-channel typing and presence targets. That
+        # audience is a routing hint resolved (and often memoized) BEFORE the
+        # send, so a just-blocked party could still receive the actor's frame
+        # on an open socket. The block arm used to sit only in the DM branch,
+        # below the early returns for scope-less and server-scoped frames, so
+        # it never ran for those LIVE paths. Re-check verified blocks at the
+        # very top of this choke point so every frame carrying an actor is
+        # covered. An unwired/raising source keeps the surrounding LIVE
+        # fallback policy.
+        if _live_dm_blocked(user_id, actor_id):
+            return False
         if scope is None:
             return True
         if not isinstance(scope, (list, tuple)) or len(scope) != 2:
@@ -1200,14 +1214,8 @@ class GatewayDispatcher:
                 return True
 
         # DM / payload-derived scope: accept only on a positive verdict.
-        # A two-way block can be established after the producer resolved its
-        # audience (both the router and the channel-recipient emitter filter
-        # blocks at emit time). Re-check it at this final LIVE choke point so a
-        # just-blocked party cannot keep receiving the actor's private DM frame
-        # on an already-open socket. Only a verified block withholds; an
-        # unwired/raising source keeps the surrounding LIVE fallback policy.
-        if _live_dm_blocked(user_id, actor_id):
-            return False
+        # (The verified two-way block re-check now runs at the top of this
+        # gate for every scope; see above.)
         # Track whether any authoritative source actually returned a verdict so
         # an entirely unavailable source does not fail every event closed.
         verified = False
