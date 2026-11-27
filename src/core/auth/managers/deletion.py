@@ -197,7 +197,54 @@ class DeletionMixin(AuthManagerProtocol):
         # the reaper's optional auth hook (e.g. logout_all during rollback
         # protection) expects that module, not a config dict.
         reaper = AccountReaper(self._db, self)
-        reaper.purge_user(user_id, row["username"])
+        # REAPER_PURGE_POSTCONDITION_GUARD -- fail closed when the reaper
+        # did not actually erase the account. AccountReaper.purge_user
+        # catches erasure errors internally and returns no success signal,
+        # so the only reliable post-condition is that its final
+        # DELETE FROM auth_users removed the row. Publishing
+        # deletion_status='purged' and dropping the deletion record while
+        # the account still exists would be a false terminal state: the
+        # reaper would no longer retry it on the next harvest cycle and the
+        # transition would be unaudited.
+        try:
+            reaper.purge_user(user_id, row["username"])
+        except Exception as purge_exc:
+            self.deletion_log.log_event(
+                user_id,
+                "PURGE_FAILED",
+                row["username"],
+                {"admin_id": admin_id, "reason": str(purge_exc)},
+            )
+            logger.error(
+                "Force purge: reaper refused/failed to erase user %s "
+                "(admin %s): %s",
+                user_id,
+                admin_id,
+                purge_exc,
+            )
+            raise
+
+        if self._db.fetch_one(
+            "SELECT id FROM auth_users WHERE id = ?", (user_id,)
+        ) is not None:
+            self.deletion_log.log_event(
+                user_id,
+                "PURGE_FAILED",
+                row["username"],
+                {
+                    "admin_id": admin_id,
+                    "reason": "Reaper returned without erasing the account",
+                },
+            )
+            logger.error(
+                "Force purge: user %s still present after reaper purge "
+                "(admin %s); refusing to mark purged",
+                user_id,
+                admin_id,
+            )
+            raise RuntimeError(
+                "Account purge did not complete; deletion left for reaper retry"
+            )
 
         self._db.execute(
             "UPDATE auth_users SET deletion_status = 'purged', deletion_at = ? WHERE id = ?",
