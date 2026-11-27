@@ -417,6 +417,14 @@ _AUTH_STATE_TABLES = (
     # on every serving/access gate.
     "media_files",
     "msg_conversations",
+    # Message soft-delete is an access gate: reaction, forward, bookmark,
+    # embed, thread and message readers resolve a row through cacheable
+    # fetch_one reads over ``msg_messages`` filtered on ``deleted = 0``.
+    # A sibling worker soft-deleting a message (deleted = 1) cannot evict
+    # this instance's per-instance query cache, so a cached live row kept
+    # the deleted message readable/mutable for the cache TTL. Re-read the
+    # authoritative row on every gate check.
+    "msg_messages",
     # Spreadsheet range permissions are authorization state: the
     # ``permission`` column (read_only / editable) gates cell mutation and
     # whole-file upload integrity. SumManagerBase and
