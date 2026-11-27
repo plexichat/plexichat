@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
 
 ACTION = "server_role.create"
 REASON = "role_creation_denied"
-SECRET_PERMISSION = "admin.license.manage"
+SECRET_PERMISSION = "members.ban"
 ROLE_NAME = "escalation-role"
 SERVER_ID = 123
 ACTOR_ID = 7
