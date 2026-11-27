@@ -292,6 +292,29 @@ def _assert_hierarchy_at_write(db, actor_id: int, target_admin_id: int) -> None:
         )
 
 
+def _audit_admin_user_delegation_denial(db, admin_id, action, target_id):
+    """Record a refused admin-user role delegation in the forced DB sink.
+
+    Only the fixed reason reaches the sink -- never the submitted role
+    name, permission payload, username/email or the caller's raw IP. A
+    failed audit write must not turn the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+
+        log_admin_action(
+            db,
+            admin_id,
+            action,
+            "admin_user",
+            target_id,
+            {"reason": "permission_delegation_rejected"},
+            status="failed",
+        )
+    except Exception as e:
+        logger.warning(f"Failed to record admin-user delegation audit: {e}")
+
+
 class AdminUsersMixin(AdminUsersRouterProtocol):
     async def list_admin_users(
         self,
@@ -434,6 +457,15 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
             # widened after this check but before the write must not escalate.
             _perm_snapshot = {}
             if not can_grant_existing_role(db, admin_id, role_id, _out=_perm_snapshot):
+                # A refused admin-user role grant is a privilege-laundering
+                # attempt: the actor tried to hand a new administrator scopes
+                # it does not hold. The success path writes an admin_user.create
+                # row through the forced sink, so the refusal must leave the
+                # same queryable operator trail. Emit a failed row with a fixed
+                # reason only: no submitted role payload, email or raw IP.
+                _audit_admin_user_delegation_denial(
+                    db, admin_id, "admin_user.create", None
+                )
                 raise HTTPException(
                     status_code=403,
                     detail={
@@ -664,6 +696,12 @@ class AdminUsersMixin(AdminUsersRouterProtocol):
                 if not can_grant_existing_role(
                     db, admin_id, role_id, _out=_perm_snapshot
                 ):
+                    # Same laundering boundary on the retarget path: the
+                    # success path writes admin_user.update through the
+                    # forced sink, so the refusal leaves the same trail.
+                    _audit_admin_user_delegation_denial(
+                        db, admin_id, "admin_user.update", uid
+                    )
                     raise HTTPException(
                         status_code=403,
                         detail={
