@@ -125,6 +125,25 @@ class TicketMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Ticket session no longer valid")
 
+        # A gateway ticket is a bearer credential DELEGATED by its owner's
+        # auth session, so the owner's live account state must gate it, not
+        # just the session row. The admin status-toggle disable writes
+        # ``account_locked = 1`` directly to auth_users without revoking
+        # auth_sessions (unlike lock_user/force-logout), so the session checks
+        # above alone leave a minted ticket usable on EVERY worker after the
+        # disable. Read the owner state from the authoritative row the verifier
+        # already joined, making the disable cross-worker. Fail closed on a
+        # missing/unknown state; the deletion check also covers any status
+        # beyond the plain "frozen" fast-fail above.
+        if bool(srow.get("account_locked")):
+            raise TokenInvalidError("Ticket owner disabled")
+        if str(srow.get("deletion_status") or "active").lower() not in (
+            "active",
+            "none",
+            "",
+        ):
+            raise TokenInvalidError("Ticket owner disabled")
+
         # A gateway ticket is a short-lived bearer *derived from* an auth
         # session, and it is the only credential the gateway handshake ever
         # sees. With token binding enabled the handshake must carry the same
@@ -167,7 +186,14 @@ class TicketMixin(AuthManagerProtocol):
             "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0",
             (row["id"],),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        # Fail closed when the driver cannot report an affected-row count.
+        # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
+        # caller consumed the single-use ticket: two concurrent exchanges both
+        # pass the early ``used = 0`` read, and if an unreported count is treated
+        # as "not zero" BOTH return a valid identity for the same ticket. Only
+        # an affirmative count may proceed past the guarded UPDATE.
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
             logger.warning(f"WS ticket replay detected (id={row['id']})")
             raise TokenInvalidError("Ticket already used")
 
