@@ -1,5 +1,5 @@
 import json
-from typing import Optional, List
+from typing import Any, Optional, List
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
@@ -33,6 +33,25 @@ from src.core.servers.validation import (
 from .converters import _row_to_server, _server_to_dict, _dict_to_server
 from .member_count_cache import prime_member_counts, invalidate_member_count_cache
 from .protocol import ServerProtocol
+
+
+def _is_genuine_server_owner(server: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+    ``_row_to_server`` copies ``srv_servers.owner_id`` verbatim.  A
+    malformed-but-coercible value (a float id such as ``100.0``, ``True``, or
+    ``"100"``) compares equal to a *different* caller's genuine integer id,
+    so the loose ``server.owner_id != user_id`` check let that caller pass the
+    owner-only gate in ``delete_server`` / ``transfer_ownership`` and land a
+    destructive write.  Fail closed when the row cannot attest to a plain
+    integer owner.  ``type()`` (not ``isinstance``) also rejects ``bool``.
+    """
+    if server is None:
+        return False
+    owner_id = getattr(server, "owner_id", None)
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
 
 
 class ServerOpsMixin(ServerProtocol):
@@ -594,7 +613,7 @@ class ServerOpsMixin(ServerProtocol):
         if not server:
             raise ServerNotFoundError("Server not found")
 
-        if server.owner_id != user_id:
+        if not _is_genuine_server_owner(server, user_id):
             raise ServerAccessDeniedError("Only the owner can delete the server")
 
         now = self._get_timestamp()
@@ -683,7 +702,7 @@ class ServerOpsMixin(ServerProtocol):
         if not server:
             raise ServerNotFoundError("Server not found")
 
-        if server.owner_id != user_id:
+        if not _is_genuine_server_owner(server, user_id):
             raise ServerAccessDeniedError("Only the owner can transfer ownership")
 
         if not self._is_member(server_id, new_owner_id):
