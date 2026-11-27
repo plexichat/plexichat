@@ -420,6 +420,21 @@ class SumManagerBase(SumManagerProtocol):
     ) -> bool:
         return permission in self._grant_permissions(workbook_id, user_id)
 
+    @staticmethod
+    def _is_workbook_owner(workbook: Dict[str, Any], user_id: int) -> bool:
+        """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+        Every owner-level gate coerced the authoritative
+        ``sum_workbooks.owner_id`` column to an int before comparing it with
+        the caller id. A
+        malformed-but-coercible value there (``7.0``, ``True``, ``"7"``,
+        ``5.9``) coerced to a non-owner's id and was treated as the owner,
+        granting workbook delete/restore, ACL changes and owner-level edit
+        access. ``type()`` (not ``isinstance``) also rejects ``bool``.
+        """
+        owner_id = workbook.get("owner_id")
+        return type(owner_id) is int and owner_id == int(user_id)
+
     def _require_workbook_owner(self, workbook: Dict[str, Any], user_id: int) -> None:
         """Require owner-level authority for destructive/lifecycle changes.
 
@@ -432,7 +447,7 @@ class SumManagerBase(SumManagerProtocol):
         missing/failing server module fails closed.
         """
         uid = int(user_id)
-        if int(workbook["owner_id"]) == uid:
+        if self._is_workbook_owner(workbook, uid):
             return
         server_id = workbook.get("server_id")
         if workbook.get("scope") == "server" and server_id is not None:
@@ -449,7 +464,7 @@ class SumManagerBase(SumManagerProtocol):
         self, workbook: Dict[str, Any], user_id: int, mutation: bool = False
     ) -> None:
         uid = int(user_id)
-        if int(workbook["owner_id"]) == uid:
+        if self._is_workbook_owner(workbook, uid):
             return
         wb_id = int(workbook["id"])
         grants = self._grant_permissions(wb_id, uid)
@@ -513,7 +528,7 @@ class SumManagerBase(SumManagerProtocol):
             workbook = self._workbook(user_id, workbook_id)
         wb_id = int(workbook["id"])
         uid = int(user_id)
-        is_owner = int(workbook["owner_id"]) == uid
+        is_owner = self._is_workbook_owner(workbook, uid)
         # One grant read per check replaces the up-to-three ``_has_grant``
         # probes this method used to make (edit, view, then edit again).
         # Batched callers (workbook listing) pass the viewer's grants for this
