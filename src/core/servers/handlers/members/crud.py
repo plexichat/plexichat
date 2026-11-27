@@ -454,13 +454,33 @@ class MemberCrudMixin:
         if not can_manage_member(user_roles, target_roles, owner_id == user_id, False):
             raise RoleHierarchyError("Cannot kick a member with equal or higher role")
 
-        self.db.execute(
-            "DELETE FROM srv_member_roles WHERE member_id = ?", (member.id,)
+        # SECURITY: the role-grant deletion and the membership deletion used
+        # to be separate autocommit writes (SQLite runs with isolation_level=None).
+        # A failure after the role grants were deleted left the member in the
+        # server with none of their grants -- a half-applied kick. Hold both
+        # deletions in ONE transaction so a failed write rolls both back. DB
+        # doubles without transaction control keep the legacy autocommit path.
+        supports_txn = (
+            hasattr(self.db, "begin_transaction")
+            and hasattr(self.db, "commit")
+            and hasattr(self.db, "rollback")
         )
-        self.db.execute(
-            "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
-            (server_id, member_user_id),
-        )
+        if supports_txn:
+            self.db.begin_transaction()
+        try:
+            self.db.execute(
+                "DELETE FROM srv_member_roles WHERE member_id = ?", (member.id,)
+            )
+            self.db.execute(
+                "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (server_id, member_user_id),
+            )
+            if supports_txn:
+                self.db.commit()
+        except Exception:
+            if supports_txn:
+                self.db.rollback()
+            raise
 
         # Remove from messaging conversations if messaging module available
         if self.manager._messaging:
