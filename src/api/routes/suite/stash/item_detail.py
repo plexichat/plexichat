@@ -11,6 +11,23 @@ from src.api.schemas.stash import (
     StashPinRequest,
 )
 from .helpers import _error, parse_stash_id, resolve_manager as _manager
+
+from src.core.suite.stash.manager import StashPermissionError
+
+
+def _by_id_error(exc: Exception) -> HTTPException:
+    """One uniform 404 for a foreign id and a missing id on by-id routes.
+
+    The shared ``_error`` mapper answers ``StashPermissionError`` with 403 so
+    the token/ticket routes keep their public contract. On a by-id lookup that
+    status is a cross-tenant existence oracle: 403 means the item exists but
+    belongs to another caller, 404 means no such item exists. Answer both with
+    the same 404/status/body the missing-id path already returns.
+    """
+    return HTTPException(
+        status_code=404,
+        detail={"error": {"code": 404, "message": "Not found"}},
+    )
 from .router import router
 from .serializers import (
     _item_response,
@@ -40,6 +57,8 @@ async def get_item(
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stash item id") from exc
+    except StashPermissionError as exc:
+        raise _by_id_error(exc) from exc
     except Exception as exc:
         raise _error(exc) from exc
 
@@ -71,6 +90,8 @@ async def update_item(
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stash item id") from exc
+    except StashPermissionError as exc:
+        raise _by_id_error(exc) from exc
     except Exception as exc:
         raise _error(exc) from exc
 
@@ -99,6 +120,8 @@ async def pin_item(
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stash item id") from exc
+    except StashPermissionError as exc:
+        raise _by_id_error(exc) from exc
     except Exception as exc:
         raise _error(exc) from exc
 
@@ -122,6 +145,8 @@ async def delete_item(
         _manager().delete_item(current_user.user_id, parse_stash_id(item_id, "item id"))
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stash item id") from exc
+    except StashPermissionError as exc:
+        raise _by_id_error(exc) from exc
     except Exception as exc:
         raise _error(exc) from exc
 
@@ -150,5 +175,7 @@ async def restore_item(
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stash item id") from exc
+    except StashPermissionError as exc:
+        raise _by_id_error(exc) from exc
     except Exception as exc:
         raise _error(exc) from exc
