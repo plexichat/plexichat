@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Depends
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.messaging.exceptions import (
     MessageNotFoundError,
@@ -178,6 +179,12 @@ async def pin_message(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
     """Pin a message in a channel."""
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id). Pin/unpin are authored as that id, so a delegated
+    # credential would change the owner's channel pins. Reject it before
+    # any backend access, mirroring the owner-scoped message send/edit/delete
+    # routes.
+    require_user_token(current_user)
     messaging = api.get_messaging()
 
     try:
@@ -361,6 +368,12 @@ async def unpin_message(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
     """Unpin a message from a channel."""
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id). Pin/unpin are authored as that id, so a delegated
+    # credential would change the owner's channel pins. Reject it before
+    # any backend access, mirroring the owner-scoped message send/edit/delete
+    # routes.
+    require_user_token(current_user)
     messaging = api.get_messaging()
 
     try:
