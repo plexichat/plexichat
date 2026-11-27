@@ -59,6 +59,31 @@ class ChannelHandler:
 
         return name
 
+    def _audit_channel_create_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused channel creation in the forced DB audit sink.
+
+        Successful creations write a ``CHANNEL_CREATE`` row; the refusal used
+        to be silent. Only one fixed reason reaches the sink -- never a
+        channel name, topic, payload or raw IP -- and a failed audit write
+        must never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_channel.create",
+                "server_channel",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit channel-create denial: {exc}")
+
     def create_channel(
         self,
         user_id: SnowflakeID,
@@ -76,7 +101,17 @@ class ChannelHandler:
         if not server:
             raise ServerNotFoundError("Server not found")
 
-        self.manager.require_permission(user_id, server_id, "channels.manage")
+        try:
+            self.manager.require_permission(user_id, server_id, "channels.manage")
+        except Exception:
+            # A caller without a server-wide channels.manage grant is refused
+            # here. The success path writes a CHANNEL_CREATE row, so the
+            # refusal must leave the same forced-DB operator trail with a
+            # single fixed reason instead of an invisible 403.
+            self._audit_channel_create_denial(
+                user_id, server_id, "channel_create_denied"
+            )
+            raise
 
         channel_type = coerce_channel_type(channel_type)
 

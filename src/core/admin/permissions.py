@@ -924,6 +924,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # admin-supplied ban reason and no raw client IP.
         "security.username_ban.add",
         "security.username_ban.remove",
+        # A refused channel creation is a managed write refusal: a caller
+        # without server-wide channels.manage is denied with a 403 while the
+        # success path writes a CHANNEL_CREATE row through the shared audit
+        # sink. The failed ``server_channel.create`` row emitted on that
+        # denial must reach the queryable DB audit table even under file-only
+        # auditing, with one fixed reason code and no submitted channel name,
+        # topic/payload or raw client IP.
+        "server_channel.create",
     }
 )
 
