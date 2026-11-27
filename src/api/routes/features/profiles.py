@@ -8,6 +8,7 @@ from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse, SnowflakeID, SnowflakeIDParam
 from src.core.database.cache.decorators import cached
 from src.core.events.snowflakes import stringify_snowflake_ids
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.profiles.manager import PROFILE_READ_CACHE_PREFIX, ProfileManager
 from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.core.security.hardening import (
@@ -424,7 +425,14 @@ def _profile_payload(profile: dict) -> dict:
     JS ``Number`` cannot hold a 64-bit id exactly, so serving them as JSON
     numbers would let the client round them.
     """
-    return {"profile": stringify_snowflake_ids(profile)}
+    # Read-time scrub: write-time validation only guards new rows, so a
+    # historical ``bio`` may still carry a pasted credential. All three
+    # GET response paths funnel through this helper, so scrubbing here
+    # covers the full, limited and default projections uniformly.
+    safe = dict(profile)
+    if "bio" in safe:
+        safe["bio"] = redact_secrets(safe["bio"])
+    return {"profile": stringify_snowflake_ids(safe)}
 
 
 # Known validation failures raised by the profile manager, mapped to static
