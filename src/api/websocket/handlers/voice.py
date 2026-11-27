@@ -743,6 +743,17 @@ class VoiceHandler:
                 deaf=getattr(voice_state, "server_deaf", False),
                 session_id=None,
             )
+            # SECURITY: a disconnect leaves ``event_channel_id`` None so the
+            # wire payload keeps the client's "left channel" (null channel id)
+            # convention, but the frame is still fanned out to the departed
+            # channel's viewers. Without an authoritative channel id on the
+            # Event, the dispatcher's LIVE gate derives ``(server_id, None)``
+            # and re-checks only guild membership: a viewer who lost
+            # ``channels.view`` while staying in the guild still received the
+            # private voice-channel frame on an open socket. Stamp the recipient
+            # channel on the Event so the choke point re-checks channel access.
+            if event.channel_id is None and channel_id_for_recipients is not None:
+                event.channel_id = channel_id_for_recipients
 
             target_user_ids: List[int] = []
             if server_id:
