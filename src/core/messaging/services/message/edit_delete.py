@@ -230,6 +230,21 @@ def _resolve_authoritative_server_scope(conversation_id) -> Optional[tuple]:
         return None
 
 
+def _is_genuine_author(author_id: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` author id from the authoritative row proves authorship.
+
+    Delete authorization used a loose ``msg_row["author_id"] == user_id``
+    comparison. A malformed-but-coercible value in the column (a float id such
+    as ``100.0``, or ``True``) compares equal to a non-author's integer id and
+    promotes them to author, letting them delete or hard-delete someone else's
+    message. Require a genuine integer from the row and fail closed otherwise.
+    ``type()`` (not ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(author_id) is not int:
+        return False
+    return author_id == int(user_id)
+
+
 class EditDeleteMixin(BaseService, MessageServiceProtocol):
     @staticmethod
     def _cleanup_thread_links(message_id) -> None:
@@ -698,7 +713,11 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         # the author branch of delete failed open. Fail closed with the same
         # MessageNotFoundError oracle as edit/metadata so a removed author
         # cannot probe message existence through the delete path.
-        is_author = msg_row["author_id"] == user_id
+        # SECURITY: author_id is projected from the authoritative
+        # msg_messages row and must be a genuine int before it proves
+        # authorship; a coercible malformed value must not promote a
+        # non-author participant to author (see _is_genuine_author).
+        is_author = _is_genuine_author(msg_row["author_id"], user_id)
         if is_author and not self._participant_svc.is_participant(
             msg_row["conversation_id"], user_id
         ):
@@ -849,7 +868,9 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                     failed_ids.append(message_id)
                     continue
 
-                can_delete = msg_row["author_id"] == user_id
+                # Same strict authorship gate as delete_message; a
+                # coercible author row must not grant bulk deletion.
+                can_delete = _is_genuine_author(msg_row["author_id"], user_id)
                 if can_delete and not self._participant_svc.is_participant(
                     msg_row["conversation_id"], user_id
                 ):
