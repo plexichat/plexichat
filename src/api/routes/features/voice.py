@@ -80,17 +80,36 @@ def _require_voice_send_access(servers, user_id: int, conversation_id: int) -> N
     if channel_id is None or server_id is None:
         raise PermissionError("Cannot verify channel send access")
 
-    # get_channel enforces membership + channels.view for this exact caller.
-    get_channel = getattr(servers, "get_channel", None)
     timed_out = getattr(servers, "is_timed_out", None)
     has_permission = getattr(servers, "has_permission", None)
-    if get_channel is None or timed_out is None or has_permission is None:
+    if not (callable(timed_out) and callable(has_permission)):
         raise PermissionError("Cannot verify channel send access")
-    if not (callable(get_channel) and callable(timed_out) and callable(has_permission)):
-        raise PermissionError("Cannot verify channel send access")
+    # Reuse the srv_channels row the reverse lookup already loaded. The
+    # row-accepting gate makes the same live membership + channels.view
+    # decision as get_channel(channel_id, user_id) without a second
+    # ``SELECT * FROM srv_channels`` of the identical row. Stub servers
+    # modules that predate the row gate keep the authoritative get_channel
+    # path, so no access is loosened.
+    visible = None
+    row_gate = getattr(servers, "channel_row_visible", None)
+    if callable(row_gate):
+        try:
+            visible = bool(row_gate(info, user_id))
+        except Exception:
+            visible = None
+    if visible is None:
+        get_channel = getattr(servers, "get_channel", None)
+        if not callable(get_channel):
+            raise PermissionError("Cannot verify channel send access")
+        try:
+            visible = get_channel(int(channel_id), user_id) is not None
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("Cannot verify channel send access")
+    if not visible:
+        raise PermissionError("Cannot post to this channel")
     try:
-        if get_channel(channel_id, user_id) is None:
-            raise PermissionError("Cannot post to this channel")
         if timed_out(user_id, server_id):
             raise PermissionError("Timed out in this server")
         allowed = bool(has_permission(user_id, server_id, "messages.send", channel_id))
