@@ -1,5 +1,5 @@
 import json
-from typing import Optional, List
+from typing import Any, Optional, List
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
@@ -21,6 +21,24 @@ from ..oauth.scopes import (
 )
 from .row_mappers import row_to_installation
 from .protocol import ApplicationManagerProtocol
+
+
+def _is_genuine_installer(installer_id: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` installer id from the authoritative row proves authority.
+
+    ``uninstall_application`` used a loose ``int(installer_id) == int(user_id)``
+    comparison against the ``app_installations.installer_id`` column. That
+    column is written verbatim from the caller's ``installer_id`` at install
+    time, so a malformed-but-coercible value (a float id such as ``100.0``,
+    ``True``, numeric text like ``"100"``, or a truncating ``5.9``) compares
+    equal to a non-installer's integer id, letting a stranger remove an
+    application from a server they neither installed onto nor manage.
+    Require a genuine integer from the row and fail closed otherwise.
+    ``type()`` (not ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(installer_id) is not int:
+        return False
+    return installer_id == int(user_id)
 
 
 def _scopes_within_app_ceiling(app, scopes: Optional[List[str]]) -> List[str]:
@@ -138,7 +156,9 @@ class InstallationMixin(ApplicationManagerProtocol):
             installer_id = installation.get("installer_id")
         else:
             installer_id = installation[1] if len(installation) > 1 else None
-        is_installer = installer_id is not None and int(installer_id) == int(user_id)
+        is_installer = installer_id is not None and _is_genuine_installer(
+            installer_id, user_id
+        )
         can_manage = bool(
             self._servers
             and self._servers.has_permission(user_id, server_id, "server.manage")
