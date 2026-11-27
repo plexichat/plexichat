@@ -354,6 +354,7 @@ class BroadcastMixin:
                                 mid,
                                 channel_id,
                                 server_id=server_id,
+                                actor_id=getattr(current_user, "user_id", None),
                             )
                             await dispatcher.dispatch_event(event, user_ids)
                     except Exception as e:
