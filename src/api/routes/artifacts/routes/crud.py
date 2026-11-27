@@ -6,7 +6,9 @@ import json
 from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+
+from src.api.routes.admin._audit import log_admin_mutation
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
 from src.api.routes.users.helpers import require_user_token
@@ -323,6 +325,7 @@ async def list_artifacts(
 async def get_artifact(
     artifact_id: str,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ) -> ArtifactResponse:
     """Fetch a single artifact by id."""
     try:
@@ -346,6 +349,22 @@ async def get_artifact(
             cache=auth_cache,
         )
         _require_artifact_capability(artifact.artifact_type)
+
+        # A single-artifact GET returns the full stored payload - the same
+        # material an export materialises into a downloaded file. Export
+        # leaves an attributable privileged-action row (artifact.export);
+        # without a matching row here a privileged reader can walk private
+        # artifact content with no trail. Record the read using the
+        # server-authenticated token identity, never a caller-supplied
+        # actor, and log no content.
+        log_admin_mutation(
+            request,
+            int(current_user.user_id),
+            "artifact.read",
+            "artifact",
+            aid,
+            details={"artifact_type": artifact.artifact_type.value},
+        )
 
         return _artifact_response(current_user.user_id, artifact, auth_cache=auth_cache)
     except HTTPException:
