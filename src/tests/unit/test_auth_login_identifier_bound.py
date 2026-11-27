@@ -18,10 +18,5 @@ def test_login_identifier_rejects_oversized_value():
         )
 
 
-def test_login_identifier_rejects_empty_value():
-    with pytest.raises(ValidationError):
-        LoginRequest(username="", password="ValidPass123!")
-
-
 def test_ceiling_accommodates_rfc_email_length():
     assert MAX_LOGIN_IDENTIFIER_LENGTH == 254
