@@ -20,6 +20,38 @@ from .validation import validate_command, validate_command_update
 from .options import options_from_dict
 
 
+# One statement re-checks the per-application command cap at the instant of the
+# insert. The old flow ran a separate ``SELECT COUNT(*)`` for
+# ``max_commands_per_app`` and only then issued a separate bare ``INSERT``. The
+# UNIQUE(application_id, name, server_id) constraint closes only the duplicate
+# NAME race: two concurrent registrations with different names could both read
+# a below-cap count and both insert, pushing an application past its command
+# quota (a TOCTOU bypass). The guard subquery sees the table state *before* the
+# new row exists, so exactly the callers that still fit get a row and
+# ``rowcount == 0`` is an authoritative "limit reached" signal. SQLite serialises
+# this single statement with its write lock; PostgreSQL needs the advisory xact
+# lock in ``register_command`` because READ COMMITTED would let two statements
+# both see a stale count.
+_ATOMIC_GLOBAL_COMMAND_INSERT_SQL = """
+INSERT INTO app_commands
+    (id, application_id, name, description, command_type, server_id,
+     options, default_member_permissions, dm_permission, nsfw,
+     version, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM app_commands
+       WHERE application_id = ? AND server_id IS NULL) < ?
+"""
+
+_ATOMIC_GUILD_COMMAND_INSERT_SQL = """
+INSERT INTO app_commands
+    (id, application_id, name, description, command_type, server_id,
+     options, default_member_permissions, dm_permission, nsfw,
+     version, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM app_commands
+       WHERE application_id = ? AND server_id = ?) < ?
+"""
+
 class CommandRegistry:
     """Handles command registration and management."""
 
@@ -130,40 +162,88 @@ class CommandRegistry:
 
         options_json = json.dumps(options or [])
 
+        # The COUNT read above is only a fast-fail: two concurrent registrations
+        # can both observe a free slot. The guarded INSERT below is what actually
+        # enforces the cap at write time. Serialise per application on PostgreSQL
+        # (namespace 151 stays disjoint from every other quota lock namespace;
+        # masking to 30 bits keeps the second key in signed int4 range).
+        insert_params = (
+            command_id,
+            application_id,
+            stored_name,
+            description,
+            command_type.value
+            if isinstance(command_type, CommandType)
+            else command_type,
+            server_id,
+            options_json,
+            default_member_permissions,
+            1 if dm_permission else 0,
+            1 if nsfw else 0,
+            1,
+            now,
+            now,
+        )
+        if server_id is None:
+            atomic_sql = _ATOMIC_GLOBAL_COMMAND_INSERT_SQL
+            guard_params = (application_id, max_commands)
+        else:
+            atomic_sql = _ATOMIC_GUILD_COMMAND_INSERT_SQL
+            guard_params = (application_id, server_id, max_commands)
+
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (151, int(application_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
         try:
-            self._db.execute(
-                """INSERT INTO app_commands
-                   (id, application_id, name, description, command_type, server_id,
-                    options, default_member_permissions, dm_permission, nsfw,
-                    version, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    command_id,
-                    application_id,
-                    stored_name,
-                    description,
-                    command_type.value
-                    if isinstance(command_type, CommandType)
-                    else command_type,
-                    server_id,
-                    options_json,
-                    default_member_permissions,
-                    1 if dm_permission else 0,
-                    1 if nsfw else 0,
-                    1,
-                    now,
-                    now,
-                ),
-            )
-        except Exception as exc:
-            # SQLite/Postgres UNIQUE violation surfaces as an integrity
-            # error.  Any other exception re-raises normally.
-            msg = str(exc).lower()
-            if "unique" in msg or "duplicate" in msg:
-                raise CommandValidationError(
-                    "Command with this name already exists",
-                    ["Duplicate command name"],
-                ) from exc
+            if not is_postgres:
+                self._db.begin_transaction()
+            try:
+                cursor = self._db.execute(atomic_sql, insert_params + guard_params)
+            except Exception as exc:
+                # SQLite/Postgres UNIQUE violation surfaces as an integrity
+                # error (duplicate NAME); any other exception re-raises.
+                msg = str(exc).lower()
+                if "unique" in msg or "duplicate" in msg:
+                    raise CommandValidationError(
+                        "Command with this name already exists",
+                        ["Duplicate command name"],
+                    ) from exc
+                raise
+            # rowcount 0 means the count guard found the application already at
+            # (or over) its cap at insert time -- a concurrent registration won
+            # the race. Roll back and surface the same quota error the advisory
+            # check would have raised, re-reading the real count (AS c, never
+            # mistaken for the stale advisory read) for the message.
+            if getattr(cursor, "rowcount", 0) == 0:
+                if server_id is None:
+                    real_row = self._db.fetch_one(
+                        "SELECT COUNT(*) AS c FROM app_commands "
+                        "WHERE application_id = ? AND server_id IS NULL",
+                        (application_id,),
+                    )
+                else:
+                    real_row = self._db.fetch_one(
+                        "SELECT COUNT(*) AS c FROM app_commands "
+                        "WHERE application_id = ? AND server_id = ?",
+                        (application_id, server_id),
+                    )
+                real_count = real_row["c"] if real_row else max_commands
+                raise CommandLimitError(
+                    f"Maximum of {max_commands} commands per application",
+                    max_commands,
+                    real_count,
+                )
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
             raise
 
         logger.info(f"Command registered: {stored_name} for app {application_id}")
