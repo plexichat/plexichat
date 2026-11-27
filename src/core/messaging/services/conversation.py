@@ -613,9 +613,14 @@ class ConversationService(BaseService):
         else:
             conv_type = getattr(conv_type, "value", conv_type)
 
-        # For groups, only owner can delete
+        # For groups, only owner can delete. ``owner_id`` is copied verbatim
+        # from the authoritative conversation row, so require a genuine int
+        # owner id: a coerced value (float 7.0 or bool True) would otherwise
+        # compare equal to a different caller's id and let a mere member
+        # delete somebody else's group. Fail closed on malformed rows.
         if conv_type == ConversationType.GROUP.value:
-            if conv.owner_id != user_id:
+            owner_id = conv.owner_id
+            if type(owner_id) is not int or owner_id != int(user_id):
                 raise ConversationAccessDeniedError("Only owner can delete group")
 
         now = self._get_timestamp()
