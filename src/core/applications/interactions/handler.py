@@ -51,12 +51,16 @@ MAX_INTERACTION_LIST_LENGTH = 256
 MAX_INTERACTION_STRING_LENGTH = 8192
 
 
-def _validate_interaction_data(data: Any) -> None:
+def _validate_interaction_data(data: Any) -> str:
     """Fail closed on malformed or oversized interaction data.
 
     Runs *before* any serialization/allocation so a hostile payload cannot
     exhaust memory/CPU through a huge flat list, deep nesting or long strings.
     Raises :class:`InteractionValidationError` on the first violation.
+
+    Returns the single canonical ``json.dumps(data)`` string used for the size
+    gate so the caller can encrypt/persist that exact string without paying for
+    a second full serialization of the same payload.
     """
     if not isinstance(data, dict):
         raise InteractionValidationError(
@@ -150,6 +154,7 @@ def _validate_interaction_data(data: Any) -> None:
             "Interaction data exceeds the allowed size",
             [f"data exceeds {MAX_INTERACTION_DATA_LENGTH} bytes"],
         )
+    return serialized
 
 
 
@@ -248,10 +253,9 @@ class InteractionHandler:
         full_token, token_hash = generate_interaction_token(interaction_id)
 
         if data:
-            # SECURITY: validate/bound the attacker-influenced payload before
-            # any serialization or persistence (fail closed).
-            _validate_interaction_data(data)
-            plaintext = json.dumps(data)
+            # SECURITY: validate/bound the attacker-influenced payload and reuse
+            # the one serialization it produces for encryption/persistence.
+            plaintext = _validate_interaction_data(data)
             try:
                 data_json = encrypt_data(
                     plaintext, context=f"interaction:{interaction_id}"

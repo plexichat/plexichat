@@ -346,7 +346,7 @@ PERSIST_FORMS: dict[str, tuple[str, str, str]] = {
     ),
     "interaction_create_plaintext": (
         "src/core/applications/interactions/handler.py",
-        "create_interaction",
+        "_validate_interaction_data",
         "only",
     ),
     "post_signed_body": ("src/core/plexijoin/manager.py", "_post_signed", "only"),
@@ -421,7 +421,7 @@ SITE_REGISTRY: dict[tuple[str, str, str], Site] = {
     ): Site(
         (),
         "interaction_create_plaintext",
-        "ae6b9936 fix: measures the exact default json.dumps(data) that create_interaction encrypts.",
+        "Single derivation: this exact default json.dumps(data) is returned to create_interaction and encrypted.",
     ),
     (
         "src/core/artifacts/repository.py",
