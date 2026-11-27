@@ -409,6 +409,15 @@ class PasswordMixin(AuthManagerProtocol):
                 "UPDATE auth_users SET password_hash = ? WHERE id = ?",
                 (self.crypto.hash_password(new_password), rec["user_id"]),
             )
+            # Capture the sessions about to be revoked so the cross-worker
+            # revocation can close exactly those sockets on every worker.
+            revoked_ids = [
+                int(r["id"])
+                for r in self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+                    (rec["user_id"],),
+                )
+            ]
             # Revoke all existing sessions so a compromised/reset credential cannot persist.
             self._db.execute(
                 "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
@@ -451,6 +460,21 @@ class PasswordMixin(AuthManagerProtocol):
         # A reset revokes every session: close live gateway sockets server-side
         # so the old credential cannot keep using an already-authenticated one.
         close_user_gateway_connections(rec["user_id"], "Password reset")
+        # SECURITY: the close above is worker-local. Publish a cross-worker
+        # revocation bound to the exact sessions just revoked so sibling
+        # workers close their own sockets server-side; without it a socket
+        # authenticated under the reset credential stays live on every other
+        # worker. Best-effort: the DB transition has already committed.
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            emit_security_alert(
+                rec["user_id"],
+                "session_revoked",
+                detail={"revoke": True, "session_ids": revoked_ids},
+            )
+        except Exception as exc:
+            logger.debug(f"password reset revocation alert failed: {exc}")
         invalidate_pattern(f"user_data:{rec['user_id']}*")
         invalidate_pattern(f"user_api:{rec['user_id']}*")
         return True
