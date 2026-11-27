@@ -1,4 +1,4 @@
-from typing import Optional, Dict
+from typing import Any, Optional, Dict
 
 import sqlite3
 
@@ -30,6 +30,44 @@ from .protocol import AuthManagerProtocol
 # enforce this structural ceiling itself. Without it, a multi-megabyte
 # "email" passes validation and is blind-indexed, encrypted and persisted.
 MAX_EMAIL_LENGTH = 254
+
+
+def _require_email_token_issuer_active(db: Any, user_id: Any) -> bool:
+    """Return True only when the email-token issuer is a LIVE account.
+
+    The emailed verification link is a bearer credential: whoever holds it can
+    flip ``email_verified`` for the issuer named in the token row. The token's
+    hash, type, expiry and single-use flag are not an authorization decision on
+    their own. Re-read the issuer's LIVE account state from the authoritative
+    DB at resolve time and fail closed on a lookup fault, a missing row, a
+    locked account or any non-active deletion status, mirroring the invite,
+    webhook, OAuth-code, share-link and interaction-token issuer gates.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (uid,),
+        )
+    except Exception as exc:
+        logger.warning(f"Email-token issuer state lookup failed for {uid}: {exc}")
+        return False
+    if not owner:
+        return False
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        return False
+    if str(status or "active").lower() not in ("active", "none", ""):
+        return False
+    return True
 
 
 class RegistrationMixin(AuthManagerProtocol):
@@ -289,6 +327,19 @@ class RegistrationMixin(AuthManagerProtocol):
             self._audit_failed_email_verification(user_id)
             return False
         if not verify_token_hash(parsed["secret"], token_hash or ""):
+            self._audit_failed_email_verification(user_id)
+            return False
+
+        # The token's own gates above are not an authorization decision on
+        # their own: re-check the issuer's LIVE account state at resolve time
+        # and fail closed on a locked / frozen / missing issuer or a state
+        # lookup fault. The admin status-toggle writes ``account_locked = 1``
+        # and the deletion-freeze writes ``deletion_status = 'frozen'`` straight
+        # into ``auth_users``; the freeze leaves outstanding verify-email links
+        # live, so without this gate a link minted while the issuer was active
+        # keeps flipping ``email_verified`` on a disabled / being-deleted
+        # account on every worker.
+        if not _require_email_token_issuer_active(self._db, user_id):
             self._audit_failed_email_verification(user_id)
             return False
 
