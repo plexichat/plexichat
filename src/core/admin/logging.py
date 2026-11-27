@@ -9,7 +9,7 @@ import logging
 import time
 import json
 from typing import Optional, Dict, Any, Tuple, TYPE_CHECKING
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Log/audit text is untrusted free-form input. ``AdminLogEntry.details`` (and
 # the other fields below) can be attacker-controlled -- a ban reason, an
@@ -28,6 +28,38 @@ from src.core.security.hardening.text import CONTROL_CHARACTERS
 if TYPE_CHECKING:
     pass
 
+
+
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the actor the server authenticated for this request, if any.
+
+    ``AdminLogEntry`` objects are built by callers, so ``admin_id`` is
+    caller-controlled: a forged value would attribute a privileged mutation
+    to a different admin in the permanent audit trail. The authentication
+    middleware binds one request context per task and stores the verified
+    user there; reuse that server-authenticated identity at the sink. A
+    caller value is retained only when no request user is available (startup,
+    workers, internal calls and test doubles).
+    """
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+    except Exception:  # pragma: no cover - core/API import-cycle guard
+        return fallback
+    if ctx is None:
+        return fallback
+    user = getattr(ctx, "user", None)
+    if user is None:
+        return fallback
+    user_id = getattr(user, "user_id", None)
+    if user_id is None or isinstance(user_id, bool):
+        return fallback
+    try:
+        actor = int(user_id)
+    except (TypeError, ValueError):
+        return fallback
+    return actor if actor > 0 else fallback
 
 def _escape_log_control_characters(value: Any) -> str:
     """Render control characters visibly so one audit entry stays one line.
@@ -150,6 +182,16 @@ class AdminLogger:
             True if logging succeeded, False otherwise
         """
         success = True
+
+        # The actor is a privileged audit field: bind it to the identity the
+        # server authenticated for this request instead of trusting the
+        # caller-built entry. Non-request callers keep their explicit value.
+        try:
+            actor = _server_authoritative_actor(entry.admin_id)
+            if actor != entry.admin_id:
+                entry = replace(entry, admin_id=actor)
+        except Exception:  # pragma: no cover - non-dataclass test doubles
+            pass
 
         # Log to file
         if log_to_file and self.file_logger:
