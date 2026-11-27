@@ -140,7 +140,9 @@ class MigrationManager:
         # Ensure migrations directory exists
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
 
-    def get_pending_migrations(self) -> List[Migration]:
+    def get_pending_migrations(
+        self, applied: Optional[List[str]] = None
+    ) -> List[Migration]:
         """
         Get list of pending migrations not yet applied.
 
@@ -152,7 +154,11 @@ class MigrationManager:
         """
         self.tracker.ensure_table_exists()
 
-        applied = self.tracker.get_applied_migrations()
+        # Status assembly already read the applied list; reuse it so the
+        # same SELECT is not issued twice for one request. Callers that
+        # do not have it still get a fresh read.
+        if applied is None:
+            applied = self.tracker.get_applied_migrations()
         applied_set = set(applied)
         logger.info(f"Currently applied migrations: {applied_set}")
 
@@ -554,7 +560,7 @@ class MigrationManager:
         self.tracker.ensure_table_exists()
 
         applied = self.tracker.get_applied_migrations()
-        pending = self.get_pending_migrations()
+        pending = self.get_pending_migrations(applied)
         records = self.tracker.get_all_migration_records()
 
         failed = [r for r in records if r["status"] == "failed"]
