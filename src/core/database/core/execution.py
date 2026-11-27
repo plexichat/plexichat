@@ -302,6 +302,14 @@ _AUTH_STATE_TABLES = (
     # replayable (login CSRF / code interception) for the cache TTL.
     # Re-read the authoritative row on every verification.
     "auth_oauth_states",
+    # Temporary upload bans carry an ``expires_at`` deadline: BlockingMixin
+    # .is_user_blocked resolves the row through a cacheable fetch_one and
+    # deletes it once the deadline has passed. A peer worker renewing the
+    # ban (block_user with a new duration) cannot evict this instance's
+    # query cache, so a cached stale expiry kept the renewal from taking
+    # effect and the expiry-driven DELETE erased the renewed row. Re-read
+    # the authoritative row on every check.
+    "media_blocked_users",
     # User feature entitlements (rate_limit_tier / badges, gated by the
     # ``expires_at`` flag) are authorization state: get_user_tier() and
     # has_feature() read the row through a cacheable fetch_one. A peer
