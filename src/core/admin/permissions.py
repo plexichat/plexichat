@@ -878,6 +878,14 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # under file-only auditing, with one fixed reason code and no permission
         # names, role payload or raw client IP.
         "server_role.assign",
+        # A refused member-role removal is a privilege mutation. A caller
+        # without members.manage_roles is refused with a 403 while the
+        # success path writes a MEMBER_ROLE_REMOVE row. The failed
+        # ``server_role.remove`` row emitted on that refusal must reach the
+        # queryable DB audit table even under file-only auditing, with one
+        # fixed reason code and no permission names, role payload or raw
+        # client IP.
+        "server_role.remove",
         # A refused channel-settings update is a managed write refusal. A
         # caller without server-wide channels.manage is denied with a 403, so
         # the failed ``server_channel.update`` row emitted on that denial must
