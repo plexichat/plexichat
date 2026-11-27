@@ -49,6 +49,52 @@ router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
 # HTTP 500 before any headers are sent.
 _EXPORT_CHUNK_BYTES = 64 * 1024
 
+# A single export materialises the artifact's full content (text extraction,
+# HTML/PDF/ODT rendering and native serialisation) before the byte budget can
+# be enforced. The global per-user request ceiling (10k/min) is far too high to
+# bound that CPU/IO amplification when one user repeatedly exports a large
+# artifact, so charge a dedicated bounded counter before entering the renderer.
+MAX_EXPORTS_PER_MINUTE = 20
+EXPORT_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_export_rate_limit(user_id: int) -> None:
+    """Charge a per-user bucket before an expensive artifact export.
+
+    Uses the shared rate-limit helper (which keeps a bounded in-memory counter
+    when Valkey is unavailable) and fails closed if the limiter itself errors,
+    so a store outage cannot silently reopen an unbounded export corridor.
+    """
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"artifacts:export:{user_id}",
+            MAX_EXPORTS_PER_MINUTE,
+            EXPORT_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Artifact export rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Artifact exports temporarily unavailable",
+                }
+            },
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many artifact exports. Please slow down.",
+                }
+            },
+        )
+
 
 @router.get(
     "/{artifact_id}/export",
@@ -123,6 +169,12 @@ async def _export_artifact_impl(
                 detail={"error": {"code": 403, "message": "Not authorized"}},
             ) from exc
         _require_artifact_capability(artifact.artifact_type)
+
+        # Charge the dedicated per-user budget only after the cheap rejections
+        # (bad id, access guard, capability) and before any content is
+        # extracted or rendered, so rejected requests never spend CPU on a
+        # full serialisation and never consume the export allowance.
+        _check_export_rate_limit(current_user.user_id)
 
         payload = artifact.payload or {}
         artifact_type_value = artifact.artifact_type.value
