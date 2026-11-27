@@ -130,6 +130,14 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
 
     # Only consider X-Forwarded-For if the direct peer is a trusted proxy.
     client_ip = direct_ip
+    # CF-Connecting-IP is a single-value hint that not every trusted proxy
+    # overwrites (only Cloudflare-style edges do). It is authoritative ONLY
+    # when XFF explicitly reported a chain made entirely of *valid* trusted
+    # hops. A malformed XFF entry is attacker-controlled garbage: treating it
+    # as "no usable hop" used to unlock the CF fallback and let a client pick
+    # its own rate-limit / ban / audit key simply by sending an invalid XFF
+    # alongside its forged CF-Connecting-IP. Track that distinction here.
+    cf_fallback_allowed = False
     if direct_ip and _ip_matches_trusted(direct_ip, trusted_proxies):
         # Every X-Forwarded-For header, in wire order, is one logical list.
         # A trusted reverse proxy appends the observed peer to the right, so
@@ -140,6 +148,7 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
         if forwarded:
             parts = [p.strip() for p in forwarded.split(",") if p.strip()]
             if parts:
+                all_hops_valid = True
                 # SECURITY: rightmost-untrusted-hop selection. The LEFTMOST
                 # XFF entry is fully attacker-controlled (any downstream
                 # client may inject "X-Forwarded-For: <fake>" and every hop
@@ -159,22 +168,32 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
                     try:
                         ipaddress.ip_address(host)
                     except ValueError:
-                        # Malformed entry: attacker-controlled garbage —
-                        # ignore it and keep walking left.
-                        continue
+                        # Malformed entry: attacker-controlled garbage. Stop
+                        # the walk here instead of skipping it: continuing
+                        # left would land on an earlier valid-looking hop the
+                        # client injected itself (e.g. "6.6.6.6, garbage,
+                        # 10.0.0.9" selects the forged 6.6.6.6). Leaving
+                        # client_ip at the direct peer also keeps the CF
+                        # fallback locked, so a forged CF-Connecting-IP cannot
+                        # choose the rate-limit / ban / audit key.
+                        all_hops_valid = False
+                        break
                     if not _ip_matches_trusted(host, trusted_proxies):
                         client_ip = host
                         break
                 else:
-                    # All reported hops were trusted proxies — fall through
-                    # to CF-Connecting-IP below.
-                    client_ip = None
+                    # Only a chain of valid, trusted-proxy hops may fall
+                    # through to CF-Connecting-IP below. If any hop was
+                    # malformed, keep the direct peer instead.
+                    if all_hops_valid:
+                        client_ip = None
+                        cf_fallback_allowed = True
 
         # Cloudflare sets CF-Connecting-IP to the real client IP. When behind
-        # trusted proxies and X-Forwarded-For carried only trusted hops,
+        # trusted proxies and X-Forwarded-For carried only valid trusted hops,
         # use CF-Connecting-IP as the authoritative client address rather
         # than the direct peer (which is the last proxy in the chain).
-        if client_ip is None:
+        if client_ip is None and cf_fallback_allowed:
             cf_connecting_ip = get_header("CF-Connecting-IP")
             if cf_connecting_ip:
                 cf_ip = cf_connecting_ip.strip()
