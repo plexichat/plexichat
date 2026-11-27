@@ -51,7 +51,7 @@ def _resolve_manager(db: Any) -> Optional[ChannelRatchetManager]:
             return None
         return ChannelRatchetManager(db)
     except Exception as exc:  # pragma: no cover - defensive
-        logger.debug(f"Failed to build ChannelRatchetManager: {exc}")
+        logger.debug(f"Failed to build ChannelRatchetManager: {type(exc).__name__}")
         return None
 
 
@@ -201,7 +201,7 @@ def _require_channel_access(cid: int, user_id: int) -> None:
         raise
     except Exception as exc:
         # A failing live probe must never be read as a grant.
-        logger.debug(f"channel access probe failed: {exc}")
+        logger.debug(f"channel access probe failed: {type(exc).__name__}")
         raise HTTPException(
             status_code=500,
             detail={
