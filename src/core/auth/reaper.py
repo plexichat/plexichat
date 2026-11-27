@@ -221,6 +221,23 @@ class AccountReaper:
 
         logger.info(f"Reaper: Beginning harvest for {len(purge_list)} accounts")
 
+        # The admin_audit_log schema is fixed for the whole batch: resolving
+        # target_user_id support once here avoids a real table+column lookup
+        # (column_exists issues SQL) for every account. A failed probe leaves
+        # the value as None so each purge still performs its own guarded
+        # probe and reports its own failure, exactly as before the hoist.
+        try:
+            audit_has_target_col = self._db.column_exists(
+                "admin_audit_log", "target_user_id"
+            )
+        except Exception as exc:
+            logger.debug(
+                "Reaper: admin_audit_log schema probe failed (%s); "
+                "falling back to per-account probe",
+                exc,
+            )
+            audit_has_target_col = None
+
         for user in purge_list:
             # Per-account error isolation: a single account whose erasure
             # raises must not abort the whole harvest cycle, or every other
@@ -229,7 +246,11 @@ class AccountReaper:
             # event naming the account with a fixed reason, then continue.
             uid = user["id"]
             try:
-                self.purge_user(uid, user["username"])
+                self.purge_user(
+                    uid,
+                    user["username"],
+                    audit_has_target_col=audit_has_target_col,
+                )
             except Exception as exc:
                 self._log.log_event(
                     uid,
@@ -583,9 +604,18 @@ class AccountReaper:
             )
         return unswept
 
-    def purge_user(self, user_id: int, username: str):
+    def purge_user(
+        self,
+        user_id: int,
+        username: str,
+        audit_has_target_col: bool | None = None,
+    ):
         """
         Performs a full idempotent erasure of a user account.
+
+        ``audit_has_target_col`` carries the batch-hoisted schema probe
+        from ``harvest``. Direct callers (admin force-purge, cron, tests)
+        omit it and still probe per call, preserving their behaviour.
         """
         logger.info(f"Reaper: Purging user {user_id} ({username})")
 
@@ -719,7 +749,13 @@ class AccountReaper:
                 "DELETE FROM message_reports WHERE reporter_id = ? OR reported_user_id = ?",
                 (user_id, user_id),
             )
-            if self._db.column_exists("admin_audit_log", "target_user_id"):
+            if audit_has_target_col is None:
+                # Direct caller without a hoisted value: preserve the
+                # legacy per-account probe inside the purge try/except.
+                audit_has_target_col = self._db.column_exists(
+                    "admin_audit_log", "target_user_id"
+                )
+            if audit_has_target_col:
                 self._db.execute(
                     "DELETE FROM admin_audit_log WHERE admin_id = ? OR target_user_id = ?",
                     (user_id, user_id),
