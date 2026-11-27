@@ -12,6 +12,7 @@ from src.api.schemas.servers import (
 )
 from src.api.schemas.common import SnowflakeID, SuccessResponse
 from src.core.security.hardening import HardeningViolation, parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 from .helpers import _automod_rule_to_response
@@ -160,7 +161,12 @@ def _batch_violation_body_gate(servers_mod, viewer_id, server_id, violations):
 
 
 def _violation_response(violation, *, viewer_id, servers_mod, server_id):
-    """Serialize a violation, redacting the body when the viewer cannot read it."""
+    """Serialize a violation, redacting the body when the viewer cannot read it.
+
+    Read-time ``redact_secrets`` also strips a pasted credential carried by a
+    legacy row in ``matched_content`` or free-text metadata: write-time guards
+    only protect newly written rows.
+    """
     can_read = _viewer_can_read_violation_body(
         servers_mod, viewer_id, server_id, violation.channel_id
     )
@@ -172,13 +178,13 @@ def _violation_response(violation, *, viewer_id, servers_mod, server_id):
         channel_id=SnowflakeID(violation.channel_id),
         rule_id=SnowflakeID(violation.rule_id),
         rule_type=rule_type.value if hasattr(rule_type, "value") else str(rule_type),
-        matched_content=violation.matched_content if can_read else "",
+        matched_content=redact_secrets(violation.matched_content) if can_read else "",
         severity=severity.value if hasattr(severity, "value") else str(severity),
         actions_taken=[
             a.value if hasattr(a, "value") else str(a) for a in violation.actions_taken
         ],
         created_at=violation.created_at,
-        metadata=_safe_violation_metadata(violation.metadata) if can_read else {},
+        metadata=redact_secrets(_safe_violation_metadata(violation.metadata)) if can_read else {},
     )
 
 
