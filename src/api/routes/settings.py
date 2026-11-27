@@ -498,6 +498,19 @@ async def set_setting(
                 )
 
     try:
+        # A repeated identical save used to rewrite the unchanged row (bumping
+        # updated_at) and then evict the cached GETs, forcing a full settings
+        # rebuild on the very next read. Nothing became stale, so return the
+        # already-stored row: no write, no eviction, no recompute.
+        existing = settings_module.get_one(current_user.user_id, key)
+        if existing is not None and existing.value == body.value:
+            return SettingResponse(
+                key=existing.key,
+                value=existing.value,
+                created_at=existing.created_at,
+                updated_at=existing.updated_at,
+            )
+
         try:
             setting = settings_module.set_setting(current_user.user_id, key, body.value)
         except (

@@ -362,11 +362,26 @@ class SettingsManager(BaseManager):
 
         # Check if setting exists
         existing = self._db.fetch_one(
-            "SELECT id, created_at FROM user_settings WHERE user_id = ? AND key = ?",
+            "SELECT id, created_at, updated_at, value FROM user_settings "
+            "WHERE user_id = ? AND key = ?",
             (user_id, key),
         )
 
         if existing:
+            # A repeated identical save (client autosave, retry, page reload)
+            # used to rewrite the unchanged row and bump updated_at, which made
+            # the route evict the cached settings reads and rebuild them on the
+            # very next GET. Nothing became stale, so return the stored row
+            # untouched: no write, no updated_at bump, no recompute.
+            if existing.get("value") == value:
+                return UserSetting(
+                    id=existing.get("id"),
+                    user_id=user_id,
+                    key=key,
+                    value=value,
+                    created_at=existing.get("created_at"),
+                    updated_at=existing.get("updated_at"),
+                )
             # Update existing
             setting_id = existing.get("id")
             created_at = existing.get("created_at")
