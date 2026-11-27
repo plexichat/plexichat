@@ -48,6 +48,40 @@ from .tokens import (
 )
 
 
+def _require_app_backing_bot_active(db, application_id) -> None:
+    """Fail closed unless the application's backing bot (if any) is enabled.
+
+    ``disable_bot`` / ``delete_bot`` retire tokens and burn codes that exist at
+    the transition, but the OAuth flows read only ``app_applications`` and
+    ``auth_users``: a code minted AFTER the disable would still exchange into
+    a fresh grant for a dead application, and a row written by an older worker
+    would stay redeemable. Re-read the live bot state on both issuance and
+    consumption. The ``auth_bots`` read is classified as auth state by the DB
+    layer, so a sibling worker's disable cannot be masked by this worker's
+    per-instance query cache.
+    """
+    try:
+        app = db.fetch_one(
+            "SELECT bot_id FROM app_applications WHERE id = ?", (application_id,)
+        )
+    except Exception:
+        raise InvalidClientError("Application state could not be verified")
+    if not app:
+        raise InvalidClientError("Application not found")
+    bot_id = app.get("bot_id") if hasattr(app, "get") else app[0]
+    if bot_id is None or bot_id == 0:
+        return  # application has no backing bot: no disable state to enforce
+    try:
+        bot = db.fetch_one("SELECT disabled FROM auth_bots WHERE id = ?", (bot_id,))
+    except Exception:
+        raise InvalidClientError("Application state could not be verified")
+    if not bot:
+        raise InvalidClientError("Application is disabled")
+    disabled = bot.get("disabled") if hasattr(bot, "get") else bot[0]
+    if bool(disabled):
+        raise InvalidClientError("Application is disabled")
+
+
 def _require_code_owner_active(db, user_id) -> None:
     """Fail closed unless an authorization code's owner account is live.
 
@@ -371,6 +405,9 @@ class OAuth2Flow:
         )
         if not app_row:
             raise InvalidClientError("Application not found")
+        # A suspended/disabled application must not mint a NEW bearer code at
+        # all: retire-on-disable only burns rows that existed at that moment.
+        _require_app_backing_bot_active(self._db, application_id)
         try:
             allowed_uris = json.loads(app_row["redirect_uris"])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
@@ -506,6 +543,14 @@ class OAuth2Flow:
 
         if code_record["redirect_uri"] != redirect_uri:
             raise InvalidGrantError("Redirect URI mismatch")
+
+        # Enforce the application's live disabled state at consumption too.
+        # Retire-on-disable only burns codes that existed at the transition,
+        # so a code minted afterwards (or written by an older worker) would
+        # otherwise still become a fresh grant. Placed AFTER the code's own
+        # single-use/expiry checks so an already-burned code keeps its
+        # original InvalidGrantError, and before any token is minted.
+        _require_app_backing_bot_active(self._db, application_id)
 
         # Re-read the owner's live account state from the authoritative DB
         # before consuming the code. The code row itself carries no account
