@@ -380,9 +380,12 @@ class ChannelHandler:
         updates = []
         params = []
         changes = {}
+        changed = False
 
         if name is not None:
             name = self.validate_channel_name(name, channel.channel_type)
+            if name != channel.name:
+                changed = True
             updates.append("name = ?")
             params.append(name)
             changes["name"] = {"old": channel.name, "new": name}
@@ -399,11 +402,18 @@ class ChannelHandler:
                 else:
                     topic_encrypted = topic
 
+            # channel.topic is the decrypted plaintext (or the stored
+            # plaintext when encryption is off), so compare like with
+            # like; an empty topic is normalised to None on write.
+            if (topic or None) != (channel.topic or None):
+                changed = True
             updates.append("topic_encrypted = ?")
             params.append(topic_encrypted)
             changes["topic"] = {"old": channel.topic, "new": topic}
 
         if nsfw is not None:
+            if bool(nsfw) != bool(channel.nsfw):
+                changed = True
             updates.append("nsfw = ?")
             params.append(1 if nsfw else 0)
             changes["nsfw"] = {"old": channel.nsfw, "new": nsfw}
@@ -416,6 +426,8 @@ class ChannelHandler:
                 raise InvalidChannelSettingError(
                     "slowmode_seconds must be between 0 and 21600"
                 )
+            if slowmode_seconds != channel.slowmode_seconds:
+                changed = True
             updates.append("slowmode_seconds = ?")
             params.append(slowmode_seconds)
             changes["slowmode_seconds"] = {
@@ -424,6 +436,8 @@ class ChannelHandler:
             }
 
         if read_receipts_enabled is not None:
+            if bool(read_receipts_enabled) != bool(channel.read_receipts_enabled):
+                changed = True
             updates.append("read_receipts_enabled = ?")
             params.append(1 if read_receipts_enabled else 0)
             changes["read_receipts_enabled"] = {
@@ -439,11 +453,14 @@ class ChannelHandler:
                 )
                 if not cat:
                     raise CategoryNotFoundError("Category not found")
+            new_category = category_id if category_id != 0 else None
+            if new_category != channel.category_id:
+                changed = True
             updates.append("category_id = ?")
-            params.append(category_id if category_id != 0 else None)
+            params.append(new_category)
             changes["category_id"] = {"old": channel.category_id, "new": category_id}
 
-        if updates:
+        if updates and changed:
             allowed_columns = {
                 "name",
                 "topic_encrypted",
@@ -520,10 +537,17 @@ class ChannelHandler:
                 self.db.rollback()
                 raise
 
-        invalidate_pattern(f"server_channels:*{channel.server_id}*")
-        result = self.manager.get_channel(channel_id, user_id)
-        assert result is not None
-        return result
+            invalidate_pattern(f"server_channels:*{channel.server_id}*")
+            result = self.manager.get_channel(channel_id, user_id)
+            assert result is not None
+            return result
+
+        # No supplied setting actually differs from the stored channel.
+        # A repeated settings overwrite used to rewrite the unchanged
+        # row, bump updated_at, emit an audit row and invalidate every
+        # server channel-list cache, forcing a full rebuild on the next
+        # read. Nothing became stale, so return the row we already read.
+        return channel
 
     def delete_channel(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> bool:
         """Delete a channel."""
