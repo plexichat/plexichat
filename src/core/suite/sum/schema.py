@@ -149,8 +149,11 @@ CREATE TABLE IF NOT EXISTS sum_operations (
 );
 CREATE INDEX IF NOT EXISTS idx_sum_operations_workbook_revision
     ON sum_operations(workbook_id, result_revision);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sum_operations_workbook_operation
-    ON sum_operations(workbook_id, operation_id);
+-- The operation id is chosen by the client, so idempotency is scoped to the
+-- (principal, operation id) pair: two editors of one workbook may pick the
+-- same key for unrelated edits without one silently suppressing the other.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sum_operations_workbook_actor_operation
+    ON sum_operations(workbook_id, actor_id, operation_id);
 
 -- Client-authored visualization definitions (charts, pivot tables, sparklines)
 -- persisted so they survive reloads and can be shared with collaborators. The
@@ -439,13 +442,14 @@ CREATE TABLE IF NOT EXISTS sum_column_segments (
 );
 
 CREATE TABLE IF NOT EXISTS sum_operations (
-    operation_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
     actor_id INTEGER NOT NULL,
     base_revision INTEGER NOT NULL,
     result_revision INTEGER NOT NULL,
     operation_type TEXT NOT NULL,
     payload_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (actor_id, operation_id)
 );
 CREATE INDEX IF NOT EXISTS idx_file_operations_revision ON sum_operations(result_revision);
 

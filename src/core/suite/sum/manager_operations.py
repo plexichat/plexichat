@@ -108,10 +108,14 @@ class SumManagerOperations(SumManagerProtocol):
         current_revision = int(workbook["current_revision"])
 
         # Idempotency check against the main DB log (cheap, no session needed).
+        # The operation id is CLIENT-supplied, so it must be scoped to the
+        # caller: a different editor of the same workbook can pick the same
+        # value and must never suppress this principal's write or replay the
+        # other principal's response.
         existing_row = self._db.fetch_one(
             "SELECT result_revision FROM sum_operations "
-            "WHERE workbook_id = ? AND operation_id = ?",
-            (int(workbook_id), str(operation_id)),
+            "WHERE workbook_id = ? AND actor_id = ? AND operation_id = ?",
+            (int(workbook_id), int(user_id), str(operation_id)),
         )
         if existing_row is not None:
             return {
@@ -132,8 +136,9 @@ class SumManagerOperations(SumManagerProtocol):
         with self._session_lock(int(workbook_id)):
             connection = self._materialized_connection_unlocked(int(workbook_id))
             existing = connection.execute(
-                "SELECT result_revision FROM sum_operations WHERE operation_id = ?",
-                (str(operation_id),),
+                "SELECT result_revision FROM sum_operations "
+                "WHERE operation_id = ? AND actor_id = ?",
+                (str(operation_id), int(user_id)),
             ).fetchone()
             if existing is not None:
                 return {
