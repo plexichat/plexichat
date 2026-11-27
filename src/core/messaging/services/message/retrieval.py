@@ -109,6 +109,38 @@ def _resolve_authoritative_server_scope(conversation_id) -> Optional[tuple]:
         ) from exc
 
 
+def _require_live_channel_read_access(user_id, conversation_id) -> None:
+    """Enforce a live ``messages.read`` grant at the core retrieval layer.
+
+    ``is_participant`` grants every member of a server participation in its
+    channel conversations, independent of the per-channel ``messages.read``
+    permission. Service callers bypass the route's channel gate, and a warm
+    ``msg:obj:{id}`` cache entry can outlive a revocation, so participation
+    alone must never be enough to return message content. Derive the backing
+    channel/server from the authoritative conversation id and require a live
+    read grant there, failing closed when the verdict cannot be proven. A
+    genuine DM/group has no backing channel and stays gated by participation.
+    """
+    authoritative_scope = _resolve_authoritative_server_scope(conversation_id)
+    if authoritative_scope is None:
+        return
+    channel_id, server_id = authoritative_scope
+    servers = _get_servers_module()
+    has_permission = getattr(servers, "has_permission", None) if servers else None
+    if not callable(has_permission):
+        raise ConversationAccessDeniedError("Cannot verify channel read access")
+    try:
+        allowed = bool(
+            has_permission(user_id, server_id, "messages.read", channel_id)
+        )
+    except Exception:
+        allowed = False  # unproven -> fail closed
+    if not allowed:
+        raise ConversationAccessDeniedError(
+            "Cannot read messages in this channel"
+        )
+
+
 # L6: the rebuild previously did DELETE + RPUSH as two separate commands,
 # so a concurrent send (lpush) or a concurrent rebuild could interleave and
 # leave a partially-built list that readers then trusted via the llen
@@ -165,16 +197,24 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
             msg = reconstruct_object(cached_msg)
             if isinstance(msg, Message):
                 if self._participant_svc.is_participant(msg.conversation_id, user_id):
+                    # A cached payload is not proof of a live read grant: the
+                    # entry can outlive a messages.read revocation. Recheck the
+                    # authoritative backing channel before returning it.
+                    _require_live_channel_read_access(user_id, msg.conversation_id)
                     return msg
 
         msg_row = self._repo.get_by_id(message_id)
         if not msg_row:
             return None
 
-        if not self._participant_svc.is_participant(
-            msg_row["conversation_id"], user_id
-        ):
+        conversation_id = msg_row["conversation_id"]
+        if not self._participant_svc.is_participant(conversation_id, user_id):
             return None
+
+        # Service-layer callers bypass the route's channel gate. Recheck the
+        # live messages.read grant against the authoritative backing channel
+        # before returning (or caching) this row.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         pin_info = self._pin_repo.get_by_message(message_id)
         msg = self._repo.row_to_model(msg_row, pin_info)
@@ -455,25 +495,9 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         # channel/server resolved from this authoritative conversation id,
         # failing closed when the check itself is unproven. A DM/group has no
         # backing channel and is not gated.
-        authoritative_scope = _resolve_authoritative_server_scope(conversation_id)
-        if authoritative_scope is not None:
-            channel_id, server_id = authoritative_scope
-            servers = _get_servers_module()
-            has_permission = (
-                getattr(servers, "has_permission", None) if servers else None
-            )
-            if not callable(has_permission):
-                raise ConversationAccessDeniedError("Cannot verify channel read access")
-            try:
-                allowed = bool(
-                    has_permission(user_id, server_id, "messages.read", channel_id)
-                )
-            except Exception:
-                allowed = False  # unproven -> fail closed
-            if not allowed:
-                raise ConversationAccessDeniedError(
-                    "Cannot read messages in this channel"
-                )
+        # Share the authoritative-scope gate so search and single-message
+        # retrieval enforce identical live messages.read semantics.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         # Clamp from below too: SQLite treats LIMIT -1 as *unlimited*, so a
         # negative limit would return every match instead of an empty page.
