@@ -24,6 +24,13 @@ from ..typing_coalesce import TypingWriteCoalescer
 # ``start_typing`` for the correctness argument.
 _typing_write_coalescer = TypingWriteCoalescer()
 
+# The Valkey typing set grows with every live typist in a channel, so binding
+# one placeholder per id crossed the backend parameter ceiling on busy
+# channels and failed the whole read. Bind at most 500 ids per statement,
+# well under both SQLite and Postgres limits; the union of the chunk results
+# is identical to the original single statement.
+_TYPING_ID_CHUNK_SIZE = 500
+
 
 class TypingMixin(PresenceManagerBase):
     """Mixin providing typing indicator operations."""
@@ -154,22 +161,26 @@ class TypingMixin(PresenceManagerBase):
                         # ids, not timestamps. Fetch the real started_at /
                         # expires_at rows from the DB (written by
                         # ``start_typing``) instead of fabricating values.
-                        placeholders = ",".join("?" * len(ids))
-                        rows = self._db.fetch_all(
-                            f"""SELECT * FROM pres_typing
-                                WHERE channel_id = ? AND user_id IN ({placeholders})""",
-                            (channel_id,) + tuple(ids),
-                        )
-                        if rows:
-                            return [
-                                TypingIndicator(
-                                    user_id=row["user_id"],
-                                    channel_id=row["channel_id"],
-                                    started_at=row["started_at"],
-                                    expires_at=row["expires_at"],
+                        indicators: List[TypingIndicator] = []
+                        for start in range(0, len(ids), _TYPING_ID_CHUNK_SIZE):
+                            chunk = ids[start : start + _TYPING_ID_CHUNK_SIZE]
+                            placeholders = ",".join("?" * len(chunk))
+                            rows = self._db.fetch_all(
+                                f"""SELECT * FROM pres_typing
+                                    WHERE channel_id = ? AND user_id IN ({placeholders})""",
+                                (channel_id, *chunk),
+                            )
+                            for row in rows or []:
+                                indicators.append(
+                                    TypingIndicator(
+                                        user_id=row["user_id"],
+                                        channel_id=row["channel_id"],
+                                        started_at=row["started_at"],
+                                        expires_at=row["expires_at"],
+                                    )
                                 )
-                                for row in rows
-                            ]
+                        if indicators:
+                            return indicators
                 except Exception as e:
                     logger.debug(f"Valkey get_typing_users failed: {e}")
 
