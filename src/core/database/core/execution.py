@@ -217,6 +217,13 @@ _AUTH_STATE_TABLES = (
     # cached srv_servers JOIN srv_members grant (e.g. a server icon
     # media grant in check_file_access) would outlive the removal.
     "srv_members",
+    # Server role assignments are authorization grants: MemberCrudMixin.get_member
+    # resolves a member's role ids through a cacheable fetch_all over ``srv_member_roles``
+    # alone. A peer worker removing an assignment (kick/ban/leave, temporary-membership
+    # purge or explicit role removal) cannot evict this instance's per-instance query
+    # cache, so the revoked role kept granting its permissions (and the automod
+    # exemption) for the cache TTL. Re-read authoritative rows on every gate check.
+    "srv_member_roles",
     # Server bans carry server-access state: the presence of a row gates
     # joining/remaining in a server. MemberCrudMixin.add_member resolves the
     # ban through a cacheable fetch_one over srv_bans alone. A sibling worker
