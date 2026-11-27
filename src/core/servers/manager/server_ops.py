@@ -629,8 +629,17 @@ class ServerOpsMixin(ServerProtocol):
                 member_ids.add(int(row["user_id"]))
             except (KeyError, TypeError, ValueError):
                 continue
-        for member_id in member_ids:
-            self._invalidate_member_caches(server_id, member_id)
+        # The revocation funnel also clears server-wide/global tiers that do
+        # not depend on the member id. Calling the full funnel once per member
+        # repeated the same invalidation once for every member of the server.
+        # Mark this as a bulk sweep so the funnel only evicts identity-scoped
+        # keys; every shared tier is cleared exactly once below.
+        self._bulk_member_revocation = True
+        try:
+            for member_id in member_ids:
+                self._invalidate_member_caches(server_id, member_id)
+        finally:
+            self._bulk_member_revocation = False
 
         # Server-wide tiers are not keyed to a single member (cached owner
         # verdicts, role permission sets, roster pages, the channel-view epoch
@@ -643,8 +652,14 @@ class ServerOpsMixin(ServerProtocol):
         # server-scoped namespace, not just the ``perms:`` sub-tier.
         invalidate_pattern(f"srv_permission:*:{server_id}:*")
         self._invalidate_roster_caches(server_id)
+        # These server-wide list tiers used to be evicted once per member by
+        # the funnel above; clear each exactly once here instead.
+        invalidate_pattern("server_members_api:*")
+        invalidate_pattern("server_channels:*")
+        invalidate_pattern("server_channels_api:*")
         invalidate_member_count_cache()
-        invalidate_pattern("has_perm:*")
+        # ``_invalidate_server_permission_caches`` already drops ``has_perm:*``
+        # for the whole server; the former explicit repeat is removed.
 
         from ..channel_access_cache import get_channel_access_cache
 

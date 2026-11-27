@@ -178,17 +178,24 @@ class CacheOpsMixin(ServerProtocol):
 
         server_id = int(server_id)
         user_id = int(user_id)
-        # The server-list member count is a per-server value that changes on
-        # every join/kick/leave/ban/reap. Drop it here so no listing can serve
-        # a stale count after this mutation (see member_count_cache).
-        invalidate_member_count_cache()
+        # Server deletion revokes every member in one request and calls this
+        # funnel once per member. The server-wide/global tiers cleared below
+        # (member count, roster pages, server member/channel list namespaces,
+        # ``has_perm:*`` verdicts and member-role rows) do not depend on the
+        # member id: repeating them N times in one request is identical work.
+        # Bulk callers set ``_bulk_member_revocation`` around their loop and
+        # clear each shared tier exactly once afterwards; identity-scoped keys
+        # are still evicted here for every member so the sweep stays fail
+        # closed.
+        bulk = getattr(self, "_bulk_member_revocation", False)
+
+        if not bulk:
+            invalidate_member_count_cache()
         cache_delete(f"is_member:{server_id}:{user_id}")
         cache_delete(f"srv_member:is_member:{server_id}:{user_id}")
         invalidate_pattern(f"member_data:*{user_id}*")
-        # The per-viewer HTTP roster cache (``server_members_api``) is NOT
-        # covered by ``member_data:*``: a join/kick/ban/leave changes the roster
-        # for every viewer, so evict every cached member-list page here too.
-        invalidate_pattern("server_members_api:*")
+        if not bulk:
+            invalidate_pattern("server_members_api:*")
         cache_delete(f"user_servers:{user_id}")
         # The bound ``get_servers`` tier (``@cached(ttl=15,
         # prefix="user_servers")``) never writes the plain ``user_servers:<uid>``
@@ -221,29 +228,18 @@ class CacheOpsMixin(ServerProtocol):
         # whole cache TTL. No other membership mutation helper clears it, so
         # drop it here alongside the authoritative ``user_servers`` entry.
         cache_delete(f"user:servers:{user_id}")
-        # The core per-viewer roster read (srv_roster:*) is a separate tier
-        # from the HTTP one above; a join/kick/ban/leave changes it for every
-        # viewer, so drop it here too.
-        self._invalidate_roster_caches(server_id)
-        # ``ChannelHandler.get_channels`` memoizes the permission-filtered
-        # channel list with the membership gate *inside* the cached body, so a
-        # warm entry keeps serving a removed member the server's channels for
-        # the whole 30s TTL without re-checking membership. Role mutations drop
-        # this namespace via ``_invalidate_roles_listing_cache``, but core-only
-        # membership writes (kick/ban/leave/temporary reaping, including the
-        # automod/admin/bot callers that never reach the HTTP revocation
-        # helper) rely on this funnel alone. Evict it here so every revocation
-        # closes the stale channel-list access at the core tier too.
-        invalidate_pattern("server_channels:*")
-        # The HTTP channel-list response is cached in its own per-viewer
-        # namespace (``server_channels_api``) behind this same membership
-        # gate. The router's ``_invalidate_member_access_caches`` clears it
-        # for HTTP kicks, but core-only removals never reach that helper, so
-        # a kicked member kept replaying a warm 200 channel list for the full
-        # API TTL. Evict that namespace here as well so both list tiers fall
-        # together for every revocation path.
-        invalidate_pattern("server_channels_api:*")
-        self._invalidate_permission_caches(server_id, user_id)
+        if not bulk:
+            # The core per-viewer roster read (srv_roster:*) is a separate
+            # tier from the HTTP one above; a membership change alters it for
+            # every viewer, so drop it here too.
+            self._invalidate_roster_caches(server_id)
+            # Both channel-list tiers embed the membership gate in their
+            # cached body and the ``has_perm``/member-role-row tiers are
+            # global; all are cleared once by the bulk caller's server-wide
+            # sweep instead of once per member.
+            invalidate_pattern("server_channels:*")
+            invalidate_pattern("server_channels_api:*")
+            self._invalidate_permission_caches(server_id, user_id)
 
     def _validate_server_name(self, name: str) -> str:
         if not name or not name.strip():
