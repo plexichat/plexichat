@@ -614,9 +614,11 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
     path re-reads the owner's live state on every call via
     :func:`verify_webhook_owner_active`; the async retry path did not, so a
     queued payload carrying private event data kept being POSTed after the
-    owner lost entitlement. Re-check at execution time and FAIL CLOSED: any
-    missing webhook row, missing/inactive owner, or lookup error suppresses
-    the delivery entirely.
+    owner lost entitlement. The webhook's channel and server scopes are stale
+    authority too -- neither deletion cascades to the webhook or retry rows.
+    Re-check owner, channel and server LIVE at execution time and FAIL CLOSED:
+    any missing/inactive owner, removed channel/server, or lookup error
+    suppresses the delivery entirely.
     """
     from src.core.webhooks.manager.crud import verify_webhook_owner_active
 
@@ -627,7 +629,8 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
             if webhook_id is None:
                 raise ValueError("queued delivery has no webhook id")
             row = db.fetch_one(
-                "SELECT creator_id, channel_id FROM webhook_webhooks WHERE id = ?",
+                "SELECT creator_id, channel_id, server_id FROM webhook_webhooks "
+                "WHERE id = ?",
                 (webhook_id,),
             )
             if not row:
@@ -635,9 +638,11 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
             if hasattr(row, "get"):
                 creator_id = row["creator_id"]
                 channel_id = row["channel_id"]
+                server_id = row["server_id"]
             else:
                 creator_id = row[0]
                 channel_id = row[1]
+                server_id = row[2]
             # SECURITY: the queued row captured the webhook id at enqueue;
             # its channel target is stale authority too. Channel deletion
             # removes/soft-deletes the srv_channels row without cascading
@@ -663,6 +668,31 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
                 # silencing every such delivery. A soft-deleted row above is
                 # a VERIFIED removal and fails closed; a raising lookup is
                 # caught by the outer fail-closed arm.
+            # SECURITY: the channel row stays live (deleted = 0) when its
+            # SERVER is soft-deleted: delete_server tombstones only srv_servers
+            # and leaves channels, webhooks and queued retry rows intact. The
+            # channel-state check above therefore vouches for a channel whose
+            # whole scope is gone, and a queued payload carrying private event
+            # data keeps being POSTed after the server was removed. Re-read the
+            # webhook's authoritative server row LIVE at delivery and fail
+            # closed on a missing/tombstoned server or a raising lookup, just
+            # like the owner and channel checks.
+            server_row = db.fetch_one(
+                "SELECT deleted FROM srv_servers WHERE id = ?", (server_id,)
+            )
+            if server_row is not None:
+                server_deleted = (
+                    server_row["deleted"]
+                    if hasattr(server_row, "get")
+                    else server_row[0]
+                )
+                if server_deleted:
+                    raise ValueError("webhook delivery server was removed")
+                # A missing server row is ambiguous (legacy deployments and
+                # fixtures have webhook rows with no srv_servers row), so keep
+                # the surrounding owner-reauth fallback exactly as the channel
+                # check does. A VERIFIED tombstone above fails closed; a
+                # raising lookup is caught by the outer fail-closed arm.
             verify_webhook_owner_active(db, creator_id)
         except Exception as exc:
             logger.warning(
