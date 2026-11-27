@@ -297,66 +297,81 @@ def report_message(
     report_id = generate_snowflake_id()
     now = int(time.time() * 1000)
 
-    # 1. Store the primary message report
-    db.execute(
-        """INSERT INTO message_reports 
+    # The primary report and its derived media hash reports are one logical
+    # submission. SQLite runs with isolation_level=None (autocommit), so a
+    # failure on a later attachment write used to leave the primary report
+    # committed while the reported file's hash was never recorded -- a torn
+    # moderation state. Hold all related writes in one transaction and surface
+    # (rather than swallow) a failed attachment write so it rolls everything
+    # back. DB doubles without transaction control keep the legacy path.
+    supports_txn = all(
+        hasattr(db, method)
+        for method in ("begin_transaction", "commit", "rollback")
+    )
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        # 1. Store the primary message report
+        db.execute(
+            """INSERT INTO message_reports 
            (id, message_id, channel_id, server_id, reporter_id, reported_user_id,
             reason, category, details, message_content, status, reported_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-        (
-            report_id,
-            message_id,
-            channel_id,
-            server_id,
-            reporter_id,
-            reported_user_id or 0,
-            reason,
-            category,
-            details,
-            message_content,
-            now,
-        ),
-    )
+            (
+                report_id,
+                message_id,
+                channel_id,
+                server_id,
+                reporter_id,
+                reported_user_id or 0,
+                reason,
+                category,
+                details,
+                message_content,
+                now,
+            ),
+        )
 
-    # 2. If message has attachments, also create media hash reports
-    # This allows the media moderation system to block the specific file hash
-    if _messaging:
-        try:
-            msg = _messaging.get_message(reporter_id, message_id)
+        # 2. If message has attachments, also create media hash reports
+        # This allows the media moderation system to block the specific file hash
+        if _messaging:
+            try:
+                msg = _messaging.get_message(reporter_id, message_id)
+            except Exception as e:
+                # Attachment extraction is enrichment; a failure here writes
+                # nothing, so the primary report can still be committed.
+                logger.warning(f"Failed to extract attachments for media report: {e}")
+                msg = None
             if msg and msg.attachments:
                 for att in msg.attachments:
                     if hasattr(att, "checksum") and att.checksum:
-                        # Add to media_hash_reports table if it doesn't exist
-                        try:
-                            # Use generate_snowflake_id() for the media report too
-                            media_report_id = generate_snowflake_id()
-                            db.execute(
-                                """INSERT INTO media_hash_reports 
-                                   (id, hash_value, reporter_id, reason, details, status, reported_at, uploader_id, message_id, attachment_url)
-                                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
-                                (
-                                    media_report_id,
-                                    att.checksum,
-                                    reporter_id,
-                                    reason,
-                                    f"Reported via message {message_id}: {details or ''}",
-                                    now,
-                                    reported_user_id,
-                                    message_id,
-                                    att.url,
-                                ),
-                            )
-                            logger.info(
-                                f"Automatically created media hash report for {att.checksum[:16]} from message {message_id}"
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                f"Media hash report creation failed for "
-                                f"{att.checksum[:16] if att.checksum else 'unknown'} "
-                                f"(message {message_id}): {e}"
-                            )
-        except Exception as e:
-            logger.warning(f"Failed to extract attachments for media report: {e}")
+                        # Use generate_snowflake_id() for the media report too
+                        media_report_id = generate_snowflake_id()
+                        db.execute(
+                            """INSERT INTO media_hash_reports 
+                               (id, hash_value, reporter_id, reason, details, status, reported_at, uploader_id, message_id, attachment_url)
+                               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+                            (
+                                media_report_id,
+                                att.checksum,
+                                reporter_id,
+                                reason,
+                                f"Reported via message {message_id}: {details or ''}",
+                                now,
+                                reported_user_id,
+                                message_id,
+                                att.url,
+                            ),
+                        )
+                        logger.info(
+                            f"Automatically created media hash report for {att.checksum[:16]} from message {message_id}"
+                        )
+        if supports_txn:
+            db.commit()
+    except Exception:
+        if supports_txn:
+            db.rollback()
+        raise
 
     # ``reason`` is user-supplied free text that routinely quotes the reported
     # message and pastes personal details; keep it out of the application log.
