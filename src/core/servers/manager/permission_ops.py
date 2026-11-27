@@ -17,6 +17,20 @@ from .protocol import ServerProtocol
 # and the result sets short-lived.
 _CHANNEL_VIEW_BULK_CHUNK_SIZE = 500
 
+# ``get_permissions_bulk`` binds one parameter per candidate server and one
+# per resolved membership. Both lists are attacker-growable: the caller may
+# supply arbitrarily many server ids, and every joined server contributes a
+# member id. A single unbounded ``IN (...)`` therefore crossed the backend
+# bind-variable cap and failed the whole request. Chunk both statements; the
+# union of the chunk results is identical to the original single statement.
+_PERMISSION_BULK_CHUNK_SIZE = 500
+
+
+def _iter_permission_chunks(ids):
+    """Yield bounded slices of ``ids`` for ``IN (...)`` binding."""
+    for start in range(0, len(ids), _PERMISSION_BULK_CHUNK_SIZE):
+        yield ids[start : start + _PERMISSION_BULK_CHUNK_SIZE]
+
 
 class PermissionOpsMixin(ServerProtocol):
     """Mixin for permission operations."""
@@ -70,17 +84,23 @@ class PermissionOpsMixin(ServerProtocol):
             return result
 
         unique_ids = list(dict.fromkeys(int(sid) for sid in server_ids))
-        placeholders = ",".join("?" for _ in unique_ids)
 
-        # One query: owner id + member id for every candidate server. The IN
-        # list is built from bound-parameter count, never from untrusted text.
-        base_rows = self._db.fetch_all(
-            "SELECT s.id AS server_id, s.owner_id, m.id AS member_id "
-            "FROM srv_servers s "
-            "JOIN srv_members m ON m.server_id = s.id AND m.user_id = ? "
-            f"WHERE s.deleted = 0 AND s.id IN ({placeholders})",
-            (user_id, *unique_ids),
-        )
+        # One bounded query per chunk: owner id + member id for every candidate
+        # server. The IN list is built from bound-parameter count, never from
+        # untrusted text. Chunking keeps every statement under the bind cap;
+        # the accumulated rows are the same result set as the single query.
+        base_rows = []
+        for chunk in _iter_permission_chunks(unique_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            base_rows.extend(
+                self._db.fetch_all(
+                    "SELECT s.id AS server_id, s.owner_id, m.id AS member_id "
+                    "FROM srv_servers s "
+                    "JOIN srv_members m ON m.server_id = s.id AND m.user_id = ? "
+                    f"WHERE s.deleted = 0 AND s.id IN ({placeholders})",
+                    (user_id, *chunk),
+                )
+            )
         if not base_rows:
             return result
 
@@ -98,16 +118,22 @@ class PermissionOpsMixin(ServerProtocol):
                 user_id
             )
 
-        # One query: every assigned, non-deleted role for those memberships.
-        member_ph = ",".join("?" for _ in member_ids)
-        role_rows = self._db.fetch_all(
-            "SELECT m.server_id AS server_id, r.permissions AS permissions "
-            "FROM srv_member_roles mr "
-            "JOIN srv_members m ON m.id = mr.member_id "
-            "JOIN srv_roles r ON r.id = mr.role_id AND r.deleted = 0 "
-            f"WHERE mr.member_id IN ({member_ph})",
-            tuple(member_ids.values()),
-        )
+        # One bounded query per chunk: every assigned, non-deleted role for
+        # those memberships. Accumulating the chunks preserves the union of
+        # role rows the single unbounded statement used to return.
+        role_rows = []
+        for chunk in _iter_permission_chunks(list(member_ids.values())):
+            member_ph = ",".join("?" for _ in chunk)
+            role_rows.extend(
+                self._db.fetch_all(
+                    "SELECT m.server_id AS server_id, r.permissions AS permissions "
+                    "FROM srv_member_roles mr "
+                    "JOIN srv_members m ON m.id = mr.member_id "
+                    "JOIN srv_roles r ON r.id = mr.role_id AND r.deleted = 0 "
+                    f"WHERE mr.member_id IN ({member_ph})",
+                    tuple(chunk),
+                )
+            )
 
         roles_by_server: Dict[int, List[Dict[str, object]]] = {
             sid: [] for sid in member_ids
