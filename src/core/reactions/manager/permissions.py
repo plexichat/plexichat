@@ -270,13 +270,13 @@ class ReactionPermissionsMixin(ReactionProtocol):
     def can_access_message(self, user_id: SnowflakeID, message_id: SnowflakeID) -> bool:
         """Cheap, live authorization gate for reaction reads.
 
-        Fetches only the message row and re-checks the viewer's participation
-        through the same ``_is_participant`` check the cold read path uses.
-        Unlike :meth:`get_reactions` it does not aggregate or serialize any
-        reactions, so callers can run it on *every* request -- ahead of any
-        response-cache lookup -- without paying for the expensive part of a
-        reaction read. A missing message or a viewer without access returns
-        ``False`` (existence is concealed).
+        Fetches only the message row, re-checks participation and applies the
+        per-channel ``messages.read`` view gate. Unlike :meth:`get_reactions`
+        it does not aggregate or serialize any reactions, so callers can run it
+        on *every* request -- ahead of any response-cache lookup -- without
+        paying for the expensive part of a reaction read. A missing message, a
+        viewer without access, or a channel the viewer can no longer read all
+        return ``False`` (existence is concealed).
         """
         msg = self._get_message(message_id)
         if not msg:
@@ -288,7 +288,44 @@ class ReactionPermissionsMixin(ReactionProtocol):
         # read from a deleted channel, including from a warm response cache.
         if self._conversation_is_tombstoned(msg["conversation_id"]):
             return False
-        return self._is_participant(msg["conversation_id"], user_id)
+        if not self._is_participant(msg["conversation_id"], user_id):
+            return False
+        # Participation is NOT a read boundary for server channels: it is
+        # seeded from server membership regardless of ``messages.read``. Both
+        # single-message reaction reads (the aggregate and the reactor roster)
+        # authorize on this gate, so a member denied view on a private channel
+        # could otherwise keep reading its reactions from a warm cache. Apply
+        # the same live per-channel view gate the reaction WRITE routes use,
+        # resolving the backing channel membership-agnostically so a revoked
+        # viewer is denied even while a stale participant row survives.
+        return self._channel_read_allowed(user_id, msg["conversation_id"])
+
+    def _channel_read_allowed(
+        self, user_id: SnowflakeID, conversation_id: SnowflakeID
+    ) -> bool:
+        """Fail-closed live ``messages.read`` gate on a message's channel.
+
+        A genuine DM/group has no backing server channel row and stays gated
+        by ``_is_participant`` above. Any server channel (including the
+        channel-id alias form) must prove a live ``messages.read`` grant; an
+        unproven or failing lookup denies.
+        """
+        try:
+            channel = self._get_channel_for_conversation(conversation_id)
+        except Exception:
+            return False
+        if channel is None:
+            return True  # DM/group: participation is the visibility boundary
+        try:
+            channel_id = channel["id"]
+            server_id = channel["server_id"]
+        except (KeyError, TypeError):
+            return False
+        if not server_id:
+            return False
+        return self._check_server_permission(
+            user_id, server_id, channel_id, permission="messages.read"
+        )
 
     def get_participant_ids(self, conversation_id: SnowflakeID) -> List[SnowflakeID]:
         participant_rows = self._db.fetch_all(
