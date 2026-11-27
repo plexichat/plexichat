@@ -88,13 +88,15 @@ def pinned_request_target(
     """
     parsed = urlparse(url)
     if not parsed.hostname:
-        raise ValueError(f"Invalid URL: {url!r} has no host")
+        # The raw URL can carry user:pass@ credentials. Never echo it into an
+        # exception: callers interpolate these errors into API bodies and logs.
+        raise ValueError("Invalid URL: missing hostname")
     scheme = (parsed.scheme or "").lower()
     default_port = 80 if scheme == "http" else 443
     try:
         port = parsed.port or default_port
     except ValueError as exc:
-        raise ValueError(f"invalid port in URL {url!r}: {exc}") from exc
+        raise ValueError("invalid port in URL") from exc
 
     request_url = urlunparse(
         (
