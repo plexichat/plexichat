@@ -864,6 +864,12 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         "plexijoin.delete",
         "plexijoin.approve_request",
         "plexijoin.deny_request",
+        # Server-role creation is a privilege mutation. A caller trying to
+        # grant a permission it does not hold is attempting privilege
+        # laundering, so the failed ``server_role.create`` row emitted on the
+        # refusal must reach the queryable DB audit table even when an
+        # operator configured file-only auditing.
+        "server_role.create",
     }
 )
 

@@ -3,6 +3,8 @@
 import json
 from typing import Any, Optional, List, Dict
 
+import utils.logger as logger
+
 from src.core.base import SnowflakeID
 from src.core.security.hardening import HardeningViolation
 from src.core.security.hardening.text import reject_control_characters
@@ -85,6 +87,31 @@ class RoleCrudMixin(RoleHandlerProtocol):
             )
         return name
 
+    def _audit_role_create_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused server-role creation in the forced DB audit sink.
+
+        Successful creation writes a ``ROLE_CREATE`` row; the refusal used to
+        be silent. Only one fixed reason reaches the sink -- never a permission
+        name, role name, payload or raw IP -- and a failed audit write must
+        never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_role.create",
+                "server_role",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit server role-create denial: {exc}")
+
     def create_role(
         self,
         user_id: SnowflakeID,
@@ -96,7 +123,14 @@ class RoleCrudMixin(RoleHandlerProtocol):
         mentionable: bool = False,
     ) -> Role:
         """Create a new role in a server."""
-        self.manager.require_permission(user_id, server_id, "roles.manage")
+        try:
+            self.manager.require_permission(user_id, server_id, "roles.manage")
+        except Exception:
+            # A caller without roles.manage is refused at the same boundary
+            # the success path audits; leave one queryable failed row with a
+            # fixed reason instead of a silent 403.
+            self._audit_role_create_denial(user_id, server_id, "role_creation_denied")
+            raise
         name = self.validate_role_name(name)
 
         # Permission dicts are validated against the SERVER_PERMISSIONS
@@ -106,7 +140,14 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # otherwise any roles.manage holder could self-escalate to
         # administrator.
         editor_perms = self.get_permissions(user_id, server_id)
-        check_permissions_grantable(editor_perms, permissions)
+        try:
+            check_permissions_grantable(editor_perms, permissions)
+        except Exception:
+            # Granting a permission the editor does not hold is privilege
+            # laundering. The success path writes ROLE_CREATE, so the refusal
+            # must leave the same forced-DB operator trail with a fixed reason.
+            self._audit_role_create_denial(user_id, server_id, "role_creation_denied")
+            raise
 
         # L2: the configured per-server role cap. This early read is only
         # advisory feedback (it avoids an expensive insert for an obviously
