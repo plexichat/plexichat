@@ -12,6 +12,7 @@ from src.api.schemas.admin import (
     ScheduledDeletionResponse,
 )
 from ..utils import check_host_restriction, require_admin_permission
+from .._audit import log_admin_mutation
 from .base import AdminUsersRouterProtocol
 import utils.logger as logger
 
@@ -30,12 +31,25 @@ class SearchMixin(AdminUsersRouterProtocol):
         Supports matching by username or email and provides paginated results.
         """
         check_host_restriction(request)
-        require_admin_permission(request, "users.read")
+        admin_id = require_admin_permission(request, "users.read")
 
         from src.core import admin
 
         try:
             users_data = admin.search_users(q, limit, offset)
+
+            # SECURITY: this endpoint returns sensitive fields (email, tier,
+            # badges, deletion state). Record the server-authoritative actor
+            # together with the query so the access is auditable; never trust
+            # a client-supplied identity for the actor.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.search",
+                "user",
+                details={"query": q, "limit": limit, "offset": offset},
+            )
+
             return UserSearchListResponse(
                 users=[
                     UserSearchResponse(
