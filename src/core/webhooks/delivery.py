@@ -694,6 +694,29 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
                 # check does. A VERIFIED tombstone above fails closed; a
                 # raising lookup is caught by the outer fail-closed arm.
             verify_webhook_owner_active(db, creator_id)
+            # SECURITY: the webhook's audience is the creator's access to the
+            # target server, proven at creation by
+            # ``_check_manage_webhooks_permission`` (an active server
+            # membership carrying ``webhooks.manage``). Kick/leave/ban deletes
+            # the ``srv_members`` row and its role grants but never cascades
+            # to the webhook or its queued retry rows, so a queued payload
+            # carrying private event data would keep being POSTed to the
+            # former member's endpoint after they lost access to the server.
+            # Re-read the authoritative membership LIVE at delivery and fail
+            # closed on a VERIFIED removal (or a raising lookup). A server
+            # with NO membership rows at all is a legacy fixture, not a
+            # verified removal, so keep the existing ambiguous-row fallback.
+            member_row = db.fetch_one(
+                "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (server_id, creator_id),
+            )
+            if not member_row:
+                any_member = db.fetch_one(
+                    "SELECT 1 FROM srv_members WHERE server_id = ? LIMIT 1",
+                    (server_id,),
+                )
+                if any_member:
+                    raise ValueError("webhook creator is no longer a server member")
         except Exception as exc:
             logger.warning(
                 f"Suppressing queued webhook delivery {record.get('id')}: "
