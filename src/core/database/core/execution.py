@@ -211,6 +211,15 @@ _AUTH_STATE_TABLES = (
     # media grant in check_file_access) would outlive the removal.
     "srv_members",
     "admin_roles",
+    # Server roles carry authorization state: the ``permissions`` payload
+    # grants granular channel/server actions (and the ``administrator`` flag
+    # grants a blanket automod exemption), gated by the ``deleted`` flag.
+    # ExemptionMixin._is_exempt and ServersManager.resolve_channel_view use
+    # cacheable fetch_one/fetch_all reads over ``srv_roles`` alone. A peer
+    # worker deleting a role or downgrading its permissions cannot evict
+    # this instance's cached permissive row, so a revoked role kept granting
+    # its authority (and the automod exemption) for the cache TTL.
+    "srv_roles",
     # API-token network scopes (IP/CIDR restrictions) are authorization
     # state. The peer-worker verdict recheck re-reads them through
     # list_api_access_token_scopes(); a cached scope list cannot be evicted
