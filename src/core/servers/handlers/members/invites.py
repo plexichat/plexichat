@@ -411,6 +411,25 @@ class MemberInviteMixin:
                     "SELECT pg_advisory_xact_lock(?, ?)",
                     (1, int(user_id) & 0x7FFFFFFF),
                 )
+            else:
+                # Hold a write transaction on SQLite too so the authoritative
+                # verdict re-check below is atomically coupled to the guarded
+                # INSERT (DB doubles without transaction control are unchanged:
+                # they keep the pre-lock verdict).
+                self.db.begin_transaction()
+
+            # SECURITY: the ``invites.create`` verdict above was computed
+            # BEFORE this transaction/lock. Role/permission changes (update_role
+            # and friends) are serialised on advisory namespaces 141/142/143,
+            # which are NOT shared with the invite quota locks 1/2, so the
+            # actor can lose the grant in the check->write gap and still mint
+            # an invite. Re-derive the verdict from the authoritative
+            # permission rows under the held lock, at the same server scope
+            # and channel override as the early gate, and fail closed.
+            self.manager.require_permission(
+                user_id, channel.server_id, "invites.create", channel_id
+            )
+
             cursor = self.db.execute(
                 _ATOMIC_INVITE_INSERT_SQL,
                 (
@@ -435,14 +454,12 @@ class MemberInviteMixin:
                 ),
             )
             inserted = getattr(cursor, "rowcount", 0) == 1
-            if is_postgres:
-                self.db.commit()
+            self.db.commit()
         except Exception:
-            if is_postgres:
-                try:
-                    self.db.rollback()
-                except Exception:
-                    pass
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
             raise
 
         if not inserted:
