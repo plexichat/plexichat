@@ -182,13 +182,28 @@ def _can_view_conversation_messages(user_id, conversation_id) -> bool:
         channel_id = getattr(info, "id", None)
     if channel_id is None:
         return False
-    get_channel = getattr(servers, "get_channel", None)
-    if not callable(get_channel):
-        return False
-    try:
-        return get_channel(int(channel_id), int(user_id)) is not None
-    except Exception:
-        return False
+    # Reuse the srv_channels row the reverse lookup already loaded. The
+    # row-accepting gate makes the same live membership + channels.view
+    # decision as get_channel(channel_id, user_id) without a second
+    # ``SELECT * FROM srv_channels`` of the identical row. Stub servers
+    # modules that predate the row gate keep the authoritative get_channel
+    # path, so no access is loosened.
+    visible = None
+    row_gate = getattr(servers, "channel_row_visible", None)
+    if callable(row_gate):
+        try:
+            visible = bool(row_gate(info, int(user_id)))
+        except Exception:
+            visible = None
+    if visible is None:
+        get_channel = getattr(servers, "get_channel", None)
+        if not callable(get_channel):
+            return False
+        try:
+            visible = get_channel(int(channel_id), int(user_id)) is not None
+        except Exception:
+            return False
+    return visible
 
 
 def _resolve_authoritative_server_scope(conversation_id) -> Optional[tuple]:
