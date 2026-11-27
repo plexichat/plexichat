@@ -143,6 +143,7 @@ def get_servers(
 async def create_server(
     body: ServerCreateRequest, current_user: TokenInfo = Depends(get_current_user)
 ) -> ServerResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -324,6 +325,7 @@ async def update_server(
     body: ServerUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ServerResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -401,6 +403,7 @@ async def transfer_ownership(
     had no HTTP route, so ownership could never change hands through the
     API. Only the current owner may call this endpoint.
     """
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -469,6 +472,7 @@ async def transfer_ownership(
 async def delete_server(
     server_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> SuccessResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
