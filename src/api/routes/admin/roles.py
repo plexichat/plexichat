@@ -5,7 +5,7 @@ Admin role management routes.
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Dict
 
 import utils.logger as logger
 from fastapi import APIRouter, Request, HTTPException, Query
@@ -323,12 +323,25 @@ async def _role_catalog_lifespan(app: Any):
 router.lifespan_context = _role_catalog_lifespan
 
 
+# The permission map is submitted by a caller that already holds the
+# role-management scope, but the map itself is caller-controlled.  A bare dict
+# let a holder of that single scope stuff an arbitrarily large object -- or a
+# deeply nested value -- into the body; Pydantic materialised it before the
+# closed-vocabulary and delegation checks below ever ran.  Cap the entry count
+# at the schema gate and accept only boolean leaves so the authorization path
+# can never be made to allocate unbounded memory.  There are 57 delegable leaf
+# scopes today; leave headroom for future additions.
+MAX_ROLE_PERMISSION_ENTRIES = 64
+
+
 class RoleCreate(BaseModel):
     """Request to create a new admin role."""
 
     name: UIText = Field(..., min_length=1, max_length=50)
     description: str = Field(..., max_length=500)
-    permissions: dict = Field(...)
+    permissions: Dict[str, bool] = Field(
+        ..., max_length=MAX_ROLE_PERMISSION_ENTRIES
+    )
     position: Optional[int] = Field(None, ge=0, le=99)
 
 
@@ -336,7 +349,9 @@ class RoleUpdate(BaseModel):
     """Request to update an admin role."""
 
     description: Optional[str] = Field(None, max_length=500)
-    permissions: Optional[dict] = None
+    permissions: Optional[Dict[str, bool]] = Field(
+        None, max_length=MAX_ROLE_PERMISSION_ENTRIES
+    )
 
 
 class RoleAssignment(BaseModel):
