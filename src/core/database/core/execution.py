@@ -280,6 +280,13 @@ _AUTH_STATE_TABLES = (
     # per-instance query cache, so a cached live row kept the deleted workbook
     # readable/editable for the cache TTL. Re-read the authoritative row.
     "sum_workbooks",
+    # Stash items carry a soft-delete access gate: the grant, mutation,
+    # version and download paths resolve an item through a cacheable
+    # fetch_one filtered on ``deleted = 0``. A peer worker soft-deleting
+    # the item (deleted = 1) cannot evict this instance's cached live row,
+    # so a deleted item kept granting read/share/download access for the
+    # cache TTL. Re-read the authoritative row on every access gate.
+    "stash_items",
     # Server invites are bearer credentials: the ``revoked`` flag gates
     # invite resolution and server-join in get_invite/use_invite, both
     # cacheable fetch_one reads. A peer worker revoking an invite cannot
