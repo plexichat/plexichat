@@ -18,6 +18,7 @@ from src.core.security.hardening import (
     require_http_url,
 )
 from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.routes.users.helpers import require_user_token
 from .common import (
@@ -283,6 +284,19 @@ MAX_EVIDENCE_URL_LENGTH = 2048
 _EVIDENCE_URL_CONCURRENCY = 4
 # Plaintext preview of the reported message copied into the moderation queue.
 MAX_MESSAGE_CONTENT_PREVIEW = 500
+
+# Free-text columns served by the detail route. Write-time scrubbing only
+# protects new rows, so scrub these again on read to keep a pasted credential
+# in an older row from reaching an authorized admin through the detail endpoint.
+_REPORT_DETAIL_TEXT_FIELDS = (
+    "reason",
+    "category",
+    "details",
+    "message_content",
+    "admin_notes",
+    "resolution",
+    "action_taken",
+)
 
 
 def _safe_message_content(content) -> Optional[str]:
@@ -643,6 +657,29 @@ def _gate_flag(row, key: str, index: int):
     return row[index] if len(row) > index else None
 
 
+def _is_genuine_reporter(reporter_id: object, user_id: object) -> bool:
+    """Only a genuine id in the same domain may attest to report authorship.
+
+    ``get_report_details`` used ``data.get("reporter_id") == user.user_id``
+    against the authoritative report row. A malformed-but-coercible value in
+    that column (a float id such as ``7.0``, or ``True``) compares equal to a
+    *different* caller's genuine integer id, so the caller is treated as the
+    reporter and can read someone else's report -- including the plaintext
+    preview of the reported message. Ids arrive either as genuine ints or as
+    canonical decimal strings from drivers that stringify BIGINT columns; a
+    bool/float value in either slot is never a valid id, and an int must not be
+    laundered into a string match (or vice versa). ``isinstance`` on str keeps
+    the ``SnowflakeID`` string subclass used by clients and tests valid.
+    """
+    if isinstance(reporter_id, bool) or isinstance(user_id, bool):
+        return False
+    if type(reporter_id) is int:
+        return type(user_id) is int and reporter_id == user_id
+    if isinstance(reporter_id, str):
+        return isinstance(user_id, str) and reporter_id == user_id
+    return False
+
+
 @router.patch(
     "/reports/{report_id}/status",
     summary="Update report status (admin)",
@@ -824,7 +861,9 @@ async def get_report_details(
         data = row
     else:
         data = dict(zip(row_columns, row))
-    is_reporter = data.get("reporter_id") == current_user.user_id
+    is_reporter = _is_genuine_reporter(
+        data.get("reporter_id"), current_user.user_id
+    )
     # Bare membership in admin_users is not sufficient for full report
     # visibility. Admin accounts are scoped by role, and every sibling admin
     # report listing requires reports.read: without that scope an admin whose
@@ -855,5 +894,13 @@ async def get_report_details(
             "escalated_at",
         )
         data = {k: v for k, v in data.items() if k not in admin_only_fields}
+
+    # Read-time scrub: the admin listing in moderation.py already redacts these
+    # columns, but the detail route used to return them verbatim. A token in a
+    # reported message must not reach a reviewer (or the reporter) via this
+    # endpoint, including for rows written before write-time scrubbing landed.
+    for field in _REPORT_DETAIL_TEXT_FIELDS:
+        if isinstance(data.get(field), str):
+            data[field] = redact_secrets(data[field])
 
     return {"report": stringify_snowflake_ids(data)}
