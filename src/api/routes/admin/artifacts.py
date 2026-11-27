@@ -13,6 +13,7 @@ import utils.logger as logger
 import utils.config as config
 from fastapi import APIRouter, Request, HTTPException, status
 
+from ._audit import log_admin_mutation
 from .utils import (
     check_host_restriction,
     # Retained for test monkeypatch compatibility; the routes now authenticate
@@ -317,7 +318,7 @@ async def admin_set_server_retention(
     # This mutates a per-server retention override, so require the same scoped
     # permission as the neighbouring feature-settings write; authentication
     # alone must not be enough to change retention policy.
-    require_admin_permission(request, "admin.artifacts.manage")
+    admin_id = require_admin_permission(request, "admin.artifacts.manage")
 
     try:
         # Defense in depth: the request schema already vets the id, but go
@@ -340,6 +341,21 @@ async def admin_set_server_retention(
                 detail={"error": {"code": 400, "message": str(exc)}},
             ) from exc
         effective = manager.get_server_retention_days(server_id)
+        # Changing a retention limit is a privileged config mutation: leave a
+        # queryable admin audit row keyed to the actor resolved by the
+        # permission gate, never a caller-supplied identity.
+        log_admin_mutation(
+            request,
+            admin_id,
+            "artifact.retention_override.update",
+            "artifact_retention_override",
+            server_id,
+            {
+                "server_id": str(server_id),
+                "retention_days": body.retention_days,
+                "effective_retention_days": effective,
+            },
+        )
         return ServerRetentionResponse(
             server_id=body.server_id, retention_days=effective, success=True
         )
@@ -401,7 +417,7 @@ async def admin_set_feature_settings(
     Pass null to clear a setting back to default.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.artifacts.manage")
+    admin_id = require_admin_permission(request, "admin.artifacts.manage")
     if feature not in ALLOWED_FEATURES:
         raise HTTPException(status_code=400, detail=f"Unknown feature: {feature}")
 
@@ -453,4 +469,15 @@ async def admin_set_feature_settings(
 
     manager = _get_manager()
     result = manager.set_feature_settings_bulk(server_id, feature, settings)
+    # Toggling a feature's enable/disable flags or its limits is a privileged
+    # config mutation. Record it in the shared audit sink with the actor
+    # resolved by the permission gate, never a caller-supplied identity.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "artifact.feature_settings.update",
+        "artifact_feature_settings",
+        server_id,
+        {"feature": feature, "setting_keys": sorted(settings)},
+    )
     return {"server_id": str(server_id), "feature": feature, "settings": result}
