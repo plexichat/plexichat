@@ -912,8 +912,64 @@ def _wildcard_pattern_to_regex(pattern: str) -> "re.Pattern[str]":
 
 
 def _wildcard_match(pattern: str, value: str) -> bool:
-    """Match text against an Excel-style wildcard pattern (``*``, ``?``, ``~``)."""
-    return (
-        _wildcard_pattern_to_regex(_fold_case(pattern)).fullmatch(_fold_case(value))
-        is not None
-    )
+    """Match text against an Excel-style wildcard pattern (``*``, ``?``, ``~``).
+
+    The previous implementation translated ``*`` into ``.*`` and ran the
+    result through ``re.fullmatch``. A criterion such as
+    ``*a*a*a*a*a*a*a*a*a*a*b`` against a long run of ``a`` characters made the
+    backtracking engine explore exponentially many ways to split the run
+    before failing on the trailing ``b`` -- a user-authored formula criterion
+    could stall a worker (ReDoS). Match with the classic greedy two-pointer
+    wildcard algorithm instead: on a mismatch only the most recent ``*`` is
+    advanced, so the work is bounded by the pattern and value lengths. The
+    Excel ``~`` escapes and case folding are unchanged.
+    """
+    folded_pattern = _fold_case(pattern)
+    folded_value = _fold_case(value)
+
+    # kind 0 = literal, 1 = single-character ``?``, 2 = ``*`` wildcard.
+    # Adjacent stars are collapsed: their semantics are identical.
+    tokens: list[tuple[int, str]] = []
+    i = 0
+    plen = len(folded_pattern)
+    while i < plen:
+        char = folded_pattern[i]
+        if char == "~" and i + 1 < plen and folded_pattern[i + 1] in ("*", "?", "~"):
+            tokens.append((0, folded_pattern[i + 1]))
+            i += 2
+            continue
+        if char == "*":
+            if not tokens or tokens[-1][0] != 2:
+                tokens.append((2, ""))
+        elif char == "?":
+            tokens.append((1, ""))
+        else:
+            tokens.append((0, char))
+        i += 1
+
+    p = s = 0
+    star_p = -1
+    star_s = 0
+    vlen = len(folded_value)
+    tlen = len(tokens)
+    while s < vlen:
+        if p < tlen:
+            kind, literal = tokens[p]
+            if kind == 2:
+                star_p = p
+                p += 1
+                star_s = s
+                continue
+            if kind == 1 or folded_value[s] == literal:
+                p += 1
+                s += 1
+                continue
+        if star_p >= 0:
+            p = star_p + 1
+            star_s += 1
+            s = star_s
+            continue
+        return False
+    while p < tlen and tokens[p][0] == 2:
+        p += 1
+    return p == tlen
