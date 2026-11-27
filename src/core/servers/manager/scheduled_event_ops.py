@@ -249,14 +249,19 @@ class ScheduledEventManager:
                 raise ScheduledEventError(
                     f"Maximum {max_events} scheduled events per server"
                 )
+            # The audit row is part of the same state transition as the event.
+            # Database.execute() auto-commits outside an explicit transaction,
+            # so writing the audit after commit() left a scheduled event with
+            # no trail whenever the audit INSERT failed. Keep both writes in
+            # this transaction so a failed audit rolls the event back too.
+            self._log_audit(
+                server_id, user_id, AuditLogAction.EVENT_CREATE, "event", event_id
+            )
             self._db.commit()
         except Exception:
             self._db.rollback()
             raise
 
-        self._log_audit(
-            server_id, user_id, AuditLogAction.EVENT_CREATE, "event", event_id
-        )
         logger.debug(f"Created scheduled event {event_id} in server {server_id}")
 
         result = self.get_event(event_id, user_id)
