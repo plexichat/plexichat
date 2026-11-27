@@ -171,6 +171,18 @@ class PushMixin(NotificationProtocol):
         if not batch:
             return 0
 
+        # SECURITY: this batch is a SNAPSHOT of notifications created
+        # earlier -- the fan-out and the device-delivery job both run on
+        # the bounded background dispatcher. A recipient can lose
+        # channels.view (kick, role revoke, channel override) between
+        # creation and delivery, and the push payload carries the private
+        # content preview. Re-authorize every channel-scoped recipient
+        # LIVE at the delivery boundary. Fail closed: with no permission
+        # authority an unverifiable audience gets no device push.
+        batch = self._filter_push_recipients_by_live_access(batch)
+        if not batch:
+            return 0
+
         sender_names = self._get_push_sender_names(n.author_id for n in batch)
         unread_mentions = self._get_push_unread_mention_counts(n.user_id for n in batch)
 
@@ -216,6 +228,56 @@ class PushMixin(NotificationProtocol):
                     f"{getattr(notification, 'id', '?')}: {e}"
                 )
         return sent
+
+    def _filter_push_recipients_by_live_access(self, notifications):
+        """Drop recipients who no longer may view their notification channel.
+
+        Only channel-scoped notifications (both ``server_id`` and
+        ``channel_id`` present) are re-checked; DM/group notifications are
+        already scoped to conversation participants when created and carry
+        no channel to authorize against. A recipient whose ``channels.view``
+        check raises is excluded (fail closed), so a broken permission
+        store can never silently grant a device push carrying a preview.
+        """
+        scoped = [
+            n
+            for n in notifications
+            if getattr(n, "server_id", None) is not None
+            and getattr(n, "channel_id", None) is not None
+        ]
+        if not scoped:
+            return notifications
+
+        servers = getattr(self, "_servers", None)
+        has_permission = getattr(servers, "has_permission", None)
+        if not callable(has_permission):
+            logger.warning(
+                "Push delivery skipped for channel-scoped notifications: "
+                "no channel permission authority available"
+            )
+            return []
+
+        allowed = []
+        for n in notifications:
+            sid = getattr(n, "server_id", None)
+            cid = getattr(n, "channel_id", None)
+            if sid is None or cid is None:
+                allowed.append(n)
+                continue
+            try:
+                if has_permission(n.user_id, sid, "channels.view", cid):
+                    allowed.append(n)
+                else:
+                    logger.debug(
+                        f"Suppressing push for {n.user_id}: no live "
+                        f"channels.view on channel {cid}"
+                    )
+            except Exception as e:
+                logger.debug(
+                    f"Push recipient access check failed for "
+                    f"{getattr(n, 'user_id', '?')}: {e}"
+                )
+        return allowed
 
     def _get_push_sender_names(self, author_ids) -> dict:
         """Resolve author display names for a batch in bounded IN reads."""
