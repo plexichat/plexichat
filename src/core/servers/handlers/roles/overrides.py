@@ -161,42 +161,57 @@ class RoleOverrideMixin(RoleHandlerProtocol):
             (channel_id, target_type, target_id),
         )
 
-        if existing:
-            self.db.execute(
-                """UPDATE srv_channel_overrides 
-                   SET allow = ?, deny = ?, updated_at = ?
-                   WHERE id = ?""",
-                (json.dumps(allow or {}), json.dumps(deny or {}), now, existing["id"]),
-            )
-            override_id = existing["id"]
-            action = AuditLogAction.OVERRIDE_UPDATE
-        else:
-            override_id = self.manager._generate_id()
-            self.db.execute(
-                """INSERT INTO srv_channel_overrides 
-                   (id, channel_id, target_type, target_id, allow, deny, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    override_id,
-                    channel_id,
-                    target_type,
-                    target_id,
-                    json.dumps(allow or {}),
-                    json.dumps(deny or {}),
-                    now,
-                    now,
-                ),
-            )
-            action = AuditLogAction.OVERRIDE_CREATE
+        # The override row and its audit row are one state transition:
+        # Database.execute() auto-commits outside an explicit transaction, so
+        # a failed audit INSERT would otherwise leave a granted/revoked
+        # privilege with no audit trail. Keep both writes atomic.
+        self.db.begin_transaction()
+        try:
+            if existing:
+                self.db.execute(
+                    """UPDATE srv_channel_overrides 
+                       SET allow = ?, deny = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        json.dumps(allow or {}),
+                        json.dumps(deny or {}),
+                        now,
+                        existing["id"],
+                    ),
+                )
+                override_id = existing["id"]
+                action = AuditLogAction.OVERRIDE_UPDATE
+            else:
+                override_id = self.manager._generate_id()
+                self.db.execute(
+                    """INSERT INTO srv_channel_overrides 
+                       (id, channel_id, target_type, target_id, allow, deny, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        override_id,
+                        channel_id,
+                        target_type,
+                        target_id,
+                        json.dumps(allow or {}),
+                        json.dumps(deny or {}),
+                        now,
+                        now,
+                    ),
+                )
+                action = AuditLogAction.OVERRIDE_CREATE
 
-        self.manager._log_audit(
-            channel.server_id,
-            user_id,
-            action,
-            "override",
-            override_id,
-            {"target_type": target_type, "target_id": target_id},
-        )
+            self.manager._log_audit(
+                channel.server_id,
+                user_id,
+                action,
+                "override",
+                override_id,
+                {"target_type": target_type, "target_id": target_id},
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         # Invalidate permissions cache
         from src.core.database import invalidate_pattern
@@ -235,24 +250,33 @@ class RoleOverrideMixin(RoleHandlerProtocol):
         self.manager.require_permission(user_id, channel.server_id, "channels.manage")
         self._guard_override_target(user_id, channel.server_id, target_type, target_id)
 
-        self.db.execute(
-            """DELETE FROM srv_channel_overrides 
-               WHERE channel_id = ? AND target_type = ? AND target_id = ?""",
-            (channel_id, target_type, target_id),
-        )
+        # Same transition as set_channel_override: the delete and its audit
+        # row must commit together, otherwise a failed audit INSERT revokes a
+        # privilege without leaving any operator trail.
+        self.db.begin_transaction()
+        try:
+            self.db.execute(
+                """DELETE FROM srv_channel_overrides 
+                   WHERE channel_id = ? AND target_type = ? AND target_id = ?""",
+                (channel_id, target_type, target_id),
+            )
 
-        self.manager._log_audit(
-            channel.server_id,
-            user_id,
-            AuditLogAction.OVERRIDE_DELETE,
-            "override",
-            None,
-            {
-                "channel_id": channel_id,
-                "target_type": target_type,
-                "target_id": target_id,
-            },
-        )
+            self.manager._log_audit(
+                channel.server_id,
+                user_id,
+                AuditLogAction.OVERRIDE_DELETE,
+                "override",
+                None,
+                {
+                    "channel_id": channel_id,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                },
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         # Invalidate permissions cache
         from src.core.database import invalidate_pattern
