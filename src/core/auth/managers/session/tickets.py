@@ -24,6 +24,10 @@ class TicketMixin(AuthManagerProtocol):
     # ------------------------------------------------------------------
 
     WS_TICKET_TTL_MS = 60 * 1000
+    # Request-invariant: the seconds value is derived once from the fixed
+    # TTL above instead of re-deriving the same integer division on every
+    # ticket mint. Kept in lockstep with WS_TICKET_TTL_MS.
+    WS_TICKET_TTL_SECONDS = WS_TICKET_TTL_MS // 1000
 
     # Every gateway (re)connect mints a ticket. Rows used to live forever: the
     # expires_at index existed but nothing ever deleted expired rows, so any
@@ -64,7 +68,7 @@ class TicketMixin(AuthManagerProtocol):
         tid = self._generate_id()
         now = self._get_timestamp()
         self._prune_expired_ws_tickets(now)
-        ttl_seconds = int(self.WS_TICKET_TTL_MS // 1000)
+        ttl_seconds = self.WS_TICKET_TTL_SECONDS
         token, token_hash = create_ws_ticket(tid)
         self._db.execute(
             "INSERT INTO auth_ws_tickets (id, user_id, session_id, ticket_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
