@@ -13,6 +13,7 @@ import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.core.security.hardening import parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.database.cache import cached, invalidate_pattern
 from src.api.schemas.emojis import (
     EmojiResponse,
@@ -87,7 +88,7 @@ def _emoji_to_response(emoji) -> EmojiResponse:
     return EmojiResponse(
         id=str(emoji.id),
         server_id=str(emoji.server_id),
-        name=emoji.name,
+        name=redact_secrets(emoji.name),
         animated=emoji.animated,
         url=emoji.url or "",
         available=emoji.available,
