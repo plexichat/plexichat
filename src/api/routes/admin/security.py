@@ -200,6 +200,42 @@ def _audit_ip_denial(request: Request, action: str, reason: str) -> None:
         logger.warning("Failed to record IP block/unblock denial audit", exc_info=True)
 
 
+def _audit_username_ban_denial(request: Request, action: str, reason: str) -> None:
+    """Record a refused banned-username mutation in the forced DB audit sink.
+
+    A caller without ``admin.security.usernames`` used to receive a uniform
+    401/403 with no operator-trail row, while a successful add/remove writes
+    the same ``security.username_ban.*`` action through the shared audit sink.
+    Emit one failed row with a single fixed reason: never the submitted pattern
+    or admin-supplied ban reason, nor a raw client IP, and a failed audit write
+    must never turn the refusal into a 500.
+    """
+    try:
+        from src.core.admin.permissions import log_admin_action
+        from .utils import get_admin_from_token
+        import src.api as api
+
+        try:
+            db = api.get_db()
+        except Exception:
+            db = None
+        try:
+            admin_id = get_admin_from_token(request)
+        except Exception:
+            admin_id = None
+        log_admin_action(
+            db,
+            admin_id,
+            action,
+            "banned_username",
+            None,
+            {"reason": reason},
+            status="failed",
+        )
+    except Exception:
+        logger.warning("Failed to record banned-username denial audit", exc_info=True)
+
+
 def _serialize_access_token(token) -> AccessTokenResponse:
     # Build the payload as a dict so the free-text columns can be scrubbed on
     # read before the response model is constructed (see constants above).
@@ -904,7 +940,14 @@ async def add_banned_username(request: Request, body: BannedUsernameCreate):
     Add a new pattern to the list of banned usernames.
     """
     check_host_restriction(request)
-    admin_id = require_admin_permission(request, "admin.security.usernames")
+    try:
+        admin_id = require_admin_permission(request, "admin.security.usernames")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            _audit_username_ban_denial(
+                request, "security.username_ban.add", "username_ban_add_denied"
+            )
+        raise
     from src.core import admin
 
     admin.add_banned_username(body.pattern, body.reason or "", admin_id, body.is_regex)
@@ -937,7 +980,14 @@ async def remove_banned_username(request: Request, pattern_id: SnowflakeIDParam)
     Remove a pattern from the list of banned usernames.
     """
     check_host_restriction(request)
-    admin_id = require_admin_permission(request, "admin.security.usernames")
+    try:
+        admin_id = require_admin_permission(request, "admin.security.usernames")
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            _audit_username_ban_denial(
+                request, "security.username_ban.remove", "username_ban_remove_denied"
+            )
+        raise
     from src.core import admin
 
     admin.remove_banned_username(pattern_id)

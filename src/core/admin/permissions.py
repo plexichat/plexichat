@@ -899,6 +899,15 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # fixed reason code and no submitted rule name/config/actions or raw
         # client IP.
         "moderation.rule.update",
+        # A refused banned-username add/remove is a managed write refusal: a
+        # caller without admin.security.usernames is denied with a 401/403
+        # while the success path writes the same ``security.username_ban.*``
+        # action through the shared audit sink. The failed row emitted on the
+        # denial must reach the queryable DB audit table even under file-only
+        # auditing, with one fixed reason code and no submitted pattern or
+        # admin-supplied ban reason and no raw client IP.
+        "security.username_ban.add",
+        "security.username_ban.remove",
     }
 )
 
