@@ -14,6 +14,7 @@ from src.api.schemas.stash import (
     StashCollectionListResponse,
     StashCollectionResponse,
 )
+from src.core.telemetry.scrubbing import redact_secrets
 from .helpers import _error, parse_stash_id, resolve_manager as _manager
 from .router import router
 from .serializers import (
@@ -44,7 +45,12 @@ async def list_collections(
         collections = _manager().list_collections(current_user.user_id, parsed_server)
         return StashCollectionListResponse(
             items=[
-                StashCollectionResponse.model_validate(collection)
+                StashCollectionResponse.model_validate(
+                    {
+                        **collection,
+                        "name": redact_secrets(collection.get("name")),
+                    }
+                )
                 for collection in collections
             ]
         )
