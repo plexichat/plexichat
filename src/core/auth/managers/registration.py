@@ -263,39 +263,70 @@ class RegistrationMixin(AuthManagerProtocol):
         if not verify_token_hash(parsed["secret"], token_hash or ""):
             return False
 
-        # M3: atomic single-use consumption. The SELECT above is only a
-        # fast-path validity check; the conditional UPDATE is authoritative.
-        # Concurrent replays both pass the SELECT but only one UPDATE finds
-        # an unconsumed, unexpired row (rowcount 1). All other outcomes
-        # (already-used/invalid/expired/type-changed) yield rowcount 0 and
-        # fail closed without marking the user verified.
-        #
-        # The expiry predicate of the authoritative write must be evaluated
-        # against the clock at the moment of the write, not the ``now``
-        # snapshot captured for the validity SELECT above. Reusing the stale
-        # snapshot lets a token that expires between validation and the write
-        # still be redeemed (the same TOCTOU class as invite redemption).
-        # Re-read the clock here so the guarded UPDATE fails closed if the
-        # token is no longer live when the consumption lands.
-        consume_now = self._get_timestamp()
-        cursor = self._db.execute(
-            "UPDATE auth_email_tokens SET used = 1 "
-            "WHERE id = ? AND used = 0 AND token_type = 'verify_email' "
-            "AND expires_at >= ?",
-            (rec_id, consume_now),
+        # Email-change verification race (SEC-ZB446). The token row carries only
+        # a user id, not the address it was mailed to, and update_user()'s token
+        # retirement / email_index change / email_verified demotion are separate
+        # autocommitted statements. Consuming the token and flipping the flag as
+        # two independent writes let an address change land between them, leaving
+        # the NEW (unproven) address verified with a token minted for the OLD one.
+        # Bind the token to the address on file by reading the blind index BEFORE
+        # opening the transaction: reading inside a deferred transaction would
+        # promote a reader to writer at the first write and could fail with
+        # SQLITE_BUSY_SNAPSHOT against a concurrent address change.
+        row = self._db.fetch_one(
+            "SELECT email_index FROM auth_users WHERE id = ?", (user_id,)
         )
-        try:
-            rowcount = getattr(cursor, "rowcount", 0)
-        finally:
-            try:
-                cursor.close()
-            except Exception as exc:
-                logger.debug(f"registration cursor close failed: {exc}")
-        if rowcount != 1:
+        if not row or not row.get("email_index"):
             return False
-        self._db.execute(
-            "UPDATE auth_users SET email_verified = 1 WHERE id = ?", (user_id,)
-        )
+        email_index = row["email_index"]
+
+        # Serialize consume + verified flip in ONE transaction. The guarded
+        # UPDATE is the load-bearing address binding: any address change that
+        # landed after the read above changes email_index, so the flip matches
+        # no row, the transaction rolls back and no unproven address is marked
+        # verified. Single-use is still enforced by the conditional token UPDATE.
+        consume_now = self._get_timestamp()
+        self._db.begin_transaction()
+        try:
+            cursor = self._db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE id = ? AND used = 0 AND token_type = 'verify_email' "
+                "AND expires_at >= ?",
+                (rec_id, consume_now),
+            )
+            try:
+                rowcount = getattr(cursor, "rowcount", 0)
+            finally:
+                try:
+                    cursor.close()
+                except Exception as exc:
+                    logger.debug(f"registration cursor close failed: {exc}")
+            if rowcount != 1:
+                self._db.rollback()
+                return False
+
+            verified_cursor = self._db.execute(
+                "UPDATE auth_users SET email_verified = 1 "
+                "WHERE id = ? AND email_index = ?",
+                (user_id, email_index),
+            )
+            try:
+                verified_rowcount = getattr(verified_cursor, "rowcount", 0)
+            finally:
+                try:
+                    verified_cursor.close()
+                except Exception as exc:
+                    logger.debug(f"registration cursor close failed: {exc}")
+            if verified_rowcount != 1:
+                self._db.rollback()
+                return False
+
+            self._db.commit()
+        except Exception:
+            if self._db.in_transaction:
+                self._db.rollback()
+            raise
+
         self._log_audit(AuditEventType.EMAIL_VERIFIED, user_id, True)
         return True
 
