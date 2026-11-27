@@ -6,6 +6,14 @@ deletion, force purge).
 import time
 from fastapi import Request, HTTPException
 
+# Bound once at import time. The force-username-change handler used to execute
+# ``from src.core import admin`` inside its body, so each request paid an
+# identical module import dispatch for a request-invariant binding. Hoisting
+# it here removes that repeated per-call lookup; attribute access still
+# happens at call time (``admin.get_user_details(...)`` etc.), so domain
+# behaviour, patchability and serialized output are unchanged.
+from src.core import admin
+
 from src.api.schemas.admin import ForceUsernameChangeRequest
 from src.api.schemas.common import SuccessResponse
 from ..utils import (
@@ -31,8 +39,6 @@ class LifecycleMixin(AdminUsersRouterProtocol):
         """
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "users.force_username_change")
-
-        from src.core import admin
 
         try:
             uid = self._parse_user_id(user_id)
