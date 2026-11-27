@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.schemas.servers import (
     MemberResponse,
     MemberListResponse,
@@ -360,7 +361,7 @@ def get_server_members(
                     else None,
                     user_id=SnowflakeID(user_id),
                     username=str(username) if username else f"User {user_id}",
-                    nickname=nickname,
+                    nickname=redact_secrets(nickname),
                     avatar_url=avatar_url,
                     joined_at=joined_at,
                     roles=[SnowflakeID(r) for r in (roles or [])],
