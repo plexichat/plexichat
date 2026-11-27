@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 import src.api as api
@@ -9,6 +9,10 @@ from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.policy_types import UIText
 from src.api.routes.users.helpers import require_user_token
+# User self-service device-trust mutations are security-state changes:
+# record them in the shared audit sink with the token-authenticated actor
+# and the device (fingerprint) the operator changed.
+from src.api.routes.admin._audit import log_admin_mutation
 
 router = APIRouter()
 
@@ -159,6 +163,7 @@ async def revoke_device(
 async def trust_device(
     body: TrustDeviceRequest,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ) -> SuccessResponse:
     require_user_token(current_user)
     auth = _get_auth()
@@ -167,6 +172,16 @@ async def trust_device(
             status_code=404,
             detail={"error": {"code": 404, "message": "Device not found"}},
         )
+    # Audit the successful mutation. The actor is the identity the
+    # server authenticated for this request (verified user token), never
+    # a caller-supplied value; the fingerprint identifies the device.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "security.device.trust",
+        "device",
+        details={"fingerprint": body.fingerprint},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -184,6 +199,7 @@ async def trust_device(
 async def untrust_device(
     body: TrustDeviceRequest,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = None,
 ) -> SuccessResponse:
     require_user_token(current_user)
     auth = _get_auth()
@@ -192,4 +208,14 @@ async def untrust_device(
             status_code=404,
             detail={"error": {"code": 404, "message": "Device not found"}},
         )
+    # Audit the successful mutation. The actor is the identity the
+    # server authenticated for this request (verified user token), never
+    # a caller-supplied value; the fingerprint identifies the device.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "security.device.untrust",
+        "device",
+        details={"fingerprint": body.fingerprint},
+    )
     return SuccessResponse(success=True, message=None)
