@@ -309,11 +309,16 @@ class DSARLog:
 
                             if self._current_key_id:
                                 entry["key_id"] = self._current_key_id
+                            # PERF: derive the bulky, metadata-bearing entry once. The chain
+                            # checksum preimage and the on-disk record previously each
+                            # serialized the whole entry. Splice the checksum into that one
+                            # canonical encoding; verify_chain rebuilds the same preimage.
                             content = json.dumps(entry, sort_keys=True)
                             checksum = self._chain_checksum(prev_hash, content)
                             entry["checksum"] = checksum
+                            record_line = content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
 
-                            f.write(json.dumps(entry) + "\n")
+                            f.write(record_line + "\n")
                             f.flush()
                             os.fsync(f.fileno())
 
@@ -376,11 +381,16 @@ class DSARLog:
 
                 if self._current_key_id:
                     entry["key_id"] = self._current_key_id
+                # PERF: derive the bulky, metadata-bearing entry once. The chain
+                # checksum preimage and the on-disk record previously each
+                # serialized the whole entry. Splice the checksum into that one
+                # canonical encoding; verify_chain rebuilds the same preimage.
                 content = json.dumps(entry, sort_keys=True)
                 checksum = self._chain_checksum(prev_hash, content)
                 entry["checksum"] = checksum
+                record_line = content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
 
-                f.write(json.dumps(entry) + "\n")
+                f.write(record_line + "\n")
                 f.flush()
                 os.fsync(f.fileno())
 
