@@ -313,6 +313,14 @@ _AUTH_STATE_TABLES = (
     # messages with the cached key for the cache TTL. Re-read every
     # call. Re-read the authoritative row on every federation send.
     "plexijoin_connections",
+    # Server channels carry resource-access state: the ``deleted`` flag
+    # gates whether a channel resolves at all. ServersManager.get_channel
+    # and resolve_channel_view read the row through a cacheable fetch_one
+    # over ``srv_channels`` alone. A peer worker deleting the channel cannot
+    # evict this instance's cached live (deleted = 0) row, so a removed
+    # channel kept granting channel-scoped access for the cache TTL.
+    # Re-read the authoritative row on every gate check.
+    "srv_channels",
 )
 _AUTH_STATE_TABLE_RE = re.compile(
     r"\b(?:" + "|".join(_AUTH_STATE_TABLES) + r")\b", re.IGNORECASE
