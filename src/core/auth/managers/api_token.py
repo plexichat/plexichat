@@ -847,6 +847,22 @@ class ApiTokenMixin(AuthManagerProtocol):
             return False
         if not row or row["revoked"]:
             return False
+        # The cached verdict carries the expiry stamped at introspection time.
+        # A peer worker can change it (update_api_access_token shortens/clears
+        # it) without evicting THIS worker's process-local verdict cache. The
+        # use-time expiry check must use the authoritative value, not the stale
+        # cached timestamp. Re-read it here and fail closed on any read fault.
+        try:
+            exp_row = self._db.fetch_one(
+                "SELECT expires_at FROM auth_api_access_tokens WHERE id = ?",
+                (token_id,),
+            )
+        except Exception as exc:
+            logger.debug(f"api token verify: authoritative expiry recheck failed: {exc}")
+            return False
+        if not exp_row:
+            return False
+        verdict["expires_at"] = exp_row.get("expires_at")
         # A warm verdict is also bound to the owner's account state, which a
         # disable changes without touching the token row. Read it from the DB
         # here so a sibling worker cannot keep a banned owner authenticated
