@@ -1,5 +1,5 @@
 import json
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, cast
 
 from fastapi import HTTPException
 
@@ -12,6 +12,13 @@ from src.api.schemas.polls import PollResponse, PollOptionResponse
 from src.api.schemas.common import SnowflakeID
 from src.core.notifications.parser import USER_MENTION_PATTERN
 from src.core.polls import PollResultsVisibility
+
+# Bound once at import time. ``_message_to_response`` runs once for every hit on
+# a list/search/pins page (up to 100 per request); importing this symbol inside
+# the poll branch made a 100-hit page of poll-bearing messages pay 100 import
+# dispatches. Hoisting matches the other hot-path symbols above and keeps the
+# serialized output byte-for-byte identical.
+from src.api.routes.polls import _results_to_response
 
 
 def require_snowflake(value, field: str = "id", message: str = "Invalid ID") -> int:
@@ -153,6 +160,13 @@ def batch_poll_results(messages, viewer_user_id, polls_mod=None) -> Dict[int, An
                 metadata = json.loads(metadata)
             except (TypeError, ValueError):
                 continue
+            # ``_message_to_response`` derives this same metadata projection
+            # again while building the client response. Cache the one parsed
+            # dict back on the row so each stored JSON blob is deserialized
+            # once per request (batch build + projection), not twice. The
+            # value is a faithful projection of the stored JSON, so response
+            # bytes and poll/authz decisions are unchanged.
+            _set_attr(msg, "metadata", metadata)
         if not isinstance(metadata, dict):
             continue
         raw_id = metadata.get("poll_id")
@@ -173,7 +187,7 @@ def batch_poll_results(messages, viewer_user_id, polls_mod=None) -> Dict[int, An
     bulk = getattr(polls_mod, "get_results_bulk", None)
     try:
         if callable(bulk):
-            return bulk(poll_ids, viewer_user_id) or {}
+            return cast(Dict[int, Any], bulk(poll_ids, viewer_user_id)) or {}
         return {
             poll_id: polls_mod.get_results(poll_id, viewer_user_id)
             for poll_id in poll_ids
@@ -207,17 +221,44 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
                 has_file_id = "file_id" in metadata
             elif isinstance(metadata, str):
                 try:
-                    has_file_id = "file_id" in json.loads(metadata)
+                    metadata = json.loads(metadata)
                 except (TypeError, ValueError):
-                    pass
+                    metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                # ``_message_to_response`` reads this same stored blob again
+                # while projecting the attachment into the client response,
+                # and the bulk hydration pass below needs the same projection.
+                # Cache the one parsed dict back on the attachment so the
+                # whole request pays a single derivation per stored value.
+                # The dict is a faithful projection of the stored JSON, so
+                # serialized response bytes are unchanged.
+                _set_attr(att, "metadata", metadata)
+                has_file_id = "file_id" in metadata
             url = _get_attr(att, "url")
             if not has_file_id and isinstance(url, str) and url:
                 filenames.add(url.split("/")[-1])
 
     if not filenames:
         return
+    bulk_lookup = getattr(media_mod, "get_files_by_filenames", None)
+    if not callable(bulk_lookup):
+        # ``api.get_media()`` is the media *module* in production. Older/modular
+        # wirings may expose only the single-file proxy plus ``_get_manager``;
+        # resolve the manager's bulk helper so this page still costs one query
+        # instead of silently falling back to one lookup per attachment.
+        get_manager = getattr(media_mod, "_get_manager", None)
+        if callable(get_manager):
+            try:
+                manager = get_manager()
+            except Exception as e:
+                logger.debug(f"media manager lookup failed: {e}")
+                manager = None
+            bulk_lookup = getattr(manager, "get_files_by_filenames", None)
+    if not callable(bulk_lookup):
+        return
     try:
-        file_map = media_mod.get_files_by_filenames(list(filenames)) or {}
+        file_map = bulk_lookup(list(filenames)) or {}
     except Exception as e:
         logger.debug(f"batch attachment file id lookup failed: {e}")
         return
@@ -233,14 +274,9 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
             if fname not in file_map:
                 continue
             metadata = _get_attr(att, "metadata")
-            if isinstance(metadata, str):
-                try:
-                    metadata = json.loads(metadata)
-                except (TypeError, ValueError):
-                    metadata = None
             if not isinstance(metadata, dict):
                 metadata = {}
-            _set_attr(att, "metadata", metadata)
+                _set_attr(att, "metadata", metadata)
             metadata["file_id"] = file_map[fname].id
 
 
@@ -470,8 +506,6 @@ def _message_to_response(
                     )
         if results:
             try:
-                from src.api.routes.polls import _results_to_response
-
                 poll_response = _poll_to_response(results.poll)
                 if viewer_user_id is None:
                     # Fan-out broadcast (message delete / AutoMod tombstone):
