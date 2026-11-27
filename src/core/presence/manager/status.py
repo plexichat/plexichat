@@ -197,6 +197,22 @@ class StatusMixin(PresenceManagerBase):
         except (HardeningViolation, TypeError) as exc:
             raise InvalidStatusError(f"Invalid status value: {status}") from exc
 
+        # A status PUT is frequently repeated with the same value (client
+        # reconnects, UI re-submits, dropped-response retries). Without this
+        # guard a no-op rewrites the unchanged row, bumps its timestamps,
+        # forces an uncached full presence re-read and reseeds the cache on
+        # every request. last_seen is maintained by the dedicated throttled
+        # and coalesced heartbeat path, so skipping the rewrite loses no
+        # liveness. Keep the online-index refresh below: it refreshes the
+        # set TTL that keeps REST-only clients discoverable.
+        current = self._db.fetch_one(
+            "SELECT status FROM pres_presence WHERE user_id = ?", (user_id,)
+        )
+        if current is not None and current["status"] == status.value:
+            if valkey_available():
+                self._update_valkey_presence(user_id, status.value)
+            return self.get_presence(user_id, use_cache=True)
+
         now = self._get_timestamp()
 
         result = self._db.execute(
