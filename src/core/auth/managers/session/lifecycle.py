@@ -399,9 +399,26 @@ class LifecycleMixin(AuthManagerProtocol):
         # fail closed when the owner row is missing or its payload is not a
         # well-formed permission map.
         owner_row = self._db.fetch_one(
-            "SELECT permissions FROM auth_users WHERE id = ?", (row["owner_id"],)
+            "SELECT permissions, account_locked, deletion_status "
+            "FROM auth_users WHERE id = ?",
+            (row["owner_id"],),
         )
         if not owner_row:
+            raise TokenInvalidError("Invalid Bot")
+        # A bot token is a bearer credential DELEGATED by its human owner: it
+        # carries the owner's user_id and exercises the owner's authority. The
+        # owner's live account state must gate the credential itself, not just
+        # interactive login. Without this, banning/suspending an owner
+        # (account_locked = 1) or freezing their account for deletion left
+        # every bot token they minted usable on EVERY worker: the bot's own row
+        # stayed enabled and only its stored permission map was checked against
+        # the owner's CURRENT grants. Read the grants and the account state in
+        # ONE authoritative SELECT (no check->use TOCTOU) and fail closed when
+        # the owner is locked, being deleted, or unreadable.
+        if bool(owner_row.get("account_locked")):
+            raise TokenInvalidError("Invalid Bot")
+        deletion_status = str(owner_row.get("deletion_status") or "active").lower()
+        if deletion_status not in ("active", "none", ""):
             raise TokenInvalidError("Invalid Bot")
         owner_perms = permissions_from_json(owner_row["permissions"])
         bot_perms = permissions_from_json(row["permissions"])
