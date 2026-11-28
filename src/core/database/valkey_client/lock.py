@@ -241,6 +241,14 @@ class LockMixin(ValkeyClientBase):
 
         lock_token = secrets.token_hex(16)
 
+        # A SET NX claim with no bounded expiry is unreclaimable: a worker
+        # that crashes while holding it blocks every peer forever. Derive the
+        # acquisition expiry from the same bounded helper the renewal path
+        # uses and issue SET NX only when a valid TTL exists (fail closed).
+        ttl_ms = _bounded_lock_ttl_ms(lock_timeout)
+        if ttl_ms == 0:
+            return None
+
         # A monotonic clock is used for the deadline: a wall-clock adjustment
         # (NTP step, manual change) mid-contention must not make a worker give
         # up early or spin far past its allotted window. The async twin uses
@@ -252,7 +260,7 @@ class LockMixin(ValkeyClientBase):
                 full_key,
                 lock_token,
                 conditional_set=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
-                expiry=ExpirySet(ExpiryType.MILLSEC, lock_timeout),
+                expiry=ExpirySet(ExpiryType.MILLSEC, ttl_ms),
             )
             if result is not None:
                 return lock_token
@@ -273,6 +281,11 @@ class LockMixin(ValkeyClientBase):
 
         lock_token = secrets.token_hex(16)
 
+        # Mirror the sync path: no SET NX without a valid bounded expiry.
+        ttl_ms = _bounded_lock_ttl_ms(lock_timeout)
+        if ttl_ms == 0:
+            return None
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         attempt = 0
@@ -281,7 +294,7 @@ class LockMixin(ValkeyClientBase):
                 full_key,
                 lock_token,
                 conditional_set=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
-                expiry=ExpirySet(ExpiryType.MILLSEC, lock_timeout),
+                expiry=ExpirySet(ExpiryType.MILLSEC, ttl_ms),
             )
             if result is not None:
                 return lock_token
@@ -290,6 +303,8 @@ class LockMixin(ValkeyClientBase):
         return None
 
     def release_lock(self, key: str, token: str) -> bool:
+        if not token:
+            return False
         self._ensure_connected()
 
         try:
@@ -307,6 +322,8 @@ class LockMixin(ValkeyClientBase):
             return False
 
     async def arelease_lock(self, key: str, token: str) -> bool:
+        if not token:
+            return False
         self._ensure_aconnected()
 
         try:
