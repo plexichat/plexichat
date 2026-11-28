@@ -418,27 +418,26 @@ Run a drill every quarter:
 2.  Run a dry-run migration:
 
     ```bash
-    python -m src.utils.encryption.kek_migration \
-      --keyring ~/.plexichat/data/message_keyring.json \
-      --new-kek-env PLEXICHAT_MESSAGE_KEY_NEW \
-      --dry-run
+    python main.py migrate-kek \
+      --kek-keyring message_keyring.json \
+      --kek-old-env PLEXICHAT_MESSAGE_KEY \
+      --kek-new-env PLEXICHAT_MESSAGE_KEY_NEW \
+      --kek-dry-run
     ```
 
 3.  Validate the migration:
 
     ```bash
-    python -m src.utils.encryption.kek_migration \
-      --keyring ~/.plexichat/data/message_keyring.json \
-      --new-kek-env PLEXICHAT_MESSAGE_KEY_NEW \
-      --validate
+    python main.py migrate-kek --kek-validate
     ```
 
 4.  Perform the migration:
 
     ```bash
-    python -m src.utils.encryption.kek_migration \
-      --keyring ~/.plexichat/data/message_keyring.json \
-      --new-kek-env PLEXICHAT_MESSAGE_KEY_NEW
+    python main.py migrate-kek \
+      --kek-keyring message_keyring.json \
+      --kek-old-env PLEXICHAT_MESSAGE_KEY \
+      --kek-new-env PLEXICHAT_MESSAGE_KEY_NEW
     ```
 
 5.  Update the environment variable:
@@ -450,9 +449,9 @@ Run a drill every quarter:
 6.  Roll back if needed:
 
     ```bash
-    python -m src.utils.encryption.kek_migration \
-      --rollback \
-      --keyring ~/.plexichat/data/message_keyring.json
+    python main.py migrate-kek \
+      --kek-rollback \
+      --kek-keyring message_keyring.json
     ```
 
 ## Monitoring and alerting
