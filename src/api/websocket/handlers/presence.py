@@ -4,6 +4,7 @@ Presence handlers - Handle presence-related opcodes (presence_update, typing).
 
 from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
 from collections import OrderedDict
+import asyncio
 import threading
 import time
 
@@ -577,14 +578,19 @@ class PresenceHandler:
 
         assert connection.user_id is not None
 
-        # Resolve the channel and its viewers first. This doubles as channel
-        # validation: typing must never be recorded for a channel the user
-        # cannot access (CORRECTNESS FIX).
-        recipients, server_id = await run_in_threadpool(
+        # The channel-audience read and (on a cold username cache) the
+        # sender's user read are independent: both are keyed only by ids
+        # already authorized at the gateway boundary -- the authenticated
+        # connection's user id and the parsed channel id -- they fill disjoint
+        # fields (viewer list/server scope vs display name), and neither
+        # consults the other's result. Resolve them together so a cold-cache
+        # typing frame does not pay two serialized threadpool hops. Each keeps
+        # its own fallback: an empty audience still suppresses the event (the
+        # channel view gate), and a failed user lookup still falls back to the
+        # anonymous "Someone" below.
+        audience_task = run_in_threadpool(
             _get_channel_recipients, connection.user_id, channel_id
         )
-        if not recipients:
-            return None, None, None
 
         # Resolve the sender's username for the typing event. A burst emits one
         # frame per keystroke pause; resolving the name on every frame paid a
@@ -592,19 +598,38 @@ class PresenceHandler:
         # Memoize per user for a short bounded window (see
         # ``_typing_username_cache``) so the burst resolves it once.
         username = _typing_username_cache.get(connection.user_id)
+        username_task = None
         if username is _USERNAME_MISSING:
             username = None
             import src.api as api
 
             auth = api.get_auth()
             if auth:
-                try:
-                    user = await run_in_threadpool(auth.get_user, connection.user_id)
-                    if user and user.username:
-                        username = user.username
-                        _typing_username_cache.put(connection.user_id, username)
-                except Exception as user_error:
-                    logger.debug(f"typing user lookup failed: {user_error}")
+
+                async def _resolve_username() -> Optional[str]:
+                    try:
+                        user = await run_in_threadpool(
+                            auth.get_user, connection.user_id
+                        )
+                        if user and user.username:
+                            name = user.username
+                            _typing_username_cache.put(connection.user_id, name)
+                            return name
+                    except Exception as user_error:
+                        logger.debug(f"typing user lookup failed: {user_error}")
+                    return None
+
+                username_task = _resolve_username()
+
+        if username_task is None:
+            recipients, server_id = await audience_task
+        else:
+            (recipients, server_id), username = await asyncio.gather(
+                audience_task, username_task
+            )
+
+        if not recipients:
+            return None, None, None
 
         # Record typing in presence module
         if self._presence:
