@@ -156,9 +156,14 @@ def test_token_rotated_alert_stringifies_ids():
         guard_b,
         patch("src.utils.system_alerts.record_system_alert", capture),
         patch("src.core.auth.rotate_api_access_token", return_value=_fake_token()),
+        # Rotation now requires password step-up; stub that gate so this test
+        # stays focused on the alert payload (the step-up itself is covered in
+        # test_admin_token_rotation_stepup.py).
+        patch.object(routes, "_require_admin_reauth", return_value=None),
     ):
         resp = TestClient(app, raise_server_exceptions=False).post(
-            f"/api/v1/admin/security/access-tokens/{BIG_TOKEN}/rotate", json={}
+            f"/api/v1/admin/security/access-tokens/{BIG_TOKEN}/rotate",
+            json={"confirm_password": "step-up-password"},
         )
     assert resp.status_code == 200, resp.text
     assert capture.calls, "rotate must record a system alert"
