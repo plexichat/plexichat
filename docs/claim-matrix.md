@@ -1,93 +1,125 @@
-# Runtime claim → source → test matrix
+# Claim → source → test matrix
 
-This document maps externally visible runtime and security claims to the
-authoritative committed source that defines them and to the regression test
-that prevents silent drift. It is a maintenance reference, not a marketing
-page: every value below is a shipped default or a literal constant that can be
-read directly from the code, and every path is mounted by the application
-itself rather than inferred from prose.
+This page is a verification index for externally visible runtime and security
+claims. Every row points at the committed source that enforces the claim and at
+the parity test that detects drift. Claims are checked by reading constants,
+decorators, route registrations and function signatures — not by importing the
+running application or scraping prose from elsewhere in the docs.
 
-Use it when you need to answer "what does the server actually do by default?"
-or when you are about to change one of these behaviours. Each claim, its
-source, and its test are checked together by a parity suite, so they must move
-together in a single change.
+The committed tree is authoritative. If another document disagrees with a row
+here, the source file named in the row wins. When a claim changes, update the
+source, the parity test and this page in the same change; never weaken a test to
+make it match the prose.
 
-## Scope and conventions
+> Scope: server runtime claims only. Operator and client procedures are covered
+> in the [Security guide](security.md) and
+> [API authentication](api/authentication.md).
 
-- **Claim** — the externally observable behaviour. HTTP methods are included,
-  and paths are written as a client sees them (including the configured API
-  prefix).
-- **Authoritative source** — the file (and, where useful, the symbol) that is
-  the single source of truth. Paths are relative to the repository root.
-- **Regression guard** — a test function in
-  `src/tests/security/test_claim_parity.py`, named exactly as committed.
+## Running the parity checks
 
-All numeric values are *shipped defaults*. They are overridable through the
-configuration described in [configuration.md](configuration.md); the matrix
-records what the server does when nothing is overridden. Licensed or
-product-gated behaviour is layered above these runtime defaults and does not
-change the constants recorded here.
-
-## Matrix
-
-| Claim | Authoritative source | Regression guard |
-| --- | --- | --- |
-| The WebSocket gateway is `GET(ws) /gateway` at the **root**, not under `/api/v1`. | `src/api/websocket/gateway.py` — `@router.websocket("/gateway")` on `gateway_endpoint`; `src/api/app.py` includes `gateway_router` with no prefix, while `api_router` is mounted with `prefix=config.api_prefix` (default `/api/v1`, `src/api/config.py`). See [websocket/connection.md](websocket/connection.md). | `test_gateway_websocket_path_is_root_gateway_not_api_v1` |
-| Readiness is `GET /api/v1/ready` (minimal `{"status":"ready"}`, no-store) and detailed health is `GET /api/v1/health`. | `src/api/routes/health.py` — `@router.get("/ready")` and `@router.get("/health")`; the router is included in `api_router` and mounted at `config.api_prefix` in `src/api/app.py`. See [api/system.md](api/system.md). | `test_health_router_defines_health_and_ready_under_api_prefix_mount` |
-| Root `GET /health` proxies the canonical handler; it is not a second implementation. | `src/api/app.py` — `health_redirect()` awaits `src.api.routes.health.health_check`, carries its headers, and sets `Cache-Control: no-store`. | `test_root_health_path_proxies_to_api_health_handler` |
-| PKCE uses `S256` only: a `code_challenge` is required and any other method is rejected. | `src/api/routes/auth/oauth.py` — `oauth_login_init` rejects a `code_challenge_method` other than `None` or `"S256"`, requires a RFC 7636 `code_challenge`, and forwards `code_challenge_method="S256"` to the provider; `src/core/auth/oauth/pkce.py` derives challenges with `hashlib.sha256(...)` and defaults `code_challenge_method="S256"`. See [oauth-scopes.md](oauth-scopes.md). | `test_oauth_state_cookie_name_and_pkce_constants`, `test_oauth_login_enforces_s256_and_requires_challenge` |
-| The OAuth state cookie is `plexichat_oauth_state`: `HttpOnly`, `SameSite=Lax`, `Secure` when session cookies are secure, scoped to `Path={api_prefix}/auth/oauth`. | `src/api/routes/auth/oauth.py` — `OAUTH_STATE_COOKIE` and `_oauth_cookie_params()`; `_clear_oauth_state_cookie()` mirrors the same attributes so deletion succeeds. | `test_oauth_state_cookie_name_and_pkce_constants` |
-| OAuth login accepts no client verifier: a non-empty `code_verifier` is rejected with `400`, and the verifier is required only at the callback. | `src/api/routes/auth/oauth.py` — `oauth_login_init` declares an optional `code_verifier` parameter solely to reject it (the server never mints or forwards a verifier at login), while the callback handler requires `code_verifier` and verifies it against the stored challenge. | `test_oauth_login_rejects_code_verifier_when_provided` |
-| Channel ratchet updates use opcode `50` / event name `RATCHET_UPDATE` and are server-push only. | `src/api/websocket/opcodes.py` — `GatewayOpcode.RATCHET_UPDATE = 50` (an `IntEnum`); `src/core/events/types.py` — `RATCHET_UPDATE = "RATCHET_UPDATE"`; `src/api/websocket/dispatcher.py` broadcasts frames with `op: 50`, `t: "RATCHET_UPDATE"`. | `test_ratchet_opcode_and_event_name_constants` |
-| A ratchet interval rotates after `1000` messages **or** `86400` seconds (both overridable); the wire format is `ENC:3:`. | `src/utils/encryption/channel_ratchet/manager.py` — `DEFAULT_MAX_MESSAGES_PER_INTERVAL = 1000`, `DEFAULT_MAX_INTERVAL_AGE_SECONDS = 86400`, config keys `ratchet_max_messages` / `ratchet_max_age_seconds`, and `ENC:3:{interval_id}:...` framing. See [features.md](features.md). | `test_ratchet_rotation_defaults_1000_msgs_or_86400s` |
-| DSAR export endpoints live under `/api/v1/users/@me/data-export*`: `POST` and `GET` on the collection, `GET` and `DELETE` on `/{request_id}`, and `GET` on `/{request_id}/download`. | `src/api/routes/users/composer.py` registers the five routes; `src/api/routes/__init__.py` mounts the users router at `/users`, and `src/api/app.py` mounts `api_router` at `config.api_prefix`. See [api/users.md](api/users.md). | `test_dsar_data_export_routes_and_rate_limit` |
-| Creating a data export is limited to `1` request per `24h` (`86400` seconds) per user. | `src/api/routes/users/dsar.py` — `@custom_rate_limit(config=RateLimitConfig(requests=1, window_seconds=86400))` on `request_data_export`. | `test_dsar_data_export_routes_and_rate_limit` |
-| Shipped rate-limit defaults (all overridable): global `25000/60s` with burst `5000`; user `10000/60s` with burst `2500`, hourly `300000`, daily `5000000`; IP `5000/60s` with burst `1500`, hourly `150000`, daily `1000000`. | `src/core/ratelimit/config.py` — `_build_global_limit()`, `_build_user_limit()`, `_build_ip_limit()` with `rate_limiting.*` fallbacks; `src/config_defaults.py` — the `rate_limiting` block. See [rate-limits.md](rate-limits.md). | `test_ratelimit_global_user_ip_defaults` |
-
-## Keeping the matrix honest
-
-- When a claim changes intentionally, update the source of truth, this row, and
-  the parity test in the **same** change. A row without a passing test is a
-  documentation bug.
-- Prefer symbols and mounted paths over copied literals: a constant referenced
-  by name survives refactors; a number copied into prose does not.
-- Licensed and product-gated features (the channel ratchet is one) are recorded
-  here by their runtime constants; the licence gate is enforced above this
-  layer.
-- [security.md](security.md) and [admin-hardening.md](admin-hardening.md)
-  describe the broader security posture. This matrix only records claims that
-  have a machine-checkable source and test.
-
-## Verification
-
-Run the parity suite from the repository root:
+From the repository root with the project virtual environment active:
 
 ```bash
 python -m pytest src/tests/security/test_claim_parity.py -q
 ```
 
-With the API running at its shipped default (`127.0.0.1:8000`, from
-`src/config_defaults.py`), the health claims can be checked directly:
+The suite is pure AST/text analysis: it needs no live server, database or
+WebSocket connection. At the time of writing it contains 10 checks, one per
+row group below.
+
+To inspect a claim directly against the committed tree without checking out a
+branch:
 
 ```bash
-BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
-curl -fsS "$BASE_URL/api/v1/ready"                 # {"status":"ready"}
-curl -fsS "$BASE_URL/api/v1/health"                # detailed health JSON
-curl -sS -D - "$BASE_URL/health" -o /dev/null      # same handler, no-store
+git show HEAD:src/api/websocket/gateway.py | grep -n 'websocket("/gateway")'
+git show HEAD:src/api/routes/auth/oauth.py | grep -n 'OAUTH_STATE_COOKIE\|code_verifier must not'
+git show HEAD:src/utils/encryption/channel_ratchet/manager.py | grep -n 'DEFAULT_MAX_MESSAGES_PER_INTERVAL\|WIRE_PREFIX'
+git show HEAD:src/core/ratelimit/config.py | grep -n '_build_global_limit\|_build_ip_limit'
 ```
 
-The opcode and ratchet constants can be inspected without starting the server:
+## Matrix
 
-```bash
-python - <<'PY'
-from src.api.websocket.opcodes import GatewayOpcode
-from src.utils.encryption.channel_ratchet.manager import (
-    DEFAULT_MAX_MESSAGES_PER_INTERVAL,
-    DEFAULT_MAX_INTERVAL_AGE_SECONDS,
-)
+### HTTP surface and probes
 
-print(GatewayOpcode.RATCHET_UPDATE.value)  # 50
-print(DEFAULT_MAX_MESSAGES_PER_INTERVAL)   # 1000
-print(DEFAULT_MAX_INTERVAL_AGE_SECONDS)    # 86400
-PY
-```
+| Claim | Authoritative source | Parity test |
+| --- | --- | --- |
+| The WebSocket gateway is the root-level `GET(ws) /gateway`, **not** `/api/v1/gateway`. | `src/api/websocket/gateway.py`: `@router.websocket("/gateway")`. `src/api/app.py`: `app.include_router(gateway_router)` with no prefix, while `api_router` is mounted at `config.api_prefix` (default `/api/v1` in `src/api/config.py`). | `src/tests/security/test_claim_parity.py::test_gateway_websocket_path_is_root_gateway_not_api_v1` |
+| `GET /api/v1/ready` is a minimal liveness probe: `200` with the body `{"status":"ready"}`, `Cache-Control: no-store`, and no database, Valkey or filesystem checks. | `src/api/routes/health.py`: `@router.get("/ready")`, `_READY_BODY`, `readiness_probe` and its docstring; the router is mounted at `config.api_prefix` by `src/api/app.py`. | `...::test_health_router_defines_health_and_ready_under_api_prefix_mount` |
+| `GET /api/v1/health` is the detailed probe; root `GET /health` invokes the same `health_check` handler and returns `Cache-Control: no-store`. | `src/api/routes/health.py`: `@router.get("/health")`, `HealthResponse` (status, version, `events_metrics`, `cross_worker_listener`). `src/api/app.py`: `@app.get("/health")` calling `await health_check(probe_response)`. | `...::test_health_router_defines_health_and_ready_under_api_prefix_mount`, `...::test_root_health_path_proxies_to_api_health_handler` |
+
+The gateway path is used by ordinary clients; see
+[WebSocket connection](websocket/connection.md).
+
+### OAuth and PKCE
+
+| Claim | Authoritative source | Parity test |
+| --- | --- | --- |
+| PKCE uses `S256` only. The challenge is required, must be 43–128 characters matching `^[A-Za-z0-9\-._~]{43,128}$`, and the method is normalised to `S256` on the authorization request; the server hashes the callback verifier with SHA-256. | `src/api/routes/auth/oauth.py`: `_PKCE_CHALLENGE_RE`, `code_challenge_method not in (None, "S256")`, `"code_challenge is required for PKCE OAuth flows"`, `params["code_challenge_method"] = "S256"`. `src/core/auth/oauth/pkce.py`: `code_challenge_method: str = "S256"`, `_create_s256_challenge`. | `...::test_oauth_login_enforces_s256_and_requires_challenge`, `...::test_oauth_state_cookie_name_and_pkce_constants` |
+| The OAuth state cookie is named `plexichat_oauth_state` and is issued with `HttpOnly`, `Secure` (per `session_cookie_secure`), `SameSite=Lax` and `Path` set to `{api_prefix}/auth/oauth`. Clearing it mirrors those attributes. | `src/api/routes/auth/oauth.py`: `OAUTH_STATE_COOKIE`, `_oauth_cookie_params`, `_clear_oauth_state_cookie`. | `...::test_oauth_state_cookie_name_and_pkce_constants` |
+| The login/init endpoint **rejects a supplied `code_verifier` with 400**. The parameter exists only so misuse fails closed; the verifier is accepted exclusively at the callback, where it is checked against the stored challenge. | `src/api/routes/auth/oauth.py`: `oauth_login_init` signature and the `"code_verifier must not be provided at the OAuth login/init step"` guard; callback-side `verify_pkce` call. | `...::test_oauth_login_rejects_code_verifier_when_provided` |
+
+The last row replaces an older claim that the login signature contained no
+`code_verifier` parameter at all. The current implementation keeps the parameter
+to return an explicit error; both the source and the test were updated together.
+See [OAuth scopes](oauth-scopes.md) for the scope model.
+
+### Channel ratchet
+
+| Claim | Authoritative source | Parity test |
+| --- | --- | --- |
+| Ratchet updates use gateway opcode `50`, named `RATCHET_UPDATE`. | `src/api/websocket/opcodes.py`: `GatewayOpcode.RATCHET_UPDATE = 50`. | `...::test_ratchet_opcode_and_event_name_constants` |
+| Ratchet rotation defaults to **1000 messages or 86400 seconds** per interval; operators can override with `ratchet_max_messages` / `ratchet_max_age_seconds`. Wire payloads use the `ENC:3:` prefix, a 12-byte nonce and the AAD context tag `plexichat.channel-message.v3`; `ENC:1:` / `ENC:2:` remain recognised as legacy prefixes. | `src/utils/encryption/channel_ratchet/manager.py`: `DEFAULT_MAX_MESSAGES_PER_INTERVAL = 1000`, `DEFAULT_MAX_INTERVAL_AGE_SECONDS = 86400`, `CONTEXT_TAG`, `NONCE_BYTES = 12`, `WIRE_VERSION = 3`, `WIRE_PREFIX`, `LEGACY_WIRE_PREFIXES`, and the `cfg.get("ratchet_max_messages", ...)` / `cfg.get("ratchet_max_age_seconds", ...)` fallbacks. | `...::test_ratchet_rotation_defaults_1000_msgs_or_86400s` |
+
+These are runtime constants and configuration fallbacks; any product licensing
+gate around the feature is outside this matrix.
+
+### User data exports (DSAR)
+
+| Claim | Authoritative source | Parity test |
+| --- | --- | --- |
+| Data-export routes live under `/api/v1/users/@me/data-export*`: `POST` create, `GET` list, `GET /{request_id}` status, `DELETE /{request_id}` cancel, `GET /{request_id}/download` download. | `src/api/routes/users/composer.py`: the five `router.post/get/delete` registrations; `src/api/routes/__init__.py`: `api_router.include_router(users_router, prefix="/users")`; `src/api/app.py`: `api_router` mounted at `config.api_prefix`. | `...::test_dsar_data_export_routes_and_rate_limit` |
+| Creating an export is limited to **1 request per 24 hours** (86400 s) per user; the route documents `429` on breach. | `src/api/routes/users/dsar.py`: `@custom_rate_limit(config=RateLimitConfig(requests=1, window_seconds=86400))` on `request_data_export`; `src/api/routes/users/composer.py`: documented `429` response. | `...::test_dsar_data_export_routes_and_rate_limit` |
+
+### Rate-limit defaults
+
+| Scope | Requests | Window (s) | Burst | Hourly | Daily |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Global | 25000 | 60 | 5000 | — | — |
+| Per user | 10000 | 60 | 2500 | 300000 | 5000000 |
+| Per IP | 5000 | 60 | 1500 | 150000 | 1000000 |
+
+All values are overridable through configuration. They are defined twice by
+design: `src/config_defaults.py` holds the documented shipped defaults, and the
+`app_config.get(..., fallback)` calls in `src/core/ratelimit/config.py`
+(`_build_global_limit`, `_build_user_limit`, `_build_ip_limit`) enforce the same
+numbers at runtime. The module docstring requires those fallbacks to stay
+aligned. Bot and webhook multipliers are `1.5` and `1.0` respectively.
+
+Parity test:
+`src/tests/security/test_claim_parity.py::test_ratelimit_global_user_ip_defaults`.
+
+See [Rate limits](rate-limits.md) and the
+[rate limiting configuration reference](deployment/configuration/config-rate-limiting.md)
+for route-level caps and override keys.
+
+## Maintenance rules
+
+1. Treat the source file in a row as the only source of truth; docs and tests
+   follow it.
+2. Change the source, the parity test and this matrix in one commit. A claim
+   without a test is unverified; a test without a row is undiscoverable.
+3. Keep the fully qualified test names exact. Renaming a test is a broken row
+   until this page is updated.
+4. Keep the checks AST/text based. Replacing them with runtime imports would
+   make the matrix depend on a configured, running server.
+5. When a claim is retired, delete its row and test rather than leaving a stale
+   entry that no longer reflects committed behaviour.
+
+## Related documentation
+
+* [Security guide](security.md)
+* [API authentication](api/authentication.md)
+* [OAuth scopes](oauth-scopes.md)
+* [WebSocket connection](websocket/connection.md)
+* [Rate limits](rate-limits.md)
+* [Configuration overview](configuration.md)
