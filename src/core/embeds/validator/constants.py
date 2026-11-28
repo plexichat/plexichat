@@ -85,6 +85,18 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     re.compile(r"\bsrcdoc\s*=", re.IGNORECASE),
     re.compile(r"\bformaction\s*=", re.IGNORECASE),
     re.compile(r"\bxlink:href\s*=", re.IGNORECASE),
+
+    # CSS active-content sinks. A raw ``<style>`` element or ``style=``
+    # attribute in embed prose reaches the client HTML renderer and lets
+    # an attacker load an external stylesheet (``@import``/``url()``)
+    # whose attribute selectors can exfiltrate page data such as CSRF
+    # tokens. The short-field denylist (``active_content``) already
+    # refuses these sinks; apply the same policy to the text fields
+    # scanned here so obfuscated markup cannot slip past the blocklist.
+    re.compile(r"<\s*style\b", re.IGNORECASE),
+    re.compile(r"\bstyle\s*=", re.IGNORECASE),
+    re.compile(r"@import\b", re.IGNORECASE),
+    re.compile(r"\b(?:expression|url)\s*\(", re.IGNORECASE),
     # Active-content / unknown-element tags: mXSS/DOM-clobbering and
     # framing primitives that legitimate embed text never needs as markup.
     re.compile(
