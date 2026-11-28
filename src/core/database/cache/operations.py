@@ -28,6 +28,7 @@ from .decorators import (
     clear_local_pattern,
     decode_cached_value,
     get_cache_stats,
+    validate_cached_value,
 )
 
 # A single privilege/tenant invalidation can match a very large keyspace
@@ -89,9 +90,16 @@ def cache_get(key: str) -> Optional[Any]:
             # nothing from it may reach reconstruct_object or local state
             # until it passes the bounded, fail-closed decoder.
             raw = client.get(key) if hasattr(client, "get") else None
-            candidate = raw if raw is not None else client.get_json(key)
-            had_value = candidate is not None
-            bounded = decode_cached_value(candidate) if had_value else None
+            if raw is not None:
+                # Raw text/bytes from GET: parse once under the byte ceiling.
+                had_value = True
+                bounded = decode_cached_value(raw)
+            else:
+                # get_json already decoded the canonical object: only check
+                # its shape, never json.loads a decoded string value again.
+                decoded = client.get_json(key)
+                had_value = decoded is not None
+                bounded = validate_cached_value(decoded) if had_value else None
             if bounded is not None:
                 stats["hits"] += 1
                 logger.debug(f"Cache GET HIT: {key}")
@@ -278,7 +286,7 @@ def cache_get_many(keys):
                     v = bulk.get(k)
                     if v is None:
                         continue
-                    bounded = decode_cached_value(v)
+                    bounded = validate_cached_value(v)
                     if bounded is None:
                         stats = get_cache_stats()
                         stats["errors"] += 1

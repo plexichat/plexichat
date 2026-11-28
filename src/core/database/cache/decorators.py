@@ -41,9 +41,9 @@ from .base import (
 from .serialization import generate_cache_key, ensure_serializable, reconstruct_object
 
 try:
-    from .bounded import decode_cached_value as _shared_decode_cached_value
-except ImportError:  # deployment without the shared helper: use local decoder
-    _shared_decode_cached_value = None
+    from .bounded import validate_cached_value as _shared_validate_cached_value
+except ImportError:  # deployment without the shared helper: use local validator
+    _shared_validate_cached_value = None
 
 _cache_stats: dict = {"hits": 0, "misses": 0, "errors": 0}
 
@@ -119,34 +119,19 @@ MAX_CACHED_VALUE_KEYS = 2048
 MAX_CACHED_VALUE_SEQUENCE = 8192
 
 
-def decode_cached_value(raw: Any) -> Optional[Any]:
-    """Return *raw* when it is within hard shape/size bounds, else ``None``.
+def validate_cached_value(value: Any) -> Optional[Any]:
+    """Validate an ALREADY-DECODED shared-cache value under the shape ceilings.
 
-    ``None`` is the miss/violation sentinel: callers must recompute.  Accepts
-    raw JSON text/bytes (the byte ceiling is then applied *before*
-    ``json.loads``) as well as an already-decoded value.  The walk is iterative
-    so attacker-controlled nesting depth can never exhaust the Python stack.
-    ``raw`` is never mutated.
+    Callers that obtained the canonical object from a boundary JSON reader
+    (``get_json``/``mget_json`` in the Valkey mixin) must use this helper, not
+    :func:`decode_cached_value`: a ``str`` here is a cached string value, not
+    JSON text to be parsed a second time. Re-parsing it rejected valid cached
+    strings fleet-wide, and coerced numeric-looking strings into numbers.
+
+    Every violation fails closed as ``None`` -- a cache miss -- never a widened
+    authorization map. ``value`` is never mutated. The walk is iterative so
+    attacker-controlled nesting can never exhaust the Python stack.
     """
-    if isinstance(raw, (str, bytes, bytearray)):
-        try:
-            text = (
-                bytes(raw).decode("utf-8")
-                if isinstance(raw, (bytes, bytearray))
-                else raw
-            )
-        except UnicodeDecodeError:
-            return None
-        # Pre-parse ceiling: a peer cannot pin unbounded json.loads work.
-        if len(text.encode("utf-8")) > MAX_CACHED_VALUE_BYTES:
-            return None
-        try:
-            value = json.loads(text)
-        except (ValueError, TypeError, RecursionError):
-            return None
-    else:
-        value = raw
-
     stack = [(value, 1)]
     nodes = 0
     total_bytes = 0
@@ -198,19 +183,45 @@ def decode_cached_value(raw: Any) -> Optional[Any]:
     return value
 
 
-def _bounded_decode(raw: Any) -> Optional[Any]:
-    """Fail-closed decode shared by both cache-read paths.
+def decode_cached_value(raw: Any) -> Optional[Any]:
+    """Parse raw JSON text/bytes ONCE, then validate its shape fail-closed.
 
-    Raw text/bytes take the local hardened path (the byte ceiling is
-    applied before json.loads).  Already-decoded values use the shared
-    ``.bounded`` helper when this deployment provides it, falling back
-    to the equivalent local implementation otherwise.
+    Use this only for text/bytes straight from a shared GET, where the byte
+    ceiling must be applied before ``json.loads``. For an already-decoded
+    value use :func:`validate_cached_value` instead: re-parsing a decoded
+    string rejects valid data and coerces numeric-looking strings into numbers.
     """
     if isinstance(raw, (str, bytes, bytearray)):
-        return decode_cached_value(raw)
-    if _shared_decode_cached_value is not None:
-        return _shared_decode_cached_value(raw)
-    return decode_cached_value(raw)
+        try:
+            text = (
+                bytes(raw).decode("utf-8")
+                if isinstance(raw, (bytes, bytearray))
+                else raw
+            )
+        except UnicodeDecodeError:
+            return None
+        # Pre-parse ceiling: a peer cannot pin unbounded json.loads work.
+        if len(text.encode("utf-8")) > MAX_CACHED_VALUE_BYTES:
+            return None
+        try:
+            value = json.loads(text)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    else:
+        value = raw
+    return validate_cached_value(value)
+
+
+def _validate_shared_decoded(value: Any) -> Optional[Any]:
+    """Shape-check an already-decoded shared value without parsing it again.
+
+    Prefer the shared ``.bounded`` validator so both boundary readers agree on
+    the enforced ceilings; fall back to the equivalent local walk when that
+    deployment helper is unavailable.
+    """
+    if _shared_validate_cached_value is not None:
+        return _shared_validate_cached_value(value)
+    return validate_cached_value(value)
 
 
 def _shared_read(cache_key: str) -> Tuple[bool, Any]:
@@ -227,11 +238,15 @@ def _shared_read(cache_key: str) -> Tuple[bool, Any]:
         return False, None
     try:
         raw = client.get(cache_key) if hasattr(client, "get") else None
-        candidate = raw if raw is not None else client.get_json(cache_key)
-        if candidate is None:
+        if raw is not None:
+            # Raw text/bytes from GET: one parse under the pre-parse byte cap.
+            return True, decode_cached_value(raw)
+        # get_json already decoded (and shape-checked) the canonical object;
+        # only re-validate its shape here, never json.loads a decoded string.
+        decoded = client.get_json(cache_key)
+        if decoded is None:
             return False, None
-        bounded = _bounded_decode(candidate)
-        return True, bounded
+        return True, _validate_shared_decoded(decoded)
     except ValkeyOperationError as e:
         _cache_stats["errors"] += 1
         logger.warning(f"Cache GET failed for {cache_key}: {e}")
