@@ -11,6 +11,11 @@ from ..exceptions import (
 from .protocol import ServerProtocol
 
 
+# Sentinel for ``_get_member_role_rows``: "caller did not supply a member row".
+# A supplied ``None`` is an authoritative "no membership row", not a miss.
+_MEMBER_ROWS_UNSET = object()
+
+
 class CacheOpsMixin(ServerProtocol):
     """Mixin for cache and validation operations."""
 
@@ -321,7 +326,10 @@ class CacheOpsMixin(ServerProtocol):
         return name
 
     def _get_member_role_rows(
-        self, server_id: SnowflakeID, user_id: SnowflakeID
+        self,
+        server_id: SnowflakeID,
+        user_id: SnowflakeID,
+        member: Any = _MEMBER_ROWS_UNSET,
     ) -> List[Dict[str, Any]]:
         """Resolve a member's roles, memoized by identity and RBAC epoch.
 
@@ -331,6 +339,16 @@ class CacheOpsMixin(ServerProtocol):
         tables. The key includes server, user and the shared RBAC epoch, so no
         member's roles can be served for another and a revoked role becomes
         unreachable the moment its mutation bumps the epoch.
+
+        ``member`` is the optional authoritative member row already loaded by
+        the caller (see ``RolePermissionMixin.get_permissions``). On an L0 miss
+        it is reused instead of issuing another ``get_member`` for the same
+        pair; a caller that supplies it must have loaded it from this manager
+        for exactly these ids. ``None`` is a valid authoritative answer ("no
+        membership row") and is honoured as such, so the sentinel -- not
+        ``None`` -- distinguishes "not supplied" from "proved absent". Without
+        it the resolver fetches the row itself, preserving the old behaviour
+        for every other caller and the fail-closed empty-roles verdict.
         """
         from .member_role_rows_cache import (
             _MISS as _ROLE_ROWS_MISS,
@@ -343,7 +361,8 @@ class CacheOpsMixin(ServerProtocol):
         if cached is not _ROLE_ROWS_MISS:
             return cached
 
-        member = self.get_member(server_id, user_id)
+        if member is _MEMBER_ROWS_UNSET:
+            member = self.get_member(server_id, user_id)
         if not member:
             rows: List[Dict[str, Any]] = []
         else:

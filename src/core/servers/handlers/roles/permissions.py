@@ -263,7 +263,20 @@ class RolePermissionMixin(RoleHandlerProtocol):
                 )
 
         is_owner = owner_id is not None and owner_id == int(user_id)
-        role_rows = self.manager._get_member_role_rows(server_id, user_id)
+
+        # ONE authoritative member read for the whole resolution. It feeds the
+        # role-row prefetch, the channel-override branch and the timeout gate.
+        # All three are request-invariant (no membership write between them),
+        # so each used to issue its own ``get_member`` -- two extra srv_members
+        # + srv_member_roles reads per channel-scoped permission check. Pass it
+        # to ``_get_member_role_rows`` so even an L0 role-row miss reuses the
+        # row instead of re-fetching it. A supplied None is authoritative ("no
+        # membership row"), never a reason to read again; the fail-closed
+        # owner/override/timeout decisions below consume this same snapshot.
+        member = self.manager.get_member(server_id, user_id)
+        role_rows = self.manager._get_member_role_rows(
+            server_id, user_id, member=member
+        )
         base_perms = calculate_base_permissions(role_rows, is_owner)
 
         # The server owner is an administrator even if a legacy or partially
@@ -272,7 +285,6 @@ class RolePermissionMixin(RoleHandlerProtocol):
         # restrictions below must still be evaluated.
         result = base_perms
         if channel_id:
-            member = self.manager.get_member(server_id, user_id)
             if not member:
                 if not is_owner:
                     return {}
@@ -323,10 +335,9 @@ class RolePermissionMixin(RoleHandlerProtocol):
 
         # 4. Check for timeout. Channel overrides (if any) were already applied
         #    above; here we only revoke the interaction permissions of a timed-out
-        #    member on top of the resolved permission set.
-        # get_member() is @cached and may hand back a plain dict on cache hits,
-        # so normalize before touching attributes.
-        member = self.manager.get_member(server_id, user_id)
+        #    member on top of the resolved permission set. Reuse the single row
+        #    loaded above (it may be a cached plain dict, so normalize before
+        #    touching attributes) instead of fetching the same member again.
         if isinstance(member, dict):
             timeout_until = member.get("timeout_until")
         else:
