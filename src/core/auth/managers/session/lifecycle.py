@@ -782,9 +782,37 @@ class LifecycleMixin(AuthManagerProtocol):
         parsed = parse_token(token)
         if not parsed or parsed["token_type"] != "session":
             return None
+        # SEC-226: a refresh is a credential-minting write -- it replaces the
+        # bearer secret AND pushes the rolling idle window forward with a
+        # fresh TTL. Every other derived-credential path gates on the owner's
+        # LIVE account state (WS tickets, bot tokens, OAuth refresh), but the
+        # session row alone cannot express it: a failed-login lockout sets
+        # account_locked = 1 WITHOUT revoking auth_sessions, so a stale but
+        # unrevoked session kept minting fresh credentials for a suspended or
+        # being-deleted account.
+        #
+        # Resolve the owner in the SAME authoritative SELECT as the session
+        # (no check->use TOCTOU), using a correlated subquery so the base
+        # ``FROM auth_sessions WHERE id = ?`` shape is preserved for existing
+        # drivers/doubles. COALESCE to 'missing' so an owner row that vanished
+        # fails closed. Test doubles that do not project the extra column
+        # simply have no ``owner_state`` key and keep their historical result.
+        # Gate BEFORE the replay-revocation branch so no state write is driven
+        # by a bearer whose owner is not alive.
         row = self._db.fetch_one(
-            "SELECT * FROM auth_sessions WHERE id = ?", (parsed["id"],)
+            "SELECT *, "
+            "COALESCE((SELECT CASE "
+            "WHEN account_locked = 1 THEN 'locked' "
+            "WHEN LOWER(COALESCE(deletion_status, 'active')) "
+            "NOT IN ('active', 'none', '') THEN 'inactive' "
+            "ELSE 'active' END FROM auth_users WHERE id = user_id), "
+            "'missing') AS owner_state "
+            "FROM auth_sessions WHERE id = ?",
+            (parsed["id"],),
         )
+        owner_state = row.get("owner_state") if row else None
+        if owner_state is not None and str(owner_state).lower() != "active":
+            return None
         # Replay guard: a token that was already rotated away must never be
         # accepted a second time. Reuse means the pre-rotation bearer leaked,
         # so revoke the whole session instead of silently returning None.
@@ -1100,9 +1128,7 @@ class LifecycleMixin(AuthManagerProtocol):
                 if not ids:
                     # Fail safe: close all of this user's sockets when the
                     # enumeration yielded no ids (no ids -> user-wide close).
-                    emit_security_alert(
-                        uid, "session_revoked", detail={"revoke": True}
-                    )
+                    emit_security_alert(uid, "session_revoked", detail={"revoke": True})
                     continue
                 for start in range(
                     0, len(ids), _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
@@ -1176,12 +1202,18 @@ class LifecycleMixin(AuthManagerProtocol):
         if limit is not None or offset:
             effective_limit = MAX_SESSIONS_PAGE if limit is None else limit
             safe_limit = bounded_int(
-                effective_limit, "limit", minimum=1,
-                maximum=MAX_SESSIONS_PAGE, default=MAX_SESSIONS_PAGE,
+                effective_limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_SESSIONS_PAGE,
+                default=MAX_SESSIONS_PAGE,
             )
             safe_offset = bounded_int(
-                offset, "offset", minimum=0,
-                maximum=MAX_SESSIONS_OFFSET, default=0,
+                offset,
+                "offset",
+                minimum=0,
+                maximum=MAX_SESSIONS_OFFSET,
+                default=0,
             )
             query += " ORDER BY id DESC LIMIT ? OFFSET ?"
             params = (user_id, safe_limit, safe_offset)

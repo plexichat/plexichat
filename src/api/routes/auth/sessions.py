@@ -270,6 +270,19 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
         # outlives the shared expire_hours default).
         token_info = auth.verify_token(new_token, ip_address, user_agent)
 
+        # SEC-226: defense in depth for the cookie-issuance half. verify_token
+        # reports the owner's live state on the verdict (get_current_user
+        # rejects locked/frozen accounts on every other route), but this route
+        # reads the credential itself instead of using that dependency. A
+        # suspended / being-deleted owner must never receive a freshly minted
+        # bearer AND a new HttpOnly cookie from a refresh, even if the manager
+        # gate is bypassed by an alternate auth provider. Fail closed on an
+        # unknown deletion state, matching the verifier and gateway paths.
+        if token_info.account_locked or str(
+            token_info.deletion_status or "active"
+        ).lower() not in ("active", "none", ""):
+            raise TokenInvalidError("Account is not active")
+
         user = auth.get_user(token_info.user_id)
         if not user:
             raise UserNotFoundError("User not found")
@@ -326,9 +339,7 @@ async def get_sessions_list(
         )
 
     try:
-        sessions = auth.get_sessions(
-            current_user.user_id, limit=limit, offset=offset
-        )
+        sessions = auth.get_sessions(current_user.user_id, limit=limit, offset=offset)
         return [
             SessionResponse(
                 id=SnowflakeID(s.id),
