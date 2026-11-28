@@ -9,6 +9,7 @@ fresh bucket for every spelling. Route such keys through
 :func:`canonical_rate_limit_ip` so all spellings of one host share one budget.
 """
 
+import ipaddress
 from typing import Optional
 
 from .ip_canonical import canonicalize_ip_address
@@ -22,11 +23,21 @@ def canonical_rate_limit_ip(ip_address: Optional[str]) -> str:
     """Return the canonical IP principal for a string rate-limit bucket key.
 
     Parseable addresses collapse to the shared canonicalizer's stable form;
-    blank/missing input maps to a single sentinel. Unparseable but bounded text
-    is returned stripped so it stays attributable (and limited) instead of
-    becoming an unlimited path.
+    blank/missing input maps to a single sentinel. Unparseable text is folded
+    onto that same sentinel: a raw string is not an authoritative IP principal,
+    and returning it stripped lets a caller behind a trusted proxy rotate junk
+    X-Forwarded-For spellings to mint a fresh bucket per request.
     """
-    return canonicalize_ip_address(ip_address) or UNKNOWN_IP_PRINCIPAL
+    canonical = canonicalize_ip_address(ip_address)
+    if not canonical:
+        return UNKNOWN_IP_PRINCIPAL
+    try:
+        ipaddress.ip_address(canonical)
+    except ValueError:
+        # Caller-controlled junk is never authoritative. Fold it onto the
+        # shared sentinel so every such source shares one bounded bucket.
+        return UNKNOWN_IP_PRINCIPAL
+    return canonical
 
 
 __all__ = ["UNKNOWN_IP_PRINCIPAL", "canonical_rate_limit_ip"]
