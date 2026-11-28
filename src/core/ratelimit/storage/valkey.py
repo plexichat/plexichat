@@ -38,6 +38,33 @@ MAX_BUCKET_STATE_KEY_CHARS = 256
 MAX_BUCKET_STATE_STRING_CHARS = 16 * 1024
 MAX_BUCKET_STATE_SEQUENCE = 512
 
+# --- Bounded append to a shared bucket's list fields ----------------------
+# ``add_to_list``/``aadd_to_list`` append to a list field of the very same
+# peer-writable bucket JSON that every sibling worker reads back. The caller
+# supplied ``max_size`` used to be the ONLY ceiling on how far that shared key
+# could grow: any worker with cache-write access could pass an arbitrarily
+# large value, or 0/negative (``lst[-0:]`` keeps the WHOLE list), and grow the
+# key without bound while every reader still has to fetch and parse it. Clamp
+# every requested size to a module ceiling and fail closed on an invalid one.
+# Normal-sized appends keep their semantics; no peer can exceed the cap.
+MAX_BUCKET_LIST_ITEMS = MAX_BUCKET_STATE_SEQUENCE
+
+
+def _bounded_list_max_size(max_size: Any) -> Optional[int]:
+    """Safe trim size for a shared bucket list, or ``None`` to refuse.
+
+    Invalid sizes fail closed (no append attempted). A request above the module
+    ceiling is clamped so the shared key cannot grow past it; an ordinary
+    request is returned unchanged.
+    """
+    try:
+        size = int(max_size)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if size < 1:
+        return None
+    return min(size, MAX_BUCKET_LIST_ITEMS)
+
 
 def decode_bucket_state(raw: Any) -> Optional[Dict[str, Any]]:
     """Return a bounded bucket-state mapping, or ``None`` on any violation.
@@ -680,15 +707,22 @@ class ValkeyStorage(RateLimitStorage):
     def add_to_list(
         self, key: str, field: str, value: Any, max_size: int = 1000
     ) -> int:
-        """Add value to a list field, maintaining max size."""
+        """Append to a list field, trimmed at ``MAX_BUCKET_LIST_ITEMS``.
+
+        An invalid ``max_size`` fails closed (nothing is appended); an
+        oversized one is clamped to the module ceiling.
+        """
+        safe_max_size = _bounded_list_max_size(max_size)
+        if safe_max_size is None:
+            return 0
 
         def _mutate(bucket: Dict[str, Any]) -> int:
             lst = bucket.get(field, [])
             if not isinstance(lst, list):
                 lst = []
             lst.append(value)
-            if len(lst) > max_size:
-                lst = lst[-max_size:]
+            if len(lst) > safe_max_size:
+                lst = lst[-safe_max_size:]
             bucket[field] = lst
             return len(lst)
 
@@ -1057,13 +1091,17 @@ class ValkeyStorage(RateLimitStorage):
     async def aadd_to_list(
         self, key: str, field: str, value: Any, max_size: int = 1000
     ) -> int:
+        safe_max_size = _bounded_list_max_size(max_size)
+        if safe_max_size is None:
+            return 0
+
         def _mutate(bucket: Dict[str, Any]) -> int:
             lst = bucket.get(field, [])
             if not isinstance(lst, list):
                 lst = []
             lst.append(value)
-            if len(lst) > max_size:
-                lst = lst[-max_size:]
+            if len(lst) > safe_max_size:
+                lst = lst[-safe_max_size:]
             bucket[field] = lst
             return len(lst)
 
