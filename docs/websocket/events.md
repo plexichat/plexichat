@@ -267,7 +267,7 @@ All values below are JSON as sent on the wire; IDs are strings.
       "bot": false,
       "presence": {"status": "online"}
     },
-    "guilds": [{"id": "123456789012345677", "name": "PlexiChat", "unavailable": false}],
+    "guilds": [{"id": "123456789012345677", "name": "Plexichat", "unavailable": false}],
     "session_id": "abc123",
     "resume_gateway_url": "wss://gateway.example.com",
     "application": {"id": "123456789012345670", "flags": 0}
