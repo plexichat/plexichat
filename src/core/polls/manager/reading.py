@@ -494,14 +494,23 @@ class ReadingMixin(PollManagerBase):
         batched read cannot diverge from per-message hydration.
         ``poll.total_votes`` must already be reconciled by the caller.
         """
-        user_vote_ids = [int(row["option_id"]) for row in vote_rows if row["mine"]]
+        # One pass over the pre-aggregated rows builds BOTH the viewer's own
+        # option ids (first-seen order, duplicates kept) and the per-option
+        # totals. The replaced code walked ``vote_rows`` twice; assigning into
+        # the dict keeps the last count per id exactly as the comprehension did.
+        user_vote_ids: List[int] = []
+        vote_counts: Dict[int, int] = {}
+        for row in vote_rows:
+            option_id = int(row["option_id"])
+            if row["mine"]:
+                user_vote_ids.append(option_id)
+            vote_counts[option_id] = int(row["count"])
+
         user_voted = bool(user_vote_ids)
         can_see_results = self._can_view_results(poll, user_voted)
-        vote_counts = (
-            {int(row["option_id"]): int(row["count"]) for row in vote_rows}
-            if can_see_results
-            else {}
-        )
+        if not can_see_results:
+            # Totals stay private for viewers without entitlement.
+            vote_counts = {}
         options_with_counts = []
         for option in poll.options:
             vote_count = vote_counts.get(option.id, 0) if can_see_results else None
