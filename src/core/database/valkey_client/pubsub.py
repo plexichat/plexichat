@@ -289,6 +289,14 @@ class PubSubMixin(ValkeyClientBase):
         if not client:
             return
 
+        # A silently replaced handle (GLIDE recreate / direct swap) knows
+        # nothing about the tracked channels. Reconcile it with the registry
+        # before unsubscribing, or this call would prune the local record
+        # while the live handle stayed empty -- a deaf, scaled-out node.
+        # A failed refresh propagates (fail closed): the registry stays
+        # authoritative and a later subscribe() retries the whole set.
+        self._refresh_if_client_changed(client)
+
         try:
             if channels:
                 # Unsubscribe exactly what the caller asked for on the client;
@@ -323,6 +331,9 @@ class PubSubMixin(ValkeyClientBase):
         aclient = self._aclient
         if not aclient:
             return
+
+        # Async counterpart of _refresh_if_client_changed in unsubscribe().
+        await self._arefresh_if_client_changed(aclient)
 
         try:
             if channels:
