@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Union
 import utils.logger as logger
 
 from .base import ValkeyClientBase, EnhancedJSONEncoder, ValkeyOperationError
+from .bounded_json import decode_bounded_json
 
 JsonSerializable = Union[dict, list, str, int, float, bool, None, object]
 
@@ -36,22 +37,24 @@ class JSONMixin(ValkeyClientBase):
         if value is None:
             return None
 
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError) as e:
-            logger.error(f"JSON deserialization failed for {key}: {e}")
-            raise ValkeyOperationError(f"JSON deserialization failed: {e}")
+        bounded = decode_bounded_json(value)
+        if bounded is None:
+            logger.warning(
+                f"Rejected oversized/malformed shared JSON value for {key}"
+            )
+        return bounded
 
     async def aget_json(self, key: str) -> Optional[JsonSerializable]:
         value = await self.aget(key)
         if value is None:
             return None
 
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError) as e:
-            logger.error(f"JSON deserialization (async) failed for {key}: {e}")
-            raise ValkeyOperationError(f"JSON deserialization failed: {e}")
+        bounded = decode_bounded_json(value)
+        if bounded is None:
+            logger.warning(
+                f"Rejected oversized/malformed shared JSON value (async) for {key}"
+            )
+        return bounded
 
     def mget_json(self, keys: List[str]) -> Dict[str, JsonSerializable]:
         """Fetch and decode multiple JSON values in one Valkey round trip."""
@@ -83,6 +86,13 @@ class JSONMixin(ValkeyClientBase):
         decoded = self._decode_mget(values)
         result: Dict[str, JsonSerializable] = {}
         for key, value in zip(keys, decoded):
-            if value is not None:
-                result[key] = json.loads(value)
+            if value is None:
+                continue
+            bounded = decode_bounded_json(value)
+            if bounded is None:
+                logger.warning(
+                    f"Rejected oversized/malformed shared JSON value for {key}"
+                )
+                continue
+            result[key] = bounded
         return result
