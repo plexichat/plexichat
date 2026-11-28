@@ -6,6 +6,7 @@ This module provides validators for migration files, checksums, and safety check
 
 import hashlib
 import os
+from pathlib import Path
 import stat
 import logging
 import importlib.util
@@ -234,6 +235,23 @@ def validate_migration_order(
     return True
 
 
+def _confined_migration_file(migrations_dir: str, filename: str) -> Optional[str]:
+    """Return a discovered migration's real path, confined to ``migrations_dir``.
+
+    Resolving both sides (rather than a string prefix check) defeats ``..``
+    traversal, absolute components and symlinks planted inside the directory.
+    None means the entry must never be opened or imported.
+    """
+    try:
+        root = os.path.realpath(migrations_dir)
+        candidate = os.path.realpath(os.path.join(root, filename))
+        if not Path(candidate).is_relative_to(root):
+            return None
+        return candidate
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
     """
     Scan migrations directory and return sorted migration files.
@@ -282,7 +300,15 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
                 continue
 
             version = parts[0]
-            file_path = os.path.join(migrations_dir, filename)
+            # ``filename`` comes from a directory listing, not a trusted
+            # caller. A plain join lets a symlink (or a crafted name from a
+            # hostile listing) resolve outside the migrations root, and the
+            # loader later opens -- and imports -- the joined path. Confine
+            # it with realpath + is_relative_to before any caller can use it.
+            file_path = _confined_migration_file(migrations_dir, filename)
+            if file_path is None:
+                logger.warning(f"Skipping unsafe migration filename: {filename}")
+                continue
             migrations.append((version, file_path))
             logger.debug(f"Discovered migration: {version} -> {filename}")
 
