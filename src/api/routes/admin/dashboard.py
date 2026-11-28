@@ -489,7 +489,7 @@ async def get_system_alerts(
                             "source": _safe_label(row["source"]),
                             "event_type": _safe_label(row["event_type"]),
                             "severity": _safe_label(row["severity"]),
-                            "details": row.get("details"),
+                            "details": redact_secrets(row.get("details")),
                             "target_path": row.get("target_path"),
                             "created_at": row["created_at"],
                         }
@@ -501,7 +501,7 @@ async def get_system_alerts(
                             "source": _safe_label(row[1]),
                             "event_type": _safe_label(row[2]),
                             "severity": _safe_label(row[3]),
-                            "details": row[4],
+                            "details": redact_secrets(row[4]),
                             "target_path": row[5],
                             "created_at": row[6],
                         }
