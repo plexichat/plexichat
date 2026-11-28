@@ -663,6 +663,22 @@ async def get_user_upload_sessions(
         )
 
 
+def _log_safe_proxy_url(url: object) -> str:
+    """Return a caller-supplied proxy URL safe to interpolate in a log.
+
+    ``/media/proxy`` accepts an arbitrary caller-supplied URL. Its failure
+    handlers used to write that URL verbatim into WARNING/ERROR records. A
+    full URL can carry HTTP userinfo (``user:password@host``) plus
+    token-bearing query parameters, so persisting it writes live secrets to
+    the log sink (CWE-532). The shared webhook redactor strips
+    userinfo/query/fragment while keeping scheme, host and path so operators
+    still see which endpoint failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url if isinstance(url, str) else str(url or ""))
+
+
 # ==================== External URL Proxy ====================
 
 
@@ -761,20 +777,20 @@ async def get_proxied_content(
     except HTTPException:
         raise
     except (ProxyFetchError,) as e:
-        logger.warning(f"Proxy fetch failed for {url}: {e}")
+        logger.warning(f"Proxy fetch failed for {_log_safe_proxy_url(url)}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except (ProxyError, MediaError) as e:
-        logger.warning(f"Proxy error for {url}: {e}")
+        logger.warning(f"Proxy error for {_log_safe_proxy_url(url)}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except Exception as e:
         logger.error(
-            f"Unexpected error proxying {url} for user {user.user_id}: {e}",
+            f"Unexpected error proxying {_log_safe_proxy_url(url)} "f"for user {user.user_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(
