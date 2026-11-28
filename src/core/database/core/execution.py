@@ -306,6 +306,24 @@ def _query_reads_ban_state(query: str) -> bool:
     return bool(_BAN_STATE_TABLE_RE.search(query))
 
 
+# Passkey credential rows carry the public key and the ``revoked`` flag that
+# gate every passkey authentication. ``PasskeyManager.complete_authentication``
+# reads ``auth_passkeys`` with ``revoked = 0`` as a direct authz verdict, while
+# ``revoke_passkey`` commits ``revoked = 1`` from sibling workers. Those writes
+# cannot invalidate this Database instance's private query-result cache, so a
+# cached ``revoked = 0`` credential row kept a revoked passkey authenticating
+# here until the short TTL expired. Reads touching the table are classified as
+# auth state and bypass both the lookup and the fill. Word-boundary matching
+# fails closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-credential window.
+_PASSKEY_CREDENTIAL_STATE_TABLE_RE = re.compile(r"\bauth_passkeys\b", re.IGNORECASE)
+
+
+def _query_reads_passkey_credential_state(query: str) -> bool:
+    """True when a SELECT reads passkey credential / revocation state."""
+    return bool(_PASSKEY_CREDENTIAL_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -886,6 +904,7 @@ class DatabaseExecutionMixin:
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -962,6 +981,7 @@ class DatabaseExecutionMixin:
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
