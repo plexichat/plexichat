@@ -50,6 +50,17 @@ class ScheduledMessageService:
     MIN_SCHEDULE_AHEAD_MS = 60000  # 1 minute minimum
     MAX_SCHEDULE_AHEAD_MS = 7 * 24 * 3600 * 1000  # 7 days maximum
 
+    # Multi-node dispatch safety. Every API/worker node runs the same cron
+    # against the SAME database. ``get_due_messages()`` is only a hint: two
+    # nodes can both read the same 'pending' row before either writes. Without
+    # an atomic claim both would call ``send_message`` (posting the content
+    # twice) and both would then mark it dispatched. The claim below is one
+    # conditional UPDATE, so exactly one node can flip a row out of 'pending'
+    # and become its sender. A node that crashes between claim and completion
+    # leaves the row in 'dispatching'; this lease bounds how long until another
+    # node may reclaim it (at-least-once delivery, never a permanent loss).
+    DISPATCH_LEASE_MS = 5 * 60 * 1000
+
     def __init__(self, db, participant_svc=None):
         self._db = db
         self._participant_svc = participant_svc
@@ -309,6 +320,44 @@ class ScheduledMessageService:
         logger.debug(f"Scheduled message {scheduled_id} cancelled by user {user_id}")
         return True
 
+    def _claim_for_dispatch(self, scheduled_id: SnowflakeID) -> bool:
+        """Atomically claim a due row for THIS node.
+
+        Returns ``True`` only when this caller flipped a still-'pending' row
+        into 'dispatching' (an affirmative affected-row count). A sibling node
+        racing on the same row sees rowcount 0 and skips it, so the scheduled
+        message is posted at most once even when several nodes run the cron
+        concurrently.
+
+        Fail closed: a driver that cannot report an affected-row count must
+        NOT be treated as having won the claim -- that would let every node
+        post. This mirrors the single-use token guards in the auth/OAuth layers
+        (conditional UPDATE + rowcount guard).
+        """
+        now = self._get_timestamp()
+        cursor = self._db.execute(
+            "UPDATE msg_scheduled SET status = 'dispatching', updated_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (now, scheduled_id),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        return isinstance(rowcount, int) and rowcount >= 1
+
+    def _reclaim_expired_claims(self) -> None:
+        """Release claims whose lease expired (a node died mid-dispatch).
+
+        The UPDATE is idempotent and bounded by the lease, so a live claim
+        (recent ``updated_at``) is never stolen. Two nodes reclaiming the same
+        stale row both reset it to 'pending', but the subsequent atomic claim
+        still elects exactly one sender.
+        """
+        cutoff = self._get_timestamp() - self.DISPATCH_LEASE_MS
+        self._db.execute(
+            "UPDATE msg_scheduled SET status = 'pending' "
+            "WHERE status = 'dispatching' AND updated_at <= ?",
+            (cutoff,),
+        )
+
     def get_due_messages(self) -> List[Dict[str, Any]]:
         """Get all scheduled messages that are due for delivery."""
         now = self._get_timestamp()
@@ -344,6 +393,11 @@ class ScheduledMessageService:
         Returns:
             List of dispatch result dicts with 'scheduled_id', 'message_id', 'status'
         """
+        # Reclaim rows orphaned by a node that died after claiming them, THEN
+        # read the pending set. The reclaim UPDATE is idempotent; the atomic
+        # claim below still elects exactly one sender when several nodes read
+        # the same pending row in the same cron tick.
+        self._reclaim_expired_claims()
         due_messages = self.get_due_messages()
         if not due_messages:
             return []
@@ -364,6 +418,18 @@ class ScheduledMessageService:
         for scheduled in due_messages:
             scheduled_id = scheduled["id"]
             try:
+                # MULTI-NODE: a plain SELECT of a 'pending' row is a hint, not
+                # a claim. Another node may have selected the same row in this
+                # tick. The conditional UPDATE is the single-winner decision;
+                # only the node that wins it may post the message. Do this
+                # BEFORE send_message so a lost race cannot duplicate a post.
+                if not self._claim_for_dispatch(scheduled_id):
+                    logger.debug(
+                        f"Scheduled message {scheduled_id} claimed by another "
+                        "node; skipping"
+                    )
+                    continue
+
                 # SECURITY: the channel gate applied when this message was
                 # SCHEDULED is captured authority, not live authority. The
                 # messaging layer's only check is ``is_participant`` (server
