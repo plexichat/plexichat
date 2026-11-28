@@ -57,7 +57,7 @@ def test_glob_metacharacters_and_controls_are_escaped():
     key = _emoji_list_cache_key(server_id="7*", current_user=TokenInfo(7))
     # The resource prefix segment is escaped; raw route kwargs are still
     # rendered by the generic generate_cache_key path and are out of scope.
-    assert f"{_EMOJI_LIST_CACHE_PREFIX}:sid:7%2A:" in _prefix(key)
+    assert _prefix(key) == f"{_EMOJI_LIST_CACHE_PREFIX}:sid:7%2A"
     assert ":sid:7*:" not in key
 
 
