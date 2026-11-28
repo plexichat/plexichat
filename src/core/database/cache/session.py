@@ -66,6 +66,99 @@ _MAX_USER_SESSION_INDEX_INSPECT = 256
 #: even if the inspection cap is raised for a larger deployment.
 _USER_SESSION_INDEX_SREM_CHUNK = 100
 
+# MULTI-NODE: the write path used to be a non-atomic read-then-write on this
+# shared SET -- SMEMBERS + one EXISTS per member, a Python-side cap decision,
+# then SADD and EXPIRE as separate commands. Two workers registering sessions
+# for the same user both read the pre-add SET, both decided the cap still had
+# room, and both SADDed, so the hard cap was exceeded by the number of racing
+# workers (a lost update on the membership decision). Bundle the prune, cap,
+# SADD and TTL refresh into ONE atomic script so the cap is decided against the
+# set's authoritative state at mutation time.
+#   KEYS[1] = user_sessions:<uid>
+#   ARGV[1] = incoming session id
+#   ARGV[2] = hard member cap
+#   ARGV[3] = bounded liveness-inspection cap
+#   ARGV[4] = safety TTL in seconds
+#   ARGV[5] = key prefix used for the session:<sid> payload keys
+_USER_SESSION_INDEX_ADD_SCRIPT = """
+local index = KEYS[1]
+local incoming = ARGV[1]
+local cap = tonumber(ARGV[2])
+local inspect_cap = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local prefix = ARGV[5]
+
+local members = redis.call('SMEMBERS', index)
+local live = {}
+local stale = {}
+local seen = 0
+for _, sid in ipairs(members) do
+    seen = seen + 1
+    if seen <= inspect_cap then
+        if redis.call('EXISTS', prefix .. 'session:' .. sid) == 1 then
+            table.insert(live, sid)
+        else
+            table.insert(stale, sid)
+        end
+    else
+        -- Uninspected members stay presumed-live, matching the read-side
+        -- sweep: never evict a session whose payload we did not check.
+        table.insert(live, sid)
+    end
+end
+for _, sid in ipairs(stale) do
+    redis.call('SREM', index, sid)
+end
+
+-- Add first, then cap against the authoritative post-add size: a sibling's
+-- freshly added member can never be dropped on the basis of a stale snapshot.
+-- SADD is idempotent for a re-cached session id.
+redis.call('SADD', index, incoming)
+local surplus = redis.call('SCARD', index) - cap
+if surplus > 0 then
+    for _, sid in ipairs(live) do
+        if surplus <= 0 then break end
+        if sid ~= incoming then
+            redis.call('SREM', index, sid)
+            surplus = surplus - 1
+        end
+    end
+end
+redis.call('EXPIRE', index, ttl)
+return 1
+"""
+
+
+def _add_user_session_index_member_atomic(
+    client: Any, user_id: int, session_id: str, ttl: int
+) -> bool:
+    """Prune + cap + SADD + EXPIRE the shared index in one atomic round trip.
+
+    Returns ``False`` only when the client exposes no script surface, so the
+    caller can degrade to the legacy sequence. Broker failures also return
+    ``False`` (the script is atomic, so no partial mutation survives); the
+    caller's legacy path then raises on a failed SADD and stays fail-closed.
+    """
+    eval_lua = getattr(client, "eval_lua", None)
+    if eval_lua is None:
+        return False
+    try:
+        eval_lua(
+            _USER_SESSION_INDEX_ADD_SCRIPT,
+            [f"user_sessions:{user_id}"],
+            [
+                session_id,
+                _MAX_USER_SESSION_INDEX_MEMBERS,
+                _MAX_USER_SESSION_INDEX_INSPECT,
+                ttl,
+                getattr(client, "key_prefix", ""),
+            ],
+        )
+    except Exception as e:
+        logger.debug(f"Atomic session-index add failed for user {user_id}: {e}")
+        return False
+    return True
+
 
 def _live_user_session_ids(client: Any, user_id: int) -> list:
     """Return index members whose ``session:<sid>`` payload is still live.
@@ -176,22 +269,26 @@ def cache_session(
         invalidate_request_key(session_key)
         client = get_client()
         if client and is_available():
-            # Bound the shared invalidation index before recording this
-            # session: expired/evicted payloads and entries registered by
-            # a worker that has since crashed must not accumulate forever.
-            _bound_user_session_index(client, user_id)
-            client.sadd(f"user_sessions:{user_id}", session_id)
             # Safety net for a user who never logs in again: once no
             # session payload can still be alive, let the whole index
             # expire. Refreshed on every write, so an active user keeps
             # their live index.
-            try:
-                client.expire(
-                    f"user_sessions:{user_id}",
-                    int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR,
-                )
-            except ValkeyOperationError as e:
-                logger.debug(f"Could not set session index TTL for user {user_id}: {e}")
+            index_ttl = int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR
+            if not _add_user_session_index_member_atomic(
+                client, user_id, session_id, index_ttl
+            ):
+                # Degrade safely for clients with no script surface (or a
+                # rejected script). The legacy read-then-write can overshoot
+                # the cap under concurrent writers, but keeps lightweight
+                # test doubles and single-node deployments working.
+                _bound_user_session_index(client, user_id)
+                client.sadd(f"user_sessions:{user_id}", session_id)
+                try:
+                    client.expire(f"user_sessions:{user_id}", index_ttl)
+                except ValkeyOperationError as e:
+                    logger.debug(
+                        f"Could not set session index TTL for user {user_id}: {e}"
+                    )
         logger.debug(f"Session cached: {session_id} for user {user_id}")
         return stored
     except ValkeyOperationError as e:
