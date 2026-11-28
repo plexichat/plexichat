@@ -2,7 +2,7 @@
 
 You have been signed out of one or more sessions. Plexichat revokes the session token and clears the browser cookie.
 
-This page explains why it happened and what to do next. API details are in `src/api/routes/auth/sessions.py` and `src/core/auth/managers/session.py`.
+This page explains why it happened and what to do next. API details are in `src/api/routes/auth/sessions.py` and the `src/core/auth/managers/session/` package (`lifecycle.py`, `rotation.py`, `verification.py`).
 
 ## Why you were signed out
 
