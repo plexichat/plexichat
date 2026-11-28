@@ -360,6 +360,26 @@ def _query_reads_member_state(query: str) -> bool:
     return bool(_MEMBER_STATE_TABLE_RE.search(query))
 
 
+# Channel-override rows carry channel-access authorization state: the
+# ``allow`` / ``deny`` blobs gate view/send/manage permissions for a member
+# or a role on a channel. ``RolePermissionMixin.get_permissions`` reads them
+# through ``Database.fetch_one`` / ``fetch_all``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's UPDATE/DELETE cannot clear this instance's cached
+# permissive row, so the stale grant kept granting channel access until the
+# short TTL expired. Reads touching the table bypass both lookup and fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the stale-grant window.
+_CHANNEL_OVERRIDE_STATE_TABLE_RE = re.compile(
+    r'\bsrv_channel_overrides\b', re.IGNORECASE
+)
+
+
+def _query_reads_channel_override_state(query: str) -> bool:
+    """True when a SELECT reads channel-override authorization state."""
+    return bool(_CHANNEL_OVERRIDE_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -943,6 +963,7 @@ class DatabaseExecutionMixin:
             or _query_reads_passkey_credential_state(query)
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1022,6 +1043,7 @@ class DatabaseExecutionMixin:
             or _query_reads_passkey_credential_state(query)
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
