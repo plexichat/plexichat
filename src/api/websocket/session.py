@@ -650,6 +650,33 @@ redis.call('EXPIRE', key, ttl)
 return 1
 """
 
+# The read/evict side used to delete ``gateway:session:<id>`` unconditionally.
+# That key is peer-writable: every worker that resumes or dispatches for the
+# session bumps its ``v``. A worker evicting a snapshot it hydrated at version
+# N could therefore DEL a successor's v>N record, destroying that worker's
+# sequence and replay frames and letting any worker rehydrate stale state.
+# The version token is checked INSIDE the same atomic operation as the DEL, so
+# a sibling cannot advance the snapshot between the check and the delete.
+# A missing key is already gone and counts as success.
+_DELETE_SESSION_CAS_SCRIPT = """
+local key = KEYS[1]
+local expected = tonumber(ARGV[1])
+local current = redis.call('GET', key)
+if not current then
+    return 1
+end
+local ok, doc = pcall(cjson.decode, current)
+if not ok or type(doc) ~= 'table' then
+    return 0
+end
+local stored = tonumber(doc['v'])
+if stored == nil or stored ~= expected then
+    return 0
+end
+redis.call('DEL', key)
+return 1
+"""
+
 
 def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
     """Return a bounded session mapping, or ``None`` on any violation.
@@ -902,7 +929,7 @@ class SessionManager:
         return bool(client.set_json(key, payload, ttl=ttl))
 
     def _delete_shared_session(self, session_id: str) -> bool:
-        """Drop a session's cross-worker record (no lock held).
+        """Drop a session's shared record only while it is still ours.
 
         Returns ``True`` only when the shared record is gone (or there was
         no shared tier to delete from). Callers MUST drop local ``_sessions``
@@ -911,14 +938,46 @@ class SessionManager:
         worker could rehydrate a session already retired locally -- a
         local/broker divergence. Failing closed keeps the local entry so the
         delete can be retried by a later release.
+
+        The record is version-guarded exactly like the write path
+        (``_SESSION_CAS_SCRIPT``): a worker holding snapshot version N must
+        not delete a v>N snapshot published by a sibling that resumed later.
+        The comparison and DEL run in ONE atomic script, so no peer can slip a
+        write between them. A mismatch (or an unreadable peer value) fails
+        closed. Clients without a script surface keep the legacy unconditional
+        delete for single-node/test doubles.
         """
         if not valkey_available():
             return True
         client = get_valkey_client()
         if not client:
             return True
+        key = self._session_key(session_id)
+        # The version this worker's local snapshot is based on. Read without
+        # the lock: dict.get is atomic and callers drop local ownership only
+        # after this method returns True. A locally absent session has no
+        # snapshot to own (-1), so it cannot delete a versioned peer record.
+        expected = getattr(self._sessions.get(session_id), "shared_version", -1)
         try:
-            client.delete(self._session_key(session_id))
+            expected = int(expected)
+        except (TypeError, ValueError):
+            expected = -1
+        eval_lua = getattr(client, "eval_lua", None)
+        if callable(eval_lua):
+            try:
+                result = eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [expected])
+                applied = int(result) == 1
+            except Exception as exc:
+                logger.debug(f"Valkey version-guarded session removal failed: {exc}")
+                return False
+            if not applied:
+                logger.debug(
+                    f"Shared session {session_id!r} belongs to another worker; "
+                    "refusing to delete its snapshot"
+                )
+            return applied
+        try:
+            client.delete(key)
         except Exception as exc:
             logger.debug(f"Valkey session removal failed: {exc}")
             return False
