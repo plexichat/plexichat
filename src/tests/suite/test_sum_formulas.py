@@ -1103,6 +1103,41 @@ def test_db_rejects_a_zero_cost():
     assert _eval("DB(1000, 100, 5, 0)") == 0.0
 
 
+def test_xlookup_scan_visits_every_entry_in_forward_and_reverse_order():
+    """The scan index sequence decides which duplicate wins.
+
+    A throwaway list of indices is still just a counted loop: forward search
+    must answer the first duplicate, reverse search the last, and a
+    next-larger match must traverse every entry to reach the final one.
+    """
+    cells = {
+        ("1", 0, 0): {"value_type": "number", "value": 5, "formula": None},
+        ("1", 0, 1): {"value_type": "number", "value": 11, "formula": None},
+        ("1", 1, 0): {"value_type": "number", "value": 5, "formula": None},
+        ("1", 1, 1): {"value_type": "number", "value": 22, "formula": None},
+        ("1", 2, 0): {"value_type": "number", "value": 5, "formula": None},
+        ("1", 2, 1): {"value_type": "number", "value": 33, "formula": None},
+    }
+    resolver = _resolver(cells)
+    # first-to-last: first duplicate wins
+    assert _eval("XLOOKUP(5, A1:A3, B1:B3, 0, 0, 1)", resolver) == 11.0
+    # last-to-first: last duplicate wins (both reverse modes)
+    assert _eval("XLOOKUP(5, A1:A3, B1:B3, 0, 0, -1)", resolver) == 33.0
+    assert _eval("XLOOKUP(5, A1:A3, B1:B3, 0, 0, -2)", resolver) == 33.0
+
+    keys = {
+        ("1", 0, 0): {"value_type": "number", "value": 1, "formula": None},
+        ("1", 0, 1): {"value_type": "number", "value": 10, "formula": None},
+        ("1", 1, 0): {"value_type": "number", "value": 2, "formula": None},
+        ("1", 1, 1): {"value_type": "number", "value": 20, "formula": None},
+        ("1", 2, 0): {"value_type": "number", "value": 3, "formula": None},
+        ("1", 2, 1): {"value_type": "number", "value": 30, "formula": None},
+    }
+    r2 = _resolver(keys)
+    # exact-or-next-larger on 2.5 must reach the final entry (full scan)
+    assert _eval("XLOOKUP(2.5, A1:A3, B1:B3, 0, 1, 1)", r2) == 30.0
+
+
 def test_xlookup_reads_a_range_if_not_found_through_the_scalar_slot():
     """if_not_found is one value, so a multi-cell range is #VALUE!."""
     cells = {
