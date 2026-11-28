@@ -32,28 +32,45 @@ class ThreadMembershipMixin(ThreadProtocol):
         return row is not None
 
     @staticmethod
-    def _invalidate_thread_audience_caches() -> None:
-        """Retire cached gateway audiences after a thread membership write.
+    def _invalidate_thread_audience_caches(server_id: Any) -> None:
+        """Retire cached gateway audiences on every worker after a write.
 
         ``resolve_channel_event_recipients`` memoizes a channel's fully
         resolved recipient list in ``_channel_recipient_cache`` keyed by the
-        *server's RBAC epoch*. A thread membership write (join / leave /
+        *server's shared RBAC epoch*. A thread membership write (join / leave /
         add / remove) changes the exact audience of that thread's
         channel-scoped events (typing, reactions, read receipts, message
-        activity) but does NOT bump the server epoch, so without an explicit
-        flush the cached list is still keyed to the old membership: a member
-        removed from a private thread stays in the warm recipient list for the
-        whole TTL and keeps receiving events from a thread they no longer
-        belong to. Evict on every membership write so no stale audience can be
-        replayed, mirroring the server-level membership funnel
-        (``invalidate_member_count_cache``). Lazy import keeps the member tier
-        decoupled from the event layer at module load.
+        activity) but does not flow through the normal permission/mutation
+        funnel, so no shared version ever moved.
+
+        Clearing only the writer's process-local L1 was not enough on a scaled
+        fleet: every sibling worker kept serving its own warm recipient list
+        (keyed to the old membership) until the TTL lapsed, so a member removed
+        from a private thread kept receiving its events. Advance the shared
+        RBAC server epoch here too -- the resolver folds that epoch into the
+        cache key, so one bump retires the stale audience on every worker at
+        once. The local clear stays unconditional for this worker.
+
+        Fail closed: the local clear runs first, and the epoch bump contributes
+        only a locally-visible increment when the shared store is unavailable
+        (it never raises and never revives a stale key). A failed broadcast
+        cannot widen an audience.
         """
         try:
             from src.core.events.gateway_emit import clear_channel_recipient_cache
 
             clear_channel_recipient_cache()
         except Exception:  # pragma: no cover - event layer optional
+            pass
+
+        # Publish the invalidation to sibling workers. The cache's shared
+        # epoch is the cross-node version the resolver already reads; bumping
+        # it here mirrors the sibling permission/membership mutation path.
+        try:
+            from src.core.servers.channel_access_cache import get_channel_access_cache
+
+            get_channel_access_cache().bump(int(server_id))
+        except Exception:  # pragma: no cover - accelerator invalidation only
             pass
 
     def get_all_member_user_ids(self, thread_id: int) -> List[int]:
@@ -155,7 +172,7 @@ class ThreadMembershipMixin(ThreadProtocol):
         )
 
         self._update_member_count(thread_id)
-        self._invalidate_thread_audience_caches()
+        self._invalidate_thread_audience_caches(thread.server_id)
 
         logger.debug(f"User {user_id} joined thread {thread_id}")
 
@@ -201,7 +218,7 @@ class ThreadMembershipMixin(ThreadProtocol):
         )
 
         self._update_member_count(thread_id)
-        self._invalidate_thread_audience_caches()
+        self._invalidate_thread_audience_caches(thread.server_id)
 
         logger.debug(f"User {user_id} left thread {thread_id}")
 
@@ -279,7 +296,7 @@ class ThreadMembershipMixin(ThreadProtocol):
         )
 
         self._update_member_count(thread_id)
-        self._invalidate_thread_audience_caches()
+        self._invalidate_thread_audience_caches(thread.server_id)
 
         logger.debug(f"User {member_user_id} added to thread {thread_id} by {user_id}")
 
@@ -331,7 +348,7 @@ class ThreadMembershipMixin(ThreadProtocol):
         )
 
         self._update_member_count(thread_id)
-        self._invalidate_thread_audience_caches()
+        self._invalidate_thread_audience_caches(thread.server_id)
 
         logger.debug(
             f"User {member_user_id} removed from thread {thread_id} by {user_id}"
