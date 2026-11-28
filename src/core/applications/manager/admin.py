@@ -226,17 +226,30 @@ class AdminMixin(ApplicationManagerProtocol):
         return feature_stats
 
     def get_admin_dashboard_counts(self) -> Dict[str, Any]:
-        total_users = self._count_rows("auth_users")
-        active_users = self._count_rows(
-            "auth_users", "last_login_at > ?", (int(self._get_timestamp() - 86400000),)
-        )
-        scheduled_deletions = self._count_rows(
-            "auth_users", "deletion_status = 'frozen'"
-        )
+        # All three counters read ``auth_users``.  The cold dashboard build
+        # used to issue three sequential COUNT queries (each preceded by its
+        # own table-existence probe) on this polled path.  Fold them into a
+        # single conditional-aggregation pass.  A missing table still yields
+        # all-zero counters, matching the previous per-count behaviour.
+        if not self._db.table_exists("auth_users"):
+            return {
+                "total_users": 0,
+                "active_users": 0,
+                "scheduled_deletions": 0,
+                "db_status": "healthy",
+            }
+        active_cutoff = int(self._get_timestamp() - 86400000)
+        row = self._db.fetch_one(
+            "SELECT COUNT(*) AS total_users, "
+            "COALESCE(SUM(CASE WHEN last_login_at > ? THEN 1 ELSE 0 END), 0) AS active_users, "
+            "COALESCE(SUM(CASE WHEN deletion_status = 'frozen' THEN 1 ELSE 0 END), 0) AS scheduled_deletions "
+            "FROM auth_users",
+            (active_cutoff,),
+        ) or {}
         return {
-            "total_users": total_users,
-            "active_users": active_users,
-            "scheduled_deletions": scheduled_deletions,
+            "total_users": int(row.get("total_users") or 0),
+            "active_users": int(row.get("active_users") or 0),
+            "scheduled_deletions": int(row.get("scheduled_deletions") or 0),
             "db_status": "healthy",
         }
 
