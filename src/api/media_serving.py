@@ -56,21 +56,32 @@ _MAX_SIGNED_URL_TTL_SECONDS = 24 * 60 * 60
 
 
 def _cors_headers(
-    origin: Optional[str], allowed_origins: frozenset[str], allow_any_origin: bool
+    origin: Optional[str],
+    allowed_origins: frozenset[str],
+    allow_any_origin: bool = False,
 ) -> dict[str, str]:
-    """Build the manual CORS headers from a policy precomputed at registration.
+    """Build CORS headers from a configured EXACT-origin allowlist only.
 
-    Kept identical to the old inline logic: an explicit origin (or a wildcard
-    policy with a request Origin) echoes the origin and sends credentials;
-    a wildcard policy with no Origin sends ``*`` alone.
+    SECURITY: the caller-controlled ``Origin`` is echoed with credentials only
+    when it matches an allowlisted origin verbatim. The previous helper
+    reflected ANY Origin when ``allow_any_origin`` was set -- even together
+    with ``Access-Control-Allow-Credentials: true`` -- and sent a bare ``*``
+    for an Origin-less request. Both paths let any site read credentialed
+    media. The legacy flag is accepted for call compatibility but ignored;
+    it can never widen the allowlist.
     """
-    cors_headers: dict[str, str] = {}
-    if origin and (origin in allowed_origins or allow_any_origin):
-        cors_headers["Access-Control-Allow-Origin"] = origin
-        cors_headers["Access-Control-Allow-Credentials"] = "true"
-    elif allow_any_origin:
-        cors_headers["Access-Control-Allow-Origin"] = "*"
-    return cors_headers
+    if not origin or not isinstance(origin, str):
+        return {}
+    allowed = {
+        item.rstrip("/") for item in allowed_origins if isinstance(item, str) and item
+    }
+    canonical = origin.rstrip("/")
+    if canonical not in allowed:
+        return {}
+    return {
+        "Access-Control-Allow-Origin": canonical,
+        "Access-Control-Allow-Credentials": "true",
+    }
 
 
 def _response_metadata(

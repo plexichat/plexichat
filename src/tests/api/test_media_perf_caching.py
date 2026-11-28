@@ -106,24 +106,30 @@ def test_proxy_route_still_rejects_unsafe_scheme(test_client, auth_manager):
 # === Attachment response metadata ===
 
 
-def test_cors_headers_preserve_exact_behavior():
+def test_cors_headers_only_allowlist_origins_never_reflect_attacker():
+    """Canary: an unlisted attacker Origin never receives ACAO/ACAC.
+
+    Pre-fix, ``allow_any_origin=True`` reflected the caller's Origin verbatim
+    with ``Access-Control-Allow-Credentials: true`` (and emitted a bare ``*``
+    when no Origin was sent), so any site could read credentialed media.
+    """
     allowed = frozenset({"https://app.example"})
     assert media_serving._cors_headers("https://app.example", allowed, False) == {
         "Access-Control-Allow-Origin": "https://app.example",
         "Access-Control-Allow-Credentials": "true",
     }
-    # Unlisted origins still fail closed under an explicit-origin policy.
+    # The canary: credentialed reflection of an attacker origin is forbidden
+    # even when a caller passes the old wildcard flag.
+    assert media_serving._cors_headers("https://attacker.example", allowed, True) == {}
     assert media_serving._cors_headers("https://evil.example", allowed, False) == {}
-    # Wildcard echoes the origin with credentials when one is present...
-    assert media_serving._cors_headers("https://evil.example", allowed, True) == {
-        "Access-Control-Allow-Origin": "https://evil.example",
+    # No bare wildcard, with or without an Origin header.
+    assert media_serving._cors_headers(None, allowed, True) == {}
+    assert media_serving._cors_headers(None, allowed, False) == {}
+    # A trailing-slash variant is canonicalised, never echoed verbatim.
+    assert media_serving._cors_headers("https://app.example/", allowed, True) == {
+        "Access-Control-Allow-Origin": "https://app.example",
         "Access-Control-Allow-Credentials": "true",
     }
-    # ...and sends a bare '*' when the request has no Origin header.
-    assert media_serving._cors_headers(None, allowed, True) == {
-        "Access-Control-Allow-Origin": "*"
-    }
-    assert media_serving._cors_headers(None, allowed, False) == {}
 
 
 def test_response_metadata_is_memoised_and_sanitised():
