@@ -184,8 +184,8 @@ encrypted: there is no `value_encrypted` column.
 DDL is defined in per-module `src/core/<module>/schema.py` files. Migration
 `000_initial_schema.py` imports their `create_tables` functions to build a new
 database. The numbered migration modules in `src/core/migrations/migrations/`
-currently run from `000` through `015` (for example,
-`004_id_identity_defaults.py` and `015_admin_audit_target_created_index.py`);
+currently run from `000` through `021` (for example,
+`004_id_identity_defaults.py` and `021_sum_operations_actor_bound_idempotency.py`);
 there is no `040`/`041` migration pair.
 
 Because `CREATE TABLE IF NOT EXISTS` does not add columns to an existing
