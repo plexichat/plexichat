@@ -1,5 +1,5 @@
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import utils.logger as logger
 
@@ -14,6 +14,12 @@ from .base import ValkeyClientBase, ValkeyOperationError
 # chunks and a partial count is never reported as complete. A small key set
 # keeps the single-round-trip, fail-closed behaviour.
 _MAX_FLUSH_DELETE_KEYS = 500
+
+# A single SCAN page is one broker round trip. Incremental consumers
+# walk a namespace a bounded number of pages per tick and carry the
+# returned cursor into the next tick, so a large shared keyspace can
+# never monopolise the broker in one pass.
+_SCAN_PAGE_COUNT = 200
 
 
 class AdminMixin(ValkeyClientBase):
@@ -262,3 +268,32 @@ class AdminMixin(ValkeyClientBase):
             if cursor == b"0" or cursor == "0":
                 break
         return keys
+
+    def keys_page(
+        self, cursor: object, pattern: str, count: int = _SCAN_PAGE_COUNT
+    ) -> Tuple[object, List[str]]:
+        """One bounded SCAN page, returning ``(next_cursor, keys)``.
+
+        ``keys`` have the client key prefix stripped, matching :meth:`keys`.
+        ``next_cursor`` is the broker's raw cursor: callers pass it back on a
+        later tick to resume the walk instead of restarting from zero.
+        """
+        self._ensure_connected()
+        client = self._client
+        assert client is not None
+        full_pattern = self._prefixed_key(pattern)
+        result = client.scan(cursor, match=full_pattern, count=count)
+        next_cursor = result[0]
+        batch = result[1] or []
+        return next_cursor, self._strip_prefix(list(batch))
+
+    async def akeys_page(
+        self, cursor: object, pattern: str, count: int = _SCAN_PAGE_COUNT
+    ) -> Tuple[object, List[str]]:
+        """Awaitable counterpart of :meth:`keys_page`."""
+        aclient = self._ensure_aconnected()
+        full_pattern = self._prefixed_key(pattern)
+        result = await aclient.scan(cursor, match=full_pattern, count=count)
+        next_cursor = result[0]
+        batch = result[1] or []
+        return next_cursor, self._strip_prefix(list(batch))

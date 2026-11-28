@@ -373,6 +373,14 @@ class ValkeyStorage(RateLimitStorage):
     # single DEL whose argument list grew with the whole shared keyspace.
     _CAP_PRUNE_INSPECT_LIMIT = 1024
     _CAP_PRUNE_DELETE_CHUNK = 128
+    # The real client implements ``keys()`` as an unbounded SCAN cursor
+    # loop. A cap prune on a growing multi-node namespace therefore
+    # walked the whole shared keyspace on every throttled tick and
+    # monopolised the broker. Walk a bounded number of SCAN pages per
+    # tick instead and carry the unfinished cursor into the next tick
+    # so no key is ever skipped.
+    _CAP_SCAN_PAGES_PER_TICK = 8
+    _CAP_SCAN_PAGE_COUNT = 200
     # Every distributed-lock acquisition in this module is explicitly bounded.
     # The token-bucket paths already use 5.0. The four public mutators used to
     # call ``acquire_lock`` with no timeout at all, inheriting the client's
@@ -390,10 +398,55 @@ class ValkeyStorage(RateLimitStorage):
         """
         self._key_prefix = key_prefix
         self._last_cap_check = 0.0
+        self._cap_scan_cursor: object = 0
 
     def _get_key(self, key: str) -> str:
         """Get full Valkey key."""
         return f"{self._key_prefix}:{key}"
+
+    @staticmethod
+    def _scan_cursor_done(cursor: object) -> bool:
+        return cursor in (0, b"0", "0")
+
+    def _cap_scan_keys(self, client: Any, pattern: str) -> List[str]:
+        """Bounded incremental SCAN of ``pattern`` for one cap-prune tick.
+
+        Uses the client's cursor-based ``keys_page`` when available and keeps
+        the unfinished cursor on ``self`` so the next tick resumes exactly
+        where this one stopped (no key loss). A client without cursor support
+        (test doubles / shims) keeps the legacy ``keys()`` behaviour.
+        """
+        page = getattr(client, "keys_page", None)
+        if page is None:
+            return list(client.keys(pattern))
+        keys: List[str] = []
+        for _ in range(self._CAP_SCAN_PAGES_PER_TICK):
+            cursor, batch = page(
+                self._cap_scan_cursor, pattern, self._CAP_SCAN_PAGE_COUNT
+            )
+            keys.extend(batch)
+            done = self._scan_cursor_done(cursor)
+            self._cap_scan_cursor = 0 if done else cursor
+            if done:
+                break
+        return keys
+
+    async def _acap_scan_keys(self, client: Any, pattern: str) -> List[str]:
+        """Awaitable counterpart of :meth:`_cap_scan_keys`."""
+        page = getattr(client, "akeys_page", None)
+        if page is None:
+            return list(await client.akeys(pattern))
+        keys: List[str] = []
+        for _ in range(self._CAP_SCAN_PAGES_PER_TICK):
+            cursor, batch = await page(
+                self._cap_scan_cursor, pattern, self._CAP_SCAN_PAGE_COUNT
+            )
+            keys.extend(batch)
+            done = self._scan_cursor_done(cursor)
+            self._cap_scan_cursor = 0 if done else cursor
+            if done:
+                break
+        return keys
 
     def _maybe_enforce_key_cap(self, client: Any) -> None:
         """Best-effort pruning of the data keyspace (blocking).
@@ -409,13 +462,14 @@ class ValkeyStorage(RateLimitStorage):
             return
         self._last_cap_check = now
         try:
-            keys = client.keys(f"{self._key_prefix}:*")
+            keys = self._cap_scan_keys(client, f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
                 return
             # Inspect a bounded prefix of the cross-worker namespace per pass.
-            # A TTL round trip for every key made one pass O(all keys); SCAN
-            # order is not stable across calls, so every key is eventually
-            # inspected by a later pass.
+            # A TTL round trip for every key made one pass O(all keys); the
+            # SCAN cursor is carried into the next tick so every key is
+            # eventually inspected even though each tick walks only a few
+            # pages of the shared keyspace.
             inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
             scored = []
             for key in inspected:
@@ -445,7 +499,7 @@ class ValkeyStorage(RateLimitStorage):
             return
         self._last_cap_check = now
         try:
-            keys = await client.akeys(f"{self._key_prefix}:*")
+            keys = await self._acap_scan_keys(client, f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
                 return
             # Async counterpart: bounded inspection prefix plus bounded DELs.
