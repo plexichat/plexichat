@@ -799,10 +799,26 @@ class TwoFactorMixin(AuthManagerProtocol):
         if not self.crypto.verify_password(password, user["password_hash"]):
             raise InvalidCredentialsError("Invalid password")
         codes = totp_module.generate_backup_codes()
-        self._db.execute(
-            "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ?",
-            (json.dumps(totp_module.hash_backup_codes(codes)), user_id),
+        # SECURITY: CAS the regeneration against the exact credential snapshot
+        # verified above. The SELECT and the password check operate on a
+        # snapshot of ``password_hash`` and ``totp_enabled``; a sibling worker
+        # that rotates the password (or disables 2FA) between that read and this
+        # write would otherwise let a caller holding the OLD password mint a
+        # fresh set of backup codes on the account's CURRENT credentials.
+        # Re-stating both verified values in the WHERE makes the authorization
+        # atomic with the write: zero matched rows (or a driver that cannot
+        # report a row count) means the snapshot went stale, so deny.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET backup_codes_hash = ? "
+            "WHERE id = ? AND totp_enabled = 1 AND password_hash = ?",
+            (
+                json.dumps(totp_module.hash_backup_codes(codes)),
+                user_id,
+                user["password_hash"],
+            ),
         )
+        if not _conditional_update_consumed(cursor):
+            raise AuthError("Credentials changed concurrently; retry")
         return codes
 
     def get_2fa_status(self, user_id: int) -> TwoFactorStatus:
