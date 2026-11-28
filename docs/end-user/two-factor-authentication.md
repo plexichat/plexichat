@@ -1,166 +1,343 @@
 # Two-factor authentication (2FA)
 
-Use two-factor authentication to add a second verification step to your Plexichat account. Even if someone learns your password, they cannot sign in without your authenticator code or backup code.
+Two-factor authentication (2FA) adds a second verification step to password
+sign-in. Even if someone learns your password, they cannot get into your
+account without a current code from your authenticator app or an unused backup
+code.
 
-Plexichat supports Time-based One-Time Password (TOTP) 2FA compatible with Google Authenticator, Authy, and other TOTP apps. Implementation is in `src/core/auth/totp.py` and `src/core/auth/managers/twofactor.py`.
+Plexichat implements TOTP (time-based one-time passwords) with `pyotp`, so any
+TOTP-compatible authenticator app works — for example Google Authenticator,
+Authy, Aegis, or 1Password. A passkey counts as a *first* factor only: if 2FA
+is enabled, you still complete the same second-factor step after a successful
+passkey sign-in.
 
-## How 2FA works
+All paths below assume the default API prefix `/api/v1` and the default user
+auth router mount `/auth`. A deployment can change the prefix through
+`api_prefix`; an admin panel may be mounted at a different `admin.path`.
 
-Plexichat uses TOTP with these defaults (from `authentication.totp` config):
+## How it works
 
-- Digits: 6
-- Interval: 30 seconds
-- Window: 1 (accepts one interval of clock drift)
-- Backup codes: 10 codes in `XXXX-XXXX` format (8 hex characters plus a dash). Codes are hashed with SHA-256 for storage.
-- Replay protection: 90-second cache keyed by user, code, purpose, and actor.
+| Piece | What the committed code does |
+| --- | --- |
+| TOTP secret | A base32 secret from `pyotp.random_base32()`, encrypted with the server's data-encryption helper and stored in `auth_users.totp_secret_encrypted`. It is never returned again after setup. |
+| Parameters | `authentication.totp` in the configuration: issuer `Plexichat`, 6 digits, 30-second interval, 10 backup codes, 8 characters per code (defaults in `src/config_defaults_authentication.py`). |
+| Clock drift | Verification uses `valid_window=1`, which accepts the current 30-second step and one step on either side (three possible codes). Keep your device clock synchronized. |
+| Replay protection | Each verification marks the `(user, code, purpose, actor)` as single-use for 90 seconds. The server also atomically claims the whole accepted step range, so a *different* still-valid code cannot authorize a second action. The claim prefers the shared Valkey cache, then a shared database claim table, then a bounded process-local cache. |
+| Backup codes | Ten random `XXXX-XXXX` codes (four uppercase hex characters, a dash, four more), generated with `os.urandom`. Only salt-free SHA-256 hashes of the dash-stripped, lowercased codes are stored in `auth_users.backup_codes_hash`. |
+| Input grammar | Codes must be ASCII digits. Unicode digit look-alikes are rejected so they cannot bypass the replay cache. |
+
+A backup code works with or without the dash at the hashing layer, but the HTTP
+request schema limits the `code` field to 6–8 characters. **Send backup codes
+without the dash** (the eight hex characters only); a nine-character
+`XXXX-XXXX` string is rejected before verification.
+
+## Before you start
+
+- Be signed in to the account you want to protect.
+- Know your current account password — setup re-verifies it.
+- Have an authenticator app ready.
+- Plan to store the backup codes somewhere you can reach when your phone is
+  unavailable.
 
 ## Set up 2FA
 
-You must be signed in.
+### 1. Begin setup
 
-### 1. Start setup
+Send your current password. The server re-checks it without creating a
+throwaway session.
 
-Go to **Settings > Security** and click **Enable 2FA**. The server verifies your password without creating a new session and returns:
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/2fa/enable \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your_session_token>' \
+  -d '{"password":"<current password>"}'
+```
 
-- `secret` — base32 TOTP secret (encrypted at rest)
-- `qr_uri` — `otpauth://` URI for the QR code
-- `backup_codes` — 10 one-time codes
+A successful response contains:
 
-Endpoint: `POST /api/v1/auth/2fa/enable` with `{"password": "..."}`. Returns `409` if 2FA is already enabled.
+- `secret` — the base32 TOTP seed.
+- `qr_uri` — an `otpauth://` provisioning URI for your authenticator app.
+- `backup_codes` — the one-time recovery codes.
 
-### 2. Add to your authenticator app
+This endpoint is rate limited to 5 requests per 60 seconds. It returns `400`
+when the password is missing, `401` for a wrong password, `403` for a locked or
+disabled account, `404` if the user is not found, `409` if 2FA is already
+enabled, and `429` when the rate limit is hit.
 
-Scan the QR code or enter the secret manually:
+### 2. Add the account to your authenticator app
 
-1. Open your authenticator app.
-2. Tap **Add account** or **+**.
-3. Choose **Scan QR code** and point your camera at the code. If you cannot scan, choose **Enter key** and paste the secret.
-4. The app shows a 6-digit code that changes every 30 seconds.
+1. Open your app and choose **Add account** or **+**.
+2. Scan the QR code (or choose **Enter key** and paste `secret` manually).
+3. The app begins producing a six-digit code that changes every 30 seconds.
 
-### 3. Confirm setup
+Treat `secret` and `qr_uri` like passwords: they encode the same credential.
 
-Enter the current 6-digit code and submit.
+### 3. Confirm the setup
 
-- Endpoint: `POST /api/v1/auth/2fa/confirm` with `{"code": "123456"}`. Rate limit: 5 requests per 60 seconds.
-- The server checks the code with replay protection (`setup:{user_id}`) and a per-user limit of 5 attempts per 300 seconds. Too many attempts returns `429`.
-- On success, the server sets `totp_enabled = 1` and you can use 2FA at next sign-in.
+Enter the current six-digit code to finish enabling 2FA:
+
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/2fa/confirm \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your_session_token>' \
+  -d '{"code":"123456"}'
+```
+
+The code must be exactly six digits. The endpoint is rate limited to 5 requests
+per 60 seconds; the underlying verifier also allows 5 attempts per 300 seconds
+per user and 3 attempts per setup attempt. A wrong code returns `401`, and an
+exhausted budget returns `429`.
+
+Confirming 2FA is a credential transition. On success the server:
+
+- sets `totp_enabled = 1`;
+- revokes every other session for the account and retires any trusted devices,
+  so a token issued before 2FA existed cannot bypass the new factor;
+- closes live gateway connections and rotates your current session identifier,
+  returning a fresh session cookie;
+- writes an audit event and emits a security alert.
+
+Expect to sign in again on your other devices.
 
 ### 4. Save your backup codes
 
-Copy the 10 backup codes shown after setup. Store them in your password manager or a secure offline location. Each code can be used once. The server stores SHA-256 hashes, not plaintext.
-
-If you lose your authenticator app and have no backup codes, contact your server administrator.
+Copy the `backup_codes` from step 1 into a password manager or a secure offline
+location. Each code works once; verification consumes it with a conditional
+database update so two simultaneous attempts cannot both spend the same code.
+The server keeps only hashes, so a lost code cannot be recovered from the
+database.
 
 ## Sign in with 2FA
 
-1. Enter your username and password at `POST /api/v1/auth/login`.
-2. If 2FA is enabled, the server returns `two_factor_required` with a `challenge_token` and `methods: ["totp", "backup_code"]`. The challenge expires in 300 seconds and is bound to the IP and user agent that created it.
-3. Submit the code at `POST /api/v1/auth/2fa` with `{"challenge_token": "...", "code": "123456"}`. Rate limit: 5 requests per 60 seconds.
+### Password sign-in
 
-The server verifies:
+Submit your credentials to `POST /api/v1/auth/login`:
 
-- The challenge exists, is unused, and matches the stored hash.
-- IP and user-agent blind indexes match (if present).
-- The per-user limit (5 attempts per 300 seconds) and per-challenge limit (3 attempts) are not exceeded.
-- The TOTP code (with replay cache) or a backup code. A valid backup code is consumed atomically; the remaining hashes are updated.
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"<password>"}'
+```
 
-On success, the server creates a new session and returns a session token. The response also sets the `HttpOnly` session cookie.
+When 2FA is enabled (and the device has not been trusted), the response is:
 
-Passkey sign-in also requires 2FA when `totp_enabled` is true. A successful WebAuthn verification returns `two_factor_required` and you complete the same `POST /api/v1/auth/2fa` step.
+```json
+{
+  "status": "two_factor_required",
+  "token": null,
+  "user": null,
+  "challenge_token": "<challenge>",
+  "methods": ["totp", "backup_code"],
+  "expires_in": 300
+}
+```
 
-## Manage 2FA
+The challenge is stored in `auth_2fa_challenges` with a hashed token and a
+five-minute expiry. Its record binds the client IP and user agent as blind
+indexes at creation time, so complete the challenge from the same network and
+browser context.
 
-### Check status
+Finish the sign-in with either a TOTP code or an unused backup code:
 
-- `GET /api/v1/auth/2fa/status` returns `{"enabled": true|false, "backup_codes_remaining": number}`.
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/2fa \
+  -H 'Content-Type: application/json' \
+  -d '{"challenge_token":"<challenge>","code":"123456"}'
+```
 
-### Disable 2FA
+The server validates the challenge (unused, unexpired, matching hash and client
+context), applies the shared per-user limit (5 attempts per 300 seconds) and the
+per-challenge limit (3 attempts), then verifies a TOTP code or consumes a backup
+code. It re-checks account state at this point, so an account that was locked or
+frozen after the challenge was issued cannot exchange it for a session.
 
-1. Go to **Settings > Security**.
-2. Click **Disable 2FA**.
-3. Enter your password and a current 6-digit code.
+On success the server creates a session and returns it to browsers as the
+Http-only cookie `plexichat_token` (`Secure` by default, `SameSite=Lax`,
+`Path=/`, with `Max-Age` matching the real session lifetime). The JSON body
+carries `status: "success"`, `expires_in`, and the user; the raw token appears
+there **only** when the caller opts in with the header
+`X-Plexichat-Token-Mode: bearer`. Non-browser clients can use that header to
+receive the bearer token explicitly.
 
-- Endpoint: `POST /api/v1/auth/2fa/disable` with `{"password": "...", "code": "..."}`. Rate limit: 5 requests per 60 seconds.
-- The server verifies the password and the TOTP code (separate replay key `disable:{user_id}`).
-- On success, the server clears `totp_secret_encrypted` and `backup_codes_hash`, sets `totp_enabled = 0`, and revokes all other sessions for your account. Your current session stays active.
-- Requires per-user rate limit of 5 attempts per 300 seconds.
+Errors: `400` for malformed input, `401` for an invalid/expired challenge, an
+invalid code, or a changed account state, `429` when an attempt budget is
+exhausted, and `500` for an internal error.
 
-### Regenerate backup codes
+### Passkey sign-in
 
-Use `regenerate_backup_codes(user_id, password)` (exposed to authenticated callers as needed). It verifies your password, generates 10 new codes, invalidates old codes, and returns the new ones. Store the new codes immediately.
+A passkey verifies possession of the hardware credential but is only the first
+factor. If `totp_enabled` is set, passkey verification returns the same
+`two_factor_required` response (`methods: ["totp", "backup_code"]`,
+`expires_in: 300`), and you complete `POST /api/v1/auth/2fa` exactly as after a
+password login.
 
-## Manage active sessions
+## Check your 2FA status
 
-2FA and sessions are related but separate. Use sessions to review where you are signed in.
+```bash
+curl -sS https://chat.example.com/api/v1/auth/2fa/status \
+  -H 'Authorization: Bearer <your_session_token>'
+```
 
-### View active sessions
+The response reports `enabled` and `backup_codes_remaining`. The endpoint
+requires a user token and returns `404` if the user cannot be found.
 
-- Go to **Settings > Sessions** or call `GET /api/v1/auth/sessions`.
-- You see device info, IP address, user agent, creation time, expiry, last activity, and whether it is the current session.
+## Disable 2FA
 
-### Revoke a single session
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/2fa/disable \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <your_session_token>' \
+  -d '{"password":"<current password>","code":"123456"}'
+```
 
-- In the UI, click **Revoke** next to the session.
-- API: `DELETE /api/v1/auth/sessions/{session_id}`.
+Both your password and a current TOTP code (or an eight-character backup code)
+are required. This endpoint is rate limited to 5 requests per 60 seconds and
+shares the per-user 5-per-300-seconds verifier budget. A wrong password or code
+returns `401`; disabling when 2FA is not enabled returns `400`.
 
-### Revoke all other sessions
+On success the server clears `totp_secret_encrypted` and `backup_codes_hash`,
+sets `totp_enabled = 0`, revokes all *other* sessions, rotates the current
+session identifier, and reissues the session cookie. It also writes an audit
+event and emits a security alert.
 
-- In the UI, click **Revoke all other sessions**.
-- API: `POST /api/v1/auth/sessions/revoke-all` with `{"except_current": true}`. Use `false` to revoke the current session too; the server clears the cookie in that case.
+## Backup-code regeneration
 
-## Session duration
+The committed user auth router does **not** expose a self-service regeneration
+endpoint. The server-side function
+`regenerate_backup_codes(user_id, password)` verifies your password and
+replaces all remaining codes, but it is not wired to a user-facing route; the
+similar admin endpoint (`/api/v1/admin/auth/2fa/regenerate-backup-codes`) is for
+admin OTP accounts, not user accounts.
 
-Sessions are controlled by `authentication.sessions`:
+For an ordinary account, disable and re-enable 2FA to get a fresh set of ten
+codes, or contact your server administrator if you cannot sign in.
 
-- `expire_hours` — default 168 hours (7 days). Sessions on a device you explicitly marked trusted use `authentication.sessions.trusted_expire_hours` (default 720 hours / 30 days) instead.
-- `extend_on_activity` — default `true`.
-- `extend_threshold_hours` — default 24 hours. The server extends `expires_at` when you are within this window of expiry, or on every activity if set to `0`.
-- `max_per_user` — default 10 concurrent sessions.
+## Sessions
+
+2FA and session management are separate: each successful sign-in (including a
+2FA completion) creates a session.
+
+| Action | Endpoint |
+| --- | --- |
+| List active sessions | `GET /api/v1/auth/sessions` |
+| Revoke one session | `DELETE /api/v1/auth/sessions/{session_id}` |
+| Revoke several / all | `POST /api/v1/auth/sessions/revoke-all` with `{"except_current": true}` |
+
+The list shows each session's id, device id, IP address, user agent, creation
+time, expiry, last activity, and whether it is the current session. Setting
+`except_current` to `false` revokes the current session as well and clears the
+cookie.
+
+Session lifetime comes from `authentication.sessions`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `expire_hours` | `168` | Base lifetime (7 days). |
+| `absolute_timeout_hours` | `720` | Hard ceiling from session creation (30 days); idle extension cannot exceed it. |
+| `extend_on_activity` | `true` | Extend the expiry when the session is active. |
+| `extend_threshold_hours` | `24` | Extend when within this window of expiry; `0` extends on every activity. |
+| `max_per_user` | `10` | Maximum concurrent active sessions. |
+| `trusted_expire_hours` | `720` | Lifetime used for sessions on a trusted device (30 days). |
+| `trusted_extend_threshold_hours` | `168` | Extension threshold for trusted-device sessions. |
 
 ## Trusted devices
 
-You can mark a device as **trusted** so it skips the 2FA prompt at sign-in. Trust is stored server-side against the device fingerprint your client sends; a missing fingerprint is never trusted.
+A device you explicitly mark as trusted skips the 2FA prompt on future password
+logins. Trust is a server-side property of a device your account has already
+signed in from — it is never granted by a client claim, and a request with no
+device fingerprint can never be trusted.
 
-- List devices (trusted status included): `GET /api/v1/auth/devices`
-- Trust a device: `POST /api/v1/auth/devices/trust` with `{"fingerprint": "..."}` — only devices you have signed in from can be trusted
-- Remove trust: `POST /api/v1/auth/devices/untrust` with `{"fingerprint": "..."}`
-- Forget a device entirely (revokes its sessions): `DELETE /api/v1/auth/devices/{device_id}`
+| Action | Endpoint |
+| --- | --- |
+| List devices with trust status | `GET /api/v1/auth/devices` |
+| Trust a known fingerprint | `POST /api/v1/auth/devices/trust` with `{"fingerprint":"..."}` |
+| Remove trust | `POST /api/v1/auth/devices/untrust` with `{"fingerprint":"..."}` |
+| Forget a device | `DELETE /api/v1/auth/devices/{device_id}` |
+| Rename a device | `PATCH /api/v1/auth/devices/{device_id}` |
 
-If 2FA is disabled, all trusted flags stop mattering (the challenge is gone anyway). Revoking a device also revokes every session created from it. Only mark devices trusted on hardware you control.
+The login request carries the fingerprint as `device_fingerprint` (8–256
+characters). Only a fingerprint already present for your account can be
+trusted; trusting an unknown one fails. Removing trust also revokes sessions on
+that device, and forgetting a device revokes every session created from it.
+
+Enabling or disabling 2FA retires trusted-device status, so re-trust a device
+afterwards if you want the skip again. Only mark devices you control, and never
+trust a shared or public computer. When 2FA is disabled there is no challenge to
+skip, so trust has no effect on sign-in (it still affects session lifetime).
 
 ## Troubleshoot
 
-### Lost authenticator app
+**Lost your authenticator app.** Sign in with a backup code (without the dash),
+then disable and re-enable 2FA to enroll a new app and get new codes.
 
-1. Sign in with a backup code at the 2FA prompt.
-2. Go to **Settings > Security**, disable 2FA, and set it up again with a new app.
-3. Save the new backup codes.
+**Backup code rejected.** Submit the eight hex characters without the dash.
+Each code works once, and all remaining hashes are checked with a constant-time
+comparison. If you have used every code, disable and re-enable 2FA or contact an
+administrator.
 
-### Backup codes not working
+**TOTP code rejected.** Wait for the next 30-second interval and try the fresh
+code. Make sure the device clock is set automatically, and confirm the app was
+enrolled with the current secret (re-enroll if necessary). Non-ASCII digit
+spellings are deliberately rejected.
 
-- Enter the code exactly as shown, with or without the dash; verification is case-insensitive and ignores the dash.
-- Each code can be used once.
-- If you have used all codes, disable and re-enable 2FA to generate new ones, or contact your administrator.
+**`two_factor_required` again immediately.** The five-minute challenge is bound
+to the IP address and user agent that created it; finish it from the same
+context. A new login mints a new challenge.
 
-### 2FA code not accepted
+**Too many attempts (`429`).** The verifier allows 5 guessed codes per 300
+seconds for the user and 3 per challenge setup attempt, and each 2FA route is
+additionally limited to 5 requests per 60 seconds. Wait and retry.
 
-- Wait for the next 30-second interval and try the fresh code.
-- Ensure your device clock is synchronized automatically.
-- Check that you scanned the correct secret.
-
-### Locked out
-
-If you have no authenticator and no backup codes, contact your server administrator. They cannot recover your TOTP secret (it is encrypted) but can help with account recovery according to server policy.
+**Locked out with no codes.** An administrator cannot decrypt your TOTP secret,
+but can help with account recovery according to your server's policy.
 
 ## Security best practices
 
 - Lock your phone and authenticator app with biometrics or a PIN.
-- Do not share QR codes or backup codes.
-- Store backup codes in a password manager and a secure offline copy. Never share them.
-- If your device is lost or stolen, revoke its sessions immediately at **Settings > Sessions**.
-- Do not enable long session durations on public or shared computers.
+- Store backup codes in a password manager plus one secure offline copy; never
+  share or reuse them.
+- Revoke unknown sessions at **Settings > Sessions** (or `GET`/`DELETE
+  /api/v1/auth/sessions`) if you notice sign-ins you do not recognize.
+- Avoid long session lifetimes and trusted devices on shared computers.
+- Complete 2FA challenges over the same network and browser you started them
+  from; the server enforces that binding.
 
-## Related documentation
+## Reference
+
+### Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/v1/auth/2fa/enable` | Start setup; re-verify password; return secret, QR URI, backup codes. |
+| `POST` | `/api/v1/auth/2fa/confirm` | Confirm with a six-digit code; enable 2FA. |
+| `GET` | `/api/v1/auth/2fa/status` | Read enabled state and remaining backup codes. |
+| `POST` | `/api/v1/auth/2fa/disable` | Disable with password and a current code. |
+| `POST` | `/api/v1/auth/2fa` | Complete a login/passkey challenge. |
+| `POST` | `/api/v1/auth/login` | First factor; may return `two_factor_required`. |
+| `GET` | `/api/v1/auth/sessions` | List active sessions. |
+| `DELETE` | `/api/v1/auth/sessions/{session_id}` | Revoke one session. |
+| `POST` | `/api/v1/auth/sessions/revoke-all` | Revoke sessions in bulk. |
+| `GET` | `/api/v1/auth/devices` | List known devices and trust status. |
+| `POST` | `/api/v1/auth/devices/trust` | Trust a known device fingerprint. |
+| `POST` | `/api/v1/auth/devices/untrust` | Remove device trust. |
+| `DELETE` | `/api/v1/auth/devices/{device_id}` | Forget a device and revoke its sessions. |
+
+### Source files
+
+- `src/core/auth/totp.py` — TOTP, backup codes, and replay protection.
+- `src/core/auth/managers/twofactor.py` — setup, confirm, disable, challenge
+  completion, and status logic.
+- `src/core/auth/managers/session/login.py` — challenge issuance and the
+  trusted-device skip.
+- `src/api/routes/auth/two_factor.py`, `login.py`, `sessions.py`, `devices.py` —
+  HTTP endpoints and their validation.
+- `src/config_defaults_authentication.py` — `authentication.totp` and
+  `authentication.sessions` defaults.
+
+### Related documentation
 
 - [Password guidance](./password-guidance.md)
 - [Passkeys](./passkeys.md)
+- [End-user guide index](./index.md)
+- [Authentication configuration](../deployment/configuration/config-authentication.md)
+- [Authentication API reference](../api/authentication.md)
