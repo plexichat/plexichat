@@ -141,8 +141,12 @@ def test_other_user_cannot_import_owner_workbook(manager):
         ),
         (
             xlsx_route.import_xlsx,
-            SumXlsxImportRequest(content="AAAA", base_revision=0),
-            {"workbook_id": str(_WORKBOOK_ID), "sheet_id": str(_SHEET_ID)},
+            None,  # body is streamed from the request; the gate fires first
+            {
+                "workbook_id": str(_WORKBOOK_ID),
+                "sheet_id": str(_SHEET_ID),
+                "request": None,  # unused: require_user_token rejects first
+            },
             "xlsx",
         ),
     ],
@@ -151,8 +155,11 @@ def test_other_user_cannot_import_owner_workbook(manager):
 def test_bot_token_cannot_mutate_owner_workbook(manager, handler, body, kwargs, label):
     """A bot shares the owner's user_id but must still be refused before the write."""
     bot = _token(_OWNER_ID, bot=True)
+    call_kwargs = dict(current_user=bot, **kwargs)
+    if body is not None:
+        call_kwargs["body"] = body
     with pytest.raises(HTTPException) as exc:
-        _call(handler, current_user=bot, body=body, **kwargs)
+        _call(handler, **call_kwargs)
     assert exc.value.status_code == 403
     # The write must never reach the manager -- the gate is fail-closed.
     assert manager.imports == [], f"bot token landed a {label} import"
