@@ -15,6 +15,14 @@ from .base import ValkeyClientBase, ValkeyOperationError, ValkeyValue, encode_sc
 # behaviour.
 _MAX_MGET_KEYS = 500
 
+# The multi-key DEL primitive carries the same fan-out risk as MGET: prefix
+# flushes, rate-limit cleanup and pattern invalidation all hand it a
+# caller-sized key list. Put a bound on the keys in one DEL round trip so a
+# large fan-out cannot build a command beyond the broker's size limit. DEL is
+# idempotent, so when any chunk fails the ENTIRE key set is retried in bounded
+# chunks; a partial count is never returned as a complete delete.
+_MAX_DELETE_KEYS = 500
+
 
 class BasicMixin(ValkeyClientBase):
     """String keyspace commands.
@@ -276,29 +284,90 @@ class BasicMixin(ValkeyClientBase):
             logger.error(f"GLIDE GET (binary, async) failed for {key}: {e}")
             raise ValkeyOperationError(f"GET failed: {e}")
 
-    def delete(self, *keys: str) -> int:
-        self._ensure_connected()
-        full_keys = [self._prefixed_key(self._sanitize_key(k)) for k in keys]
-
+    def _delete_chunk(self, full_keys: List[str]) -> int:
+        """One bounded DEL round trip; returns its deleted-key count."""
         try:
             count = self._client.delete(full_keys)
-            logger.debug(f"GLIDE DELETE: {len(keys)} keys, {count} deleted")
-            return count
+            logger.debug(f"GLIDE DELETE: {len(full_keys)} keys, {count} deleted")
+            return int(count)
         except Exception as e:
             logger.error(f"GLIDE DELETE failed: {e}")
             raise ValkeyOperationError(f"DELETE failed: {e}")
 
-    async def adelete(self, *keys: str) -> int:
+    async def _adelete_chunk(self, full_keys: List[str]) -> int:
+        """Async counterpart of :meth:`_delete_chunk`."""
         aclient = self._ensure_aconnected()
-        full_keys = [self._prefixed_key(self._sanitize_key(k)) for k in keys]
-
         try:
             count = await aclient.delete(full_keys)
-            logger.debug(f"GLIDE DELETE (async): {len(keys)} keys, {count} deleted")
-            return count
+            logger.debug(f"GLIDE DELETE (async): {len(full_keys)} keys, {count} deleted")
+            return int(count)
         except Exception as e:
             logger.error(f"GLIDE DELETE (async) failed: {e}")
             raise ValkeyOperationError(f"DELETE failed: {e}")
+
+    @staticmethod
+    def _delete_chunks(full_keys: List[str]) -> List[List[str]]:
+        return [
+            full_keys[start : start + _MAX_DELETE_KEYS]
+            for start in range(0, len(full_keys), _MAX_DELETE_KEYS)
+        ]
+
+    def delete(self, *keys: str) -> int:
+        """Delete many keys in bounded Valkey round trips.
+
+        A selection larger than ``_MAX_DELETE_KEYS`` is split so no single DEL
+        can exceed the broker's command size limit. If any chunk raises, the
+        ENTIRE key set is retried in bounded chunks instead of returning the
+        partial count: a half-finished delete is never reported as complete.
+        DEL is idempotent, so keys removed on the first pass simply count as
+        zero on the retry and the accumulated count stays accurate. Small
+        selections keep the original single-round-trip, fail-closed behaviour.
+        """
+        if not keys:
+            return 0
+        self._ensure_connected()
+        full_keys = [self._prefixed_key(self._sanitize_key(k)) for k in keys]
+        if len(full_keys) <= _MAX_DELETE_KEYS:
+            return self._delete_chunk(full_keys)
+        chunks = self._delete_chunks(full_keys)
+        total = 0
+        try:
+            for chunk in chunks:
+                total += self._delete_chunk(chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(f"DELETE chunk failed ({exc}); retrying the full key set")
+            try:
+                for chunk in chunks:
+                    total += self._delete_chunk(chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("DELETE full retry failed; refusing a partial count")
+                raise
+
+    async def adelete(self, *keys: str) -> int:
+        """Async counterpart of :meth:`delete` with the same bound and retry."""
+        if not keys:
+            return 0
+        self._ensure_aconnected()
+        full_keys = [self._prefixed_key(self._sanitize_key(k)) for k in keys]
+        if len(full_keys) <= _MAX_DELETE_KEYS:
+            return await self._adelete_chunk(full_keys)
+        chunks = self._delete_chunks(full_keys)
+        total = 0
+        try:
+            for chunk in chunks:
+                total += await self._adelete_chunk(chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(f"DELETE chunk failed ({exc}); retrying the full key set")
+            try:
+                for chunk in chunks:
+                    total += await self._adelete_chunk(chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("DELETE full retry failed; refusing a partial count")
+                raise
 
     def exists(self, key: str) -> bool:
         self._ensure_connected()
