@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.admin.logging import AdminLogEntry
 from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
 
 from .validation import (
     bound_direction,
@@ -929,7 +930,7 @@ class PlexiJoinManager:
         if not result.get("success"):
             logger.warning(
                 "plexijoin: join request delivery to %s failed: %s",
-                connection["remote_url"],
+                redact_url(connection["remote_url"]),
                 result.get("error"),
             )
         return result
