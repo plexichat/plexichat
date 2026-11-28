@@ -229,6 +229,23 @@ def _query_reads_oauth_token_state(query: str) -> bool:
     return bool(_OAUTH_TOKEN_STATE_TABLE_RE.search(query))
 
 
+# Session rows carry the ``revoked`` flag that gates every session bearer
+# token. The token verifier invalidates its process-local ``token_verify:*``
+# verdicts on a revoke, but the authoritative re-read then goes through this
+# Database instance's private query-result cache. A sibling worker's logout
+# / device / bulk revoke cannot clear that cache, so a cached ``revoked = 0``
+# row kept the session token authenticating here until the short TTL expired.
+# Reads touching the table are classified as auth state and bypass both the
+# lookup and the fill. Word-boundary matching fails closed: an over-match
+# only disables a short-lived cache; an under-match re-opens the revoke.
+_AUTH_SESSION_STATE_TABLE_RE = re.compile(r"\bauth_sessions\b", re.IGNORECASE)
+
+
+def _query_reads_auth_session_state(query: str) -> bool:
+    """True when a SELECT reads session credential / revocation state."""
+    return bool(_AUTH_SESSION_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -799,11 +816,13 @@ class DatabaseExecutionMixin:
         # Webhook credential rows must never be served from (or fill) the
         # per-instance cache; a peer worker's rotation cannot invalidate it.
         # API token revocation state has the same cross-worker hazard.
+        # Session revocation state has it too.
         cacheable = not (
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -869,13 +888,14 @@ class DatabaseExecutionMixin:
     def fetch_all(
         self: _DatabaseExecutionProtocol, query: str, params: Optional[Tuple] = None
     ) -> List[Dict[str, Any]]:
-        # See fetch_one: webhook credential and API-token revocation reads are
+        # See fetch_one: webhook, API-token and session revocation reads are
         # never cached, so a peer worker's revoke/rotation cannot be masked.
         cacheable = not (
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
