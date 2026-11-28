@@ -36,6 +36,7 @@ from fastapi import (
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.core.database import invalidate_user_rows
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.avatars import AvatarUploadResponse, IconUploadResponse
 from src.api.schemas.common import (
@@ -448,9 +449,7 @@ async def upload_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar upload: {e}"
@@ -532,9 +531,7 @@ async def delete_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar deletion: {e}"

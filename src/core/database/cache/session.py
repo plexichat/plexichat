@@ -273,6 +273,42 @@ def invalidate_user_servers(user_id: int) -> int:
     return total
 
 
+def invalidate_user_rows(user_id: int) -> int:
+    """Invalidate one user's cached rows, never ids that merely contain it.
+
+    The avatar mutation endpoints used ``invalidate_pattern(f"user:*{user_id}*")``:
+    the id was a *substring*, so a write for user 42 also evicted every cached
+    entry whose id contained ``42`` (142, 420, ...). On a scaled fleet one
+    avatar change forced a fleet-wide re-fetch of a high-cardinality namespace,
+    and the glob still missed the real ``user_data:int:<uid>`` row written by
+    the ``@cached(prefix="user_data")`` reader. Anchor the id to a complete
+    segment in every pattern, clear the real row keys, and refuse ids carrying
+    glob metacharacters.
+    """
+    uid = _glob_safe_id(user_id)
+    if uid is None:
+        logger.warning(
+            "Refusing to build user cache invalidation pattern from "
+            "non-numeric user id %r",
+            user_id,
+        )
+        return 0
+    total = 0
+    # Real row key written by @cached(prefix="user_data") and the legacy
+    # plain-key tier -- both were missed by the old ``user:*<id>*`` glob.
+    total += invalidate_pattern(f"user_data:int:{uid}")
+    total += invalidate_pattern(f"user_data:{uid}")
+    # Real user row plus typed sub-keys. The trailing ``:`` keeps 42 from
+    # matching 420/142, unlike the old leading-and-trailing wildcard glob.
+    total += invalidate_pattern(f"user:{uid}")
+    total += invalidate_pattern(f"user:{uid}:*")
+    # Authenticated /users GET rows keyed on the requester that the old
+    # leading-wildcard glob did reach, now anchored to the same id segment.
+    total += invalidate_pattern(f"user_api:*:TokenInfo:{uid}")
+    total += invalidate_pattern(f"user_api:bot:*:{uid}")
+    return total
+
+
 def invalidate_server(server_id: int) -> int:
     """Invalidate cached state for one server, never the whole namespace.
 

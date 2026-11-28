@@ -30,6 +30,7 @@ from .session import (
     invalidate_session,
     invalidate_user_sessions,
     invalidate_user_servers,
+    invalidate_user_rows,
     invalidate_server,
     invalidate_server_channels,
 )
@@ -62,6 +63,7 @@ __all__ = [
     "invalidate_session",
     "invalidate_user_sessions",
     "invalidate_user_servers",
+    "invalidate_user_rows",
     "invalidate_server",
     "invalidate_server_channels",
     "cache_presence",

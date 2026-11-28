@@ -10,7 +10,7 @@ import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.users import UserAvatarResponse
-from src.core.database import invalidate_pattern
+from src.core.database import invalidate_user_rows
 
 from .helpers import require_user_token
 
@@ -63,7 +63,7 @@ class AvatarMixin:
                 )
 
                 try:
-                    invalidate_pattern(f"user:*{current_user.user_id}*")
+                    invalidate_user_rows(current_user.user_id)
                 except Exception as ce:
                     logger.debug(
                         f"Cache invalidation failed for user {current_user.user_id}: {ce}"
