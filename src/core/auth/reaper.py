@@ -1,3 +1,5 @@
+import os
+import re
 import time
 import threading
 
@@ -7,6 +9,37 @@ from src.core.database import invalidate_pattern
 
 from .deletion_log import DeletionLog
 from .gateway_revocation import close_user_gateway_connections
+
+
+# Export object names use ``dsar_<request_id>.<ext>``. ``dsar_requests`` is a
+# table shared with other workers, so ``storage_path`` is untrusted: the
+# scrub's legacy local fallback deletes an absolute path verbatim. Without an
+# id-binding check a row for one account could turn that account's erasure
+# into the deletion of a *different* subject's export file. The DSAR expiry
+# sweep (``DSARHarvester._expired_export_path_is_safe``) applies the same rule.
+_DSAR_EXPORT_NAME = re.compile(r"dsar_(\d+)\.(?:json|zip)\Z")
+
+
+def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
+    """False when the object name names a request other than this row's own.
+
+    Legacy paths that do not use the ``dsar_<id>.<ext>`` scheme are left to
+    the caller's existing handling; only the id-bearing form is bound.
+    """
+    path = request.get("storage_path") if isinstance(request, dict) else None
+    if not path:
+        return True
+    match = _DSAR_EXPORT_NAME.fullmatch(os.path.basename(str(path)))
+    if match is None:
+        return True
+    from src.core.dsar.security import InvalidExportInput, validate_export_id
+
+    try:
+        embedded = int(match.group(1))
+        own = validate_export_id(request.get("id"))
+    except (InvalidExportInput, ValueError, TypeError):
+        return False
+    return embedded == own
 
 
 class AccountReaper:
@@ -570,6 +603,19 @@ class AccountReaper:
                 request = dict(row)
                 path = request.get("storage_path")
                 if not path:
+                    continue
+                # A erasure must not become a cross-subject delete: a
+                # tampered row for this user whose object name carries a
+                # different request id would otherwise scrub that other
+                # subject's export. Report it as unswept for an operator.
+                if not _dsar_export_path_is_bound_to_request(request):
+                    logger.warning(
+                        "Reaper: DSAR export path for request %s names a "
+                        "different request; refusing to scrub another "
+                        "subject's data",
+                        request.get("id"),
+                    )
+                    unswept.append(path)
                     continue
                 try:
                     if not manager._scrub_export_files(request):
