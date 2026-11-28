@@ -40,6 +40,7 @@ from .utils import (
     get_admin_from_token,  # noqa: F401
     require_admin_permission,
 )
+from ._audit import log_admin_mutation
 from ._summary_cache import get_or_compute
 from src.core.security.hardening.text import strip_control_characters
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -1176,7 +1177,7 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
     Update the global AutoMod configuration settings.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.moderation.config")
+    admin_id = require_admin_permission(request, "admin.moderation.config")
     current = config.get("automod", {}) or {}
     if body.enabled is not None:
         current["enabled"] = body.enabled
@@ -1184,6 +1185,27 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
         merged = {**(current.get("ai", {}) or {}), **body.ai}
         current["ai"] = merged
     config.set("automod", current)
+    # This write changes security-relevant enforcement state (whether
+    # automated moderation runs and which AI backend receives moderated
+    # content).  It used to discard the token-authenticated admin id and
+    # leave no row in the dual file/DB audit log, so neither the actor nor
+    # the changed fields were recoverable.  ``config.modify`` is one of the
+    # privileged action identifiers that forces the DB audit sink even
+    # when an operator disabled DB logging.  Only server-derived, bounded
+    # values are recorded: caller-supplied URLs and API keys are never
+    # copied into the permanent trail.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "config.modify",
+        "config",
+        None,
+        {
+            "area": "automod",
+            "enabled": bool(current.get("enabled", True)),
+            "ai_configured": bool(current.get("ai")),
+        },
+    )
     try:
         from src.core import automod
         from fastapi.concurrency import run_in_threadpool
