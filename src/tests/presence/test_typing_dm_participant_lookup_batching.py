@@ -1,0 +1,125 @@
+"""Typing DM audiences reload participant rows once per keystroke burst.
+
+``_get_channel_recipients`` used to call ``messaging.get_participants`` on
+every TYPING_START / TYPING_STOP frame for a DM: a full SELECT * over every
+participant row plus a model rebuild per row, paid once per keystroke pause.
+The projection is now memoized per (actor, conversation) for a short bounded
+window. The actor stays in the key because ``get_participants`` is actor-gated
+(a non-participant must not reuse another caller's audience), and the two-way
+block filter is still applied on every read. Assertions are scalar call counts
+and recipient values only -- no sleeps or wall-clock timing.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import src.api as api
+import src.api.websocket as ws
+import src.api.websocket.handlers.presence as hp
+from src.api.websocket.connection import Connection, ConnectionState
+
+ACTOR = 1
+OTHER = 2
+BLOCKED = 3
+DM = 9001
+
+
+class _Messaging:
+    """Counts the full-row participant reads the memo is meant to collapse."""
+
+    def __init__(self, participants):
+        self.participants = list(participants)
+        self.lookups = 0
+
+    def get_participants(self, user_id, conversation_id):
+        self.lookups += 1
+        return [SimpleNamespace(user_id=uid) for uid in self.participants]
+
+
+class _Servers:
+    def get_channel(self, channel_id, user_id):
+        return None  # No server channel -> force the DM audience branch.
+
+    def channel_exists(self, channel_id):
+        return False
+
+
+class _Relationships:
+    def __init__(self, blocked):
+        self.blocked = set(blocked)
+        self.lookups = 0
+
+    def get_all_blocked_ids(self, user_id):
+        self.lookups += 1
+        return list(self.blocked)
+
+
+class _Presence:
+    def __init__(self):
+        self.starts = []
+
+    def start_typing(self, user_id, channel_id):
+        self.starts.append((user_id, channel_id))
+
+
+def _conn(user_id):
+    conn = Connection(websocket=Mock(), connection_id=f"typing-dm-{user_id}")
+    conn.user_id = user_id
+    conn.state = ConnectionState.READY
+    return conn
+
+
+def _wire(monkeypatch, messaging, relationships):
+    monkeypatch.setattr(api, "get_servers", lambda: _Servers())
+    monkeypatch.setattr(api, "get_messaging", lambda: messaging)
+    monkeypatch.setattr(api, "get_relationships", lambda: relationships)
+    monkeypatch.setattr(api, "get_auth", lambda: None)
+
+    dispatched = []
+
+    class _Dispatcher:
+        async def dispatch_event(self, event, user_ids):
+            dispatched.append((event.event_type.value, list(user_ids)))
+            return len(user_ids)
+
+    monkeypatch.setattr(ws, "is_setup", lambda: True)
+    monkeypatch.setattr(ws, "get_dispatcher", lambda: _Dispatcher())
+
+    hp._typing_audience_cache.clear()
+    hp._typing_username_cache.clear()
+    hp.clear_typing_dm_participant_cache()
+    return dispatched
+
+
+@pytest.mark.asyncio
+@pytest.mark.websocket
+async def test_dm_participant_rows_loaded_once_per_burst(monkeypatch):
+    messaging = _Messaging([ACTOR, OTHER, BLOCKED])
+    rel = _Relationships([BLOCKED])
+    dispatched = _wire(monkeypatch, messaging, rel)
+    handler = hp.PresenceHandler(presence_module=_Presence())
+
+    for _ in range(8):
+        await handler.handle_typing_start(_conn(ACTOR), {"channel_id": str(DM)})
+
+    # Before the memo this was 8 (one full participant-row read per frame).
+    assert messaging.lookups == 1, messaging.lookups
+    assert len(dispatched) == 8
+    assert all(ids == [OTHER] for _t, ids in dispatched)
+
+
+@pytest.mark.asyncio
+@pytest.mark.websocket
+async def test_dm_participant_memo_is_per_actor(monkeypatch):
+    """A different sender cannot reuse another actor's gated participant read."""
+    messaging = _Messaging([ACTOR, OTHER])
+    dispatched = _wire(monkeypatch, messaging, _Relationships([]))
+    handler = hp.PresenceHandler(presence_module=_Presence())
+
+    for uid in (ACTOR, OTHER, ACTOR, OTHER):
+        await handler.handle_typing_start(_conn(uid), {"channel_id": str(DM)})
+
+    assert messaging.lookups == 2, messaging.lookups
+    assert len(dispatched) == 4

@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from src.api.websocket.boundaries import parse_snowflake, validate_presence_payload
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode
+from src.core.events.recipient_cache import RecipientResolutionCache
 from src.core.presence.typing_audience import TypingAudienceCache
 
 if TYPE_CHECKING:
@@ -36,6 +37,28 @@ _typing_audience_cache = TypingAudienceCache(
 )
 
 
+# A DM conversation's participant list used to be reloaded (a SELECT * over
+# every msg_participants row plus full model hydration) on EVERY typing frame.
+# Like the server-channel audience above it is a per-conversation property, so
+# memoize the user-id projection for a short bounded window. The caller's id is
+# part of the key because ``get_participants`` is actor-gated: a user who is not
+# a participant must never inherit another caller's audience. The messaging
+# object itself is held in the key (not just id()) so its identity cannot be
+# recycled while the entry is warm. The two-way block filter still runs on
+# every read, so a warm list never widens visibility.
+_TYPING_DM_PARTICIPANTS_TTL_S = 1.0
+_MAX_TYPING_DM_PARTICIPANTS = 4096
+_typing_dm_participants_cache = RecipientResolutionCache(
+    max_entries=_MAX_TYPING_DM_PARTICIPANTS,
+    ttl_seconds=_TYPING_DM_PARTICIPANTS_TTL_S,
+)
+
+
+def clear_typing_dm_participant_cache() -> None:
+    """Drop memoized DM participant lists after an audience-changing write."""
+    _typing_dm_participants_cache.clear()
+
+
 def invalidate_typing_audience_cache(
     server_id: Optional[int] = None, channel_id: Optional[int] = None
 ) -> int:
@@ -46,6 +69,8 @@ def invalidate_typing_audience_cache(
     with no arguments clears the whole process-local cache. Returns the number
     of entries removed.
     """
+    # A membership / presence transition can change a DM participant set too.
+    _typing_dm_participants_cache.clear()
     return _typing_audience_cache.invalidate(server_id, channel_id)
 
 
@@ -347,14 +372,27 @@ def _get_channel_recipients(
     if not user_ids:
         messaging = api.get_messaging()
         if messaging:
-            try:
-                participants = messaging.get_participants(user_id, channel_id)
-                if participants:
-                    user_ids = [p.user_id for p in participants if p.user_id != user_id]
-            except Exception as participant_error:
-                logger.debug(
-                    f"typing conversation participants failed: {participant_error}"
+            # DM participants are a per-conversation property. The old path
+            # reloaded every participant row -- and rehydrated a Participant
+            # model for each -- on every TYPING_START / TYPING_STOP frame.
+            # Memoize the id projection across a keystroke burst; the actor is
+            # in the key so this stays actor-gated, and the block filter below
+            # is still applied at read time.
+            audience_key = (int(user_id), int(channel_id), messaging)
+            participant_ids = _typing_dm_participants_cache.get(audience_key)
+            if participant_ids is None:
+                try:
+                    participants = messaging.get_participants(user_id, channel_id)
+                except Exception as participant_error:
+                    logger.debug(
+                        f"typing conversation participants failed: {participant_error}"
+                    )
+                    participants = None
+                participant_ids = (
+                    [p.user_id for p in participants] if participants else []
                 )
+                _typing_dm_participants_cache.put(audience_key, participant_ids)
+            user_ids = [p for p in participant_ids if p != user_id]
 
     return _exclude_blocked_recipients(user_id, user_ids), server_id
 

@@ -60,6 +60,18 @@ def clear_channel_recipient_cache() -> None:
     membership-change code that wants an immediate, unconditional flush.
     """
     _channel_recipient_cache.clear()
+    # DM participant removals and block changes reach this same funnel. The
+    # typing handler's DM participant memo is derived from those rows, so a
+    # removed participant must not keep receiving typing frames from a warm
+    # list. Lazy import keeps the core event tier decoupled at module load.
+    try:
+        from src.api.websocket.handlers.presence import (
+            clear_typing_dm_participant_cache,
+        )
+
+        clear_typing_dm_participant_cache()
+    except Exception as e:
+        logger.debug(f"typing DM participant cache invalidation failed: {e}")
 
 
 def get_channel_recipient_cache_stats() -> Dict[str, int]:
