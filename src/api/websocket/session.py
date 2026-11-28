@@ -41,6 +41,17 @@ CONNECTION_LEASE_TTL_S = 120
 #: inspect and prune. Keeps orphan cleanup O(bounded) per call.
 MAX_CONNECTION_ORPHANS_PER_CHECK = 64
 
+#: Hard cap on members of the cross-worker ``gateway:connections:<uid>`` SET.
+#: The read-side orphan prune above only runs on a count, and every add pushes
+#: out the whole-key 24h safety TTL, so a single large fan-out across workers
+#: could otherwise grow the shared key without bound on every worker between
+#: counts. Bound the key on the WRITE side as well. Losing a registry member
+#: only lowers the global socket count for that connection; it cannot drop the
+#: socket or its resumable session.
+MAX_GLOBAL_CONNECTIONS_PER_USER = 256
+#: Maximum members packed into one registry SREM while capping the shared set.
+_CONNECTION_REGISTRY_SREM_CHUNK = 100
+
 
 #: Cross-worker gateway connection registry. This namespace must never begin
 #: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
@@ -868,6 +879,40 @@ class SessionManager:
             logger.debug(f"Valkey session hydration failed: {exc}")
             return None
 
+    def _bound_connection_registry(
+        self, client: Any, user_id: int, reserve: int = 1
+    ) -> None:
+        """Evict stale leases and hard-cap the shared connection registry.
+
+        ``gateway:connections:<uid>`` is written by every worker that registers
+        a socket for ``user_id``. Each add refreshes the 24h safety TTL and the
+        bounded ghost prune runs only on a count, so a large fan-out (or a peer
+        writing the key directly) can grow the SET far past any one worker's
+        local ceiling. Prune stale leases from a bounded prefix of members, then
+        drop surplus live members so the key stays at or below
+        ``MAX_GLOBAL_CONNECTIONS_PER_USER`` with room for the incoming socket.
+        Best effort: a broker error leaves the key untouched.
+        """
+        key = connection_registry_key(user_id)
+        try:
+            members = list(client.smembers(key))
+            if not members:
+                return
+            # Reuse the bounded read-side prune: it inspects at most
+            # MAX_CONNECTION_ORPHANS_PER_CHECK leases and leaves members past
+            # that cap untouched for a later pass.
+            kept = self._valkey_prune_orphan_connections(user_id, members)
+            room = max(0, MAX_GLOBAL_CONNECTIONS_PER_USER - reserve)
+            if len(kept) > room:
+                drop = kept[: len(kept) - room]
+                for start in range(0, len(drop), _CONNECTION_REGISTRY_SREM_CHUNK):
+                    client.srem(
+                        key,
+                        *drop[start : start + _CONNECTION_REGISTRY_SREM_CHUNK],
+                    )
+        except Exception as e:
+            logger.debug(f"Could not bound connection registry for user {user_id}: {e}")
+
     def _valkey_register_connection(self, user_id: int, connection_id: str) -> None:
         """Register a connection in Valkey for global tracking."""
         if not valkey_available():
@@ -880,6 +925,12 @@ class SessionManager:
         try:
             # 1. Increment global connection count
             client.incr("stats:total_connections")
+
+            # Bound the SHARED registry before adding: a fan-out across workers
+            # otherwise grows this key without limit between counts (each add
+            # pushes out the 24h TTL). Prune stale leases and drop surplus
+            # members so one large registration burst cannot bloat every node.
+            self._bound_connection_registry(client, user_id)
 
             # 2. Add to user's global connection set
             client.sadd(
