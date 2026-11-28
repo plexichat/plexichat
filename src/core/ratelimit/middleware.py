@@ -66,6 +66,12 @@ _UUID_RE = re.compile(
 )
 _HEXISH_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
 
+# ``extract_route_info`` normalizes attacker-controlled paths on every
+# rate-limited request (often twice, in both the auth and limiter middleware).
+# The duplicate-slash pattern and flags never vary, so compile it once at
+# import instead of paying a regex-cache lookup on each request.
+_DUPLICATE_SLASH_RE = re.compile(r"/{2,}")
+
 _unknown_lock = threading.Lock()
 # Insertion-ordered set of distinct normalized unknown routes (py3.7+ dict).
 _unknown_routes: Dict[str, None] = {}
@@ -311,7 +317,7 @@ def extract_route_info(path: str, method: str) -> tuple:
     if not path.startswith("/"):
         path = "/" + path
     # Collapse duplicate slashes and drop a trailing slash (except root).
-    path = re.sub(r"/{2,}", "/", path)
+    path = _DUPLICATE_SLASH_RE.sub("/", path)
     if len(path) > 1 and path.endswith("/"):
         path = path[:-1]
     # Hard cap on raw path length before any further processing.
