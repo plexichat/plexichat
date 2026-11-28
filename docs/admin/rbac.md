@@ -248,7 +248,7 @@ All paths below are relative to `<admin-base>` (default `/api/v1/admin`). They r
 
 Request bodies:
 
-```json
+```jsonc
 // POST /roles  (RoleCreate)
 {"name": "auditor", "description": "Read-only", "permissions": {"users.read": true}, "position": 20}
 
