@@ -213,11 +213,15 @@ def _can_manage_admin_at(
     return current_pos > target_pos
 
 
-def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
+def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> bool:
     """Platform-wide bans must not bypass the admin hierarchy.
 
     If ``target_user_id`` is an admin account, the acting admin may only
     proceed when they can manage that admin per the role-position hierarchy.
+
+    Returns True when the target is an admin account whose hierarchy was
+    checked, so callers can bind the follow-up write to the same decision at
+    execution time.
     """
     db = api.get_db()
     if db is None:
@@ -229,7 +233,7 @@ def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
         db, admin_id, target_user_id
     )
     if not exists:
-        return
+        return False
     if not _can_manage_admin_at(admin_id, target_user_id, current_pos, target_pos):
         raise HTTPException(
             status_code=403,
@@ -240,6 +244,7 @@ def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
                 }
             },
         )
+    return True
 
 
 def _get_reports_module():
@@ -874,7 +879,25 @@ async def block_user(block_request: BlockUserRequest, request: Request):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request data"}},
         )
-    _ensure_can_target_admin(admin_id, target_id)
+    is_admin_target = _ensure_can_target_admin(admin_id, target_id)
+    if is_admin_target:
+        # SECURITY: the gate above samples the target's role position once.
+        # A promotion of the target (or demotion of the actor) in the
+        # gate->write window left the ban/unban write using a stale,
+        # previously-authorized snapshot. Re-assert the hierarchy as the
+        # write executes: a no-op UPDATE whose WHERE recomputes both max
+        # positions matches zero rows when the actor no longer outranks the
+        # target, and _assert_hierarchy_at_write refuses with 409 before any
+        # ban/unban side effect. Non-admin targets are unaffected.
+        from .users.admin_users import _assert_hierarchy_at_write
+
+        db = api.get_db()
+        if db is None:
+            raise HTTPException(
+                status_code=500,
+                detail={"error": {"code": 500, "message": "Database not available"}},
+            )
+        _assert_hierarchy_at_write(db, admin_id, target_id)
     if not admin.block_user(
         target_id,
         block_request.reason,
@@ -907,7 +930,25 @@ async def unblock_user(user_id: SnowflakeIDParam, request: Request):
     from src.core import admin
 
     target_id = int(user_id)
-    _ensure_can_target_admin(admin_id, target_id)
+    is_admin_target = _ensure_can_target_admin(admin_id, target_id)
+    if is_admin_target:
+        # SECURITY: the gate above samples the target's role position once.
+        # A promotion of the target (or demotion of the actor) in the
+        # gate->write window left the ban/unban write using a stale,
+        # previously-authorized snapshot. Re-assert the hierarchy as the
+        # write executes: a no-op UPDATE whose WHERE recomputes both max
+        # positions matches zero rows when the actor no longer outranks the
+        # target, and _assert_hierarchy_at_write refuses with 409 before any
+        # ban/unban side effect. Non-admin targets are unaffected.
+        from .users.admin_users import _assert_hierarchy_at_write
+
+        db = api.get_db()
+        if db is None:
+            raise HTTPException(
+                status_code=500,
+                detail={"error": {"code": 500, "message": "Database not available"}},
+            )
+        _assert_hierarchy_at_write(db, admin_id, target_id)
     if not admin.unblock_user(target_id):
         raise HTTPException(
             status_code=500,
