@@ -304,6 +304,11 @@ class Session:
     # (cross-worker hydration) cannot smuggle an oversized buffer past the
     # total-byte ceiling.
     replay_bytes: int = field(default=0, repr=False)
+    # Version of the shared ``gateway:session:<id>`` snapshot this object is
+    # based on (-1 when no shared record existed yet). Carried through
+    # hydration and advanced only by a successful compare-and-set write, so a
+    # worker holding an older snapshot cannot overwrite a newer sibling write.
+    shared_version: int = -1
     # Per-event size cache, aligned index-for-index with ``replay_events``.
     # Each entry is ``(signature, size)`` where ``signature`` is a cheap
     # structural key; ``_UNCACHEABLE`` signatures re-measure on use. The cache
@@ -545,6 +550,43 @@ MAX_SHARED_SESSION_KEY_CHARS = 256
 MAX_SHARED_SESSION_STRING_CHARS = MAX_REPLAY_EVENT_BYTES
 
 
+# MULTI-NODE: ``gateway:session:<id>`` is written and read by every worker.
+# The old persist path issued a plain SET of a snapshot computed from a
+# worker's local Session object, which may be a stale hydration of that key.
+# When two workers finished out of order the older snapshot won and silently
+# rolled back ``sequence`` / dropped the sibling's replay frames (classic
+# last-writer-wins lost update). Snapshots now carry a monotonic ``v`` and the
+# SET runs through a compare-and-set that succeeds only while the shared
+# version is still the one this snapshot was based on. An unparseable peer
+# value fails closed (the write is refused).
+_SESSION_CAS_SCRIPT = """
+local key = KEYS[1]
+local expected = tonumber(ARGV[1])
+local version = tonumber(ARGV[2])
+local payload = ARGV[3]
+local ttl = tonumber(ARGV[4])
+local current = redis.call('GET', key)
+local current_version = -1
+if current then
+    local ok, doc = pcall(cjson.decode, current)
+    if not ok or type(doc) ~= 'table' then
+        return 0
+    end
+    local stored = tonumber(doc['v'])
+    if stored == nil then
+        return 0
+    end
+    current_version = stored
+end
+if current_version ~= expected then
+    return 0
+end
+redis.call('SET', key, payload)
+redis.call('EXPIRE', key, ttl)
+return 1
+"""
+
+
 def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
     """Return a bounded session mapping, or ``None`` on any violation.
 
@@ -706,20 +748,94 @@ class SessionManager:
         }
 
     def _persist_session(self, session: Session) -> None:
-        """Persist resumable identity and replay state for sibling workers."""
+        """Version-guarded persist of identity/replay state for siblings.
+
+        The value is built from a local snapshot; the compare-and-set below is
+        what makes publishing it safe across workers. A failed guard leaves
+        the shared record untouched -- never fall back to an unconditional SET.
+        """
         if not valkey_available():
             return
         client = get_valkey_client()
         if not client or not hasattr(client, "set_json"):
             return
+        # Lazy imports: keep the gateway module import graph unchanged.
+        from src.core.database.valkey_client.base import EnhancedJSONEncoder
+        from src.core.database.valkey_client.bounded_json import encode_bounded_json
+
+        expected = int(session.shared_version)
+        version = expected + 1
+        payload = self._session_to_payload(session)
+        payload["v"] = version
         try:
-            client.set_json(
-                self._session_key(session.session_id),
-                self._session_to_payload(session),
-                ttl=max(1, int(self._session_timeout_ms / 1000)),
+            serialized = encode_bounded_json(
+                payload, cls=EnhancedJSONEncoder, separators=(",", ":")
+            )
+        except (TypeError, ValueError) as exc:
+            logger.debug(f"Session snapshot serialization failed: {exc}")
+            return
+        if serialized is None:
+            # Same fail-closed size ceiling as ``set_json``: never publish a
+            # value the shared tier could not hand back under its own bounds.
+            logger.debug("Refusing oversized shared session snapshot")
+            return
+        key = self._session_key(session.session_id)
+        ttl = max(1, int(self._session_timeout_ms / 1000))
+        try:
+            applied = self._cas_set_session(
+                client, key, serialized, payload, ttl, expected
             )
         except Exception as exc:
             logger.debug(f"Valkey session persistence failed: {exc}")
+            return
+        if not applied:
+            # The shared record moved on since this snapshot was read. Never
+            # fall back to an unconditional SET: that is the lost update this
+            # guard exists to prevent.
+            logger.debug(
+                "Skipping stale gateway session persistence for %s",
+                session.session_id,
+            )
+            return
+        session.shared_version = version
+
+    @staticmethod
+    def _cas_set_session(
+        client: Any,
+        key: str,
+        serialized: str,
+        payload: Dict[str, Any],
+        ttl: int,
+        expected: int,
+    ) -> bool:
+        """Atomically SET the snapshot only while its base version is current."""
+        eval_lua = getattr(client, "eval_lua", None)
+        if callable(eval_lua):
+            result = eval_lua(
+                _SESSION_CAS_SCRIPT,
+                [key],
+                [expected, expected + 1, serialized, ttl],
+            )
+            try:
+                return int(result) == 1
+            except (TypeError, ValueError):
+                return False
+        # Minimal clients (single-node / test doubles) expose no script
+        # surface. Best effort: refuse a visibly newer shared value, then
+        # keep the historical SET. Readers still carry and honor ``v``.
+        reader = getattr(client, "get_json", None)
+        if callable(reader):
+            try:
+                current = reader(key)
+            except Exception:
+                return False
+            if isinstance(current, dict):
+                try:
+                    if int(current.get("v", -1)) > expected:
+                        return False
+                except (TypeError, ValueError):
+                    return False
+        return bool(client.set_json(key, payload, ttl=ttl))
 
     def _delete_shared_session(self, session_id: str) -> bool:
         """Drop a session's cross-worker record (no lock held).
@@ -857,6 +973,17 @@ class SessionManager:
             # the resumed connection (which would silently blackhole events).
             raw_intents = payload.get("intents", 0)
             intents = int(raw_intents) if validate_intents(raw_intents) else 0
+            # Readers honor the version: carry it into the hydrated session so
+            # its next write compares against exactly what it read, and refuse
+            # a value older than one this worker already holds for the id.
+            raw_version = payload.get("v", -1)
+            if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+                return None
+            local = self._sessions.get(session_id)
+            if local is not None and raw_version < getattr(
+                local, "shared_version", -1
+            ):
+                return None
             # A persisted creation time is untrusted. Reject sessions with no
             # valid creation timestamp or ones past the absolute lifetime,
             # even when ``last_activity_epoch`` is still fresh (it is refreshed
@@ -882,6 +1009,7 @@ class SessionManager:
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
                 replay_events=payload.get("replay_events") or [],
+                shared_version=raw_version,
             )
             # Hydration must not refresh activity: merely probing a session
             # must not extend its resume TTL. Activity is refreshed only after
