@@ -323,6 +323,24 @@ def _query_reads_passkey_credential_state(query: str) -> bool:
     """True when a SELECT reads passkey credential / revocation state."""
     return bool(_PASSKEY_CREDENTIAL_STATE_TABLE_RE.search(query))
 
+# 2FA challenge rows are single-use bearer challenges: ``complete_2fa`` reads
+# ``auth_2fa_challenges`` and treats ``used = 0`` as the verdict that the
+# challenge is still redeemable for a fresh, fully authenticated session. The
+# per-instance query-result cache has no cross-worker invalidation, so a peer
+# worker consuming the same challenge (``UPDATE ... SET used = 1``) or
+# invalidating it cannot clear this instance's cached ``used = 0`` row. A spent
+# challenge would stay redeemable here until the short TTL expired. Reads that
+# touch the table are classified as auth state and bypass both the lookup and
+# the fill, like gateway-ticket single-use state. Word-boundary matching fails
+# closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the replay window.
+_TWOFA_CHALLENGE_STATE_TABLE_RE = re.compile(r"\bauth_2fa_challenges\b", re.IGNORECASE)
+
+
+def _query_reads_2fa_challenge_state(query: str) -> bool:
+    """True when a SELECT reads 2FA-challenge single-use credential state."""
+    return bool(_TWOFA_CHALLENGE_STATE_TABLE_RE.search(query))
+
 
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
@@ -905,6 +923,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_2fa_challenge_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -982,6 +1001,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_2fa_challenge_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
