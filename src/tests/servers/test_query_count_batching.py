@@ -159,10 +159,12 @@ def test_server_list_counts_stay_correct_with_many_related_rows(
     assert row.member_count == 5
 
 
-def test_server_list_uses_correlated_counts_not_a_cross_join():
-    """``get_servers`` must not reintroduce the members x channels x roles join."""
+def test_server_list_uses_bulk_counts_not_a_cross_join():
+    """``get_servers`` hydrates counts in bulk, never per-row or cross-joined."""
     source = inspect.getsource(server_ops_module.ServerOpsMixin.get_servers)
     assert "COUNT(DISTINCT" not in source
     assert "GROUP BY" not in source
     assert "EXISTS" in source
-    assert "COUNT(*)" in source
+    assert "COUNT(*) FROM srv_channels" not in source
+    assert "COUNT(*) FROM srv_roles" not in source
+    assert "prime_server_list_counts" in source
