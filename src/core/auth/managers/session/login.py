@@ -16,6 +16,7 @@ from ...exceptions import (
 )
 from ...models import AccountType, AuditEventType, AuthResult, AuthStatus, User
 from ...permissions import permissions_from_json
+from ...rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
 from ..protocol import AuthManagerProtocol
 
 
@@ -47,8 +48,10 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     failure budgets, and to inflate ``COUNT(DISTINCT ip_index)`` past
     ``lockout_min_distinct_ips`` and lock an arbitrary account from one host.
     Canonicalising here makes every spelling share one budget. Unparseable
-    values are passed through so they remain attributable (and rate-limited)
-    rather than being silently dropped.
+    values are folded onto the shared ``UNKNOWN_IP_PRINCIPAL`` sentinel: raw
+    text is not an authoritative source address, and passing it through let a
+    caller behind a trusted proxy rotate junk spellings to mint a fresh
+    credential-stuffing / lockout bucket per attempt.
     """
     if not ip_address:
         return None
@@ -69,7 +72,12 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
             canonical = canonical.split("%", 1)[0]
         return canonical
     except ValueError:
-        return text
+        # A malformed source is not an authoritative principal. Returning the
+        # raw text let one caller rotate junk XFF spellings (or control chars)
+        # into fresh failure-budget blind indexes and inflate the distinct-IP
+        # count used for account lockout. Fold all such sources onto the one
+        # shared sentinel; parseable addresses remain distinct.
+        return UNKNOWN_IP_PRINCIPAL
 
 
 class LoginMixin(AuthManagerProtocol):
