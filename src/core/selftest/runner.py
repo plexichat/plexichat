@@ -39,6 +39,23 @@ from .services.report import ReportGenerator
 from .services.memory import RamMonitor
 from .config_guard import sanitize_selftest_config
 
+def _log_selftest_target(base_url: object) -> None:
+    """Log the self-test target URL without its userinfo/query/fragment.
+
+    ``--base-url`` / the remote-status base URL is operator-supplied and can
+    carry HTTP userinfo (``https://svc:PASSWORD@selftesthost``). The startup
+    ``Target:`` banner used to interpolate it verbatim, writing the password
+    to the log sink. Route it through the shared ``redact_url`` helper so
+    credentials, query and fragment never reach the log while the scheme,
+    host and path stay visible.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    logger.info(
+        f"Target: {redact_url(base_url if isinstance(base_url, str) else str(base_url or ''))}"
+    )
+
+
 # Deferred destructive routes whose action is approval-gated (see
 # ``APPROVAL_REQUIRED_ACTIONS``). Those gates bind the approval to the exact
 # target and to the acting admin, so the runner runs the real ceremony before
@@ -216,7 +233,7 @@ class SelfTestRunner:
         self.ram_monitor.start()
         logger.info("=" * 60)
         logger.info("ACCOUNT-PURGE RESIDUE CHECK (opt-in)")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
         try:
             self.cleanup.pre_test_cleanup()
@@ -274,7 +291,7 @@ class SelfTestRunner:
         self.ctx.start_time = time.time()
         logger.info("=" * 60)
         logger.info("STATUS CHECK (read-only, unauthenticated)")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
 
         for result in run_status_checks(self.ctx.base_url):
@@ -293,7 +310,7 @@ class SelfTestRunner:
         self.ram_monitor.start()
         logger.info("=" * 60)
         logger.info("STARTING API SELF-TEST SUITE")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
 
         # 1. Discover Routes (and fetch OpenAPI spec)
