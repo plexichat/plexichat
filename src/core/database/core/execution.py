@@ -246,6 +246,27 @@ def _query_reads_auth_session_state(query: str) -> bool:
     return bool(_AUTH_SESSION_STATE_TABLE_RE.search(query))
 
 
+# API access-token scopes carry the per-token authorization grants that gate
+# scope-restricted endpoints. ``list_api_access_token_scopes`` loads them
+# through ``Database.fetch_all``, whose result cache is private to one
+# Database instance and has no cross-worker invalidation. A sibling worker's
+# ``remove_api_access_token_scope`` (DELETE) cannot clear this instance's
+# cached scope list, so a revoked scope kept granting access here until the
+# short TTL expired -- the token's own ``revoked`` flag is re-checked on
+# warm verify hits, but the scope verdict was not. Reads touching the table
+# are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the revoked-scope window.
+_API_TOKEN_SCOPE_STATE_TABLE_RE = re.compile(
+    r"\bauth_api_access_token_scopes\b", re.IGNORECASE
+)
+
+
+def _query_reads_api_token_scope_state(query: str) -> bool:
+    """True when a SELECT reads API-token scope grant / revocation state."""
+    return bool(_API_TOKEN_SCOPE_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -816,13 +837,14 @@ class DatabaseExecutionMixin:
         # Webhook credential rows must never be served from (or fill) the
         # per-instance cache; a peer worker's rotation cannot invalidate it.
         # API token revocation state has the same cross-worker hazard.
-        # Session revocation state has it too.
+        # Session revocation and API-token scope state have it too.
         cacheable = not (
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_api_token_scope_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -896,6 +918,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_api_token_scope_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
