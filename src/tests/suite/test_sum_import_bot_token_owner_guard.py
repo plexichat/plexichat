@@ -27,7 +27,7 @@ import src.api.routes.suite.sum as sum_pkg
 from src.api.middleware.authentication import TokenInfo
 from src.api.routes.suite.sum import files as files_route
 from src.api.routes.suite.sum import xlsx as xlsx_route
-from src.api.schemas.sum import SumCsvImportRequest, SumXlsxImportRequest
+from starlette.requests import Request
 from src.core.auth.models import AccountType
 from src.core.suite.sum.manager import SumPermissionError
 
@@ -38,6 +38,33 @@ _BOT_ID = 500
 _WORKBOOK_ID = 1
 _SHEET_ID = 2
 _CSV_CONTENT = "col,row\nvalue,42\n"
+
+
+def _csv_request(content=_CSV_CONTENT, base_revision=0):
+    """A Starlette request carrying a complete, bounded CSV import body."""
+    import json
+
+    payload = json.dumps(
+        {"content": content, "base_revision": base_revision}
+    ).encode()
+    seen = []
+
+    async def receive():
+        if seen:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        seen.append(payload)
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/suite/sum/workbooks/1/sheets/2/csv",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+    )
 
 
 def _token(uid, *, bot=False):
@@ -110,7 +137,7 @@ def test_owner_user_token_can_import(manager):
         files_route.import_csv,
         workbook_id=str(_WORKBOOK_ID),
         sheet_id=str(_SHEET_ID),
-        body=SumCsvImportRequest(content=_CSV_CONTENT, base_revision=0),
+        request=_csv_request(),
         current_user=_token(_OWNER_ID),
     )
     assert result.cells == 4
@@ -123,7 +150,7 @@ def test_other_user_cannot_import_owner_workbook(manager):
             files_route.import_csv,
             workbook_id=str(_WORKBOOK_ID),
             sheet_id=str(_SHEET_ID),
-            body=SumCsvImportRequest(content=_CSV_CONTENT, base_revision=0),
+            request=_csv_request(),
             current_user=_token(_OWNER_ID + 1),
         )
     assert exc.value.status_code == 403
@@ -135,8 +162,12 @@ def test_other_user_cannot_import_owner_workbook(manager):
     [
         (
             files_route.import_csv,
-            SumCsvImportRequest(content=_CSV_CONTENT, base_revision=0),
-            {"workbook_id": str(_WORKBOOK_ID), "sheet_id": str(_SHEET_ID)},
+            None,  # body is streamed from the request; the gate fires first
+            {
+                "workbook_id": str(_WORKBOOK_ID),
+                "sheet_id": str(_SHEET_ID),
+                "request": None,  # unused: require_user_token rejects first
+            },
             "csv",
         ),
         (

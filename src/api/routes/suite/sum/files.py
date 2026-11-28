@@ -29,6 +29,12 @@ MAX_UPLOAD_ENCODED_LEN = MAX_BASE64_UPLOAD_CHARS
 MAX_UPLOAD_DECODED_BYTES = 50 * 1024 * 1024
 _SUM_BODY_JSON_OVERHEAD = 64 * 1024
 
+# CSV imports carry a plain-text cell blob up to 2 MB. Keep the ceiling as a
+# public module constant so the streaming-cap regression can lower it without
+# touching the schema, and leave the same JSON metadata headroom as uploads.
+MAX_CSV_IMPORT_CHARS = 2_000_000
+MAX_CSV_BODY_JSON_OVERHEAD = 64 * 1024
+
 
 @router.get(
     "/workbooks/{workbook_id}/file",
@@ -174,13 +180,14 @@ async def export_csv(
         400: {"model": ErrorResponse, "description": "Invalid request data"},
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
         403: {"model": ErrorResponse, "description": "PlexiSum is unavailable"},
+        413: {"model": ErrorResponse, "description": "Import is too large"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def import_csv(
+    request: Request,
     workbook_id: str,
     sheet_id: str,
-    body: SumCsvImportRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumCsvImportResponse:
     # See download_file: the manager authorizes this WRITE on
@@ -188,6 +195,21 @@ async def import_csv(
     # this gate a bot token could overwrite cells in its owner's private
     # workbook. PlexiSum is an owner-scoped, human-only feature.
     require_user_token(current_user)
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte ``content`` field was fully materialised before the 2 MB
+    # ceiling could be checked. Read incrementally and fail the instant the
+    # running byte count crosses the cap, then validate the bounded bytes.
+    raw_body = await read_body_capped(
+        request, MAX_CSV_IMPORT_CHARS + MAX_CSV_BODY_JSON_OVERHEAD
+    )
+    try:
+        body = SumCsvImportRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
     try:
         return SumCsvImportResponse.model_validate(
             _manager().import_csv(
