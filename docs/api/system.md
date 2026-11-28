@@ -325,7 +325,7 @@ The catalog covers `artifacts`, `artifacts_whiteboard`, `voice_transcription`, `
 | Status | Condition |
 |--------|-----------|
 | `401` | Missing or invalid token. |
-| `422` | `state` is not a declared enum value. |
+| `400` | `state` is not a declared enum value (request-validation failures are normalized to `400`, never `422`). |
 | `500` | Failed to compute capabilities; details are logged, not returned. |
 
 ## Admin system views and maintenance
