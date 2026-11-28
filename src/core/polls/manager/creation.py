@@ -136,6 +136,12 @@ class CreationMixin(PollManagerBase):
                 auto_commit=False,
             )
 
+            # One batched INSERT for every option instead of one execute() per
+            # option. All rows are written inside the same transaction, so a
+            # constraint failure on any one rolls the whole creation back
+            # (fail-closed). Encryption-at-rest is applied per option before
+            # the batch, so no plaintext is ever persisted when enabled.
+            option_rows = []
             for i, option_text in enumerate(validated_options):
                 option_id = self._generate_id()
                 # Encrypt option if enabled (same at-rest confidentiality
@@ -147,12 +153,15 @@ class CreationMixin(PollManagerBase):
 
                     option_encrypted = encrypt_data(option_text)
                     stored_option = ""
-                self._db.execute(
-                    """INSERT INTO poll_options (id, poll_id, text, text_encrypted, position)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (option_id, poll_id, stored_option, option_encrypted, i),
-                    auto_commit=False,
+                option_rows.append(
+                    (option_id, poll_id, stored_option, option_encrypted, i)
                 )
+            self._db.execute_many(
+                """INSERT INTO poll_options (id, poll_id, text, text_encrypted, position)
+                   VALUES (?, ?, ?, ?, ?)""",
+                option_rows,
+                auto_commit=False,
+            )
 
             self._db.commit()
         except Exception as exc:
