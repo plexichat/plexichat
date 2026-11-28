@@ -238,6 +238,12 @@ class InviteLinkRule(BaseRule):
             for code in potential_codes
             if code.lower() in known_invites or code in known_invites
         ]
+        # ``confirmed`` keeps first-occurrence order: it is returned verbatim
+        # when ``block_all`` is off and drives the reported invite codes. The
+        # block_all path below tests every candidate against it, so derive a
+        # companion set once instead of doing an O(n) list scan per candidate
+        # (quadratic on a long post, which automod checks on every message).
+        confirmed_set = set(confirmed)
 
         # Aggressive blocking is restricted to invite-SHAPED candidates (codes
         # inside an invite URL) plus confirmed codes. Generic pattern matches
@@ -247,7 +253,7 @@ class InviteLinkRule(BaseRule):
             detected = [
                 code
                 for code in potential_codes
-                if code in confirmed or code.lower() in shaped_lower
+                if code in confirmed_set or code.lower() in shaped_lower
             ]
         else:
             detected = confirmed
