@@ -60,7 +60,7 @@ def test_ws_ticket_state_read_is_classified():
     )
 
 
-def test_warm_used_zero_row_cannot_mask_sibling_consumption(db):
+def test_warm_used_zero_row_cannot_mask_sibling_consumption(db, test_user):
     db.execute(
         "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
@@ -70,8 +70,8 @@ def test_warm_used_zero_row_cannot_mask_sibling_consumption(db):
     db.execute(
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
-        "VALUES (?, 1, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID,),
+        "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
+        (_TICKET_ID, test_user.id),
     )
     _force_stale(
         db,
@@ -96,7 +96,7 @@ def test_warm_used_zero_row_cannot_mask_sibling_consumption(db):
     )
 
 
-def test_ws_ticket_read_does_not_populate_query_cache(db):
+def test_ws_ticket_read_does_not_populate_query_cache(db, test_user):
     db.execute(
         "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
@@ -106,8 +106,8 @@ def test_ws_ticket_read_does_not_populate_query_cache(db):
     db.execute(
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
-        "VALUES (?, 1, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID,),
+        "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
+        (_TICKET_ID, test_user.id),
     )
     with db._query_cache_lock:
         db._query_cache.clear()
