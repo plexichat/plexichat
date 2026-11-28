@@ -824,7 +824,11 @@ class LifecycleMixin(AuthManagerProtocol):
         # logout(). Replay from the bound context still revokes (leak detection
         # is intact); a wrong-context or unbound attempt fails closed and
         # changes nothing.
-        rotated_key = f"refresh:{parsed['id']}:{hash_token(parsed['secret'])}"
+        # The replay key and the secret check below both need the SHA-256 of
+        # the presented secret. Hash it once and reuse the digest so a normal
+        # refresh no longer pays for two identical computations.
+        presented_hash = hash_token(parsed["secret"])
+        rotated_key = f"refresh:{parsed['id']}:{presented_hash}"
         if refresh_replay_guard.contains(rotated_key):
             if not self._refresh_binding_ok(row, ip_address, user_agent):
                 return None
@@ -835,7 +839,9 @@ class LifecycleMixin(AuthManagerProtocol):
         if (
             not row
             or row["revoked"]
-            or not verify_token_hash(parsed["secret"], row["token_hash"])
+            or not verify_token_hash(
+                parsed["secret"], row["token_hash"], computed_hash=presented_hash
+            )
         ):
             return None
         if is_expired(row["expires_at"], self._get_timestamp()):

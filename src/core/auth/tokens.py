@@ -234,19 +234,28 @@ def safe_token_binding_key(ip_address: Optional[str], user_agent: Optional[str])
     return ":b:" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
-def verify_token_hash(token_secret: str, stored_hash: str) -> bool:
+def verify_token_hash(
+    token_secret: str, stored_hash: str, *, computed_hash: Optional[str] = None
+) -> bool:
     """Verify a token secret against its stored hash (fail closed).
 
     Both operands are validated before any hashing/comparison so a malformed
     credential or a corrupt stored hash is a clean denial rather than an
     ``AttributeError`` raised out of ``hash_token`` (which turned a bad auth
     value into a 500 and bypassed the constant-time comparator entirely).
+
+    A caller that already hashed ``token_secret`` for another purpose (e.g.
+    the refresh replay key) may pass that digest as ``computed_hash`` so the
+    identical payload is not SHA-256'd twice. The caller is responsible for
+    supplying the hash of exactly ``token_secret``; when omitted, behaviour is
+    unchanged and the hash is computed here.
     """
     if not isinstance(token_secret, str) or not isinstance(stored_hash, str):
         return False
     if not token_secret or len(token_secret) > MAX_TOKEN_LENGTH:
         return False
-    computed_hash = hash_token(token_secret)
+    if computed_hash is None:
+        computed_hash = hash_token(token_secret)
     return _constant_time_compare(computed_hash, stored_hash)
 
 
