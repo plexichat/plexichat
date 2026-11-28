@@ -11,6 +11,49 @@ from ..models import AuditEventType, Device
 from .protocol import AuthManagerProtocol
 
 
+# A single device revocation must never put an unbounded list of session ids
+# on the cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# larger revocations into several bounded events.
+_MAX_DEVICE_REVOCATION_SESSIONS = 256
+
+
+def _emit_device_revocation(user_id: int, session_ids: List[int]) -> None:
+    """Publish a bounded session-revocation event for sibling workers.
+
+    ``revoke_device`` / ``untrust_device`` revoke the rows and close the local
+    worker's sockets, but a dispatcher only knows sockets in its own process.
+    Without this publication an already-open socket on a sibling worker stays
+    authenticated until its own per-socket re-check/expiry. The
+    ``session_revoked`` action is a recognised server-side revocation on every
+    worker (see ``_cross_worker_revocation_target``), so receivers close
+    exactly these sessions' sockets instead of merely pushing a client hint.
+
+    Non-raising: by the time this runs the revocation has committed. Ids are
+    chunked to ``_MAX_DEVICE_REVOCATION_SESSIONS`` so no envelope is unbounded.
+    """
+    if not session_ids:
+        return
+    try:
+        from src.core.events.gateway_emit import emit_security_alert
+
+        ids = [int(sid) for sid in session_ids]
+        for start in range(0, len(ids), _MAX_DEVICE_REVOCATION_SESSIONS):
+            emit_security_alert(
+                user_id,
+                "session_revoked",
+                detail={
+                    "revoke": True,
+                    "session_ids": ids[
+                        start : start + _MAX_DEVICE_REVOCATION_SESSIONS
+                    ],
+                },
+            )
+    except Exception as exc:
+        # The DB revocation already committed; an alert failure is advisory.
+        logger.debug(f"device revocation alert not emitted: {exc}")
+
+
 # ``is_trusted_device`` sits on the login hot path (TOTP enabled + a device
 # fingerprint). Its schema guard used to introspect ``auth_devices`` (PRAGMA
 # table_info / information_schema) on *every* probe, even though the trust
@@ -161,6 +204,7 @@ class DeviceMixin(AuthManagerProtocol):
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
             )
+        _emit_device_revocation(user_id, [int(row["id"]) for row in owned])
         return True
 
     # ------------------------------------------------------------------
@@ -256,4 +300,5 @@ class DeviceMixin(AuthManagerProtocol):
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
             )
+        _emit_device_revocation(user_id, [int(row["id"]) for row in owned])
         return True
