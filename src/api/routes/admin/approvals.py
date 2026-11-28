@@ -814,6 +814,27 @@ async def cancel_approval(request: Request, approval_id: SnowflakeIDParam):
                 },
             )
 
+    # SECURITY: the check above samples the authority predicate (requester
+    # ownership OR super-admin scope) from a read snapshot. The super-admin
+    # decision is derived from the actor's assigned roles, so a concurrent
+    # demotion in the gate->write window used to let a former super admin
+    # cancel somebody else's approval using the stale grant. The conditional
+    # UPDATE below re-asserts that exact predicate in its WHERE: the ownership
+    # half is recomputed from the row being written and the super-admin half
+    # from the authoritative role tables *as the write executes*. A lost race
+    # matches zero rows, so the existing rowcount guard denies with 409 before
+    # any cache invalidation, audit row or alert side effect. Fixed SQL text;
+    # the actor id is a bound parameter.
+    authority_guard_sql = (
+        " AND (CAST(? AS BIGINT) = requested_by "
+        "OR EXISTS (SELECT 1 FROM admin_roles car "
+        "JOIN admin_role_assignments caa ON caa.role_id = car.id "
+        "WHERE caa.admin_id = CAST(? AS BIGINT) "
+        "AND (car.permissions LIKE '%\"*\":true%' "
+        "OR car.permissions LIKE '%\"*\": true%')))"
+    )
+    authority_guard_params = (admin_id, admin_id)
+
     now = int(time.time() * 1000)
 
     # SECURITY: the SELECT above is only an advisory check. Without a guard on
@@ -823,12 +844,11 @@ async def cancel_approval(request: Request, approval_id: SnowflakeIDParam):
     # compare-and-swap on the exact status we observed so a stale cancel can
     # never overwrite a newer state.
     cursor = db.execute(
-        """
-        UPDATE admin_approvals
-        SET status = 'cancelled', updated_at = ?
-        WHERE id = ? AND status = 'pending'
-    """,
-        (now, approval_id),
+        "UPDATE admin_approvals "
+        "SET status = 'cancelled', updated_at = ? "
+        "WHERE id = ? AND status = 'pending'"
+        + authority_guard_sql,
+        (now, approval_id, *authority_guard_params),
     )
     if getattr(cursor, "rowcount", 0) <= 0:
         raise HTTPException(
