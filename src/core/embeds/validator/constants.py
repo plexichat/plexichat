@@ -67,7 +67,15 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     re.compile(r"\bvbscript\s*:", re.IGNORECASE),
     re.compile(r"\bdata\s*:", re.IGNORECASE),
     # Event handlers inside an HTML-style tag (whitespace-tolerant).
-    re.compile(r"<\s*[^>]*\s*on\w+\s*=", re.IGNORECASE),
+    # ReDoS: the old shape matched whitespace with two adjacent quantifiers
+    # (`\s*` and `[^>]*`), so a tag-shaped attacker value such as `<` plus a
+    # long whitespace run made re.search explore every split of that run.
+    # A 3 KB embed/profile value burned >200 s of CPU in a single search.
+    # `[^>]*` already covers whitespace, so the redundant `\s*` are removed;
+    # the handler-name run is bounded to 64 chars (longer than any real DOM
+    # event handler) so the scan stays linear in the input length.
+    re.compile(r"<[^>]*on\w{1,64}\s*=", re.IGNORECASE),
+
     # Defence-in-depth: active-content sinks the client HTML renderer may
     # honour that legitimate embed prose never needs as markup. ``<svg>`` can
     # carry script via ``onload``/``<animate>``; ``srcdoc``/``formaction``
