@@ -724,23 +724,31 @@ async def acknowledge_messages_bulk(
             logger.error(f"Bulk ACK: batched mark_read failed: {e}", exc_info=True)
             raise
 
+        # BEFORE: one notifications.mark_channel_read per acknowledged
+        # channel (its own SELECT, UPDATE, counter write and event). AFTER:
+        # one owner-scoped batched pass for every affected channel; the
+        # per-channel MESSAGE_ACK fan-out below is unchanged. Fall back to the
+        # legacy per-channel helper if a deployment's notification module
+        # does not expose the bulk entry point.
+        notif_channels = [cid for cid in parsed_ids if marked_by_channel.get(cid)]
+        notif_mod = api.get_notifications()
+        if notif_channels and notif_mod:
+            try:
+                bulk_notif_read = getattr(notif_mod, "mark_channels_read_bulk", None)
+                if callable(bulk_notif_read):
+                    bulk_notif_read(current_user.user_id, notif_channels)
+                else:
+                    for cid in notif_channels:
+                        notif_mod.mark_channel_read(current_user.user_id, cid)
+            except Exception as ne:
+                logger.debug(f"Bulk ACK: failed to mark notifications read: {ne}")
+
         for cid, mid in parsed_ids.items():
             if not marked_by_channel.get(cid):
                 continue
             try:
-                # Mirror the single-channel ack: clear the channel's
-                # notifications and broadcast MESSAGE_ACK so other
-                # participants see live read checkmarks (B4).
-                notif_mod = api.get_notifications()
-                if notif_mod:
-                    try:
-                        notif_mod.mark_channel_read(current_user.user_id, cid)
-                    except Exception as ne:
-                        logger.debug(
-                            f"Bulk ACK: failed to mark notifications read for "
-                            f"channel {cid}: {ne}"
-                        )
-
+                # Mirror the single-channel ack: broadcast MESSAGE_ACK so
+                # other participants see live read checkmarks (B4).
                 asyncio.create_task(
                     _dispatch_message_ack_broadcast(
                         channel_id=cid,

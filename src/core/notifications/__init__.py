@@ -75,6 +75,7 @@ __all__ = [
     "mark_notification_read",
     "mark_all_read",
     "mark_channel_read",
+    "mark_channels_read_bulk",
     "mark_server_read",
     "mark_thread_read",
     "delete_notification",
@@ -216,6 +217,11 @@ def mark_all_read(user_id: int) -> int:
 def mark_channel_read(user_id: int, channel_id: int) -> int:
     """Mark all notifications in a channel as read."""
     return _get_manager().mark_channel_read(user_id, channel_id)
+
+
+def mark_channels_read_bulk(user_id: int, channel_ids: List[int]) -> Dict[int, int]:
+    """Mark notifications read in many channels with bounded DB work."""
+    return _get_manager().mark_channels_read_bulk(user_id, channel_ids)
 
 
 def mark_server_read(user_id: int, server_id: int) -> int:

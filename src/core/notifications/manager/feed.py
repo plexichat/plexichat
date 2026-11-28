@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Optional, List, Dict
 
 from src.core.base import SnowflakeID
 from src.core.events.types import EventType
@@ -8,6 +8,10 @@ from .helpers import row_to_notification
 
 
 from .protocol import NotificationProtocol
+
+
+# Bounded chunk for the bulk channel read path; keeps the IN list portable.
+_CHANNEL_READ_BULK_CHUNK = 200
 
 
 class FeedMixin(NotificationProtocol):
@@ -226,6 +230,77 @@ class FeedMixin(NotificationProtocol):
         )
 
         return count
+
+    def mark_channels_read_bulk(
+        self, user_id: SnowflakeID, channel_ids: List[SnowflakeID]
+    ) -> Dict[SnowflakeID, int]:
+        """Mark notifications read across many channels in bounded round trips.
+
+        The bulk-ACK route used to call ``mark_channel_read`` once per
+        acknowledged channel. Each call ran its own grouped SELECT, ``read = 1``
+        UPDATE, counter decrement and NOTIFICATION_UPDATE dispatch, so one ACK
+        over N channels paid N times for the same work. Resolve every channel
+        with one owner-scoped grouped read, one UPDATE and one batched counter
+        write per bounded chunk; the access scope, clamping, return semantics
+        and one-event-per-affected-channel behaviour are unchanged.
+        """
+        if not channel_ids:
+            return {}
+        channels: List[int] = []
+        seen = set()
+        for raw in channel_ids:
+            try:
+                cid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            channels.append(cid)
+        if not channels:
+            return {}
+
+        grouped: Dict[int, Dict[SnowflakeID, int]] = {}
+        for start in range(0, len(channels), _CHANNEL_READ_BULK_CHUNK):
+            chunk = channels[start : start + _CHANNEL_READ_BULK_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                "SELECT channel_id, conversation_id, COUNT(*) as total "
+                "FROM notif_notifications "
+                f"WHERE user_id = ? AND channel_id IN ({placeholders}) AND read = 0 "
+                "GROUP BY channel_id, conversation_id",
+                (user_id, *chunk),
+            )
+            for row in rows:
+                per_conv = grouped.setdefault(int(row["channel_id"]), {})
+                per_conv[row["conversation_id"]] = int(row["total"])
+
+        for start in range(0, len(channels), _CHANNEL_READ_BULK_CHUNK):
+            chunk = channels[start : start + _CHANNEL_READ_BULK_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            self._db.execute(
+                "UPDATE notif_notifications SET read = 1 "
+                f"WHERE user_id = ? AND channel_id IN ({placeholders}) AND read = 0",
+                (user_id, *chunk),
+            )
+
+        decrements: Dict[SnowflakeID, tuple] = {}
+        counts: Dict[SnowflakeID, int] = {cid: 0 for cid in channels}
+        for cid, per_conv in grouped.items():
+            counts[cid] = sum(per_conv.values())
+            for conv, total in per_conv.items():
+                decrements[conv] = (total, total)
+        if decrements:
+            self._decrement_unread_conversation_counts(user_id, decrements)
+
+        for cid in channels:
+            if counts.get(cid):
+                self._dispatch_notification_event(
+                    user_id,
+                    EventType.NOTIFICATION_UPDATE,
+                    {"channel_id": str(cid), "all_read": True},
+                )
+        return counts
 
     def mark_server_read(self, user_id: SnowflakeID, server_id: SnowflakeID) -> int:
         # One grouped read feeds both the return value and the decrements (see
