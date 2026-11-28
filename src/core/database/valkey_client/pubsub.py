@@ -19,6 +19,14 @@ from .base import ValkeyClientBase, ValkeyOperationError
 _RESUBSCRIBE_BASE_DELAY_S = 0.005
 _RESUBSCRIBE_MAX_DELAY_S = 0.05
 
+# A published message is fanned out to EVERY subscriber on the channel and
+# decoded by each worker. A caller/peer-controlled payload (event data,
+# presence blob, artifact metadata) with no ceiling lets one publisher
+# saturate the shared bus and force the whole fleet to allocate/decode it.
+# Fail closed before issuing PUBLISH; normal-sized messages are unchanged.
+# Mirrors the shared-tier write ceiling in ``bounded_json.MAX_SHARED_JSON_BYTES``.
+MAX_PUBLISH_MESSAGE_BYTES = 1024 * 1024
+
 
 def _resubscribe_delay(attempt: int, rng: Any = None) -> float:
     """Full-jitter backoff seconds after attempt ``attempt`` (zero-based) failed.
@@ -34,6 +42,23 @@ def _resubscribe_delay(attempt: int, rng: Any = None) -> float:
         _RESUBSCRIBE_BASE_DELAY_S * (2 ** min(attempt, 32)),
     )
     return float(generator.uniform(0.0, ceiling))
+
+
+def _publish_message_exceeds_ceiling(message: Any) -> bool:
+    """Whether a pub/sub payload breaches the fan-out byte ceiling.
+
+    UTF-8 text is never shorter than its character count, so a string longer
+    than the ceiling is refused without allocating an equally large bytes
+    object. Bytes payloads are measured directly; anything else is refused
+    (GLIDE only publishes text).
+    """
+    if isinstance(message, str):
+        if len(message) > MAX_PUBLISH_MESSAGE_BYTES:
+            return True
+        return len(message.encode("utf-8")) > MAX_PUBLISH_MESSAGE_BYTES
+    if isinstance(message, (bytes, bytearray)):
+        return len(message) > MAX_PUBLISH_MESSAGE_BYTES
+    return True
 
 
 class PubSubMixin(ValkeyClientBase):
@@ -232,6 +257,16 @@ class PubSubMixin(ValkeyClientBase):
     # --- publish ---------------------------------------------------------
 
     def publish(self, channel: str, message: str) -> int:
+        if _publish_message_exceeds_ceiling(message):
+            logger.warning(
+                "Refused oversized pub/sub publish on %s (ceiling %d bytes)",
+                channel,
+                MAX_PUBLISH_MESSAGE_BYTES,
+            )
+            raise ValkeyOperationError(
+                f"PUBLISH refused on {channel}: message exceeds "
+                f"{MAX_PUBLISH_MESSAGE_BYTES} bytes"
+            )
         self._ensure_connected()
         client = self._client
         assert client is not None
@@ -247,6 +282,16 @@ class PubSubMixin(ValkeyClientBase):
             raise ValkeyOperationError(f"PUBLISH failed: {e}")
 
     async def apublish(self, channel: str, message: str) -> int:
+        if _publish_message_exceeds_ceiling(message):
+            logger.warning(
+                "Refused oversized pub/sub publish (async) on %s (ceiling %d bytes)",
+                channel,
+                MAX_PUBLISH_MESSAGE_BYTES,
+            )
+            raise ValkeyOperationError(
+                f"PUBLISH refused on {channel}: message exceeds "
+                f"{MAX_PUBLISH_MESSAGE_BYTES} bytes"
+            )
         aclient = self._ensure_aconnected()
         full_channel = self._prefixed_key(self._sanitize_key(channel))
 

@@ -9,7 +9,11 @@ of those subscriptions after a reconnect.
 
 import pytest
 
-from src.core.database.valkey_client.pubsub import PubSubMixin
+from src.core.database.valkey_client.base import ValkeyOperationError
+from src.core.database.valkey_client.pubsub import (
+    MAX_PUBLISH_MESSAGE_BYTES,
+    PubSubMixin,
+)
 
 
 class _FakeSyncClient:
@@ -221,3 +225,53 @@ async def test_async_subscribe_bounded_and_resubscribe():
     pubsub._aclient = replacement
     assert await pubsub.aresubscribe() == 2
     assert replacement.subscriptions == {_prefix("a"), _prefix("b")}
+
+
+# --- bounded publish fan-out --------------------------------------------
+
+
+def test_publish_refuses_oversized_message():
+    client = _FakeSyncClient()
+    pubsub = _Harness(sync_client=client)
+
+    with pytest.raises(ValkeyOperationError):
+        pubsub.publish("events", "x" * (MAX_PUBLISH_MESSAGE_BYTES + 1))
+
+    assert client.published == []
+
+
+def test_publish_accepts_normal_message():
+    client = _FakeSyncClient()
+    pubsub = _Harness(sync_client=client)
+
+    assert pubsub.publish("events", "normal payload") == 0
+    assert client.published == [(_prefix("events"), "normal payload")]
+
+
+def test_publish_accepts_message_at_ceiling():
+    client = _FakeSyncClient()
+    pubsub = _Harness(sync_client=client)
+    payload = "x" * MAX_PUBLISH_MESSAGE_BYTES
+
+    assert pubsub.publish("events", payload) == 0
+    assert client.published == [(_prefix("events"), payload)]
+
+
+@pytest.mark.asyncio
+async def test_apublish_refuses_oversized_message():
+    client = _FakeAsyncClient()
+    pubsub = _Harness(async_client=client)
+
+    with pytest.raises(ValkeyOperationError):
+        await pubsub.apublish("events", "x" * (MAX_PUBLISH_MESSAGE_BYTES + 1))
+
+    assert client.published == []
+
+
+@pytest.mark.asyncio
+async def test_apublish_accepts_normal_message():
+    client = _FakeAsyncClient()
+    pubsub = _Harness(async_client=client)
+
+    assert await pubsub.apublish("events", "normal payload") == 0
+    assert client.published == [(_prefix("events"), "normal payload")]
