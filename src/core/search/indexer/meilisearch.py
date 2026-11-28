@@ -23,6 +23,7 @@ from ..models import (
 )
 from ..exceptions import SearchIndexError, SearchBackendError
 from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
 from src.utils.outbound import pinned_urlopen
 
 
@@ -61,10 +62,15 @@ class MeilisearchIndexer(BaseIndexer):
             except Exception as _meili_host_exc:
                 import utils.logger as _meili_logger
 
+                # SEC-93: the operator-supplied host is a full URL and can
+                # carry ``user:password@`` userinfo. The shared log filter's
+                # keyword/email passes do not redact a password in front of a
+                # single-label host (e.g. ``localhost``), so route it through
+                # redact_url first: userinfo/query/fragment never reach disk.
                 _meili_logger.critical(
                     "Meilisearch host %r failed SSRF validation; "
                     "aborting indexer construction: %s",
-                    host,
+                    redact_url(host),
                     _meili_host_exc,
                 )
                 raise SearchBackendError(
@@ -108,8 +114,10 @@ class MeilisearchIndexer(BaseIndexer):
     def _validate_http_url(url: str) -> str:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            # Same class of leak on the exception path: this message is
+            # logged by several callers, so redact before embedding the URL.
             raise SearchBackendError(
-                f"Invalid Meilisearch URL: {url}",
+                f"Invalid Meilisearch URL: {redact_url(url)}",
                 backend="meilisearch",
             )
         return url
