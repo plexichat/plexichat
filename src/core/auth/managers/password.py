@@ -75,8 +75,15 @@ class PasswordMixin(AuthManagerProtocol):
         pwd_val = validate_pwd(new)
         if not pwd_val.valid:
             raise WeakPasswordError(f"Weak: {pwd_val.issues}", pwd_val.issues)
+        # A password rotation is a credential transition: the 2FA
+        # backup/recovery codes minted under the old credential are
+        # standalone second factors, so a code copied alongside the old
+        # password would keep working after the victim recovered the
+        # account. Retire the stored digests in the same write as the new
+        # hash. 2FA stays enabled; fresh codes can be minted with the new
+        # password.
         self._db.execute(
-            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+            "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL WHERE id = ?",
             (self.crypto.hash_password(new), user_id),
         )
         self._db.execute(
@@ -255,8 +262,12 @@ class PasswordMixin(AuthManagerProtocol):
             "AND used = 0 AND id != ?",
             (rec["user_id"], rec["id"]),
         )
+        # Same credential-transition rule as an intentional change: the
+        # reset invalidates any 2FA backup/recovery codes issued under the
+        # old password, which are independent second factors and would
+        # otherwise survive the recovery.
         self._db.execute(
-            "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+            "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL WHERE id = ?",
             (self.crypto.hash_password(new_password), rec["user_id"]),
         )
         # Revoke all existing sessions so a compromised/reset credential cannot persist.
