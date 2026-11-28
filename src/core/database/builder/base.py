@@ -4,6 +4,7 @@ Base query classes for the type-safe SQL query builder.
 Provides the foundational Query ABC and TableQuery intermediate class.
 """
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, TypeVar
@@ -194,16 +195,24 @@ class Query(ABC, QueryBuilderProtocol):
 
         sql, params = self.build()
 
-        # Sanitize params for logging. This base executor serves UPDATE and
-        # DELETE, whose params are a bare list of bound values with no column
-        # names attached, so the shared sanitizer's sensitive-key rules cannot
-        # fire and credentials in a bound value reached the debug log. Apply
-        # the canonical recursive redactor to the values too (the INSERT path
-        # logs a column-keyed dict and is already covered by sanitize_data()).
-        sanitized_params = redact_secrets(
-            [sanitize_data(p.value if isinstance(p, Parameter) else p) for p in params]
-        )
-        logger.debug(f"Executing query: {sql} with params: {sanitized_params}")
+        # Sanitize params for logging only when a DEBUG record will actually be
+        # emitted. This base executor serves UPDATE and DELETE, whose params
+        # are a bare list of bound values with no column names attached, so the
+        # shared sanitizer's sensitive-key rules cannot fire and credentials in
+        # a bound value reached the debug log. Apply the canonical recursive
+        # redactor to the values too (the INSERT path logs a column-keyed dict
+        # and is already covered by sanitize_data()). Building that redacted
+        # copy on every query was pure overhead while DEBUG was off: guard it
+        # with isEnabledFor and pass the values as lazy %-style logger args so
+        # the rendered message stays byte-for-byte identical.
+        if logging.getLogger("AppLogger").isEnabledFor(logging.DEBUG):
+            sanitized_params = redact_secrets(
+                [
+                    sanitize_data(p.value if isinstance(p, Parameter) else p)
+                    for p in params
+                ]
+            )
+            logger.debug("Executing query: %s with params: %s", sql, sanitized_params)
 
         try:
             if self.db_type == "sqlite":
