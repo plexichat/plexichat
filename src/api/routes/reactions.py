@@ -86,8 +86,8 @@ _REACTION_READ_STALE_TTL = 3
 _REACTION_READ_PREFIX = "reaction_read_api"
 
 
-def _invalidate_reaction_read_cache() -> None:
-    """Drop every cached body that can embed a reaction after a mutation.
+def _invalidate_reaction_read_cache() -> bool:
+    """Drop cached reaction bodies only after the shared copies are deleted.
 
     The single-message reaction body lives in the ``reaction_read_api``
     namespace, but reaction pills (emoji, count and the per-viewer ``me`` flag)
@@ -95,11 +95,36 @@ def _invalidate_reaction_read_cache() -> None:
     memoized in the shared ``messages_api`` body cache and in the in-process
     render LRU. Invalidating only the reaction namespace left a window where a
     page cached before an add/remove kept serving a pill for a reaction that no
-    longer existed -- and a ``me`` flag for the wrong state. Drop all of them
-    so the next read is authoritative (fail closed).
+    longer existed -- and a ``me`` flag for the wrong state.
+
+    The authoritative shared deletes run FIRST (each ``invalidate_pattern``
+    bumps the generation / clears in-flight refreshes before its broker delete).
+    A cached read rehydrates a local render miss from the still-live shared
+    ``messages_api`` body, so clearing the in-process render LRU unconditionally
+    -- even when a broker delete failed -- let the very next message-list read
+    resurrect a stale reaction pill the caller had invalidated. Local eviction
+    is now conditional on both shared deletes succeeding (fail closed); with no
+    shared tier to reconcile it stays unconditional. Returns ``True`` only when
+    the local tier was evicted.
     """
-    invalidate_pattern(f"{_REACTION_READ_PREFIX}:*")
-    invalidate_pattern("*messages_api:*")
+    from src.core.database import valkey_available
+
+    had_broker = valkey_available()
+    try:
+        removed_reactions = invalidate_pattern(f"{_REACTION_READ_PREFIX}:*")
+        removed_pages = invalidate_pattern("*messages_api:*")
+    except Exception as e:
+        logger.debug(f"reaction mutation shared invalidation failed: {e}")
+        # Shared copies are still live: keep the local render L1 so no read can
+        # rehydrate a stale pill from the broker (fail closed).
+        return False
+    if had_broker and (removed_reactions == 0 or removed_pages == 0):
+        # At least one authoritative delete did not complete. Retain local
+        # ownership so a retry can reconcile both tiers (fail closed).
+        logger.debug(
+            "Kept local reaction render cache: shared invalidation did not complete"
+        )
+        return False
     try:
         from src.api.routes.messages.render_cache import get_render_cache
 
@@ -109,6 +134,7 @@ def _invalidate_reaction_read_cache() -> None:
         # body cache above is authoritative. Never let a render-cache failure
         # turn a successful reaction mutation into a 500.
         logger.debug(f"reaction mutation render-cache clear failed: {e}")
+    return True
 
 
 @cached(
