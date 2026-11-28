@@ -252,6 +252,11 @@ class ValkeyStorage(RateLimitStorage):
     # matches MemoryStorage's default cleanup cadence and keeps the hot path
     # free of scans in the common case.
     _CAP_CHECK_INTERVAL = 60.0
+    # Bound the work done by one prune pass. Without these a cap prune on a
+    # large multi-node namespace issued one TTL round trip per key and a
+    # single DEL whose argument list grew with the whole shared keyspace.
+    _CAP_PRUNE_INSPECT_LIMIT = 1024
+    _CAP_PRUNE_DELETE_CHUNK = 128
     # Every distributed-lock acquisition in this module is explicitly bounded.
     # The token-bucket paths already use 5.0. The four public mutators used to
     # call ``acquire_lock`` with no timeout at all, inheriting the client's
@@ -291,18 +296,27 @@ class ValkeyStorage(RateLimitStorage):
             keys = client.keys(f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
                 return
+            # Inspect a bounded prefix of the cross-worker namespace per pass.
+            # A TTL round trip for every key made one pass O(all keys); SCAN
+            # order is not stable across calls, so every key is eventually
+            # inspected by a later pass.
+            inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
             scored = []
-            for key in keys:
+            for key in inspected:
                 try:
                     scored.append((int(client.ttl(key)), key))
                 except Exception:
                     scored.append((-1, key))
             # Unknown TTL (-1/-2) sorts last: prefer keys we know expire soon.
             scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
-            excess = len(keys) - self.MAX_BUCKET_KEYS
+            excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
             victims = [key for _, key in scored[:excess]]
-            if victims:
-                client.delete(*victims)
+            # Chunk the eviction: a single DEL carrying every victim grows with
+            # the deployment and can blow the broker's argument-size limit.
+            for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
+                client.delete(
+                    *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
+                )
         except Exception as prune_error:
             import utils.logger as logger
 
@@ -318,17 +332,21 @@ class ValkeyStorage(RateLimitStorage):
             keys = await client.akeys(f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
                 return
+            # Async counterpart: bounded inspection prefix plus bounded DELs.
+            inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
             scored = []
-            for key in keys:
+            for key in inspected:
                 try:
                     scored.append((int(await client.attl(key)), key))
                 except Exception:
                     scored.append((-1, key))
             scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
-            excess = len(keys) - self.MAX_BUCKET_KEYS
+            excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
             victims = [key for _, key in scored[:excess]]
-            if victims:
-                await client.adelete(*victims)
+            for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
+                await client.adelete(
+                    *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
+                )
         except Exception as prune_error:
             import utils.logger as logger
 
