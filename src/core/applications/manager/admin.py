@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
 
+from src.core.telemetry.scrubbing import redact_secrets
+
 from .protocol import ApplicationManagerProtocol
 
 
@@ -402,8 +404,12 @@ class AdminMixin(ApplicationManagerProtocol):
             report_rows = self._db.fetch_all(
                 "SELECT category, COUNT(*) as count FROM message_reports GROUP BY category ORDER BY count DESC LIMIT 10"
             )
+            # SEC-220: these stored report labels reach every admin holding
+            # ``metrics.read``; the sibling moderator reads redact the same
+            # ``message_reports.category`` column, so scrub it here too.
             feature_stats["report_categories"] = [
-                {"category": r["category"], "count": r["count"]} for r in report_rows
+                {"category": redact_secrets(r["category"]), "count": r["count"]}
+                for r in report_rows
             ]
         else:
             feature_stats["report_categories"] = []

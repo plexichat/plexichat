@@ -141,8 +141,18 @@ def _build_dashboard_response() -> AdminDashboardResponse:
             # control characters from a stored category value.
             categories = feature_stats.get("report_categories")
             if isinstance(categories, list):
+                # SEC-220: ``category`` is free text on the same stored report
+                # rows the moderator report reads redact with ``redact_secrets``.
+                # ``_safe_label`` alone strips control characters but leaves a
+                # pasted credential intact in this chart label, so run the same
+                # read-time scrub before normalising it.
                 feature_stats["report_categories"] = [
-                    {**item, "category": _safe_label(item.get("category"))}
+                    {
+                        **item,
+                        "category": _safe_label(
+                            redact_secrets(item.get("category"))
+                        ),
+                    }
                     for item in categories
                     if isinstance(item, dict)
                 ]
