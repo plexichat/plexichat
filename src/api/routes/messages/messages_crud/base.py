@@ -670,7 +670,12 @@ class MessagesCRUDBase:
         return [code for code in candidates if code in known]
 
     def _enforce_channel_slowmode(
-        self, channel_id: int, user_id: int, servers_mod: Any, fail_closed: bool = False
+        self,
+        channel_id: int,
+        user_id: int,
+        servers_mod: Any,
+        fail_closed: bool = False,
+        channel: Any = None,
     ) -> None:
         """Reject sends that violate the channel's slowmode interval.
 
@@ -685,6 +690,12 @@ class MessagesCRUDBase:
         conversation-id alias). Those paths have no second slowmode check to
         fall back to, so an unavailable/broken gate must deny the send instead
         of silently dropping the limit.
+
+        ``channel`` is the channel the send path already resolved. Passing
+        it lets the gate skip its own ``get_channel`` round-trip (an
+        uncached membership probe plus a view-permission check) on every
+        send. The sub-manager ignores a stale/mismatched object and
+        re-resolves authoritatively, so authz and the interval hold.
         """
         checker = getattr(servers_mod, "check_channel_slowmode", None)
         if not servers_mod or checker is None:
@@ -702,7 +713,10 @@ class MessagesCRUDBase:
             return
 
         try:
-            retry_after = checker(user_id, channel_id)
+            if channel is not None:
+                retry_after = checker(user_id, channel_id, channel=channel)
+            else:
+                retry_after = checker(user_id, channel_id)
         except Exception as e:
             outcome = "failing closed" if fail_closed else "failing open"
             logger.warning(
