@@ -116,10 +116,26 @@ class PasswordMixin(AuthManagerProtocol):
         # current pepper/params now that the plaintext is proven correct.
         try:
             if self.crypto.needs_rehash(stored):
-                self._db.execute(
-                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                    (self.crypto.hash_password(password), user_id),
+                # SECURITY: CAS the transparent upgrade against the exact hash
+                # proven correct above. That check reads a snapshot of
+                # ``password_hash``; a sibling worker rotating the credential
+                # between the read and this write used to be overwritten with a
+                # hash of the OLD password, silently defeating the rotation (an
+                # attacker holding the old password could revert a victim's
+                # password change by racing a step-up verification). Re-stating
+                # the verified hash in the WHERE makes the write atomic with the
+                # decision: no matched row, or a driver that cannot report an
+                # affirmative integer row count, denies the upgrade so no
+                # credential is clobbered. ``bool`` is excluded explicitly.
+                cursor = self._db.execute(
+                    "UPDATE auth_users SET password_hash = ? "
+                    "WHERE id = ? AND password_hash = ?",
+                    (self.crypto.hash_password(password), user_id, stored),
                 )
+                if not _conditional_update_consumed(cursor):
+                    logger.debug(
+                        "opportunistic rehash denied: credential changed concurrently"
+                    )
         except Exception as exc:
             # The password was proven correct, so verification still succeeds;
             # the missed upgrade must not disappear silently.
