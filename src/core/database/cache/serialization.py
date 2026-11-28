@@ -355,15 +355,19 @@ def reconstruct_object(data: Any) -> Any:
 
     if isinstance(data, dict):
         if "__type__" in data:
-            data_copy = dict(data)
-            type_name = data_copy.pop("__type__")
+            type_name = data["__type__"]
             cls = get_type_from_name(type_name)
 
+            # One comprehension builds the typed object's parameters: the old
+            # path paid ``dict(data)`` + ``pop`` and then rebuilt a SECOND dict
+            # for the reconstructed values on every cache hit. Filtering
+            # ``__type__`` inline preserves key order and values while halving
+            # the dict rebuilds for cached Message/Channel/User/... objects.
             if not cls:
-                return data_copy
+                return {k: v for k, v in data.items() if k != "__type__"}
 
             reconstructed_params = {
-                k: reconstruct_object(v) for k, v in data_copy.items()
+                k: reconstruct_object(v) for k, v in data.items() if k != "__type__"
             }
 
             try:
