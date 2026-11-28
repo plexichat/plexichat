@@ -288,6 +288,10 @@ MAX_MESSAGE_CONTENT_PREVIEW = 500
 # Free-text columns served by the detail route. Write-time scrubbing only
 # protects new rows, so scrub these again on read to keep a pasted credential
 # in an older row from reaching an authorized admin through the detail endpoint.
+# ``evidence_ids`` / ``evidence_urls`` hold JSON-encoded evidence links. The
+# write-time URL gate rejects credentials in a URL authority, but a token in a
+# query string survives validation; scrub these columns too so a pasted
+# credential cannot reach a reviewer through the detail endpoint.
 _REPORT_DETAIL_TEXT_FIELDS = (
     "reason",
     "category",
@@ -296,6 +300,8 @@ _REPORT_DETAIL_TEXT_FIELDS = (
     "admin_notes",
     "resolution",
     "action_taken",
+    "evidence_ids",
+    "evidence_urls",
 )
 
 
