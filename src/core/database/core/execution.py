@@ -342,6 +342,24 @@ def _query_reads_2fa_challenge_state(query: str) -> bool:
     return bool(_TWOFA_CHALLENGE_STATE_TABLE_RE.search(query))
 
 
+# Member rows carry ``srv_members.timeout_until``, the authoritative timeout
+# flag read by ``ServersManager.is_timed_out`` via
+# ``fetch_one("SELECT * FROM srv_members WHERE server_id = ? AND user_id = ?")``.
+# The per-instance query-result cache has no cross-worker invalidation: a
+# sibling worker's timeout UPDATE cannot clear this instance's cached
+# untimed-out (``timeout_until = NULL``) row, so a timed-out member kept
+# interacting here until the short TTL expired. Reads touching the table are
+# classified as auth state and bypass both the lookup and the fill. Word-
+# boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the stale-member window.
+_MEMBER_STATE_TABLE_RE = re.compile(r"srv_members", re.IGNORECASE)
+
+
+def _query_reads_member_state(query: str) -> bool:
+    """True when a SELECT reads member timeout / authorization state."""
+    return bool(_MEMBER_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -923,6 +941,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
         )
         cache_key = f"one:{query}:{params}"
@@ -1001,6 +1020,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
         )
         cache_key = f"all:{query}:{params}"
