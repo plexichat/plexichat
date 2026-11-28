@@ -74,6 +74,22 @@ class RemoteURLBlockedError(ValueError):
     """A remote federation URL failed SSRF validation (scheme/private IP)."""
 
 
+def _reject_url_credentials(remote_url: str) -> None:
+    """Refuse userinfo embedded in a remote URL before it is stored or echoed.
+
+    ``create_connection`` persists ``remote_url`` verbatim and the admin read
+    serializers return it through ``redact_secrets``, which does not recognise
+    URL userinfo. A ``https://user:pass@host`` value therefore leaked the
+    credential to every admin with read access and to outbound error logs.
+    Reject it at every entry point without DNS resolution (no resolution oracle).
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(remote_url)
+    if parsed.username or parsed.password:
+        raise RemoteURLBlockedError("remote_url must not embed credentials")
+
+
 def _sign_payload(
     shared_key: str,
     body: bytes,
@@ -114,12 +130,8 @@ def resolve_remote_target(remote_url: str) -> Tuple[str, str]:
     # ``urlparse(url).netloc``), so a ``https://user:pass@host`` value leaks the  # pragma: allowlist secret
     # secret to every admin with read access and to logs, and re-sends it on
     # each outbound delivery. Refuse it here, before DNS resolution, just like
-    # the shared gate does.
-    from urllib.parse import urlparse as _urlparse
-
-    _parsed = _urlparse(remote_url)
-    if _parsed.username or _parsed.password:
-        raise RemoteURLBlockedError("remote_url must not embed credentials")
+    # the shared gate does -- and at creation time too (see create_connection).
+    _reject_url_credentials(remote_url)
     try:
         from src.utils.security import URLValidator
 
@@ -391,6 +403,10 @@ class PlexiJoinManager:
         remote_url = cast(
             str, bound_text(remote_url, "remote_url", 2048, required=True)
         )
+        # The admin create route does not run the /Join/request URL gate, and
+        # the read serializers cannot redact URL userinfo. Refuse it here so a
+        # credential can never be persisted and echoed to admins or logs.
+        _reject_url_credentials(remote_url)
         shared_key = validate_shared_key(shared_key)
         note = bound_text(note, "note", 500)
         admin_id = bound_id(admin_id, "admin_id")

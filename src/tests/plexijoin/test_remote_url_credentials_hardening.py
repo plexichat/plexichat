@@ -20,7 +20,7 @@ import socket
 import pytest
 
 from src.core.plexijoin import RemoteURLBlockedError, validate_remote_url
-from src.core.plexijoin.manager import resolve_remote_target
+from src.core.plexijoin.manager import PlexiJoinManager, resolve_remote_target
 
 pytestmark = pytest.mark.unit
 
@@ -69,3 +69,33 @@ def test_clean_https_url_still_accepted(_pin_public_dns):
     assert hostname == "example.com"
     assert address == PUBLIC_IP
     assert _pin_public_dns == ["example.com"]
+
+
+def test_create_connection_rejects_embedded_credentials():
+    """The admin create path must not persist a credential-bearing URL.
+
+    Admin ``POST /plexijoin/connections`` does not run the /Join/request URL
+    gate, and read-time ``redact_secrets`` does not scrub URL userinfo. Without
+    a creation-time guard the secret is stored verbatim and echoed to every
+    admin with read access. ``db=None`` makes this non-vacuous: before the fix
+    the call reached the DB builder and failed with AttributeError, not
+    RemoteURLBlockedError.
+    """
+    class _StubEnc:
+        def encrypt(self, s):
+            return "enc:" + s
+
+        def decrypt(self, s):
+            return s[len("enc:") :]
+
+    manager = PlexiJoinManager(
+        db=None, admin_logger=None, encryption_service=_StubEnc()
+    )
+    with pytest.raises(RemoteURLBlockedError, match="credentials"):
+        manager.create_connection(
+            remote_instance_id="remote:cred",
+            remote_url="https://user:pass@example.com/join",
+            shared_key="s" * 32,
+            note=None,
+            admin_id=1,
+        )
