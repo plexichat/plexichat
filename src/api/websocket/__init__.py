@@ -25,7 +25,7 @@ from .opcodes import GatewayOpcode, GatewayCloseCode
 from .connection import Connection, ConnectionState
 from .session import SessionManager
 from .dispatcher import GatewayDispatcher
-from src.core.events.dedupe import cross_worker_dedupe
+from src.core.events.dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from src.utils.system_alerts import record_system_alert as _record_system_alert
 
 __all__ = [
@@ -40,6 +40,7 @@ __all__ = [
     "start_cross_worker_listener",
     "stop_cross_worker_listener",
     "cross_worker_listener_status",
+    "set_cross_worker_dedupe",
     "get_poll_tuning",
     "update_poll_tuning",
     "GatewayOpcode",
@@ -85,6 +86,19 @@ _setup_complete = False
 # Cross-worker listener state
 _cross_worker_task: Optional[asyncio.Task] = None
 _cross_worker_stop: threading.Event = threading.Event()
+
+# Dedupe registry used by THIS listener's worker.  A listener bound
+# to one worker must consult that worker's own registry (shared with
+# its publisher) and never a sibling's: one process-wide registry
+# conflated the two and lost peer delivery.  Defaults to the process
+# singleton for the single-worker-per-process production layout.
+_cross_worker_dedupe: CrossWorkerDedupe = cross_worker_dedupe
+
+
+def set_cross_worker_dedupe(dedupe: CrossWorkerDedupe) -> None:
+    """Bind the dedupe registry for this listener's worker instance."""
+    global _cross_worker_dedupe
+    _cross_worker_dedupe = dedupe
 
 # Tunable constants for the cross-worker poll loop (exposed at module
 # level so chaos tests can shrink them without patching function locals).
@@ -142,7 +156,7 @@ def cross_worker_listener_status() -> dict:
             "poll_count": _listener_poll_count,
             "running": _cross_worker_task is not None and not _cross_worker_task.done(),
             "worker_id": _get_worker_id(),
-            "dedupe": cross_worker_dedupe.metrics(),
+            "dedupe": _cross_worker_dedupe.metrics(),
             "tuning": {
                 "poll_interval_sec": _POLL_INTERVAL_SEC,
                 "heartbeat_interval_polls": _HEARTBEAT_INTERVAL_POLLS,
@@ -330,7 +344,7 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     # first sight; a second sighting is dropped.  Legacy payloads without an
     # id opt out so mixed-version workers keep interoperating.
     event_id = payload.get("id", "")
-    if event_id and cross_worker_dedupe.is_duplicate(event_id):
+    if event_id and _cross_worker_dedupe.is_duplicate(event_id):
         logger.debug("Cross-worker: dropping duplicate event %s", event_id)
         return
 

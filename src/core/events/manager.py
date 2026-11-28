@@ -17,7 +17,7 @@ from typing import Any, Optional, List, Callable, Dict, Tuple
 import utils.logger as logger
 from src.core.base import SnowflakeID
 
-from .dedupe import cross_worker_dedupe
+from .dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from .models import Event
 from .router import EventRouter
 
@@ -193,6 +193,15 @@ class EventManager:
         # each published event so sibling workers can ignore their
         # own messages (avoids infinite echo loop).
         self._worker_id: str = "unknown"
+        # Dedupe state belongs to this service instance, not to the
+        # process at large.  The publish path records each emitted id
+        # here so THIS worker can recognise its own echo; a sibling
+        # worker must keep a different registry, otherwise the
+        # publisher's echo record would suppress the very same event
+        # in a peer that shares the process.  Default to the process
+        # singleton for the one-worker-per-process production layout
+        # and for backwards compatibility.
+        self._cross_worker_dedupe: CrossWorkerDedupe = cross_worker_dedupe
         # Lazy-loaded Valkey client reference for cross-worker pub/sub.
         # Set via ``set_worker_id`` when the worker identity is known.
         self._cross_worker_drops: int = 0
@@ -217,6 +226,17 @@ class EventManager:
         one — harmless re-delivery, but wasteful).
         """
         self._worker_id = worker_id
+
+    def set_cross_worker_dedupe(self, dedupe: CrossWorkerDedupe) -> None:
+        """Bind this service instance's cross-worker dedupe registry.
+
+        Publish-time ``remember`` and receive-time ``is_duplicate``
+        must consult the SAME registry for one worker (so its echo is
+        collapsed) and DIFFERENT registries for different workers (so a
+        publisher's record never suppresses a peer delivery).  Call
+        with a fresh registry per in-process worker instance.
+        """
+        self._cross_worker_dedupe = dedupe
 
     # ------------------------------------------------------------------
     # Cross-worker publish helper
@@ -323,7 +343,7 @@ class EventManager:
             return
         # Remember before publishing so a fast local echo cannot race ahead
         # of the record and be mistaken for a fresh remote event.
-        cross_worker_dedupe.remember(event_id)
+        self._cross_worker_dedupe.remember(event_id)
         try:
             client.publish(_CROSS_WORKER_CHANNEL, payload)
         except Exception as e:
