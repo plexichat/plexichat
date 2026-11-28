@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 import src.api as api
 import utils.logger as logger
-from src.core.database import cache_get, cache_set
+from src.core.database import cache_get, cache_get_many, cache_set
 from src.core.messaging.exceptions import (
     AttachmentLimitError,
     ConversationAccessDeniedError,
@@ -647,11 +647,33 @@ class MessagesCRUDBase:
             )
         )[: self.AUTOMOD_MAX_INVITE_CODES]
 
-        # Serve cached decisions first; collect misses for a single batched read.
+        # Serve cached decisions with ONE bounded batch read of the shared
+        # store instead of one GET per candidate. ``cache_get_many`` issues a
+        # single MGET per bounded chunk, and each code is mapped to its own
+        # key below so per-key order and missing-key (``None``) semantics are
+        # identical to the old per-key ``cache_get`` loop. On a bulk failure
+        # EVERY key is re-read through the single-key path instead of trusting
+        # a partially completed batch (fail closed).
         known = set()
         misses: List[str] = []
-        for code in candidates:
-            exists = cache_get(f"automod_invite:{code.lower()}")
+        code_keys = [
+            (code, f"automod_invite:{code.lower()}") for code in candidates
+        ]
+        cache_keys = [key for _code, key in code_keys]
+        try:
+            cached = cache_get_many(cache_keys) or {}
+        except Exception as exc:
+            logger.debug(f"Batched invite cache read failed: {exc}")
+            cached = {}
+            for _code, key in code_keys:
+                try:
+                    value = cache_get(key)
+                except Exception:
+                    value = None
+                if value is not None:
+                    cached[key] = value
+        for code, key in code_keys:
+            exists = cached.get(key)
             if exists is None:
                 misses.append(code)
             elif exists:
