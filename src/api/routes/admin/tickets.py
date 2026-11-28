@@ -192,13 +192,17 @@ async def get_ticket_notes(ticket_id: SnowflakeIDParam, request: Request):
             detail={"error": {"code": 404, "message": "Ticket not found"}},
         )
     notes = admin.get_ticket_notes(ticket_id)
+    # Internal notes are admin-entered free text. The sibling ticket read
+    # already redacts ``content`` on read; note content must be scrubbed
+    # here too so a credential pasted into a note does not reach any admin
+    # holding tickets.read.
     return [
         NoteResponse(
             id=str(n.id),
             ticket_id=str(n.ticket_id),
             admin_id=str(n.admin_id),
             admin_username=n.admin_username,
-            content=n.content,
+            content=redact_secrets(n.content),
             created_at=n.created_at,
         )
         for n in notes
@@ -236,11 +240,13 @@ async def add_ticket_note(
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to create note"}},
         )
+    # Same read-time scrub as the note list: never echo a credential that
+    # survived write-time handling back to the admin.
     return NoteResponse(
         id=str(new_note.id),
         ticket_id=str(new_note.ticket_id),
         admin_id=str(new_note.admin_id),
         admin_username=new_note.admin_username,
-        content=new_note.content,
+        content=redact_secrets(new_note.content),
         created_at=new_note.created_at,
     )
