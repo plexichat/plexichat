@@ -356,6 +356,17 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                 "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
                 (user_id,),
             )
+            # SECURITY: this writes the account's main-app credential. A
+            # password-reset link minted before the rotation carries only a
+            # user_id, so without this it stays live and an attacker who
+            # captured the old link can still overwrite the new password.
+            # Every user-facing password-change path retires reset tokens;
+            # the admin path must enforce the same invariant.
+            db.execute(
+                "UPDATE auth_email_tokens SET used = 1 "
+                "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
+                (user_id,),
+            )
             try:
                 from src.core.database import invalidate_pattern
 
