@@ -322,10 +322,12 @@ def build_related_links_html(current_path: str) -> str:
     if not links:
         return ""
 
-    links_html = '<div class="related-links">'
-    links_html += "<h4>Related Pages</h4>"
-    links_html += '<div class="related-links-list">'
+    parts = [
+        '<div class="related-links">',
+        "<h4>Related Pages</h4>",
+        '<div class="related-links-list">',
+    ]
     for label, path in links:
-        links_html += f'<a href="{path}" class="related-link">{label}</a>'
-    links_html += "</div></div>"
-    return links_html
+        parts.append(f'<a href="{path}" class="related-link">{label}</a>')
+    parts.append("</div></div>")
+    return "".join(parts)
