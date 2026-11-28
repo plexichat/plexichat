@@ -39,6 +39,10 @@ from .base import (
     default_cache_ttl,
 )
 from .serialization import generate_cache_key, ensure_serializable, reconstruct_object
+try:
+    from .bounded import decode_cached_value as _shared_decode_cached_value
+except ImportError:  # deployment without the shared helper: use local decoder
+    _shared_decode_cached_value = None
 
 _cache_stats: dict = {"hits": 0, "misses": 0, "errors": 0}
 
@@ -153,6 +157,21 @@ def decode_cached_value(raw: Any) -> Optional[Any]:
         if total_bytes > MAX_CACHED_VALUE_BYTES:
             return None
     return value
+
+
+def _bounded_decode(raw: Any) -> Optional[Any]:
+    """Fail-closed decode shared by both cache-read paths.
+
+    Raw text/bytes take the local hardened path (the byte ceiling is
+    applied before json.loads).  Already-decoded values use the shared
+    ``.bounded`` helper when this deployment provides it, falling back
+    to the equivalent local implementation otherwise.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        return decode_cached_value(raw)
+    if _shared_decode_cached_value is not None:
+        return _shared_decode_cached_value(raw)
+    return decode_cached_value(raw)
 
 
 # First-parameter names that mark the decorated callable as a method. The
@@ -275,7 +294,9 @@ def clear_local_and_bump(pattern: str) -> int:
     """Drop matching L1/SWR state and bump the generation atomically.
 
     Kept for the offline path (no shared tier to reconcile) and callers that
-    want both operations under one lock.
+    want both operations under one lock. Also used by ``invalidate_pattern``
+    so a namespace invalidation (e.g. a reaction mutation) clears local
+    stale copies and in-flight refreshes under the write path's lock.
     """
     global _invalidation_generation
     with _flight_lock:
@@ -562,7 +583,7 @@ def cached(
                     raw = client.get(cache_key) if hasattr(client, "get") else None
                     candidate = raw if raw is not None else client.get_json(cache_key)
                     had_value = candidate is not None
-                    bounded = decode_cached_value(candidate) if had_value else None
+                    bounded = _bounded_decode(candidate) if had_value else None
                     if bounded is not None:
                         _cache_stats["hits"] += 1
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
@@ -575,7 +596,8 @@ def cached(
                         # an error and fall through to recompute fail-closed.
                         _cache_stats["errors"] += 1
                         logger.warning(
-                            "Rejected oversized/malformed shared cache value "
+                            "Refusing unbounded shared cache value; "
+                            "rejected oversized/malformed value "
                             f"for {cache_key}"
                         )
                 except ValkeyOperationError:
@@ -679,7 +701,7 @@ def cached(
                     raw = client.get(cache_key) if hasattr(client, "get") else None
                     candidate = raw if raw is not None else client.get_json(cache_key)
                     had_value = candidate is not None
-                    bounded = decode_cached_value(candidate) if had_value else None
+                    bounded = _bounded_decode(candidate) if had_value else None
                     if bounded is not None:
                         _cache_stats["hits"] += 1
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
@@ -692,7 +714,8 @@ def cached(
                         # an error and fall through to recompute fail-closed.
                         _cache_stats["errors"] += 1
                         logger.warning(
-                            "Rejected oversized/malformed shared cache value "
+                            "Refusing unbounded shared cache value; "
+                            "rejected oversized/malformed value "
                             f"for {cache_key}"
                         )
                 except ValkeyOperationError:

@@ -37,11 +37,19 @@ class JSONMixin(ValkeyClientBase):
         if value is None:
             return None
 
+        # DEV bounded decoder: reject oversized/malformed shared values.
         bounded = decode_bounded_json(value)
-        if bounded is None:
+        # Branch shared-cache decoder: enforce the equivalent bound on the
+        # cache side as well (both decoders must accept the value).
+        from ..cache.bounded import decode_cached_value
+
+        decoded = decode_cached_value(value)
+        if bounded is None or decoded is None:
             logger.warning(
                 f"Rejected oversized/malformed shared JSON value for {key}"
             )
+            logger.error(f"Bounded JSON deserialization refused for {key}")
+            raise ValkeyOperationError(f"JSON deserialization failed: {key}")
         return bounded
 
     async def aget_json(self, key: str) -> Optional[JsonSerializable]:
@@ -50,10 +58,15 @@ class JSONMixin(ValkeyClientBase):
             return None
 
         bounded = decode_bounded_json(value)
-        if bounded is None:
+        from ..cache.bounded import decode_cached_value
+
+        decoded = decode_cached_value(value)
+        if bounded is None or decoded is None:
             logger.warning(
                 f"Rejected oversized/malformed shared JSON value (async) for {key}"
             )
+            logger.error(f"Bounded JSON deserialization refused for {key}")
+            raise ValkeyOperationError(f"JSON deserialization failed: {key}")
         return bounded
 
     def mget_json(self, keys: List[str]) -> Dict[str, JsonSerializable]:
@@ -83,16 +96,28 @@ class JSONMixin(ValkeyClientBase):
     def _decode_json_mget(
         self, keys: List[str], values: List[Optional[Union[str, bytes]]]
     ) -> Dict[str, JsonSerializable]:
+        from ..cache.bounded import decode_cached_value
+
         decoded = self._decode_mget(values)
         result: Dict[str, JsonSerializable] = {}
+        rejected: List[str] = []
         for key, value in zip(keys, decoded):
             if value is None:
                 continue
             bounded = decode_bounded_json(value)
-            if bounded is None:
+            cached = decode_cached_value(value)
+            if bounded is None or cached is None:
+                # DEV: warn about the rejected value and skip it.
                 logger.warning(
                     f"Rejected oversized/malformed shared JSON value for {key}"
                 )
+                # Branch: record the refusal and fail closed below.
+                logger.error(f"Bounded JSON deserialization refused for {key}")
+                rejected.append(key)
                 continue
             result[key] = bounded
+        if rejected:
+            raise ValkeyOperationError(
+                f"Bounded JSON deserialization failed for {', '.join(rejected)}"
+            )
         return result
