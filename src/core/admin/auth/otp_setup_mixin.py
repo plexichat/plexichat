@@ -26,6 +26,17 @@ class OTPSetupMixin:
 
     def begin_otp_setup(self, admin_id: int, current_password: str) -> AdminLoginResult:
         """Start a new admin OTP setup flow after password verification."""
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, so it bypasses the per-IP admin-login
+        # limiter. Charge the same account-scoped, fail-closed
+        # ``admin_login_account:`` budget as login / step-up reauth /
+        # password change / backup-code regeneration BEFORE any Argon2 work.
+        # Without it a caller holding a stolen session gets unlimited online
+        # password guesses here. Deny uniformly with a wrong password so the
+        # budget stays unobservable.
+        if not _check_admin_password_budget(admin_id):
+            return AdminLoginResult(success=False, error="Incorrect current password")
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -61,6 +72,13 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str, code: str
     ) -> Tuple[bool, str]:
         """Disable OTP for the current admin after password and OTP verification."""
+        # Password re-verification here bypasses the per-IP admin-login
+        # limiter too; the OTP budgets below do not bound password guesses.
+        # Charge the shared account-scoped password budget before any Argon2
+        # work and deny uniformly with a wrong password.
+        if not _check_admin_password_budget(admin_id):
+            return False, "Incorrect current password"
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
