@@ -484,11 +484,17 @@ async def apply_license(request: Request, body: Optional[LicenseKey] = None):
             or "License validation failed; current license unchanged",
             current_state=before_instance,
         )
+        # ``apply_license_from_base64`` surfaces the raw ``str(e)`` of a
+        # backend failure (filesystem/keyring/crypto, or a wrapped DB error).
+        # Never echo it: log it server-side only and return the same fixed,
+        # client-safe body for every failure, matching the other license routes.
+        if result.get("error"):
+            logger.error(f"License apply failed: {result['error']}")
         return {
             "message": "License payload could not be validated; staying in current license state",
             "applied": False,
             "free_tier": licensing_module.is_free_tier(),
-            "error": result.get("error"),
+            "error": "License validation failed",
         }
     after_state = licensing_module.to_dict()
     after_valid = licensing_module.is_valid()
