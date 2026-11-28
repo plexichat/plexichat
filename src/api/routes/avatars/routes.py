@@ -1027,11 +1027,16 @@ async def delete_server_icon(
                 },
             )
 
-        # Invalidate server cache
+        # Invalidate only this server's cached rows. The old
+        # ``invalidate_pattern(f"server:*{sid}*")`` used the id as a substring:
+        # deleting the icon for server 7 also evicted rows for 17, 70, 700, ...
+        # on every worker in a scaled fleet. Delegate to the anchored helper:
+        # it refuses glob metacharacters and clears the real ``server:{sid}``
+        # and ``servers:{sid}`` row keys.
         try:
-            from src.core.database import invalidate_pattern
+            from src.core.database import invalidate_server
 
-            invalidate_pattern(f"server:*{sid}*")
+            invalidate_server(sid)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for server {sid} after icon deletion: {e}"
