@@ -4,6 +4,7 @@ Session management - Manages gateway sessions and connections.
 
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Any
+import json
 import math
 import time
 import secrets
@@ -478,6 +479,108 @@ class Session:
         self.last_activity_epoch = time.time()
 
 
+# --- Bounded decode of the peer-writable shared session snapshot -----------
+# ``gateway:session:<id>`` is written into shared Valkey by whichever worker
+# recorded the session and read back by a sibling worker on RESUME. The old
+# reader called ``get_json``, which feeds the raw text straight into an
+# unbounded ``json.loads`` before the decoded mapping was installed into the
+# process-local ``_sessions`` map (a resume/authz path). A stale, corrupt or
+# peer-poisoned value therefore reached the authz path with no byte/shape bound.
+# Decode under hard limits instead and return None on any violation, so the
+# caller treats the value as a cache miss and does not resume the session.
+MAX_SHARED_SESSION_BYTES = MAX_SESSION_REPLAY_BYTES + 256 * 1024
+MAX_SHARED_SESSION_DEPTH = 16
+MAX_SHARED_SESSION_NODES = 200_000
+MAX_SHARED_SESSION_KEYS = 2_000
+MAX_SHARED_SESSION_ITEMS = 20_000
+MAX_SHARED_SESSION_KEY_CHARS = 256
+MAX_SHARED_SESSION_STRING_CHARS = MAX_REPLAY_EVENT_BYTES
+
+
+def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded session mapping, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from Valkey (the common case), bytes, or an
+    already-decoded mapping (for clients that only expose ``get_json``). The
+    raw byte ceiling is applied BEFORE ``json.loads`` can allocate for the
+    text, and the decoded tree is walked with bounded depth/nodes/key and
+    string widths so a small but hostile shape cannot pin hydration either.
+    Never returns the caller's object: the top-level mapping is a fresh copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if len(encoded) > MAX_SHARED_SESSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_SHARED_SESSION_KEYS:
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_SHARED_SESSION_NODES or depth > MAX_SHARED_SESSION_DEPTH:
+            return None
+        if isinstance(item, dict):
+            if len(item) > MAX_SHARED_SESSION_KEYS:
+                return None
+            for key, child in item.items():
+                if not isinstance(key, str) or len(key) > MAX_SHARED_SESSION_KEY_CHARS:
+                    return None
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_SHARED_SESSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_SHARED_SESSION_ITEMS:
+                return None
+            for child in item:
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_SHARED_SESSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (str, bytes, bytearray)):
+            if len(item) > MAX_SHARED_SESSION_STRING_CHARS:
+                return None
+    return dict(value)
+
+
+def _read_shared_session_payload(client: Any, key: str) -> Optional[Dict[str, Any]]:
+    """Read one shared snapshot through the bounded decoder.
+
+    Prefer the raw GET so the byte ceiling is enforced before any JSON parse;
+    fall back to ``get_json`` for minimal clients, decoding the returned value
+    under the same shape bounds. Any error or violation is a cache miss.
+    """
+    raw_get = getattr(client, "get", None)
+    if callable(raw_get):
+        try:
+            return decode_shared_session(raw_get(key))
+        except Exception:
+            return None
+    get_json = getattr(client, "get_json", None)
+    if not callable(get_json):
+        return None
+    try:
+        return decode_shared_session(get_json(key))
+    except Exception:
+        return None
+
+
 class SessionManager:
     """Manages all gateway sessions and connections."""
 
@@ -678,36 +781,36 @@ class SessionManager:
         if not valkey_available():
             return None
         client = get_valkey_client()
-        if not client or not hasattr(client, "get_json"):
+        if not client:
+            return None
+        payload = _read_shared_session_payload(client, self._session_key(session_id))
+        if payload is None:
             return None
         try:
-            raw = client.get_json(self._session_key(session_id))
-            if not isinstance(raw, dict):
-                return None
             # The payload must belong to the key it was read from. Otherwise a
             # stale/mis-keyed record could be resumed under a different id.
-            stored_id = raw.get("session_id")
+            stored_id = payload.get("session_id")
             if not isinstance(stored_id, str) or stored_id != session_id:
                 return None
-            user_id = int(raw["user_id"])
+            user_id = int(payload["user_id"])
             if user_id <= 0:
                 return None
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
-            raw_intents = raw.get("intents", 0)
+            raw_intents = payload.get("intents", 0)
             intents = int(raw_intents) if validate_intents(raw_intents) else 0
             # A persisted creation time is untrusted. Reject sessions with no
             # valid creation timestamp or ones past the absolute lifetime,
             # even when ``last_activity_epoch`` is still fresh (it is refreshed
             # on every resume/dispatch and cannot bound a session's age).
-            created_epoch = raw.get("created_at_epoch", 0)
+            created_epoch = payload.get("created_at_epoch", 0)
             if not self._session_creation_valid(created_epoch):
                 logger.debug(
                     f"Rejecting shared gateway session {session_id}: "
                     f"invalid or expired creation time"
                 )
                 return None
-            last_epoch = float(raw.get("last_activity_epoch", 0))
+            last_epoch = float(payload.get("last_activity_epoch", 0))
             if time.time() - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
@@ -716,11 +819,11 @@ class SessionManager:
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
-                sequence=int(raw.get("sequence", 0)),
+                sequence=int(payload.get("sequence", 0)),
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
-                replay_events=raw.get("replay_events") or [],
+                replay_events=payload.get("replay_events") or [],
             )
             # Hydration must not refresh activity: merely probing a session
             # must not extend its resume TTL. Activity is refreshed only after
