@@ -886,6 +886,13 @@ async def list_bot_directory(
                     "bot_id": str(bot["bot_id"])
                     if bot.get("bot_id") is not None
                     else None,
+                    # SEC-125: get_bot_profile (the detail route) already runs
+                    # redact_secrets over the same profile description /
+                    # short_description columns. The directory derives its
+                    # free-text ``description`` from those columns too, so
+                    # scrub it here as well: a pasted credential must not leak
+                    # through the list view.
+                    "description": redact_secrets(bot.get("description")),
                 }
             )
             for bot in result["bot_list"]
