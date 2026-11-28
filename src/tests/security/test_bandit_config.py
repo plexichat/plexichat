@@ -25,7 +25,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 PRE_COMMIT_CONFIG = REPO_ROOT / ".pre-commit-config.yaml"
-BASELINE = REPO_ROOT / ".bandit-baseline.json"
+BASELINE = REPO_ROOT / ".ci" / ".bandit-baseline.json"
 
 BANDIT_CONFIG = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]["bandit"]
 

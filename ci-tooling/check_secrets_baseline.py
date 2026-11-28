@@ -173,11 +173,11 @@ def main(argv: list[str] | None = None) -> int:
         "--baseline",
         type=Path,
         default=None,
-        help="baseline path (default: <root>/.secrets.baseline)",
+        help="baseline path (default: <root>/.ci/.secrets.baseline)",
     )
     args = parser.parse_args(argv)
     root = args.root.resolve()
-    baseline = (args.baseline or (root / ".secrets.baseline")).resolve()
+    baseline = (args.baseline or (root / ".ci" / ".secrets.baseline")).resolve()
     if not baseline.is_file():
         print(f"FAIL: baseline {baseline} is missing", file=sys.stderr)
         return 2

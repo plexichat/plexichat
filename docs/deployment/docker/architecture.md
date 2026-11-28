@@ -38,7 +38,7 @@ EXTERNAL
                              +---------+
 ```
 
-`docker-compose.yml` defines a single default bridge network (`plexichat_default`).
+`docker/docker-compose.yml` defines a single default bridge network (`plexichat_default`).
 All services resolve each other by service name. No custom networks are defined.
 
 ## Containers
@@ -112,7 +112,7 @@ Scans uploaded files for malware.
 
 Core application logic.
 
-*   **Image:** `${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat}/backend:${BACKEND_VERSION:?BACKEND_VERSION must be set to a pinned release tag/digest}` built from `plexichat/Dockerfile` (`python:3.14.8-slim-trixie`, non-root user `plexichat` UID 10001).
+*   **Image:** `${CI_REGISTRY_IMAGE:-gitlab.plexichat.com/plexichat/plexichat}/backend:${BACKEND_VERSION:?BACKEND_VERSION must be set to a pinned release tag/digest}` built from `plexichat/docker/Dockerfile` (`python:3.14.8-slim-trixie`, non-root user `plexichat` UID 10001).
 *   **Services:** REST API at `/api/v1/*`, WebSocket gateway at `/gateway`, liveness probe at `GET /api/v1/ready`, deep health at `GET /api/v1/health` and `GET /health`, documentation at `/docs` and `/redoc`, admin UI at `/admin`.
 *   **Environment:** `PLEXICHAT_CONFIG=/app/config/docker-config.yaml`, `PLEXICHAT_PUBLIC_SERVER_URL`, `NO_STRICT_CONFIG=false`, `SCANNER_ENABLED=true`, `SCANNER_HOST=clamav`, `SCANNER_PORT=3310`, `SEARCH_BACKEND=sqlite_fts5` (default).
 *   **Volumes:** `./config:/app/config` (writable: the server persists env overrides and the generated `media.signing_key` there on every start) and `plexichat_home:/home/plexichat/.plexichat`.
@@ -165,7 +165,7 @@ These services start only with `--profile`.
 
 ## Networks
 
-`docker-compose.yml` defines a single default bridge network. All services communicate by service name:
+`docker/docker-compose.yml` defines a single default bridge network. All services communicate by service name:
 
 *   Backend reaches the database at `db:5432`
 *   Backend reaches Valkey at `valkey:6379`
@@ -293,7 +293,7 @@ External clients reach only published ports (80, 443, and optionally 8000 and 30
 
 ## Monitoring points
 
-*   **Liveness:** `GET /api/v1/ready` returns `{"status": "ready"}`. Used by the Docker health check for both the Dockerfile and `docker-compose.yml`.
+*   **Liveness:** `GET /api/v1/ready` returns `{"status": "ready"}`. Used by the Docker health check for both the Dockerfile and `docker/docker-compose.yml`.
 *   **Deep health:** `GET /api/v1/health` and `GET /health` return `status`, `version`, `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener`.
 *   **Database:** `pg_isready`
 *   **Valkey:** `redis-cli ping` with `REDISCLI_AUTH`

@@ -229,7 +229,7 @@ def test_real_runtime_tree_passes(tmp_path):
     metadata for every pinned runtime distribution installed here at the
     pinned version.
     """
-    pins = _pinned_versions(REPO_ROOT / "requirements.txt")
+    pins = _pinned_versions(REPO_ROOT / "requirements" / "base.txt")
     rows = []
     for dist in metadata.distributions():
         name = dist.metadata.get("Name")
@@ -241,4 +241,4 @@ def test_real_runtime_tree_passes(tmp_path):
             rows.append(_synthetic_pip_licenses_row(dist))
     assert rows, "expected some pinned runtime distributions to be installed"
     report = _write_report(tmp_path, rows)
-    assert tool.check(report, REPO_ROOT / "requirements.txt") == 0
+    assert tool.check(report, REPO_ROOT / "requirements" / "base.txt") == 0

@@ -33,7 +33,7 @@ VERSION_TAG = r"\d+\.\d+\.\d+(?:[abrc]\d+)?"
 PUBLISHED_CLAIMS: list[tuple[str, str, str]] = [
     ("README.md", rf"Current version: `({VERSION_TAG})`", "README 'Version' section"),
     (
-        "docker-compose.yml",
+        "docker/docker-compose.yml",
         rf"BACKEND_VERSION=({VERSION_TAG})\)",
         "docker-compose header example",
     ),
@@ -148,7 +148,7 @@ def test_deployment_docs_do_not_advertise_a_stale_backend_tag() -> None:
     for path in sorted(Path("docs").rglob("*.md")) + [
         Path("README.md"),
         Path("docker/README.md"),
-        Path("docker-compose.yml"),
+        Path("docker/docker-compose.yml"),
     ]:
         try:
             content = path.read_text(encoding="utf-8")

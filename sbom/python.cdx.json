@@ -11631,11 +11631,11 @@
       },
       {
         "name": "plexichat:sbom:lockfile",
-        "value": "requirements.txt"
+        "value": "base.txt"
       },
       {
         "name": "plexichat:sbom:lockfile-sha256",
-        "value": "1d570dba1aaea32eb55248e5418b2bbd7a22cb8f641c006862f6d1194fd1c24e"
+        "value": "22defa9c6b7ac6b5b9d65e9fe5f9eddf346ae31236e2d74a2479977dbd073938"
       }
     ],
     "tools": [

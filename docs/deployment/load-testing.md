@@ -5,7 +5,7 @@ This page documents the load-test scaffold and capacity figures for Plexichat. U
 ## Before you begin
 
 - Run load tests against an **isolated, non-production** instance. The default stack exercises Argon2 password hashing, encryption, FTS indexing, and ClamAV — all CPU/RAM intensive.
-- The “default recommended” Docker deployment is **1 backend container** (1 uvicorn asyncio process, no `workers`; `python main.py` / `src/server/lifecycle.py`), with **Postgres + Valkey + RustFS** and **ClamAV enabled** (`docker-compose.yml` defaults), **WebSocket compression on**, **`encrypt_messages` on**, and **write-time search indexing on**. Capacity is sensitive to these defaults.
+- The “default recommended” Docker deployment is **1 backend container** (1 uvicorn asyncio process, no `workers`; `python main.py` / `src/server/lifecycle.py`), with **Postgres + Valkey + RustFS** and **ClamAV enabled** (`docker/docker-compose.yml` defaults), **WebSocket compression on**, **`encrypt_messages` on**, and **write-time search indexing on**. Capacity is sensitive to these defaults.
 - Capacity depends on workload shape: channel/member size (fanout), read/write ratio, message length/tokens, attachments, login burst rate, and compression/indexing settings.
 
 ## Scaffold

@@ -66,12 +66,12 @@ The authoritative service list, dependency order, and data flows are in the [Doc
 
 | Component | Role | Source of truth |
 |---|---|---|
-| `client` | Nginx serving the Vite-built web client and terminating TLS; reverse-proxies `/api/`, `/gateway`, `/docs`, `/openapi.json`, `/redoc`, and `/admin` to `backend:8000` | `plexichat-client` image; `docker-compose.yml` |
-| `backend` | FastAPI application (Python 3.14, Uvicorn) serving the REST API and WebSocket gateway; runs as non-root UID 10001 | `Dockerfile`, `docker-compose.yml` |
-| `db` | PostgreSQL 18 (`postgres:18-alpine`) for users, messages, servers, and metadata | `docker-compose.yml`, [Database configuration](configuration/config-database.md) |
+| `client` | Nginx serving the Vite-built web client and terminating TLS; reverse-proxies `/api/`, `/gateway`, `/docs`, `/openapi.json`, `/redoc`, and `/admin` to `backend:8000` | `plexichat-client` image; `docker/docker-compose.yml` |
+| `backend` | FastAPI application (Python 3.14, Uvicorn) serving the REST API and WebSocket gateway; runs as non-root UID 10001 | `docker/Dockerfile`, `docker/docker-compose.yml` |
+| `db` | PostgreSQL 18 (`postgres:18-alpine`) for users, messages, servers, and metadata | `docker/docker-compose.yml`, [Database configuration](configuration/config-database.md) |
 | `valkey` | Valkey 9.1.1 (`valkey/valkey:9.1.1-alpine`) for caching, sessions, rate limits, presence, and cross-worker events | [Valkey configuration](configuration/config-valkey.md) |
 | `rustfs` | RustFS 1.0.0 S3-compatible object storage for media, with a one-shot `rustfs-init` bucket job | [Media configuration](configuration/config-media.md) |
-| `clamav` | ClamAV 1.5.4 malware scanner on internal TCP 3310, with the `clamav-unofficial-sigs` updater | `docker-compose.yml` |
+| `clamav` | ClamAV 1.5.4 malware scanner on internal TCP 3310, with the `clamav-unofficial-sigs` updater | `docker/docker-compose.yml` |
 | `backup` | restic snapshots of PostgreSQL, the application home, and media, scheduled by supercronic | [Disaster recovery](disaster-recovery.md) |
 | Optional | `shieldstral` (AI profile), `meilisearch` / `elasticsearch` (search profiles) | [Docker configuration](docker/configuration.md), [Voice configuration](configuration/config-voice.md) |
 
@@ -81,7 +81,7 @@ The shared Python helpers in `src/utils/common_utils/` are used by the server on
 
 Install the following before deployment. For a complete list, see [System requirements](requirements.md).
 
-- **Python 3.14+** for the server. The image uses `python:3.14.8-slim-trixie` (`Dockerfile:1`); older 3.11/3.13 interpreters are not supported.
+- **Python 3.14+** for the server. The image uses `python:3.14.8-slim-trixie` (`docker/Dockerfile:1`); older 3.11/3.13 interpreters are not supported.
 - **Git 2.20+** and **pip 21+** if you install from source.
 - **PostgreSQL 18** for production (`postgres:18-alpine` in Compose), with `pg_trgm` and `uuid-ossp`. SQLite is supported for development only.
 - **Valkey 9.1** for production and for any multi-worker deployment (`valkey/valkey:9.1.1-alpine` in Compose). Valkey is optional for a single-server development install.
@@ -183,7 +183,7 @@ To scale the Compose stack:
 BACKEND_REPLICAS=4 docker compose up --scale backend=4 -d
 ```
 
-Key rules, all reflected in `docker-compose.yml`:
+Key rules, all reflected in `docker/docker-compose.yml`:
 
 - Set `BACKEND_REPLICAS=N` as well as `--scale backend=N`. The backend divides its fleet-wide PostgreSQL connection budget (90 by default) by this value; leaving it at 1 while running four replicas exhausts Postgres.
 - Comment out the `backend` `ports` mappings (8000/TCP and 30000–30100/UDP bind only once per host) and rely on the `client` Nginx at `:443`, which load-balances to `backend:8000` over Docker DNS.

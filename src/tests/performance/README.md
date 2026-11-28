@@ -162,7 +162,7 @@ def test_concurrent_operations(auth_manager):
 
 Install test dependencies (the dev lock; `pytest-benchmark` is test-only):
 ```bash
-pip install --require-hashes -r requirements-dev.txt
+pip install --require-hashes -r requirements/dev.txt
 ```
 
 Required packages:

@@ -74,7 +74,7 @@ pytest src/tests/unit/test_property_based_validation.py::TestAuthManagerProperty
 
 ## Configuration
 
-Hypothesis settings can be configured in `pytest.ini` or `pyproject.toml`:
+Hypothesis settings can be configured in `pyproject.toml` or `pyproject.toml`:
 
 ```ini
 [tool:pytest]
@@ -238,11 +238,11 @@ In CI pipelines:
 # .gitlab-ci.yml
 test:
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     - pytest src/tests/unit/test_property_based*.py -v --hypothesis-profile=ci
 ```
 
-Define CI profile in `pytest.ini`:
+Define CI profile in `pyproject.toml`:
 
 ```ini
 [hypothesis.profiles.ci]

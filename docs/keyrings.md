@@ -138,7 +138,7 @@ Safe migration sequence:
 
 ## Backup and restore
 
-The `backup` service in `docker-compose.yml` takes scheduled restic snapshots (`BACKUP_SCHEDULE`, default `0 2 * * *`) of the mounted Plexichat home volume (`/plexichat-home`), so keyrings and `.machine_key` are captured. KEKs supplied as environment variables are **not** in a snapshot and must be stored separately in a secrets manager or password manager.
+The `backup` service in `docker/docker-compose.yml` takes scheduled restic snapshots (`BACKUP_SCHEDULE`, default `0 2 * * *`) of the mounted Plexichat home volume (`/plexichat-home`), so keyrings and `.machine_key` are captured. KEKs supplied as environment variables are **not** in a snapshot and must be stored separately in a secrets manager or password manager.
 
 ```bash
 # Trigger an immediate snapshot and list existing ones

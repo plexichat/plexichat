@@ -24,9 +24,9 @@ import yaml
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-COMPOSE = REPO_ROOT / "docker-compose.yml"
+COMPOSE = REPO_ROOT / "docker" / "docker-compose.yml"
 JANUS_COMPOSE = REPO_ROOT / "docker/janus/docker-compose.janus.yml"
-DIGEST_LOCK = REPO_ROOT / "image-digests.lock.json"
+DIGEST_LOCK = REPO_ROOT / "docker" / "image-digests.lock.json"
 IMAGE_LINE_RE = re.compile(r"(?m)^\s*image:\s*(\S+)\s*$")
 
 # Every third-party image ref in the compose file, pinned to the manifest

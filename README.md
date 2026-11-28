@@ -32,14 +32,14 @@ git clone https://gitlab.plexichat.com/plexichat/plexichat.git
 cd plexichat
 python3 -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements/base.txt
 python main.py
 ```
 
 Requirements:
 
-* Python `3.14.8` (see `Dockerfile:1`)
-* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker-compose.yml:25`, `docker-compose.yml:43`)
+* Python `3.14.8` (see `docker/Dockerfile:1`)
+* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:25`, `docker/docker-compose.yml:43`)
 * Node `20+` for the client build
 
 Useful commands:
@@ -76,7 +76,7 @@ Plexichat loads configuration in this order (later sources override earlier ones
 
 If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
 file you want to use and takes precedence over every search location (see
-`docker-compose.yml:167`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+`docker/docker-compose.yml:167`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
 override the data/config base directories. See [configuration](docs/configuration.md)
 for full precedence and migration details.
 
@@ -238,8 +238,8 @@ Contact `sales@plexichat.com` or visit `https://plexichat.com`.
 ```
 plexichat/
 +-- main.py                 # Entry point
-+-- requirements.in         # Direct deps (source of truth)
-+-- requirements.txt        # Pinned hashes (generated)
++-- requirements/base.in    # Direct deps (source of truth)
++-- requirements/base.txt   # Pinned hashes (generated)
 +-- config/                 # Default config templates
 +-- docs/                   # Narrative docs (portal at /docs/api)
 +-- src/
@@ -267,7 +267,7 @@ Test frameworks are test-only dependencies, so install the dev lock (it
 includes the runtime tree):
 
 ```bash
-pip install --require-hashes -r requirements-dev.txt
+pip install --require-hashes -r requirements/dev.txt
 pytest src/tests
 pytest src/tests -m "slow"          # Timing-sensitive suites
 pytest src/tests -m "postgres"      # Requires Postgres

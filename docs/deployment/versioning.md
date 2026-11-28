@@ -162,7 +162,7 @@ git stash
 git pull origin main
 source .venv/bin/activate
 pip install --upgrade pip
-pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements/base.txt
 python -m src.core.migrations.cli apply_migrations
 sudo systemctl start plexichat
 curl https://your-server.com/api/v1/version

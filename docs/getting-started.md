@@ -4,7 +4,7 @@ Plexichat is a real-time messaging platform with a REST API and a WebSocket gate
 
 ## 1. Prerequisites
 
-* **Python 3.14.8** for a source install (the version pinned in `Dockerfile`).
+* **Python 3.14.8** for a source install (the version pinned in `docker/Dockerfile`).
 * **Docker 20.10+** and **Docker Compose 2.0+**, with roughly 4 GB RAM and 10 GB free disk, for the container path.
 * **Node 20+** only if you build the web client yourself (see [Static client](features/static-client.md)).
 
@@ -53,11 +53,11 @@ git clone https://gitlab.plexichat.com/plexichat/plexichat.git
 cd plexichat
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements/base.txt
 python main.py                     # start the server
 ```
 
-`main.py` is the only entry point; it delegates to the `src.cli.main` module. Dependencies are hash-pinned in `requirements.txt`; install `requirements-dev.txt` when you need the test/development toolchain.
+`main.py` is the only entry point; it delegates to the `src.cli.main` module. Dependencies are hash-pinned in `requirements/base.txt`; install `requirements/dev.txt` when you need the test/development toolchain.
 
 ## 3. Configure
 

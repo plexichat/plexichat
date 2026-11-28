@@ -96,7 +96,7 @@ In `src/core/voice/signaling/manager/base.py`, Plexichat converts `stun_urls` an
 
 ### Deployment considerations
 
-*   Install `aiortc==1.15.0` (`requirements.in:113`). Also install native dependencies for Opus, libsrtp, and libvpx.
+*   Install `aiortc==1.15.0` (`requirements/base.in:113`). Also install native dependencies for Opus, libsrtp, and libvpx.
 *   Reserve UDP ports for media if your firewall restricts outbound traffic.
 *   Monitor CPU during peak voice usage. Move to mediasoup if CPU saturates.
 

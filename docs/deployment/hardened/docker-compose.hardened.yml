@@ -4,7 +4,7 @@
 #   cp docs/deployment/hardened/.env.hardened.example .env
 #   # edit .env - fill every CHANGE_ME / set strong secrets, set real origins/hosts
 #   umask 077 && chmod 600 .env
-#   docker compose -f docker-compose.yml -f docs/deployment/hardened/docker-compose.hardened.yml up -d
+#   docker compose -f docker/docker-compose.yml -f docs/deployment/hardened/docker-compose.hardened.yml up -d
 #
 # This override:
 # - points the backend at the hardened config overlay (config/hardened.yaml)

@@ -301,7 +301,7 @@ def python_sbom(
     """Dispatch Python SBOM generation to the declared source."""
     if source == "lockfiles":
         python_sbom_lockfile(
-            lockfile or (REPO_ROOT / "requirements.txt"), out, warnings
+            lockfile or (REPO_ROOT / "requirements" / "base.txt"), out, warnings
         )
     else:
         python_sbom_environment(out, warnings)

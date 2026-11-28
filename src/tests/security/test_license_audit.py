@@ -69,7 +69,7 @@ def test_normalize_maps_legacy_spellings():
 
 
 def test_runtime_lock_excludes_test_tooling():
-    names = la.pinned_names(REPO_ROOT / "requirements.txt")
+    names = la.pinned_names(REPO_ROOT / "requirements" / "base.txt")
     assert "fastapi" in names
     assert "valkey-glide-sync" in names
     # Test frameworks are dev-only now; they must not re-enter the runtime lock.
@@ -108,7 +108,7 @@ def test_no_gpl_family_dependency_ships_in_the_runtime_tree():
     """
     assert la.ALLOWED_COPYLEFT == {}
 
-    names = la.pinned_names(REPO_ROOT / "requirements.txt")
+    names = la.pinned_names(REPO_ROOT / "requirements" / "base.txt")
     for removed in (
         "fpdf2",
         "odfpy",

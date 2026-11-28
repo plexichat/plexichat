@@ -91,7 +91,7 @@ email:
 
 Provide the API key through the `PLEXICHAT_SMTP_PASSWORD` environment
 variable. The backend reads this name directly (`src/server/initializer.py`),
-and `docker-compose.yml` passes it into the container. There is no
+and `docker/docker-compose.yml` passes it into the container. There is no
 `email.smtp_password` config key, so a `${SMTP_PASSWORD}` placeholder would
 not be applied.
 

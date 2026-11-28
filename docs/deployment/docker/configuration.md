@@ -1,14 +1,14 @@
 # Docker configuration
 
 This page explains how Plexichat is configured when it runs through the
-repository's `docker-compose.yml`. It covers where values come from, which
+repository's `docker/docker-compose.yml`. It covers where values come from, which
 variables the services actually read, how Compose profiles change the stack,
 and how to verify the result.
 
 All defaults below were taken from the committed
 [`.env.example`](../../../.env.example),
-[`docker-compose.yml`](../../../docker-compose.yml),
-[`Dockerfile`](../../../Dockerfile),
+[`docker/docker-compose.yml`](../../../docker/docker-compose.yml),
+[`docker/Dockerfile`](../../../docker/Dockerfile),
 [`src/server/config_loader.py`](../../../src/server/config_loader.py), and
 [`src/config_defaults.py`](../../../src/config_defaults.py). Values labelled
 "built-in" come from `config_defaults.py`; values labelled "example" come from
@@ -38,7 +38,7 @@ configuration mistakes.
    **container environment > config file > built-in defaults**.
 3. **`${VAR}` interpolation is a Compose-time operation.** Shell variables and
    the `.env` file resolve `${VAR:-default}` placeholders in
-   `docker-compose.yml` (image references and some `environment:` entries)
+   `docker/docker-compose.yml` (image references and some `environment:` entries)
    when you run `docker compose`. A host `export` only affects placeholders
    that the Compose file actually interpolates; it does not change values
    that reach a container solely through `env_file`.
@@ -80,7 +80,7 @@ BACKEND_VERSION=1.0.0a239 CLIENT_VERSION=1.0.0a147 docker compose up -d
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. Compose uses `:?` so an
 unset or empty value fails immediately, and the supply-chain checks documented
-in `.env.example` and `docker-compose.yml` refuse `latest`, `dev` and other
+in `.env.example` and `docker/docker-compose.yml` refuse `latest`, `dev` and other
 floating tags. `ALLOW_UNPINNED_IMAGES=1` is the explicit, audited override for
 non-production use only.
 
@@ -120,10 +120,10 @@ startup rather than silently starting an unauthenticated service.
 | `ALLOW_UNPINNED_IMAGES` | `0` | Audited override for mutable tags in non-production; documented in `.env.example` and Compose comments |
 | `CI_REGISTRY_INSECURE` | `false` | Explicit opt-in for an insecure local registry (`.env.example`) |
 
-The backend image is built from [`Dockerfile`](../../../Dockerfile), which is
+The backend image is built from [`docker/Dockerfile`](../../../docker/Dockerfile), which is
 based on `python:3.14.8-slim-trixie`, installs runtime libraries, then drops
 the compiler toolchain and runs as the non-root `plexichat` user. Third-party
-images in Compose are digest-pinned; keep `image-digests.lock.json` and the SBOM
+images in Compose are digest-pinned; keep `docker/image-digests.lock.json` and the SBOM
 current as described in the Compose header.
 
 ### Database
@@ -354,7 +354,7 @@ Backend reservations default to `BACKEND_CPU_RESERVATION=0.5` and
 
 ## Compose profiles
 
-`docker-compose.yml` uses feature profiles, not `dev` or `prod` profiles.
+`docker/docker-compose.yml` uses feature profiles, not `dev` or `prod` profiles.
 
 | Invocation | Additional services |
 | --- | --- |
@@ -386,7 +386,7 @@ DB_POOL_MAX_CONNECTIONS=25
 ```
 
 ```yaml
-# docker-compose.yml — overrides env_file for this container
+# docker/docker-compose.yml — overrides env_file for this container
 services:
   backend:
     environment:

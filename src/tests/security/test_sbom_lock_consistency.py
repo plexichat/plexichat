@@ -25,10 +25,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GENERATOR = REPO_ROOT / "scripts" / "generate_sbom.py"
 SBOM = REPO_ROOT / "sbom" / "python.cdx.json"
-RUNTIME_LOCK = REPO_ROOT / "requirements.txt"
-DEV_LOCK = REPO_ROOT / "requirements-dev.txt"
-RUNTIME_IN = REPO_ROOT / "requirements.in"
-DEV_IN = REPO_ROOT / "requirements-dev.in"
+RUNTIME_LOCK = REPO_ROOT / "requirements" / "base.txt"
+DEV_LOCK = REPO_ROOT / "requirements" / "dev.txt"
+RUNTIME_IN = REPO_ROOT / "requirements" / "base.in"
+DEV_IN = REPO_ROOT / "requirements" / "dev.in"
 
 PIN_RE = re.compile(r"(?m)^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)")
 HASH_RE = re.compile(r"--hash=sha256:([0-9a-fA-F]{64})")

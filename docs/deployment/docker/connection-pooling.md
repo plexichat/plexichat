@@ -2,7 +2,7 @@
 
 Plexichat keeps a bounded set of database connections open and reuses them across requests instead of opening a fresh connection for every request. Valkey uses the same idea with its own pool. This page explains where pool settings come from, how the fleet-wide connection budget turns them into per-worker limits, and how to observe and tune a running deployment.
 
-> All settings below are supplied in `.env` (start from `.env.example` at the repository root) and copied into the runtime config the backend loads from `/app/config/docker-config.yaml` (`PLEXICHAT_CONFIG` in `docker-compose.yml`, bind-mounted from `./config`). Built-in defaults live in `src/config_defaults.py`; the environment-to-config mapping lives in `src/server/config_loader.py`.
+> All settings below are supplied in `.env` (start from `.env.example` at the repository root) and copied into the runtime config the backend loads from `/app/config/docker-config.yaml` (`PLEXICHAT_CONFIG` in `docker/docker-compose.yml`, bind-mounted from `./config`). Built-in defaults live in `src/config_defaults.py`; the environment-to-config mapping lives in `src/server/config_loader.py`.
 
 ## How a request gets a connection
 
@@ -71,7 +71,7 @@ per_worker_min = min(configured_min, per_worker_max)
 ```
 
 * `total_budget`: `DATABASE_TOTAL_CONNECTION_BUDGET` environment variable, or `connection_pool.total_connection_budget`, or the built-in `90` (leaves headroom for migrations, backup jobs and admin `psql` sessions).
-* `replicas`: the first set of `BACKEND_REPLICAS`, `WEB_CONCURRENCY`, `UVICORN_WORKERS`, or `connection_pool.replicas`. `docker-compose.yml` passes `BACKEND_REPLICAS: ${BACKEND_REPLICAS:-1}` to each backend. Valid range 1–64.
+* `replicas`: the first set of `BACKEND_REPLICAS`, `WEB_CONCURRENCY`, `UVICORN_WORKERS`, or `connection_pool.replicas`. `docker/docker-compose.yml` passes `BACKEND_REPLICAS: ${BACKEND_REPLICAS:-1}` to each backend. Valid range 1–64.
 * `configured_max` / `configured_min`: the `max_connections` / `min_connections` values above, capped at 10000.
 
 Example: with the default budget of 90 and three replicas, `90 // 3 = 30` connections per worker, so a requested `DB_POOL_MAX_CONNECTIONS=100` resolves to 30 per worker (90 total). Raising `DB_POOL_MAX_CONNECTIONS` beyond the budget will **not** raise the effective ceiling unless you also raise the total budget or run fewer replicas.

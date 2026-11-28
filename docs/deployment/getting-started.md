@@ -1,6 +1,6 @@
 # Getting started with deployment
 
-Plexichat is a FastAPI application that serves a REST API, a WebSocket gateway, and the web client. This guide takes you from a fresh host to a verified, running server. The recommended production path is Docker Compose using the canonical `docker-compose.yml`; a from-source install is covered for small deployments and development.
+Plexichat is a FastAPI application that serves a REST API, a WebSocket gateway, and the web client. This guide takes you from a fresh host to a verified, running server. The recommended production path is Docker Compose using the canonical `docker/docker-compose.yml`; a from-source install is covered for small deployments and development.
 
 For the bigger picture, read the [deployment overview](overview.md), the [system requirements](requirements.md), or browse the [deployment index](index.md).
 
@@ -44,7 +44,7 @@ See [System requirements](requirements.md) for hardware, scaling, and bandwidth 
 
 ## Docker Compose deployment
 
-Docker Compose is the recommended production method. Run the commands below from the root of your backend checkout — the directory containing `docker-compose.yml`, `Dockerfile`, and `.env.example`. The checked-in Compose file is the canonical source; do not hand-write a minimal stack, because the backend waits on `db`, `valkey`, `rustfs-init`, and `clamav` before it starts.
+Docker Compose is the recommended production method. Run the commands below from the root of your backend checkout — the directory containing `docker/docker-compose.yml`, `docker/Dockerfile`, and `.env.example`. The checked-in Compose file is the canonical source; do not hand-write a minimal stack, because the backend waits on `db`, `valkey`, `rustfs-init`, and `clamav` before it starts.
 
 ### Step 1: Create the secrets file
 
@@ -71,7 +71,7 @@ export CLIENT_VERSION=1.0.0a147
 docker compose up -d
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` are required. `latest`, `dev`, and other floating tags are refused by default; `ALLOW_UNPINNED_IMAGES=1` is an explicit, audited override for non-production testing only. Third-party images are pinned by digest in `docker-compose.yml`.
+`BACKEND_VERSION` and `CLIENT_VERSION` are required. `latest`, `dev`, and other floating tags are refused by default; `ALLOW_UNPINNED_IMAGES=1` is an explicit, audited override for non-production testing only. Third-party images are pinned by digest in `docker/docker-compose.yml`.
 
 The stack starts these services:
 
@@ -88,7 +88,7 @@ The stack starts these services:
 
 Startup order is enforced with `depends_on` conditions (`service_healthy` and `service_completed_successfully`). The backend runs as non-root UID 10001 and publishes unprivileged ports only. See the [Docker architecture](docker/architecture.md) and [health checks](docker/healthchecks.md) for the full topology.
 
-To override ports or add host mounts, place a `docker-compose.override.yml` next to `docker-compose.yml`.
+To override ports or add host mounts, place a `docker-compose.override.yml` next to `docker/docker-compose.yml`.
 
 ### First boot
 
@@ -148,7 +148,7 @@ start_period: 10s
 ```
 
 ```yaml
-# backend healthcheck in docker-compose.yml
+# backend healthcheck in docker/docker-compose.yml
 test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v1/ready"]
 interval: 20s
 timeout: 10s
@@ -258,7 +258,7 @@ sudo apt install -y python3 python3-venv python3-dev git build-essential \
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip setuptools wheel
-pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements/base.txt
 ```
 
 Generate and check the configuration, then start the server:

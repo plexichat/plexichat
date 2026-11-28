@@ -8,14 +8,14 @@ This is a one-way copy: the source SQLite file is read, never modified, and the 
 
 Use PostgreSQL when you need multiple server processes, concurrent writers, replication, or high availability. SQLite is single-writer and is fine for development and small, mostly read deployments. See [Database configuration](configuration/config-database.md) and [Performance tuning](../performance.md).
 
-The bundled Docker Compose stack pins `postgres:18-alpine` (`docker-compose.yml`). Use PostgreSQL 18 on a self-managed server so behavior matches the containerized deployment.
+The bundled Docker Compose stack pins `postgres:18-alpine` (`docker/docker-compose.yml`). Use PostgreSQL 18 on a self-managed server so behavior matches the containerized deployment.
 
 ## Prerequisites
 
 - Stop the server, workers, and any clients that write to the SQLite database before you start. The migrator pages through the source in a deterministic order; concurrent writes can produce an inconsistent copy.
 - Back up the SQLite file. For this command the source path is `data/plexichat.db` relative to the current working directory (see the note about `--sqlite-path` below). The server's default config resolves to `$XDG_DATA_HOME/plexichat/plexichat.db` on Linux, with legacy installs keeping `~/.plexichat/data/plexichat.db` (`src/runtime_paths.py`).
 - Run from the repository root so `config/config.yaml` and `data/plexichat.db` resolve as expected.
-- Have the PostgreSQL driver available. `pg8000==1.31.5` is a pinned project dependency in `requirements.txt`. Install the project requirements in the environment you use for the migration, or install just the driver with `pip install pg8000`.
+- Have the PostgreSQL driver available. `pg8000==1.31.5` is a pinned project dependency in `requirements/base.txt`. Install the project requirements in the environment you use for the migration, or install just the driver with `pip install pg8000`.
 - Make sure the target database is empty. The migrator deletes all rows in each target table before copying it.
 - Use a PostgreSQL user that owns the target tables or has `CREATE` and `TRIGGER` privileges. The migration system creates tables and indexes; the search indexer creates triggers and GIN indexes; the cloner calls `pg_get_serial_sequence`/`setval` to reset `SERIAL` sequences. The cloner also attempts `SET session_replication_role = 'replica'` to skip foreign-key checks during bulk insert. That requires superuser; if it is denied, the cloner logs a warning and continues with foreign-key checks active.
 

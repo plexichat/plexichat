@@ -28,8 +28,8 @@ import sys
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_RUNTIME_LOCK = _REPO_ROOT / "requirements.txt"
-_DEV_LOCK = _REPO_ROOT / "requirements-dev.txt"
+_RUNTIME_LOCK = _REPO_ROOT / "requirements" / "base.txt"
+_DEV_LOCK = _REPO_ROOT / "requirements" / "dev.txt"
 
 _PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)")
 _HASH_RE = re.compile(r"^--hash=sha256:([0-9a-fA-F]{64})\s*\\?$")

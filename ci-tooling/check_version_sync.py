@@ -427,7 +427,7 @@ def check_compose(workspace: Path, issues: List[Issue]) -> None:
     and the hardened ``${BACKEND_VERSION:?message}`` form, which refuses to
     start without an explicit pinned release. Neither is version drift.
     """
-    path = workspace / "plexichat" / "docker-compose.yml"
+    path = workspace / "plexichat" / "docker" / "docker-compose.yml"
     text = read_text(path)
     if text is None:
         issues.append(
@@ -467,7 +467,7 @@ def check_endpoints(workspace: Path, issues: List[Issue]) -> None:
     """Verify key endpoint strings exist in the files that define/advertise them."""
     checks: List[Tuple[Path, List[str], str]] = [
         (
-            workspace / "plexichat" / "docker-compose.yml",
+            workspace / "plexichat" / "docker" / "docker-compose.yml",
             ["/api/v1/ready"],
             "compose backend healthcheck",
         ),

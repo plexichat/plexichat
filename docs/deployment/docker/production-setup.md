@@ -1,22 +1,22 @@
 # Production setup
 
-This guide deploys the Docker Compose stack defined by `docker-compose.yml` in this repository to a single production host. It covers pinned images, secret handling, TLS, network exposure, backups, scaling, and upgrades. Read [Docker architecture](architecture.md) for the service topology and [Access points](index.md#access-points) for the port map before continuing.
+This guide deploys the Docker Compose stack defined by `docker/docker-compose.yml` in this repository to a single production host. It covers pinned images, secret handling, TLS, network exposure, backups, scaling, and upgrades. Read [Docker architecture](architecture.md) for the service topology and [Access points](index.md#access-points) for the port map before continuing.
 
-All commands below are run from `plexichat/`, the directory that contains `docker-compose.yml`.
+All commands below are run from `plexichat/`, the directory that contains `docker/docker-compose.yml`.
 
 ## Prerequisites
 
 - Docker Engine 20.10 or later with Docker Compose 2.0 or later.
 - At least 4 GB RAM and 10 GB free disk space; 8 GB RAM is recommended. ClamAV keeps roughly 1.2 GB of signatures at rest and uses about 2.4 GB during a signature reload, so a host with scanning enabled needs the larger figure.
 - A DNS name and a valid TLS certificate for real users. The stack generates a self-signed certificate on first boot; replace it before going public.
-- Pinned release tags for both `BACKEND_VERSION` and `CLIENT_VERSION`. Both variables are **required** by `docker-compose.yml`; deploy and config verification reject `latest`, `dev`, and other floating tags unless `ALLOW_UNPINNED_IMAGES=1` is explicitly set for audited, non-production use.
+- Pinned release tags for both `BACKEND_VERSION` and `CLIENT_VERSION`. Both variables are **required** by `docker/docker-compose.yml`; deploy and config verification reject `latest`, `dev`, and other floating tags unless `ALLOW_UNPINNED_IMAGES=1` is explicitly set for audited, non-production use.
 - A backup destination. The local `backup_repo` volume is convenient for fast recovery but is deleted by `docker compose down -v`; configure `BACKUP_SECONDARY_REPO` for off-site snapshots.
 
 ## Pre-production checklist
 
 - [ ] `.env` was created from `.env.example` with `umask 077`, is mode `0600`, and is never committed.
 - [ ] Strong, unique values are set for `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `BACKUP_RESTIC_PASSWORD`. Compose uses `${VAR:?...}` expansion for these, so an unset or empty value fails fast instead of starting an unauthenticated service.
-- [ ] `BACKEND_VERSION` and `CLIENT_VERSION` are explicit release tags. Third-party image refs are digest-pinned in `docker-compose.yml` and tracked in `image-digests.lock.json`; `make verify-supply-chain` passes.
+- [ ] `BACKEND_VERSION` and `CLIENT_VERSION` are explicit release tags. Third-party image refs are digest-pinned in `docker/docker-compose.yml` and tracked in `docker/image-digests.lock.json`; `make verify-supply-chain` passes.
 - [ ] Real TLS certificates are ready to replace the generated self-signed pair in the `certs` volume.
 - [ ] The firewall exposes only 80/TCP and 443/TCP to untrusted networks. Direct backend ports are restricted.
 - [ ] `BACKUP_SECONDARY_REPO` is configured and at least one restore has been tested.
@@ -86,7 +86,7 @@ Set `PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1` in `.env` to disable the disk write;
 
 Generate every secret independently (`openssl rand -base64 32`) and keep `.env` in a secret manager rather than in Git. The Compose file fails fast when `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, or `BACKUP_RESTIC_PASSWORD` is empty or unset.
 
-The first-party `backend`, `client`, and `backup` images use `${BACKEND_VERSION:?...}` and `${CLIENT_VERSION:?...}`; there is no floating default. Third-party images are pinned to concrete tags **and** SHA256 digests (PostgreSQL 18, Valkey 9.1.1, RustFS 1.0.0, ClamAV 1.5.4, and the optional search/moderation images), recorded in `image-digests.lock.json`. Verify a deployment before promoting it:
+The first-party `backend`, `client`, and `backup` images use `${BACKEND_VERSION:?...}` and `${CLIENT_VERSION:?...}`; there is no floating default. Third-party images are pinned to concrete tags **and** SHA256 digests (PostgreSQL 18, Valkey 9.1.1, RustFS 1.0.0, ClamAV 1.5.4, and the optional search/moderation images), recorded in `docker/image-digests.lock.json`. Verify a deployment before promoting it:
 
 ```bash
 make verify-supply-chain
@@ -278,7 +278,7 @@ docker compose exec backup /scripts/backup.sh run
 docker compose exec db pg_dump -U plexichat plexichat > backup.sql
 ```
 
-3. Set the new pinned `BACKEND_VERSION` and `CLIENT_VERSION` in `.env`. If third-party pins change, update both `docker-compose.yml` and `image-digests.lock.json`, then rerun `make verify-supply-chain`.
+3. Set the new pinned `BACKEND_VERSION` and `CLIENT_VERSION` in `.env`. If third-party pins change, update both `docker/docker-compose.yml` and `docker/image-digests.lock.json`, then rerun `make verify-supply-chain`.
 4. Pull and recreate the services:
 
 ```bash

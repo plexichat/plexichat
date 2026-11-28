@@ -27,12 +27,12 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+COMPOSE_PATH = REPO_ROOT / "docker" / "docker-compose.yml"
 
 # Every in-repo file that shows an operator how to create/append a `.env`
 # holding Postgres/Valkey/S3/restic secrets. Each must document 0600.
 ENV_WRITE_PATHS = [
-    REPO_ROOT / "docker-compose.yml",
+    REPO_ROOT / "docker" / "docker-compose.yml",
     REPO_ROOT / ".env.example",
     REPO_ROOT / "docs/deployment/getting-started.md",
     REPO_ROOT / "docs/deployment/docker/quick-start.md",

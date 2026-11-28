@@ -44,7 +44,7 @@ Status colors:
 
 ### Backend API healthcheck
 
-The backend defines the same probe in `plexichat/Dockerfile` and `docker-compose.yml`.
+The backend defines the same probe in `plexichat/docker/Dockerfile` and `docker/docker-compose.yml`.
 
 *   **Liveness probe:** `GET /api/v1/ready` (`src/api/routes/health.py`). Returns `200` and `{"status": "ready"}` as soon as the HTTP server is bound. No database, Valkey, or filesystem check. Docker uses this probe.
 *   **Deep health:** `GET /api/v1/health` and `GET /health` (`src/api/routes/health.py` and `src/api/app.py`). Returns `status`, `version`, `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener`. Each metric is advisory and wrapped in `try/except`.
@@ -203,7 +203,7 @@ docker exec backup /scripts/backup.sh list
 ### Client (Nginx) healthcheck
 
 *   **Image:** `nginx:stable-alpine` (built from `plexichat-client/Dockerfile`)
-*   **Docker healthcheck:** None is defined in `docker-compose.yml`.
+*   **Docker healthcheck:** None is defined in `docker/docker-compose.yml`.
 
 **Manual test:**
 

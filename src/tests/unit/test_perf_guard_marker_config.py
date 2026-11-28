@@ -1,6 +1,6 @@
 """Keep the performance guards opt-in and separately runnable in CI.
 
-The main suite deselects ``performance`` in ``pytest.ini``; these tests are
+The main suite deselects ``performance`` in ``pyproject.toml``; these tests are
 marked with it so a normal run never pays their cost.  This module asserts the
 wiring stays that way: the marker is registered, ``--strict-markers`` is on,
 the default ``-m`` expression still excludes ``performance``, and every
@@ -15,19 +15,20 @@ Run with: pytest -m performance -n 0 src/tests/unit/test_perf_guard_marker_confi
 """
 
 from pathlib import Path
+import re
 
 import pytest
 
 pytestmark = pytest.mark.performance
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_PYTEST_INI = _REPO_ROOT / "pytest.ini"
+_PYPROJECT = _REPO_ROOT / "pyproject.toml"
 _GUARD_DIR = Path(__file__).resolve().parent
 
 
 def _ini_text():
-    assert _PYTEST_INI.is_file(), f"missing pytest.ini at {_PYTEST_INI}"
-    return _PYTEST_INI.read_text(encoding="utf-8")
+    assert _PYPROJECT.is_file(), f"missing pyproject.toml at {_PYPROJECT}"
+    return _PYPROJECT.read_text(encoding="utf-8")
 
 
 def test_performance_marker_is_registered(pytestconfig):
@@ -46,11 +47,9 @@ def test_strict_markers_enabled():
 def test_default_run_deselects_performance():
     """A plain pytest run must not execute the performance guards."""
     text = _ini_text()
-    deselect_lines = [
-        line.strip() for line in text.splitlines() if line.strip().startswith('-m "')
-    ]
-    assert deselect_lines, "no default -m deselection expression found"
-    assert any("not performance" in line for line in deselect_lines), (
+    match = re.search(r'"-m"\s*,\s*"([^"]*)"', text)
+    assert match, "no default -m deselection expression found in addopts"
+    assert "not performance" in match.group(1), (
         "the default -m expression no longer excludes performance tests"
     )
 

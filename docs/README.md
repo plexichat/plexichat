@@ -167,4 +167,4 @@ example `src/utils/encryption/core/keyring.py`); it is **not** a
 
 * [Main README](../README.md)
 * [Docker stack README](../docker/README.md)
-* [Compose file](../docker-compose.yml)
+* [Compose file](../docker/docker-compose.yml)

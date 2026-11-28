@@ -32,9 +32,9 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOCKERFILE = REPO_ROOT / "Dockerfile"
-DOCKERIGNORE = REPO_ROOT / ".dockerignore"
-COMPOSE = REPO_ROOT / "docker-compose.yml"
+DOCKERFILE = REPO_ROOT / "docker" / "Dockerfile"
+DOCKERIGNORE = REPO_ROOT / "docker" / ".dockerignore"
+COMPOSE = REPO_ROOT / "docker" / "docker-compose.yml"
 BACKUP_DOCKERFILE = REPO_ROOT / "docker/backup/Dockerfile"
 HEALTHCHECK_SCRIPT = REPO_ROOT / "docker/backup/scripts/healthcheck.sh"
 JANUS_COMPOSE = REPO_ROOT / "docker/janus/docker-compose.janus.yml"
@@ -124,7 +124,7 @@ def test_dockerignore_excludes_secrets_vcs_and_tests() -> None:
         for line in _read(DOCKERIGNORE).splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     }
-    for required in (".git", ".venv", ".env", ".secrets.baseline", "src/tests"):
+    for required in (".git", ".venv", ".env", ".ci/.secrets.baseline", "src/tests"):
         assert required in entries, f".dockerignore must exclude {required}"
     assert ".env.*" in entries and "**/.env" in entries, (
         ".dockerignore must exclude .env variants at any depth"

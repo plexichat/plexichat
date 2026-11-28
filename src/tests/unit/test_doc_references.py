@@ -27,7 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 REFERENCE = re.compile(
     r"([A-Za-z0-9_./-]+\."
     r"(?:py|ya?ml|json|toml|ini|conf|sh|md|ts|js|mjs|cjs|css|html)):(\d+)"
-    r"|\b(Dockerfile|Makefile):(\d+)"
+    r"|([A-Za-z0-9_./-]*(?:Dockerfile|Makefile)):(\d+)"
 )
 LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 DOC_GLOBS = ("README.md", "docs/**/*.md", "src/**/*.md")
