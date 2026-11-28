@@ -5,6 +5,8 @@ Base service with common functionality.
 from typing import Any, Optional
 import functools
 import hashlib
+import json
+import math
 import os
 import threading
 import time
@@ -105,6 +107,106 @@ def _get_relationships_module():
     except Exception as e:
         logger.debug(f"Relationships module unavailable for DM privacy checks: {e}")
     return None
+
+
+# --- Bounded decode of the peer-writable shared messaging cache -------------
+# ``msg_cache:{Service}:{key}`` is written into the shared Valkey cache by
+# whichever worker resolved the value (``_cache_set`` -> ``cache_set``), so a
+# sibling worker -- or any peer with cache-write access -- can place an
+# arbitrary JSON document under any such key.  The old reader fed the raw text
+# straight through ``cache_get``'s ``json.loads`` and ``reconstruct_object``
+# (both unbounded) and installed the result into this worker's ``self._cache``
+# before any check.  Later reads serve that local copy verbatim and callers
+# such as ``ParticipantService.is_participant`` use it as an authz decision.
+# Decode under hard byte/depth/node/string/key/sequence ceilings and fail
+# closed (``None`` -> miss, nothing installed) on any violation.
+MAX_CACHED_SERVICE_VALUE_BYTES = 512 * 1024
+MAX_CACHED_SERVICE_VALUE_DEPTH = 32
+MAX_CACHED_SERVICE_VALUE_NODES = 16384
+MAX_CACHED_SERVICE_VALUE_STRING_CHARS = 256 * 1024
+MAX_CACHED_SERVICE_VALUE_KEY_CHARS = 512
+MAX_CACHED_SERVICE_VALUE_KEYS = 2048
+MAX_CACHED_SERVICE_VALUE_SEQUENCE = 8192
+
+
+def decode_cached_service_value(raw: Any) -> Optional[Any]:
+    """Return *raw* within hard shape/size bounds, else ``None`` (a miss).
+
+    Accepts raw JSON text/bytes (the byte ceiling is applied *before*
+    ``json.loads``) as well as an already-decoded JSON value.  The walk is
+    iterative so attacker-controlled nesting cannot exhaust the Python stack,
+    and ``raw`` is never mutated.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            text = (
+                bytes(raw).decode("utf-8")
+                if isinstance(raw, (bytes, bytearray))
+                else raw
+            )
+        except UnicodeDecodeError:
+            return None
+        if len(text.encode("utf-8")) > MAX_CACHED_SERVICE_VALUE_BYTES:
+            return None
+        try:
+            value = json.loads(text)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    else:
+        value = raw
+
+    stack = [(value, 1)]
+    nodes = 0
+    total_bytes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if (
+            nodes > MAX_CACHED_SERVICE_VALUE_NODES
+            or depth > MAX_CACHED_SERVICE_VALUE_DEPTH
+        ):
+            return None
+        if node is None or isinstance(node, bool):
+            total_bytes += 5
+        elif isinstance(node, int):
+            total_bytes += 20
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return None
+            total_bytes += 24
+        elif isinstance(node, str):
+            if len(node) > MAX_CACHED_SERVICE_VALUE_STRING_CHARS:
+                return None
+            encoded_len = len(node.encode("utf-8"))
+            if encoded_len > MAX_CACHED_SERVICE_VALUE_STRING_CHARS:
+                return None
+            total_bytes += encoded_len
+        elif isinstance(node, (list, tuple)):
+            if len(node) > MAX_CACHED_SERVICE_VALUE_SEQUENCE:
+                return None
+            total_bytes += 1
+            for item in node:
+                stack.append((item, depth + 1))
+        elif isinstance(node, dict):
+            if len(node) > MAX_CACHED_SERVICE_VALUE_KEYS:
+                return None
+            total_bytes += 1
+            for key, item in node.items():
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or len(key) > MAX_CACHED_SERVICE_VALUE_KEY_CHARS
+                ):
+                    return None
+                total_bytes += len(key.encode("utf-8"))
+                stack.append((item, depth + 1))
+        else:
+            # Unexpected Python object from a shared cache: refuse rather than
+            # let reconstruct_object reflect into it.
+            return None
+        if total_bytes > MAX_CACHED_SERVICE_VALUE_BYTES:
+            return None
+    return value
 
 
 class BaseService:
@@ -236,12 +338,29 @@ class BaseService:
             del self._cache[key]
 
         # 2. Try Valkey
-        from src.core.database import cache_get, valkey_available
+        from src.core.database import cache_get, get_valkey_client, valkey_available
 
         if not valkey_available():
             return default
 
         cache_key = f"msg_cache:{self.__class__.__name__}:{key}"
+
+        # The shared entry is peer-writable: bound the raw payload BEFORE
+        # cache_get feeds it to json.loads/reconstruct_object and before we
+        # install it into self._cache (later reads serve that copy verbatim,
+        # and callers use it as an authz decision). A violation fails closed.
+        client = get_valkey_client()
+        if client is not None and hasattr(client, "get"):
+            try:
+                raw = client.get(cache_key)
+            except Exception:
+                raw = None
+            if raw is not None and decode_cached_service_value(raw) is None:
+                logger.debug(
+                    f"Rejecting unbounded shared messaging cache value for {cache_key}"
+                )
+                return default
+
         valkey_val = cache_get(cache_key)
         if valkey_val is not None:
             # Store back in local memory for even faster subsequent access
