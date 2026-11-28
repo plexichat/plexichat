@@ -51,6 +51,10 @@ _MISSING = object()
 #: supplied", so ``None`` cannot double as the unset marker.
 _CHANNEL_EXISTS_UNSET = object()
 
+#: Sentinel for ``_build_dispatch_payload``'s fan-out-supplied replay scope.
+#: ``None`` is a legitimate (scope-less) verdict, so it cannot double as unset.
+_REPLAY_SCOPE_UNSET = object()
+
 #: ``SECURITY_ALERT`` actions that actually revoke the principal's sessions.
 #: These events arrive from sibling workers over the trusted Valkey event bus
 #: (never from a gateway client) and must therefore close the receiving
@@ -421,7 +425,9 @@ class GatewayDispatcher:
 
             if data_key is None:
                 data_key = freeze_payload(event.data)
-            payload = self._build_dispatch_payload(connection, event, data_key=data_key)
+            payload = self._build_dispatch_payload(
+                connection, event, data_key=data_key, replay_scope=live_scope
+            )
             tasks.append(self._send_to_connection(connection, payload))
 
         if tasks:
@@ -1022,11 +1028,14 @@ class GatewayDispatcher:
         event: Event,
         *,
         data_key: Optional[Any] = None,
+        replay_scope: Any = _REPLAY_SCOPE_UNSET,
     ) -> Dict[str, Any]:
         """Build a DISPATCH payload from an event.
 
-        ``data_key`` is the fan-out's pre-frozen structural key. Single-target
-        callers leave it unset and the cache computes it as before.
+        ``data_key`` is the fan-out's pre-frozen structural key. ``replay_scope``
+        is the fan-out's already-derived replay verdict. Single-target callers
+        leave both unset and they are computed as before. The replay scope is
+        a function of the event alone, so a fan-out must not repeat it per viewer.
         """
         seq = connection.increment_sequence()
         payload = {
@@ -1055,7 +1064,11 @@ class GatewayDispatcher:
             self._session_manager.record_event(
                 connection.session_id,
                 payload,
-                authz_scope=_event_replay_scope(event),
+                authz_scope=(
+                    _event_replay_scope(event)
+                    if replay_scope is _REPLAY_SCOPE_UNSET
+                    else replay_scope
+                ),
             )
 
         return payload
@@ -1160,6 +1173,9 @@ class GatewayDispatcher:
         # ``dispatch_raw_to_users``; this path was the last identical-payload
         # fan-out still rebuilding the key per recipient.
         data_key = freeze_payload(event.data)
+        # The replay verdict is derived from the event alone (identical for
+        # every member), so resolve it once instead of once per recipient.
+        replay_scope = _event_replay_scope(event)
         for conn in connections:
             if not conn.is_authenticated:
                 continue
@@ -1169,7 +1185,9 @@ class GatewayDispatcher:
             if not filter_event_by_intents(event, conn.intents):
                 continue
 
-            payload = self._build_dispatch_payload(conn, event, data_key=data_key)
+            payload = self._build_dispatch_payload(
+                conn, event, data_key=data_key, replay_scope=replay_scope
+            )
             tasks.append(self._send_to_connection(conn, payload))
 
         if tasks:
