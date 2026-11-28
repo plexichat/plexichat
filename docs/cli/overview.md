@@ -6,45 +6,80 @@ description: Command-line interface reference for the Plexichat server
 
 # Plexichat CLI reference
 
-`python main.py` is the only server entry point. The root `main.py` is a thin
-wrapper that adds `src/` to `sys.path` and delegates to `src.cli.main.main()`;
-argument parsing and every subcommand live in `src/cli/main.py`.
+`python main.py` is the only supported server entry point. The repository-root
+`main.py` is deliberately thin: it puts the project root and `src/` on
+`sys.path`, then imports and calls `src.cli.main.main()`. All argument parsing,
+dispatch, and startup logic lives in `src/cli/main.py`.
 
 ## Synopsis
 
 ```bash
-python main.py [global-options] [subcommand] [subcommand-options]
+python main.py [global-option ...] [subcommand] [subcommand-option ...]
 ```
 
-* `python main.py --help` lists the subcommands. `python main.py <subcommand> --help` shows help for a single subcommand.
-* Global options go **before** the subcommand. When no subcommand is present, `start` is injected, so `python main.py --config ci.yaml` is equivalent to `python main.py --config ci.yaml start` (`_inject_default_subcommand` in `src/cli/main.py`).
-* A misspelled subcommand produces a `Did you mean ...?` suggestion (`_SuggestionParser` in `src/cli/main.py`).
+- `python main.py --help` lists the subcommands; `python main.py <subcommand>
+  --help` (or `-h`) shows the flags for one subcommand.
+- Global options (`--config`, `--host`, `--port`) must appear **before** the
+  subcommand.
+- `_inject_default_subcommand()` appends `start` when no recognised subcommand
+  token appears in argv, so `python main.py --config ci.yaml` is equivalent to
+  `python main.py --config ci.yaml start`.
+- A misspelled subcommand is handled by `_SuggestionParser`, which appends a
+  `Did you mean '…'?` line built from `difflib.get_close_matches` (up to three
+  suggestions).
 
 ### Global options
 
-| Option | Description |
+| Option | Effect |
 |---|---|
-| `--config PATH` | Path to a YAML config file. Takes precedence over `PLEXICHAT_CONFIG` and over auto-detection (`src/cli/main.py`, `src/server/config_loader.py`). |
-| `--host HOST` | Bind address override. Falls back to `HOST`, then `server.host` (default `127.0.0.1`). |
-| `--port PORT` | Bind port override (integer). Falls back to `PORT`, then `server.port` (default `8000`). |
+| `--config PATH` | Load this YAML file. Highest precedence, ahead of `PLEXICHAT_CONFIG` and auto-detection. |
+| `--host HOST` | Bind address override: `--host` → `HOST` → `server.host` (default `127.0.0.1`). |
+| `--port PORT` | Bind port override (integer): `--port` → `PORT` → `server.port` (default `8000`). |
 
-## Subcommands at a glance
+## Subcommands
 
 | Subcommand | Purpose | Binds a port? |
 |---|---|---|
 | `start` | Start the API server (the default) | Yes |
-| `pre-flight` | Run the full startup sequence, then exit | No |
-| `self-test` | Boot a local server, run the API self-test suite, then exit | Yes (except `--status --base-url`) |
+| `pre-flight` | Run the complete startup sequence, then exit | No |
+| `self-test` | Boot a local server, run the API self-test suite, then exit | Yes, except `--status --base-url` |
 | `create-config` | Write a factory-default `config.yaml` | No |
 | `version` | Print the version string | No |
 | `rotate-secrets` | Rotate the webhook signature secret in the config file | No |
-| `reset-admin-password` | Recreate the admin user with a fresh password | No |
+| `reset-admin-password` | Recreate the bootstrap admin with a fresh password | No |
 | `migrate-db` | Apply pending database migrations | No |
 | `migrate-kek` | Validate, migrate, or roll back keyrings | No |
 
-## `start`
+## The shared startup sequence
 
-Start the API server. This is what a bare `python main.py` runs.
+`_run_startup()` in `src/cli/main.py` is used by `start`, `pre-flight`, and
+`self-test`; `reset-admin-password` calls it with `check_port=False`. In order:
+
+1. Create the runtime directories returned by `runtime_dirs()` in
+   `src/runtime_paths.py`: config, data, media, logs, and temp. Each is passed
+   through `guard_path()` and refused if it resolves inside the source checkout.
+2. Resolve the config file: `--config` → `PLEXICHAT_CONFIG` → `setup_config()`
+   auto-detection (user config → `/etc/plexichat/config.yaml` on Linux →
+   `<checkout>/config/config.yaml`), then apply environment overrides and
+   `harden_loaded_config()`.
+3. Resolve `host` and `port` from the CLI, the environment, or `server.*`.
+4. Check that the port is free with `_check_port_available()`. This runs before
+   logging is configured, so a conflict is reported directly on stderr as
+   `Port <port> on <host> is already in use - cannot start` and exits `1`.
+5. Configure logging with `setup_logging()`; `LOG_LEVEL` overrides
+   `logging.level`.
+6. Auto-generate a placeholder `media.signing_key` with
+   `_ensure_media_signing_key()`, then run `_check_security_keys()`.
+7. Call `server.validate_config()`; on failure exit `1` unless
+   `NO_STRICT_CONFIG=true`.
+8. Run `setup_utilities()`, then `initialize_modules()` to obtain the database
+   and core modules.
+9. Build the FastAPI application with `create_application()`, which serves REST
+   endpoints under `/api/v1` and the WebSocket gateway at `/gateway`.
+
+The function returns `(server, host, port, config_path)`.
+
+## `start`
 
 ```bash
 python main.py
@@ -53,20 +88,13 @@ python main.py --host 0.0.0.0 --port 8080 start
 python main.py --config config/production.yaml start
 ```
 
-`_run_startup()` in `src/cli/main.py` performs these steps in order:
-
-1. Create the platform runtime directories (`config`, `data`, `media`, `logs`, `temp`) via `runtime_dirs()` in `src/runtime_paths.py`. A resolved path inside the source checkout is refused.
-2. Load configuration from `--config` / `PLEXICHAT_CONFIG`, or auto-detect the user config, then `/etc/plexichat/config.yaml`, then `<checkout>/config/config.yaml` (`setup_config()` in `src/server/config_loader.py`).
-3. Set up logging and check security keys (`_check_security_keys`, `_ensure_media_signing_key`).
-4. Validate config types with `server.validate_config()`; a failure exits `1` unless `NO_STRICT_CONFIG=true`.
-5. Initialize utilities, licensing, and keyrings (`setup_utilities()`), then all core modules (`initialize_modules()`).
-6. Build the FastAPI app (`create_application()`), which mounts REST routes under `/api/v1` and the WebSocket gateway at `/gateway` (`src/api/websocket/gateway.py`).
-
-`start` then calls `server.run(host, port)`. If the server requests a restart, the CLI re-execs itself with `os.execv`.
+`_cmd_start()` calls the startup sequence and then `server.run(host, port)`.
+TLS is enabled by `tls.enabled` or `tls.auto_generate_self_signed`. If `run()`
+returns a truthy restart request, the CLI re-executes itself with
+`os.execv(sys.executable, [sys.executable] + sys.argv)`; otherwise it logs
+`Server shutdown complete`.
 
 ## `pre-flight`
-
-Run the same startup sequence as `start` but do not bind a port. Use it as a CI gate or before a restart.
 
 ```bash
 python main.py pre-flight
@@ -74,11 +102,19 @@ python main.py --config config/staging.yaml pre-flight
 python main.py --config config/ci.yaml pre-flight || exit 1
 ```
 
-On success the command logs `Pre-flight checks passed` and `No port was bound`, then exits `0`. Any startup failure exits `1` (`_cmd_pre_flight` in `src/cli/main.py`).
+Runs the same startup sequence, including the port-availability check, but
+never serves requests. On success it logs:
+
+```
+Pre-flight checks passed: configuration is valid.
+All modules initialized successfully. No port was bound.
+The server is ready to start. Run 'python main.py start' to serve.
+```
+
+and exits `0`. Any startup failure exits `1`. The port check is still performed,
+so a pre-flight aimed at an already occupied bind address fails.
 
 ## `self-test`
-
-Boot a local server on `127.0.0.1`, run the automated API self-test suite against it, then shut down. Exit `0` on success, `1` on failure.
 
 ```bash
 python main.py self-test
@@ -88,70 +124,106 @@ python main.py self-test --status --base-url https://example.com
 python main.py self-test --purge-residue
 ```
 
-| Flag | Behavior (`src/cli/main.py`, `src/cli/selftest.py`, `src/cli/status_probe.py`) |
+`_cmd_self_test()` rejects two combinations before doing any work:
+
+- `--base-url` without `--status` → `Error: --base-url requires --status`, exit `2`.
+- `--purge-residue` together with `--status` → `Error: --purge-residue cannot be
+  combined with --status`, exit `2`.
+
+| Flag | Behavior |
 |---|---|
-| `--unlicensed` | Opt-in mode that excludes license-gated endpoints (for example `/api/v1/admin/plexijoin/*`) from the run. It is never inferred from local license state. Without the flag those routes remain in the suite: on a free install a `403` is recorded as an expected denial, while a licensed install must still answer `2xx`. |
-| `--status` | Read-only liveness mode. Four unauthenticated probes run with no test allowances: `GET /health`, `GET /api/v1/status` (requires `X-RateLimit-Limit` and `X-RateLimit-Remaining`), `GET /openapi.json` (requires a non-empty `paths` object), and `GET /api/v1/version`. Nothing is created or mutated. |
-| `--base-url URL` | Status-mode target, for example `https://example.com`. Valid **only** with `--status`; no local server is started and the checks run remotely. It exits `2` without `--status`. |
-| `--purge-residue` | Run only the account-purge residue check and exit: purge a throwaway account through the admin endpoint, then read the database back to prove its server, channel, conversation, and uploaded file were removed. Opt-in and never part of the default suite because it deletes an account. Cannot be combined with `--status` (exit `2`). See [Account-purge residue check](../admin/purge-residue-check.md). |
+| `--unlicensed` | Opt-in. Excludes license-gated endpoints such as `/api/v1/admin/plexijoin/*` from the run; never inferred from local license state. Without it those routes stay in the suite: a `403` from a license-gated route on a free install is recorded as an EXPECTED DENIAL, while a licensed install must answer `2xx`. |
+| `--status` | Read-only liveness mode: four unauthenticated probes, no fixtures, no mutations, no test allowances. Without `--base-url` a local server is still booted and the checks run against it. |
+| `--base-url URL` | Remote status target such as `https://example.com`. No local server is started and no application code is imported; the dependency-free probe in `src/cli/status_probe.py` performs the checks. Valid only with `--status`. |
+| `--purge-residue` | Run only the account-purge residue check: purge a throwaway account through the admin endpoint, then read the database back to prove its server, channel, conversation, and upload were removed. Opt-in because it deletes an account; never part of the default suite. See [Account-purge residue check](../admin/purge-residue-check.md). |
+
+Status mode probes (all must return HTTP `200`; two also validate response
+content):
+
+| Check | Request | Extra condition |
+|---|---|---|
+| `status_health` | `GET /health` | — |
+| `status_api` | `GET /api/v1/status` | `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers present |
+| `status_openapi` | `GET /openapi.json` | JSON body has a non-empty `paths` object |
+| `status_version` | `GET /api/v1/version` | — |
+
+In local mode, `handle_selftest()` sets `PLEXICHAT_SELF_TEST=1` (except in status
+mode), starts `uvicorn` on `127.0.0.1`, polls `/health` for up to 20 seconds,
+runs `SelfTestRunner.run_all()` (or `run_purge_residue()`), and tears everything
+down on every exit path. Exit `0` means every check passed, `1` means a failure,
+and `2` means an invalid flag combination.
 
 ## `create-config`
-
-Write a default `config.yaml` containing all factory defaults, then exit.
 
 ```bash
 python main.py create-config
 ```
 
-The only write target is the user config directory returned by `writable_config_dirs()` in `src/runtime_paths.py`: `$XDG_CONFIG_HOME/plexichat` on a fresh Linux install, or legacy `~/.plexichat/config` for an existing install. The system directory `/etc/plexichat` and the source checkout are never write targets. If `config.yaml` already exists there, the command is a no-op and prints the existing path (`_cmd_create_config` in `src/cli/main.py`).
+Writes `config.yaml` with `server.get_default_config()` into the first writable
+directory from `writable_config_dirs()` — on a fresh Linux install
+`$XDG_CONFIG_HOME/plexichat/config.yaml` (default
+`~/.config/plexichat/config.yaml`), or `~/.plexichat/config/config.yaml` for a
+legacy install. `/etc/plexichat` and the source checkout are never write
+targets. If the file already exists, the command prints its path and makes no
+changes.
 
 ## `version`
-
-Print the server version string and exit. The value comes from `VERSION` in `src/server/lifecycle.py`.
 
 ```bash
 python main.py version
 # Plexichat Server 1.0.0a239
 ```
 
-## `rotate-secrets`
+Prints `Plexichat Server <VERSION>`, where `VERSION` is defined in
+`src/server/lifecycle.py` and stamped into generated configs by
+`src/config_defaults.py`.
 
-Regenerate `applications.webhook_signature_secret` with `secrets.token_hex(32)` and rewrite the config file in place.
+## `rotate-secrets`
 
 ```bash
 python main.py rotate-secrets
 python main.py --config config/production.yaml rotate-secrets
 ```
 
-The config path comes from `--config`, `PLEXICHAT_CONFIG`, or auto-detection, in that order. Back the file up before rotating it in production (`_cmd_rotate_secrets` in `src/cli/main.py`).
+Regenerates `applications.webhook_signature_secret` with
+`secrets.token_hex(32)` and rewrites the resolved config file with the full
+in-memory config. The path comes from `--config`, `PLEXICHAT_CONFIG`, or
+auto-detection, in that order. Back the file up before rotating it in
+production.
 
 ## `reset-admin-password`
-
-Recreate the bootstrap admin user when its password has been lost.
 
 ```bash
 python main.py reset-admin-password
 ```
 
-The command runs startup without a port check, calls `ensure_admin_user(db, force=True)`, deletes the existing admin row if present, creates a new one, prints the fresh password once, and writes it to `~/.plexichat/admin_credentials.txt` with mode `0600` (`src/core/admin/auth/helpers.py`). OTP setup is required on the first login with the new password.
+Runs the startup sequence without the port check, then calls
+`ensure_admin_user(db, force=True)` from `src/core/admin/auth`. With `force=True`
+the existing `admin` row and its sessions and role assignments are deleted, a
+fresh password is generated and hashed with Argon2id, and the new row is created
+with `must_setup_otp=1`. The plaintext password is printed once and, unless
+`PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1` is set, written atomically with mode
+`0600` to `~/.plexichat/admin_credentials.txt`. OTP setup is required on the
+first login with the new password.
 
 ## `migrate-db`
-
-Apply all pending database migrations, print a summary, and exit.
 
 ```bash
 python main.py migrate-db
 python main.py migrate-db --dry-run
 ```
 
-`--dry-run` simulates the migrations without writing changes (default `false`). Exit `0` on success, `1` on failure. See [Migrations](../migrations.md).
+Prints `Migration Status: <applied> applied, <pending> pending`, then applies
+pending migrations and prints a summary. `--dry-run` prints
+`DRY RUN: no changes will be made.` and simulates without writing. Exit `0` on
+success, `1` on failure. Note that this handler calls `config.setup()` with
+`<checkout>/config/config.yaml` directly; it does not consume `--config`,
+`PLEXICHAT_CONFIG`, or the XDG config path. See [Migrations](../migrations.md).
 
 ## `migrate-kek`
 
-Validate, migrate, or roll back Key Encryption Keys (KEKs) for the configured keyrings.
-
 ```bash
-# Validate integrity without changing anything
+# Validate all keyrings without changing anything
 python main.py migrate-kek --kek-validate --kek-all
 
 # Migrate one keyring from one KEK env var to another
@@ -162,7 +234,7 @@ python main.py migrate-kek --kek-keyring message_keyring.json \
 # Migrate every keyring to one new KEK
 python main.py migrate-kek --kek-all --kek-new-env PLEXICHAT_SYSTEM_KEY
 
-# Roll back a keyring from its backup
+# Roll a keyring back from its backup
 python main.py migrate-kek --kek-rollback --kek-keyring message_keyring.json
 
 # Dry run before a real migration
@@ -172,80 +244,106 @@ python main.py migrate-kek --kek-keyring message_keyring.json \
   --kek-dry-run
 ```
 
-| Option | Description |
+| Option | Effect |
 |---|---|
-| `--kek-keyring FILE` | Keyring file to act on, for example `message_keyring.json`. |
+| `--kek-keyring FILE` | Keyring to act on, e.g. `message_keyring.json`. |
 | `--kek-old-env VAR` | Environment variable holding the old KEK. |
-| `--kek-new-env VAR` | Environment variable holding the new KEK. Required by `--kek-all`. |
+| `--kek-new-env VAR` | Environment variable holding the new KEK; required by `--kek-all`. |
 | `--kek-all` | Process all keyrings. |
-| `--kek-validate` | Check keyring integrity without making changes. |
-| `--kek-rollback` | Restore a keyring from its backup file. |
-| `--kek-force` | Continue even if validation fails. |
-| `--kek-dry-run` | Simulate without writing changes. |
+| `--kek-validate` | Check decryptability without changing files. |
+| `--kek-rollback` | Restore a keyring from its backup. |
+| `--kek-force` | Continue even when validation fails. |
+| `--kek-dry-run` | Simulate without writing. |
 
-See [Keyrings](../keyrings.md).
+`handle_migrate_kek()` in `src/cli/migrate_kek.py` validates combinations in
+this order: `--kek-validate` (honours `--kek-all`), `--kek-rollback` (requires
+`--kek-keyring`), `--kek-all` (requires `--kek-new-env`), then `--kek-keyring`
+(requires both `--kek-old-env` and `--kek-new-env`). Invalid or missing
+combinations print an error and exit `1`; every delegated operation exits `0` on
+success and `1` on failure. Known keyrings are `system_keyring.json`,
+`message_keyring.json`, and `file_keyring.json`, backed by
+`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, and `PLEXICHAT_MEDIA_KEY`. See
+[Keyrings](../keyrings.md).
 
 ## Runtime paths and config discovery
 
-Linux defaults follow the XDG Base Directory Specification; macOS and Windows keep the historic home-based layout (`src/runtime_paths.py`):
+`src/runtime_paths.py` is authoritative for directory-producing config values.
+Linux defaults follow the XDG Base Directory Specification; macOS, Windows, and
+any install that already has `~/.plexichat` keep the legacy layout and emit a
+one-time deprecation warning.
 
-| Purpose | Linux default | Legacy layout |
+| Purpose | Linux (XDG) default | Legacy layout |
 |---|---|---|
 | Config | `$XDG_CONFIG_HOME/plexichat` (`~/.config/plexichat`) | `~/.plexichat/config` |
 | Data | `$XDG_DATA_HOME/plexichat` (`~/.local/share/plexichat`) | `~/.plexichat/data` |
 | State / logs | `$XDG_STATE_HOME/plexichat/logs` (`~/.local/state/plexichat/logs`) | `~/.plexichat/logs` |
 | Cache / temp | `$XDG_CACHE_HOME/plexichat` (`~/.cache/plexichat`) | `~/.plexichat/temp` |
 
-If `~/.plexichat` already exists, that install keeps its layout and emits a one-time deprecation warning pointing at XDG.
+Config precedence, highest first: `--config` / `PLEXICHAT_CONFIG` → user config
+→ `/etc/plexichat/config.yaml` (Linux, read-only) → `<checkout>/config/config.yaml`
+(development fallback) → built-in defaults from `src/config_defaults.py`.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory values are anchored to the relevant base, never
+to the process working directory, and any value resolving inside the source
+checkout is rejected with an error naming the key.
 
-Config precedence, highest first: `--config` / `PLEXICHAT_CONFIG` → user config → `/etc/plexichat/config.yaml` (Linux, read-only) → `<checkout>/config/config.yaml` (development fallback) → built-in defaults from `src/config_defaults.py`. `PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and data bases. Relative directory-producing values are anchored to those bases, never to the process working directory, and any value resolving inside the source checkout is rejected with an error naming the key. PlexiSum's development opt-in resolves under `<data-root>/dev`.
-
-To migrate an existing install, move `config/config.yaml` and the `data`, `logs`, `media`, `temp`, and `certs` directories into the XDG locations above, then remove `~/.plexichat`. See [Configuration](../configuration.md) and [Default configuration](../default-config.md).
+To migrate an existing install, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG locations above,
+then remove `~/.plexichat`. See [Configuration](../configuration.md) and
+[Default configuration](../default-config.md).
 
 ## Configuration keys
 
-`config.yaml` uses the keys declared in `src/config_defaults.py`. Common mistakes:
+`config.yaml` uses the keys declared in `src/config_defaults.py`. Common
+mistakes:
 
-| Wrong | Correct | Notes |
+| Wrong | Correct | Default |
 |---|---|---|
-| `api.host`, `api.port`, `api.workers` | `server.host`, `server.port`, `server.reload` | Binding lives under `server`. |
-| `api.prefix` | `api.api_prefix` | Default `/api/v1`. |
-| Nested `cors.*` object | Flat `api.cors_*` keys | For example `api.cors_origins`, `api.cors_allow_methods`. |
-| `api.ssl` | top-level `tls` | TLS is its own section. |
-| assuming `mediasoup` | `voice.sfu_backend` | Default backend is `aiortc`; `mediasoup` and `janus` are opt-in. |
+| `api.host`, `api.port`, `api.workers` | `server.host`, `server.port`, `server.reload` | `127.0.0.1`, `8000`, `false` |
+| `api.prefix` | `api.api_prefix` | `/api/v1` |
+| Nested `cors.*` object | Flat `api.cors_*` keys, e.g. `api.cors_origins`, `api.cors_allow_methods` | — |
+| `api.ssl` | Top-level `tls` | — |
+| assuming `mediasoup` | `voice.sfu_backend` | `aiortc` (`mediasoup` and `janus` are opt-in) |
 
-Always confirm a key against `src/config_defaults.py` before editing the server config.
+Always confirm a key against `src/config_defaults.py` before editing the server
+config.
 
 ## Environment variables
 
-`_apply_env_overrides()` in `src/server/config_loader.py` maps these variables onto the in-memory config. The CLI also reads a few directly (`src/cli/main.py`).
+`_apply_env_overrides()` in `src/server/config_loader.py` maps these onto the
+in-memory config; `src/cli/main.py` reads a few directly.
 
 | Variable | Effect |
 |---|---|
-| `PLEXICHAT_CONFIG` | Config file path (alternative to `--config`). |
-| `PLEXICHAT_CONFIG_DIR` / `PLEXICHAT_DATA_DIR` | User config / data base directories. |
-| `HOST` / `PORT` | Bind address and port (override `server.host` / `server.port`). |
-| `NO_STRICT_CONFIG` | When `true`, do not exit on config validation failure. |
-| `LOG_LEVEL` | Logging level. |
-| `DATABASE_URL`, `POSTGRES_*` | Database connection settings. |
-| `DB_POOL_*` | Connection pool settings. |
-| `MONITORING_*` | Monitoring and alert thresholds. |
-| `VALKEY_*`, `SEARCH_*`, `SCANNER_*` | Corresponding service settings. |
-| `PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY` | KEKs used by `migrate-kek` and the crypto layer. |
+| `PLEXICHAT_CONFIG` | Config file path, alternative to `--config`. |
+| `PLEXICHAT_CONFIG_DIR`, `PLEXICHAT_DATA_DIR` | User config and data base directories. |
+| `HOST`, `PORT` | Bind address and port, overriding `server.host` / `server.port`. |
+| `NO_STRICT_CONFIG` | When `true`, continue even if `validate_config()` fails. |
+| `LOG_LEVEL` | Logging level (uppercased). |
+| `DATABASE_URL` | `postgres://`/`postgresql://` or `sqlite:///` connection; overrides the `database` section. |
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DBNAME`, `POSTGRES_SSLMODE` | Postgres connection fields used when `DATABASE_URL` is unset. |
+| `DB_POOL_MIN_CONNECTIONS`, `DB_POOL_MAX_CONNECTIONS`, `DB_POOL_CONNECT_TIMEOUT`, `DB_POOL_MAX_IDLE_TIME`, `DB_POOL_VALIDATION_INTERVAL`, `DB_POOL_ENABLE_VALIDATION`, `DB_POOL_VALIDATION_QUERY` | Connection-pool settings; the validation query is restricted to `SELECT 1`, `SELECT 1;`, or `SELECT version();`. |
+| `MONITORING_ENABLED`, `MONITORING_LOG_INTERVAL`, `MONITORING_METRICS_ENABLED`, `MONITORING_ALERT_*` | Monitoring and alert thresholds. |
+| `SCANNER_ENABLED`, `SCANNER_HOST`, `SCANNER_PORT` | Media scanner settings. |
+| `VALKEY_ENABLED`, `VALKEY_PORT`, `VALKEY_DB`, `VALKEY_CONNECTION_POOL` | Valkey settings. |
+| `SEARCH_BACKEND`, `SEARCH_ENABLED`, `SEARCH_RESULT_LIMIT`, `SEARCH_BATCH_SIZE`, `SEARCH_WRITE_TIME_INDEXING`, `SEARCH_MEILISEARCH_HOST`, `SEARCH_MEILISEARCH_API_KEY`, `SEARCH_ELASTICSEARCH_HOSTS` | Search settings; `sqlite` is normalised to `sqlite_fts5` and `es` to `elasticsearch`. |
+| `PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY` | Key encryption keys used by the crypto layer and referenced by `migrate-kek`. |
 | `PLEXICHAT_SMTP_PASSWORD` | SMTP password for email. |
+| `PLEXICHAT_SELF_TEST` | Set internally by local `self-test` runs to allow loopback test fixtures; never set by `--status`. |
+| `PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS` | When `1`, `reset-admin-password` prints the password but skips the on-disk credential file. |
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success, including a passed `pre-flight` or `self-test`. |
-| `1` | General failure: invalid config, failed migration, failed self-test, or a port already in use. |
-| `2` | Invalid flag combination for `self-test` (`--base-url` without `--status`, or `--purge-residue` with `--status`). |
+| `1` | General failure: invalid config, occupied port, failed migration, failed self-test, or invalid `migrate-kek` arguments. |
+| `2` | Invalid `self-test` flag combination: `--base-url` without `--status`, or `--purge-residue` with `--status`. |
 
 ## More examples
 
 ```bash
-# Validate config and all modules without serving
+# Validate config and modules without serving
 python main.py --config config/production.yaml pre-flight
 
 # Read-only status of a live deployment
@@ -269,6 +367,7 @@ For subcommand-specific flags, run `python main.py <subcommand> --help`.
 
 * [Getting started](../getting-started.md)
 * [Configuration](../configuration.md)
+* [Default configuration](../default-config.md)
 * [API overview](../api/index.md)
 * [Deployment overview](../deployment/overview.md)
 * [Client troubleshooting](../troubleshooting/client-troubleshooting.md)
