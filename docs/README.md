@@ -133,7 +133,7 @@ this order:
 2. Otherwise, the first existing file from `config_file_candidates()` in
    `src/runtime_paths.py`:
    1. The user config directory: `$PLEXICHAT_CONFIG_DIR/config.yaml` when that
-      variable is set; otherwise `~/config.yaml` on a
+      variable is set; otherwise `~/.config/plexichat/config.yaml` on a
       standard Linux install (`$XDG_CONFIG_HOME/plexichat` if overridden), or
       `~/.plexichat/config/config.yaml` on a legacy install.
    2. `/etc/plexichat/config.yaml` on Linux (read-only system config).
