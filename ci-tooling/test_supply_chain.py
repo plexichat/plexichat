@@ -128,7 +128,7 @@ class RegressionFixtures(unittest.TestCase):
                             "type": "AWSKeyDetector",
                             "filename": "token.py",
                             "hashed_secret": hashlib.sha1(
-                                token.encode("utf-8")
+                                token.encode("utf-8"), usedforsecurity=False
                             ).hexdigest(),
                             "is_verified": False,
                             "line_number": 1,
