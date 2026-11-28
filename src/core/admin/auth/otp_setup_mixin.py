@@ -10,7 +10,11 @@ from typing import Any, List, Tuple
 import pyotp
 
 from .dataclasses import AdminLoginResult
-from .helpers import _create_otp_challenge, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _create_otp_challenge,
+    _verify_admin_password,
+)
 from .otp_mixin import _check_admin_otp_budget, _is_canonical_totp_code
 from src.core.security.secrets import constant_time_compare
 
@@ -221,6 +225,16 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str
     ) -> Tuple[bool, List[str], str]:
         """Regenerate admin backup codes after password verification."""
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, bypassing the shared per-route
+        # limiter. Charge the account-scoped, fail-closed
+        # ``admin_login_account:`` budget (a cross-worker counter) BEFORE
+        # any Argon2 work: without it a caller holding a stolen session
+        # could multiply the admin's online password guesses here. Deny
+        # uniformly with a wrong password so the budget stays unobservable.
+        if not _check_admin_password_budget(admin_id):
+            return False, [], "Incorrect current password"
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
