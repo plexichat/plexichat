@@ -36,6 +36,24 @@ _RELATIONSHIP_LIST_CACHE_TTL = 60
 _RELATIONSHIP_LIST_CACHE_PREFIX = "relationships_api"
 
 
+def _page_id_sets(page) -> tuple[set, set]:
+    """Derive both hydration id sets from a relationship page in one pass.
+
+    The two set comprehensions this replaces each walked ``page`` in full.
+    Blocked entries still need a profile (they render offline) but never a
+    presence lookup, so they belong in ``all_user_ids`` only. One pass builds
+    both sets with exactly the same insertion order and dedup as before.
+    """
+    all_user_ids: set = set()
+    presence_ids: set = set()
+    for entry in page:
+        uid = entry["uid"]
+        all_user_ids.add(uid)
+        if entry["status"] != "blocked":
+            presence_ids.add(uid)
+    return all_user_ids, presence_ids
+
+
 def _build_relationship_list(
     *,
     current_user: TokenInfo,
@@ -133,10 +151,10 @@ def _build_relationship_list(
 
         page = entries[offset : offset + limit]
 
-        all_user_ids = {entry["uid"] for entry in page}
         # Blocked entries always render as offline, so they never need a
-        # presence lookup (their profile is still needed for name/avatar).
-        presence_ids = {entry["uid"] for entry in page if entry["status"] != "blocked"}
+        # presence lookup (their profile is still needed for name/avatar);
+        # _page_id_sets folds them into all_user_ids only, in one pass.
+        all_user_ids, presence_ids = _page_id_sets(page)
 
         user_info_map = {}
         presence_map = {}
