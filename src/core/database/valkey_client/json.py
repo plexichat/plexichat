@@ -24,6 +24,7 @@ class JSONMixin(ValkeyClientBase):
             )
         except (TypeError, ValueError) as e:
             logger.error(f"JSON serialization failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"JSON serialization failed: {e}")
         if json_str is None:
             logger.warning(f"Refused oversized shared JSON write for {key}")
@@ -41,6 +42,7 @@ class JSONMixin(ValkeyClientBase):
             )
         except (TypeError, ValueError) as e:
             logger.error(f"JSON serialization (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"JSON serialization failed: {e}")
         if json_str is None:
             logger.warning(f"Refused oversized shared JSON write (async) for {key}")
@@ -102,6 +104,7 @@ class JSONMixin(ValkeyClientBase):
             return self._decode_json_mget(keys, values)
         except (TypeError, ValueError) as e:
             logger.error(f"JSON bulk deserialization failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"JSON bulk deserialization failed: {e}")
 
     async def amget_json(self, keys: List[str]) -> Dict[str, JsonSerializable]:
@@ -113,6 +116,7 @@ class JSONMixin(ValkeyClientBase):
             return self._decode_json_mget(keys, values)
         except (TypeError, ValueError) as e:
             logger.error(f"JSON bulk deserialization (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"JSON bulk deserialization failed: {e}")
 
     def _decode_json_mget(

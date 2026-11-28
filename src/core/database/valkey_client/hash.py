@@ -40,6 +40,7 @@ class HashMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE HSET failed for {name}.{key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HSET failed: {e}")
 
     async def ahset(self, name: str, key: str, value: ValkeyValue) -> int:
@@ -53,6 +54,7 @@ class HashMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE HSET (async) failed for {name}.{key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HSET failed: {e}")
 
     def hget(self, name: str, key: str) -> Optional[str]:
@@ -64,6 +66,7 @@ class HashMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE HGET failed for {name}.{key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HGET failed: {e}")
 
     async def ahget(self, name: str, key: str) -> Optional[str]:
@@ -75,6 +78,7 @@ class HashMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE HGET (async) failed for {name}.{key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HGET failed: {e}")
 
     def hgetall(self, name: str) -> Dict[str, str]:
@@ -86,6 +90,7 @@ class HashMixin(ValkeyClientBase):
             return self._decode_dict(raw)
         except Exception as e:
             logger.error(f"GLIDE HGETALL failed for {name}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HGETALL failed: {e}")
 
     async def ahgetall(self, name: str) -> Dict[str, str]:
@@ -97,6 +102,7 @@ class HashMixin(ValkeyClientBase):
             return self._decode_dict(raw)
         except Exception as e:
             logger.error(f"GLIDE HGETALL (async) failed for {name}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HGETALL failed: {e}")
 
     def _hdel_chunk(self, full_name: str, fields: List[str]) -> int:
@@ -109,6 +115,7 @@ class HashMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE HDEL failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HDEL failed: {e}")
 
     async def _ahdel_chunk(self, full_name: str, fields: List[str]) -> int:
@@ -120,6 +127,7 @@ class HashMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE HDEL (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HDEL failed: {e}")
 
     @staticmethod
@@ -197,6 +205,7 @@ class HashMixin(ValkeyClientBase):
             logger.debug(f"GLIDE HSET: {len(encoded)} fields")
         except Exception as e:
             logger.error(f"GLIDE HSET failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HSET failed: {e}")
 
     async def _ahset_chunk(self, full_name: str, encoded: Dict[str, Any]) -> None:
@@ -207,6 +216,7 @@ class HashMixin(ValkeyClientBase):
             logger.debug(f"GLIDE HSET (async): {len(encoded)} fields")
         except Exception as e:
             logger.error(f"GLIDE HSET (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"HSET failed: {e}")
 
     @staticmethod

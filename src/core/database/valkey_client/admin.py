@@ -112,6 +112,7 @@ class AdminMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE flush_prefix DELETE failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"flush_prefix DELETE failed: {e}")
 
     async def _aflush_delete_chunk(self, aclient: Any, full_keys: List[str]) -> int:
@@ -125,6 +126,7 @@ class AdminMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE flush_prefix DELETE (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"flush_prefix DELETE failed: {e}")
 
     def _bounded_flush_delete(self, client: Any, keys: List[str]) -> int:
@@ -191,6 +193,7 @@ class AdminMixin(ValkeyClientBase):
             return 0
         except Exception as e:
             logger.error(f"GLIDE flush_prefix failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"flush_prefix failed: {e}")
 
     async def aflush_prefix(self) -> int:
@@ -205,6 +208,7 @@ class AdminMixin(ValkeyClientBase):
             return 0
         except Exception as e:
             logger.error(f"GLIDE flush_prefix (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"flush_prefix failed: {e}")
 
     def keys(self, pattern: str = "*") -> List[str]:
@@ -218,6 +222,7 @@ class AdminMixin(ValkeyClientBase):
             return self._strip_prefix(raw_keys)
         except Exception as e:
             logger.error(f"GLIDE KEYS (SCAN) failed for {pattern}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SCAN failed: {e}")
 
     async def akeys(self, pattern: str = "*") -> List[str]:
@@ -229,6 +234,7 @@ class AdminMixin(ValkeyClientBase):
             return self._strip_prefix(raw_keys)
         except Exception as e:
             logger.error(f"GLIDE KEYS (SCAN, async) failed for {pattern}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SCAN failed: {e}")
 
     def _strip_prefix(self, raw_keys: List[bytes]) -> List[str]:

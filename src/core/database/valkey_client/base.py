@@ -1,4 +1,5 @@
 import importlib
+import threading
 import json
 import os
 import dataclasses
@@ -96,6 +97,11 @@ class ValkeyClientBase:
         self._pubsub_handle: Any = None
         self._connected = False
         self._aconnected = False
+        # A broker failure can be observed on a request thread while another
+        # worker thread is issuing a command. Serialise handle swaps and flag
+        # resets so no thread can resurrect a dead handle (fail closed).
+        self._handle_lock = threading.RLock()
+        self._broken = False
         # GLIDE handles belong to the process that created them. Keep
         # the owner pid so a pre-fork singleton is never reused by a
         # child process (its sockets/pool would be shared).
@@ -220,6 +226,57 @@ class ValkeyClientBase:
             # Valkey being down must not also break the alert path.
             logger.debug(f"valkey alert delivery failed: {alert_error}")
 
+    def invalidate_handles(self) -> None:
+        """Drop every broker handle and reset the connection flags.
+
+        Used when the process-wide singleton replaces a dead client and when
+        a broker error invalidates a handle. An inherited handle may belong
+        to another thread or loop, so it is only dropped -- never closed.
+        """
+        with self._handle_lock:
+            self._client = None
+            self._aclient = None
+            self._pubsub_handle = None
+            self._connected = False
+            self._aconnected = False
+
+    def note_broker_error(self, exc: Exception) -> None:
+        """Mark this handle dead after a broker/connection error.
+
+        The object stays broken (``_broken``) so ``_ensure_connected`` and
+        ``is_available`` fail closed until the singleton swaps in a fresh
+        client. The next ``get_client()`` performs that swap.
+        """
+        with self._handle_lock:
+            self._broken = True
+            self._client = None
+            self._aclient = None
+            self._pubsub_handle = None
+            self._connected = False
+            self._aconnected = False
+        logger.warning("Valkey broker error; dropping stale handle: %s", exc)
+
+    _CONNECTION_ERROR_MARKERS = (
+        "connect", "disconnect", "closed", "unavailable", "timeout",
+        "socket", "broken pipe", "connection reset", "failover",
+    )
+
+    @classmethod
+    def _is_connection_error(cls, exc: Exception) -> bool:
+        """Distinguish a dead broker link from an ordinary command error."""
+        if isinstance(exc, (ConnectionError, OSError)):
+            return True
+        name = type(exc).__name__.lower()
+        if any(marker in name for marker in ("connect", "disconnect", "timeout")):
+            return True
+        text = str(exc).lower()
+        return any(marker in text for marker in cls._CONNECTION_ERROR_MARKERS)
+
+    def _note_operation_error(self, exc: Exception) -> None:
+        """Fail closed when a command failed because the broker link died."""
+        if self._is_connection_error(exc):
+            self.note_broker_error(exc)
+
     def connect(self) -> bool:
         if not self.enabled:
             logger.debug("GLIDE is disabled, skipping connection")
@@ -243,12 +300,14 @@ class ValkeyClientBase:
             self._client = glide_sync.GlideClient.create(glide_config)
 
             self._client.ping()
+            self._broken = False
             self._connected = True
             logger.info(f"Connected to Valkey at {self.host}:{self.port}")
             return True
 
         except Exception as e:
             logger.error(f"Failed to connect to Valkey: {e}")
+            self._client = None
             self._connected = False
             self._record_connection_failure(e)
             raise ValkeyConnectionError(f"Failed to connect to Valkey: {e}")
@@ -280,12 +339,14 @@ class ValkeyClientBase:
             self._aclient = await glide.GlideClient.create(glide_config)
 
             await self._aclient.ping()
+            self._broken = False
             self._aconnected = True
             logger.info(f"Connected to Valkey (async) at {self.host}:{self.port}")
             return True
 
         except Exception as e:
             logger.error(f"Failed to connect to Valkey (async): {e}")
+            self._aclient = None
             self._aconnected = False
             self._record_connection_failure(e)
             raise ValkeyConnectionError(f"Failed to connect to Valkey: {e}")
@@ -314,6 +375,10 @@ class ValkeyClientBase:
     def _ensure_connected(self):
         if not self.enabled:
             raise ValkeyOperationError("GLIDE is disabled in configuration")
+        if getattr(self, "_broken", False):
+            raise ValkeyConnectionError(
+                "GLIDE handle was invalidated by a broker error; reconnect first."
+            )
         if not self._connected or not self._client:
             raise ValkeyConnectionError("GLIDE not connected. Call connect() first.")
 
@@ -321,6 +386,10 @@ class ValkeyClientBase:
         """Return the async handle, or raise if it was never opened."""
         if not self.enabled:
             raise ValkeyOperationError("GLIDE is disabled in configuration")
+        if getattr(self, "_broken", False):
+            raise ValkeyConnectionError(
+                "GLIDE async handle was invalidated by a broker error; reconnect first."
+            )
         if not self._aconnected or not self._aclient:
             raise ValkeyConnectionError(
                 "GLIDE async client not connected. Call aconnect() first."
@@ -359,6 +428,7 @@ class ValkeyClientBase:
             )
         except Exception as e:
             logger.error(f"GLIDE EVAL failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EVAL failed: {e}")
 
     async def aeval_lua(
@@ -383,6 +453,7 @@ class ValkeyClientBase:
             )
         except Exception as e:
             logger.error(f"GLIDE EVAL (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EVAL failed: {e}")
 
     def close(self) -> None:

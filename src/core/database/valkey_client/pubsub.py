@@ -243,6 +243,7 @@ class PubSubMixin(ValkeyClientBase):
             return count
         except Exception as e:
             logger.error(f"GLIDE PUBLISH failed for {channel}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"PUBLISH failed: {e}")
 
     async def apublish(self, channel: str, message: str) -> int:
@@ -255,6 +256,7 @@ class PubSubMixin(ValkeyClientBase):
             return count
         except Exception as e:
             logger.error(f"GLIDE PUBLISH (async) failed for {channel}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"PUBLISH failed: {e}")
 
     # --- subscribe / unsubscribe -----------------------------------------
@@ -280,6 +282,7 @@ class PubSubMixin(ValkeyClientBase):
             client.subscribe(set(accepted))
         except Exception as e:
             logger.error(f"GLIDE SUBSCRIBE failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
         # Only record channels the client actually accepted, so a failed call
@@ -311,6 +314,7 @@ class PubSubMixin(ValkeyClientBase):
             await aclient.subscribe(set(accepted))
         except Exception as e:
             logger.error(f"GLIDE SUBSCRIBE (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
         with self._subscription_lock:
@@ -355,6 +359,7 @@ class PubSubMixin(ValkeyClientBase):
                 client.unsubscribe()
         except Exception as e:
             logger.error(f"GLIDE UNSUBSCRIBE failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"UNSUBSCRIBE failed: {e}")
 
         with self._subscription_lock:
@@ -390,6 +395,7 @@ class PubSubMixin(ValkeyClientBase):
                 await aclient.unsubscribe()
         except Exception as e:
             logger.error(f"GLIDE UNSUBSCRIBE (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"UNSUBSCRIBE failed: {e}")
 
         with self._subscription_lock:
@@ -448,6 +454,7 @@ class PubSubMixin(ValkeyClientBase):
             with self._subscription_lock:
                 self._listening = False
             logger.error(f"GLIDE RESUBSCRIBE (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RESUBSCRIBE failed: {e}")
         with self._subscription_lock:
             self._listening = True

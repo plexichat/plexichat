@@ -52,6 +52,7 @@ class BasicMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE SET failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET failed: {e}")
 
     def set_nx(self, key: str, value: ValkeyValue, ttl: Optional[int] = None) -> bool:
@@ -79,6 +80,7 @@ class BasicMixin(ValkeyClientBase):
             return claimed
         except Exception as e:
             logger.error(f"GLIDE SET NX failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET NX failed: {e}")
 
     async def aset(
@@ -96,6 +98,7 @@ class BasicMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE SET (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET failed: {e}")
 
     async def aset_nx(
@@ -122,6 +125,7 @@ class BasicMixin(ValkeyClientBase):
             return claimed
         except Exception as e:
             logger.error(f"GLIDE SET NX (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET NX failed: {e}")
 
     def set_bin(self, key: str, value: bytes, ttl: Optional[int] = None) -> bool:
@@ -137,6 +141,7 @@ class BasicMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE SET (binary) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET failed: {e}")
 
     async def aset_bin(self, key: str, value: bytes, ttl: Optional[int] = None) -> bool:
@@ -152,6 +157,7 @@ class BasicMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE SET (binary, async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SET failed: {e}")
 
     def get(self, key: str) -> Optional[str]:
@@ -165,6 +171,7 @@ class BasicMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE GET failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"GET failed: {e}")
 
     async def aget(self, key: str) -> Optional[str]:
@@ -178,6 +185,7 @@ class BasicMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE GET (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"GET failed: {e}")
 
     def _mget_chunk(self, keys: List[str]) -> List[Optional[str]]:
@@ -191,6 +199,7 @@ class BasicMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE MGET failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"MGET failed: {e}")
 
     async def _amget_chunk(self, keys: List[str]) -> List[Optional[str]]:
@@ -205,6 +214,7 @@ class BasicMixin(ValkeyClientBase):
             return result
         except Exception as e:
             logger.error(f"GLIDE MGET (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"MGET failed: {e}")
 
     def mget(self, keys: List[str]) -> List[Optional[str]]:
@@ -268,6 +278,7 @@ class BasicMixin(ValkeyClientBase):
             return value
         except Exception as e:
             logger.error(f"GLIDE GET (binary) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"GET failed: {e}")
 
     async def aget_bin(self, key: str) -> Optional[bytes]:
@@ -282,6 +293,7 @@ class BasicMixin(ValkeyClientBase):
             return value
         except Exception as e:
             logger.error(f"GLIDE GET (binary, async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"GET failed: {e}")
 
     def _delete_chunk(self, full_keys: List[str]) -> int:
@@ -292,6 +304,7 @@ class BasicMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE DELETE failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"DELETE failed: {e}")
 
     async def _adelete_chunk(self, full_keys: List[str]) -> int:
@@ -303,6 +316,7 @@ class BasicMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE DELETE (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"DELETE failed: {e}")
 
     @staticmethod
@@ -377,6 +391,7 @@ class BasicMixin(ValkeyClientBase):
             return bool(self._client.exists([full_key]))
         except Exception as e:
             logger.error(f"GLIDE EXISTS failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EXISTS failed: {e}")
 
     async def aexists(self, key: str) -> bool:
@@ -387,6 +402,7 @@ class BasicMixin(ValkeyClientBase):
             return bool(await aclient.exists([full_key]))
         except Exception as e:
             logger.error(f"GLIDE EXISTS (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EXISTS failed: {e}")
 
     def expire(self, key: str, ttl: int) -> bool:
@@ -397,6 +413,7 @@ class BasicMixin(ValkeyClientBase):
             return bool(self._client.expire(full_key, ttl))
         except Exception as e:
             logger.error(f"GLIDE EXPIRE failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EXPIRE failed: {e}")
 
     async def aexpire(self, key: str, ttl: int) -> bool:
@@ -407,6 +424,7 @@ class BasicMixin(ValkeyClientBase):
             return bool(await aclient.expire(full_key, ttl))
         except Exception as e:
             logger.error(f"GLIDE EXPIRE (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"EXPIRE failed: {e}")
 
     def ttl(self, key: str) -> int:
@@ -417,6 +435,7 @@ class BasicMixin(ValkeyClientBase):
             return self._client.ttl(full_key)
         except Exception as e:
             logger.error(f"GLIDE TTL failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"TTL failed: {e}")
 
     async def attl(self, key: str) -> int:
@@ -427,4 +446,5 @@ class BasicMixin(ValkeyClientBase):
             return await aclient.ttl(full_key)
         except Exception as e:
             logger.error(f"GLIDE TTL (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"TTL failed: {e}")

@@ -39,6 +39,7 @@ class SetMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE SADD failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SADD failed: {e}")
 
     async def _asadd_chunk(self, full_key: str, encoded: List[Any]) -> int:
@@ -50,6 +51,7 @@ class SetMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE SADD (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SADD failed: {e}")
 
     @staticmethod
@@ -128,6 +130,7 @@ class SetMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE SREM failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SREM failed: {e}")
 
     async def _asrem_chunk(self, full_key: str, encoded: List[Any]) -> int:
@@ -139,6 +142,7 @@ class SetMixin(ValkeyClientBase):
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE SREM (async) failed: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SREM failed: {e}")
 
     @staticmethod
@@ -218,6 +222,7 @@ class SetMixin(ValkeyClientBase):
             return self._decode_set(raw)
         except Exception as e:
             logger.error(f"GLIDE SMEMBERS failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SMEMBERS failed: {e}")
 
     async def asmembers(self, key: str) -> Set[str]:
@@ -229,6 +234,7 @@ class SetMixin(ValkeyClientBase):
             return self._decode_set(raw)
         except Exception as e:
             logger.error(f"GLIDE SMEMBERS (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SMEMBERS failed: {e}")
 
     def sismember(self, key: str, value: ValkeyValue) -> bool:
@@ -242,6 +248,7 @@ class SetMixin(ValkeyClientBase):
             return bool(client.sismember(full_key, val))
         except Exception as e:
             logger.error(f"GLIDE SISMEMBER failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SISMEMBER failed: {e}")
 
     async def asismember(self, key: str, value: ValkeyValue) -> bool:
@@ -253,4 +260,5 @@ class SetMixin(ValkeyClientBase):
             return bool(await aclient.sismember(full_key, val))
         except Exception as e:
             logger.error(f"GLIDE SISMEMBER (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"SISMEMBER failed: {e}")
