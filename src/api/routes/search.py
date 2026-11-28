@@ -2,12 +2,14 @@
 Search routes - Unified search and discovery endpoints.
 """
 
+import asyncio
 import copy
 import time
 from collections import OrderedDict
 from dataclasses import asdict
 from typing import Any, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Depends, Query
+from starlette.concurrency import run_in_threadpool
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -222,16 +224,22 @@ async def search_messages(
         # Suppression is a property of the message, not of the viewer, so
         # folding it into the response does not weaken the (already applied)
         # per-user search authorization or introduce a cross-user leak.
-        suppressed_ids = batch_embed_suppressed_ids(
-            [getattr(result, "id", None) for result in page.results],
-            embeds_mod=api.get_embeds(),
-        )
-
-        # One bounded poll hydration for the whole hit set (viewer-scoped):
-        # without this, every poll-bearing hit ran its own get_results() query
-        # storm inside the serializer.
-        poll_results_map = batch_poll_results(
-            page.results, current_user.user_id, polls_mod=api.get_polls()
+        # Both reads are keyed only by the already-authorized hit set (and the
+        # verified viewer id for the poll map), fill disjoint values and keep
+        # their own per-field fallbacks. Overlap them so a slow embeds query
+        # no longer serializes behind poll hydration.
+        suppressed_ids, poll_results_map = await asyncio.gather(
+            run_in_threadpool(
+                batch_embed_suppressed_ids,
+                [getattr(result, "id", None) for result in page.results],
+                embeds_mod=api.get_embeds(),
+            ),
+            run_in_threadpool(
+                batch_poll_results,
+                page.results,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            ),
         )
 
         results = [
