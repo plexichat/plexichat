@@ -286,6 +286,8 @@ the identifier-only poll body):
 
 ```json
 {"op": 0, "t": "MESSAGE_DELETE_BULK", "s": 44, "d": {"channel_id": "123456789012345679", "message_ids": ["123456789012345680", "123456789012345681"], "server_id": "123456789012345677", "guild_id": "123456789012345677"}}
+```
+```json
 {"op": 0, "t": "POLL_UPDATE", "s": 45, "d": {"poll_id": "99", "message_id": "123456789012345680", "channel_id": "123456789012345679", "action": "vote", "actor_id": "123456789012345670", "is_ended": false}}
 ```
 
