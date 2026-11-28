@@ -102,3 +102,31 @@ def test_different_code_still_compared_and_then_reaches_totp(mixin, monkeypatch)
     # the login succeeded (session minted).
     assert calls == [(LAST_CODE, "654321")]
     assert result.success is True
+
+
+def test_same_otp_code_uses_shared_helper_for_correct_wrong_and_malformed(
+    monkeypatch,
+):
+    """The reuse guard pins the shared comparator, not a direct ``==``/compare.
+
+    A correct code must match, a wrong (including different-length) code must
+    be denied *through the helper*, and a malformed value must fail closed
+    without a short-circuit comparison of a still-live secret.
+    """
+    calls = _spy_comparator(monkeypatch)
+
+    assert om._same_otp_code(LAST_CODE, LAST_CODE) is True
+    assert calls == [(LAST_CODE, LAST_CODE)]
+
+    calls.clear()
+    assert om._same_otp_code(LAST_CODE, "654321") is False
+    assert calls == [(LAST_CODE, "654321")]
+
+    calls.clear()
+    assert om._same_otp_code(LAST_CODE, "12345") is False
+    assert calls == [(LAST_CODE, "12345")]
+
+    calls.clear()
+    assert om._same_otp_code(LAST_CODE, None) is False
+    assert om._same_otp_code(None, LAST_CODE) is False
+    assert calls == []

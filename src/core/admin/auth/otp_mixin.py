@@ -2,7 +2,6 @@
 OTP verification mixin providing verify_otp_setup and verify_otp.
 """
 
-import hmac
 import json
 import re
 import secrets
@@ -101,9 +100,11 @@ def _same_otp_code(last_code: Any, presented_code: Any) -> bool:
     """
     if not isinstance(last_code, str) or not isinstance(presented_code, str):
         return False
-    return hmac.compare_digest(
-        last_code.encode("utf-8"), presented_code.encode("utf-8")
-    )
+    # Route through the shared choke point (the same helper the backup-code
+    # paths below use): it encodes both operands to UTF-8 bytes before the
+    # constant-time compare, so malformed/non-string values fail closed here
+    # instead of falling back to a short-circuit ``==``.
+    return constant_time_compare(last_code, presented_code)
 
 
 class OTPMixin(SessionMixin, PasswordMixin):
