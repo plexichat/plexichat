@@ -35,6 +35,36 @@ _ENVELOPE_ID_MARKER = "__plexichat_envelope_id_9c2f41ab__"
 _ENVELOPE_ID_JSON = json.dumps(_ENVELOPE_ID_MARKER)
 _MAX_ENVELOPE_TEMPLATES = 64
 
+# The cross-worker channel is shared: every worker decodes every message, so a
+# single full message/artifact object can saturate it for the whole cluster.
+# Serialized event data above this ceiling is replaced on the wire by a bounded
+# id/summary. Local fan-out happens before publication and is never mutated.
+_CROSS_WORKER_DATA_BYTE_CEILING = 64 * 1024
+
+# Id-shaped keys retained in that summary. They are enough for a sibling worker
+# to route/authorize the event and for a client to identify the object to
+# refresh, without shipping the whole body. Values are hard-truncated too.
+_CROSS_WORKER_SUMMARY_KEYS = (
+    "id",
+    "message_id",
+    "artifact_id",
+    "workbook_id",
+    "channel_id",
+    "server_id",
+    "guild_id",
+    "conversation_id",
+    "call_id",
+    "user_id",
+    "author_id",
+    "action",
+    "type",
+    "status",
+    "artifact_type",
+    "message_type",
+)
+_CROSS_WORKER_SUMMARY_VALUE_CHARS = 128
+_CROSS_WORKER_SUMMARY_SESSION_CAP = 8
+
 
 def _freeze_envelope_value(value: Any) -> Any:
     """Hashable, structure-preserving key for a JSON-like value (no re-dumps)."""
@@ -115,6 +145,80 @@ def get_envelope_template_cache_stats() -> Dict[str, int]:
 def clear_envelope_template_cache() -> None:
     """Invalidate cached templates (intent/worker change, tests)."""
     _envelope_templates.clear()
+
+
+def _bounded_id_list(values: Any) -> List[str]:
+    """First few scalar ids of a list, truncated to bounded strings."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [
+        str(value)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
+        for value in values[:_CROSS_WORKER_SUMMARY_SESSION_CAP]
+        if isinstance(value, (str, int)) and not isinstance(value, bool)
+    ]
+
+
+def _bounded_cross_worker_data(data: Any) -> Any:
+    """Return the payload that is safe to publish on the shared event bus.
+
+    Called from :meth:`EventManager._publish_cross_worker` AFTER local
+    fan-out, so the only consumer of the returned value is a sibling worker.
+    A full message/artifact object above ``_CROSS_WORKER_DATA_BYTE_CEILING`` is
+    replaced by a bounded id/summary: enough for the receiver to route,
+    authorize and refresh the object without shipping the whole body over a
+    channel every worker must decode. The caller's ``data`` is never mutated.
+    Revocation-critical fields are preserved so truncation cannot weaken a
+    sibling worker's session closure.
+
+    Cheap ``str()`` measurement keeps the common small-payload path free of an
+    extra ``json.dumps`` (the envelope template cache serializes it once).
+    """
+    try:
+        cheap_size = len(str(data).encode("utf-8", "ignore"))
+    except Exception:
+        cheap_size = _CROSS_WORKER_DATA_BYTE_CEILING + 1
+    if cheap_size <= _CROSS_WORKER_DATA_BYTE_CEILING // 2:
+        return data
+    try:
+        encoded = json.dumps(data)
+    except (TypeError, ValueError):
+        # Keep the caller's existing "not serializable" warning path.
+        return data
+    if len(encoded.encode("utf-8", "ignore")) <= _CROSS_WORKER_DATA_BYTE_CEILING:
+        return data
+
+    summary: Dict[str, Any] = {}
+    if isinstance(data, dict):
+        for key in _CROSS_WORKER_SUMMARY_KEYS:
+            value = data.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                summary[key] = str(value)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
+        # A cross-worker revocation reads its target (and optional session
+        # bound) out of ``d``; keep those fields authoritative under truncation.
+        sessions = _bounded_id_list(data.get("session_ids"))
+        detail = data.get("detail")
+        if isinstance(detail, dict):
+            kept: Dict[str, Any] = {}
+            for key in ("revoke", "action", "user_id"):
+                value = detail.get(key)
+                if isinstance(value, (str, int, bool)):
+                    kept[key] = value
+            detail_sessions = _bounded_id_list(detail.get("session_ids"))
+            if detail_sessions:
+                kept["session_ids"] = detail_sessions
+            if kept:
+                summary["detail"] = kept
+        if sessions:
+            summary["session_ids"] = sessions
+    summary["_truncated"] = True
+    # Final guarantee: even pathological keys/ids cannot breach the ceiling.
+    while (
+        len(json.dumps(summary).encode("utf-8", "ignore"))
+        > _CROSS_WORKER_DATA_BYTE_CEILING
+        and summary
+    ):
+        summary.popitem()
+    return summary
 
 
 def _envelope_scope_id(value) -> Optional[int]:
@@ -258,6 +362,11 @@ class EventManager:
         :meth:`get_loss_metrics`). A serialization failure is neither —
         it is a deterministic caller bug, so it warns loudly instead of
         blaming the backend.
+
+        Wire data is capped: above ``_CROSS_WORKER_DATA_BYTE_CEILING`` a
+        full message/artifact object is replaced by a bounded id/summary.
+        Local subscribers keep the original event; publication never
+        mutates ``event.data``.
         """
         try:
             from src.core.database import get_valkey_client, valkey_available
@@ -303,12 +412,15 @@ class EventManager:
             # the envelope *except* the unique publication id. Two events that
             # differ in any of these get different templates, so a cached
             # envelope can never be stamped with the wrong audience or scope.
+            # Bound the wire payload before it reaches the shared bus or the
+            # template cache; the full body stays with local subscribers.
+            wire_data = _bounded_cross_worker_data(event.data)
             cache_key = (
                 event.event_type.value,
                 self._worker_id,
                 scope_server,
                 scope_channel,
-                _freeze_envelope_value(event.data),
+                _freeze_envelope_value(wire_data),
                 _freeze_envelope_value(recipients),
             )
             template = _envelope_templates.get(cache_key)
@@ -317,7 +429,7 @@ class EventManager:
                     {
                         "id": _ENVELOPE_ID_MARKER,
                         "t": event.event_type.value,
-                        "d": event.data,
+                        "d": wire_data,
                         # SECURITY: recipients reach here via the router,
                         # which dedupes/caps but does not type-check; callers of
                         # events.dispatch(user_ids=...) may hand raw DB ids.
