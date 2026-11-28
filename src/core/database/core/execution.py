@@ -245,6 +245,25 @@ def _query_reads_auth_session_state(query: str) -> bool:
     """True when a SELECT reads session credential / revocation state."""
     return bool(_AUTH_SESSION_STATE_TABLE_RE.search(query))
 
+# Admin-bearer sessions carry the authenticated admin id in ``admin_sessions``.
+# ``AdminAuthMixin.validate_session`` reads that row (with the caller's
+# ``admin_roles`` permission payloads joined in the same statement) through
+# ``Database.fetch_all`` and uses the returned admin id as the authentication
+# verdict. A sibling worker's ``logout`` commits
+# ``DELETE FROM admin_sessions WHERE token = ?`` and can only clear its OWN
+# Database instance's private query-result cache: this worker kept observing
+# the cached authenticated row and accepted a logged-out admin bearer until the
+# short TTL expired. Reads touching the table are classified as auth state and
+# bypass both the lookup and the fill. Word-boundary matching fails closed: an
+# over-match only disables a short-lived cache; an under-match re-opens the
+# logged-out-token window.
+_ADMIN_SESSION_STATE_TABLE_RE = re.compile(r"\badmin_sessions\b", re.IGNORECASE)
+
+
+def _query_reads_admin_session_state(query: str) -> bool:
+    """True when a SELECT reads admin-bearer session credential state."""
+    return bool(_ADMIN_SESSION_STATE_TABLE_RE.search(query))
+
 
 # API access-token scopes carry the per-token authorization grants that gate
 # scope-restricted endpoints. ``list_api_access_token_scopes`` loads them
@@ -1046,6 +1065,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
@@ -1131,6 +1151,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
