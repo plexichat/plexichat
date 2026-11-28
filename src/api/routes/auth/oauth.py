@@ -161,6 +161,21 @@ def _bounded_oauth_field(value: object, field: str, maximum: int) -> str:
     return text
 
 
+def _log_safe_redirect_uri(value: object) -> str:
+    """Return a caller-supplied redirect_uri safe to interpolate in a log.
+
+    ``redirect_uri`` is a full, caller-supplied URL. On the login-init
+    route it is an unvalidated string and can carry HTTP userinfo
+    (``user:password@host``) plus token-bearing query parameters. Writing
+    it verbatim to the log sink persists live credentials (CWE-532). The
+    shared webhook redactor strips userinfo/query/fragment while keeping
+    scheme, host and path so operators still see which callback failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(value if isinstance(value, str) else str(value or ""))
+
+
 # A token endpoint response is attacker-influenced (a stolen authorization
 # code is POSTed straight to it) and can echo access/id/refresh tokens, PII or
 # internal error detail. Never interpolate the raw body/payload into a log
@@ -505,7 +520,8 @@ async def oauth_login_init(
         )  # local alias to keep import surface small
 
         _oauth_logger.warning(
-            f"OAuth login rejected: redirect_uri={redirect_uri!r} "
+            f"OAuth login rejected: "
+            f"redirect_uri={_log_safe_redirect_uri(redirect_uri)!r} "
             f"not on the allow-list for provider {provider}"
         )
         raise HTTPException(
@@ -736,7 +752,8 @@ async def oauth_callback(
 
     if not _redirect_uri_is_allowed(provider, callback_data.redirect_uri, oauth_config):
         logger.warning(
-            f"OAuth callback rejected: redirect_uri={callback_data.redirect_uri!r} "
+            f"OAuth callback rejected: "
+            f"redirect_uri={_log_safe_redirect_uri(callback_data.redirect_uri)!r} "
             f"not on the allow-list for provider {provider}"
         )
         raise HTTPException(
