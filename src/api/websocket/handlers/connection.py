@@ -165,6 +165,11 @@ class ConnectionHandler:
         headers = getattr(connection.websocket, "headers", None)
         user_agent = headers.get("User-Agent") if headers is not None else None
 
+        # Capture the verified TokenInfo so the READY payload can reuse its
+        # already-resolved username instead of re-reading the user row. The
+        # credential is verified exactly once (ticket stays single-use) and
+        # the captured verdict is the authoritative one for this socket.
+        verified_token_info: dict = {}
         user_id = await self._verify_token(
             token,
             ip_address=connection.websocket.client.host
@@ -173,6 +178,7 @@ class ConnectionHandler:
             user_agent=user_agent,
             is_selftest=connection.is_selftest,
             bind_connection=connection,
+            token_info_out=verified_token_info,
         )
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
@@ -197,7 +203,10 @@ class ConnectionHandler:
         # sharing, so a status read cannot leak between connections.
         status_memo = _StatusMemo()
         ready_data = await self._build_ready_payload(
-            user_id, session.session_id, status_memo=status_memo
+            user_id,
+            session.session_id,
+            status_memo=status_memo,
+            token_info=verified_token_info.get("value"),
         )
 
         logger.info(f"User {user_id} identified with session {session.session_id}")
@@ -316,6 +325,7 @@ class ConnectionHandler:
         user_agent: Optional[str] = None,
         is_selftest: bool = False,
         bind_connection: Optional["Connection"] = None,
+        token_info_out: Optional[dict] = None,
     ) -> Optional[int]:
         """Verify a token and return the gateway principal it binds to.
 
@@ -351,6 +361,13 @@ class ConnectionHandler:
         except Exception:
             return None
 
+        # Hand the verified verdict back so downstream payload building can
+        # reuse fields (e.g. username) already resolved from the user row
+        # during verification. NEVER re-verify: WS tickets are single-use, so
+        # a second verify would reject a legitimate IDENTIFY.
+        if token_info_out is not None:
+            token_info_out["value"] = token_info
+
         # Bind only AFTER a successful verification, and only when a connection
         # was supplied. Never bind on the failure paths below.
         # ``session_id`` is Optional (bot tokens carry None); read it defensively
@@ -381,24 +398,45 @@ class ConnectionHandler:
         session_id: str,
         *,
         status_memo: Optional[_StatusMemo] = None,
+        token_info: Optional[TokenInfo] = None,
     ) -> Dict[str, Any]:
         """Build the READY event payload."""
         user_data: Dict[str, Any] = {"id": str(user_id)}
         guilds = []
 
         if self._auth:
-            try:
-                user = await run_in_threadpool(self._auth.get_user, user_id)
-                if user:
-                    user_data = {
-                        "id": str(user_id),
-                        "username": user.username,
-                        "discriminator": "0",
-                        "avatar": None,
-                        "bot": False,
-                    }
-            except Exception as member_error:
-                logger.debug(f"ready payload member lookup failed: {member_error}")
+            # Verification already resolved the user row's username into
+            # TokenInfo. Reuse that verified value instead of issuing a second
+            # user-row read on every connection. Only a missing/partial verdict
+            # falls back to the explicit lookup (keeps mocks/failures safe).
+            verified_username = (
+                getattr(token_info, "username", None)
+                if token_info is not None
+                else None
+            )
+            if verified_username:
+                user_data = {
+                    "id": str(user_id),
+                    "username": verified_username,
+                    "discriminator": "0",
+                    "avatar": None,
+                    "bot": False,
+                }
+            else:
+                try:
+                    user = await run_in_threadpool(self._auth.get_user, user_id)
+                    if user:
+                        user_data = {
+                            "id": str(user_id),
+                            "username": user.username,
+                            "discriminator": "0",
+                            "avatar": None,
+                            "bot": False,
+                        }
+                except Exception as member_error:
+                    logger.debug(
+                        f"ready payload member lookup failed: {member_error}"
+                    )
 
         # P1 parity: the client reads data.user.presence.status on boot to
         # honour the server-known status (including a persisted idle/dnd).
