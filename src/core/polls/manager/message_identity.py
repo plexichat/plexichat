@@ -19,9 +19,17 @@ survives the request boundary (see ``request_local``).
 from src.core.database.cache.request_local import coalesced_cache_get
 
 
-def _poll_message_identity_key(user_id, message_id) -> str:
-    """Request-local memo key for one viewer's message -> conversation read."""
-    return f"poll:msgconv:{int(user_id)}:{int(message_id)}"
+def _poll_message_identity_key(user_id, message_id) -> tuple:
+    """Request-local memo key for one viewer's message -> conversation read.
+
+    A native ``(namespace, user, message)`` tuple replaces the old
+    ``f"poll:msgconv:{user}:{message}"`` string rebuilt on every call. Both ids
+    are coerced to ``int`` exactly as before, so int/str spellings of one
+    snowflake still share an entry and different viewers/messages stay
+    partitioned. A tuple needs no delimiter escaping and cannot collide across
+    segment boundaries: ``(..., 1, 23)`` and ``(..., 12, 3)`` stay distinct.
+    """
+    return ("poll:msgconv", int(user_id), int(message_id))
 
 
 def resolve_poll_message(messaging, user_id, message_id):

@@ -165,7 +165,11 @@ def invalidate_request_prefix(prefix: str) -> None:
     """Drop every coalesced key starting with ``prefix`` from this scope."""
     store = _store(create=False)
     if store is not None:
-        for key in [k for k in store if k.startswith(prefix)]:
+        # A few hot paths store structured tuple keys; only string keys can
+        # match a string prefix, so skip non-string entries instead of crashing.
+        for key in [
+            k for k in store if isinstance(k, str) and k.startswith(prefix)
+        ]:
             store.pop(key, None)
 
 

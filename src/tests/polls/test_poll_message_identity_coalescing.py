@@ -181,6 +181,31 @@ def test_key_partitioned_by_user_and_message():
     ]
 
 
+def test_native_tuple_key_is_exact_and_coalesces_by_call_count():
+    """Tuple key preserves int/str identity; five calls cost three resolves."""
+    key = _poll_message_identity_key(USER, MSG)
+    assert isinstance(key, tuple)
+    # int/str spellings of the same snowflake still map to one entry.
+    assert key == _poll_message_identity_key(str(USER), str(MSG))
+    # Distinct identities, including delimiter-boundary swaps, stay distinct.
+    assert key != _poll_message_identity_key(OTHER_USER, MSG)
+    assert key != _poll_message_identity_key(USER, OTHER_MSG)
+    assert _poll_message_identity_key(1, 23) != _poll_message_identity_key(12, 3)
+
+    messaging = _Messaging(_message())
+    with request_cache_scope():
+        resolve_poll_message(messaging, USER, MSG)
+        resolve_poll_message(messaging, str(USER), str(MSG))
+        resolve_poll_message(messaging, OTHER_USER, MSG)
+        resolve_poll_message(messaging, USER, OTHER_MSG)
+        resolve_poll_message(messaging, USER, MSG)
+    assert messaging.gets == [
+        (USER, MSG),
+        (OTHER_USER, MSG),
+        (USER, OTHER_MSG),
+    ]
+
+
 def test_no_cross_request_state():
     messaging = _Messaging(_message())
     with request_cache_scope():
