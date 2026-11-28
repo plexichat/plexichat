@@ -370,7 +370,15 @@ class _UploadMixin:
         # Storage
         storage, storage_backend = self._get_storage_for_file(content_type, final_size)
         storage_path = self._generate_storage_path(filename, media_type, content_type)
-        checksum = self._compute_checksum(final_data)
+        # PERF-148: when compression did not replace the bytes,
+        # ``final_data`` is the same payload already hashed above for the
+        # dedupe/identity check. Reuse that digest instead of hashing the
+        # identical bytes a second time in this request.
+        checksum = (
+            self._compute_checksum(final_data)
+            if compression_applied
+            else checksum_raw
+        )
         storage.store(final_data, storage_path, content_type)
 
         file_id = self._generate_id()
