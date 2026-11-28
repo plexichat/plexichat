@@ -22,6 +22,37 @@ _RELEASE_SCRIPT = """
         """
 
 
+# Extend a held lock's lease only while the caller still owns the key. The
+# token comparison and PEXPIRE run in one Lua round trip: after the original
+# TTL another worker's SET NX may have replaced the value, and a stale holder
+# must never be able to bump the new owner's lease. Returns 0 on a token
+# mismatch so the caller can fail closed and stop writing. As with
+# _RELEASE_SCRIPT, the indentation of this literal is load-bearing for GLIDE
+# script caching (the test double keys on the same script SHA1).
+_RENEW_SCRIPT = """
+        if redis.call("get", KEYS[1]) == ARGV[1] then
+            return redis.call("pexpire", KEYS[1], ARGV[2])
+        else
+            return 0
+        end
+        """
+
+# A renewal may never grant an unbounded lease: a worker that renews and then
+# stalls or crashes must not lock every other node out forever.
+_MAX_LOCK_TTL_MS = 300_000
+
+
+def _bounded_lock_ttl_ms(lock_timeout: int) -> int:
+    """Clamp a renewal TTL to a positive, bounded millisecond value (0=bad)."""
+    try:
+        ttl = int(lock_timeout)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if ttl <= 0:
+        return 0
+    return min(ttl, _MAX_LOCK_TTL_MS)
+
+
 # Contended-lock polling uses full-jitter exponential backoff. With a fixed
 # poll interval every worker that began contending at the same instant stays
 # phase-locked: once the holder releases, all N workers re-issue SET NX on the
@@ -150,4 +181,47 @@ class LockMixin(ValkeyClientBase):
             return bool(result)
         except Exception as e:
             logger.error(f"Failed to release lock (async) for {key}: {e}")
+            return False
+
+    def renew_lock(self, key: str, token: str, lock_timeout: int = 30000) -> bool:
+        """Extend the lease of ``key`` only while ``token`` still owns it.
+
+        A lock acquired with a TTL becomes reclaimable the moment that TTL
+        elapses. Renewal is therefore owner-validated in one atomic script and
+        fails closed (returns ``False``) on a token mismatch, an invalid TTL,
+        or any backend error: the caller must stop writing and re-acquire
+        before continuing long-running cross-node work.
+        """
+        ttl_ms = _bounded_lock_ttl_ms(lock_timeout)
+        if not token or ttl_ms == 0:
+            return False
+        self._ensure_connected()
+        try:
+            result = self.eval_lua(
+                _RENEW_SCRIPT,
+                [f"lock:{self._sanitize_key(key)}"],
+                [token, ttl_ms],
+            )
+            return bool(result)
+        except Exception as e:
+            logger.error(f"Failed to renew lock for {key}: {e}")
+            return False
+
+    async def arenew_lock(
+        self, key: str, token: str, lock_timeout: int = 30000
+    ) -> bool:
+        """Async counterpart of :meth:`renew_lock` (same fail-closed rules)."""
+        ttl_ms = _bounded_lock_ttl_ms(lock_timeout)
+        if not token or ttl_ms == 0:
+            return False
+        self._ensure_aconnected()
+        try:
+            result = await self.aeval_lua(
+                _RENEW_SCRIPT,
+                [f"lock:{self._sanitize_key(key)}"],
+                [token, ttl_ms],
+            )
+            return bool(result)
+        except Exception as e:
+            logger.error(f"Failed to renew lock (async) for {key}: {e}")
             return False
