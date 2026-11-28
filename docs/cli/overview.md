@@ -60,8 +60,11 @@ python main.py [global-option ...] [subcommand] [subcommand-option ...]
    through `guard_path()` and refused if it resolves inside the source checkout.
 2. Resolve the config file: `--config` → `PLEXICHAT_CONFIG` → `setup_config()`
    auto-detection (user config → `/etc/plexichat/config.yaml` on Linux →
-   `<checkout>/config/config.yaml`), then apply environment overrides and
-   `harden_loaded_config()`.
+   `<checkout>/config/config.yaml`). The auto-detection path applies
+   `_apply_env_overrides()` and `harden_loaded_config()`; with an explicit
+   `--config` or `PLEXICHAT_CONFIG`, `_run_startup()` calls `config.setup()`
+   and `harden_loaded_config()` directly, so `config_loader` environment
+   overrides are not applied.
 3. Resolve `host` and `port` from the CLI, the environment, or `server.*`.
 4. Check that the port is free with `_check_port_available()`. This runs before
    logging is configured, so a conflict is reported directly on stderr as
@@ -134,7 +137,7 @@ python main.py self-test --purge-residue
 |---|---|
 | `--unlicensed` | Opt-in. Excludes license-gated endpoints such as `/api/v1/admin/plexijoin/*` from the run; never inferred from local license state. Without it those routes stay in the suite: a `403` from a license-gated route on a free install is recorded as an EXPECTED DENIAL, while a licensed install must answer `2xx`. |
 | `--status` | Read-only liveness mode: four unauthenticated probes, no fixtures, no mutations, no test allowances. Without `--base-url` a local server is still booted and the checks run against it. |
-| `--base-url URL` | Remote status target such as `https://example.com`. No local server is started and no application code is imported; the dependency-free probe in `src/cli/status_probe.py` performs the checks. Valid only with `--status`. |
+| `--base-url URL` | Remote status target such as `https://example.com`. No local server is started and no application is initialized; the dependency-free probe in `src/cli/status_probe.py` performs the checks (only `src.core.webhooks.url_safety.redact_url` is imported, to strip credentials from the printed target). Valid only with `--status`. |
 | `--purge-residue` | Run only the account-purge residue check: purge a throwaway account through the admin endpoint, then read the database back to prove its server, channel, conversation, and upload were removed. Opt-in because it deletes an account; never part of the default suite. See [Account-purge residue check](../admin/purge-residue-check.md). |
 
 Status mode probes (all must return HTTP `200`; two also validate response
@@ -268,9 +271,10 @@ success and `1` on failure. Known keyrings are `system_keyring.json`,
 ## Runtime paths and config discovery
 
 `src/runtime_paths.py` is authoritative for directory-producing config values.
-Linux defaults follow the XDG Base Directory Specification; macOS, Windows, and
-any install that already has `~/.plexichat` keep the legacy layout and emit a
-one-time deprecation warning.
+Linux defaults follow the XDG Base Directory Specification. macOS, Windows, and
+Linux installs that already have `~/.plexichat` keep the legacy layout; the
+one-time deprecation warning is emitted only on Linux, and only when
+`~/.plexichat` already exists.
 
 | Purpose | Linux (XDG) default | Legacy layout |
 |---|---|---|
