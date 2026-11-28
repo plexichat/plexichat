@@ -8,7 +8,7 @@ from fastapi import HTTPException, Depends, Request
 from starlette.concurrency import run_in_threadpool
 
 from src.core.database import check_rate_limit
-from src.core.auth.ip_canonical import canonicalize_ip_address
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from src.utils.net import get_client_ip
 
 import src.api as api
@@ -157,18 +157,20 @@ def _nonnegative_int(value, default: int) -> int:
 
 
 def _invite_redeem_guess_key(user_id, ip_address: Optional[str]) -> str:
-    """Authoritative per-source guess key: canonical IP first, user second.
+    """Authoritative per-source guess key: canonical IP principal, user second.
 
-    The IP is resolved from the trusted-proxy-aware extractor and canonicalised
-    so every textual spelling of one host (IPv4-mapped IPv6, zone ids,
-    compressed forms) shares ONE bucket. The user id is a secondary component
-    so two accounts from the same host still share the host-level floor. The
-    guessed code is deliberately NOT part of the key: including it would give
-    every candidate its own fresh budget (no protection) and write the secret
-    into the rate-limit store. Unknown/missing IPs fall back to a single shared
-    bucket rather than becoming an unlimited path.
+    The IP is resolved from the trusted-proxy-aware extractor and folded through
+    the shared rate-limit principal, so every textual spelling of one host
+    (IPv4-mapped IPv6, zone ids, case/zero-compression, whitespace) shares ONE
+    bucket. Unparseable caller-controlled text -- which the lower-level
+    canonicalizer would return verbatim -- folds onto UNKNOWN_IP_PRINCIPAL
+    instead of minting a fresh guess budget per spelling. The user id is a
+    secondary component so two accounts from the same host still share the
+    host-level floor. The guessed code is deliberately NOT part of the key:
+    including it would give every candidate its own fresh budget (no
+    protection) and write the secret into the rate-limit store.
     """
-    canonical = canonicalize_ip_address(ip_address) or "unknown"
+    canonical = canonical_rate_limit_ip(ip_address)
     return f"invites:redeem-guess:ip:{canonical}:user:{user_id}"
 
 
