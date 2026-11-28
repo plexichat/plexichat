@@ -114,9 +114,7 @@ class PermissionOpsMixin(ServerProtocol):
             # Coercing a malformed-but-coercible value with int() ("05"->5,
             # 5.9->5, True->1) would mark a non-owner as owner and grant the
             # full owner permission set. Fail closed (type() rejects bool).
-            is_owner[sid] = type(row["owner_id"]) is int and row["owner_id"] == int(
-                user_id
-            )
+            is_owner[sid] = type(row["owner_id"]) is int and row["owner_id"] == user_id
 
         # One bounded query per chunk: every assigned, non-deleted role for
         # those memberships. Accumulating the chunks preserves the union of
