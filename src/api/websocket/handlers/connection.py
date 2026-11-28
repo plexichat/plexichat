@@ -101,6 +101,18 @@ class ConnectionHandler:
         """
         connection.record_heartbeat()
 
+        # Refresh the cross-worker connection lease. A worker that dies
+        # without publishing an offline/disconnect event stops refreshing
+        # it, so sibling workers prune its ghost member from the global
+        # registry instead of leaving the user permanently online.
+        if connection.is_authenticated and connection.user_id:
+            try:
+                self._session_manager._valkey_refresh_connection_lease(
+                    connection.user_id, connection.connection_id
+                )
+            except Exception as e:
+                logger.debug(f"Heartbeat connection lease refresh failed: {e}")
+
         # CORRECTNESS FIX: keep last_seen fresh while the user is connected.
         # Without this, last_seen stays frozen at the moment they connected
         # (or went offline), so "last seen" reported stale data for active

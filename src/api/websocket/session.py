@@ -27,6 +27,23 @@ from .intents import PRIVILEGED_INTENTS, filter_event_by_intents, validate_inten
 #: on the wire, and is only ever written by ``SessionManager.record_event``.
 REPLAY_SCOPE_KEY = "__gateway_authz_scope"
 
+#: Bounded lease (milliseconds converted from seconds) for a connection's
+#: entry in the cross-worker Valkey registry. A live socket refreshes this
+#: lease on every gateway HEARTBEAT. A worker that dies without publishing
+#: an offline/disconnect event stops refreshing it, so sibling workers prune
+#: its ghost member after this window instead of treating it as live for the
+#: whole 24h safety TTL (which also keeps getting pushed out by new adds).
+CONNECTION_LEASE_TTL_S = 120
+
+#: Upper bound on how many global connection members one count check may
+#: inspect and prune. Keeps orphan cleanup O(bounded) per call.
+MAX_CONNECTION_ORPHANS_PER_CHECK = 64
+
+
+def _now_ms() -> int:
+    """Wall-clock milliseconds, used only for connection lease deadlines."""
+    return int(time.time() * 1000)
+
 
 def _replay_scope_id(value: Any) -> Optional[int]:
     """Coerce a recorded scope id to int (bools/unparseable values -> None)."""
@@ -669,10 +686,17 @@ class SessionManager:
             )
             client.expire(f"user:{user_id}:connections", 86400)  # 24h safety TTL
 
-            # 3. Register worker location for this connection
-            client.hset(f"conn:{connection_id}:info", "worker", self._worker_id)
-            client.hset(f"conn:{connection_id}:info", "user_id", str(user_id))
-            client.expire(f"conn:{connection_id}:info", 3600)  # 1h safety TTL
+            # 3. Register worker location for this connection plus a bounded
+            #    lease. HEARTBEAT handling refreshes the lease; a crashed
+            #    worker stops doing so and its ghost member is pruned from the
+            #    global set by the next sibling-worker count.
+            info_key = f"conn:{connection_id}:info"
+            client.hset(info_key, "worker", self._worker_id)
+            client.hset(info_key, "user_id", str(user_id))
+            client.hset(
+                info_key, "expires_at", str(_now_ms() + CONNECTION_LEASE_TTL_S * 1000)
+            )
+            client.expire(info_key, 3600)  # 1h safety TTL
         except Exception as e:
             logger.debug(f"Valkey session registration failed: {e}")
 
@@ -693,6 +717,85 @@ class SessionManager:
             client.delete(f"conn:{connection_id}:info")
         except Exception as e:
             logger.debug(f"Valkey session unregistration failed: {e}")
+
+    def _valkey_refresh_connection_lease(
+        self, user_id: int, connection_id: str
+    ) -> None:
+        """Refresh the bounded lease of a live connection.
+
+        Called from the gateway HEARTBEAT path. Without this a healthy,
+        long-lived socket would look like a crashed worker's ghost and be
+        pruned from the cross-worker registry.
+        """
+        if not valkey_available():
+            return
+        client = get_valkey_client()
+        if not client:
+            return
+        try:
+            info_key = f"conn:{connection_id}:info"
+            client.hset(
+                info_key, "expires_at", str(_now_ms() + CONNECTION_LEASE_TTL_S * 1000)
+            )
+            client.expire(info_key, 3600)
+        except Exception as e:
+            logger.debug(f"Valkey connection lease refresh failed: {e}")
+
+    def _valkey_prune_orphan_connections(
+        self, user_id: int, members: Set[Any]
+    ) -> List[Any]:
+        """Drop global connection members whose bounded lease has expired.
+
+        Each member is ``<worker_id>:<connection_id>`` and carries its lease
+        deadline in ``conn:<connection_id>:info``. A worker that crashes
+        without running clear_all_global_sessions() stops refreshing leases,
+        so sibling workers SREM its ghosts instead of counting them as live
+        connections (which suppresses the offline transition and renders a
+        phantom online user). Inspection is bounded to
+        MAX_CONNECTION_ORPHANS_PER_CHECK members per call; uninspected
+        members are kept untouched.
+        """
+        if not valkey_available():
+            return list(members)
+        client = get_valkey_client()
+        if not client:
+            return list(members)
+
+        now = _now_ms()
+        ordered = list(members)
+        limit = min(len(ordered), MAX_CONNECTION_ORPHANS_PER_CHECK)
+        kept: List[Any] = []
+        for raw in ordered[:limit]:
+            member = str(raw)
+            worker, sep, conn_id = member.partition(":")
+            orphan = True
+            if sep and conn_id:
+                try:
+                    info = client.hgetall(f"conn:{conn_id}:info")
+                    raw_expiry = info.get("expires_at") or info.get(b"expires_at")
+                    raw_owner = info.get("worker") or info.get(b"worker")
+                    if raw_expiry is not None:
+                        expires_at = int(raw_expiry)
+                        # A member must still be owned by the worker named in
+                        # its key; a mismatch is a stale resume/registry entry.
+                        owner_ok = raw_owner is None or str(raw_owner) == worker
+                        if expires_at > now and owner_ok:
+                            orphan = False
+                except (TypeError, ValueError):
+                    orphan = True
+                except Exception as e:
+                    logger.debug(f"Valkey orphan connection check failed: {e}")
+                    # Fail closed: an unreadable lease is not proof of life.
+                    orphan = True
+            if orphan:
+                try:
+                    client.srem(f"user:{user_id}:connections", member)
+                except Exception as e:
+                    logger.debug(f"Valkey orphan connection prune failed: {e}")
+            else:
+                kept.append(raw)
+        kept.extend(ordered[limit:])
+        return kept
 
     @property
     def worker_id(self) -> str:
@@ -777,7 +880,14 @@ class SessionManager:
                 try:
                     # smembers returns a set of strings like "worker_id:connection_id"
                     global_conns = client.smembers(f"user:{user_id}:connections")
-                    return len(global_conns)
+                    # A crashed worker never runs clear_all_global_sessions(),
+                    # so its members would keep the user "connected" on every
+                    # sibling node (and suppress the offline transition). Drop
+                    # expired-lease ghosts before applying the cap check.
+                    live_conns = self._valkey_prune_orphan_connections(
+                        user_id, global_conns
+                    )
+                    return len(live_conns)
                 except Exception as count_error:
                     # Fall back to the in-memory connection count below.
                     logger.debug(f"global connection count failed: {count_error}")
