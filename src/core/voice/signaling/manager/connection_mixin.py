@@ -1,6 +1,8 @@
 """Connection management mixin for SignalingManager."""
 
 import asyncio
+import hashlib
+import hmac
 import secrets
 from typing import TYPE_CHECKING, List, Dict, Any, Optional
 
@@ -25,6 +27,23 @@ MEDIA_TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 # Expired entries are reclaimed on each mint; once the cap is reached the
 # oldest issuances are evicted first.
 MAX_MEDIA_TOKENS = 4096
+
+
+# A media-plane bearer token is a live capability, but the shared in-process
+# registry must not copy that secret into its keyspace (or into any introspection
+# dump). Sibling credential caches retain only one-way, keyed fingerprints. The
+# HMAC key is drawn once per process; this registry is process-local, so the key
+# never has to cross a worker boundary.
+_MEDIA_TOKEN_KEY = secrets.token_bytes(32)
+
+
+def _media_token_fingerprint(token: str) -> str:
+    """Keyed one-way fingerprint used as the registry key for a media token."""
+    if not isinstance(token, str) or not token:
+        return ""
+    return hmac.new(
+        _MEDIA_TOKEN_KEY, token.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 class ConnectionManagementMixin:
@@ -161,7 +180,9 @@ class ConnectionManagementMixin:
         # the media plane can authenticate the bearer.
         now = self._get_timestamp()
         token = secrets.token_urlsafe(32)
-        self._media_tokens[token] = {
+        fingerprint = _media_token_fingerprint(token)
+        self._media_tokens[fingerprint] = {
+            "token_fingerprint": fingerprint,
             "user_id": user_id,
             "channel_id": channel_id,
             "session_id": session_id,
@@ -234,14 +255,24 @@ class ConnectionManagementMixin:
         if not token:
             return False
 
-        entry = self._media_tokens.get(token)
+        fingerprint = _media_token_fingerprint(token)
+        if not fingerprint:
+            return False
+        entry = self._media_tokens.get(fingerprint)
         if not entry:
+            return False
+        # The index is a lookup structure, not the credential check. Re-check
+        # the entry's fingerprint against the presented token in constant time
+        # so a corrupted/mismatched row can never authenticate.
+        if not hmac.compare_digest(
+            str(entry.get("token_fingerprint", "")), fingerprint
+        ):
             return False
 
         now = self._get_timestamp()
         if entry.get("expires_at", 0) < now:
             # Expired tokens are garbage collected on sight.
-            self._media_tokens.pop(token, None)
+            self._media_tokens.pop(fingerprint, None)
             return False
 
         if user_id is not None and entry.get("user_id") != user_id:
@@ -270,7 +301,10 @@ class ConnectionManagementMixin:
         """Revoke a previously issued media-plane token."""
         if not token:
             return False
-        return self._media_tokens.pop(token, None) is not None
+        fingerprint = _media_token_fingerprint(token)
+        if not fingerprint:
+            return False
+        return self._media_tokens.pop(fingerprint, None) is not None
 
     def create_voice_connection(self, user_id: int, channel_id: int) -> VoiceServerInfo:
         """

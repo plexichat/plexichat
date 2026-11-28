@@ -52,7 +52,9 @@ def test_expired_tokens_reclaimed_on_mint(ctx):
     manager = ctx["manager"]
     now = manager._get_timestamp()
     stale_token = "expired-regression-token"
-    manager._media_tokens[stale_token] = {
+    stale_fingerprint = connection_mixin._media_token_fingerprint(stale_token)
+    manager._media_tokens[stale_fingerprint] = {
+        "token_fingerprint": stale_fingerprint,
         "user_id": ctx["user_id"],
         "channel_id": ctx["channel_id"],
         "session_id": "expired-session",
@@ -63,5 +65,6 @@ def test_expired_tokens_reclaimed_on_mint(ctx):
     info = signaling.get_voice_server_info(ctx["user_id"], ctx["channel_id"])
 
     assert stale_token not in manager._media_tokens
+    assert stale_fingerprint not in manager._media_tokens
     assert signaling.validate_media_token(stale_token) is False
     assert signaling.validate_media_token(info.token, ctx["user_id"]) is True
