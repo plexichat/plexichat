@@ -95,6 +95,19 @@ def get_invite_metadata_cache() -> _InviteMetadataCache:
     return _INVITE_META_CACHE
 
 
+def _log_safe_invite_code(value: object) -> str:
+    """Return a bearer invite code safe to interpolate into a log line.
+
+    An invite code is a bearer credential: anyone who reads it from the
+    log sink can redeem it and join the server. The invite routes used
+    to interpolate the raw code into the delete fallback WARNING and
+    the unexpected-error diagnostics, persisting a live credential
+    (CWE-532). The whole string is the secret, so no part of it is safe
+    to echo; emit an inert marker while keeping the diagnostic context.
+    """
+    return "<redacted>"
+
+
 # --- Invite-code redemption guess budget ---------------------------------
 # An invite code is a bearer credential. redeeming it is the credential-check
 # half of the invite system, so online guessing must be bounded just like
@@ -634,7 +647,7 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in get_invite_info for {invite_code}: {e}",
+                f"Unexpected error in get_invite_info for {_log_safe_invite_code(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -708,7 +721,7 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in join_server_via_invite for {invite_code}: {e}",
+                f"Unexpected error in join_server_via_invite for {_log_safe_invite_code(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -862,7 +875,7 @@ class ChannelInvitesMixin(ChannelBase):
 
                     if not server_id:
                         logger.warning(
-                            f"INVITE_DELETE for {invite_code} has no server_id "
+                            f"INVITE_DELETE for {_log_safe_invite_code(invite_code)} has no server_id "
                             "on the invite record; emitting guild_id=0 fallback"
                         )
                         emit_invite_delete(0, invite_code)
@@ -882,7 +895,7 @@ class ChannelInvitesMixin(ChannelBase):
             raise
         except Exception as e:
             logger.error(
-                f"Unexpected error in delete_invite for {invite_code}: {e}",
+                f"Unexpected error in delete_invite for {_log_safe_invite_code(invite_code)}: {e}",
                 exc_info=True,
             )
             raise HTTPException(
