@@ -130,7 +130,7 @@ rate_limiting:
 
 | Field | Default | Description |
 |---|---|---|
-| `bot_multiplier` | `1.5` | Multiplier applied to the per-user limit for bot accounts. At `1.5`, a bot gets `15000` requests per minute when users get `10000`. |
+| `bot_multiplier` | `1.5` | Multiplier applied only to the message-send and reaction routes in `BOT_HIGHER_LIMIT_ROUTES`. At `1.5`, a bot gets `15` requests per `5` seconds on `POST /channels/{id}/messages` when users get `10`. |
 | `webhook_multiplier` | `1.0` | Multiplier for webhook delivery requests. |
 | `admin_bypass` | `true` | When `true`, users with admin permissions bypass per-user limits. Global and IP limits still apply. |
 | `internal_bypass` | `true` | When `true`, internal service-to-service requests bypass rate limiting. |
