@@ -18,7 +18,7 @@ import utils.logger as logger
 from src.core.base import SnowflakeID
 
 from .dedupe import MAX_ORDER_VALUE, CrossWorkerDedupe, cross_worker_dedupe
-from .models import Event
+from .models import Event, _event_timestamp
 from .router import EventRouter
 
 # Valkey pub/sub channel used to forward events to sibling workers.
@@ -464,7 +464,7 @@ class EventManager:
                 or order < 0
                 or order > MAX_ORDER_VALUE
             ):
-                order = int(time.time() * 1000)
+                order = _event_timestamp()
             payload = payload.replace(_ORDER_JSON, json.dumps(order), 1)
         except (TypeError, ValueError) as e:
             logger.warning(
