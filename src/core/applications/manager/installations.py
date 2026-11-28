@@ -62,6 +62,20 @@ class InstallationMixin(ApplicationManagerProtocol):
         if not app:
             raise ApplicationNotFoundError("Application not found")
 
+        # Object-level authorization at the core boundary. ``installer_id``
+        # is the actor recorded on the installation row; a caller that
+        # reaches this public API must hold ``server.manage`` on the target
+        # server. Production wiring always supplies the servers module (the
+        # approve_bot path already gates on the same permission), so a
+        # non-manager can no longer install into a server they do not manage.
+        if self._servers is not None and not self._servers.has_permission(
+            installer_id, server_id, "server.manage"
+        ):
+            raise PermissionDeniedError(
+                "Missing required permission to install this application",
+                "server.manage",
+            )
+
         scopes = _scopes_within_app_ceiling(app, scopes)
 
         existing = self._db.fetch_one(
