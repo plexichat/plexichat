@@ -18,6 +18,7 @@ import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.core.auth.models import AccountType
 from ..admin.utils import check_host_restriction, get_admin_from_token
+from ..admin._audit import log_admin_mutation
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.features import (
     UserFeaturesResponse,
@@ -413,6 +414,28 @@ async def update_user_features(
                 rate_limit_tier=body.rate_limit_tier,
                 expires_at=body.expires_at,
                 notes=body.notes,
+            )
+
+            # Changing a user's rate-limit tier / feature expiry is a
+            # privileged config mutation (feature gate / rate-limit
+            # setting).  The sibling ``users.tier`` route leaves a
+            # tamper-evident row; this route only emitted a plain log
+            # line, so the server-resolved actor and the changed state
+            # were not recoverable.  Reuse the privileged action
+            # identifier so the row is forced to the DB sink under
+            # file-only auditing and stale role caches are dropped.
+            # ``notes`` is free-form admin text and is never copied
+            # into the permanent trail.
+            log_admin_mutation(
+                request,
+                int(current_user.user_id),
+                'user.tier.update',
+                'user',
+                uid,
+                {
+                    'rate_limit_tier': body.rate_limit_tier,
+                    'expires_at': body.expires_at,
+                },
             )
 
             logger.info(f"Admin {current_user.user_id} updated features for user {uid}")
