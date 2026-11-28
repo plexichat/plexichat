@@ -732,7 +732,19 @@ class DatabaseExecutionMixin:
             return cached
 
         cursor = self.execute(query, params)
-        result = cursor.fetchone()
+        try:
+            result = cursor.fetchone()
+        except BaseException:
+            # A driver error raised from fetchone() (transport drop, disk
+            # I/O failure, ...) used to skip the close/release below and
+            # strand both the cursor and its checked-out pool connection.
+            # Clean them up before re-raising so a hot thread cannot pin
+            # pool slots after a run of failed reads.
+            try:
+                cursor.close()
+            finally:
+                self._release_conn()
+            raise
 
         # Capture column names BEFORE closing the cursor, since cursor.description
         # becomes None after close() on most database drivers (e.g. sqlite3).
@@ -783,7 +795,16 @@ class DatabaseExecutionMixin:
             return cached
 
         cursor = self.execute(query, params)
-        results = cursor.fetchall()
+        try:
+            results = cursor.fetchall()
+        except BaseException:
+            # Same as fetch_one(): a fetchall() failure must not leave the
+            # read cursor open or the SELECT connection checked out.
+            try:
+                cursor.close()
+            finally:
+                self._release_conn()
+            raise
 
         # Capture column names BEFORE closing the cursor, since cursor.description
         # becomes None after close() on most database drivers (e.g. sqlite3).
