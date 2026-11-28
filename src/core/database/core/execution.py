@@ -533,6 +533,36 @@ def _query_reads_ip_blocklist_state(query: str) -> bool:
     return bool(_IP_BLOCKLIST_STATE_TABLE_RE.search(query))
 
 
+# Admin-role assignment and role-permission rows carry the authorization state
+# behind every admin permission verdict. ``check_permission`` resolves an
+# admin's roles through ``_get_admin_roles`` (``SELECT ... FROM admin_roles r
+# JOIN admin_role_assignments a ...`` via ``Database.fetch_all``), and
+# ``can_grant_existing_role`` / ``_load_admin_max_position`` read
+# ``admin_roles.permissions`` / ``admin_roles.position`` via ``Database.fetch_one``.
+# Both go through the per-instance query-result cache, which has no cross-worker
+# invalidation: a sibling worker's role revocation (DELETE from
+# ``admin_role_assignments``) or permission narrowing (UPDATE
+# ``admin_roles.permissions``) cannot clear this instance's cached permissive
+# rows, so a stale admin grant kept authorizing here until the short TTL expired.
+# Reads touching either table bypass both lookup and fill. Word-boundary
+# matching fails closed: an over-match only disables a short-lived cache; an
+# under-match re-opens the stale admin grant.
+_ADMIN_ROLE_STATE_TABLE_RE = re.compile(r"\badmin_roles\b", re.IGNORECASE)
+_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE = re.compile(
+    r"\badmin_role_assignments\b", re.IGNORECASE
+)
+
+
+def _query_reads_admin_role_state(query: str) -> bool:
+    """True when a SELECT reads admin-role permission-grant authz state."""
+    return bool(_ADMIN_ROLE_STATE_TABLE_RE.search(query))
+
+
+def _query_reads_admin_role_assignment_state(query: str) -> bool:
+    """True when a SELECT reads admin role-assignment authz state."""
+    return bool(_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1125,6 +1155,8 @@ class DatabaseExecutionMixin:
             or _query_reads_feature_state(query)
             or _query_reads_auth_user_state(query)
             or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1213,6 +1245,8 @@ class DatabaseExecutionMixin:
             or _query_reads_feature_state(query)
             or _query_reads_auth_user_state(query)
             or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
