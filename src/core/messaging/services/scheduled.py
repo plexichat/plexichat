@@ -356,7 +356,11 @@ class ScheduledMessageService:
             (now, scheduled_id),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        return isinstance(rowcount, int) and rowcount >= 1
+        return (
+            isinstance(rowcount, int)
+            and not isinstance(rowcount, bool)
+            and rowcount >= 1
+        )
 
     def _reclaim_expired_claims(self) -> None:
         """Release claims whose lease expired (a node died mid-dispatch).
