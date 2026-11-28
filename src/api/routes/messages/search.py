@@ -5,6 +5,8 @@ Message search routes - Search messages in channels.
 from src.core.security.hardening import parse_id
 from src.core.messaging.render_generation import get as get_render_generation
 
+import asyncio
+
 from typing import List
 from fastapi import APIRouter, HTTPException, Depends, Query
 from starlette.concurrency import run_in_threadpool
@@ -122,32 +124,31 @@ async def _search_messages_cached(
                 logger.debug(f"search author enrichment failed: {user_error}")
 
         media_mod = api.get_media()
+        message_ids = [
+            mid
+            for mid in (getattr(m, "id", None) for m in messages)
+            if mid is not None
+        ]
 
-        # BEFORE: ``_message_to_response`` resolved embed suppression with one
-        # are_embeds_suppressed() query per hit, and each media attachment
-        # without a file_id triggered its own get_file_by_filename() query.
-        # Both are now resolved for the whole result set in one query each.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=media_mod
-        )
-        suppressed_ids = await run_in_threadpool(
-            batch_embed_suppressed_ids,
-            [
-                mid
-                for mid in (getattr(m, "id", None) for m in messages)
-                if mid is not None
-            ],
-            embeds_mod=api.get_embeds(),
-        )
-
-        # Poll results are viewer-specific; hydrate the whole hit set for the
-        # requesting viewer in one bounded batch rather than one get_results()
-        # query storm during serialization.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
+        # These enrichment reads are independent: each is keyed only by the
+        # message ids the already-authorized search returned, and each produces
+        # a disjoint field (attachment metadata, the suppression id set, and
+        # the viewer-scoped poll map). Resolve them concurrently so the search
+        # hot path pays one threadpool round trip instead of three serialized
+        # ones. Every per-field fallback lives inside the helper and is kept.
+        _, suppressed_ids, poll_results_map = await asyncio.gather(
+            run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=media_mod
+            ),
+            run_in_threadpool(
+                batch_embed_suppressed_ids, message_ids, embeds_mod=api.get_embeds()
+            ),
+            run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            ),
         )
 
         result = []
