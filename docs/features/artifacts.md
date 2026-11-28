@@ -360,9 +360,9 @@ Check capabilities and trigger an admin purge:
 
 ```bash
 curl -sS "$BASE/capabilities/artifacts" -H "$AUTH"
-curl -sS "$BASE/admin/capabilities" -H "$AUTH" -H 'X-Admin-Token: <admin-token>'
+curl -sS "$BASE/admin/capabilities" -H "Authorization: Bearer <admin-token>"
 curl -sS -X POST "$BASE/admin/artifacts/retention/purge" -H "$AUTH" \
-  -H 'X-Admin-Token: <admin-token>'
+  -H "Authorization: Bearer <admin-token>"
 ```
 
 Use the core manager directly (no HTTP):
