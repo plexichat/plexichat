@@ -1,133 +1,156 @@
 # Migration reference
 
-This document describes the database migrations in Plexichat and the schema modules that own each table.
+Plexichat keeps table definitions in domain schema modules and applies an ordered set of numbered migrations on top of them. This page documents the migration set and the migration machinery that is actually committed at `HEAD`. Paths are relative to the backend repository root (`plexichat/`), and every source path named here is a link you can follow.
 
-## Current architecture
+> **Source of truth.** The authoritative material is the migration modules in `src/core/migrations/migrations/`, the orchestration code in [`manager.py`](../src/core/migrations/manager.py), [`runner.py`](../src/core/migrations/runner.py), [`tracker.py`](../src/core/migrations/tracker.py) and [`validator.py`](../src/core/migrations/validator.py), and the SQLite-to-PostgreSQL conversion in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py). Two prose files in those directories lag behind the code: [`src/core/migrations/migrations/README.md`](../src/core/migrations/migrations/README.md) describes only `000`/`001` and calls `002`–`004` deleted, and [`src/core/migrations/README.md`](../src/core/migrations/README.md) still discusses a version `037` that does not exist in the tree. The committed `.py` files below are the authority.
 
-All tables are defined in schema module files under `src/core/*/schema.py`. Each module exposes a `create_tables(db)` function that uses `CREATE TABLE IF NOT EXISTS` and is idempotent. Migration `000` imports and calls every schema module to create the full schema on a fresh database. Migration `001` is a self-test no-op that verifies the migration apply and rollback endpoints.
+## 1. How migrations are discovered and applied
 
-The authoritative migration implementations are in `src/core/migrations/migrations/000_initial_schema.py` and `src/core/migrations/migrations/001_selftest_noop.py`.
+* [`validator.get_migration_files()`](../src/core/migrations/validator.py) scans `src/core/migrations/migrations/`, takes every `*.py` file except `__init__.py` whose name starts with digits, and sorts the results by numeric version. A file must be named `NNN_descriptive_name.py`.
+* [`MigrationManager.get_pending_migrations()`](../src/core/migrations/manager.py) compares those versions with the versions already recorded as applied by [`MigrationTracker`](../src/core/migrations/tracker.py), reads each file to compute a SHA-256 checksum, takes the human-readable name from the filename, and extracts any declared dependencies from the module docstring.
+* [`MigrationManager.apply_migration()`](../src/core/migrations/manager.py) validates dependencies and integrity, then [`MigrationRunner`](../src/core/migrations/runner.py) loads the module and calls its `up(db)` (or `down(db)` for rollback). The runner screens migration SQL and refuses destructive patterns such as `DROP DATABASE`, `DROP SCHEMA` and `TRUNCATE migrations_history`.
+* `run_migrations(db)` in [`src/core/migrations/__init__.py`](../src/core/migrations/__init__.py) is the public entry point; it delegates to `MigrationManager.apply_all_pending()`. [`src/server/initializer.py`](../src/server/initializer.py) calls it during server startup, so pending migrations are applied when the backend boots.
+* Applied versions, start/success/failure records, execution logs, uptime and lock state live in migration-tracking tables (`migrations_history`, `migration_logs`, `migration_uptime`, `emergency_override_tokens`, `migration_lock`). These are deliberately outside the application-table allowlist used by rollback.
 
-## Migration index
+Every migration module must export `up(db)`; reversible ones also export `down(db)`. An irreversible migration may omit `down()` only when its module docstring declares `MIGRATION_METADATA` with `"irreversible": true`.
 
-| Version | Name | Type | Description |
+## 2. Migration index
+
+The committed directory contains versions `000` through `015`:
+
+| Version | File | What it does | Reversible |
 | --- | --- | --- | --- |
-| 000 | Initial schema | Reversible (guarded) | Creates all tables through schema module imports. |
-| 001 | Self-test no-op | Reversible | No-op migration for self-test verification. |
+| `000` | [`000_initial_schema.py`](../src/core/migrations/migrations/000_initial_schema.py) | Creates the full canonical schema by calling every domain module's `create_tables(db)` in dependency order. | Guarded (see §4) |
+| `001` | [`001_selftest_noop.py`](../src/core/migrations/migrations/001_selftest_noop.py) | No-op used by migration self-tests. | Yes (no-op) |
+| `002` | [`002_artifact_rev.py`](../src/core/migrations/migrations/002_artifact_rev.py) | Adds `artifacts.rev` and backfills it from legacy `payload.rev`. | Yes |
+| `003` | [`003_srv_members_is_temporary.py`](../src/core/migrations/migrations/003_srv_members_is_temporary.py) | Adds `srv_members.is_temporary NOT NULL DEFAULT 0`. | Yes |
+| `004` | [`004_id_identity_defaults.py`](../src/core/migrations/migrations/004_id_identity_defaults.py) | PostgreSQL only: adds an identity default to `id` primary keys that lack one. | No (no-op) |
+| `005` | [`005_approved_by_text.py`](../src/core/migrations/migrations/005_approved_by_text.py) | PostgreSQL only: widens `admin_approvals.approved_by` to `TEXT`. | No (no-op) |
+| `006` | [`006_report_queue_indexes.py`](../src/core/migrations/migrations/006_report_queue_indexes.py) | Four composite indexes for the report queues. | Yes |
+| `007` | [`007_hot_lookup_composite_indexes.py`](../src/core/migrations/migrations/007_hot_lookup_composite_indexes.py) | Three composite indexes for audit/message/event lookups. | Yes |
+| `008` | [`008_auth_lookup_indexes.py`](../src/core/migrations/migrations/008_auth_lookup_indexes.py) | Two composite indexes for auth lookups. | Yes |
+| `009` | [`009_relationship_lookup_indexes.py`](../src/core/migrations/migrations/009_relationship_lookup_indexes.py) | Three composite indexes for relationship lists. | Yes |
+| `010` | [`010_server_hot_lookup_indexes.py`](../src/core/migrations/migrations/010_server_hot_lookup_indexes.py) | Two composite indexes for server/event lookups. | Yes |
+| `011` | [`011_admin_audit_action_created_index.py`](../src/core/migrations/migrations/011_admin_audit_action_created_index.py) | Composite `admin_audit_log(action, created_at)` index. | Yes |
+| `012` | [`012_admin_audit_stats_covering_index.py`](../src/core/migrations/migrations/012_admin_audit_stats_covering_index.py) | Covering `admin_audit_log(created_at, status, action)` index. | Yes |
+| `013` | [`013_message_status_receipt_index.py`](../src/core/migrations/migrations/013_message_status_receipt_index.py) | Composite `msg_message_status(message_id, timestamp)` index. | Yes |
+| `014` | [`014_webhook_listing_indexes.py`](../src/core/migrations/migrations/014_webhook_listing_indexes.py) | Two composite `webhook_webhooks` listing indexes. | Yes |
+| `015` | [`015_admin_audit_target_created_index.py`](../src/core/migrations/migrations/015_admin_audit_target_created_index.py) | Composite `admin_audit_log(target_type, created_at)` index. | Yes |
 
-## Detailed descriptions
+## 3. What each migration does
 
-### 000 — Initial schema
+### `000` — Initial schema
 
-**Purpose:** Create the complete database schema on a fresh database.
+`up(db)` iterates a fixed `schema_creators` list in dependency order and calls each creator; an exception from any creator is logged and re-raised, so a failed table group aborts the migration. The creator list covers auth, servers, messaging, relationships, reactions, webhooks, embeds, notifications, threads, presence, settings, features, polls, voice, applications, stickers, soundboard, media, media dedup, media chunked uploads, reports, feedback, avatars, telemetry, search, automod, plexijoin, DSAR, artifacts, admin, DM spam and chat tracking, plus the suite stash and suite sum metadata creators. The media **reference guards** are intentionally last, after every dependent domain table exists; the guard definitions remain owned by [`src/core/media/schema.py`](../src/core/media/schema.py).
 
-**Impact:** High — Creates all tables.
+Each domain module exposes an idempotent `create_tables(db)` built from `CREATE TABLE IF NOT EXISTS`, so `000` is safe to re-run on a database that already has some tables. Table definitions are authored once in SQLite dialect and converted for PostgreSQL at execution time (see §5). For the full list of tables and their owning modules, read the schema modules themselves (for example [`src/core/auth/schema.py`](../src/core/auth/schema.py)).
 
-**Behavior:** The `up(db)` function iterates over schema creators in dependency order and calls each `create_tables(db)`. When a creator fails, the migration raises the error immediately. Reference guards in `src/core/media/schema.py` are installed last, after every dependent domain table exists.
+### `001` — Self-test no-op
 
-**Tables created through 32 schema modules:**
+Both `up(db)` and `down(db)` only write a log line. The self-test suite uses this version to exercise the apply and rollback endpoints without changing schema.
 
-| Schema module | Tables |
+### `002` — Artifact revision column
+
+Adds `artifacts.rev INTEGER NOT NULL DEFAULT 0` so the artifact PATCH route can reject stale writes with an atomic `UPDATE ... WHERE id = ? AND rev = ?` instead of a racy payload comparison. It first checks `db.column_exists("artifacts", "rev")`, falls back to `ALTER TABLE ... ADD COLUMN`, and tolerates the concurrent-race duplicate-column error on both SQLite (`duplicate column name`) and PostgreSQL (SQLSTATE `42701`). It then backfills `rev` from the numeric `payload.rev` chain of existing rows; rows without one stay at `0`. `down(db)` drops the column and does not re-encode the backfilled data.
+
+### `003` — Temporary server membership flag
+
+Adds `srv_members.is_temporary INTEGER NOT NULL DEFAULT 0`. The column had been added to the servers module schema after `000` was already recorded as applied on long-lived databases, so joins failed with `table srv_members has no column named is_temporary`. Fresh installs already have the column and skip the `ALTER`; older ones get it with the default `0` (permanent), which is correct for every pre-existing row. `down(db)` drops the column.
+
+### `004` — PostgreSQL identity defaults
+
+PostgreSQL only (`db.type == "postgres"`). It queries `information_schema` for single-column integer `id` primary keys that have neither an identity nor a default, validates each identifier against a strict regex, and runs `ALTER TABLE ... ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY`. `GENERATED BY DEFAULT` preserves explicit IDs such as snowflakes. `down(db)` is a no-op: removing the identity would re-break inserts that omit `id`.
+
+### `005` — Text approval votes
+
+PostgreSQL only. The approval flow stores a JSON array of admin IDs in `admin_approvals.approved_by`, but the column used to be `BIGINT`, so every vote failed with `invalid input syntax for type bigint`. This migration widens the column to `TEXT USING approved_by::text` after confirming its current type; SQLite is dynamically typed and needs no change. `down(db)` is a no-op because narrowing would discard the vote list.
+
+### `006`–`015` — Index migrations
+
+Versions `006` through `015` add composite indexes. They all use `CREATE INDEX IF NOT EXISTS`, so they are idempotent on both SQLite and PostgreSQL, and their `down(db)` functions drop only the indexes the migration created. The index sets are:
+
+| Version | Indexes (name on table) |
 | --- | --- |
-| `src/core/auth/schema.py` | `auth_users`, `auth_sessions`, `auth_bots`, `auth_devices`, `auth_known_ips`, `auth_ip_blacklist`, `auth_email_tokens`, `auth_user_notes`, `auth_2fa_challenges`, `auth_external_accounts`, `auth_internal_secrets`, `auth_api_access_tokens`, `auth_api_access_token_scopes`, `auth_api_access_token_events`, `auth_audit_log`, `auth_passkeys`, `auth_passkey_challenges`, `username_blacklist`, `auth_deletion_records`, `auth_failed_logins`, `auth_ws_tickets` |
-| `src/core/servers/schema.py` | `srv_servers`, `srv_categories`, `srv_channels`, `srv_roles`, `srv_members`, `srv_member_roles`, `srv_channel_overrides`, `srv_invites`, `srv_bans`, `srv_audit_log`, `srv_scheduled_events`, `srv_event_rsvps`, `srv_templates`, `srv_template_data`, `srv_welcome_screens`, `srv_onboarding_steps`, `srv_onboarding_progress` |
-| `src/core/messaging/schema.py` | `msg_conversations`, `msg_participants`, `msg_messages`, `msg_forwarded`, `msg_scheduled`, `user_bookmarks`, `user_profiles`, `msg_message_status`, `msg_pinned`, `msg_attachments`, `msg_content_filters`, `msg_user_settings`, `msg_dm_lookup`, `msg_edit_history`, `channel_ratchet_intervals`, `msg_message_tokens` |
-| `src/core/threads/schema.py` | `thread_threads`, `thread_members`, `thread_messages` |
-| `src/core/stickers/schema.py` | `sticker_packs`, `sticker_stickers`, `sticker_usage` |
-| `src/core/notifications/schema.py` | `notif_notifications`, `notif_settings`, `notif_channel_overrides`, `notif_unread` |
-| `src/core/relationships/schema.py` | `rel_friends`, `rel_friend_requests`, `rel_blocked` |
-| `src/core/reactions/schema.py` | `react_reactions`, `react_custom_emoji` |
-| `src/core/webhooks/schema.py` | `webhook_webhooks`, `webhook_messages` |
-| `src/core/embeds/schema.py` | `embed_embeds`, `embed_fields`, `embed_message_embeds`, `embed_preview_cache`, `embed_preview_rate_limits` |
-| `src/core/presence/schema.py` | `pres_presence`, `pres_custom_status`, `pres_activity`, `pres_typing` |
-| `src/core/settings/schema.py` | `user_settings`, `application_settings` |
-| `src/core/features/schema.py` | `user_features`, `user_feature_usage`, `user_features_audit` |
-| `src/core/polls/schema.py` | `poll_polls`, `poll_options`, `poll_votes`, `poll_voters` |
-| `src/core/voice/schema.py` | `voice_states`, `voice_channel_settings`, `voice_stage_instances`, `voice_speaker_requests`, `voice_server_settings`, `voice_calls` |
-| `src/core/applications/schema.py` | `app_applications`, `app_commands`, `app_installations`, `app_approved_bots`, `app_bot_requests`, `app_bot_profiles`, `app_oauth_codes`, `app_oauth_tokens`, `app_interactions`, `app_webhook_deliveries` |
-| `src/core/soundboard/schema.py` | `soundboard_sounds`, `soundboard_permissions`, `soundboard_usage`, `soundboard_user_cooldowns` |
-| `src/core/media/schema.py` | `media_files`, `media_thumbnails`, `media_proxy_cache`, `media_file_deletion_locks`, `media_file_deletion_tombstones` |
-| `src/core/media/deduplication` | `media_file_hashes`, `media_hash_reports`, `media_blocked_hashes`, `media_blocked_users` |
-| `src/core/media/chunked.py` | `media_upload_sessions` |
-| `src/core/reports/schema.py` | `reports`, `message_reports`, `user_reports` |
-| `src/core/feedback/__init__.py` | `feedback` |
-| `src/core/avatars/schema.py` | `user_avatars`, `server_icons` |
-| `src/core/telemetry/__init__.py` | `telemetry_response_times` |
-| `src/core/search/schema.py` | `search_message_index`, `search_messages_fts*`, `search_user_index`, `search_users_fts*`, `search_server_index`, `search_servers_fts*`, `search_server_listings`, `search_categories`, `search_bump_history`, `search_history`, `saved_searches` |
-| `src/core/automod/schema.py` | `automod_rules`, `automod_violations`, `automod_audit`, `automod_reputation`, `automod_exemptions`, `automod_rate_tracking` |
-| `src/core/admin/schema.py` | `admin_users`, `admin_sessions`, `admin_notes`, `admin_notes_versioning`, `admin_roles`, `admin_role_assignments`, `admin_audit_log`, `admin_approvals`, `admin_approval_comments` |
-| `src/core/dmspam/schema.py` | `dm_spam_filters`, `dm_spam_events` |
-| `src/core/chat_tracking/schema.py` | `webhook_retry_queue`, `push_tokens`, `user_last_chat`, `user_recent_chats` |
-| `src/core/plexijoin/schema.py` | `plexijoin_connections`, `plexijoin_inbound_requests`, `plexijoin_traffic_log` |
-| `src/core/dsar/schema.py` | `dsar_requests`, `dsar_export_manifest` |
-| `src/core/artifacts/schema.py` | `artifacts`, `voice_calls`, `artifact_ops`, `server_artifact_settings`, `server_artifact_feature_settings` |
-| `src/core/suite/stash/schema.py` | `stash_collections`, `stash_items`, `stash_item_text`, `stash_versions`, `stash_grants`, `stash_collection_grants`, `stash_share_links`, `stash_download_tickets` |
-| `src/core/suite/sum/schema.py` | `sum_workbooks`, `sum_operations`, `sum_snapshots`, `sum_revision_blobs`, `sum_grants`, `sum_features`, `sum_range_permissions`, `suite_audit_log` |
+| `006` | `idx_message_reports_status_reported_at`, `idx_user_reports_status_reported_at`, `idx_message_reports_reporter_message_status`, `idx_user_reports_reporter_reported_status` |
+| `007` | `idx_srv_audit_server_created`, `idx_msg_messages_author_created`, `idx_srv_events_server_status_start` |
+| `008` | `idx_auth_email_tokens_user_type_created`, `idx_auth_audit_user_timestamp` |
+| `009` | `idx_rel_friends_user_created`, `idx_rel_requests_recipient_status_created`, `idx_rel_requests_sender_status_created` |
+| `010` | `idx_srv_events_server_start`, `idx_srv_event_rsvps_event_created` |
+| `011` | `idx_admin_audit_action_created` |
+| `012` | `idx_admin_audit_created_status_action` |
+| `013` | `idx_msg_status_message_timestamp` |
+| `014` | `idx_webhook_channel_created`, `idx_webhook_server_created` |
+| `015` | `idx_admin_audit_target_created` |
 
-**Rollback:** The `down(db)` function is destructive and guarded. It drops only tables in `ROLLBACK_TABLE_ALLOWLIST` (`src/core/migrations/migrations/000_initial_schema.py`) and never drops migration-tracking tables such as `migrations_history`, `migration_logs`, or `migration_lock`. The rollback refuses to run unless you set `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` in the environment. On PostgreSQL it uses `DROP TABLE ... CASCADE`; on SQLite it orders tables children-first to satisfy foreign keys. Use the rollback only on disposable databases.
+Migrations `008`–`015` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
 
-### 001 — Self-test no-op
+## 4. Rollback rules
 
-**Purpose:** Verify that the migration apply and rollback endpoints work correctly during self-tests.
+Only migrations with a `down(db)` can be rolled back, and the admin rollback endpoint refuses irreversible ones outright. Rollback of `000` is special and deliberately dangerous:
 
-**Impact:** Low — No database changes.
+* It is **refused unless** `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` is set in the environment (`DESTRUCTIVE_ROLLBACK_ENV_VAR` in [`000_initial_schema.py`](../src/core/migrations/migrations/000_initial_schema.py)). Without it, `down(db)` raises immediately.
+* Even when enabled, it drops **only** tables in `ROLLBACK_TABLE_ALLOWLIST` in that file. Migration-tracking tables and any other non-allow-listed table are left untouched and logged as protected.
+* On PostgreSQL it emits `DROP TABLE IF EXISTS "<name>" CASCADE`; on SQLite it uses `PRAGMA foreign_key_list` to order children before parents (SQLite has no `DROP TABLE ... CASCADE`). A partially failed drop is reported as a failure rather than a success.
 
-**Changes:** None. The migration is a no-op.
+Use that rollback only on disposable databases. For ordinary operations prefer `rollback_migration` on a specific indexed migration (for example `006`) via the CLI or admin API below.
 
-**Considerations:** The self-test system uses this migration to verify that the migration manager, runner, and tracker handle apply and rollback correctly without affecting real schema.
+## 5. SQLite versus PostgreSQL schema conversion
 
-## Schema module files
+Schemas are authored once in SQLite dialect; `Database.convert_schema()` in [`src/core/database/core/maintenance.py`](../src/core/database/core/maintenance.py) rewrites them to PostgreSQL dialect on demand. The conversion is deliberately surgical (type names and a few well-defined constructs, never string literals or comments):
 
-All table definitions live in schema module files. Each module exposes a `create_tables(db)` function that is idempotent.
+* `BLOB` → `BYTEA`.
+* `INTEGER` → `BIGINT` (snowflake IDs need 64 bits).
+* `INTEGER PRIMARY KEY AUTOINCREMENT` → `BIGINT PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY`.
+* A bare `INTEGER PRIMARY KEY` → the same identity form. In SQLite that spelling is the rowid alias and assigns an ID; plain `BIGINT PRIMARY KEY` would have no default and break inserts that omit the ID.
+* `BOOLEAN DEFAULT 0` / `1` → `BOOLEAN DEFAULT FALSE` / `TRUE`.
 
-| Module | File |
-| --- | --- |
-| Auth | `src/core/auth/schema.py` |
-| Servers | `src/core/servers/schema.py` |
-| Messaging | `src/core/messaging/schema.py` |
-| Threads | `src/core/threads/schema.py` |
-| Stickers | `src/core/stickers/schema.py` |
-| Notifications | `src/core/notifications/schema.py` |
-| Relationships | `src/core/relationships/schema.py` |
-| Reactions | `src/core/reactions/schema.py` |
-| Webhooks | `src/core/webhooks/schema.py` |
-| Embeds | `src/core/embeds/schema.py` |
-| Presence | `src/core/presence/schema.py` |
-| Settings | `src/core/settings/schema.py` |
-| Features | `src/core/features/schema.py` |
-| Polls | `src/core/polls/schema.py` |
-| Voice | `src/core/voice/schema.py` |
-| Applications | `src/core/applications/schema.py` |
-| Soundboard | `src/core/soundboard/schema.py` |
-| Media | `src/core/media/schema.py` |
-| Media dedup | `src/core/media/deduplication` |
-| Media chunked | `src/core/media/chunked.py` |
-| Reports | `src/core/reports/schema.py` |
-| Feedback | `src/core/feedback/__init__.py` |
-| Avatars | `src/core/avatars/schema.py` |
-| Telemetry | `src/core/telemetry/__init__.py` |
-| Search | `src/core/search/schema.py` |
-| AutoMod | `src/core/automod/schema.py` |
-| Admin | `src/core/admin/schema.py` |
-| DM spam | `src/core/dmspam/schema.py` |
-| Chat tracking | `src/core/chat_tracking/schema.py` |
-| PlexiJoin | `src/core/plexijoin/schema.py` |
-| DSAR | `src/core/dsar/schema.py` |
-| Artifacts | `src/core/artifacts/schema.py` |
-| Suite stash | `src/core/suite/stash/schema.py` |
-| Suite sum | `src/core/suite/sum/schema.py` |
+`TIMESTAMP` is already portable and is kept as a no-op anchor. Note that `GENERATED BY DEFAULT` still accepts explicit IDs, and migration `004` repairs databases created before the bare-`INTEGER PRIMARY KEY` conversion existed.
 
-## SQLite versus PostgreSQL
+## 6. Operating migrations
 
-Schema files use `db.convert_schema()` to handle dialect differences:
+### Command line
 
-*   `INTEGER PRIMARY KEY AUTOINCREMENT` becomes `BIGINT PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY` on PostgreSQL.
-*   `INTEGER` becomes `BIGINT`.
-*   `BLOB` becomes `BYTEA`.
-*   `BOOLEAN DEFAULT 0` or `1` becomes `BOOLEAN DEFAULT FALSE` or `TRUE`.
+The CLI lives in [`src/core/migrations/cli.py`](../src/core/migrations/cli.py) and is invoked as a module:
 
-## Check migration status
+```bash
+# Inspect state
+python -m src.core.migrations.cli list_migrations
+python -m src.core.migrations.cli validate_migrations
 
-1.  Open the admin panel at `/api/v1/admin/migrations`.
-2.  Review the migration list and check which migrations are applied, pending, or failed.
-3.  Select **Details** on any migration to see logs and metadata.
+# Apply pending migrations (simulate first with --dry-run)
+python -m src.core.migrations.cli apply_migrations --dry-run
+python -m src.core.migrations.cli apply_migrations
+
+# Roll back one version
+python -m src.core.migrations.cli rollback_migration 006
+
+# Author a new migration file
+python -m src.core.migrations.cli create_migration add_foo_index
+```
+
+When running inside the published container, prefix these with `docker compose exec backend` (or the appropriate service name). Moving an existing SQLite database to PostgreSQL is a separate procedure: `python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db` (add `--dry-run` to initialise the target schema without cloning rows). See [`src/core/migrations/README.md`](../src/core/migrations/README.md) and the [PostgreSQL migration guide](deployment/postgres-migration.md). Related operational guidance is in the [admin operations guide](admin/operations.md).
+
+### Admin API
+
+The admin router is mounted under the configured API prefix (default `/api/v1`) and admin path (default `/admin`), so the routes are:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/admin/migrations` | List migrations with status, metadata and logs. |
+| `GET` | `/api/v1/admin/migrations/status` | Counts of applied/pending/failed plus integrity and uptime. |
+| `GET` | `/api/v1/admin/migrations/{version}` | Detail for one version. |
+| `POST` | `/api/v1/admin/migrations/{version}/run` | Run one migration. |
+| `POST` | `/api/v1/admin/migrations/{version}/rollback` | Roll one migration back. |
+| `POST` | `/api/v1/admin/migrations/emergency-override` | Mint a short-lived override token for gated operations. |
+
+Read routes require the `admin.migrations.read` permission and a live admin scope; run requires `admin.migrations.execute` plus an approved request, and irreversible migrations additionally require the confirmation text `THE DATABASE IS BACKED UP` unless the request is a dry run. Rollback requires `admin.migrations.execute`, the elevated `maintenance` scope, an approved `migrations.rollback` request and an explicit destructive-action confirmation. Host restriction is checked on every route. The handlers are in [`src/api/routes/admin/migrations.py`](../src/api/routes/admin/migrations.py).
+
+## 7. Integrity and history
+
+`validate_migrations()` (CLI) and `validate_migration_integrity()` (manager) re-read and SHA-256 each completed migration file and compare the digest with the recorded checksum in `migrations_history`. A missing file or mismatched checksum is reported as a mismatch rather than silently ignored. For upgraded databases whose history rows refer to versions no longer on disk, `RETIRED_MIGRATIONS` in [`validator.py`](../src/core/migrations/validator.py) currently lists `002`, `003` and `004`: their records are treated as retired instead of missing. In the committed tree those three modules are present and runnable, so they are documented as ordinary migrations above.
+
+## 8. Related documentation
+
+* [Documentation index](index.md) and [database guide](database.md)
+* [Configuration reference](configuration.md) and [general migration operations](migrations.md)
+* [Admin operations](admin/operations.md) and [PostgreSQL migration](deployment/postgres-migration.md)
