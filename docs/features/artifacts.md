@@ -361,7 +361,7 @@ Check capabilities and trigger an admin purge:
 ```bash
 curl -sS "$BASE/capabilities/artifacts" -H "$AUTH"
 curl -sS "$BASE/admin/capabilities" -H "Authorization: Bearer <admin-token>"
-curl -sS -X POST "$BASE/admin/artifacts/retention/purge" -H "$AUTH" \
+curl -sS -X POST "$BASE/admin/artifacts/retention/purge" \
   -H "Authorization: Bearer <admin-token>"
 ```
 
