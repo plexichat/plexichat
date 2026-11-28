@@ -480,14 +480,15 @@ class OAuth2Flow:
         if code_record["application_id"] != application_id:
             raise InvalidGrantError("Code was not issued to this application")
 
-        if code_record["used"]:
-            raise InvalidGrantError("Authorization code already used")
+        # Verify the code secret in constant time before exposing any replay
+        # or expiry signal. A stranger who merely guesses a code id must not
+        # learn its state (an existence oracle) or be able to drive a
+        # family-wide revocation (a DoS primitive).
+        if not verify_token_hash(parsed["secret"], code_record["code_hash"]):
+            raise InvalidGrantError("Invalid authorization code")
 
         if code_record["expires_at"] < self._current_time():
             raise AuthorizationCodeExpiredError()
-
-        if not verify_token_hash(parsed["secret"], code_record["code_hash"]):
-            raise InvalidGrantError("Invalid authorization code")
 
         if code_record["redirect_uri"] != redirect_uri:
             raise InvalidGrantError("Redirect URI mismatch")
@@ -512,6 +513,18 @@ class OAuth2Flow:
             if not verify_pkce_challenge(presented, stored_challenge):
                 raise InvalidGrantError("PKCE verification failed")
 
+        # SECURITY: authenticated reuse of a single-use authorization code is
+        # a credential-leak signal. The first exchange minted an access +
+        # refresh token pair; raising alone left that replacement pair live so
+        # an attacker who redeemed a stolen code kept a working session after
+        # replay was detected. Revoke every live token for this user on this
+        # application before reporting the replay. All authentication gates
+        # above (client secret, code secret, redirect URI, PKCE) have passed,
+        # so a non-holder cannot trigger a family-wide revocation.
+        if code_record["used"]:
+            self.revoke_user_tokens(application_id, code_record["user_id"])
+            raise InvalidGrantError("Authorization code already used")
+
         cursor = self._db.execute(
             "UPDATE app_oauth_codes SET used = 1 WHERE id = ? AND used = 0",
             (parsed["id"],),
@@ -525,6 +538,11 @@ class OAuth2Flow:
                 "Authorization code could not be atomically consumed"
             )
         if consumed is False:
+            # A concurrent exchange won the single-use claim after our
+            # fast-path read above and may already have minted the derived
+            # token pair: treat this authenticated loss as a replay and
+            # revoke that family too.
+            self.revoke_user_tokens(application_id, code_record["user_id"])
             raise InvalidGrantError("Authorization code already used")
 
         scopes = json.loads(code_record["scopes"])
