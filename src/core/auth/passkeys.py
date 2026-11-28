@@ -678,7 +678,14 @@ class PasskeyManager:
             (challenge_row["id"],),
         )
         consume_rowcount = getattr(cursor, "rowcount", None)
-        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
+        # SEC-215: bool is an int subclass.  Without the explicit bool
+        # exclusion, a wrapper reporting True (rather than an affected-row
+        # count) fails open and authorizes a LOST single-winner claim.
+        if (
+            not isinstance(consume_rowcount, int)
+            or isinstance(consume_rowcount, bool)
+            or consume_rowcount < 1
+        ):
             raise ValueError("Challenge already used")
 
         new_sign_count = verification.new_sign_count
