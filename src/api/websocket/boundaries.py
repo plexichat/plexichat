@@ -185,6 +185,96 @@ def decode_cross_worker_envelope(raw: Any) -> dict:
     return value
 
 
+# --- Cross-worker event schema bounds -------------------------------------
+# ``decode_cross_worker_envelope`` bounds the GENERIC JSON shape (bytes,
+# nesting, key/string widths, sequence length). It cannot know the envelope's
+# own schema, so a peer publishing straight to the shared channel can send a
+# small, structurally valid object whose routing fields have the wrong types
+# (``u`` as an object, ``d`` as a string, ``t`` as a number, a boolean/negative
+# order stamp, ...). Those fields previously reached the dedupe registry, the
+# ordering watermark and the dispatcher unchecked. This decoder adds the
+# envelope-schema dimension and is fail-closed: every violation is refused
+# before any downstream work can be driven by the malformed value.
+MAX_CROSS_WORKER_EVENT_TYPE_CHARS = 128
+MAX_CROSS_WORKER_FIELD_CHARS = 256
+#: Mirrors ``src.core.events.dedupe.MAX_ORDER_VALUE`` without importing the
+#: events package into the boundary layer.
+MAX_CROSS_WORKER_ORDER = (1 << 63) - 1
+
+
+def validate_cross_worker_event_shape(payload: Any) -> None:
+    """Reject decoded envelopes whose routing fields have an unbounded shape.
+
+    Every field is optional so legacy mixed-version payloads keep working; a
+    field that IS present must have the type the publisher emits and stay
+    inside a hard bound. Raises :class:`HardeningViolation` on any violation
+    and never mutates ``payload``.
+    """
+    if not isinstance(payload, dict):
+        raise HardeningViolation("cross-worker event is not an object")
+
+    for field in ("id", "sw"):
+        value = payload.get(field)
+        if value is not None:
+            if not isinstance(value, str):
+                raise HardeningViolation("cross-worker %s must be text" % field)
+            if len(value) > MAX_CROSS_WORKER_FIELD_CHARS:
+                raise HardeningViolation("cross-worker %s too long" % field)
+
+    event_type = payload.get("t")
+    if event_type is not None and (
+        not isinstance(event_type, str)
+        or len(event_type) > MAX_CROSS_WORKER_EVENT_TYPE_CHARS
+    ):
+        raise HardeningViolation("cross-worker event type must be a bounded string")
+
+    if "d" in payload and not isinstance(payload["d"], dict):
+        raise HardeningViolation("cross-worker event data must be an object")
+
+    if "u" in payload:
+        audience = payload["u"]
+        if not isinstance(audience, (list, tuple)):
+            raise HardeningViolation("cross-worker audience must be a list")
+        if len(audience) > MAX_CROSS_WORKER_SEQUENCE:
+            raise HardeningViolation("cross-worker audience too large")
+        for uid in audience:
+            if isinstance(uid, bool) or not isinstance(uid, (str, int)):
+                raise HardeningViolation("cross-worker audience id must be a scalar")
+            if isinstance(uid, str) and len(uid) > MAX_CROSS_WORKER_FIELD_CHARS:
+                raise HardeningViolation("cross-worker audience id too long")
+
+    if "ts" in payload:
+        stamp = payload["ts"]
+        if (
+            isinstance(stamp, bool)
+            or not isinstance(stamp, int)
+            or not (0 <= stamp <= MAX_CROSS_WORKER_ORDER)
+        ):
+            raise HardeningViolation("cross-worker order stamp out of bounds")
+
+    if "scope" in payload:
+        scope = payload["scope"]
+        if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+            raise HardeningViolation("cross-worker scope must be a pair")
+        for part in scope:
+            if part is not None and (
+                isinstance(part, bool) or not isinstance(part, int)
+            ):
+                raise HardeningViolation("cross-worker scope id must be an int or null")
+
+
+def decode_cross_worker_event(raw: Any) -> dict:
+    """Decode one untrusted cross-worker envelope under byte, structure and
+    schema bounds. Byte/UTF-8/JSON/generic-structure guards come from
+    :func:`decode_cross_worker_envelope`; this wrapper adds the routing-field
+    schema check the generic walk cannot know about. Fail-closed: any
+    violation raises :class:`HardeningViolation`; callers drop the envelope.
+    """
+    payload = decode_cross_worker_envelope(raw)
+    validate_cross_worker_event_shape(payload)
+    return payload
+
+
 # --- Aggregate inbound frame ceiling ---------------------------------------
 # Per-opcode throttles (``handlers.INBOUND_RATE_LIMITS``) cap the expensive work
 # done by each opcode, and the completeness guard keeps that table exhaustive

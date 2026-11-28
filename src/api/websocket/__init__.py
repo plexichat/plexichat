@@ -27,7 +27,7 @@ from .session import SessionManager
 from .dispatcher import GatewayDispatcher
 from src.core.events.dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from src.utils.system_alerts import record_system_alert as _record_system_alert
-from .boundaries import decode_cross_worker_envelope
+from .boundaries import decode_cross_worker_envelope, decode_cross_worker_event
 from src.core.security.hardening import HardeningViolation
 
 __all__ = [
@@ -371,7 +371,7 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     # envelope. Decode under the gateway's bounded parser and drop fail-closed
     # on any violation, so a malformed envelope never reaches the intent gate.
     try:
-        payload = decode_cross_worker_envelope(raw_message)
+        payload = decode_cross_worker_event(raw_message)
     except (HardeningViolation, ValueError):
         logger.debug("Cross-worker: rejected oversized/malformed envelope")
         return
