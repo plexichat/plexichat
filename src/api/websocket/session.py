@@ -52,6 +52,22 @@ MAX_GLOBAL_CONNECTIONS_PER_USER = 256
 #: Maximum members packed into one registry SREM while capping the shared set.
 _CONNECTION_REGISTRY_SREM_CHUNK = 100
 
+#: Atomic cross-worker connection teardown. Releasing a socket mutates three
+#: related shared keys: the authoritative ``conn:<id>:info`` hash, the global
+#: ``stats:total_connections`` counter and this user's registry SET member.
+#: Issued as three separate round trips, a broker failure after the first left
+#: a partial teardown sibling workers could observe -- e.g. the info hash gone
+#: while the registry member and counter still claimed the socket was live, or
+#: the counter decremented while the member survived. One Lua script is atomic
+#: (all keys or none), so a script error can never expose a half-released
+#: connection. KEYS are prefixed by ``eval_lua`` like every other Valkey
+#: command, so the same key shapes are used here as on the read paths.
+_UNREGISTER_CONNECTION_LUA = """
+redis.call('DEL', KEYS[1])
+redis.call('DECR', KEYS[2])
+return redis.call('SREM', KEYS[3], ARGV[1])
+"""
+
 
 #: Cross-worker gateway connection registry. This namespace must never begin
 #: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
@@ -955,7 +971,7 @@ class SessionManager:
             logger.debug(f"Valkey session registration failed: {e}")
 
     def _valkey_unregister_connection(self, user_id: int, connection_id: str) -> bool:
-        """Unregister a connection from Valkey.
+        """Unregister a connection from Valkey in one atomic script.
 
         Returns ``True`` only when the authoritative shared records are gone (or
         there was no shared tier to touch). Callers MUST drop local ``_connections``
@@ -963,6 +979,12 @@ class SessionManager:
         ``conn:<id>:info`` and the user's global registry member live, where this
         worker or a sibling could rehydrate/count an already-released socket.
         Failing closed keeps local ownership so the unregister can be retried.
+
+        The three related shared keys used to be written in three separate
+        round trips, so a failure after the first exposed a partial teardown to
+        sibling workers. They are now mutated by a single Lua script: a script
+        error rolls every key back, and the fail-closed ``False`` return keeps
+        local ownership for a retry.
         """
         if not valkey_available():
             return True
@@ -971,14 +993,23 @@ class SessionManager:
         if not client:
             return True
 
+        eval_lua = getattr(client, "eval_lua", None)
+        if not callable(eval_lua):
+            # A minimal client without scripting cannot guarantee an atomic
+            # teardown. Fail closed: refuse to claim a release that would have
+            # to leave a partial shared state behind.
+            logger.debug("Valkey client lacks eval_lua; refusing unregister")
+            return False
+
         try:
-            # Authoritative record first: if it cannot be deleted, leave the
-            # counter/registry untouched too so no partial shared teardown is
-            # mistaken for a successful release.
-            client.delete(f"conn:{connection_id}:info")
-            client.decr("stats:total_connections")
-            client.srem(
-                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
+            eval_lua(
+                _UNREGISTER_CONNECTION_LUA,
+                [
+                    f"conn:{connection_id}:info",
+                    "stats:total_connections",
+                    connection_registry_key(user_id),
+                ],
+                [f"{self._worker_id}:{connection_id}"],
             )
         except Exception as e:
             logger.debug(f"Valkey session unregistration failed: {e}")

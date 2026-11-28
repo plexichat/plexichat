@@ -37,6 +37,27 @@ class _StubValkey:
         self.delete_calls = 0
         self.local_at_delete = []
         self.manager = None
+        self.counters = {"stats:total_connections": 1}
+
+    def eval_lua(self, script, keys=None, args=None):
+        """Model the one-script atomic teardown used by production.
+
+        A failing script applies NOTHING (Lua errors roll back the whole
+        script), which is exactly the guarantee the production path relies on.
+        """
+        self.delete_calls += 1
+        if self.manager is not None:
+            # Keep the historical assertion shape: first key + local ownership.
+            self.local_at_delete.append(
+                (keys[0], CONN_ID in self.manager._connections)
+            )
+        if self.fail_delete:
+            raise OSError("broker unavailable")
+        info_key, counter_key, registry_key = keys
+        self.info.pop(info_key, None)
+        self.counters[counter_key] -= 1
+        self.members.discard(args[0])
+        return 1
 
     def decr(self, key):
         return 0
