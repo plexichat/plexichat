@@ -4,6 +4,7 @@ from typing import Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
+from src.core.database.cache.session import _glob_safe_id
 
 from ..exceptions import (
     UserNotFoundError,
@@ -14,6 +15,30 @@ from .. import totp as totp_module
 
 
 from .protocol import AuthManagerProtocol
+
+
+def _invalidate_user_data_cache(user_id: int) -> None:
+    """Drop one user's cached rows without evicting numeric-prefix neighbours.
+
+    The old ``user_data:*<uid>*`` glob used the id as a *substring*: scheduling
+    or purging user 42 also evicted every cached entry whose id contained
+    ``42`` (4, 142, 420, ...). On a scaled fleet one deletion turned into a
+    fleet-wide re-fetch of a high-cardinality namespace, and the glob never
+    cleared the real ``user_data:int:<uid>`` row key. Anchor the id to a
+    complete segment, clear the row key and the plain/typed tiers, and refuse
+    ids carrying glob metacharacters.
+    """
+    uid = _glob_safe_id(user_id)
+    if uid is None:
+        logger.warning(
+            "Refusing to build user-data cache invalidation pattern from "
+            "non-numeric user id %r",
+            user_id,
+        )
+        return
+    invalidate_pattern(f"user_data:int:{uid}")
+    invalidate_pattern(f"user_data:{uid}")
+    invalidate_pattern(f"user_data:{uid}:*")
 
 
 class DeletionMixin(AuthManagerProtocol):
@@ -115,7 +140,7 @@ class DeletionMixin(AuthManagerProtocol):
         self.logout_all(user_id)
 
         invalidate_pattern(f"user_profile:{user_id}")
-        invalidate_pattern(f"user_data:*{user_id}*")
+        _invalidate_user_data_cache(user_id)
         logger.info(
             f"Account scheduled for deletion: user_id={user_id}, scheduled_at={now}, deletion_at={deletion_at}"
         )
@@ -287,7 +312,7 @@ class DeletionMixin(AuthManagerProtocol):
         )
 
         invalidate_pattern(f"user_profile:{user_id}")
-        invalidate_pattern(f"user_data:*{user_id}*")
+        _invalidate_user_data_cache(user_id)
         # A force purge is immediate; unlike the reaper's frozen-account
         # harvest (whose sessions were revoked at scheduling time) a
         # bearer/cookie token used moments before this call still has a warm
