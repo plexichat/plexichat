@@ -293,9 +293,16 @@ class PasswordMixin(AuthManagerProtocol):
         # single-use claim. Treating it as "not zero" let every replay rotate
         # the credential (OAuth code exchange and poll voting already deny on
         # an unknown rowcount for this reason). Only an affirmative ``>= 1``
-        # may proceed past the guarded UPDATE.
+        # may proceed past the guarded UPDATE. ``bool`` is an ``int``
+        # subclass but is never an affected-row count, so reject it
+        # explicitly: a driver/wrapper reporting ``True`` must not count
+        # as a won single-use claim.
         rowcount = getattr(cursor, "rowcount", None)
-        if not isinstance(rowcount, int) or rowcount < 1:
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
             raise TokenInvalidError("Invalid token")
         # A successful reset is a credential change: retire every other
         # outstanding reset link for this user. The single-active-token
