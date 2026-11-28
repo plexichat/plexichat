@@ -16,8 +16,73 @@ from .base import PresenceManagerBase
 from ..models import UserStatus
 
 
+#: Upper bound on how many members of the cross-worker ``presence:online_users``
+#: SET an online query may inspect and prune per call. Any live member's
+#: heartbeat refreshes the whole-key TTL, so a crashed worker's user would
+#: otherwise survive as a phantom on every sibling. Bounding inspection keeps
+#: cleanup O(bounded) per read; members beyond the cap are left untouched.
+MAX_ONLINE_QUERY_ORPHANS_PER_CHECK = 64
+#: Maximum number of ids bound per proof-of-life query (below SQLite's cap).
+_ONLINE_LEASE_CHUNK = 500
+
+
 class OnlineQueryMixin(PresenceManagerBase):
     """Mixin providing online friend and server member queries."""
+
+    def _live_online_ids(self, raw_members, client) -> set:
+        """Resolve the shared online set against each member's liveness lease.
+
+        ``presence:online_users`` is a Valkey SET shared by every worker and
+        its whole-key TTL is refreshed by ANY member's heartbeat. A worker
+        that dies without publishing OFFLINE leaves its users in the set, and
+        sibling workers keep pushing that TTL out, so the ghosts would be
+        reported online forever. The persisted ``pres_presence.last_seen``
+        plus a live status is the per-member lease: a member with no backing
+        row or a stale lease is SREM'd on read and excluded from the result.
+
+        Inspection is capped at MAX_ONLINE_QUERY_ORPHANS_PER_CHECK members;
+        members past the cap are returned untouched rather than scanned, so a
+        single online query cannot be forced into unbounded work.
+        """
+        candidates: List[int] = []
+        for raw in raw_members:
+            try:
+                candidates.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        if not candidates:
+            return set()
+
+        limit = min(len(candidates), MAX_ONLINE_QUERY_ORPHANS_PER_CHECK)
+        inspected = candidates[:limit]
+        cutoff = self._get_timestamp() - self._presence_timeout_ms
+        live: set = set()
+        try:
+            for start in range(0, len(inspected), _ONLINE_LEASE_CHUNK):
+                chunk = inspected[start : start + _ONLINE_LEASE_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                rows = self._db.fetch_all(
+                    f"""SELECT user_id FROM pres_presence
+                        WHERE user_id IN ({placeholders})
+                        AND status IN ('online', 'idle', 'dnd')
+                        AND last_seen >= ?""",
+                    tuple(chunk) + (cutoff,),
+                )
+                live.update(int(row["user_id"]) for row in rows)
+        except Exception as e:
+            # An unreadable lease is not proof of life: fail closed so a
+            # crashed worker's member is not served as online.
+            logger.debug(f"Online member lease check failed: {e}")
+            live = set()
+
+        stale = [uid for uid in inspected if uid not in live]
+        if stale:
+            try:
+                client.srem("presence:online_users", *[str(uid) for uid in stale])
+            except Exception as e:
+                logger.debug(f"Online ghost prune failed: {e}")
+        live.update(candidates[limit:])
+        return live
 
     def get_online_friends(self, user_id: int) -> List[int]:
         """
@@ -41,7 +106,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             if client:
                 try:
                     online_set = client.smembers("presence:online_users")
-                    online_ids = {int(uid) for uid in online_set}
+                    online_ids = self._live_online_ids(online_set, client)
                     return [fid for fid in friend_ids if fid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_friends failed: {e}")
@@ -110,7 +175,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             if client:
                 try:
                     online_set = client.smembers("presence:online_users")
-                    online_ids = {int(uid) for uid in online_set}
+                    online_ids = self._live_online_ids(online_set, client)
                     return [mid for mid in member_ids if mid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_server_members failed: {e}")
