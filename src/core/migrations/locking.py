@@ -145,7 +145,11 @@ class MigrationLockingMixin:
                         (self._utcnow(), owner, lock_key, stale_cutoff),
                     )
                     rowcount = getattr(cursor, "rowcount", 0)
-                    if isinstance(rowcount, int) and rowcount == 1:
+                    if (
+                        isinstance(rowcount, int)
+                        and not isinstance(rowcount, bool)
+                        and rowcount == 1
+                    ):
                         self._lock_owner = owner
                         logger.warning(
                             f"Stale migration lock taken over atomically "
