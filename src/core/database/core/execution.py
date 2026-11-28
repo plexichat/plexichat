@@ -380,6 +380,27 @@ def _query_reads_channel_override_state(query: str) -> bool:
     return bool(_CHANNEL_OVERRIDE_STATE_TABLE_RE.search(query))
 
 
+# Invite rows carry the bearer credential and its ``revoked`` flag, which
+# gates invite resolution and server-join (``get_invite`` / ``use_invite``
+# read ``SELECT * FROM srv_invites WHERE code = ? AND revoked = 0``).
+# Those reads go through ``Database.fetch_one``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's ``UPDATE srv_invites SET revoked = 1`` cannot clear this
+# instance's cached ``revoked = 0`` row, so a revoked invite stayed
+# acceptable here until the short TTL expired. Reads touching the table
+# bypass both lookup and fill. Word-boundary matching fails closed: an
+# over-match only disables a short-lived cache; an under-match re-opens
+# the stale-invite window.
+_INVITE_STATE_TABLE_RE = re.compile(
+    r'\bsrv_invites\b', re.IGNORECASE
+)
+
+
+def _query_reads_invite_state(query: str) -> bool:
+    """True when a SELECT reads invite credential / revocation state."""
+    return bool(_INVITE_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -964,6 +985,7 @@ class DatabaseExecutionMixin:
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1044,6 +1066,7 @@ class DatabaseExecutionMixin:
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
