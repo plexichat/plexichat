@@ -42,6 +42,23 @@ _HIERARCHY_WRITE_GUARD = (
 # every change-password request: the list never changes and allocating it in
 # the hot path is avoidable work. The policy *thresholds* remain config-driven
 # (see _validate_password_policy); only this fixed set is cached here.
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report None or -1 when it cannot determine the
+    affected row count. Neither means the row was updated, so a guard built
+    on "rowcount == 0" (or on truthiness) would let a stale password check
+    overwrite a credential rotated between the read and the write. ``bool``
+    is excluded explicitly: it is an int subclass but never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
+
 _COMMON_PASSWORDS = frozenset(
     {
         "password",
@@ -191,10 +208,25 @@ class PasswordMixin:
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
 
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
+        # SECURITY: CAS the rotation against the exact credential snapshot
+        # ``_verify_admin_password`` verified above. That SELECT and the Argon2
+        # check operate on a snapshot of ``password_hash``; a sibling worker
+        # rotating the credential between the read and this write used to be
+        # silently overwritten by the stale decision (including its session
+        # eviction and auth_users sync). Re-stating the verified hash in the
+        # WHERE makes the authorization atomic with the write: zero matched
+        # rows means the snapshot went stale, so deny. An unknown or boolean
+        # rowcount is not proof of a won claim, so it denies too.
+        verified_hash = (
+            _row.get("password_hash") if isinstance(_row, dict) else _row[2]
         )
+        cursor = self._db.execute(
+            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, "
+            "last_password_change = ? WHERE id = ? AND password_hash = ?",
+            (new_hash, now, admin_id, verified_hash),
+        )
+        if not _conditional_update_consumed(cursor):
+            return False, "Password changed concurrently; retry"
         # Password rotation invalidates every existing admin session, so a
         # stolen session cannot survive credential replacement.
         self._db.execute(
