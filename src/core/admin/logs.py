@@ -63,13 +63,34 @@ def get_log_dir() -> Path:
 
 
 def list_logs() -> List[Dict[str, Any]]:
-    """List available log files with metadata."""
-    log_dir = get_log_dir()
+    """List available log files with metadata, confined to the log directory.
+
+    ``logs_dir`` is operator-configured but the directory can be writable by a
+    less-trusted process (log shippers, sidecars). ``Path.is_file()`` and
+    ``Path.stat()`` follow symlinks, so a ``.log`` symlink planted there could
+    disclose the size and mtime of a file *outside* the configured directory to
+    every admin holding the ``logs.read`` scope. Resolve each entry and require
+    it to stay inside the resolved log directory before reading any metadata,
+    and refuse symlink entries outright.
+    """
+    log_dir = get_log_dir().resolve()
     logs = []
 
     for item in log_dir.iterdir():
-        if item.is_file() and (item.suffix == ".log" or _is_compressed_log(item.name)):
-            stats = item.stat()
+        # A symlink entry is never listed: its target is outside the control of
+        # the configured directory, and following it even for metadata is the
+        # read this guard exists to prevent.
+        if item.is_symlink():
+            continue
+        try:
+            resolved = item.resolve()
+            resolved.relative_to(log_dir)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file() and (
+            resolved.suffix == ".log" or _is_compressed_log(resolved.name)
+        ):
+            stats = resolved.stat()
             logs.append(
                 {
                     "filename": item.name,
