@@ -357,6 +357,7 @@ async def update_user_features(
     user_id: str,
     body: UpdateFeaturesRequest,
     current_user: TokenInfo = Depends(get_admin_access),
+    request: Request = None,
 ) -> UserFeaturesResponse:
     """
     Update features for a specific user (admin only).
