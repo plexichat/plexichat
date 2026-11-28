@@ -13,6 +13,12 @@ from typing import Optional, Dict, List, Any
 
 from src.core.base import SnowflakeID
 
+#: An artifact payload's ``recording_file_ids`` is caller-editable and is
+#: walked for per-item media work (delete/transcode) when the artifact is
+#: purged. Bound that fan-out at the write boundary: a single request must
+#: not be able to schedule an unbounded number of per-item media operations.
+MAX_RECORDING_FILE_IDS = 100
+
 
 class ArtifactType(Enum):
     """Kind of artifact persisted in the `artifacts` table."""

@@ -8,7 +8,11 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from .policy_types import UIText
 
 from src.api.schemas.common import SnowflakeID
-from src.core.artifacts.models import ArtifactType, ArtifactStatus
+from src.core.artifacts.models import (
+    ArtifactType,
+    ArtifactStatus,
+    MAX_RECORDING_FILE_IDS,
+)
 
 _MAX_ARTIFACT_PAYLOAD_BYTES = 1024 * 1024
 
@@ -103,6 +107,20 @@ class _PayloadSizeMixin:
             raise ValueError("payload must be JSON-serializable") from exc
         if size > _MAX_ARTIFACT_PAYLOAD_BYTES:
             raise ValueError("payload exceeds maximum size of 1 MB")
+        # ``recording_file_ids`` is a caller-supplied list nested in the
+        # payload. Purge/transcode walks it and performs per-item media
+        # reads/writes, so an unbounded list turns one small request into an
+        # N-way fan-out. Reject over-cap lists here -- before persistence --
+        # so the route surfaces a clean 400 via the validation handler.
+        file_ids = value.get("recording_file_ids")
+        if (
+            isinstance(file_ids, (list, tuple))
+            and len(file_ids) > MAX_RECORDING_FILE_IDS
+        ):
+            raise ValueError(
+                f"recording_file_ids exceeds maximum of "
+                f"{MAX_RECORDING_FILE_IDS} media ids"
+            )
         return CanonicalArtifactPayload(value, payload_json)
 
 
