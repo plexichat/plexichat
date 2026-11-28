@@ -267,6 +267,25 @@ def _query_reads_api_token_scope_state(query: str) -> bool:
     return bool(_API_TOKEN_SCOPE_STATE_TABLE_RE.search(query))
 
 
+# Bot rows carry the bearer-token hash and the ``disabled`` flag that gate
+# every bot-token verification (``VerificationMixin._verify_bot_token`` and
+# its LifecycleMixin mirror). ``disable_bot`` / ``regenerate_bot_token`` /
+# ``delete_bot`` commit from sibling workers and clear only their own
+# process-local ``token_verify:*`` verdicts; this instance's private query
+# cache cannot be invalidated by them. A cached ``disabled = 0`` row with the
+# old ``token_hash`` kept a disabled or rotated-away bot authenticating until
+# the short TTL expired. Reads touching the table are classified as auth
+# state and bypass both lookup and fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-credential window.
+_BOT_TOKEN_STATE_TABLE_RE = re.compile(r"\bauth_bots\b", re.IGNORECASE)
+
+
+def _query_reads_bot_token_state(query: str) -> bool:
+    """True when a SELECT reads bot-token credential / disabled state."""
+    return bool(_BOT_TOKEN_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -844,6 +863,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
         )
         cache_key = f"one:{query}:{params}"
@@ -918,6 +938,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ws_ticket_state(query)
             or _query_reads_oauth_token_state(query)
             or _query_reads_auth_session_state(query)
+            or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
         )
         cache_key = f"all:{query}:{params}"
