@@ -1,46 +1,84 @@
 # Artifacts
 
-Artifacts are persistent, shareable content attached to Plexichat conversations: collaborative documents, code files, whiteboards, voice-call recordings, and transcripts. This document describes the `artifacts` configuration block and the license features that gate it.
+Artifacts are durable, first-class records attached to Plexichat conversations. They cover voice-call recordings and transcripts, uploaded files, collaborative whiteboards, PlexiScribe documents, PlexiScript code files, PlexiStash vault items, and PlexiSum workbooks. Every artifact is a row in the `artifacts` table with a Snowflake ID, an owning conversation/channel/server, an author, a type, a status, and a JSON `payload` holding type-specific data.
 
-## License features
+The `artifacts` package (`src/core/artifacts/`) owns the schema, domain models, repository, and manager. HTTP routes live in `src/api/routes/artifacts/` and `src/api/routes/admin/artifacts.py`; the real-time fabric lives in `src/api/websocket/`; voice lifecycle wiring lives in `src/core/voice/` and `src/core/artifacts/voice_calls.py`. See the [module reference](../../src/core/artifacts/README.md) for the code-level inventory.
 
-The Artifacts system uses license feature flags checked at runtime with `utils.licensing.has_feature(name)`. The flags are defined in `ARTIFACTS_LICENSE_FEATURES` (`src/config_defaults.py`).
+> Defaults in this page come from `get_artifacts_defaults()` in [`src/config_defaults_artifacts.py`](../../src/config_defaults_artifacts.py), which is what the server actually loads. The generated example in the [Default configuration reference](../default-config.md) can differ; where it does, the code is authoritative.
 
-| Feature | What it gates |
+## Contents
+
+- [License features and evaluation mode](#license-features-and-evaluation-mode)
+- [Configuration](#configuration)
+- [Data model and storage](#data-model-and-storage)
+- [Core manager](#core-manager)
+- [Voice calls and transcription](#voice-calls-and-transcription)
+- [Retention](#retention)
+- [Capabilities](#capabilities)
+- [REST API](#rest-api)
+- [Real-time fabric](#real-time-fabric)
+- [Federation (PlexiJoin)](#federation-plexijoin)
+- [DSAR and privacy](#dsar-and-privacy)
+- [Admin panel](#admin-panel)
+- [CLI and operations](#cli-and-operations)
+- [Runnable examples](#runnable-examples)
+- [Related documentation](#related-documentation)
+
+## License features and evaluation mode
+
+License features are declared in `ARTIFACTS_LICENSE_FEATURES` ([`src/config_defaults.py`](../../src/config_defaults.py)) and checked at runtime with `utils.licensing.has_feature(name, default=False)`.
+
+| Feature | Gates |
 | --- | --- |
-| `artifacts` | Master switch for any artifact type. The whole `artifacts` block requires it. |
+| `artifacts` | Master switch for the whole subsystem. |
 | `artifacts_whiteboard` | Live whiteboard artifacts (`artifacts.whiteboard`). |
 | `voice_transcription` | Automatic voice-call transcription (`artifacts.voice.transcription`). |
 | `plexiscribe` | Collaborative document editor (`artifacts.plexiscribe`). |
 | `plexiscript` | Collaborative code editor (`artifacts.plexiscript`). |
-| `plexistash` | PlexiStash metadata vault (`artifacts.plexistash`). |
-| `plexisum` | PlexiSum collaborative workbooks (`artifacts.plexisum`). |
+| `plexistash` | PlexiStash vault (`artifacts.plexistash`). |
+| `plexisum` | PlexiSum workbooks (`artifacts.plexisum`). |
+
+`voice_recording` is a *capability*, not a license feature: it is controlled by `artifacts.voice.allow_recording`.
+
+**Evaluation mode.** With `artifacts.evaluation.enabled: true`, an unlicensed Suite/artifact feature is usable in the `evaluation` capability state instead of being refused. Content created in that state is ephemeral: `evaluation_ttl_days()` supplies a default retention window of `ttl_days` (default 30) when the master `artifacts` license is absent. A licensed deployment keeps its normal retention policy. Not every gate accepts evaluation: voice-call artifact creation and the transcription worker both require the `artifacts` / `voice_transcription` capability to be exactly `available`. See [Capabilities](#capabilities).
 
 ## Configuration
 
-All settings are nested under the top-level `artifacts` key. Defaults are defined in `get_artifacts_defaults` (`src/config_defaults_artifacts.py`).
+All settings live under the top-level `artifacts` key. The following block matches the code defaults (abbreviated only where the allow-lists are long; the full lists are in [`src/config_defaults_artifacts.py`](../../src/config_defaults_artifacts.py)).
 
 ```yaml
 artifacts:
   enabled: true
-  default_retention_days: null
-  allow_per_server_override: true
-  max_artifact_size_mb: 200
+  default_retention_days: null          # null = never expire
   evaluation:
     enabled: false
     ttl_days: 30
+  allow_per_server_override: true
+  max_artifact_size_mb: 200             # bounded to 1..10240 when used
   plexiscribe:
     enabled: true
     licensed_feature: plexiscribe
     max_document_size_mb: 100
     max_participants: 50
+    native_format_version: 1
   plexiscript:
     enabled: true
     licensed_feature: plexiscript
     max_file_size_kb: 2048
     max_participants: 50
-    allowed_languages: [python, javascript, typescript, json, markdown, go, rust, sql, yaml, html, css]
-    # Full language and extension lists are in src/config_defaults_artifacts.py
+    allowed_languages:
+      [python, javascript, typescript, json, markdown, go, rust, sql, yaml,
+       html, css, cpp, c, java, ruby, php, bash, lua, swift, kotlin, scala,
+       r, dart, graphql, dockerfile, makefile, toml, ini, protobuf, xml,
+       csv, conf]
+    allowed_extensions: [".py", ".js", ".ts", ".json", ".md", ".go", ".rs", ".sql",
+      ".yaml", ".yml", ".html", ".htm", ".css", ".scss", ".less", ".cpp", ".c",
+      ".h", ".hpp", ".java", ".rb", ".php", ".sh", ".bash", ".lua", ".swift",
+      ".kt", ".scala", ".r", ".dart", ".graphql", ".dockerfile", ".makefile",
+      ".toml", ".ini", ".proto", ".xml", ".csv", ".txt", ".env", ".cfg",
+      ".conf", ".gitignore", ".editorconfig"]
+    blocked_extensions: [".exe", ".dll", ".dmg", ".pkg", ".bin", ".wasm",
+      ".so", ".o", ".a", ".class", ".jar", ".pyc", ".pyo", ".elf"]
   plexistash:
     enabled: true
     licensed_feature: plexistash
@@ -55,6 +93,7 @@ artifacts:
     max_participants: 50
     persist_ops: true
     op_rate_per_sec: 30
+    native_format_version: 2
   voice:
     allow_recording: true
     recording:
@@ -62,7 +101,7 @@ artifacts:
       max_duration_minutes: 120
       format: webm
     transcription:
-      provider: local_whisper
+      provider: local_whisper      # active only when enabled AND backend available
       enabled: false
       auto_transcribe: false
       language: auto
@@ -74,349 +113,335 @@ artifacts:
       max_audio_minutes: 120
     transcript_retention_days: null
   retention:
-    run_cleanup_interval_minutes: 60
+    run_cleanup_interval_minutes: 60   # 0 disables the scheduled job
     purge_expired: true
     suite_deleted_retention_days: 30
 ```
 
 ### Top-level keys
 
-| Key | Default | Description |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Master switch for the artifacts subsystem. |
-| `default_retention_days` | `null` | Default lifetime in days. `null` means artifacts never expire unless a per-artifact or per-server policy sets a value. |
-| `allow_per_server_override` | `true` | Whether individual servers can override the global retention with a row in `server_artifact_settings`. |
-| `max_artifact_size_mb` | `200` | Maximum size for any single artifact. |
-| `evaluation` | `enabled: false, ttl_days: 30` | When `enabled`, the licensed Suite apps run in an ephemeral evaluation state without a license; content is auto-deleted after `ttl_days` by the retention job. |
+| `enabled` | `true` | Master switch for artifacts. |
+| `default_retention_days` | `null` | Global lifetime in days; `null` means no automatic expiry. |
+| `evaluation` | `enabled: false`, `ttl_days: 30` | License-free evaluation fallback and its auto-delete window. |
+| `allow_per_server_override` | `true` | Allow a `server_artifact_settings` row to override retention. |
+| `max_artifact_size_mb` | `200` | Cap applied when converting an upload into an artifact. |
 
-### Plexiscribe
+### Suite apps
 
-Requires the `plexiscribe` license feature (or evaluation mode).
+`plexiscribe`, `plexiscript`, `plexistash`, and `plexisum` each have `enabled` and `licensed_feature` keys; the document/code editors additionally expose size and participant limits, and PlexiScript declares `allowed_languages`, `allowed_extensions`, and `blocked_extensions`. The whiteboard block has `enabled`, `licensed_feature`, `max_participants`, `persist_ops`, `op_rate_per_sec`, and `native_format_version`. Suite apps share the workspace validation constants in [`src/core/suite/boundaries.py`](../../src/core/suite/boundaries.py) (see [Suite workspace bounds](#suite-workspace-bounds)).
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `enabled` | `true` | Enables the collaborative document editor. |
-| `max_document_size_mb` | `100` | Maximum size per document. |
-| `max_participants` | `50` | Maximum concurrent editors. |
+### Voice and transcription
 
-### Plexiscript
+`voice.allow_recording` gates recording: when `false`, `mark_recorded(call_id, True)` is clamped to `false`. Transcription is off until `enabled` is explicitly `true`; `provider` selects `local_whisper`, `openai`, or `azure`; `max_audio_minutes` (default 120) is a soft cap enforced by the worker, which skips a call whose duration exceeds it. Provider details live in the [transcription module reference](../../src/core/artifacts/transcription/README.md).
 
-Requires the `plexiscript` license feature (or evaluation mode). The editor language and extension allow-lists are defined in `src/config_defaults_artifacts.py`.
+**Environment variables.** The config loader expands `${VAR}` and `${VAR:-default}` placeholders. The transcription keys use `OPENAI_API_KEY` and `AZURE_SPEECH_KEY`. There are no `ARTIFACTS_*` deployment environment overrides in this repository; license features come from the license document via `utils.licensing`, not from an `ARTIFACTS_LICENSE_FEATURES` environment variable.
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `enabled` | `true` | Enables the collaborative code editor. |
-| `max_file_size_kb` | `2048` | Maximum size per file. |
-| `max_participants` | `50` | Maximum concurrent editors. |
-| `allowed_languages` | See file | Syntax highlighting languages that are permitted. |
-| `allowed_extensions` | See file | File extensions that are permitted. |
-| `blocked_extensions` | See file | File extensions that are always rejected. |
+## Data model and storage
 
-### Whiteboard
+### Tables
 
-Requires the `artifacts_whiteboard` license feature (or evaluation mode).
+Created idempotently by `create_tables()` in [`src/core/artifacts/schema.py`](../../src/core/artifacts/schema.py) (migration `000_initial_schema` calls it; migration `002_artifact_rev` adds the `rev` column).
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `enabled` | `true` | Enables collaborative whiteboard artifacts. |
-| `max_participants` | `50` | Maximum concurrent editors per whiteboard. |
-| `persist_ops` | `true` | Persist whiteboard operations for replay and history. |
-| `op_rate_per_sec` | `30` | Maximum operations per second per client. |
-
-### Voice
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `allow_recording` | `true` | Whether voice calls can be recorded. |
-| `recording.output_dir` | `~/.plexichat/data/recordings` | Directory for local recording files. |
-| `recording.max_duration_minutes` | `120` | Maximum recording duration. |
-| `recording.format` | `webm` | Recording container format. |
-| `transcript_retention_days` | `null` | Transcript lifetime in days. `null` means never expire by default. |
-
-#### Voice transcription
-
-Requires the `voice_transcription` license feature. Transcription is off until you explicitly set `enabled: true` and the backend is available.
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `provider` | `local_whisper` | Backend: `local_whisper`, `openai`, or `azure`. Active only when `enabled` is `true` and the backend is available. |
-| `enabled` | `false` | Master switch for transcription. |
-| `auto_transcribe` | `false` | Automatically transcribe recorded calls. |
-| `language` | `auto` | Source language, or `auto` for detection. |
-| `diarize` | `false` | Attempt speaker diarization. |
-| `model_size` | `base` | Whisper model size for `local_whisper`. |
-| `whisper_probe_on_startup` | `true` | Probe for a working Whisper install at startup. |
-| `openai_api_key` | `${OPENAI_API_KEY:-}` | API key for the OpenAI provider. |
-| `azure_key` | `${AZURE_SPEECH_KEY:-}` | API key for the Azure Speech provider. |
-| `max_audio_minutes` | `120` | Maximum audio length accepted for transcription. Calls longer than this are skipped with a warning (`src/core/artifacts/transcription/worker.py`). |
-
-#### Transcription framework
-
-The `transcription/` subpackage is documented in `src/core/artifacts/transcription/README.md`:
-
-- **Providers** (`provider.py`) — `LocalWhisperProvider` (in-process Whisper, lazy model load), `OpenAIWhisperProvider` (OpenAI API), `AzureSpeechProvider` (Azure Speech SDK or REST batch). Each returns a `TranscriptionResult` with timestamped, optionally speaker-attributed segments. `get_transcription_provider(config)` selects the backend and raises `ValueError` on inconsistent config, which surfaces as the `misconfigured` capability state.
-- **Worker** (`worker.py`) — `transcribe_call(call_id, db, config)` loads the `voice_calls` row, enforces gating (`enabled` + `auto_transcribe` + capability `AVAILABLE` + recorded + consent), resolves the recording reference from the linked `voice_call` artifact `payload["recording_ref"]`, runs the provider, creates a `TRANSCRIPT` artifact, links it with `set_transcript`, and emits `ARTIFACT_UPDATE`. `schedule_transcribe_call` is the fire-and-forget scheduler called from the voice lifecycle hook when a call ends.
-- **Consent** — When `consent_required` is `true` (the default), a call must have at least one consented participant or transcription is skipped.
-
-### Retention
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `run_cleanup_interval_minutes` | `60` | How often the retention cleanup task runs. |
-| `purge_expired` | `true` | Whether to delete artifacts and transcripts past their `expires_at`. When `false`, the job only applies retention windows and never deletes. |
-| `suite_deleted_retention_days` | `30` | Retention for deleted Suite content. |
-
-#### Cleanup job
-
-`RetentionCleanupJob` (`src/core/artifacts/retention.py`) is a daemon-thread worker started at boot. It runs only when `run_cleanup_interval_minutes > 0`. Each cycle calls `run_once(db)`, which:
-
-1. Applies retention windows — sets `expires_at = created_at + retention_days` for any artifact that has a `retention_policy` but no `expires_at` yet.
-2. Purges expired rows when `purge_expired` is `true`.
-
-You can trigger an on-demand purge with `POST /api/v1/admin/artifacts/retention/purge`.
-
-#### Per-server override and never-expire default
-
-Retention is resolved with this priority:
-
-1. The server's `retention_days` row in `server_artifact_settings` (only when `allow_per_server_override` is `true` and a row exists; created by migration `048_add_server_artifact_settings.py`).
-2. The global `default_retention_days`. `null` means never expire.
-
-`ArtifactManager.create` already applies this resolution when an artifact is first written, so the scheduled job keeps stored rows consistent with the active policy. `compute_expires_at(retention_days, created_at)` returns `None` when `retention_days` is `None` or not positive.
-
-## Database schema
-
-The tables are created by migration `047_add_artifacts_tables.py` (`src/core/artifacts/schema.py`).
-
-- **`artifacts`** — Central record for every artifact. Key columns: `id` (Snowflake INTEGER PK), `conversation_id`, `channel_id`, `server_id`, `author_id`, `artifact_type` (`voice_call`, `whiteboard`, `upload`, `file`, `transcript`, `future`), `title`, `summary`, `status` (`live`, `completed`, `archived`), `recorded` (0/1), `has_transcript` (0/1), `payload` (JSON TEXT), `retention_policy`, `expires_at`, `license_feature`, `created_at`, `updated_at`. Indexed on `conversation_id`, `server_id`, `author_id`, `artifact_type`, `created_at`.
-- **`voice_calls`** — Call metadata linked to `artifacts` by `artifact_id`. Columns include `initiator_id`, `started_at`, `ended_at`, `duration_seconds`, `recorded` (0/1), `transcript_artifact_id`, `consented_participants` (JSON TEXT), `participant_count`. Indexed on `artifact_id`, `conversation_id`, `server_id`.
-- **`artifact_ops`** — Ordered, append-only operation log for collaborative artifacts. Columns: `id` (AUTOINCREMENT), `artifact_id`, `seq`, `op_type`, `actor_id`, `data` (JSON TEXT), `created_at`, with `UNIQUE(artifact_id, seq)` and indexes on `artifact_id` and `(artifact_id, seq)`.
-
-See `src/core/artifacts/README.md` for the full reference.
-
-## Capabilities
-
-Several artifacts features can be unavailable for different reasons. The capability service (`src/core/artifacts/capabilities.py`) resolves each feature to a single availability state.
-
-| Feature | Note |
+| Table | Purpose and key columns |
 | --- | --- |
-| `artifacts` | Master switch. |
-| `plexiscribe` | Requires the `plexiscribe` license feature. |
-| `plexiscript` | Requires the `plexiscript` license feature. |
-| `plexiboard` | Collaborative whiteboard, requires `artifacts_whiteboard`. |
-| `artifacts_whiteboard` | Requires the `artifacts_whiteboard` license feature. |
-| `voice_transcription` | Requires `voice_transcription`; provider-dependent. |
-| `voice_recording` | Whether voice calls can be recorded. |
+| `artifacts` | Central record. `id` (Snowflake INTEGER PK), `conversation_id`, `channel_id`, `server_id`, `author_id`, `artifact_type`, `title`, `summary`, `status` (default `completed`), `recorded`, `has_transcript`, `payload` (JSON TEXT), `retention_policy`, `expires_at` (ms, `NULL` = never), `license_feature`, `rev` (default 0), `created_at`, `updated_at`. Indexes include `(conversation_id)`, `(server_id)`, `(author_id)`, `(artifact_type)`, `(created_at)`, composite `(created_at, id)`, `(expires_at)`, `(conversation_id, created_at)`, and `(author_id, created_at)`. |
+| `voice_calls` | Call metadata linked by `artifact_id`: `id`, `conversation_id`, `channel_id`, `server_id`, `initiator_id`, `started_at`, `ended_at`, `duration_seconds`, `recorded`, `transcript_artifact_id`, `consented_participants` (JSON list), `participant_count`, timestamps. Indexed on `artifact_id`, `conversation_id`, `server_id`. |
+| `artifact_ops` | Append-only operation log: `id` (`INTEGER PRIMARY KEY AUTOINCREMENT`), `artifact_id`, `seq`, `op_type`, `actor_id`, `data` (JSON TEXT), `created_at`, with `UNIQUE(artifact_id, seq)` and indexes on `artifact_id` and `(artifact_id, seq)`. |
+| `server_artifact_settings` | Per-server retention override: `server_id` (`UNIQUE`), `retention_days`, timestamps. Written by `POST /api/v1/admin/artifacts/retention/server`. |
+| `server_artifact_feature_settings` | Per-server feature overrides: `server_id`, `feature`, `setting_key`, `setting_value`, timestamps, `UNIQUE(server_id, feature, setting_key)`. Written by `POST /api/v1/admin/artifacts/features/{feature}`. |
 
-Each feature resolves to one `CapabilityState`:
+All IDs are Snowflake integers except `artifact_ops.id` and the two settings tables' `id`, which are local auto-increment rows. Ordering within an artifact uses `seq`.
 
-- `available` — Usable.
-- `disabled_by_config` — Turned off in config.
-- `disabled_by_license` — Required license feature is missing.
-- `dependency_missing` — A runtime dependency (for example, Whisper) is not installed.
-- `misconfigured` — Enabled and licensed, but required configuration (for example, an API key) is missing or the provider is unknown.
+### Types and statuses
 
-### Endpoints
+`ArtifactType` ([`src/core/artifacts/models.py`](../../src/core/artifacts/models.py)) has nine members: `voice_call`, `whiteboard`, `upload`, `file`, `transcript`, `future`, `plexiscribe`, `plexiscript`, `sum`. A missing persisted type maps to `FUTURE`; an unknown *string* raises `ValueError` (schema drift is surfaced, not silently relabelled). `ArtifactStatus` has `live`, `completed`, and `archived`. Boolean columns are `0`/`1` in the database and `bool` on the model; `payload` is a `dict`, `consented_participants` a `list[int]`.
 
-- `GET /api/v1/capabilities` (authentication required) — Returns `{feature: {state, message, details}}` for client banners.
-- `GET /api/v1/admin/capabilities` (admin only) — Returns the same breakdown plus a top-level `summary` with counts and a `by_state` grouping for the admin dashboard.
+### Revisions
 
-## REST API
+Editor writes carry a monotonic `rev`. It used to live in `payload["rev"]`; it now lives in the dedicated `artifacts.rev` column and is enforced atomically with `UPDATE ... WHERE rev = ?` (migration `002_artifact_rev.py`). A `PATCH` that supplies a stale top-level `rev` — or a legacy payload whose `rev` is not strictly newer — returns `409`. Helpers are in [`src/core/artifacts/revision.py`](../../src/core/artifacts/revision.py).
 
-The artifact API is mounted under `/api/v1/artifacts` (user scope) and `/api/v1/admin/artifacts` (admin only). All user endpoints require a valid auth token.
+### Payload and storage keys
 
-### User endpoints (`/api/v1/artifacts`)
+`artifacts.payload` is JSON TEXT. Callers use a small set of stable keys; treat them as the storage contract for a given type:
 
-| Method | Path | Permission | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/artifacts` | `artifact.create` | Create an artifact and emit a transcript message. |
-| `GET` | `/artifacts` | `artifact.view` | List artifacts with filters (type, status, author, search, paging). |
-| `GET` | `/artifacts/{artifact_id}` | `artifact.view` | Get one artifact; `404` when missing. |
-| `PATCH` | `/artifacts/{artifact_id}` | `artifact.edit` (or author) | Update mutable fields; `404` when missing. |
-| `DELETE` | `/artifacts/{artifact_id}` | `artifact.delete` (or author) | Delete an artifact; `404` when missing. |
-| `POST` | `/artifacts/convert-upload` | `artifact.create` | Convert an existing `msg_attachments` row into an `UPLOAD` artifact; `404` when the attachment is missing. |
-
-For server-scoped actions, permission checks use the server RBAC layer. For DM and group conversations (no server), you must be a participant or owner of the conversation. The inline transcript message uses the `artifact` message type and references the artifact in `metadata.artifact_id`.
-
-### Admin endpoints (`/api/v1/admin/artifacts`)
-
-| Method | Path | Purpose |
+| Key | Written by | Meaning |
 | --- | --- | --- |
-| `GET` | `/artifacts` | List all artifacts across every server. |
-| `DELETE` | `/artifacts/{artifact_id}` | Force-delete any artifact. |
-| `POST` | `/artifacts/retention/purge` | Delete artifacts whose `expires_at` is in the past. Returns `{purged: <count>}`. |
+| `voice_call_id`, `channel_id`, `participant_count`, `participant_ids` | `VoiceCallManager.start_call` / `end_call` | Call identity and the distinct participant roster used for unanimous consent. |
+| `duration_seconds` | `end_call` | Final call duration, merged into the artifact payload. |
+| `recording_ref`, `recording_file_id`, `recording_file_ids`, `recording_urls` | `RecordingManager` | Where the audio lives; resolved by the transcription worker. |
+| `attachment_id`, `filename`, `content_type`, `size`, `url`, `metadata` | `convert_upload_to_artifact` | Copied from an existing `msg_attachments` row. |
+| `segments`, `language`, `text` | transcription worker | Flattened `TranscriptionResult`. |
+| `workbook_id` | PlexiSum | Link to a workbook record. |
 
-### Permission names
+Path and access safety are centralized in `src/core/artifacts/storage/`:
 
-- `artifact.view`
-- `artifact.create`
-- `artifact.edit`
-- `artifact.delete`
-- `artifact.manage_retention` (reserved; the admin purge endpoint is admin-guarded instead)
+- `safe_storage_key(key)` ([`paths.py`](../../src/core/artifacts/storage/paths.py)) lexical-normalizes a relative key (backslashes to `/`, drops `.`, rejects absolute/drive/traversal/control characters) for keys persisted before a filesystem lookup.
+- `safe_storage_path(base, *parts)` resolves a candidate and proves it is contained under the resolved base, defeating `..` segments and symlinks.
+- `authorize_artifact_access(...)` ([`access.py`](../../src/core/artifacts/storage/access.py)) fails closed unless the fetched artifact is bound to the requested ID *and* the caller-supplied authorizer grants `artifact.view`; it is used by the export route to close IDORs.
+
+Deleting an artifact cascades `artifact_ops`, linked `voice_calls`, the PlexiSum workbook (when applicable), and best-effort soft-deletion of media referenced by the payload.
+
+### Suite workspace bounds
+
+Suite workspaces (PlexiSum workbooks and PlexiStash items) share the constants and validators in [`src/core/suite/boundaries.py`](../../src/core/suite/boundaries.py): `MAX_WORKSPACE_TITLE_LENGTH = 500`, `MAX_WORKSPACE_DESCRIPTION_LENGTH = 2000`, tag length 80 and count 100, `MAX_WORKSPACE_PAYLOAD_BYTES = 50 MiB`, formula length 8192 and nesting depth 128, CSV import 2 MB, XLSX import 20 MiB, and a 1,000,000-cell import ceiling. Free-form cell strings (100,000 chars) and JSON metadata (16,000 serialized chars, depth 12, 200 container items, 4,000-char strings) are bounded before persistence. App IDs are matched against `SUITE_APP_IDS` (`plexichat`, `plexiscribe`, `plexiscript`, `plexiboard`, `plexistash`, `plexisum`) and the `^[a-z][a-z0-9_]{2,31}$` pattern; suite artifact types are `plexiscribe`, `plexiscript`, `whiteboard`, `stash`, `sum`; suite capabilities are `plexiscribe`, `plexiscript`, `artifacts_whiteboard`, `plexistash`, `plexisum`. Artifact IDs must be positive Snowflakes. See the [Suite overview](../suite/README.md).
 
 ## Core manager
 
-Domain logic lives in `src/core/artifacts/` and does not depend on routes, WebSocket handlers, or voice-call lifecycle code.
+`ArtifactManager(BaseManager)` in `src/core/artifacts/manager.py` wraps the repository and the `artifacts` config. Public methods:
 
-- **`models.py`** — Dataclasses `Artifact` and `VoiceCall`, and enums `ArtifactType` (`voice_call`, `whiteboard`, `upload`, `file`, `transcript`, `future`) and `ArtifactStatus` (`live`, `completed`, `archived`). These mirror the table columns; boolean DB columns are exposed as `bool` and JSON columns as `dict` or `list`.
-- **`repository.py`** — Data-access functions (`create_artifact`, `get_artifact`, `update_artifact`, `delete_artifact`, `list_artifacts`, `count_artifacts`) plus `row_to_artifact` and `artifact_to_row`. Sort keys are restricted to an allow-list (`created_at`, `title`, `type`, `duration`) so user input is never interpolated into SQL. `list_artifacts` defaults to a limit of 200 (`_DEFAULT_LIST_LIMIT`) when no limit is provided.
-- **`manager.py`** — `ArtifactManager(BaseManager)` wraps the repository and the `artifacts` config block. Public methods: `create`, `get`, `update`, `delete`, `list_with_filters`, `count`, `convert_upload_to_artifact`.
+| Method | Behavior |
+| --- | --- |
+| `create(...)` | Allocates a Snowflake ID, resolves retention, computes `expires_at`, persists the row, and emits a lifecycle event. |
+| `get(id)` / `count(filters)` | Fetch one artifact or count matching rows. |
+| `update(id, expected_rev=None, **fields)` | Updates known fields; with `expected_rev` it is an atomic conditional update that bumps `rev`, returning `None` when stale. Recomputes `expires_at` when `retention_policy` changes. |
+| `delete(id, purge_media=True, ...)` | Removes the row and cascades ops, calls, and media; emits an event and an audit entry. |
+| `list_with_filters(filters, ...)` | Merges conversation/server/channel/author scope into filters and lists rows. |
+| `list_ops(id, after_seq, limit)` | Replays the ordered `artifact_ops` log. |
+| `set_server_retention_days` / `get_server_retention_days` | Manage the per-server override and refresh inherited `expires_at` values. |
+| `get_feature_settings` / `set_feature_setting` / `set_feature_settings_bulk` | Manage per-server feature overrides. |
+| `convert_upload_to_artifact(...)` | Creates an `UPLOAD`/`FILE` artifact from an existing attachment without re-uploading media. |
 
-### Upload conversion
+Repository sort keys are restricted to an allow-list (`created_at`, `title`, `type`, `duration`), `list_artifacts` defaults to 200 items when no limit is supplied, and `search` uses an escaped `LIKE` over title and summary.
 
-`convert_upload_to_artifact(attachment, conversation_id, author_id, ...)` creates an `UPLOAD` or `FILE` artifact that references an existing attachment (media is not re-uploaded). The `attachment` dict must include `attachment_id` (or `id`); `filename`, `content_type`, `size`, `url`, and `metadata` are copied into `payload`. The `size` field is coerced safely — unparseable values become `0` — so a string size cannot cause a 500.
+**Upload conversion.** `convert_upload_to_artifact` requires the attachment dict to contain `attachment_id` or `id`; it copies `filename`, `content_type`, `size`, `url`, and (when a dict) `metadata` into `payload`. `size` is coerced with `int()`: numeric strings are accepted, unparseable or negative values raise `ValueError` (surfaced by the route as `400`, never a 500). Sizes above `max_artifact_size_mb` are rejected. The route additionally verifies the source message's author and scope and validates the authoritative media size from `media_files` when a `file_id` is present in attachment metadata.
 
-### Voice-call artifacts
+## Voice calls and transcription
 
-When a voice call ends, it produces a `voice_calls` record and a `voice_call` artifact, so the call appears in chat history and the artifacts pane. The lifecycle is driven by channel occupancy: the call starts when the first participant joins and ends when the last leaves.
+`VoiceCallManager` in [`src/core/artifacts/voice_calls.py`](../../src/core/artifacts/voice_calls.py) mediates between `voice_calls` and the linked `voice_call` artifact. The voice module wraps these calls so an artifacts failure never breaks voice.
 
-- **Start** — `VoiceCallManager.start_call(channel_id, server_id, initiator_id, conversation_id=None)` inserts a `voice_calls` row (`started_at` is now, `participant_count` is 1) and creates a linked `voice_call` artifact in `LIVE` status. The `voice_calls.id` is stored in the artifact `payload`.
-- **End** — `VoiceCallManager.end_call(call_id, participant_ids=None)` sets `ended_at`, `duration_seconds`, and `participant_count`, then transitions the linked artifact to `COMPLETED`.
-- **Recording** — `config.artifacts.voice.allow_recording` gates recording. When `false`, `mark_recorded(call_id, True)` is clamped to `false` and the artifact `recorded` flag is never set. The flag is mirrored on both the `voice_calls` row and the linked artifact.
-- **Consent** — `add_consent(call_id, user_id)` appends to the `consented_participants` JSON list (deduped) on the `voice_calls` row.
-- **Transcript** — `set_transcript(call_id, transcript_artifact_id)` links a transcript artifact and sets `has_transcript = true` on the linked artifact.
+| Method | Behavior |
+| --- | --- |
+| `start_call(channel_id, server_id, initiator_id, conversation_id=None)` | Inserts a `voice_calls` row (`started_at` now, `participant_count` 1) and, when the `artifacts` capability is `available`, a linked `LIVE` `voice_call` artifact whose `payload` records `voice_call_id`, `channel_id`, `participant_count`, and the initial `participant_ids` roster. |
+| `end_call(call_id, participant_ids=None)` | Sets `ended_at`, `duration_seconds`, and `participant_count`, merges the final roster, and moves the artifact to `COMPLETED`. |
+| `mark_recorded(call_id, recorded)` | Mirrors the flag on both rows; clamped to `false` when recording is disabled. |
+| `add_consent` / `remove_consent` / `revoke_consent_everywhere` | Atomically update the deduplicated `consented_participants` JSON list. Recording starts only when the current participant roster is a subset of the consented set. |
+| `set_transcript(call_id, transcript_artifact_id)` | Links the transcript and sets `has_transcript = true` on the source artifact. |
+| `get_active_by_channel(channel_id)` | Returns the active call for a channel, if any. |
 
-If the artifacts layer is unavailable, the voice pipeline continues and simply omits the call record.
+**Transcription.** The framework in [`src/core/artifacts/transcription/README.md`](../../src/core/artifacts/transcription/README.md) turns a finished, recorded call into a `TRANSCRIPT` artifact. `get_transcription_provider()` selects `LocalWhisperProvider`, `OpenAIWhisperProvider`, or `AzureSpeechProvider`; all return a `TranscriptionResult` with timestamped, optionally speaker-attributed segments and flattened text. `transcribe_call(call_id, db, config)` loads the call, enforces gating, resolves `recording_ref` from the linked artifact's payload, runs the provider, creates the transcript artifact, links it with `set_transcript`, and emits `ARTIFACT_UPDATE`. `schedule_transcribe_call` is the fire-and-forget entry point called from the voice lifecycle hook when a call ends.
 
-## Real-time fabric (WebSocket)
+Transcription runs only when `enabled` and `auto_transcribe` are true, the `voice_transcription` capability is exactly `available`, the call was recorded, and consent is satisfied. Consent is **unanimous**: when `consent_required` is true (the default), every distinct participant in the persisted roster must have consented (roster ⊆ `consented_participants`), falling back to a count comparison only when no roster exists. The worker also applies the `max_audio_minutes` soft cap. See [Voice API](../api/voice.md) and [voice configuration](../deployment/configuration/config-voice.md).
 
-Collaborative artifacts (live whiteboards, shared code editors, and similar canvases) sync through the WebSocket gateway. REST routes remain the source of truth for persisted state; the fabric only relays in-memory deltas and snapshots.
+## Retention
 
-### Gateway opcodes (60–63, 68)
+Retention resolves in this priority (both in `ArtifactManager._resolve_retention_days` for new rows and `retention.resolve_retention_days` for the scheduled sweep):
 
-Defined in `src/api/websocket/opcodes.GatewayOpcode:1`:
+1. An explicit per-artifact `retention_policy` carrying `days`.
+2. A per-server override: the `server_artifact_settings.retention_days` row when `allow_per_server_override` is true (also `artifacts.servers.<server_id>.retention_days` in config for the manager path). A row with `retention_days = NULL` means never expire for that server.
+3. The global `default_retention_days` (`null` = never expire).
+4. The evaluation TTL when evaluation mode is active without the master license.
+
+Day counts are bounded to 1..36500. `compute_expires_at()` returns `None` for `None` or non-positive days and otherwise `created_at + days * 86400 * 1000` (milliseconds).
+
+`RetentionCleanupJob` is a daemon thread started at boot when `artifacts.retention.run_cleanup_interval_minutes > 0` (stored in `modules_store["artifact_retention"]`). Each `run_once()` cycle:
+
+1. Applies retention windows: sets `expires_at` for artifacts that have a `retention_policy` but no expiry.
+2. Runs PlexiStash ticket cleanup and purges deleted Suite items after `suite_deleted_retention_days`.
+3. Calls `purge_expired()` unless `purge_expired` is `false` (then only windows are applied).
+
+`purge_expired()` deletes rows with `expires_at <= now`, cascades their media, and writes a tamper-evident `artifact.retention_purge` audit entry. Admins can trigger it on demand with `POST /api/v1/admin/artifacts/retention/purge`.
+
+## Capabilities
+
+The capability service ([`src/core/artifacts/capabilities.py`](../../src/core/artifacts/capabilities.py)) resolves each feature to a single `CapabilityState`:
+
+| State | Meaning |
+| --- | --- |
+| `available` | Usable. |
+| `evaluation` | Usable via the license-free fallback; content is auto-expiring. |
+| `disabled_by_config` | Turned off in config. |
+| `disabled_by_license` | Required license feature is missing (and evaluation is off). |
+| `dependency_missing` | A runtime dependency (for example Whisper) is not installed. |
+| `misconfigured` | Enabled and licensed but required configuration (for example an API key) is missing or the provider is unknown. |
+
+Evaluated features: `artifacts`, `artifacts_whiteboard`, `plexiboard` (alias of `artifacts_whiteboard`), `plexiscribe`, `plexiscript`, `plexistash`, `plexisum`, `voice_transcription`, and `voice_recording`. `plexiboard` returns the same verdict as `artifacts_whiteboard` so the two keys cannot disagree. `is_usable()` treats both `available` and `evaluation` as usable; gates that require a fully licensed state check for `available` explicitly. `get_capability()` / `get_artifact_capabilities()` are cache-backed and fail closed; `clear_capability_cache()` invalidates them after a license/config change.
+
+### Endpoints
+
+| Method | Path | Access | Response |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/capabilities/artifacts` | Authenticated user | `{feature: {feature, state, message, details}}`. Optional `feature` and `state` filters; `details` are scrubbed to launcher-safe scalars. |
+| `GET` | `/api/v1/admin/capabilities` | Host-restricted admin with `config.read` | `{capabilities: {...}, summary: {total, available_count, unavailable_count, available, unavailable, by_state}}` with raw details. |
+
+The admin panel calls the second endpoint and renders one banner per feature. See [Gateway intents](../websocket/intents.md) for the related client intents.
+
+## REST API
+
+All user routes sit under `/api/v1/artifacts` and require a valid auth token. Bot tokens are rejected for create/update/delete/convert: the user identity must be the author. Scoped checks use server RBAC for server-scoped artifacts and conversation membership/ownership for DMs and groups. The inline message emitted on create/convert is a `MESSAGE_CREATE` with `message_type = "artifact"` and `metadata.artifact_id` referencing the artifact.
+
+### User endpoints
+
+| Method | Path | Permission | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/artifacts` | `artifact.create` | Create an artifact and emit the inline transcript message. |
+| `GET` | `/artifacts` | `artifact.view` | List with `conversation_id`, `channel_id`, `server_id`, `author_id`, `artifact_type` (comma-separated), `status`, `recorded`, `has_transcript`, `search`, `sort_by`, `sort_order`, `limit` (1..200), `offset`, `include_payload`. Disabled artifact types are filtered out. |
+| `GET` | `/artifacts/{artifact_id}` | `artifact.view` | Fetch one artifact (full payload); `404` when missing. |
+| `PATCH` | `/artifacts/{artifact_id}` | `artifact.edit` or author | Update mutable fields; optional top-level `rev` for optimistic concurrency (`409` when stale). Payloads are merged and capped at 1 MB. |
+| `DELETE` | `/artifacts/{artifact_id}` | `artifact.delete` or author | Delete the artifact and its cascade. |
+| `POST` | `/artifacts/convert-upload` | `artifact.create` | Convert an existing `msg_attachments` row into an artifact; `404` if attachment or message is missing. |
+| `GET` | `/artifacts/{artifact_id}/export` | `artifact.view` | Stream a downloadable file. `export_format`: `html` (default), `md`, `txt`, `pdf`, `odt`, or native `plexiscribe` / `plexiscript` / `plexiboard`. Rate-limited per user. |
+| `GET` | `/artifacts/{artifact_id}/ops` | `artifact.view` | Replay persisted ops with `after_seq` and `limit` (1..2000). |
+
+Permission names resolved through the scope layer are `artifact.view`, `artifact.create`, `artifact.edit`, and `artifact.delete`. `artifact.manage_retention` exists in the server permission vocabulary but the retention endpoints are admin-guarded instead.
+
+### Admin endpoints
+
+Under `/api/v1/admin/artifacts` by default (the admin path is configurable via `admin_ui.path`). Every route is host-restricted and requires `admin.artifacts.manage`; force-delete additionally requires an approved `artifacts.force_delete` request bound to the exact artifact.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/artifacts` | Page across every server (`limit`, `offset`, optional `before` keyset cursor); returns `{total, items}`. |
+| `DELETE` | `/artifacts/{artifact_id}` | Force-delete any artifact; returns `{success, id}`. |
+| `POST` | `/artifacts/retention/purge` | Purge expired artifacts; returns `{purged: <count>}`. |
+| `POST` | `/artifacts/retention/server` | Set or clear a per-server override with `{server_id, retention_days}`; `null` clears it. |
+| `GET` | `/artifacts/features/{feature}` | Read per-server feature overrides (`?server_id=`). Allowed features: `plexiscribe`, `plexiscript`, `plexiboard`, `whiteboard`, `voice`. |
+| `POST` | `/artifacts/features/{feature}` | Write per-server overrides with `{server_id, settings}`; `null` clears a setting. |
+
+## Real-time fabric
+
+Collaborative artifacts sync through the WebSocket gateway. REST remains the source of truth for persisted state; the fabric relays in-memory deltas and snapshots.
+
+### Gateway opcodes
+
+Defined in `GatewayOpcode` ([`src/api/websocket/opcodes.py`](../../src/api/websocket/opcodes.py)):
 
 | Opcode | Name | Direction | Purpose |
 | --- | --- | --- | --- |
-| 60 | `ARTIFACT_SUBSCRIBE` | Client to server | Subscribe to an artifact's live updates. |
-| 61 | `ARTIFACT_UNSUBSCRIBE` | Client to server | Unsubscribe from an artifact. |
-| 62 | `ARTIFACT_OP` | Client to server to clients | Relay a real-time delta operation to subscribers. |
-| 63 | `ARTIFACT_SYNC` | Server to client | Full snapshot for late joiners. |
-| 68 | `ARTIFACT_OP_REJECTED` | Server to client | A stale `edit` op (a numeric `rev` older than the committed revision) was dropped; the client re-syncs and re-bases. See [Gateway opcodes](../websocket/opcodes.md). |
+| 60 | `ARTIFACT_SUBSCRIBE` | client → server | Subscribe to an artifact's live updates. |
+| 61 | `ARTIFACT_UNSUBSCRIBE` | client → server | Unsubscribe. |
+| 62 | `ARTIFACT_OP` | client → server → clients | Relay a delta to subscribers. |
+| 63 | `ARTIFACT_SYNC` | server → client | Full snapshot for a late joiner. |
+| 68 | `ARTIFACT_OP_REJECTED` | server → client | A stale `edit` op (numeric `rev` below the committed revision) was dropped; re-fetch and re-base. |
 
-### Event types and intents
+PlexiSum workbooks use opcodes 64–67 (`SUM_SUBSCRIBE`, `SUM_UNSUBSCRIBE`, `SUM_OP`, `SUM_SYNC`). See [Gateway opcodes](../websocket/opcodes.md).
 
-- `src/core/events/types.py` — `ARTIFACT_CREATE`, `ARTIFACT_UPDATE`, `ARTIFACT_DELETE`, `ARTIFACT_OP`.
-- `src/core/events/types.py` — `GatewayIntent.ARTIFACTS = 1 << 20` gates delivery of those events and is part of both `default_intents()` and `all_intents()` (`src/core/events/types.py`). See [Gateway intents](../websocket/intents.md) for the full intent catalog.
+### Events and intents
+
+`EventType` in `src/core/events/types.py` defines `ARTIFACT_CREATE`, `ARTIFACT_UPDATE`, `ARTIFACT_DELETE`, and `ARTIFACT_OP`. `GatewayIntent.ARTIFACTS = 1 << 20` gates their delivery and is in both `default_intents()` and `all_intents()`; workbook events use `GatewayIntent.SUMS = 1 << 21`.
 
 ### Relay helpers
 
-`src/api/websocket/artifacts.py` owns the in-memory subscription registry (`ArtifactSubscriptionRegistry`: `subscribe`, `unsubscribe`, `get_subscribers`, `unsubscribe_all`) and two helpers used by the opcode handlers:
+`src/api/websocket/artifacts.py` owns the subscription registry and four helpers:
 
-- `relay_artifact_op(dispatcher, artifact_id, op, actor_id, exclude_user_id)` — Fans an `ARTIFACT_OP` to every other subscriber of an artifact. This function only relays; persistence is handled elsewhere.
-- `send_artifact_sync(connection, artifact_id, snapshot)` — Sends an `ARTIFACT_SYNC` full snapshot to a single connection (late-joiner bootstrap).
+- `relay_artifact_op(dispatcher, artifact_id, op, actor_id, ...)` — revalidates artifact/capability/access per viewer, fans an `ARTIFACT_OP` to subscribers (carrying `seq` and stringified Snowflakes), then calls the federation bridge. Persistence is the handler's job, not the relay's.
+- `send_artifact_ack(connection, artifact_id, op, seq)` — echoes a persisted op back to its actor as an acknowledgement.
+- `send_artifact_sync(connection, artifact_id, snapshot)` — sends a full snapshot to a late joiner.
+- `send_artifact_op_rejected(connection, artifact_id, op, current_rev)` — tells an actor its stale edit was dropped.
 
-Both reuse the existing dispatcher send path and the per-connection rate limit.
+Inbound federated relays pass `forward_to_federation=False` so an op cannot ping-pong between two instances.
 
 ## Federation (PlexiJoin)
 
-When two Plexichat instances are federated through PlexiJoin, artifacts owned by a federated server can share live operations and artifact-level events across the link. The integration is at the manager level in `src/core/artifacts/federation.py` (`FederationArtifactBridge`) and does not build a cross-instance real-time transport (that layer lives outside this repo).
+`FederationArtifactBridge` in [`src/core/artifacts/federation.py`](../../src/core/artifacts/federation.py) connects the local artifact fabric to PlexiJoin. It is built at boot only when PlexiJoin is licensed, its encryption service is available, and a database exists, then attached with `set_artifact_federation_bridge()` and stored in `modules_store["artifact_federation"]`.
 
-- **Server-to-link resolution** — The bridge resolves an artifact's `server_id` and maps it to active federation connections where `plexijoin_connections.remote_instance_id == server_id`.
-- **Operation forwarding** — `relay_artifact_op` in `src/api/websocket/artifacts.py` calls `bridge.forward_artifact_op(artifact_id, op, actor_id)` immediately after the local fan-out. The call is wrapped in `try/except` so federation failures never break local relay.
-- **Event forwarding** — `forward_artifact_event(event_type, artifact)` shares artifact create, update, and delete events to matching links.
-- **Traffic accounting** — Every forwarded operation and event is recorded with `PlexiJoinManager.record_traffic`.
-- **Visibility** — `get_federated_artifact_visibility(server_id)` returns whether artifacts on that server can be shared cross-instance (at least one active link exists).
+- **Connection resolution.** `plexijoin_connections` is instance-scoped with no per-server column, so ops and events are forwarded to *every active federation link*, regardless of the artifact's local server. The artifact's `server_id` is still resolved and required before anything is forwarded; artifacts with no server are skipped.
+- **Operation forwarding.** `relay_artifact_op` calls `bridge.forward_artifact_op(artifact_id, op, actor_id)` after local fan-out; errors are caught so federation never breaks local relay.
+- **Event forwarding.** `forward_artifact_event(event_type, artifact)` shares create/update/delete events.
+- **Transport.** The shipped default is `HttpFederationTransport`: payloads are signed with HMAC-SHA256 over the body plus `x-plexijoin-timestamp` and `x-plexijoin-nonce` headers, POSTed to `/api/v1/federation/artifact-op` or `/api/v1/federation/artifact-event` with pinned, SSRF-validated targets and retry/backoff. A log-only fallback transport is used when no PlexiJoin manager is available. `set_federation_transport(fn)` replaces it.
+- **Accounting and visibility.** Each forward records outbound traffic through `PlexiJoinManager.record_traffic`; `get_federated_artifact_visibility(server_id)` returns whether at least one active link exists.
 
-The cross-instance transport is set with `set_federation_transport(fn)`. The default transport records traffic and logs the forwarding intent; a deployment replaces it with a function that performs the network send when the external transport is available.
-
-The initializer builds `FederationArtifactBridge(db, plexijoin_manager)` only when PlexiJoin is licensed and its encryption service is available, then attaches it with `set_artifact_federation_bridge(bridge)`.
-
-The bridge only forwards operations and events. It never grants local permissions to remote participants — visibility of federated artifacts remains gated by the local route and permission layer.
+The inbound handlers in [`src/api/routes/federation.py`](../../src/api/routes/federation.py) authenticate the HMAC signature (not a user token) and bound the payload. The bridge only forwards: it never grants remote participants local permissions, and federated artifact visibility stays gated by the local route and permission layer. See [deployment licensing](../deployment/licensing.md).
 
 ## DSAR and privacy
 
-Artifacts, voice-call records, and transcripts are personal data and are covered by DSAR (GDPR data-portability and erasure) flows.
+Artifacts, voice calls, and transcripts are personal data.
 
-### Export
+**Export.** `VoiceCollector` in `src/core/dsar/collectors/voice.py` contributes the `voice` category with `voice_states`, `voice_calls` (initiated or consented), `voice_call_artifacts` (authored voice calls), and `transcripts` (authored transcript artifacts with inline `transcript_text` extracted from `payload`). DSAR preview counts expose `content_artifacts`, `content_transcripts`, and `voice_voice_calls`. JSON and ZIP exports serialize the collected data.
 
-The DSAR collector (`src/core/dsar/collector.py`) includes, in the `voice` category:
+**Erasure.** `anonymize_user_artifacts(db, user_id, config)` in `src/core/artifacts/privacy.py`, called from `AccountReaper.purge_user`, follows the shared `anonymize_content` policy:
 
-- The user's `voice_states`.
-- `voice_calls` that the user initiated or consented to (`consented_participants`).
-- The `voice_call` and `transcript` artifacts that the user authored.
-
-Transcript text is included inline as `transcript_text` (extracted from `payload` JSON) so the export does not require re-parsing segment arrays. The DSAR preview counts expose `content_artifacts`, `content_transcripts`, and `voice_voice_calls`. Every export format (JSON and ZIP) serializes the collected dict, so transcripts and artifact metadata are always present in the download.
-
-### Deletion and anonymization
-
-On account purge, `anonymize_user_artifacts(db, user_id, config)` (`src/core/artifacts/privacy.py`), called from `AccountReaper.purge_user`, applies the same `anonymize_content` policy used for messages:
-
-- `anonymize_content=True` (default) — Rows are kept but identifiable links are removed: `author_id` becomes the sentinel anonymized ID, inline transcript text is stripped from `payload`, the user is removed from `consented_participants` on calls they only consented to, and `artifact_ops` rows where `actor_id` matches the user are deleted. Calls they initiated are anonymized (`initiator_id` becomes the sentinel) rather than removed.
-- `anonymize_content=False` — Artifacts the user authored, their linked `artifact_ops`, and `voice_calls` rows they initiated are deleted; consented-participant entries are removed from calls they did not start.
-
-The function returns the number of rows touched for auditing.
+- `anonymize_content = true` (default): rows are kept but `author_id` becomes the anonymized sentinel, titles are replaced with `[deleted user content]`, inline transcript/document text is stripped from `payload`, the user is removed from `consented_participants`, and their `artifact_ops` rows are deleted. Calls they initiated are anonymized, not removed.
+- `anonymize_content = false`: artifacts authored by the user, their media, and calls they initiated are deleted; consented entries are removed from other calls.
+- In both modes, artifact content shared with a server is scrubbed rather than deleted, because other members co-own it. The function returns the number of rows touched.
 
 ## Admin panel
 
-The server-rendered admin dashboard exposes an **Artifacts** tab (`data-tab="artifacts"`) for oversight and maintenance.
+The server-rendered dashboard has an **Artifacts** tab (`data-tab="artifacts"`) backed by `src/api/templates/admin/dashboard/23-account.js`:
 
-### Capability banners
+- `renderArtifactCapabilities()` reads `/api/v1/admin/capabilities` and renders banners for `artifacts`, `plexiscribe`, `plexiscript`, `plexiboard`, `voice_transcription`, and `voice_recording` with the state label, message, and details.
+- `renderArtifactList()` reads `/api/v1/admin/artifacts` and renders a table with a **Force delete** button per row (confirmed, then `DELETE`), plus a refresh action.
+- A per-server feature-override form posts to `/api/v1/admin/artifacts/features/{feature}` for Plexiscribe, Plexiscript, and Plexiboard defaults.
+- `runRetentionPurge()` posts to `/api/v1/admin/artifacts/retention/purge` and reports the `{purged}` count; `saveServerRetention()` posts `{server_id, retention_days}` to `/api/v1/admin/artifacts/retention/server`, where a blank value clears the override.
 
-`renderArtifactCapabilities()` calls `GET /api/v1/admin/capabilities` and renders one banner per feature (`artifacts`, `plexiscribe`, `plexiscript`, `plexiboard`, `artifacts_whiteboard`, `voice_transcription`, `voice_recording`). Each banner shows the feature name, its `state`, and the backend `message` (plus `details` when present).
+## CLI and operations
 
-| State | Banner color | Meaning |
-| --- | --- | --- |
-| `available` | Green | Feature is usable. |
-| `disabled_by_config` | Amber | Turned off in config. |
-| `disabled_by_license` | Red | Required license feature is missing. |
-| `dependency_missing` | Red | A runtime dependency (for example, Whisper) is not installed. |
-| `misconfigured` | Red | Enabled and licensed, but required config (for example, an API key) is missing. |
+There is no artifact-specific CLI subcommand. Artifact tables are created by the normal migration run: `python main.py migrate-db` (or `--dry-run` to validate) applies pending migrations, including `000_initial_schema` and `002_artifact_rev`. Runtime management is through configuration, the REST endpoints above, and the admin panel. See the [CLI overview](../cli/overview.md) and [migrations reference](../migrations.md).
 
-### Artifact list and force-delete
+## Runnable examples
 
-`renderArtifactList()` calls `GET /api/v1/admin/artifacts` and renders a table (type, title, author, server, created, retention, expires). Each row has a **Force delete** button that calls `DELETE /api/v1/admin/artifacts/{id}` after confirmation and re-renders the table. A **Refresh** button re-fetches capabilities and the list.
-
-### Retention controls
-
-- **Run retention purge** — `runRetentionPurge()` posts to `POST /api/v1/admin/artifacts/retention/purge` and shows the `{purged: <count>}` result in a toast.
-- **Per-server override** — `saveServerRetention()` posts `{server_id, retention_days}` to `POST /api/v1/admin/artifacts/retention/server`. A blank `retention_days` clears the override so the server reverts to the global `default_retention_days`.
-
-## Environment variables
-
-The deploy scripts (`deploy.sh` and `deploy.ps1`) support environment-variable overrides for the `artifacts.*` config block.
-
-### Artifact config overrides
-
-| Variable | Config key | Notes |
-| --- | --- | --- |
-| `ARTIFACTS_ENABLED` | `artifacts.enabled` | `true` or `false` |
-| `ARTIFACTS_PLEXISCRIBE_ENABLED` | `artifacts.plexiscribe.enabled` | `true` or `false` |
-| `ARTIFACTS_PLEXISCRIPT_ENABLED` | `artifacts.plexiscript.enabled` | `true` or `false` |
-| `ARTIFACTS_WHITEBOARD_ENABLED` | `artifacts.whiteboard.enabled` | `true` or `false` |
-| `ARTIFACTS_VOICE_ALLOW_RECORDING` | `artifacts.voice.allow_recording` | `true` or `false` |
-| `ARTIFACTS_VOICE_TRANSCRIPTION_ENABLED` | `artifacts.voice.transcription.enabled` | `true` or `false` |
-| `ARTIFACTS_VOICE_TRANSCRIPTION_PROVIDER` | `artifacts.voice.transcription.provider` | `local_whisper`, `openai`, or `azure` |
-| `ARTIFACTS_DEFAULT_RETENTION_DAYS` | `artifacts.default_retention_days` | Positive integer or empty (never expire) |
-
-### License feature flags
-
-| Variable | Purpose |
-| --- | --- |
-| `ARTIFACTS_LICENSE_FEATURES` | Comma-separated list of active license features. Valid values: `artifacts`, `artifacts_whiteboard`, `voice_transcription`, `voice_recording`, `plexiscribe`, `plexiscript`. |
-
-Example (bash):
+Set `BASE` and `TOKEN` first. Snowflake IDs are sent and returned as decimal strings.
 
 ```bash
-ARTIFACTS_WHITEBOARD_ENABLED=true \
-ARTIFACTS_VOICE_TRANSCRIPTION_ENABLED=true \
-ARTIFACTS_VOICE_TRANSCRIPTION_PROVIDER=openai \
-ARTIFACTS_LICENSE_FEATURES=artifacts,artifacts_whiteboard,voice_transcription \
-./deploy.sh install -r
+BASE=https://localhost:8443/api/v1
+TOKEN='<your-bearer-token>'
+AUTH="Authorization: Bearer $TOKEN"
+JSON='Content-Type: application/json'
 ```
 
-Example (PowerShell):
+Create an artifact in a conversation:
 
-```powershell
-$env:ARTIFACTS_WHITEBOARD_ENABLED = "true"
-$env:ARTIFACTS_VOICE_TRANSCRIPTION_ENABLED = "true"
-$env:ARTIFACTS_LICENSE_FEATURES = "artifacts,artifacts_whiteboard,voice_transcription"
-.\deploy.ps1 install -RunNow
+```bash
+curl -sS -X POST "$BASE/artifacts" -H "$AUTH" -H "$JSON" \
+  -d '{"conversation_id":"123456789","artifact_type":"upload","title":"Design doc","payload":{"filename":"design.pdf"}}'
 ```
 
-When a variable is unset or empty, the server uses the compiled-in default from `src/config_defaults_artifacts.py` and `src/config_defaults.py`.
+List only voice-call artifacts with payloads omitted:
+
+```bash
+curl -sS -G "$BASE/artifacts" -H "$AUTH" \
+  --data-urlencode 'artifact_type=voice_call' \
+  --data-urlencode 'include_payload=false' \
+  --data-urlencode 'limit=50' --data-urlencode 'sort_order=desc'
+```
+
+Patch with optimistic concurrency (`rev`), then export and replay ops:
+
+```bash
+curl -sS -X PATCH "$BASE/artifacts/123456789" -H "$AUTH" -H "$JSON" \
+  -d '{"rev":4,"title":"Renamed doc"}'
+
+curl -sS "$BASE/artifacts/123456789/export?export_format=md" -H "$AUTH" -o artifact.md
+
+curl -sS "$BASE/artifacts/123456789/ops?after_seq=0&limit=500" -H "$AUTH"
+```
+
+Check capabilities and trigger an admin purge:
+
+```bash
+curl -sS "$BASE/capabilities/artifacts" -H "$AUTH"
+curl -sS "$BASE/admin/capabilities" -H "$AUTH" \
+  -H 'X-Admin-Token: <admin-token>'
+
+curl -sS -X POST "$BASE/admin/artifacts/retention/purge" -H "$AUTH" \
+  -H 'X-Admin-Token: <admin-token>'
+```
+
+Python (core manager, no HTTP):
+
+```python
+from src.core.artifacts.manager import ArtifactManager
+from src.core.artifacts.models import ArtifactType
+
+manager = ArtifactManager(db, config=None)
+artifact = manager.create(
+    conversation_id=123,
+    author_id=456,
+    artifact_type=ArtifactType.UPLOAD,
+    title="Design doc",
+)
+fetched = manager.get(artifact.id)
+page = manager.list_with_filters({"artifact_type": "voice_call"}, server_id=1)
+manager.delete(artifact.id)
+```
 
 ## Related documentation
 
-- [Default configuration reference](../default-config.md) — Complete configuration reference.
-- [Feature overview](../features.md) — All Plexichat features.
+- [Default configuration reference](../default-config.md) — full config template.
+- [Feature overview](../features.md) — all Plexichat features.
+- [Voice API](../api/voice.md) and [voice configuration](../deployment/configuration/config-voice.md).
+- [Permissions](../end-user/permissions.md) and [admin RBAC](../admin/rbac.md).
+- [Suite overview](../suite/README.md) — workbooks and vaults.
+- [Gateway opcodes](../websocket/opcodes.md) and [Gateway intents](../websocket/intents.md).
+- [Artifacts module reference](../../src/core/artifacts/README.md) and [transcription reference](../../src/core/artifacts/transcription/README.md).
