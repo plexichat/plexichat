@@ -36,22 +36,26 @@ class JSONMixin(ValkeyClientBase):
         if value is None:
             return None
 
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError) as e:
-            logger.error(f"JSON deserialization failed for {key}: {e}")
-            raise ValkeyOperationError(f"JSON deserialization failed: {e}")
+        from ..cache.bounded import decode_cached_value
+
+        decoded = decode_cached_value(value)
+        if decoded is None:
+            logger.error(f"Bounded JSON deserialization refused for {key}")
+            raise ValkeyOperationError(f"JSON deserialization failed: {key}")
+        return decoded
 
     async def aget_json(self, key: str) -> Optional[JsonSerializable]:
         value = await self.aget(key)
         if value is None:
             return None
 
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError) as e:
-            logger.error(f"JSON deserialization (async) failed for {key}: {e}")
-            raise ValkeyOperationError(f"JSON deserialization failed: {e}")
+        from ..cache.bounded import decode_cached_value
+
+        decoded = decode_cached_value(value)
+        if decoded is None:
+            logger.error(f"Bounded JSON deserialization refused for {key}")
+            raise ValkeyOperationError(f"JSON deserialization failed: {key}")
+        return decoded
 
     def mget_json(self, keys: List[str]) -> Dict[str, JsonSerializable]:
         """Fetch and decode multiple JSON values in one Valkey round trip."""
@@ -80,9 +84,16 @@ class JSONMixin(ValkeyClientBase):
     def _decode_json_mget(
         self, keys: List[str], values: List[Optional[Union[str, bytes]]]
     ) -> Dict[str, JsonSerializable]:
+        from ..cache.bounded import decode_cached_value
+
         decoded = self._decode_mget(values)
         result: Dict[str, JsonSerializable] = {}
         for key, value in zip(keys, decoded):
             if value is not None:
-                result[key] = json.loads(value)
+                decoded_value = decode_cached_value(value)
+                if decoded_value is None:
+                    raise ValkeyOperationError(
+                        f"Bounded JSON deserialization failed for {key}"
+                    )
+                result[key] = decoded_value
         return result

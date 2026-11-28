@@ -38,6 +38,7 @@ from .base import (
     default_cache_ttl,
 )
 from .serialization import generate_cache_key, ensure_serializable, reconstruct_object
+from .bounded import decode_cached_value
 
 _cache_stats: dict = {"hits": 0, "misses": 0, "errors": 0}
 
@@ -418,8 +419,13 @@ def cached(
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
                         # Keep the local L1 warm so lookups still succeed from
                         # memory if Valkey goes down right after this hit.
-                        _store(cache_key, cached_value, gen)
-                        return reconstruct_object(cached_value)
+                        bounded_value = decode_cached_value(cached_value)
+                        if bounded_value is not None:
+                            _store(cache_key, bounded_value, gen)
+                            return reconstruct_object(bounded_value)
+                        logger.warning(
+                            f"Refusing unbounded shared cache value: {cache_key}"
+                        )
                 except ValkeyOperationError:
                     _cache_stats["errors"] += 1
 
@@ -519,8 +525,13 @@ def cached(
                     if cached_value is not None:
                         _cache_stats["hits"] += 1
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                        _store(cache_key, cached_value, gen)
-                        return reconstruct_object(cached_value)
+                        bounded_value = decode_cached_value(cached_value)
+                        if bounded_value is not None:
+                            _store(cache_key, bounded_value, gen)
+                            return reconstruct_object(bounded_value)
+                        logger.warning(
+                            f"Refusing unbounded shared cache value: {cache_key}"
+                        )
                 except ValkeyOperationError:
                     _cache_stats["errors"] += 1
 
