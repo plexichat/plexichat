@@ -43,8 +43,8 @@ ADAPTER_SDP = (
     "t=0 0\r\n"
     "a=ice-ufrag:abc123\r\n"
     "a=ice-pwd:xyz789\r\n"
-    "a=candidate:found1 1 udp 2113937151 192.168.1.5 52100 typ host\r\n"
-    "a=candidate:found2 2 udp 2113937151 192.168.1.5 52101 typ srflx\r\n"
+    "a=candidate:found1 1 udp 2113937151 8.8.4.4 52100 typ host\r\n"
+    "a=candidate:found2 2 udp 2113937151 8.8.4.4 52101 typ srflx\r\n"
     "a=fingerprint:sha-256 1A:2B:3C:4D:5E:6F:70:11:22:33:44:55:66:77:88:99\r\n"
     "a=fingerprint:sha-1 12:34:56:78:9A:BC:DE:F0:12:34:56:78\r\n"
 )
@@ -219,7 +219,7 @@ class TestParseIceCandidates:
             "component": 1,
             "protocol": "udp",
             "priority": 2113937151,
-            "ip": "192.168.1.5",
+            "ip": "8.8.4.4",
             "port": 52100,
             "type": "host",
         }

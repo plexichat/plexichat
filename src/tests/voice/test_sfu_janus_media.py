@@ -74,7 +74,7 @@ class TestAddIceCandidate:
         adapter._request = AsyncMock(return_value={"janus": "ack"})
 
         accepted = await adapter.add_ice_candidate(
-            "voice_3", "user_5", "candidate:1 1 udp 1 10.0.0.1 5000 typ host", "0", 0
+            "voice_3", "user_5", "candidate:1 1 udp 1 1.1.1.1 5000 typ host", "0", 0
         )
 
         assert accepted is True
@@ -83,7 +83,7 @@ class TestAddIceCandidate:
             {
                 "janus": "trickle",
                 "candidate": {
-                    "candidate": "candidate:1 1 udp 1 10.0.0.1 5000 typ host",
+                    "candidate": "candidate:1 1 udp 1 1.1.1.1 5000 typ host",
                     "sdpMid": "0",
                     "sdpMLineIndex": 0,
                 },
@@ -97,7 +97,7 @@ class TestAddIceCandidate:
         adapter._request = AsyncMock()
 
         accepted = await adapter.add_ice_candidate(
-            "voice_3", "user_ghost", "candidate:1 1 udp 1 10.0.0.1 5000 typ host"
+            "voice_3", "user_ghost", "candidate:1 1 udp 1 1.1.1.1 5000 typ host"
         )
 
         assert accepted is False

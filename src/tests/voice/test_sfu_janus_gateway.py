@@ -133,7 +133,7 @@ async def test_trickled_candidate_reaches_the_gateway() -> None:
         accepted = await adapter.add_ice_candidate(
             room_id,
             "user_7",
-            "candidate:1 1 udp 2130706431 203.0.113.7 54321 typ host",
+            "candidate:1 1 udp 2130706431 1.0.0.2 54321 typ host",
             sdp_mid="audio",
             sdp_mline_index=0,
         )

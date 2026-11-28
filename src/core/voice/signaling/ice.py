@@ -251,18 +251,29 @@ class ICECandidateValidator:
                 f"Blocked address: {address}", candidate=str(parsed)
             )
 
-        # Reject loopback, multicast, link-local, and unspecified addresses
-        # outright (prevents SSRF-style ICE candidate abuse).
+        # Delegate every range decision to the central SSRF policy. The old
+        # hand-rolled predicate set (loopback/multicast/link-local/unspecified)
+        # let non-public space through: RFC 6598 CGNAT (100.64.0.0/10), NAT64
+        # transition addresses (64:ff9b::/96), deprecated IPv6 site-local
+        # (fec0::/10), IPv4-mapped equivalents of all of them, and the rest of
+        # the private/reserved space. URLValidator.is_private_ip is the one
+        # gate that rejects all of it, so it is the only authority here.
+        # If the policy cannot be loaded, fail closed rather than admitting
+        # an unchecked candidate.
+        try:
+            from src.utils.security import URLValidator
+
+            validator = URLValidator()
+        except Exception as exc:
+            raise ICECandidateError(
+                "Cannot validate ICE candidate address: policy unavailable",
+                candidate=str(parsed),
+            ) from exc
         try:
             parsed_addr = ipaddress.ip_address(address)
         except ValueError:
             parsed_addr = None
-        if parsed_addr is not None and (
-            parsed_addr.is_loopback
-            or parsed_addr.is_multicast
-            or parsed_addr.is_link_local
-            or parsed_addr.is_unspecified
-        ):
+        if parsed_addr is not None and validator.is_private_ip(str(parsed_addr)):
             raise ICECandidateError(
                 f"Blocked address: {address}", candidate=str(parsed)
             )
