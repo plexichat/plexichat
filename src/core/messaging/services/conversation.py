@@ -585,7 +585,20 @@ class ConversationService(BaseService):
                 raise ConversationAccessDeniedError("Only owner can delete group")
 
         now = self._get_timestamp()
-        self._repo.soft_delete(conversation_id, now)
+        if conv_type == ConversationType.GROUP.value:
+            # ``conv.owner_id`` came from the get_conversation() read above.
+            # Ownership can transfer in the check->write gap (a leaving owner
+            # promoting a successor, or another privileged path), so bind the
+            # soft delete to the authoritative owner predicate and fail closed
+            # when the guarded UPDATE matches no row.
+            changed = self._repo.soft_delete_if_owner(conversation_id, now, user_id)
+            if changed == 0:
+                raise ConversationAccessDeniedError(
+                    "Conversation ownership changed concurrently; "
+                    "refusing to delete"
+                )
+        else:
+            self._repo.soft_delete(conversation_id, now)
 
         # Invalidate cache
         invalidate_pattern(f"conv_data:*int:{conversation_id}:*")
