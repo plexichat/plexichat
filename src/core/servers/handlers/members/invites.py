@@ -72,6 +72,15 @@ _invite_creation_windows: dict = {}
 _INVITE_WINDOW_TTL_SECONDS = 86_400
 _INVITE_WINDOW_MAX_KEYS = 8192
 
+# Codes minted by this worker recently. A 128-bit urlsafe token cannot
+# plausibly repeat, so the only in-process collision worth checking is this
+# worker drawing a code it already issued; the table's UNIQUE(code) stays the
+# authoritative cross-worker guard at INSERT time. The set is bounded: a
+# sweep forgets older codes, which costs correctness nothing because the
+# CSPRNG entropy -- not the cache -- makes repeats vanishingly unlikely.
+_RECENT_INVITE_CODE_CAP = 8192
+_RECENT_INVITE_CODES: set = set()
+
 
 def _reset_invite_windows() -> None:
     """Drop every invite-creation window (tests / explicit reclamation only)."""
@@ -222,9 +231,13 @@ class MemberInviteMixin:
     def generate_invite_code(self) -> str:
         """Generate a unique, cryptographically strong invite code.
 
-        Uses ``secrets.token_urlsafe`` so every code has at least 128 bits of
-        entropy (22 urlsafe characters), never a short/sequential/id-derived
-        value. The DB collision loop preserves the UNIQUE(code) contract.
+        ``secrets.token_urlsafe`` yields at least 128 bits of entropy (22
+        urlsafe characters), never a short/sequential/id-derived value. The
+        ``srv_invites.code`` UNIQUE constraint is authoritative at INSERT
+        time; a pre-INSERT ``SELECT 1`` cannot add safety but cost a DB round
+        trip on every mint. Codes issued by this worker are tracked in a
+        bounded in-process set instead, so a repeat draw is caught without a
+        lookup.
         """
         configured = self.manager._config.get("invite_code_length", 8)
         try:
@@ -233,11 +246,12 @@ class MemberInviteMixin:
             num_bytes = self._MIN_INVITE_CODE_BYTES
         while True:
             code = secrets.token_urlsafe(num_bytes)
-            existing = self.db.fetch_one(
-                "SELECT 1 FROM srv_invites WHERE code = ?", (code,)
-            )
-            if not existing:
-                return code
+            if code in _RECENT_INVITE_CODES:
+                continue
+            if len(_RECENT_INVITE_CODES) >= _RECENT_INVITE_CODE_CAP:
+                _RECENT_INVITE_CODES.clear()
+            _RECENT_INVITE_CODES.add(code)
+            return code
 
     def _enforce_invite_quota(
         self, user_id: SnowflakeID, server_id: SnowflakeID, cfg: Optional[dict] = None
