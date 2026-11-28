@@ -27,6 +27,7 @@ from typing import Optional, Dict, Any, Tuple
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 
 
 # Default configuration values
@@ -69,6 +70,24 @@ def _ip_advisory_lock_pair(ip_address: str) -> Tuple[int, int]:
     digest = hashlib.sha256(ip_address.encode("utf-8")).digest()
     value = int.from_bytes(digest[:8], "big")
     return (value & 0x7FFFFFFF, (value >> 31) & 0x7FFFFFFF)
+
+
+def _state_ip_principal(ip_address: Optional[str]) -> Optional[str]:
+    """Canonical principal that charges the per-IP pending-state cap.
+
+    ``ip_address`` comes from the trusted-proxy resolver, so a caller behind a
+    trusted proxy controls its spelling through ``X-Forwarded-For``. Keying the
+    pending-state cap on the raw string let one host rotate case / IPv6
+    zero-compression / IPv4-mapped aliases / whitespace / junk and mint a fresh
+    set of pending states for every spelling. Route every provided value
+    through :func:`canonical_rate_limit_ip`: parseable spellings of one host
+    collapse to one principal, and unparseable text folds onto the shared
+    ``UNKNOWN_IP_PRINCIPAL`` bucket instead of a per-string bucket. A genuinely
+    absent IP remains unmetered, as before.
+    """
+    if not ip_address:
+        return None
+    return canonical_rate_limit_ip(ip_address)
 
 
 @dataclass
@@ -257,21 +276,22 @@ class OAuthStateManager:
         Returns True if within limit, False if rate limited.
         """
         max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
+        principal = _state_ip_principal(ip_address)
 
-        if max_states <= 0 or not ip_address:
-            return True  # No limit or no IP
+        if max_states <= 0 or not principal:
+            return True  # No limit or no usable IP
 
         now = self._current_time()
         row = self._db.fetch_one(
             """SELECT COUNT(*) as count FROM auth_oauth_states 
                WHERE ip_address = ? AND used = 0 AND expires_at > ?""",
-            (ip_address, now),
+            (principal, now),
         )
 
         count = row["count"] if row else 0
         if count >= max_states:
             logger.warning(
-                f"OAuth state rate limit exceeded for IP {ip_address}: {count} pending states"
+                f"OAuth state rate limit exceeded for IP {principal}: {count} pending states"
             )
             return False
 
@@ -357,14 +377,15 @@ class OAuthStateManager:
         # so two INSERTs cannot both evaluate the guard against one snapshot;
         # SQLite's single-writer transaction already serialises the statement.
         is_postgres = getattr(self._db, "type", "") == "postgres"
-        guarded = bool(ip_address) and max_states > 0
+        principal = _state_ip_principal(ip_address)
+        guarded = bool(principal) and max_states > 0
         if is_postgres and guarded:
             self._db.begin_transaction()
         try:
             if is_postgres and guarded:
                 self._db.execute(
                     "SELECT pg_advisory_xact_lock(?, ?)",
-                    _ip_advisory_lock_pair(ip_address),
+                    _ip_advisory_lock_pair(principal),
                 )
             if guarded:
                 cursor = self._db.execute(
@@ -378,10 +399,10 @@ class OAuthStateManager:
                         expires_at,
                         nonce_hash,
                         pkce_challenge,
-                        ip_address,
+                        principal,
                         1 if cookie_issued else 0,
                         # Guard params: count still-pending states for this IP.
-                        ip_address,
+                        principal,
                         now,
                         max_states,
                     ),
@@ -421,7 +442,7 @@ class OAuthStateManager:
 
         if not inserted:
             logger.warning(
-                f"OAuth state rate limit exceeded for IP {ip_address}: "
+                f"OAuth state rate limit exceeded for IP {principal}: "
                 f"{max_states} pending states"
             )
             return None
