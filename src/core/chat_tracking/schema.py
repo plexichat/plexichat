@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS webhook_retry_queue (
     response_status INTEGER,
     delivered_at INTEGER,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- Bounded claim lease: owner token + expiry (see webhooks/retry.py).
+    claimed_by TEXT,
+    lease_expires_at INTEGER
 );
 
 -- Webhook retry queue indexes

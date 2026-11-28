@@ -114,6 +114,11 @@ class WebhookRetryQueue:
     CLEANUP_INTERVAL_MS = 3600 * 1000  # 1 hour between cleanups
     MAX_PAYLOAD_SIZE = 1024 * 1024  # 1MB max stored payload
 
+    # Bounded visibility lease for a claimed delivery (milliseconds).
+    # A worker that dies after claiming stops blocking the row after this
+    # window; the next poller reclaims it under a fresh owner token.
+    CLAIM_LEASE_MS = 60_000
+
     # Hard ceilings on untrusted/tamperable queue parameters. A row written by
     # an older version (or a tampered DB) must not be able to request an
     # unbounded retry budget, a multi-gigabyte exponent, or an unbounded batch.
@@ -129,6 +134,29 @@ class WebhookRetryQueue:
         self._db = db
         self._webhook_manager = webhook_manager
         self._last_cleanup = 0
+        # Stable per-worker owner token. A claim records this value so a
+        # stale worker cannot ack a row another worker has reclaimed.
+        self._owner_id = secrets.token_hex(16)
+        self._claim_columns_ready = False
+
+    def _ensure_claim_columns(self) -> None:
+        """Create the owner/lease columns if an older DB lacks them.
+
+        Self-healing like the push delivery claim store: fresh databases
+        declare these columns in the schema (duplicate-column errors are
+        ignored here), while long-lived deployments get them on first use.
+        """
+        if self._claim_columns_ready:
+            return
+        for ddl in (
+            "ALTER TABLE webhook_retry_queue ADD COLUMN claimed_by TEXT",
+            "ALTER TABLE webhook_retry_queue ADD COLUMN lease_expires_at INTEGER",
+        ):
+            try:
+                self._db.execute(ddl)
+            except Exception:
+                pass
+        self._claim_columns_ready = True
 
     def _get_timestamp(self) -> int:
         return timestamp_ms()
@@ -307,17 +335,26 @@ class WebhookRetryQueue:
             "created_at": now,
         }
 
-    def mark_success(self, retry_id: int, response_status: int) -> None:
-        """Mark a webhook delivery as successful."""
+    def mark_success(self, retry_id: int, response_status: int) -> bool:
+        """Owner-guarded ack: only the claiming worker can mark success.
+
+        A row whose lease expired and was reclaimed by a sibling carries
+        that sibling's owner token, so a late ack from the original
+        worker is ignored and the delivery is not lost (at-least-once).
+        """
+        self._ensure_claim_columns()
         now = self._get_timestamp()
-        self._db.execute(
+        result = self._db.execute(
             """UPDATE webhook_retry_queue
                SET status = 'delivered', response_status = ?, attempt_count = attempt_count + 1,
-                   delivered_at = ?, updated_at = ?
-               WHERE id = ?""",
-            (response_status, now, now, retry_id),
+                   delivered_at = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
+               WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+            (response_status, now, now, retry_id, self._owner_id),
         )
-        logger.debug(f"Webhook delivery {retry_id} succeeded on delivery")
+        changed = int(getattr(result, "rowcount", 0) or 0)
+        if changed:
+            logger.debug(f"Webhook delivery {retry_id} succeeded on delivery")
+        return changed == 1
 
     def mark_failure(
         self,
@@ -386,6 +423,7 @@ class WebhookRetryQueue:
         now: int,
     ) -> Dict[str, Any]:
         """Shared failure transition for both entry points."""
+        self._ensure_claim_columns()
         # The delivery loop forwards raw transport/HTTP failure strings here,
         # and an httpx error can echo a URL query token or a response-body
         # credential. Scrub once at this single write funnel so neither path
@@ -411,9 +449,9 @@ class WebhookRetryQueue:
             self._db.execute(
                 """UPDATE webhook_retry_queue
                    SET status = 'dead_letter', response_status = ?, last_error = ?,
-                       attempt_count = ?, updated_at = ?
-                   WHERE id = ?""",
-                (response_status, error, new_attempt, now, retry_id),
+                       attempt_count = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
+                   WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+                (response_status, error, new_attempt, now, retry_id, self._owner_id),
             )
             logger.warning(
                 f"Webhook delivery {retry_id} moved to dead letter queue "
@@ -428,9 +466,10 @@ class WebhookRetryQueue:
         self._db.execute(
             """UPDATE webhook_retry_queue
                SET status = 'retrying', response_status = ?, last_error = ?,
-                   attempt_count = ?, next_retry_at = ?, updated_at = ?
-               WHERE id = ?""",
-            (response_status, error, new_attempt, next_attempt_at, now, retry_id),
+                   attempt_count = ?, next_retry_at = ?, updated_at = ?,
+                   claimed_by = NULL, lease_expires_at = NULL
+               WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+            (response_status, error, new_attempt, next_attempt_at, now, retry_id, self._owner_id),
         )
 
         logger.debug(
@@ -459,10 +498,13 @@ class WebhookRetryQueue:
         one claim query per recipient with a single bounded claim query.
         Callers must resolve every claimed record through
         ``mark_success`` / ``mark_failure``; records whose worker dies
-        mid-delivery are re-claimed by :meth:`cleanup_expired` once the
-        24h window lapses.
+        mid-delivery are re-claimed by the next poller once the bounded
+        claim lease (``CLAIM_LEASE_MS``) expires, under a fresh owner token.
         """
+        self._ensure_claim_columns()
         now = self._get_timestamp()
+        owner = self._owner_id
+        lease_until = now + self.CLAIM_LEASE_MS
         try:
             limit = int(limit)
         except (TypeError, ValueError):
@@ -476,17 +518,24 @@ class WebhookRetryQueue:
         # changed. No per-row UPDATE round-trip and no pre-claim SELECT.
         cursor = self._db.execute(
             """UPDATE webhook_retry_queue
-               SET status = 'delivering', updated_at = ?
+               SET status = 'delivering', updated_at = ?, claimed_by = ?, lease_expires_at = ?
                WHERE id IN (
                    SELECT id FROM webhook_retry_queue
-                   WHERE status IN ('pending', 'retrying')
-                     AND next_retry_at <= ?
+                   WHERE (status IN ('pending', 'retrying') AND next_retry_at <= ?)
+                      OR (status = 'delivering'
+                          AND lease_expires_at IS NOT NULL
+                          AND lease_expires_at <= ?)
                    ORDER BY next_retry_at ASC
                    LIMIT ?
                )
-               AND status IN ('pending', 'retrying')
+               AND (
+                   status IN ('pending', 'retrying')
+                   OR (status = 'delivering'
+                       AND lease_expires_at IS NOT NULL
+                       AND lease_expires_at <= ?)
+               )
                RETURNING *""",
-            (now, now, limit),
+            (now, owner, lease_until, now, now, limit, now),
         )
         try:
             raw_rows = cursor.fetchall()
@@ -638,12 +687,15 @@ class WebhookRetryQueue:
         # Re-claim records whose worker died mid-delivery: anything still
         # 'delivering' past the retry window goes back to 'pending' so a
         # live worker can retry it instead of leaking the row forever.
+        # Invalidate any stale owner on the backstop reclaim too: a worker
+        # waking after this sweep must not ack the now-pending row. The
+        # token is discarded, so no live worker can match it.
         reclaim_cursor = self._db.execute(
             """UPDATE webhook_retry_queue
-               SET status = 'pending', updated_at = ?
+               SET status = 'pending', updated_at = ?, claimed_by = ?, lease_expires_at = NULL
                WHERE status = 'delivering'
                  AND updated_at < ?""",
-            (now, cutoff),
+            (now, secrets.token_hex(16), cutoff),
         )
         reclaimed = int(getattr(reclaim_cursor, "rowcount", 0) or 0)
         if reclaimed:
