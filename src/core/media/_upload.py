@@ -11,7 +11,6 @@ All optimisation work from prior commits is preserved:
 """
 
 import os
-import mimetypes
 import hashlib
 import json
 import tempfile
@@ -214,8 +213,10 @@ class _UploadMixin:
         """Upload a file from bytes."""
         filename = self._sanitize_filename(filename)
         if not content_type:
-            guessed_type, _ = mimetypes.guess_type(filename)
-            content_type = guessed_type or "application/octet-stream"
+            # SEC-232: never derive the served MIME type from the client's
+            # filename extension. Fail closed to the opaque fallback; the
+            # upload pipeline below resolves the real type from magic bytes.
+            content_type = "application/octet-stream"
 
         media_type = self._detect_media_type(content_type)
         file_size = len(file_data)
@@ -248,8 +249,7 @@ class _UploadMixin:
         media_type: Optional[MediaType] = None,
     ) -> UploadResult:
         if not content_type:
-            content_type, _ = mimetypes.guess_type(filename)
-            content_type = content_type or "application/octet-stream"
+            content_type = "application/octet-stream"
 
         detected_type = self._detect_content_type(file_data, content_type)
         generic_types = ["application/octet-stream", "text/plain", "application/binary"]
@@ -369,7 +369,7 @@ class _UploadMixin:
 
         # Storage
         storage, storage_backend = self._get_storage_for_file(content_type, final_size)
-        storage_path = self._generate_storage_path(filename, media_type)
+        storage_path = self._generate_storage_path(filename, media_type, content_type)
         checksum = self._compute_checksum(final_data)
         storage.store(final_data, storage_path, content_type)
 
@@ -494,8 +494,9 @@ class _UploadMixin:
     ) -> UploadResult:
         filename = self._sanitize_filename(filename)
         if not content_type:
-            guessed_type, _ = mimetypes.guess_type(filename)
-            content_type = guessed_type or "application/octet-stream"
+            # SEC-232: fall back to the opaque type and let magic-byte
+            # detection below decide; never guess from the client filename.
+            content_type = "application/octet-stream"
 
         media_type = self._detect_media_type(content_type)
         self._validate_content_type(content_type, media_type)
@@ -721,7 +722,7 @@ class _UploadMixin:
             storage, storage_backend = self._get_storage_for_file(
                 content_type, file_size
             )
-            storage_path = self._generate_storage_path(filename, media_type)
+            storage_path = self._generate_storage_path(filename, media_type, content_type)
 
             if final_data is not None:
                 storage.store(final_data, storage_path, content_type)

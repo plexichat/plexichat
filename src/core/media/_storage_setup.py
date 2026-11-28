@@ -206,6 +206,47 @@ class _StorageSetupMixin:
             logger.warning(f"File backend '{backend}' differs from current config")
             return self._storage
 
+    # SEC-232: the stored object's suffix is derived ONLY from a fixed,
+    # server-side allowlist keyed by the resolved media type -- never from the
+    # client-supplied upload filename. Sibling upload surfaces (soundboard,
+    # stickers) already confine their stored names this way; the media sink
+    # previously took ``os.path.splitext(filename)[1]`` verbatim, letting a
+    # crafted name choose the object key / URL suffix independently of the
+    # validated MIME type (path / served-type confusion).
+    _STORED_EXTENSION_BY_MIME = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/apng": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/svg+xml": ".svg",
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+        "video/quicktime": ".mov",
+        "audio/mpeg": ".mp3",
+        "audio/mp3": ".mp3",
+        "audio/ogg": ".ogg",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/webm": ".webm",
+        "application/pdf": ".pdf",
+        "application/json": ".json",
+        "application/zip": ".zip",
+        "text/plain": ".txt",
+        "text/markdown": ".md",
+        "text/csv": ".csv",
+        "application/octet-stream": ".bin",
+        "application/x-plexisum": ".plexisum",
+    }
+    _STORED_EXTENSION_BY_MEDIA_TYPE = {
+        "image": ".png",
+        "video": ".mp4",
+        "audio": ".bin",
+        "document": ".bin",
+        "other": ".bin",
+    }
+
     # -- path / checksum helpers -------------------------------------------------
 
     def storage_object_exists(self, backend: str, path: str) -> bool:
@@ -220,8 +261,24 @@ class _StorageSetupMixin:
             return False
         return bool(self._get_storage_by_backend(backend).exists(path))
 
-    def _generate_storage_path(self, filename: str, media_type: MediaType) -> str:
-        ext = os.path.splitext(filename)[1].lower() or ".bin"
+    def _generate_storage_path(
+        self,
+        filename: str,
+        media_type: MediaType,
+        content_type: str | None = None,
+    ) -> str:
+        # ``filename`` is deliberately NOT used for the object suffix: it is
+        # client-controlled. Resolve the extension from the server-validated
+        # content type through the fixed allowlist above, falling back to a
+        # per-media-type default, then to the inert ``.bin``. The basename is
+        # server-generated (bounded UUID + allowlisted extension), so no
+        # client-supplied filename component can steer the storage path.
+        ct = (content_type or "").split(";", 1)[0].strip().lower()
+        ext = self._STORED_EXTENSION_BY_MIME.get(ct)
+        if ext is None:
+            ext = self._STORED_EXTENSION_BY_MEDIA_TYPE.get(
+                getattr(media_type, "value", str(media_type)), ".bin"
+            )
         unique_id = uuid.uuid4().hex[:16]
         type_dir = media_type.value
         # UTC date directory so uploads land in the same day-bucket on every
