@@ -152,7 +152,7 @@ Create an upload session.
 | `session_id` | string | Opaque session ID |
 | `chunk_size` | integer | Expected chunk size in bytes (default 5 MiB, configurable) |
 | `total_chunks` | integer | Number of chunks expected |
-| `expires_at` | integer | Expiration as a Unix timestamp in seconds (default lifetime 1 hour) |
+| `expires_at` | integer | Expiration as a Unix timestamp in milliseconds (default lifetime 1 hour) |
 
 ```bash
 curl -X POST "http://localhost:8000/api/v1/media/upload/session" \
