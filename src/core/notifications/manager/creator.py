@@ -165,8 +165,13 @@ class NotificationCreatorMixin(NotificationProtocol):
         # A single message can carry both a self-channel mention and an
         # @everyone, both of which expand the same full server roster. Resolve
         # that roster once per fan-out instead of issuing the identical
-        # srv_members scan twice. The memo lives only for this call and is
-        # keyed by server id, so a different scope still reads its own roster.
+        # srv_members scan once per roster-based mention. Every roster branch
+        # below shares this one lazy, request-local memo (PERF-129): the
+        # branches previously kept separate caches, so a message carrying both
+        # mention kinds read the identical roster twice. The memo is keyed by
+        # server id, so a different scope still reads its own roster. No
+        # recipient filtering or fail-closed path changes here -- this only
+        # decides where the single roster read happens.
         server_members_by_id: Dict[SnowflakeID, List[SnowflakeID]] = {}
 
         def _server_members(sid: SnowflakeID) -> List[SnowflakeID]:
@@ -251,21 +256,6 @@ class NotificationCreatorMixin(NotificationProtocol):
                 logger.debug(f"bulk role-member hydration failed: {e}")
                 role_members_by_id = None
 
-        # A single message can pack several channel/@everyone mentions. Every
-        # such mention needs the SAME server roster, so resolving it once per
-        # mention paid one identical DB read per mention on the notification
-        # hot path. Memoise the roster for this one fan-out (lazily -- only a
-        # roster-based mention triggers the read), and keep handing every
-        # recipient decision the exact same list. The per-recipient author /
-        # blocked / type de-dup below is unchanged.
-        server_members_cache: dict = {}
-
-        def _server_members_for_fanout():
-            key = int(server_id)
-            if key not in server_members_cache:
-                server_members_cache[key] = get_server_members(self._db, server_id)
-            return server_members_cache[key]
-
         for mention in validated:
             if not mention.valid:
                 continue
@@ -325,7 +315,7 @@ class NotificationCreatorMixin(NotificationProtocol):
 
             elif mention.mention_type == MentionType.EVERYONE:
                 if server_id:
-                    server_members = _server_members_for_fanout()
+                    server_members = _server_members(server_id)
                     for member_id in server_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
