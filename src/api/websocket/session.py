@@ -61,6 +61,35 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _connection_lease_deadline_ms(client: Any, info_key: str, now: int) -> int:
+    """Derive a shared connection-lease deadline from the stored high-water stamp.
+
+    ``conn:<id>:info.expires_at`` is written by EVERY worker that touches the
+    connection: the owning node at registration, its heartbeat refreshes, and
+    a sibling node when the socket RESUMEs there. It is one shared Valkey
+    field, not per-worker state. A worker whose wall clock lags the stamp left
+    by another worker must not rewrite it with its own ``now + TTL`` -- that
+    shortens the shared window and makes a still-live socket look like a
+    crashed worker's ghost, so siblings SREM it and suppress the online/offline
+    transition. Use the greatest known deadline instead: the lease can only
+    ever be extended, never reset backwards.
+    """
+    candidate = now + CONNECTION_LEASE_TTL_S * 1000
+    try:
+        raw = client.hget(info_key, "expires_at")
+        if raw is not None:
+            existing = int(raw)
+            if existing > candidate:
+                return existing
+    except (TypeError, ValueError):
+        pass
+    except Exception:
+        # An unreadable stamp must not block a lease refresh; keep our own
+        # candidate (the prior fail-open behaviour).
+        pass
+    return candidate
+
+
 def _replay_scope_id(value: Any) -> Optional[int]:
     """Coerce a recorded scope id to int (bools/unparseable values -> None)."""
     if value is None or isinstance(value, bool):
@@ -710,7 +739,9 @@ class SessionManager:
             client.hset(info_key, "worker", self._worker_id)
             client.hset(info_key, "user_id", str(user_id))
             client.hset(
-                info_key, "expires_at", str(_now_ms() + CONNECTION_LEASE_TTL_S * 1000)
+                info_key,
+                "expires_at",
+                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
             )
             client.expire(info_key, 3600)  # 1h safety TTL
         except Exception as e:
@@ -751,7 +782,9 @@ class SessionManager:
         try:
             info_key = f"conn:{connection_id}:info"
             client.hset(
-                info_key, "expires_at", str(_now_ms() + CONNECTION_LEASE_TTL_S * 1000)
+                info_key,
+                "expires_at",
+                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
             )
             client.expire(info_key, 3600)
         except Exception as e:

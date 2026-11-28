@@ -131,3 +131,39 @@ def test_orphan_inspection_is_bounded(monkeypatch):
     assert sm.get_user_connection_count(9) == 10
     assert fake.hgetall_calls == cap
     assert len(fake.sets[key]) == 10
+
+
+def test_lagging_worker_cannot_shorten_shared_lease(monkeypatch):
+    """A lagging worker must not reset the shared lease high-water stamp.
+
+    ``conn:<id>:info.expires_at`` is shared by every node that registers,
+    heartbeats or RESUMEs the socket. A node whose wall clock is behind the
+    stamp left by another must not rewrite it with its own ``now + TTL`` --
+    that shortens the window and lets siblings prune a live socket as a ghost.
+    """
+    fake = FakeValkey(worker_id="node-B")
+    sm = _manager(monkeypatch, fake)
+
+    ttl = session_module.CONNECTION_LEASE_TTL_S * 1000
+    key = "conn:conn-hw:info"
+    t0 = 40_000
+
+    # node-A (ahead) registers, then a heartbeat pushes the shared deadline
+    # out to t0 + 2*TTL + TTL.
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0)
+    sm._valkey_register_connection(5, "conn-hw")
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0 + 2 * ttl)
+    sm._valkey_refresh_connection_lease(5, "conn-hw")
+    high_water = int(fake.hashes[key]["expires_at"])
+    assert high_water == t0 + 3 * ttl
+
+    # node-B's clock is far behind the high-water stamp. A heartbeat refresh
+    # at that lagging `now` must leave the shared deadline untouched.
+    monkeypatch.setattr(session_module, "_now_ms", lambda: t0 - 5 * ttl)
+    sm._valkey_refresh_connection_lease(5, "conn-hw")
+    assert int(fake.hashes[key]["expires_at"]) == high_water
+
+    # A RESUME-style re-registration on the lagging node must not shorten it
+    # either.
+    sm._valkey_register_connection(5, "conn-hw")
+    assert int(fake.hashes[key]["expires_at"]) == high_water
