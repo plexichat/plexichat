@@ -125,8 +125,9 @@ These endpoints do not require authentication unless noted:
 ## Conventions
 
 *   IDs are snowflakes encoded as decimal strings.
-*   Timestamps are Unix timestamps. Channel and server timestamps use seconds;
-    emoji and feedback timestamps use milliseconds unless noted.
+*   Timestamps are Unix timestamps in milliseconds. Channel and server
+    timestamps use milliseconds, as do emoji and feedback timestamps unless
+    noted.
 *   All JSON request and response bodies use `application/json` unless an
     endpoint specifies `multipart/form-data`.
 *   Errors use the shape `{"error": {"code": <status>, "message": "<text>"}}`.
