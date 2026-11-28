@@ -5,7 +5,7 @@ Detects rapid message sending (rate limiting) and duplicate content spam.
 """
 
 import time
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional, Set
 
 from src.core.security.hardening import HardeningViolation, bounded_int
 
@@ -123,6 +123,9 @@ class MessageSpamRule(BaseRule):
         # and case changes cannot make identical-looking spam count as unique
         # (the same normalization bypass the antispam detector already closes).
         canonical_content = canonicalize_for_matching(content)
+        # The incoming message is fixed for the whole scan; tokenize it once
+        # instead of rebuilding the same word set for every recent message.
+        canonical_words = set(canonical_content.lower().split())
         duplicate_count = 0
 
         for msg in recent_messages:
@@ -136,7 +139,9 @@ class MessageSpamRule(BaseRule):
             if msg_content == canonical_content:
                 duplicate_count += 1
             elif (
-                self._calculate_similarity(canonical_content, msg_content)
+                self._calculate_similarity(
+                    canonical_content, msg_content, words1=canonical_words
+                )
                 >= self._similarity_threshold
             ):
                 duplicate_count += 1
@@ -155,15 +160,24 @@ class MessageSpamRule(BaseRule):
 
         return None
 
-    def _calculate_similarity(self, s1: str, s2: str) -> float:
-        """Calculate word-level Jaccard similarity between two strings."""
+    def _calculate_similarity(
+        self, s1: str, s2: str, words1: Optional[Set[str]] = None
+    ) -> float:
+        """Calculate word-level Jaccard similarity between two strings.
+
+        ``words1`` is the already-tokenized word set of ``s1``; callers that
+        compare one fixed message against many candidates pass it once so the
+        loop-invariant split is not repeated. Direct callers may omit it and
+        get the identical result.
+        """
         if not s1 or not s2:
             return 0.0
 
         if s1 == s2:
             return 1.0
 
-        words1 = set(s1.lower().split())
+        if words1 is None:
+            words1 = set(s1.lower().split())
         words2 = set(s2.lower().split())
         if not words1 or not words2:
             return 0.0
