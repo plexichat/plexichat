@@ -595,6 +595,7 @@ class ProfileMixin(AuthManagerProtocol):
 
         result: Dict[str, Any] = {}
         missing_ids: List[int] = []
+        shared_writes = []
 
         from src.core.database import cache_get_many, cache_set, valkey_available
         from src.core.database.cache.base import mem_cache_get, mem_cache_set
@@ -708,7 +709,15 @@ class ProfileMixin(AuthManagerProtocol):
                     PROFILE_BULK_L1_TTL_SECONDS,
                 )
                 if use_valkey:
-                    cache_set(cache_key, snapshot, ttl=300)
+                    shared_writes.append((cache_key, snapshot))
+
+        if shared_writes:
+            # One server-side Lua EVAL (the MULTI equivalent) writes every
+            # cold profile with its TTL instead of one SET round trip per
+            # user. Fail closed: a partial batch is never complete.
+            from src.core.database.cache.operations import cache_set_many
+
+            cache_set_many(shared_writes, ttl=300)
 
         return result
 

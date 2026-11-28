@@ -4,6 +4,7 @@ Direct cache operations for the cache module.
 Provides cache_get, cache_set, cache_delete, invalidate_pattern functions.
 """
 
+import json
 from typing import Any, Optional
 
 import utils.logger as logger
@@ -12,6 +13,7 @@ from ..valkey_client import (
     is_available,
     ValkeyOperationError,
 )
+from ..valkey_client.base import EnhancedJSONEncoder
 from .base import (
     mem_cache_get,
     mem_cache_set,
@@ -134,6 +136,75 @@ def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
         mem_cache_set(key, value, cache_ttl)
         return True
     return stored
+
+
+# A cold bulk hydration (``get_user_profiles_bulk``) used to write each
+# resolved profile back with its own ``cache_set`` -- one SET-with-EXPIRE
+# round trip per user on the shared store. Package the whole fan-out into
+# ONE server-side Lua EVAL: Valkey scripts are atomic (the MULTI equivalent),
+# so every key lands with its TTL or none do, and the write costs a single
+# round trip regardless of the number of keys. Large fan-outs are split into
+# bounded chunks; any chunk failure fails the WHOLE batch closed, so a
+# partial write is never reported as complete.
+_SET_MANY_BATCH = 500
+_SET_MANY_LUA = r"""
+local n = #KEYS
+for i = 1, n do
+    redis.call('SET', KEYS[i], ARGV[2 * i - 1], 'EX', tonumber(ARGV[2 * i]))
+end
+return n
+"""
+
+
+def cache_set_many(items, ttl: Optional[int] = None) -> bool:
+    """Set N keys with a TTL in ONE shared-store round trip (fail closed).
+
+    ``items`` is a mapping ``{key: value}`` or an iterable of ``(key, value)``
+    pairs. Every key receives ``ttl`` (or the configured default). Serialize
+    and validate the WHOLE batch before issuing any write, then send it as a
+    single Lua EVAL (atomic on the server, equivalent to MULTI). Returns
+    ``True`` only when every chunk was accepted; on any broker/serialization
+    failure it returns ``False`` and never treats a partial batch as complete.
+    L1 mirroring stays with the caller, exactly as for :func:`cache_set`.
+    """
+    if isinstance(items, dict):
+        pairs = list(items.items())
+    else:
+        pairs = [(key, value) for key, value in items]
+    if not pairs:
+        return True
+
+    cache_ttl = max(1, int(ttl if ttl is not None else default_cache_ttl()))
+
+    client = get_client()
+    if not (client and is_available()):
+        return False
+
+    try:
+        wire_pairs = []
+        for key, value in pairs:
+            serializable = ensure_serializable(value)
+            wire_pairs.append(
+                (
+                    key,
+                    json.dumps(
+                        serializable, separators=(",", ":"), cls=EnhancedJSONEncoder
+                    ),
+                )
+            )
+        for start in range(0, len(wire_pairs), _SET_MANY_BATCH):
+            chunk = wire_pairs[start : start + _SET_MANY_BATCH]
+            keys = [key for key, _ in chunk]
+            args = []
+            for key, wire in chunk:
+                args.extend((wire, cache_ttl))
+            client.eval_lua(_SET_MANY_LUA, keys=keys, args=args)
+        return True
+    except Exception as e:
+        get_cache_stats()["errors"] += 1
+        logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")
+        return False
+
 def cache_delete(key: str) -> bool:
     """Delete a value from the shared cache, then drop local state.
 
