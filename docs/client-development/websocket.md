@@ -132,8 +132,8 @@ Values are defined in `src/api/websocket/opcodes.py`.
 | 26 | Voice Quality | Quality metrics | Server |
 | 30 | Interaction Create | Application interaction | Server |
 | 31 | Interaction Response | Interaction response | Client |
-| 40 | Typing Start | User started typing | Server |
-| 41 | Typing Stop | User stopped typing | Server |
+| 40 | Typing Start | User started typing | Client |
+| 41 | Typing Stop | User stopped typing | Client |
 | 50 | Ratchet Update | Channel encryption ratchet key update | Client or server |
 | 60 | Artifact Subscribe | Subscribe to an artifact | Client |
 | 61 | Artifact Unsubscribe | Unsubscribe from an artifact | Client |
@@ -394,7 +394,7 @@ All identifier fields on live message events are strings.
 }
 ```
 
-The gateway also dispatches `TYPING_STOP` (op `41`) when a user stops typing.
+The gateway also dispatches `TYPING_STOP` as an op `0` event (with `t: "TYPING_STOP"`) when a user stops typing or disconnects. Opcode `41` is the separate client-to-server frame used to tell the server you stopped typing.
 
 ### Channel events
 
@@ -945,7 +945,7 @@ Close codes are defined in `src/api/websocket/opcodes.py`.
 | 1000 | Normal Closure | Clean disconnect | No |
 | 1001 | Going Away | Server shutting down | No |
 
-### Gateway-specific codes (4000–4017)
+### Gateway-specific codes (4000–4019)
 
 | Code | Name | Description | Resumable |
 | --- | --- | --- | --- |
@@ -966,18 +966,19 @@ Close codes are defined in `src/api/websocket/opcodes.py`.
 | 4015 | Version Outdated | Client version too old | No |
 | 4016 | Server Maintenance | Server entering maintenance | No |
 | 4017 | Server Shutdown | Server is shutting down | No |
+| 4019 | Message Too Big | Message exceeds the maximum allowed size | Yes |
 
-You can resume (op `6`) after `4000`, `4001`, `4002`, `4003`, `4005`, `4007`, `4008`, and `4009`. For other codes, reconnect with a fresh Identify.
+You can resume (op `6`) after `4000`, `4001`, `4002`, `4003`, `4005`, `4007`, `4008`, `4009`, and `4019`. For other codes, reconnect with a fresh Identify.
 
 ## Rate limits
 
 | Payload | Limit |
 | --- | --- |
-| Identify (op `2`) | 1 per 5 seconds per token |
-| Resume (op `6`) | No limit |
-| Other payloads | 120 per 60 seconds |
+| Identify (op `2`) | 5 per 10 seconds per connection |
+| Resume (op `6`) | 5 per 10 seconds per connection |
+| Other payloads | 120 per 60 seconds per connection (outbound dispatch) |
 
-If you exceed these limits, the gateway closes the connection with code `4008`.
+Exceeding the outbound dispatch limit closes the connection with code `4008`. Expensive inbound opcodes have additional per-connection ceilings (`INBOUND_RATE_LIMITS` in `src/api/websocket/handlers/__init__.py`); over-budget inbound frames are dropped rather than closing the socket. An IDENTIFY that would exceed the per-user connection cap is also rejected with `4008`.
 
 ## Troubleshooting
 
