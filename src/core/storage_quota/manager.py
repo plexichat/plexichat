@@ -44,8 +44,8 @@ cache is an LRU with a fixed ceiling.
 
 from __future__ import annotations
 
+import secrets
 import time
-import uuid
 from typing import Any, Dict, Optional
 
 import utils.config as config
@@ -523,7 +523,10 @@ class StorageQuotaManager:
         self._invalidate_quota_cache()
         now = int(time.time() * 1000)
         expires = now + self._reservation_ttl_seconds() * 1000
-        token = uuid.uuid4().hex
+        # Reservation tokens are bearer capabilities: release() deletes by
+        # token alone. Draw 128 bits from the CSPRNG and render them as 32
+        # lowercase hex characters (the historical token format/length).
+        token = secrets.token_hex(16)
         uid = int(user_id)
 
         # Bound the table for users who never come back to upload again. This is
@@ -612,7 +615,7 @@ class StorageQuotaManager:
     def release(self, token: Optional[str]) -> None:
         """Release a reservation. Safe to call repeatedly or with ``None``.
 
-        Tokens are unguessable uuid4 values, so deleting by token can never
+        Tokens are 128-bit CSPRNG values, so deleting by token can never
         release another user's reservation.
         """
         if not token:
