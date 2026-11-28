@@ -16,24 +16,25 @@ the moment of generation:
 PLEXICHAT FIRST BOOT: generated admin credentials
   Username: admin
   Password: <generated password>
-  Store this password NOW - it is not shown again and
-  is not written to disk unless you opted in via
-  PLEXICHAT_SAVE_ADMIN_CREDENTIALS=1.
+  Saved to ~/.plexichat/admin_credentials.txt (mode 0600)
+  Set PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1 to disable disk write.
 ============================================================
 ```
 
-By design the password is **never persisted to disk in plaintext**: it exists
-only in the Argon2id hash inside the database and wherever the operator saved
-it. It is also never written to log files — logs at most reference the
-credential file path, never credential contents.
+By default the plaintext password is written to disk in
+`~/.plexichat/admin_credentials.txt` (mode `0600`) so it survives container
+recreation and operator reboots; the Argon2id hash in the database is a
+separate copy. It is never written to log files — logs at most reference
+the credential file path, never credential contents.
 
-Headless installs that cannot capture console output may explicitly set
-`PLEXICHAT_SAVE_ADMIN_CREDENTIALS=1` in the environment before first boot to
-opt in to a `~/.plexichat/admin_credentials.txt` file. The file is written
-with mode `0600` via an atomic create-and-replace, and a failed write is
-fatal (startup refuses to continue) so the password can never be silently
-lost or exposed through a permissive fallback. Delete the file after noting
-the credentials.
+Headless installs that cannot capture console output get this credential file
+automatically; there is no opt-in variable to set. To keep the plaintext off
+disk entirely, set `PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1` in the environment
+before first boot — the password is still printed once on the console. The
+file is written with mode `0600` via an atomic create-and-replace, and a
+failed write is fatal (startup refuses to continue) so the password can never
+be silently lost or exposed through a permissive fallback. Delete the file
+after noting the credentials.
 
 Whichever way you capture it, change the generated password immediately
 after first login and enable 2FA when prompted.
