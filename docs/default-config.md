@@ -927,15 +927,19 @@ static_client:
 
 ## Configuration file locations
 
-Plexichat searches for a configuration file in this order. It uses the first
-file it finds:
+An explicit path always wins: `--config /path/to/config.yaml` takes precedence
+over the `PLEXICHAT_CONFIG` environment variable. When neither is set,
+Plexichat uses the first existing file in this order:
 
-1. The path you pass with `--config /path/to/config.yaml`.
-2. The path in the `PLEXICHAT_CONFIG` environment variable.
-3. `/etc/plexichat/config.yaml` (read-only system config, Linux only; never written by Plexichat).
-4. `./config/config.yaml` relative to the project root (development fallback).
-5. `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml` for existing installs).
-6. Built-in defaults from `src/config_defaults.py` if no file exists.
+1. `$XDG_CONFIG_HOME/plexichat/config.yaml` (fallback
+   `~/.config/plexichat/config.yaml`; legacy `~/.plexichat/config/config.yaml`
+   for existing installs).
+2. `/etc/plexichat/config.yaml` (read-only system config, Linux only; never
+   written by Plexichat).
+3. `<project_root>/config/config.yaml` (development fallback in the checkout).
+
+If none of those files exists, the user config path is selected and written
+with the built-in defaults from `src/config_defaults.py`.
 
 Relative directory values are anchored to the platform bases and a resolved
 path inside the source checkout is rejected. See [configuration](configuration.md)
