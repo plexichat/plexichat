@@ -173,12 +173,22 @@ class RolePermissionMixin(RoleHandlerProtocol):
             )
             if not server_row:
                 return {}
-            owner_id = int(server_row["owner_id"])
-            self.manager._cache_set(
-                self.manager._server_owner_cache_prefix, server_id, owner_id
-            )
+            # SECURITY: only an authoritative integer owner id may attest to
+            # ownership. Coercing a text/float-coded column value with int()
+            # ("5", 5.9, True) laundered a non-owner member whose id matched
+            # into the server owner, handing them the FULL permission set --
+            # and with it the ability to grant scopes they do not hold through
+            # role creation/update. Prime the cache only with a genuine int,
+            # mirroring the member-presence and bulk-permission paths, and fail
+            # closed on a malformed row.
+            authoritative_owner_id = server_row["owner_id"]
+            if type(authoritative_owner_id) is int:
+                owner_id = authoritative_owner_id
+                self.manager._cache_set(
+                    self.manager._server_owner_cache_prefix, server_id, owner_id
+                )
 
-        is_owner = int(owner_id) == int(user_id)
+        is_owner = owner_id is not None and owner_id == int(user_id)
         role_rows = self.manager._get_member_role_rows(server_id, user_id)
         base_perms = calculate_base_permissions(role_rows, is_owner)
 
