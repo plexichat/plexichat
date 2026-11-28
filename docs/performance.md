@@ -337,7 +337,7 @@ Claims in this guide were checked against these committed files:
 - `src/config_defaults.py` — authoritative defaults for every key shown.
 - `src/utils/common_utils/utils/config/__init__.py`, `core.py`, `epoch.py` — loading, caching, interpolation, atomic writes, and cross-worker freshness.
 - `src/api/app.py`, `src/api/routes/health.py`, `src/api/routes/version.py`, `src/api/routes/media.py`, `src/api/warmup.py` — routes and warm-up.
-- `src/core/database/core/execution.py`, `manager.py`, `engines/sqlite.py`, `pool_budget.py` — query cache, retries, WAL, and pool budgeting.
+- `src/core/database/core/execution.py`, `manager.py`, `src/core/database/engines/sqlite.py`, `pool_budget.py` — query cache, retries, WAL, and pool budgeting.
 - `src/core/ratelimit/config.py` — rate-limit fallback alignment.
 
 ## Related documentation
