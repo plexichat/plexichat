@@ -964,15 +964,23 @@ class SessionManager:
                 victim = min(cold, key=lambda sid: self._sessions[sid].last_activity)
                 targets.append((victim, self._sessions[victim]))
                 chosen.add(victim)
-        evicted = 0
+        # One lock acquisition guards the whole batch of local drops. The
+        # authoritative shared delete stays outside the lock (fail closed);
+        # the identity check still blocks a concurrent re-registration from
+        # being dropped.
+        dropped = []
         for sid, sess in targets:
             if not self._delete_shared_session(sid):
                 continue
+            dropped.append((sid, sess))
+        evicted = 0
+        if dropped:
             with self._lock:
-                if self._sessions.get(sid) is not sess:
-                    continue
-                self._sessions.pop(sid, None)
-            evicted += 1
+                for sid, sess in dropped:
+                    if self._sessions.get(sid) is not sess:
+                        continue
+                    self._sessions.pop(sid, None)
+                    evicted += 1
         if evicted:
             logger.warning(
                 f"Session map at cap ({self._max_local_sessions}); evicted "
