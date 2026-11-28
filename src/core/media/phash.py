@@ -62,6 +62,31 @@ class ImageHash:
 _PIL_AVAILABLE = importlib.util.find_spec("PIL") is not None
 _IMAGEHASH_AVAILABLE = importlib.util.find_spec("imagehash") is not None
 
+# ``imagehash`` and ``PIL.Image`` are optional dependencies whose presence is
+# already settled by the ``find_spec`` probes above. They are static,
+# process-lifetime modules, but every hash computation and every hamming
+# comparison used to re-run ``import_module`` for them. That is a dispatch on
+# the image-upload and near-duplicate hot paths for a value that never changes.
+# Resolve each once and reuse it. The lookup stays lazy: a deployment without
+# the optional packages still imports this module cleanly, and the first
+# successful import is memoised at module scope for the life of the process.
+_imagehash_module = None
+_pil_image_module = None
+
+
+def _get_imagehash() -> Any:
+    global _imagehash_module
+    if _imagehash_module is None:
+        _imagehash_module = importlib.import_module("imagehash")
+    return _imagehash_module
+
+
+def _get_pil_image() -> Any:
+    global _pil_image_module
+    if _pil_image_module is None:
+        _pil_image_module = importlib.import_module("PIL.Image")
+    return _pil_image_module
+
 
 def is_available() -> bool:
     """Check if perceptual hashing is available (requires PIL and imagehash)."""
@@ -104,7 +129,7 @@ def _open_validated_image(image_data: bytes):
     """
     import io
 
-    Image = importlib.import_module("PIL.Image")
+    Image = _get_pil_image()
     max_pixels = bounded_int(
         get_config()["max_pixels"],
         "phash max_pixels",
@@ -147,7 +172,7 @@ def compute_phash(image_data: bytes, hash_size: Optional[int] = None) -> Optiona
     )
 
     try:
-        imagehash = importlib.import_module("imagehash")
+        imagehash = _get_imagehash()
 
         img = _open_validated_image(image_data)
 
@@ -185,7 +210,7 @@ def compute_dhash(image_data: bytes, hash_size: Optional[int] = None) -> Optiona
     )
 
     try:
-        imagehash = importlib.import_module("imagehash")
+        imagehash = _get_imagehash()
 
         img = _open_validated_image(image_data)
 
@@ -220,7 +245,7 @@ def compute_ahash(image_data: bytes, hash_size: Optional[int] = None) -> Optiona
     )
 
     try:
-        imagehash = importlib.import_module("imagehash")
+        imagehash = _get_imagehash()
 
         img = _open_validated_image(image_data)
 
@@ -255,7 +280,7 @@ def compute_whash(image_data: bytes, hash_size: Optional[int] = None) -> Optiona
     )
 
     try:
-        imagehash = importlib.import_module("imagehash")
+        imagehash = _get_imagehash()
 
         img = _open_validated_image(image_data)
 
@@ -339,7 +364,7 @@ def hamming_distance(hash1: str, hash2: str) -> int:
     try:
         # Use imagehash for proper comparison if available
         if _IMAGEHASH_AVAILABLE:
-            imagehash = importlib.import_module("imagehash")
+            imagehash = _get_imagehash()
             h1 = imagehash.hex_to_hash(hash1)
             h2 = imagehash.hex_to_hash(hash2)
             return h1 - h2  # imagehash overloads subtraction for Hamming distance
