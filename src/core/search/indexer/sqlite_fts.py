@@ -635,25 +635,28 @@ class SQLiteFTS5Indexer(BaseIndexer):
             )
 
     def get_stats(self) -> Dict[str, Any]:
-        """Get indexer statistics."""
+        """Get indexer statistics in a single aggregate round trip.
+
+        The three totals were three separate ``SELECT COUNT(*)`` reads. They
+        are unconditional counts of the same three FTS tables, so one statement
+        with scalar subqueries returns the identical integers in one pass;
+        ``COUNT`` always yields a row, so an empty index still reports zeroes.
+        """
         try:
             self._ensure_initialized()
 
-            msg_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_messages_fts"
-            )
-            user_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_users_fts"
-            )
-            server_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_servers_fts"
+            row = self._db.fetch_one(
+                """SELECT
+                     (SELECT COUNT(*) FROM search_messages_fts) AS message_count,
+                     (SELECT COUNT(*) FROM search_users_fts) AS user_count,
+                     (SELECT COUNT(*) FROM search_servers_fts) AS server_count"""
             )
 
             return {
                 "backend": "sqlite_fts5",
-                "message_count": msg_count["count"] if msg_count else 0,
-                "user_count": user_count["count"] if user_count else 0,
-                "server_count": server_count["count"] if server_count else 0,
+                "message_count": int(row["message_count"]) if row else 0,
+                "user_count": int(row["user_count"]) if row else 0,
+                "server_count": int(row["server_count"]) if row else 0,
                 "healthy": True,
             }
 

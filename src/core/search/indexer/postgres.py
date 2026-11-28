@@ -961,22 +961,20 @@ class PostgresIndexer(BaseIndexer):
             )
 
     def get_stats(self):
+        """Fold the three unconditional index counts into one aggregate read."""
         try:
             self._ensure_initialized()
-            msg_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_messages"
-            )
-            user_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_users"
-            )
-            server_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_servers"
+            row = self._db.fetch_one(
+                """SELECT
+                     (SELECT COUNT(*) FROM search_messages) AS message_count,
+                     (SELECT COUNT(*) FROM search_users) AS user_count,
+                     (SELECT COUNT(*) FROM search_servers) AS server_count"""
             )
             return {
                 "backend": "postgres",
-                "message_count": msg_count["count"] if msg_count else 0,
-                "user_count": user_count["count"] if user_count else 0,
-                "server_count": server_count["count"] if server_count else 0,
+                "message_count": int(row["message_count"]) if row else 0,
+                "user_count": int(row["user_count"]) if row else 0,
+                "server_count": int(row["server_count"]) if row else 0,
                 "healthy": True,
             }
         except Exception as e:
