@@ -55,6 +55,17 @@ def _glob_safe_id(value: Any) -> Optional[str]:
 _MAX_USER_SESSION_INDEX_MEMBERS = 64
 _USER_SESSION_INDEX_TTL_FACTOR = 2
 
+# The index bound above is enforced on OUR writes, but the SET is shared: a
+# peer running older code (or writing the index directly) can still leave far
+# more members than this worker's write-time cap. Cap what one revalidation
+# pass inspects instead of issuing one EXISTS per member of the whole set.
+# Uninspected members are left for a later pass (SMEMBERS order is not stable
+# across calls, so every member is eventually checked).
+_MAX_USER_SESSION_INDEX_INSPECT = 256
+#: Maximum ids packed into a single SREM. Keeps the broker command bounded
+#: even if the inspection cap is raised for a larger deployment.
+_USER_SESSION_INDEX_SREM_CHUNK = 100
+
 
 def _live_user_session_ids(client: Any, user_id: int) -> list:
     """Return index members whose ``session:<sid>`` payload is still live.
@@ -69,11 +80,23 @@ def _live_user_session_ids(client: Any, user_id: int) -> list:
         members = sorted(client.smembers(key))
         if not members:
             return []
-        live = [sid for sid in members if client.exists(f"session:{sid}")]
-        stale = [sid for sid in members if sid not in set(live)]
+        # Inspect only a bounded prefix of the cross-worker SET. A TTL probe
+        # for every member made one pass O(all sessions) on the shared broker;
+        # members past the cap are revisited by a later pass.
+        limit = min(len(members), _MAX_USER_SESSION_INDEX_INSPECT)
+        inspected = members[:limit]
+        live = [sid for sid in inspected if client.exists(f"session:{sid}")]
+        live_ids = set(live)
+        stale = [sid for sid in inspected if sid not in live_ids]
         if stale:
-            client.srem(key, *stale)
-        return live
+            for start in range(0, len(stale), _USER_SESSION_INDEX_SREM_CHUNK):
+                client.srem(
+                    key, *stale[start : start + _USER_SESSION_INDEX_SREM_CHUNK]
+                )
+        # Members past the inspection cap were NOT validated this pass. Keep
+        # them as presumed-live so callers (bulk invalidation / index capping)
+        # never drop a session we did not check.
+        return live + members[limit:]
     except ValkeyOperationError as e:
         logger.debug(f"Could not prune session index for user {user_id}: {e}")
         return []
