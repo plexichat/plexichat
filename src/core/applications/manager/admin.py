@@ -16,6 +16,18 @@ MAX_ADMIN_PAGE_SIZE = 100
 # Scalar counters produced by the single batched dashboard feature-stats
 # query in ``get_admin_dashboard_feature_stats``. ``report_categories`` is a
 # grouped list and is fetched separately.
+_BOT_STAT_COLUMNS = (
+    "total_applications",
+    "total_bots",
+    "total_approved",
+    "total_pending_requests",
+    "total_installations",
+    "servers_with_bots",
+    "recent_approvals",
+    "recent_requests",
+)
+
+
 _FEATURE_COUNT_COLUMNS = (
     "bookmarks",
     "scheduled_messages_pending",
@@ -77,27 +89,96 @@ class AdminMixin(ApplicationManagerProtocol):
         )
 
     def get_admin_bot_stats(self) -> Dict[str, int]:
-        week_ago = self._get_timestamp() - 7 * 24 * 60 * 60 * 1000
-        return {
-            "total_applications": self._count_rows("app_applications"),
-            "total_bots": self._count_rows("app_applications", "bot_id IS NOT NULL"),
-            "total_approved": self._count_rows(
-                "app_approved_bots", "status = 'approved'"
+        """Return system-wide bot counters from one aggregate query.
+
+        The cold admin read used to issue eight sequential COUNT queries (each
+        preceded by its own table-existence probe). Every counter is now a
+        conditional aggregation over its source table, LEFT JOINed onto a
+        one-row seed so a missing table still contributes an explicit zero --
+        exactly the behaviour the old ``_count_rows`` helpers provided.
+        """
+        week_ago = int(self._get_timestamp()) - 7 * 24 * 60 * 60 * 1000
+        tables = (
+            "app_applications",
+            "app_approved_bots",
+            "app_bot_requests",
+            "app_installations",
+        )
+        present = {table: self._db.table_exists(table) for table in tables}
+
+        # (result columns, source subquery, parameters); None source means the
+        # table is absent and its columns must read as literal zeros.
+        sources = [
+            (
+                ["total_applications", "total_bots"],
+                (
+                    "SELECT COUNT(*) AS total_applications, "
+                    "COALESCE(SUM(CASE WHEN bot_id IS NOT NULL THEN 1 ELSE 0 END), 0) "
+                    "AS total_bots FROM app_applications"
+                )
+                if present["app_applications"]
+                else None,
+                (),
             ),
-            "total_pending_requests": self._count_rows(
-                "app_bot_requests", "status = 'pending'"
+            (
+                ["total_approved", "servers_with_bots", "recent_approvals"],
+                (
+                    "SELECT "
+                    "COALESCE(SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END), 0) "
+                    "AS total_approved, "
+                    "COUNT(DISTINCT CASE WHEN status = 'approved' THEN server_id END) "
+                    "AS servers_with_bots, "
+                    "COALESCE(SUM(CASE WHEN installed_at >= ? THEN 1 ELSE 0 END), 0) "
+                    "AS recent_approvals FROM app_approved_bots"
+                )
+                if present["app_approved_bots"]
+                else None,
+                (week_ago,),
             ),
-            "total_installations": self._count_rows("app_installations"),
-            "servers_with_bots": self._maybe_count_rows(
-                "SELECT COUNT(DISTINCT server_id) as count FROM app_approved_bots WHERE status = 'approved'"
+            (
+                ["total_pending_requests", "recent_requests"],
+                (
+                    "SELECT "
+                    "COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) "
+                    "AS total_pending_requests, "
+                    "COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) "
+                    "AS recent_requests FROM app_bot_requests"
+                )
+                if present["app_bot_requests"]
+                else None,
+                (week_ago,),
             ),
-            "recent_approvals": self._count_rows(
-                "app_approved_bots", "installed_at >= ?", (week_ago,)
+            (
+                ["total_installations"],
+                "SELECT COUNT(*) AS total_installations FROM app_installations"
+                if present["app_installations"]
+                else None,
+                (),
             ),
-            "recent_requests": self._count_rows(
-                "app_bot_requests", "created_at >= ?", (week_ago,)
-            ),
-        }
+        ]
+
+        projections: List[str] = []
+        joins: List[str] = []
+        params: List[int] = []
+        for index, (columns, sql, sql_params) in enumerate(sources):
+            if sql is None:
+                projections.extend(f"0 AS {column}" for column in columns)
+                continue
+            alias = f"stats_{index}"
+            joins.append(f"LEFT JOIN ({sql}) AS {alias} ON 1=1")
+            projections.extend(
+                f"COALESCE({alias}.{column}, 0) AS {column}" for column in columns
+            )
+            params.extend(sql_params)
+
+        query = (
+            "SELECT "
+            + ", ".join(projections)
+            + " FROM (SELECT 1) AS seed "
+            + " ".join(joins)
+        )
+        row = self._db.fetch_one(query, tuple(params)) or {}
+        return {column: int(row.get(column) or 0) for column in _BOT_STAT_COLUMNS}
 
     def get_admin_dashboard_feature_stats(self) -> Dict[str, Any]:
         """Build the admin dashboard's feature counters.
