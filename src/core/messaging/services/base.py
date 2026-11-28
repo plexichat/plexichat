@@ -261,14 +261,24 @@ class BaseService:
             cache_set(cache_key, value, ttl=int(self._cache_ttl))
 
     def _cache_invalidate(self, key: Any) -> None:
-        """Invalidate a cache entry (Local memory and Valkey)."""
-        self._cache.pop(key, None)
+        """Invalidate a cache entry (Local memory and Valkey).
 
+        The authoritative shared delete runs BEFORE local ownership is
+        dropped. ``_cache_get`` rehydrates a local miss from Valkey, so popping
+        ``self._cache`` first left a failed delete with local/broker divergence:
+        the shared copy was still live and the next read (here or on a sibling
+        worker) resurrected a value this worker had already reported invalid.
+        Keep the local entry when the broker delete fails so the delete can be
+        retried, mirroring the session/lease release paths (fail closed).
+        """
         from src.core.database import cache_delete, valkey_available
 
+        deleted = True
         if valkey_available():
             cache_key = f"msg_cache:{self.__class__.__name__}:{key}"
-            cache_delete(cache_key)
+            deleted = bool(cache_delete(cache_key))
+        if deleted:
+            self._cache.pop(key, None)
 
     def _get_config(self, key: str, default: Any = None) -> Any:
         """Get config value with default."""
