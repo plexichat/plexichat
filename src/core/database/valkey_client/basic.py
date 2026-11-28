@@ -6,6 +6,16 @@ import utils.logger as logger
 from .base import ValkeyClientBase, ValkeyOperationError, ValkeyValue, encode_scalar
 
 
+# A caller-supplied key/id list (cross-worker hydration, bulk profile,
+# presence and block lookups) can be arbitrarily large. Putting the whole list
+# in one MGET builds a command that can exceed the broker's size limit, so cap
+# the keys per round trip. If ANY chunk fails, the whole selection is re-read
+# with individual GETs so a partial batch is never returned as a complete
+# answer. Small selections keep the original single-round-trip / fail-closed
+# behaviour.
+_MAX_MGET_KEYS = 500
+
+
 class BasicMixin(ValkeyClientBase):
     """String keyspace commands.
 
@@ -162,25 +172,9 @@ class BasicMixin(ValkeyClientBase):
             logger.error(f"GLIDE GET (async) failed for {key}: {e}")
             raise ValkeyOperationError(f"GET failed: {e}")
 
-    def mget(self, keys: List[str]) -> List[Optional[str]]:
-        """Fetch many string keys in a single Valkey round trip.
-
-        Batched counterpart of :meth:`get`: the returned list is positionally
-        aligned with ``keys`` (``None`` marks a miss), so a caller replacing a
-        ``for key in keys: get(key)`` loop keeps identical per-key semantics
-        while paying one RTT instead of N. Prefixing and sanitisation are
-        applied per key exactly as in :meth:`get`.
-
-        Fail-closed: a driver/transport error raises
-        :class:`ValkeyOperationError` instead of returning an all-``None``
-        list, which a caller could mistake for "every key is absent" and fail
-        open. An empty selection issues no round trip at all.
-        """
-        if not keys:
-            return []
-        self._ensure_connected()
+    def _mget_chunk(self, keys: List[str]) -> List[Optional[str]]:
+        """One bounded MGET round trip, positionally aligned with ``keys``."""
         full_keys = [self._prefixed_key(self._sanitize_key(key)) for key in keys]
-
         try:
             values = self._client.mget(full_keys)
             result = self._decode_mget(values)
@@ -191,13 +185,10 @@ class BasicMixin(ValkeyClientBase):
             logger.error(f"GLIDE MGET failed: {e}")
             raise ValkeyOperationError(f"MGET failed: {e}")
 
-    async def amget(self, keys: List[str]) -> List[Optional[str]]:
-        """Async counterpart of :meth:`mget` — one round trip, fail-closed."""
-        if not keys:
-            return []
+    async def _amget_chunk(self, keys: List[str]) -> List[Optional[str]]:
+        """Async counterpart of :meth:`_mget_chunk`."""
         aclient = self._ensure_aconnected()
         full_keys = [self._prefixed_key(self._sanitize_key(key)) for key in keys]
-
         try:
             values = await aclient.mget(full_keys)
             result = self._decode_mget(values)
@@ -207,6 +198,57 @@ class BasicMixin(ValkeyClientBase):
         except Exception as e:
             logger.error(f"GLIDE MGET (async) failed: {e}")
             raise ValkeyOperationError(f"MGET failed: {e}")
+
+    def mget(self, keys: List[str]) -> List[Optional[str]]:
+        """Fetch many string keys in bounded Valkey round trips.
+
+        Batched counterpart of :meth:`get`: the returned list is positionally
+        aligned with ``keys`` (``None`` marks a miss), so a caller replacing a
+        ``for key in keys: get(key)`` loop keeps identical per-key semantics
+        while paying one RTT per bounded chunk instead of N. Prefixing and
+        sanitisation are applied per key exactly as in :meth:`get`.
+
+        A selection larger than ``_MAX_MGET_KEYS`` is split so no single
+        command can exceed the broker's size limit. If any chunk raises, the
+        ENTIRE selection is re-read through :meth:`get` (full fallback): a
+        partially completed batch is discarded instead of being returned as
+        if it were a complete answer. An empty selection issues no round trip.
+        """
+        if not keys:
+            return []
+        keys = list(keys)
+        self._ensure_connected()
+        if len(keys) <= _MAX_MGET_KEYS:
+            return self._mget_chunk(keys)
+        try:
+            result: List[Optional[str]] = []
+            for start in range(0, len(keys), _MAX_MGET_KEYS):
+                result.extend(self._mget_chunk(keys[start : start + _MAX_MGET_KEYS]))
+            return result
+        except ValkeyOperationError as exc:
+            logger.warning(f"MGET chunk failed ({exc}); falling back to per-key GETs")
+            # Full fallback: rebuild EVERY key, not just the failed chunk, so
+            # callers never see a short/partial list that looks authoritative.
+            return [self.get(key) for key in keys]
+
+    async def amget(self, keys: List[str]) -> List[Optional[str]]:
+        """Async counterpart of :meth:`mget` with the same bound and fallback."""
+        if not keys:
+            return []
+        keys = list(keys)
+        self._ensure_aconnected()
+        if len(keys) <= _MAX_MGET_KEYS:
+            return await self._amget_chunk(keys)
+        try:
+            result: List[Optional[str]] = []
+            for start in range(0, len(keys), _MAX_MGET_KEYS):
+                result.extend(
+                    await self._amget_chunk(keys[start : start + _MAX_MGET_KEYS])
+                )
+            return result
+        except ValkeyOperationError as exc:
+            logger.warning(f"MGET chunk failed ({exc}); falling back to per-key GETs")
+            return [await self.aget(key) for key in keys]
 
     def get_bin(self, key: str) -> Optional[bytes]:
         self._ensure_connected()
