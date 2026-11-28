@@ -646,16 +646,67 @@ def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List
     from src.core.webhooks.manager.crud import verify_webhook_owner_active
 
     allowed: List[Dict[str, Any]] = []
+
+    # PERF: a batch of N due deliveries used to issue N identical
+    # ``SELECT ... FROM webhook_webhooks WHERE id = ?`` reads -- the same
+    # authoritative row re-loaded once per event before the live authority
+    # checks below. Resolve them in one bounded ``WHERE id IN (...)`` pass and
+    # give each record its own row. Nothing is cached across passes and no
+    # signing key / rotation state is retained: every row is still read live
+    # from the DB at execution time, so the fail-closed owner/channel/server/
+    # member checks and signature semantics are unchanged. If the batched read
+    # is unavailable (legacy DB seam or a transient error), fall back to the
+    # original per-row reads so error handling stays identical.
+    def _id_key(value: Any) -> Any:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return value
+
+    rows_by_id: Dict[Any, Any] = {}
+    use_batch = False
+    webhook_ids = [
+        _id_key(r.get("webhook_id")) for r in records if r.get("webhook_id") is not None
+    ]
+    if webhook_ids:
+        try:
+            # Chunk below SQLite's bound-parameter ceiling (MAX_BATCH_LIMIT
+            # can be 1000); production Postgres handles these just as well.
+            for start in range(0, len(webhook_ids), 500):
+                chunk = webhook_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                fetched = db.fetch_all(
+                    "SELECT creator_id, channel_id, server_id, id "
+                    "FROM webhook_webhooks "
+                    f"WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for batched_row in fetched or []:
+                    row_id = (
+                        batched_row["id"]
+                        if hasattr(batched_row, "get")
+                        else batched_row[3]
+                    )
+                    rows_by_id[_id_key(row_id)] = batched_row
+            use_batch = True
+        except Exception as exc:  # pragma: no cover - defensive DB seam
+            logger.warning(
+                f"Webhook batch owner lookup failed, using per-row reads: {exc}"
+            )
+
     for record in records:
         webhook_id = record.get("webhook_id")
         try:
             if webhook_id is None:
                 raise ValueError("queued delivery has no webhook id")
-            row = db.fetch_one(
-                "SELECT creator_id, channel_id, server_id FROM webhook_webhooks "
-                "WHERE id = ?",
-                (webhook_id,),
-            )
+            if use_batch:
+                row = rows_by_id.get(_id_key(webhook_id))
+            else:
+                row = db.fetch_one(
+                    "SELECT creator_id, channel_id, server_id FROM webhook_webhooks "
+                    "WHERE id = ?",
+                    (webhook_id,),
+                )
             if not row:
                 raise ValueError("webhook no longer exists")
             if hasattr(row, "get"):
