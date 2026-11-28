@@ -90,9 +90,7 @@ def _live_user_session_ids(client: Any, user_id: int) -> list:
         stale = [sid for sid in inspected if sid not in live_ids]
         if stale:
             for start in range(0, len(stale), _USER_SESSION_INDEX_SREM_CHUNK):
-                client.srem(
-                    key, *stale[start : start + _USER_SESSION_INDEX_SREM_CHUNK]
-                )
+                client.srem(key, *stale[start : start + _USER_SESSION_INDEX_SREM_CHUNK])
         # Members past the inspection cap were NOT validated this pass. Keep
         # them as presumed-live so callers (bulk invalidation / index capping)
         # never drop a session we did not check.
@@ -121,7 +119,6 @@ def _bound_user_session_index(client: Any, user_id: int, reserve: int = 1) -> No
             logger.debug(f"Could not cap session index for user {user_id}: {e}")
 
 
-
 # Broker deletes are chunked so one bulk invalidation cannot build an
 # oversized DEL command, mirroring operations._INVALIDATE_DELETE_BATCH and
 # rate_limit._COUNTER_DELETE_BATCH.
@@ -145,6 +142,7 @@ def _shared_user_session_teardown(client: Any, keys: list) -> bool:
         logger.warning(f"Shared user-session teardown failed: {e}")
         return False
     return True
+
 
 def cache_session(
     session_id: str, user_id: int, data: Dict[str, Any], ttl: Optional[int] = None
@@ -193,9 +191,7 @@ def cache_session(
                     int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR,
                 )
             except ValkeyOperationError as e:
-                logger.debug(
-                    f"Could not set session index TTL for user {user_id}: {e}"
-                )
+                logger.debug(f"Could not set session index TTL for user {user_id}: {e}")
         logger.debug(f"Session cached: {session_id} for user {user_id}")
         return stored
     except ValkeyOperationError as e:
@@ -213,17 +209,30 @@ def get_cached_session(session_id: str) -> Optional[Dict[str, Any]]:
 
 
 def invalidate_session(session_id: str, user_id: Optional[int] = None) -> bool:
-    """Invalidate a session."""
+    """Invalidate a session, fail-closed on the authoritative shared teardown.
+
+    ``cache_delete`` is fail closed: it returns ``False`` and keeps local L1
+    when the shared ``session:<sid>`` DELETE fails. That return used to be
+    ignored, so a broker error left the payload live in Valkey while this
+    worker still SREM'd the ``user_sessions`` index member and reported the
+    session invalidated -- a sibling reading the still-live payload (or the
+    stale index) resurrected a session the caller had already revoked. Run the
+    shared teardown FIRST, drop the registry member only once the payload is
+    gone, and report failure on any broker error so the invalidation can be
+    retried (no local ownership is dropped on failure).
+    """
+    if not cache_delete(f"session:{session_id}"):
+        return False
+
     try:
-        cache_delete(f"session:{session_id}")
         client = get_client()
         if user_id and client and is_available():
             client.srem(f"user_sessions:{user_id}", session_id)
-        logger.debug(f"Session invalidated: {session_id}")
-        return True
     except ValkeyOperationError as e:
-        logger.warning(f"Failed to invalidate session {session_id}: {e}")
+        logger.warning(f"Failed to drop session index member for {session_id}: {e}")
         return False
+    logger.debug(f"Session invalidated: {session_id}")
+    return True
 
 
 def invalidate_user_sessions(user_id: int) -> int:
@@ -270,6 +279,7 @@ def invalidate_user_sessions(user_id: int) -> int:
         logger.debug(f"No cached sessions found for user {user_id}")
     return invalidated
 
+
 def _invalidate_mem_user_sessions(user_id: int) -> int:
     """Clear the user's session entries from the in-memory fallback tier.
 
@@ -287,6 +297,7 @@ def _invalidate_mem_user_sessions(user_id: int) -> int:
         if mem_cache_delete(key):
             count += 1
     return count
+
 
 def invalidate_user_servers(user_id: int) -> int:
     """Invalidate every per-user server-list cache entry for ``user_id``.
