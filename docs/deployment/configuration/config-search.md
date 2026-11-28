@@ -42,7 +42,7 @@ Keep search enabled in most deployments. Disable it only on very small servers w
 
 ### Backend
 
-`sqlite_fts5` is built in and requires no extra infrastructure. It handles most deployments up to about one million messages. The search module has a pluggable architecture for future backends such as Elasticsearch or Meilisearch.
+`sqlite_fts5` is built in and requires no extra infrastructure. It handles most deployments up to about one million messages. Two additional backends are implemented and selectable today: set `search.backend` to `elasticsearch` or `meilisearch` and configure the matching `search.elasticsearch` (`hosts`, `index_prefix`) or `search.meilisearch` (`host`, `api_key`, `index_prefix`) block. The indexer is chosen in `src/core/search/manager/base.py` from the `SearchBackend` values in `src/core/search/models.py`, with implementations in `src/core/search/indexer/`.
 
 ### Result limit
 
