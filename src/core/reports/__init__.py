@@ -207,6 +207,34 @@ def _validated_target_id(value: Any, field: str) -> int:
     return value
 
 
+def _validated_actor_id(value: Any, field: str) -> int:
+    """Return a genuine snowflake actor id, or raise ``ValueError``.
+
+    ``reporter_id`` is the audit actor recorded on a report (and on every
+    auto-generated media hash report). It lands in a ``BIGINT`` column whose
+    INTEGER affinity quietly promotes coercible values into a *different,
+    real* account id: ``True`` -> ``1``, ``"7"`` -> ``7``, ``7.9`` -> ``7``.
+    A direct caller of these public core helpers could therefore file a
+    report that is audited as if it came from an account that never filed it.
+    Reject bools, floats, junk, negatives and out-of-range values; normalise
+    canonical decimal strings (the HTTP layer's ``SnowflakeID`` is a ``str``
+    subclass) to a genuine in-range ``int`` before any storage side effect.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if type(value) is int:
+        actor = value
+    elif isinstance(value, str):
+        if not value or not all("0" <= ch <= "9" for ch in value):
+            raise ValueError(f"invalid {field}")
+        actor = int(value)
+    else:
+        raise ValueError(f"invalid {field}")
+    if not 1 <= actor <= MAX_SNOWFLAKE_ID:
+        raise ValueError(f"invalid {field}")
+    return actor
+
+
 def _validated_evidence_ids(evidence_message_ids):
     """Normalise evidence message ids, rejecting injected/oversized values.
 
@@ -307,6 +335,10 @@ def report_message(
     """
     # Validate the closed category enum before any storage side effect.
     category = _validated_category(category)
+    # The reporter is the audit actor of the report. Without this guard a
+    # coercible value would be promoted by SQLite into a different real
+    # account id, misattributing the report (and its media hash reports).
+    reporter_id = _validated_actor_id(reporter_id, "reporter_id")
     # Target ids land in ``BIGINT`` columns whose INTEGER affinity quietly
     # promotes coercible values to other real ids (True -> 1, "7" -> 7,
     # 5.9 -> 5). Validate both targets so a direct caller cannot attribute a
@@ -606,6 +638,7 @@ def report_user(
     # storage side effect. Arbitrary evidence strings would corrupt the
     # comma-separated column and crash the reader's ``int()`` conversion.
     category = _validated_category(category)
+    reporter_id = _validated_actor_id(reporter_id, "reporter_id")
     validated_evidence = _validated_evidence_ids(evidence_message_ids)
     reported_user_id = _validated_target_id(reported_user_id, "reported_user_id")
     db = _get_db()
