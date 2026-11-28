@@ -16,6 +16,22 @@ from src.core.embeds.models import Embed, EmbedType
 from .protocol import EmbedManagerProtocol
 
 
+def _log_safe_preview_url(url: object) -> str:
+    """Return a caller-supplied preview URL safe to interpolate in a log.
+
+    ``parse_url_metadata`` accepts an arbitrary caller-supplied URL. Its
+    scrape/sanitization failure handlers used to write that URL verbatim
+    into WARNING records. A full URL can carry HTTP userinfo
+    (``user:password@host``) plus token-bearing query parameters, so
+    persisting it writes live secrets to the log sink (CWE-532). The shared
+    webhook redactor strips userinfo/query/fragment while keeping scheme,
+    host and path so operators still see which URL failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url if isinstance(url, str) else str(url or ""))
+
+
 class EmbedURLPreviewMixin(EmbedManagerProtocol):
     """
     Mixin providing URL preview generation via OpenGraph/Twitter Card scraping.
@@ -251,7 +267,10 @@ class EmbedURLPreviewMixin(EmbedManagerProtocol):
             metadata = self._scrape_url_metadata(rate_limit_user, validated_url)
         except Exception as e:
             parsed = urlparse(validated_url)
-            logger.warning(f"Failed to parse URL metadata for {validated_url}: {e}")
+            logger.warning(
+                f"Failed to parse URL metadata for "
+                f"{_log_safe_preview_url(validated_url)}: {e}"
+            )
             return {
                 "valid": False,
                 "url": validated_url,
@@ -281,7 +300,7 @@ class EmbedURLPreviewMixin(EmbedManagerProtocol):
             except Exception as e:
                 logger.warning(
                     f"Dropped unsanitizable preview field {key} for "
-                    f"{validated_url}: {e}"
+                    f"{_log_safe_preview_url(validated_url)}: {e}"
                 )
                 sanitized[key] = None
 
@@ -290,7 +309,10 @@ class EmbedURLPreviewMixin(EmbedManagerProtocol):
             try:
                 sanitized["image"] = validate_url(str(image_url), "image.url")
             except InvalidUrlError as e:
-                logger.warning(f"Dropped unsafe preview image for {validated_url}: {e}")
+                logger.warning(
+                    f"Dropped unsafe preview image for "
+                    f"{_log_safe_preview_url(validated_url)}: {e}"
+                )
                 sanitized["image"] = None
         else:
             sanitized["image"] = None
