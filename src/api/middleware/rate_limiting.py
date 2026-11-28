@@ -13,6 +13,7 @@ from src.core.ratelimit.middleware import extract_route_info
 from src.utils.net import get_client_ip
 
 from .request_context import cached_client_ip, cached_is_self_test
+from .policy_cache import get_rate_limit_bypass_secret
 
 import utils.logger as logger
 
@@ -107,8 +108,10 @@ def get_user_info_from_request(request: Request) -> Dict[str, Any]:
                 user_info["user_id"] = admin_id
 
     # Secure bypass check — requires non-empty bypass_secret.
-    rl_config = config.get("rate_limiting", {})
-    bypass_secret = rl_config.get("bypass_secret")
+    # Static config: served from the version-keyed policy snapshot so the
+    # secret is materialised once per config version instead of on every
+    # request. Reload/test paths call clear_static_policy_cache() to re-read.
+    bypass_secret = get_rate_limit_bypass_secret()
     if bypass_secret:
         bypass_header = request.headers.get("X-RateLimit-Bypass")
         # SECURITY: compare UTF-8 encodings — hmac.compare_digest raises

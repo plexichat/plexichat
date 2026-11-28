@@ -166,14 +166,54 @@ def warm_static_policy_cache() -> None:
             pass
 
 
+def _build_bypass_secret() -> str:
+    """Read and normalise the rate-limit bypass secret from config.
+
+    The secret is static until configuration changes, so materialising it on
+    every request is wasted work on the rate-limit hot path. This loader runs
+    only on a snapshot miss; the shared version token (loader identity plus
+    config-file metadata) makes an on-disk edit, a new ``config.setup()`` or a
+    ``config.set`` -- which rewrites the file -- observable on the next check.
+
+    An absent/empty secret is represented as ``""`` rather than ``None``: the
+    snapshot treats ``None`` as "nothing cached yet", so caching ``None`` would
+    rebuild on every access. Both values are falsy at the ``if bypass_secret:``
+    gate, so the bypass behaviour is unchanged.
+    """
+    try:
+        import utils.config as config
+
+        rl_config = config.get("rate_limiting", {}) or {}
+    except Exception:
+        return ""
+    if not isinstance(rl_config, dict):
+        return ""
+    secret = rl_config.get("bypass_secret")
+    return str(secret) if secret else ""
+
+
+_bypass_secret_snapshot = VersionedConfigSnapshot(
+    cast(Callable[[], str], _build_bypass_secret),
+    version_fn=_config_version,
+    max_age=_POLICY_MAX_AGE_SECONDS,
+)
+
+
+def get_rate_limit_bypass_secret() -> str:
+    """Return the bypass secret, re-reading config only when its version moves."""
+    return cast(str, _bypass_secret_snapshot.snapshot())
+
+
 def clear_static_policy_cache() -> None:
-    """Drop the cached policy so the next access re-derives it."""
+    """Drop cached policy values so the next access re-derives them."""
     _policy_snapshot.invalidate()
+    _bypass_secret_snapshot.invalidate()
 
 
 __all__ = [
     "StaticPolicy",
     "clear_static_policy_cache",
+    "get_rate_limit_bypass_secret",
     "get_static_policy",
     "warm_static_policy_cache",
 ]
