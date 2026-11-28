@@ -234,16 +234,21 @@ class DeviceMixin(AuthManagerProtocol):
             return False
         # Sessions on this fingerprint are about to be revoked; record them so
         # only their sockets are closed, not sessions on other devices.
+        # SECURITY: bind both session writes to the device owner as well as
+        # the device/fingerprint. Without the ``s.user_id = ?`` predicate a
+        # mis-bound session row owned by another account that still references
+        # this device would be revoked (and its socket closed) by a caller who
+        # is only untrusting their own device -- a cross-account session write.
         owned = self._db.fetch_all(
             "SELECT s.id AS id FROM auth_sessions s JOIN auth_devices d "
             "ON s.device_id = d.id WHERE d.user_id = ? AND d.fingerprint = ? "
-            "AND s.revoked = 0",
-            (user_id, fingerprint),
+            "AND s.user_id = ? AND s.revoked = 0",
+            (user_id, fingerprint, user_id),
         )
         self._db.execute(
-            "UPDATE auth_sessions SET revoked = 1 WHERE device_id IN "
+            "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND device_id IN "
             "(SELECT id FROM auth_devices WHERE user_id = ? AND fingerprint = ?)",
-            (user_id, fingerprint),
+            (user_id, user_id, fingerprint),
         )
         invalidate_pattern("token_verify:*")
         self._log_audit(AuditEventType.DEVICE_UNTRUSTED, user_id, True)
