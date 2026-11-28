@@ -35,6 +35,16 @@ from typing import Any, Callable
 _LOCK = threading.Lock()
 _TOKEN_LOCK = threading.Lock()
 
+# Monotonic invalidation barrier. A loader that starts before a privilege
+# mutation can finish after it; without this generation its pre-revocation
+# result would be written back with a fresh TTL and keep granting the revoked
+# position. Bumped under ``_LOCK`` on every invalidation.
+_GENERATION = 0
+
+# A loader that keeps losing the race against invalidations is returned
+# uncached after a few attempts rather than retried forever.
+_MAX_LOAD_ATTEMPTS = 3
+
 # A stable, collision-free identity per database object.  Weak keys mean a
 # collected/replaced db cannot keep its token (or cached rows) alive.
 _DB_TOKENS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
@@ -81,31 +91,48 @@ def get_cached_max_position(
 
     ``loader`` performs the actual (fail-closed) database read.  The TTL and
     size bound keep the store finite; invalidations are handled separately by
-    :func:`invalidate_position_cache`.
+    :func:`invalidate_position_cache`. A load that spans an invalidation is
+    retried against the new state, so a late write cannot resurrect a revoked
+    position with a fresh TTL.
     """
     key = _make_key(db, admin_id)
-    now = time.monotonic()
-    with _LOCK:
-        entry = _ENTRIES.get(key)
-        if entry is not None and entry[0] > now:
-            return entry[1]
+    value = 0
+    for _ in range(_MAX_LOAD_ATTEMPTS):
+        now = time.monotonic()
+        with _LOCK:
+            entry = _ENTRIES.get(key)
+            if entry is not None and entry[0] > now:
+                return entry[1]
+            # Capture the barrier with the miss, before the (slow) load.
+            gen = _GENERATION
 
-    value = loader()
+        value = loader()
 
-    with _LOCK:
-        if len(_ENTRIES) >= _MAX_ENTRIES:
-            for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
-                _ENTRIES.pop(stale, None)
-            while len(_ENTRIES) >= _MAX_ENTRIES:
-                oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
-                _ENTRIES.pop(oldest, None)
-        _ENTRIES[key] = (now + ttl, value)
+        with _LOCK:
+            if gen != _GENERATION:
+                # A privilege mutation committed while the row was being read.
+                # This value reflects the revoked state; retry the lookup under
+                # the new generation instead of caching it with a fresh TTL.
+                continue
+            if len(_ENTRIES) >= _MAX_ENTRIES:
+                for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
+                    _ENTRIES.pop(stale, None)
+                while len(_ENTRIES) >= _MAX_ENTRIES:
+                    oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
+                    _ENTRIES.pop(oldest, None)
+            _ENTRIES[key] = (now + ttl, value)
+            return value
+    # Repeated invalidations: return the last fail-closed value, but never let
+    # a verdict resolved across a revocation become a warm cache entry.
     return value
 
 
 def invalidate_position_cache() -> None:
     """Drop every cached position (called after a privilege mutation)."""
+    global _GENERATION
     with _LOCK:
+        # Any load captured before this barrier must discard its result.
+        _GENERATION += 1
         _ENTRIES.clear()
 
 
