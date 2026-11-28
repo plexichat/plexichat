@@ -35,6 +35,14 @@ from .decorators import (
 # can monopolise the Valkey event loop.
 _INVALIDATE_DELETE_BATCH = 500
 
+# MGET is the read twin of the invalidation DEL above: callers hand this
+# helper id-derived key lists (bulk presence, blocked-id hydration,
+# recent-message enrichment) with no size limit of their own. Slice the
+# read at the same 500-key budget so one large request cannot build an
+# oversized command on the shared broker. Normal pages still pay one
+# round trip; only large fan-outs are split.
+_MGET_BATCH = 500
+
 
 def cache_get(key: str) -> Optional[Any]:
     """Get a value from cache, falling back to in-memory cache."""
@@ -110,7 +118,7 @@ def invalidate_cached(key: str) -> bool:
 
 
 def cache_get_many(keys):
-    """Bulk-fetch many cache keys in a single round-trip when possible.
+    """Bulk-fetch many cache keys in bounded round-trips when possible.
 
     ``N+1 FIX``: callers that previously did ``for k in keys: cache_get(k)``
     can use this to issue a single Valkey MGET (cheap), or fall back to
@@ -123,20 +131,27 @@ def cache_get_many(keys):
     """
     if not keys:
         return {}
+    # A caller may pass a generator; normalise once so the MGET batches
+    # and the fallback loop both see the complete key list.
+    keys = list(keys)
     out = {}
     client = get_client()
     if client and is_available() and hasattr(client, "mget_json"):
         try:
-            bulk = (
-                client.mget_json(list(keys)) or {}
-            )  # mget_json is duck-typed on the underlying client
-            for k in keys:
-                v = bulk.get(k)
-                if v is not None:
-                    out[k] = reconstruct_object(v)
+            for start in range(0, len(keys), _MGET_BATCH):
+                chunk = keys[start : start + _MGET_BATCH]
+                # mget_json is duck-typed on the underlying client.
+                bulk = client.mget_json(chunk) or {}
+                for k in chunk:
+                    v = bulk.get(k)
+                    if v is not None:
+                        out[k] = reconstruct_object(v)
             return out
         except ValkeyOperationError as exc:
             logger.warning(f"Cache GET_MANY failed (falling back): {exc}")
+            # A failed batch must not leave a partial result looking
+            # complete: rebuild every key on the fallback path.
+            out = {}
     # Fallback path: loop through cache_get (uses mem tier or
     # individual Valkey GETs).  Acceptable because callers using
     # this helper have already collapsed an N+1 pattern in their
