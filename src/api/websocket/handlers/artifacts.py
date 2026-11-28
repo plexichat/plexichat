@@ -138,7 +138,18 @@ class ArtifactHandler:
             except Exception:
                 return False
 
-        return connection.user_id == artifact.author_id
+        # ``get_artifact`` copies ``author_id`` verbatim from the
+        # authoritative ``artifacts.author_id`` column. Only a genuine int
+        # id may attest personal-artifact ownership: a coercible value
+        # (7.0, True, "7") would compare equal to a different caller's
+        # genuine integer id and grant that stranger view/edit/relay
+        # authority over somebody else's artifact on the gateway
+        # (opcodes 60/62 and every subscription re-authorization pass).
+        # ``type()`` (not ``isinstance``) also rejects bool.
+        author_id = getattr(artifact, "author_id", None)
+        if type(author_id) is not int or type(connection.user_id) is not int:
+            return False
+        return author_id == connection.user_id
 
     def reauthorize_subscriptions(self, connection: Connection) -> list:
         """Re-check *every* live subscription of this connection right now.
