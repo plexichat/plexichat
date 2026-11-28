@@ -4,6 +4,19 @@ from typing import Optional, List, Dict, Any
 from .protocol import ApplicationManagerProtocol
 
 
+# A page of admin bot applications carried two correlated COUNT subqueries --
+# one execution per application row. Resolve those counters with a bounded
+# bulk aggregate over exactly the page's ids instead. At most this many ids
+# are bound per ``IN`` statement so no backend parameter ceiling is tripped.
+_BULK_PAGE_ID_CHUNK_SIZE = 500
+
+
+def _iter_page_id_chunks(ids: List[int]):
+    """Yield ``ids`` in bounded slices for ``IN (?, ...)`` binding."""
+    for start in range(0, len(ids), _BULK_PAGE_ID_CHUNK_SIZE):
+        yield ids[start : start + _BULK_PAGE_ID_CHUNK_SIZE]
+
+
 # Every admin listing helper in this module clamps its page bound to this
 # ceiling. ``limit`` used to reach SQL ``LIMIT ?`` with only an upper bound,
 # and SQLite reads ``LIMIT -1`` as *unlimited* -- so
@@ -340,17 +353,67 @@ class AdminMixin(ApplicationManagerProtocol):
         limit = max(0, min(limit, MAX_ADMIN_PAGE_SIZE))
         offset = max(0, offset)
 
+        # The page itself stays one ordered, bounded read: row order and every
+        # viewer-facing field are unchanged. Only the two usage counters move
+        # out of correlated per-row COUNT subqueries into bounded grouped reads
+        # over exactly the ids present on this page.
         rows = self._db.fetch_all(
-            """SELECT a.id, a.name, a.owner_id, a.bot_id, a.icon_url, a.created_at,
-                      (SELECT COUNT(*) FROM app_approved_bots ab
-                       WHERE ab.application_id = a.id AND ab.status = 'approved') AS approved_count,
-                      (SELECT COUNT(*) FROM app_bot_requests br
-                       WHERE br.application_id = a.id AND br.status = 'pending') AS pending_count
+            """SELECT a.id, a.name, a.owner_id, a.bot_id, a.icon_url, a.created_at
                FROM app_applications a
                ORDER BY a.created_at DESC
                LIMIT ? OFFSET ?""",
             (limit, offset),
         )
+        if not rows:
+            return []
+
+        page_ids = [int(row["id"]) for row in rows]
+        approved_by_id: Dict[int, int] = {}
+        pending_by_id: Dict[int, int] = {}
+
+        def _grouped(table: str, status: str) -> Dict[int, int]:
+            counts: Dict[int, int] = {}
+            for chunk in _iter_page_id_chunks(page_ids):
+                placeholders = ", ".join("?" for _ in chunk)
+                params = tuple(chunk)
+                try:
+                    grouped = self._db.fetch_all(
+                        f"""SELECT application_id, COUNT(*) AS usage_count
+                            FROM {table}
+                            WHERE status = ?
+                              AND application_id IN ({placeholders})
+                            GROUP BY application_id""",
+                        (status,) + params,
+                    )
+                    for aggregate in grouped or []:
+                        if isinstance(aggregate, dict):
+                            aid = aggregate.get("application_id")
+                            value = aggregate.get("usage_count")
+                        else:
+                            aid = aggregate[0] if len(aggregate) > 0 else None
+                            value = aggregate[1] if len(aggregate) > 1 else None
+                        if aid is not None:
+                            counts[int(aid)] = int(value or 0)
+                except Exception:  # pragma: no cover - best-effort enrichment
+                    # An unavailable aggregate must never change what the admin
+                    # sees: fall back to the original per-id point read.
+                    for aid in chunk:
+                        try:
+                            point = self._db.fetch_one(
+                                f"SELECT COUNT(*) AS count FROM {table} "
+                                "WHERE application_id = ? AND status = ?",
+                                (aid, status),
+                            )
+                            counts[aid] = int(point["count"]) if point else 0
+                        except Exception:
+                            counts[aid] = 0
+            return counts
+
+        approved_by_id = _grouped("app_approved_bots", "approved")
+        pending_by_id = _grouped("app_bot_requests", "pending")
+
+        # Rebuild in the page's original order; counts are keyed by id so a
+        # grouped row can never reorder or duplicate an application.
         return [
             {
                 "id": row["id"],
@@ -358,8 +421,8 @@ class AdminMixin(ApplicationManagerProtocol):
                 "owner_id": row["owner_id"],
                 "bot_id": (str(row["bot_id"]) if row["bot_id"] is not None else None),
                 "icon_url": row["icon_url"],
-                "approved_servers": row["approved_count"] or 0,
-                "pending_requests": row["pending_count"] or 0,
+                "approved_servers": approved_by_id.get(int(row["id"]), 0),
+                "pending_requests": pending_by_id.get(int(row["id"]), 0),
                 "created_at": row["created_at"],
             }
             for row in rows
