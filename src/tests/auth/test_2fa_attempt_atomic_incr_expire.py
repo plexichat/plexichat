@@ -14,6 +14,12 @@ Only the *first* increment installs the TTL, so every later attempt sees
 permanently. The shared cache rate limiter already fuses INCR and first-hit
 EXPIRE into one Lua script for exactly this reason.
 
+The counter must live in the ``counter:`` namespace, never the
+``ratelimit:`` glob that the token-bucket store prunes in bulk. These
+tests therefore check both boundaries: the first increment installs its
+TTL atomically on the authoritative key, and no 2FA budget leaks into
+the token-bucket namespace.
+
 Run with: pytest -n 0 src/tests/auth/test_2fa_attempt_atomic_incr_expire.py
 """
 
@@ -31,6 +37,12 @@ from src.core.database.valkey_client import ValkeyOperationError
 pytestmark = pytest.mark.unit
 
 KEY = "counter:auth_2fa_attempts:999"
+# The 2FA guessing budget is authoritative under ``counter:`` -- the
+# token-bucket store bulk-prunes the whole ``ratelimit:*`` glob, so a security
+# budget under that glob could be wiped by unrelated bucket traffic. Keep the
+# branch's ``ratelimit:`` spelling too, as the forbidden namespace that these
+# regression tests must prove is left untouched.
+RATELIMIT_KEY = "ratelimit:auth_2fa_attempts:999"
 
 
 class FakeValkey:
@@ -119,6 +131,9 @@ def test_first_attempt_sets_ttl_when_expire_roundtrip_is_lost(monkeypatch):
     # Post-fix: the single atomic script installs the TTL before returning.
     _check(client)
     assert client.ttl(KEY) == 60
+    # The 2FA budget must not live in the token-bucket namespace.
+    assert RATELIMIT_KEY not in client.data
+    assert client.ttl(RATELIMIT_KEY) is None
 
 
 def test_concurrent_attempts_never_see_a_counter_without_ttl(valkey):
@@ -149,6 +164,8 @@ def test_concurrent_attempts_never_see_a_counter_without_ttl(valkey):
     # No caller ever observed a counter whose first increment lacked a TTL.
     assert valkey.no_ttl_observations == []
     assert valkey.ttl(KEY) == 60
+    # No budget key is created under the token-bucket namespace.
+    assert RATELIMIT_KEY not in valkey.data
     # One atomic server-side command, never a bare INCR/EXPIRE pair.
     assert "incr" not in valkey.calls
     assert "expire" not in valkey.calls
