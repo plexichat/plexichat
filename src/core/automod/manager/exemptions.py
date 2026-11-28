@@ -58,10 +58,40 @@ class ExemptionMixin(AutoModProtocol):
         channel_id: SnowflakeID,
         user_role_ids: Optional[List[SnowflakeID]] = None,
     ) -> bool:
-        server_row = self._db.fetch_one(
-            "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
-            (server_id,),
+        # PERF: the server owner id is a server-level fact that changes only on
+        # an explicit ownership transfer. This gate sits on the per-message
+        # automod hot path, where re-reading it for every message paid an
+        # identical round trip. Resolve it through the bounded, db-scoped,
+        # epoch-keyed L0 already used by the voice hierarchy gates: an
+        # ownership transfer bumps the epoch, and the authoritative fallback
+        # below still enforces the soft-delete filter, so a retired owner id
+        # can never grant an exemption after a change.
+        from src.core.servers.manager.server_owner_cache import (
+            _MISS as _OWNER_MISS,
+            get_cached_server_owner,
+            prime_server_owner,
         )
+
+        owner_id = get_cached_server_owner(self._db, server_id)
+        if owner_id is _OWNER_MISS:
+            server_row = self._db.fetch_one(
+                "SELECT owner_id FROM srv_servers WHERE id = ? AND deleted = 0",
+                (server_id,),
+            )
+            if server_row:
+                raw_owner_id = server_row["owner_id"]
+                # SECURITY: only a genuine integer id from the authoritative
+                # owner row vouches for ownership, so only that value is ever
+                # cached. Coercing a malformed-but-coercible value ("05"->5,
+                # 5.9->5, True->1) with int() would launder it into a grant.
+                if type(raw_owner_id) is int:
+                    owner_id = raw_owner_id
+                    prime_server_owner(self._db, server_id, owner_id)
+                else:
+                    owner_id = None
+            else:
+                owner_id = None
+
         # SECURITY: a projected srv_servers.owner_id vouches for the caller's
         # ownership (and therefore an exemption from every automod rule) only
         # while it is a genuine integer id. Coercing a malformed-but-coercible
@@ -69,10 +99,8 @@ class ExemptionMixin(AutoModProtocol):
         # the server owner and silently exempt them from automod. Fail closed:
         # only an exact integer id from the authoritative owner row may satisfy
         # the check (type() also rejects bool).
-        if server_row:
-            owner_id = server_row["owner_id"]
-            if type(owner_id) is int and owner_id == int(user_id):
-                return True
+        if type(owner_id) is int and owner_id == int(user_id):
+            return True
 
         channel_exempt = self._db.fetch_one(
             """SELECT id FROM automod_exemptions 
