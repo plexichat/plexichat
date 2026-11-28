@@ -64,22 +64,35 @@ class ResponseStreamWrapper(io.RawIOBase):
                 chunks.append(chunk)
             return b"".join(chunks)
 
-        while len(self._buffer) < size:
-            try:
-                chunk = next(self._iterator)
-                if not chunk:
+        # Accumulate chunks locally and join once.  Repeated
+        # ``self._buffer += chunk`` is quadratic in CPython: the attribute
+        # target keeps a live reference, so every append reallocates and
+        # copies the whole buffer.  ``finally`` keeps the pre-error buffer
+        # state identical to the old incremental concatenation.
+        chunks = []
+        buffered_len = len(self._buffer)
+        try:
+            while buffered_len < size:
+                try:
+                    chunk = next(self._iterator)
+                    if not chunk:
+                        break
+
+                    self._bytes_read += len(chunk)
+                    if self._bytes_read > self._max_size:
+                        raise ValueError(
+                            f"Content exceeds maximum size of {self._max_size} bytes"
+                        )
+
+                    self._hash.update(chunk)
+                    chunks.append(chunk)
+                    buffered_len += len(chunk)
+                except StopIteration:
                     break
-
-                self._bytes_read += len(chunk)
-                if self._bytes_read > self._max_size:
-                    raise ValueError(
-                        f"Content exceeds maximum size of {self._max_size} bytes"
-                    )
-
-                self._hash.update(chunk)
-                self._buffer += chunk
-            except StopIteration:
-                break
+        finally:
+            if chunks:
+                chunks.insert(0, self._buffer)
+                self._buffer = b"".join(chunks)
 
         res = self._buffer[:size]
         self._buffer = self._buffer[size:]
