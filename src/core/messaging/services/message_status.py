@@ -616,24 +616,59 @@ class MessageStatusService(BaseService):
         msg_rows = self._message_repo.get_batch_by_ids(message_ids)
         msg_conv_map = {row["id"]: row["conversation_id"] for row in msg_rows}
 
-        # Cache for channel settings
-        channel_settings_cache = {}  # {conv_id: bool}
-        servers_mod = self._get_servers_module()
+        # BEFORE: every distinct conversation in the page paid a
+        # ``servers.get_channel(conv_id, user_id)`` call -- a membership and
+        # ``channels.view`` probe -- purely to read ``read_receipts_enabled``.
+        # AFTER: one bounded IN query resolves every flag. Conversations with
+        # no server-channel row (DMs, channels the viewer cannot see) default
+        # to True exactly like the old ``getattr(None, ...)`` fallback, and the
+        # result below is still assembled in the caller's message order.
+        conv_ids: List[int] = []
+        seen_convs = set()
+        for mid in message_ids:
+            conv_id = msg_conv_map.get(mid)
+            try:
+                conv = int(conv_id)
+            except (TypeError, ValueError):
+                continue
+            if conv in seen_convs:
+                continue
+            seen_convs.add(conv)
+            conv_ids.append(conv)
+
+        receipts_by_conv: Dict[int, bool] = {}
+        bulk_ok = False
+        bulk_flags = getattr(self._repo, "get_read_receipts_enabled", None)
+        if conv_ids and callable(bulk_flags):
+            try:
+                receipts_by_conv = bulk_flags(conv_ids) or {}
+                bulk_ok = True
+            except Exception as e:
+                logger.debug(f"batch read-receipt settings lookup failed: {e}")
+        if not bulk_ok and conv_ids:
+            # Legacy/stub repository (or a failed bulk read): keep the original
+            # viewer-scoped per-channel probe, deduplicated, with the same
+            # fail-open-to-True default. No verdict is widened on this path.
+            servers_mod = self._get_servers_module()
+            if servers_mod:
+                for conv in conv_ids:
+                    try:
+                        channel = servers_mod.get_channel(conv, user_id)
+                        receipts_by_conv[conv] = getattr(
+                            channel, "read_receipts_enabled", True
+                        )
+                    except Exception:
+                        receipts_by_conv[conv] = True
 
         result: Dict[SnowflakeID, Dict[str, Any]] = {}
         for mid in message_ids:
             conv_id = msg_conv_map.get(mid)
             receipts_enabled = True
-            if conv_id and servers_mod:
-                if conv_id not in channel_settings_cache:
-                    try:
-                        channel = servers_mod.get_channel(conv_id, user_id)
-                        channel_settings_cache[conv_id] = getattr(
-                            channel, "read_receipts_enabled", True
-                        )
-                    except Exception:
-                        channel_settings_cache[conv_id] = True
-                receipts_enabled = channel_settings_cache[conv_id]
+            if conv_id is not None:
+                try:
+                    receipts_enabled = receipts_by_conv.get(int(conv_id), True)
+                except (TypeError, ValueError):
+                    receipts_enabled = True
 
             stats = counts_map.get(mid, {"delivery_count": 0, "read_count": 0})
 
