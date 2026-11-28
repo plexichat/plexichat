@@ -1,211 +1,226 @@
-# Database reference
+# Database and encryption reference
 
-Plexichat keeps relational state in SQLite, with PostgreSQL supported through
-the database dialect layer. Each feature module declares its tables in a
-`SCHEMA_SQLITE` string, and its `create_tables()` helper executes those
-statements (converting types for PostgreSQL with `db.convert_schema()` where
-needed). The `CREATE TABLE` statements in the schema modules are the source of
-truth for column names and types; this page is a reader's guide to the
-sensitive, encrypted columns and to the primitives that protect them.
+Plexichat stores most records as ordinary columns in SQLite (or Postgres in
+supported deployments). A defined set of columns holds sensitive values as
+ciphertext instead. This page describes the on-disk formats, the keyring and
+blind-index primitives, and where encrypted columns live. It reflects what the
+committed code does today; the authoritative DDL is the per-module schema
+files listed under [Schema source of truth](#schema-source-of-truth).
 
-> Older revisions of this page described a set of "migration 040/041 mirrors".
-> That text was stale. The migration set present in this tree is `000` through
-> `015`, and every encrypted column listed below is defined directly in its
-> module's canonical `SCHEMA_SQLITE`, not added by a numbered migration.
+For keyring files, KEK resolution and rotation, see [Keyrings and KEK
+management](keyrings.md). For database connection configuration, see
+[Database configuration](deployment/configuration/config-database.md) and the
+[Default configuration reference](default-config.md).
 
-## At-rest encryption model
+## Encryption primitives
 
-### Primitive and value envelope
+General-purpose field encryption goes through `EncryptionManager` in
+`src/utils/encryption/`. Its AES-256-GCM implementation is `CryptoMixin` in
+`src/utils/encryption/core/crypto.py`, which uses
+`cryptography.hazmat.primitives.ciphers.aead.AESGCM`.
 
-Sensitive values are encrypted with **AES-256-GCM**. The low-level primitive is
-`CryptoMixin.encrypt_data()` / `CryptoMixin.decrypt_data()` in
-`src/utils/encryption/core/crypto.py`; it is composed with the password,
-blind-index and key-rotation mixins into `EncryptionManager` in
-`src/utils/encryption/core/manager.py`. Message bodies use
-`MessageEncryptor` (`src/utils/encryption/core/message_encryptor.py`) with the
-same envelope shape but a dedicated message keyring.
+### Generic envelope
 
-Both producers emit the canonical envelope:
+`encrypt_data(value, key=None, context=None)` produces:
 
-```
-ENC:<version>:<base64( nonce || ciphertext || tag )>
+```text
+ENC:<version>:<base64(nonce || ciphertext || tag)>
 ```
 
-The nonce is 12 bytes; `<version>` is the integer key version used to encrypt
-the value. `decrypt_data()` rejects values that do not start with `ENC:`,
-parses the version, resolves that version's key from the keyring, and fails
-closed with an integrity error if the GCM tag check fails. An optional
-`context` string is passed as AES-GCM *additional authenticated data* (AAD),
-so a value can only be decrypted with the same context used at write time.
+* `nonce` is 12 random bytes (`os.urandom(12)`).
+* `ciphertext || tag` is the AES-GCM output over the UTF-8 plaintext; the
+  16-byte authentication tag is appended by `AESGCM.encrypt`.
+* `version` is the keyring key version used to encrypt. When a caller passes
+  an explicit 32-byte key, the version is `0`.
+* `context`, when supplied, is encoded as UTF-8 and passed to AES-GCM as
+  Associated Authenticated Data (AAD). Decryption must supply the same
+  context.
 
-Legacy and specialised envelopes still occur and readers tolerate them:
+`decrypt_data` (same module) reverses this. It rejects empty strings, values
+without the `ENC:` prefix, malformed version/base64 fields, and blobs shorter
+than 28 bytes (12-byte nonce plus 16-byte tag). It selects the key by version
+from the keyring; if the tag check fails it reloads the keyring once and
+retries (to recover from a stale in-memory copy held by another worker), and
+otherwise raises `ValueError("Integrity check failed: ...")`. Authentication
+failures never silently return plaintext.
 
-* some columns (for example stored push credentials and TOTP secrets) still
-  hold `ENC:v1:` values written by older releases;
-* channel messages protected by the optional ratchet use
-  `ENC:3:<interval_id>:<base64(nonce || ciphertext)>`; the message reader
-  resolves the interval before decrypting;
-* the message reader treats any value that does not start with `ENC:` as
-  plaintext (legacy rows written before the encryption rollout).
+### Message envelopes
 
-### Keys and keyrings
+Message content has its own formats, handled by
+`src/utils/encryption/core/message_encryptor.py` and
+`src/utils/encryption/channel_ratchet/`:
 
-Data keys are versioned and stored in JSON keyrings under `~/.plexichat/data/`.
-Each keyring's contents are encrypted at rest with a Key Encryption Key (KEK)
-that is resolved at runtime and never written into the file. The default
-mapping is:
+* `ENC:<version>:...` envelopes use the message keyring, with the message id
+  bound into encryption (`decrypt_message(content, message_id)`).
+* `ENC:3:<interval_id>:<base64(nonce || ciphertext || tag)>` is the v3 channel
+  ratchet format (`WIRE_VERSION = 3` in `channel_ratchet/manager.py`). Its key
+  is `HKDF(start_key, salt=interval_id, info=nonce || msg_id || context)` and
+  its AAD is `b"ENC:3:" + interval_id`. Reading an `ENC:3:` envelope requires
+  the `channel_ratchet_encryption` licence; an instance without it returns
+  the sentinel `[unsupported encryption version]` rather than ciphertext.
 
-| Keyring file | KEK environment variable | Used for |
-|--------------|--------------------------|----------|
-| `system_keyring.json` | `PLEXICHAT_SYSTEM_KEY` | general data encryption, blind-index root key, password peppers |
-| `message_keyring.json` | `PLEXICHAT_MESSAGE_KEY` | message bodies at rest |
-| `file_keyring.json` | `PLEXICHAT_MEDIA_KEY` | media/attachment bytes |
+`is_message_encrypted()` in `src/utils/encryption/__init__.py` is the helper
+repositories use to decide whether a stored value is an envelope.
 
-`Keyring` (`src/utils/encryption/core/keyring.py`) supports key rotation: a new
-key becomes current while older versions are retained so existing ciphertext
-stays readable. The KEK may come from a dedicated environment variable, an HSM
-(PKCS#11), a TPM 2.0 device, or a machine-local fallback. Where a KEK cannot
-decrypt its keyring, Plexichat fails closed rather than substituting a
-different key. See [Keyrings and KEK management](keyrings.md) for key
-resolution order, rotation and recovery.
+### Keyrings and blind indexes
 
-### Blind indexes for lookups
+Three keyring files under `~/.plexichat/data/` hold versioned data keys:
+`system_keyring.json` (`PLEXICHAT_SYSTEM_KEY`), `message_keyring.json`
+(`PLEXICHAT_MESSAGE_KEY`) and `file_keyring.json` (`PLEXICHAT_MEDIA_KEY`).
+Keys are wrapped by a Key Encryption Key (KEK) resolved at runtime; see
+[keyrings.md](keyrings.md) for the resolution order and rotation behavior.
 
-Encrypted values cannot be matched with SQL equality. Columns that need
-lookups carry a companion blind-index column (`email_index`, `ip_index`,
-`ua_index`, `token_index`, `content_index`, ...). `BlindIndexMixin.blind_index()`
-in `src/utils/encryption/core/blind_index.py` builds these as keyed BLAKE2b
-hashes: a dedicated root key (derived deterministically from the KEK and
-persisted in the keyring) is mixed with a caller-supplied `scope` to derive a
-per-scope index key, and the input is lowercased and trimmed before hashing.
-The result is a hex digest; no plaintext is stored in the index column.
+Exact-lookup columns such as `auth_users.email_index` and
+`auth_sessions.ip_index` are blind indexes: keyed hashes, not plaintext and
+not reversible ciphertext. `BlindIndexMixin.blind_index(data, scope)` in
+`src/utils/encryption/core/blind_index.py` computes:
 
-For message search, `msg_messages.content_index` only supports exact equality
-on the whole value. The `msg_message_tokens` table therefore stores one keyed
-`token_index` per whitespace-delimited word of the plaintext, recorded at
-send/edit time, so server-side word search keeps working even when `content`
-holds an `ENC:` envelope.
-
-### A short example
-
-The public helpers are exported from `src.utils.encryption`:
-
-```python
-from src.utils.encryption import blind_index, decrypt_data, encrypt_data
-
-value = "a@example.test"
-stored = encrypt_data(value, context="user:email")   # -> ENC:<version>:<base64...>
-assert decrypt_data(stored, context="user:email") == value
-assert blind_index(value, scope="user:email") == blind_index("  A@EXAMPLE.TEST ", "user:email")
+```text
+blake2b(data.strip().lower(), key=blake2b(root_key, key=scope, digest_size=32), digest_size=32).hexdigest()
 ```
 
-Passing a different `context` (or omitting it) to `decrypt_data()` fails the
-integrity check; the blind index is stable across case and surrounding
-whitespace so lookups can normalise input the same way the writer did.
+The root key is derived deterministically from the KEK with
+`blake2b(kek, key=b"plexichat:blind-index-root:v1", digest_size=32)` and is
+persisted in the system keyring, so every worker computes the same index and
+it survives KEK rotation. `legacy_fast_blind_index()` (xxhash seeded from the
+KEK) remains only for verifying older access tokens that have not yet been
+regenerated.
+
+## Storage patterns
+
+Encrypted values are stored in one of two ways.
+
+**In-place envelope.** The column holds either plaintext or an `ENC:` value.
+`msg_messages.content` is the main example: a row's `content` may be plain
+text, a generic envelope, or an `ENC:3:` ratchet envelope. When it is an
+envelope, `MessageRepository.row_to_model` decrypts it and a decryption
+failure becomes the sentinel `[decryption failed]`. A legacy row instead
+stores `[encrypted]` in `content` with ciphertext in
+`msg_messages.content_encrypted`, which is decrypted from that mirror. The
+`msg_messages.content_index` column is a blind index used for search.
+
+**Encrypted mirror column.** Newer sensitive fields have a dedicated
+`*_encrypted` TEXT column beside the older plaintext column. Read behavior is
+decided per call site, not by one global rule:
+
+* Some readers fall back to the legacy plaintext column so old rows remain
+  readable. `app_interactions.data` is written with
+  `encrypt_data(json.dumps(data), context=f"interaction:{id}")`; on read,
+  `InteractionsHandler` first tries
+  `decrypt_data(..., context=f"interaction:{id}")` and then falls back to
+  `json.loads(raw_data)` for rows written before encryption.
+* High-sensitivity fields deliberately do **not** fall back. `UserNotesService`
+  (`src/core/auth/services/user_notes.py`) writes a content-free failure
+  marker when encryption fails instead of persisting the note verbatim, and
+  admin TOTP/OTP secrets are never read back from a plaintext column.
+
+Do not assume a `*_encrypted` column always has a plaintext fallback; check
+the reader for that field.
 
 ## Encrypted columns by module
 
-The table below lists every column whose schema definition uses the
-`*_encrypted` naming convention in the committed DDL, plus `msg_messages.content`
-and `app_interactions.data`, which store the envelope directly. "Index" names
-a blind-index companion column where one exists.
+The tables below list the encrypted (`*_encrypted`) columns declared in the
+authoritative schema modules, plus blind-index (`*_index`) columns used to
+look some of them up. An `*_index` column is a keyed hash, not plaintext.
 
-| Module / source | Table | Sensitive column(s) | Index / notes |
-|-----------------|-------|---------------------|---------------|
-| `src/core/auth/schema.py` | `auth_users` | `email_encrypted`, `totp_secret_encrypted`, `display_name_encrypted`, `internal_notes_encrypted`, `reason_encrypted` | `email_index` for email lookup |
-| `src/core/auth/schema.py` | `auth_sessions` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
-| `src/core/auth/schema.py` | `auth_bots` | `display_name_encrypted` | — |
-| `src/core/auth/schema.py` | `auth_devices` | `name_encrypted`, `device_type_encrypted`, `fingerprint_encrypted` | canonical schema columns |
-| `src/core/auth/schema.py` | `auth_known_ips` | `ip_encrypted` | `ip_index` |
-| `src/core/auth/schema.py` | `auth_ip_blacklist` | `ip_encrypted`, `reason_encrypted` | `ip_index` |
-| `src/core/auth/schema.py` | `auth_user_notes` | `note_encrypted` | private note about another user |
-| `src/core/auth/schema.py` | `auth_2fa_challenges` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
-| `src/core/auth/schema.py` | `auth_external_accounts` | `external_id_encrypted` | `email_index` |
-| `src/core/auth/schema.py` | `auth_api_access_tokens` | `token_encrypted`, `last_used_ip_encrypted`, `ua_encrypted` | `token_index`, `last_used_ip_index`, `ua_index` |
-| `src/core/auth/schema.py` | `auth_api_access_token_events` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
-| `src/core/auth/schema.py` | `auth_audit_log` | `details_encrypted`, `ip_encrypted` | `ip_index` |
-| `src/core/auth/schema.py` | `auth_passkeys` | `device_name_encrypted` | — |
-| `src/core/admin/schema.py` | `admin_users` | `totp_secret_encrypted` | admin TOTP secret |
-| `src/core/messaging/schema.py` | `msg_messages` | `content` (plain text or `ENC:` envelope) | `content_encrypted` is a legacy optional mirror; prefer `content`. `content_index` is the whole-value blind index |
-| `src/core/messaging/schema.py` | `msg_message_tokens` | `token_index` (keyed hash, no plaintext) | per-word search index |
-| `src/core/messaging/schema.py` | `msg_attachments` | `url_encrypted` | storage URL |
-| `src/core/messaging/schema.py` | `msg_edit_history` | `old_content_encrypted` | previous content for an edit |
-| `src/core/servers/schema.py` | `srv_servers` | `description_encrypted` | server description |
-| `src/core/servers/schema.py` | `srv_channels` | `topic_encrypted` | channel topic |
-| `src/core/servers/schema.py` | `srv_bans` | `reason_encrypted` | ban reason |
-| `src/core/servers/schema.py` | `srv_audit_log` | `changes_encrypted` | change payload |
-| `src/core/notifications/schema.py` | `notif_notifications` | `content_preview_encrypted` | push preview text |
-| `src/core/stickers/schema.py` | `sticker_packs` | `description_encrypted` | pack description |
-| `src/core/threads/schema.py` | `thread_threads` | `name_encrypted` | thread name |
-| `src/core/polls/schema.py` | `poll_polls` | `question_encrypted` | poll question |
-| `src/core/polls/schema.py` | `poll_options` | `text_encrypted` | poll option text |
-| `src/core/automod/schema.py` | `automod_rules` | `reason_encrypted` | rule reason |
-| `src/core/applications/schema.py` | `app_interactions` | `data`, `response_payload_encrypted` | `data` is encrypted with `encrypt_data()` at write time; see below |
-| `src/core/applications/schema.py` | `app_webhook_deliveries` | `request_body_encrypted`, `response_body_encrypted` | plaintext `request_body` / `response_body` are legacy mirrors |
-| `src/core/plexijoin/schema.py` | `plexijoin_connections` | `shared_key_encrypted` | shared secret for a federation connection |
-| `src/core/webhooks/schema.py` | `webhook_webhooks` | `signing_key_private_encrypted` | private signing key |
+### Authentication (`src/core/auth/schema.py`)
 
-## Legacy plaintext mirrors
+| Table | Encrypted columns | Lookup index |
+| --- | --- | --- |
+| `auth_users` | `display_name_encrypted`, `email_encrypted`, `totp_secret_encrypted`, `internal_notes_encrypted`, `reason_encrypted` | `email_index` (UNIQUE) |
+| `auth_sessions` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
+| `auth_bots` | `display_name_encrypted` | — |
+| `auth_devices` | `name_encrypted`, `device_type_encrypted`, `fingerprint_encrypted` | — |
+| `auth_known_ips` | `ip_encrypted` | `ip_index` |
+| `auth_ip_blacklist` | `ip_encrypted`, `reason_encrypted` | `ip_index` (PRIMARY KEY) |
+| `auth_user_notes` | `note_encrypted` | — |
+| `auth_2fa_challenges` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
+| `auth_external_accounts` | `external_id_encrypted` | `email_index` |
+| `auth_api_access_tokens` | `token_encrypted`, `last_used_ip_encrypted`, `ua_encrypted` | `token_index` (UNIQUE), `last_used_ip_index`, `ua_index` |
+| `auth_api_access_token_events` | `ip_encrypted`, `ua_encrypted` | `ip_index`, `ua_index` |
+| `auth_audit_log` | `ip_encrypted`, `details_encrypted` | `ip_index` |
+| `auth_passkeys` | `device_name_encrypted` | — |
 
-Several tables carry both a legacy plaintext column and an encrypted one. The
-comment on `app_webhook_deliveries` in
-`src/core/applications/schema.py` states the policy explicitly: the plaintext
-`request_body` / `response_body` columns are kept for backward-compatible
-reads and new writes go to `request_body_encrypted` / `response_body_encrypted`.
-`msg_messages.content` is the analogous canonical column for message bodies;
-`content_encrypted` is a legacy optional mirror and readers prefer `content`.
-Do not introduce new writers for the plaintext mirrors.
+### Messaging (`src/core/messaging/schema.py`)
 
-## Interaction payloads
+| Table | Encrypted columns | Notes |
+| --- | --- | --- |
+| `msg_messages` | `content` (plain or `ENC:` envelope), `content_encrypted` | Legacy mirror for rows whose `content` is `[encrypted]` |
+| `msg_edit_history` | `old_content_encrypted` | Previous content of an edit |
+| `msg_attachments` | `url_encrypted` | Attachment storage URL |
 
-`app_interactions.data` is encrypted in
-`src/core/applications/interactions/handler.py`. The handler validates and
-bounds the attacker-influenced payload, serialises it with `json.dumps()`, and
-calls `encrypt_data(plaintext, context=f"interaction:{interaction_id}")` before
-storing it. Encryption failures are fail-closed: the write is aborted rather
-than persisting plaintext. On read, the handler tries
-`decrypt_data(raw_data, context=f"interaction:{row['id']}")` and
-`json.loads()` on the result; if that fails it falls back to `json.loads()` on
-the raw value for rows written before the encryption rollout.
+### Servers (`src/core/servers/schema.py`)
+
+| Table | Encrypted columns |
+| --- | --- |
+| `srv_servers` | `description_encrypted` |
+| `srv_channels` | `topic_encrypted` |
+| `srv_bans` | `reason_encrypted` |
+| `srv_audit_log` | `changes_encrypted` |
+
+### Other modules
+
+| Schema file | Table and encrypted columns |
+| --- | --- |
+| `src/core/notifications/schema.py` | `notif_notifications.content_preview_encrypted` |
+| `src/core/applications/schema.py` | `app_interactions.response_payload_encrypted`; `app_webhook_deliveries.request_body_encrypted`, `response_body_encrypted` (legacy plaintext `request_body`/`response_body` retained) |
+| `src/core/polls/schema.py` | `poll_polls.question_encrypted`, `poll_options.text_encrypted` |
+| `src/core/threads/schema.py` | `thread_threads.name_encrypted` |
+| `src/core/stickers/schema.py` | `sticker_packs.description_encrypted` |
+| `src/core/webhooks/schema.py` | `webhook_webhooks.signing_key_private_encrypted` |
+| `src/core/admin/schema.py` | `admin_users.totp_secret_encrypted` |
+| `src/core/plexijoin/schema.py` | `plexijoin_connections.shared_key_encrypted` |
+| `src/core/automod/schema.py` | `automod_rules.reason_encrypted` |
+| `src/core/chat_tracking/schema.py` | `push_tokens.token`, `push_tokens.p256dh`, `push_tokens.auth` (encrypted envelopes) |
+
+`app_interactions.data` is also encrypted at write time (see
+[Storage patterns](#storage-patterns)); rows written before that rollout stay
+as plain JSON and are parsed with `json.loads` on read. The
+`user_settings.value` column in `src/core/settings/schema.py` is **not**
+encrypted: there is no `value_encrypted` column.
 
 ## Schema source of truth
 
-The authoritative DDL lives in these modules (all paths relative to the
-repository root):
+DDL is defined in per-module `src/core/<module>/schema.py` files. Migration
+`000_initial_schema.py` imports their `create_tables` functions to build a new
+database. The numbered migration modules in `src/core/migrations/migrations/`
+currently run from `000` through `015` (for example,
+`004_id_identity_defaults.py` and `015_admin_audit_target_created_index.py`);
+there is no `040`/`041` migration pair.
 
-* `src/core/auth/schema.py`
-* `src/core/admin/schema.py`
-* `src/core/messaging/schema.py`
-* `src/core/servers/schema.py`
-* `src/core/notifications/schema.py`
-* `src/core/stickers/schema.py`
-* `src/core/threads/schema.py`
-* `src/core/polls/schema.py`
-* `src/core/automod/schema.py`
-* `src/core/applications/schema.py`
-* `src/core/plexijoin/schema.py`
-* `src/core/webhooks/schema.py`
+Because `CREATE TABLE IF NOT EXISTS` does not add columns to an existing
+table, modules that gained columns use guarded `ALTER TABLE ... ADD COLUMN`
+statements in their `create_tables` path (for example `auth_devices.trusted`
+in `src/core/auth/schema.py` and `srv_members.is_temporary` in
+`src/core/servers/schema.py`). When adding an encrypted column, update the
+module schema file and this page together.
 
-`.md` files under `src/utils/encryption/` document the keyring and primitive
-layers (`src/utils/encryption/core/README.md`,
-`src/utils/encryption/kek_migration/README.md`). Migrations whose numbered
-files exist are under `src/core/migrations/migrations/` (`000`–`015`); they are
-for upgrading existing databases, not for defining the current encrypted
-columns. A few modules add columns lazily for databases created before a
-column existed (for example `ensure_trusted_devices_columns()` in
-`src/core/auth/schema.py`), which is the supported pattern for additive
-changes.
+## Using the primitives
 
-When adding an encrypted column, add it to the owning module's
-`SCHEMA_SQLITE`, provide a blind-index companion if the value must be looked
-up, update this table, and add the migration or `ensure_*` helper needed for
-existing databases.
+Run from the repository root. Encryption and decryption must use the same
+keyring (or at least load the same key version and context):
+
+```python
+from src.utils.encryption import encrypt_data, decrypt_data, blind_index
+
+# Field encryption with optional AAD binding.
+ciphertext = encrypt_data("alice@example.com", context="email")
+assert ciphertext.startswith("ENC:")
+assert decrypt_data(ciphertext, context="email") == "alice@example.com"
+
+# Keyed, non-reversible lookup index; scope separates use cases.
+email_lookup = blind_index("alice@example.com", scope="email")
+assert email_lookup == blind_index(" Alice@Example.com ", scope="email")
+assert email_lookup != blind_index("alice@example.com", scope="ip")
+```
+
+Passing the wrong `context` (or omitting it on decrypt) fails the GCM tag check
+and raises `ValueError`; it does not return the plaintext.
 
 ## Related documentation
 
 * [Keyrings and KEK management](keyrings.md)
-* [Security guide](security.md)
-* [Default configuration reference](default-config.md)
-* [Configuration reference](configuration.md)
 * [Database configuration](deployment/configuration/config-database.md)
-* [Documentation index](index.md)
+* [Default configuration reference](default-config.md)
+* [Authentication API](api/authentication.md)
+* [Messages API](api/messages.md)
