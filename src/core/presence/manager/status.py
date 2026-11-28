@@ -48,6 +48,13 @@ class StatusMixin(PresenceManagerBase):
                 client.expire(key, self._presence_timeout_ms // 1000)
             else:
                 client.srem(key, str(user_id))
+                # A focus entry's TTL is refreshed by every focus SET and is
+                # otherwise released only by an explicit channel_id=None. A
+                # stale/lagging focus frame on a sibling worker can therefore
+                # re-SET + EXPIRE the key after this user went OFFLINE, reviving
+                # hour-long notification-suppression state for a user who is no
+                # longer present. The OFFLINE transition owns focus teardown.
+                client.delete(f"presence:focus:{user_id}")
         except Exception as e:
             logger.debug(f"Failed to update online users set: {e}")
 
