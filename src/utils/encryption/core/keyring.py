@@ -67,6 +67,28 @@ _KEK_CACHE_INVALIDATION_PREFIXES = (
 )
 
 
+# A KEK prefix is a literal namespace segment spliced into a shared Valkey
+# SCAN pattern. Bound its length and refuse glob metacharacters so a crafted
+# or misconfigured prefix cannot widen the keyspace or mint unbounded distinct
+# keys on every worker. ``prefix`` already ends in ``:``, so the pattern is
+# anchored to a complete literal namespace segment (no neighbour over-match).
+_MAX_KEK_CACHE_PREFIX_CHARS = 64
+_KEK_GLOB_METACHARS = frozenset("*?[]\\")
+
+
+def _kek_cache_prefix_pattern(prefix: str) -> str:
+    """Return a bounded, glob-safe, namespace-anchored KEK SCAN pattern."""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("KEK cache prefix must be a non-empty string")
+    if len(prefix) > _MAX_KEK_CACHE_PREFIX_CHARS:
+        raise ValueError(f"KEK cache prefix too long: {prefix!r}")
+    if any(ch in prefix for ch in _KEK_GLOB_METACHARS):
+        raise ValueError(f"KEK cache prefix carries glob metacharacters: {prefix!r}")
+    if not prefix.endswith(":"):
+        raise ValueError(f"KEK cache prefix is not namespace-anchored: {prefix!r}")
+    return f"{prefix}*"
+
+
 def _invalidate_kek_bound_cache() -> int:
     """Drop KEK-sensitive cache keys only, never the shared keyspace.
 
@@ -78,7 +100,7 @@ def _invalidate_kek_bound_cache() -> int:
 
     total = 0
     for prefix in _KEK_CACHE_INVALIDATION_PREFIXES:
-        total += int(invalidate_pattern(f"{prefix}*") or 0)
+        total += int(invalidate_pattern(_kek_cache_prefix_pattern(prefix)) or 0)
     return total
 
 
@@ -383,22 +405,17 @@ class Keyring:
 
             # If keyring decryption fails, the server cannot operate safely.
             try:
-                from src.core.database import invalidate_pattern
-
-                # Drop only the bounded, KEK-sensitive read-cache namespaces: a
-                # bare ``*`` pattern would SCAN/DEL the shared keyspace (Snowflake
-                # node-id leases, distributed locks, rate-limit buckets, OTP
-                # replay claims, gateway/presence leases), so that broad sweep
-                # is retained only as an explicit, auditable opt-in below.
+                # Drop ONLY the bounded, KEK-sensitive read-cache namespaces.
+                # A bare ``*`` pattern would SCAN/DEL the shared keyspace
+                # (Snowflake node-id leases, distributed locks, rate-limit
+                # buckets, OTP replay claims, gateway/presence leases) on every
+                # worker that sees a KEK mismatch mid-rotation. There is no
+                # full-keyspace fallback: the decryption failure itself is the
+                # fail-closed decision.
                 count = _invalidate_kek_bound_cache()
 
-                # DEV side: the legacy full-keyspace sweep is preserved as an
-                # explicit opt-in now that ``invalidate_pattern`` guards ``*``.
-                count += int(invalidate_pattern("*", _allow_full_keyspace=True) or 0)
-
                 logger.warning(
-                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys in bounded cache namespaces "
-                    "and via the explicit full-keyspace sweep."
+                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys in bounded cache namespaces."
                 )
             except Exception as ce:
                 logger.error(
