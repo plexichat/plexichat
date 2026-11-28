@@ -236,6 +236,20 @@ _STRUCTURAL_HEADERS = frozenset(
 )
 
 
+# Immutable union of every header that must never be forwarded. The three
+# inputs are themselves module-level frozensets, and the delivery idempotency
+# header is a constant, so this used to be rebuilt with ``set(...) | ...`` on
+# every single delivery attempt. Build it once at import time instead; only
+# per-call ``Connection`` tokens require mutation, and those are applied to a
+# lazy private copy inside ``sanitize_forwarded_headers``.
+_FORWARDED_HEADER_DENY = (
+    _HOP_BY_HOP_HEADERS
+    | _SENSITIVE_HEADERS
+    | _STRUCTURAL_HEADERS
+    | {IDEMPOTENCY_HEADER.lower()}
+)
+
+
 def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     """Return only headers safe to forward to an external webhook endpoint.
 
@@ -249,13 +263,12 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     are deliberately not on any deny list: they are the whole point of the
     delivery.
     """
-    deny = set(_HOP_BY_HOP_HEADERS) | _SENSITIVE_HEADERS | _STRUCTURAL_HEADERS
-    # The delivery engine authors X-Plexichat-Event-Id itself, immediately
-    # after this filter (see deliver()). HTTP header names are case-insensitive,
-    # so a tampered/stale queue row carrying a case variant of that name would
-    # survive this filter and be POSTed alongside the server-authored key --
-    # letting a receiver read the forged value and dedupe the wrong delivery.
-    deny.add(IDEMPOTENCY_HEADER.lower())
+    # Shared, immutable denylist -- never rebuilt on the delivery hot path.
+    # The idempotency header (a case-variant of the server-authored key) is
+    # folded into the module-level frozenset above, so a tampered/stale row
+    # still cannot smuggle it through. Only Connection tokens mutate ``deny``,
+    # and that arm makes a private copy first.
+    deny = _FORWARDED_HEADER_DENY
     pairs = list((headers or {}).items())
 
     # RFC 7230: a sender may list extra hop-by-hop headers in Connection.
@@ -266,6 +279,8 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
             for token in str(raw_value).split(","):
                 token = token.strip().lower()
                 if token:
+                    if deny is _FORWARDED_HEADER_DENY:
+                        deny = set(deny)
                     deny.add(token)
 
     cleaned: Dict[str, str] = {}
