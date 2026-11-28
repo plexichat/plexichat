@@ -8,6 +8,23 @@ import utils.logger as logger
 import utils.config as config
 
 
+def _log_voice_signaling_target(sfu_backend: str, sfu_url: object) -> None:
+    """Log the configured SFU/Janus target without its URL userinfo.
+
+    ``voice.mediasoup_url`` / ``voice.janus_url`` are operator-supplied config
+    and may carry HTTP userinfo (``wss://svc:PASSWORD@sfulhost``). The startup
+    log interpolated the value verbatim, writing the password to the log sink.
+    Route it through the shared ``redact_url`` helper so credentials, query and
+    fragment never reach the log while the scheme, host and path stay visible.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    logger.info(
+        f"Voice signaling initialized with {sfu_backend} backend at "
+        f"{redact_url(sfu_url if isinstance(sfu_url, str) else str(sfu_url or ''))}"
+    )
+
+
 class _ServerQueryDatabase(Protocol):
     def fetch_all(self, query: str, params: tuple = ()) -> list[dict[str, Any]]: ...
 
@@ -747,9 +764,7 @@ def initialize_modules(
                 if sfu_backend in ("mediasoup", "mediasoup-ws")
                 else voice_config.get("janus_url")
             )
-            logger.info(
-                f"Voice signaling initialized with {sfu_backend} backend at {sfu_url}"
-            )
+            _log_voice_signaling_target(sfu_backend, sfu_url)
             if voice_config.get("turn_urls"):
                 logger.info(
                     f"TURN servers configured: {len(voice_config.get('turn_urls', []))} servers"
