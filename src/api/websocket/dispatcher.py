@@ -46,6 +46,11 @@ _SCOPE_UNSET = object()
 #: malformed one (both fail closed, but only the latter is logged as tampering).
 _MISSING = object()
 
+#: Sentinel for the live gate's ``channel_exists_verdict``. A genuine
+#: ``False`` verdict ("no such channel") is distinct from "no verdict
+#: supplied", so ``None`` cannot double as the unset marker.
+_CHANNEL_EXISTS_UNSET = object()
+
 #: ``SECURITY_ALERT`` actions that actually revoke the principal's sessions.
 #: These events arrive from sibling workers over the trusted Valkey event bus
 #: (never from a gateway client) and must therefore close the receiving
@@ -372,6 +377,11 @@ class GatewayDispatcher:
         # after being removed from the channel/conversation. Derive the
         # authoritative scope once and re-check every recipient below.
         live_scope = _event_replay_scope(event)
+        # The membership-agnostic channel-existence probe is identical for
+        # every recipient. Resolve it once for the whole fan-out instead of
+        # once per connection; the viewer-specific get_channel() re-check
+        # below still runs for every socket.
+        fanout_channel_exists = self._fanout_channel_exists_verdict(live_scope)
 
         for connection in connections:
             if not filter_event_by_intents(event, connection.intents):
@@ -381,7 +391,9 @@ class GatewayDispatcher:
                 continue
 
             if not self._live_dispatch_authorized(
-                getattr(connection, "user_id", None), live_scope
+                getattr(connection, "user_id", None),
+                live_scope,
+                channel_exists_verdict=fanout_channel_exists,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -863,7 +875,10 @@ class GatewayDispatcher:
 
     @staticmethod
     def _live_dispatch_authorized(
-        user_id: Optional[int], scope: Optional[tuple]
+        user_id: Optional[int],
+        scope: Optional[tuple],
+        *,
+        channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -884,6 +899,11 @@ class GatewayDispatcher:
         wired), the frame falls back to the primary audience derivation at emit
         time rather than failing every channel-scoped event closed.
         Scope-less events (user alerts, READY, status, ...) are unaffected.
+
+        ``channel_exists_verdict`` is an optional ``(audience_source, bool)``
+        pair resolved once by a fan-out. The source identity is checked here
+        so a replaced authority cannot inherit another source's verdict;
+        without a matching pair the gate probes as before.
         """
         if scope is None:
             return True
@@ -917,10 +937,17 @@ class GatewayDispatcher:
             # viewer lost access". Only the latter is a verified denial.
             channel_exists = getattr(servers, "channel_exists", None)
             if callable(channel_exists):
-                try:
-                    if not channel_exists(channel_id):
+                verdict = channel_exists_verdict
+                if not (
+                    isinstance(verdict, tuple)
+                    and len(verdict) == 2
+                    and verdict[0] is servers
+                ):
+                    try:
+                        verdict = (servers, bool(channel_exists(channel_id)))
+                    except Exception:
                         return True
-                except Exception:
+                if not verdict[1]:
                     return True
             try:
                 return bool(get_channel(channel_id, user_id))
@@ -953,6 +980,41 @@ class GatewayDispatcher:
                     f"Live dispatch channel re-auth failed for user {user_id}: {e}"
                 )
         return False if verified else True
+
+    @staticmethod
+    def _fanout_channel_exists_verdict(scope: Optional[tuple]) -> Any:
+        """Resolve the invariant channel-existence probe once per fan-out.
+
+        ``_live_dispatch_authorized`` used to call
+        ``servers.channel_exists(channel_id)`` for EVERY recipient of a
+        server-channel event. That probe is membership-agnostic: a
+        200-socket MESSAGE_CREATE fan-out issued 200 identical queries.
+        Resolve it once here and hand the verdict to the gate. The
+        viewer-specific ``get_channel`` re-check still runs per socket, so
+        a viewer who lost access is still withheld. A missing authority,
+        a missing probe, or a raising probe leaves the sentinel in place so
+        the gate keeps its existing per-recipient fallback policy.
+        """
+        if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+            return _CHANNEL_EXISTS_UNSET
+        server_id = _replay_scope_id(scope[0])
+        channel_id = _replay_scope_id(scope[1])
+        if server_id is None or channel_id is None:
+            return _CHANNEL_EXISTS_UNSET
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            return _CHANNEL_EXISTS_UNSET
+        channel_exists = getattr(servers, "channel_exists", None) if servers else None
+        if not callable(channel_exists):
+            return _CHANNEL_EXISTS_UNSET
+        try:
+            return (servers, bool(channel_exists(channel_id)))
+        except Exception as e:
+            logger.debug(f"Live dispatch channel existence probe failed: {e}")
+            return _CHANNEL_EXISTS_UNSET
 
     def _build_dispatch_payload(
         self,
