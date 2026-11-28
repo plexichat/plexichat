@@ -13,7 +13,7 @@
 # reproducible and stops ``uv pip sync requirements/base.txt`` from silently
 # stripping developer tooling (pyright, detect-secrets, ...).
 
--r requirements/base.in
+-r base.in
 
 # pre-commit: runs the hooks defined in .pre-commit-config.yaml.
 pre-commit==4.6.0
