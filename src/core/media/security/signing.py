@@ -188,30 +188,35 @@ class UrlSigner:
 
         extra_data = {"uid": user_id} if user_id else None
 
-        # Check permutations: with and without leading slash
+        # Collect the same candidates in the same order as before, but sign
+        # each DISTINCT canonical data string only once. Canonicalisation in
+        # _build_signature_data strips scheme/netloc and leading slashes, so
+        # the path permutations and the full-URL fallback are almost always
+        # byte-identical; the old loop recomputed the same HMAC up to four
+        # times on every rejected (or legacy absolute) URL. Signing is pure,
+        # so this pass is observationally identical: the first matching
+        # candidate still accepts and no candidate is skipped.
+        candidates: list[str] = []
         for p in [path, path.lstrip("/"), "/" + path.lstrip("/")]:
             check_url = f"{p}{query}"
             expected_data = self._build_signature_data(
                 check_url, file_id, expires_at, extra_data
             )
-            expected_sig = self._generate_signature(expected_data)
-            if hmac.compare_digest(
-                signature.encode("utf-8", "ignore"), expected_sig.encode()
-            ):
-                return True, file_id
-
-        # Fallback to full URL check (for absolute signed URLs)
+            if expected_data not in candidates:
+                candidates.append(expected_data)
         expected_data_full = self._build_signature_data(
             base_url, file_id, expires_at, extra_data
         )
-        expected_sig_full = self._generate_signature(expected_data_full)
+        if expected_data_full not in candidates:
+            candidates.append(expected_data_full)
 
-        if not hmac.compare_digest(
-            signature.encode("utf-8", "ignore"), expected_sig_full.encode()
-        ):
-            raise SignatureInvalidError("Invalid signature")
+        sig_bytes = signature.encode("utf-8", "ignore")
+        for expected_data in candidates:
+            expected_sig = self._generate_signature(expected_data)
+            if hmac.compare_digest(sig_bytes, expected_sig.encode()):
+                return True, file_id
 
-        return True, file_id
+        raise SignatureInvalidError("Invalid signature")
 
     def _build_signature_data(
         self,
