@@ -506,32 +506,45 @@ def cached(
                 return "miss", None
             return "fresh", reconstruct_object(value)
 
-        def _store(cache_key: str, serializable: Any, gen: int) -> bool:
+        def _store(
+            cache_key: str, serializable: Any, gen: int, *, write_shared: bool = True
+        ) -> bool:
             """Write through to Valkey and the local tier.
 
             Returns False (without writing) if an invalidation happened after
             ``gen`` was captured, so a refresh cannot resurrect stale data.
+
+            ``write_shared`` is False ONLY on a shared-cache hit, where the sole
+            intent is to warm this worker's local L1 copy (so lookups survive a
+            later backend outage). Re-writing the shared key on a hit would
+            reset its TTL on every read, turning a fixed-TTL cache into a
+            never-expiring sliding window: a hot key whose source changed but
+            whose invalidation raced or failed would serve stale data fleet-wide
+            forever. The shared TTL is absolute -- installed only by a real
+            (re)compute write.
             """
             with _flight_lock:
                 if gen != _invalidation_generation:
                     return False
 
             cache_ttl = ttl if ttl is not None else default_cache_ttl()
-            # Resolve the backend here rather than capturing wrapper locals:
-            # this helper also runs inside background refresh tasks.
-            store_client = get_client()
-            store_ready = store_client is not None and is_available()
-            if store_ready:
-                assert store_client is not None
-                try:
-                    store_client.set_json(
-                        cache_key,
-                        cast(JsonSerializable, serializable),
-                        ttl=cache_ttl,
-                    )
-                except ValkeyOperationError as e:
-                    _cache_stats["errors"] += 1
-                    logger.warning(f"Failed to cache result for {cache_key}: {e}")
+            if write_shared:
+                # Resolve the backend here rather than capturing wrapper
+                # locals: this helper also runs inside background refresh
+                # tasks.
+                store_client = get_client()
+                store_ready = store_client is not None and is_available()
+                if store_ready:
+                    assert store_client is not None
+                    try:
+                        store_client.set_json(
+                            cache_key,
+                            cast(JsonSerializable, serializable),
+                            ttl=cache_ttl,
+                        )
+                    except ValkeyOperationError as e:
+                        _cache_stats["errors"] += 1
+                        logger.warning(f"Failed to cache result for {cache_key}: {e}")
 
             now = time.time()
             local_ttl = _local_ttl()
@@ -769,9 +782,11 @@ def cached(
                 if bounded is not None:
                     _cache_stats["hits"] += 1
                     logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                    # Keep the local L1 warm so lookups still succeed from
-                    # memory if Valkey goes down after this hit.
-                    _store(cache_key, bounded, gen)
+                    # Warm ONLY this worker's local L1 so lookups still
+                    # succeed from memory if Valkey goes down after this
+                    # hit. Never re-write the shared key here: that would
+                    # reset its TTL on every read (hot keys never expire).
+                    _store(cache_key, bounded, gen, write_shared=False)
                     return reconstruct_object(bounded)
                 if had_value:
                     # A value existed but violated the bounds: count it as an
@@ -880,9 +895,11 @@ def cached(
                 if bounded is not None:
                     _cache_stats["hits"] += 1
                     logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                    # Keep the local L1 warm so lookups still succeed from
-                    # memory if Valkey goes down after this hit.
-                    _store(cache_key, bounded, gen)
+                    # Warm ONLY this worker's local L1 so lookups still
+                    # succeed from memory if Valkey goes down after this
+                    # hit. Never re-write the shared key here: that would
+                    # reset its TTL on every read (hot keys never expire).
+                    _store(cache_key, bounded, gen, write_shared=False)
                     return reconstruct_object(bounded)
                 if had_value:
                     # A value existed but violated the bounds: count it as an
