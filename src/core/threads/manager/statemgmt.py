@@ -166,6 +166,11 @@ class ThreadStateMixin(ThreadProtocol):
         if not self.can_manage_thread(user_id, thread_id):
             raise PermissionDeniedError("Cannot unarchive thread", "threads.manage")
 
+        # Re-assert the full authority predicate at write time. The gate above
+        # sampled it once; a concurrent ownership transfer or role revocation
+        # in the gate->write window must abort before any state change.
+        self._assert_thread_authority_at_write(user_id, thread_id)
+
         if thread.state != ThreadState.ARCHIVED:
             return thread
 
