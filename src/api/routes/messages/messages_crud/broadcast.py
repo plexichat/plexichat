@@ -163,7 +163,8 @@ def _resolve_recipients(
             # messages to one channel re-runs the same ``srv_members`` query
             # for every send. Memoize it in a bounded, short-TTL cache that is
             # invalidated on every membership write. The ``channels.view``
-            # check below still runs per member on every broadcast, so a
+            # verdict below is resolved from the authoritative permission
+            # tables on every broadcast (one batched query), so a
             # permission change takes effect immediately without extra
             # invalidation.
             from src.core.servers.manager.channel_audience_cache import (
@@ -172,19 +173,43 @@ def _resolve_recipients(
 
             members = get_cached_channel_members(servers_mod, server_id)
             has_permission = getattr(servers_mod, "has_permission", None)
-            for member_id in members:
-                if has_permission is None:
-                    # Without a permission API we cannot verify channel
-                    # access; exclude rather than over-broadcast.
-                    continue
+            get_viewers = getattr(servers_mod, "get_channel_view_user_ids", None)
+
+            # One set-based channels.view resolution for the whole roster
+            # replaces one has_permission call per member. The bulk
+            # resolver uses the same tables/helpers as the per-user path,
+            # so the allowed set is identical; iterating ``members`` keeps
+            # the original recipient order. Objects without the bulk API
+            # (and a failing bulk read) keep the authoritative per-member
+            # walk, so no verdict is widened on the fallback path.
+            bulk_allowed = None
+            if callable(get_viewers):
                 try:
-                    if has_permission(
-                        member_id, server_id, "channels.view", channel_id
-                    ):
-                        user_ids.append(member_id)
-                except Exception as member_error:
-                    logger.debug(f"broadcast member lookup failed: {member_error}")
-                    continue
+                    bulk_allowed = set(
+                        get_viewers(list(members), server_id, channel_id)
+                    )
+                except Exception as bulk_error:
+                    logger.debug(f"bulk channel-view resolution failed: {bulk_error}")
+
+            if bulk_allowed is not None:
+                user_ids.extend(
+                    member_id
+                    for member_id in members
+                    if member_id in bulk_allowed
+                )
+            else:
+                for member_id in members:
+                    if has_permission is None:
+                        # Without a permission API we cannot verify channel
+                        # access; exclude rather than over-broadcast.
+                        continue
+                    try:
+                        if has_permission(
+                            member_id, server_id, "channels.view", channel_id
+                        ):
+                            user_ids.append(member_id)
+                    except Exception as member_error:
+                        logger.debug(f"broadcast member lookup failed: {member_error}")
             # An empty permission-filtered audience is authoritative. Falling
             # back to the raw conversation participants here would reconstruct
             # the server-wide audience for a restricted channel the members
