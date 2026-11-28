@@ -19,6 +19,7 @@ from src.core.security.hardening import (
     require_http_url,
     require_https_url,
 )
+from src.core.security.outbound import resolve_outbound_url
 
 #: OAuth callback allow-lists are small; anything larger is an enumeration risk.
 MAX_REDIRECT_URIS = 20
@@ -194,7 +195,15 @@ def validate_homepage_url(value: Any, *, field: str = "url") -> Optional[str]:
 
 
 def validate_webhook_url(value: Any, *, field: str = "webhook_url") -> Optional[str]:
-    """Constrain a server-to-server callback target to absolute HTTPS."""
+    """Constrain a server-to-server callback target to absolute HTTPS.
+
+    The structural checks above keep the HTTPS-only, credential-free contract.
+    The endpoint is also fetched by this server, so it must pass the shared
+    outbound SSRF gate before it is stored: resolve the host once and refuse
+    loopback, link-local and private answers, including a DNS name that points
+    at an internal address. Without this, create/update could persist a
+    callback such as ``https://169.254.169.254/...``.
+    """
     if value is None:
         return None
     text = reject_control_characters(value, field).strip()
@@ -203,6 +212,12 @@ def validate_webhook_url(value: Any, *, field: str = "webhook_url") -> Optional[
     url = require_https_url(text, field)
     if urlparse(url).fragment:
         raise HardeningViolation(f"{field} must not contain a fragment")
+    try:
+        resolve_outbound_url(url, field)
+    except ValueError as exc:
+        # Static public reason: the resolved address must never reach an API
+        # error body or a client-visible exception.
+        raise HardeningViolation(f"{field} resolved to a forbidden address") from exc
     return url
 
 
