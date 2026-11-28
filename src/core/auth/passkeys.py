@@ -474,7 +474,14 @@ class PasskeyManager:
             (challenge_row["id"],),
         )
         consume_rowcount = getattr(cursor, "rowcount", None)
-        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
+        # SEC-221: bool is an int subclass. Without the explicit bool
+        # exclusion a wrapper reporting True fails open and registers a
+        # credential for a challenge that LOST the single-winner claim.
+        if (
+            not isinstance(consume_rowcount, int)
+            or isinstance(consume_rowcount, bool)
+            or consume_rowcount < 1
+        ):
             raise ValueError("Challenge already used")
 
         credential_id = self._base64url_encode(verification.credential_id)
