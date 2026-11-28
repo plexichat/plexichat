@@ -239,7 +239,7 @@ class TranscriptExportService(BaseService):
         # correctness: only expired records are dropped (a live one is still
         # served from the on-disk record/memory), and every failure path here
         # remains fail-closed.
-        self._cleanup_expired()
+        self._cleanup_expired(now)
         try:
             # AUTHORIZATION FIRST: a non-participant must never consume
             # rate-limit budget nor produce any artifact on disk, even when
@@ -337,7 +337,7 @@ class TranscriptExportService(BaseService):
 
             self._write_private_file(file_path, content)
 
-            expiry = int(time.time()) + (
+            expiry = int(now) + (
                 export_config.get("temporary_storage_hours", 24) * 3600
             )
 
@@ -349,7 +349,7 @@ class TranscriptExportService(BaseService):
                 "file_path": file_path,
                 "file_url": f"/channels/{conversation_id}/messages/export/{export_id}/download",
                 "expires_at": expiry,
-                "created_at": time.time(),
+                "created_at": now,
                 "mime_type": mime,
                 "format": effective_format,
             }
@@ -538,10 +538,15 @@ class TranscriptExportService(BaseService):
                 logger.warning(f"Transcript export: record hydration failed: {e}")
             cls._hydrated = True
 
-    def _cleanup_expired(self) -> None:
-        """Remove expired exports from memory, records, and disk."""
+    def _cleanup_expired(self, now: Optional[float] = None) -> None:
+        """Remove expired exports from memory, records, and disk.
+
+        A caller that already captured an instant can pass ``now`` to avoid a
+        redundant clock read; callers without one keep the prior behaviour.
+        """
         self._hydrate()
-        now = time.time()
+        if now is None:
+            now = time.time()
         # Snapshot + pop under lock: iterating the live dict without the
         # lock races with concurrent request_export inserts and raises
         # "dictionary changed size during iteration".
