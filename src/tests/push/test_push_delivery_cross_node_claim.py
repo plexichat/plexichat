@@ -156,3 +156,31 @@ def test_claim_key_is_user_and_notification_scoped():
     assert push_delivery_key(8, {"notification_id": "42"}) == "push:8:42"
     assert push_delivery_key(7, {}) is None
     assert push_delivery_key(7, None) is None
+
+
+
+def test_claim_key_escapes_delimiter_and_glob_without_changing_numeric_ids():
+    """A forged value must not collide with a different argument tuple."""
+    # Numeric ids and ordinary ASCII keep the legacy claim-key shape.
+    assert push_delivery_key(7, {"notification_id": "42"}) == "push:7:42"
+    assert push_delivery_key(8, {"notification_id": "42"}) == "push:8:42"
+
+    # Before escaping, ("7:8", "42") and (7, "8:42") both produced
+    # "push:7:8:42": one caller could claim/another caller's delivery.
+    forged_user = push_delivery_key("7:8", {"notification_id": "42"})
+    forged_notification = push_delivery_key(7, {"notification_id": "8:42"})
+    assert forged_user != forged_notification
+    assert forged_user == "push:7%3A8:42"
+    assert forged_notification == "push:7:8%3A42"
+
+    # Glob metacharacters and control characters are inert.
+    assert push_delivery_key(7, {"notification_id": "*?[x]\x00\n"}) == (
+        "push:7:%2A%3F%5Bx%5D%00%0A"
+    )
+
+    # Overlong values are hash-bounded and distinct.
+    long_user = "u" * 200
+    bounded = push_delivery_key(long_user, {"notification_id": "42"})
+    assert len(bounded) <= len("push:") + 128 + len(":42")
+    assert "~" in bounded
+    assert bounded != push_delivery_key(long_user + "x", {"notification_id": "42"})

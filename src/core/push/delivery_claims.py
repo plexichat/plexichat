@@ -15,6 +15,7 @@ expired, undelivered lease is reclaimed by the next worker to see the event.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -45,6 +46,35 @@ _CLAIM_INDEX_DDL = (
 )
 
 
+# ``push_delivery_key`` joins the recipient id and the caller-supplied
+# notification id with ``:``. Both values are caller-influenced (string ids do
+# reach this layer from fan-out payloads), so a value carrying the delimiter
+# can forge the key of a DIFFERENT argument tuple: ("7:8", "42") and
+# (7, "8:42") both produced ``push:7:8:42``. A glob metacharacter or a control
+# character can also widen any pattern derived from the key. Render each value
+# as exactly one bounded, delimiter-free, glob-inert segment. Decimal ids and
+# ordinary ASCII pass through unchanged so existing claim keys keep their
+# legacy shape.
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _key_segment(value: object) -> str:
+    """Encode ``value`` as a single bounded, delimiter-free key segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
 def push_delivery_key(user_id: Any, data: Optional[dict]) -> Optional[str]:
     """Idempotency key for one user's delivery of one notification.
 
@@ -60,7 +90,7 @@ def push_delivery_key(user_id: Any, data: Optional[dict]) -> Optional[str]:
     text = str(raw)
     if not text or len(text) > 128:
         return None
-    return f"push:{user_id}:{text}"
+    return f"push:{_key_segment(user_id)}:{_key_segment(text)}"
 
 
 def _now_ms() -> int:
