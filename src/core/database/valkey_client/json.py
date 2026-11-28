@@ -61,11 +61,12 @@ class JSONMixin(ValkeyClientBase):
         # Branch shared-cache decoder: enforce the equivalent bound on the
         # cache side as well (both decoders must accept the value). The bounded
         # decode above already performed the single json.loads of the raw blob;
-        # hand it the decoded object so this pass only re-checks shape instead
-        # of parsing the identical bytes a second time.
-        from ..cache.bounded import decode_cached_value
+        # validate that canonical object instead of feeding it back to
+        # decode_cached_value, which would parse a cached string a second time
+        # and fail closed on valid data (or turn "42" into an int).
+        from ..cache.bounded import validate_cached_value
 
-        decoded = decode_cached_value(bounded) if bounded is not None else None
+        decoded = validate_cached_value(bounded) if bounded is not None else None
         if bounded is None or decoded is None:
             logger.warning(f"Rejected oversized/malformed shared JSON value for {key}")
             logger.error(f"Bounded JSON deserialization refused for {key}")
@@ -78,11 +79,12 @@ class JSONMixin(ValkeyClientBase):
             return None
 
         bounded = decode_bounded_json(value)
-        from ..cache.bounded import decode_cached_value
+        from ..cache.bounded import validate_cached_value
 
         # Reuse the single parse done by decode_bounded_json above; the cache
-        # decoder only has to re-validate the shape of that decoded object.
-        decoded = decode_cached_value(bounded) if bounded is not None else None
+        # side only re-validates the shape of that canonical object, never
+        # re-parses a cached string value.
+        decoded = validate_cached_value(bounded) if bounded is not None else None
         if bounded is None or decoded is None:
             logger.warning(
                 f"Rejected oversized/malformed shared JSON value (async) for {key}"
@@ -120,7 +122,7 @@ class JSONMixin(ValkeyClientBase):
     def _decode_json_mget(
         self, keys: List[str], values: List[Optional[Union[str, bytes]]]
     ) -> Dict[str, JsonSerializable]:
-        from ..cache.bounded import decode_cached_value
+        from ..cache.bounded import validate_cached_value
 
         decoded = self._decode_mget(values)
         result: Dict[str, JsonSerializable] = {}
@@ -129,10 +131,11 @@ class JSONMixin(ValkeyClientBase):
             if value is None:
                 continue
             bounded = decode_bounded_json(value)
-            # One json.loads per value: the bounded decode already parsed the
-            # text, so validate the decoded object's shape instead of re-parsing
-            # the same bytes.
-            cached = decode_cached_value(bounded) if bounded is not None else None
+            # One json.loads per value: the bounded decode already produced the
+            # canonical object, so only validate its shape here. Feeding a
+            # decoded string back to decode_cached_value would parse it again
+            # and reject a valid cached string value fleet-wide.
+            cached = validate_cached_value(bounded) if bounded is not None else None
             if bounded is None or cached is None:
                 # DEV: warn about the rejected value and skip it.
                 logger.warning(

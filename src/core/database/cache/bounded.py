@@ -56,13 +56,33 @@ def _shape_ok(value: Any) -> bool:
     return True
 
 
+def validate_cached_value(value: Any) -> Optional[Any]:
+    """Validate an ALREADY-DECODED shared-cache value under the shape ceilings.
+
+    Callers that obtained the canonical object from a boundary decoder (for
+    example ``decode_bounded_json`` in the Valkey JSON mixin) must use this
+    helper, not :func:`decode_cached_value`: a ``str`` here is a cached string
+    value, not JSON text to be parsed a second time. Re-parsing it either
+    refused valid data or turned a numeric-looking string into a number.
+
+    Every violation fails closed as ``None`` -- a cache miss -- never a widened
+    authorization map. ``value`` is never mutated.
+    """
+    if not _shape_ok(value):
+        return None
+    return value
+
+
 def decode_cached_value(raw: Any) -> Optional[Any]:
     """Return ``raw`` when it is a bounded JSON value, else ``None``.
 
     ``raw`` may be raw text/bytes from a direct GET (byte-checked before parse)
-    or the already-decoded object returned by ``get_json`` (structurally
-    bounded before it reaches ``reconstruct_object``).  Every violation fails
-    closed as ``None`` -- a cache miss -- never a widened authorization map.
+    or an already-decoded object graph. Text is parsed ONCE into the canonical
+    object and then handed to :func:`validate_cached_value`; callers that
+    already hold the decoded object should call that validator directly so a
+    cached string is not mistaken for another JSON document. Every violation
+    fails closed as ``None`` -- a cache miss -- never a widened authorization
+    map.
     """
     if isinstance(raw, (str, bytes, bytearray)):
         try:
@@ -77,13 +97,12 @@ def decode_cached_value(raw: Any) -> Optional[Any]:
             return None
     else:
         value = raw
-    if not _shape_ok(value):
-        return None
-    return value
+    return validate_cached_value(value)
 
 
 __all__ = [
     "decode_cached_value",
+    "validate_cached_value",
     "MAX_SHARED_CACHE_BYTES",
     "MAX_SHARED_CACHE_DEPTH",
     "MAX_SHARED_CACHE_NODES",
