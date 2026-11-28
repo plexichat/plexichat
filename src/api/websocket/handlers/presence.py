@@ -140,6 +140,92 @@ def get_typing_username_cache_stats() -> Dict[str, int]:
     return _typing_username_cache.stats()
 
 
+# A PRESENCE_UPDATE frame used to call ``presence.set_status`` unconditionally.
+# set_status rewrites the status/last_seen row, rehydrates the full presence row
+# (with its custom-status and activity joins) and refreshes the cache -- even
+# when a client merely re-asserts the status it already published (reconnect or
+# periodic sync). Collapse identical frames inside a short, bounded per-user
+# window. The memo is keyed by user id only (never a token/permission decision),
+# is LRU-bounded so a flood of user ids cannot grow it, and stores the persisted
+# status so any change forces the next frame through the real write path. It is
+# process-local, like the heartbeat/typing coalescers: a cross-worker status
+# change is observable on the next write or after this brief window.
+_PRESENCE_STATUS_TTL_S = 1.0
+_MAX_PRESENCE_STATUS_ENTRIES = 4096
+
+
+class _PresenceStatusMemo:
+    """Bounded, short-window memo of the last status persisted for a user."""
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_PRESENCE_STATUS_ENTRIES,
+        ttl_seconds: float = _PRESENCE_STATUS_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # user_id -> (monotonic time of the persisted write, status string)
+        self._entries: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def matches(self, user_id: int, status: str) -> bool:
+        """True when ``user_id`` already persisted ``status`` in this window."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(uid)
+            if entry is not None:
+                if (now - entry[0]) >= self._ttl:
+                    del self._entries[uid]
+                elif entry[1] == str(status):
+                    self._hits += 1
+                    self._entries.move_to_end(uid)
+                    return True
+            self._misses += 1
+            return False
+
+    def put(self, user_id: int, status: str) -> None:
+        """Record a completed status write for ``user_id``."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            self._entries[uid] = (now, str(status))
+            self._entries.move_to_end(uid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
 def _exclude_blocked_recipients(actor_id: int, recipients: List[int]) -> List[int]:
     """Drop recipients who have a block relationship with ``actor_id``.
 
@@ -284,6 +370,7 @@ class PresenceHandler:
             presence_module: Presence module for status updates
         """
         self._presence: Optional["PresenceManager"] = presence_module
+        self._status_memo = _PresenceStatusMemo()
 
     async def handle_presence_update(
         self,
@@ -340,7 +427,17 @@ class PresenceHandler:
         try:
             assert connection.user_id is not None
             uid = connection.user_id
-            await run_in_threadpool(self._presence.set_status, uid, status_enum)
+            # A reconnect/periodic re-assert repeats the same status. Skip the
+            # unconditional row rewrite + full presence rehydration for frames
+            # inside the memo window; the event below still goes out on every
+            # frame, and a changed status always takes the real write path.
+            if self._status_memo.matches(uid, status_enum.value):
+                status_presence = None
+            else:
+                status_presence = await run_in_threadpool(
+                    self._presence.set_status, uid, status_enum
+                )
+                self._status_memo.put(uid, status_enum.value)
 
             if activity:
                 activity_name = activity.get("name", "").strip()
@@ -384,7 +481,15 @@ class PresenceHandler:
                     await run_in_threadpool(self._presence.clear_custom_status, uid)
             else:
                 try:
-                    pres = await run_in_threadpool(self._presence.get_presence, uid)
+                    # set_status returned a freshly rehydrated presence; reuse
+                    # it so a presence-update frame does not reload the full
+                    # row twice. Coalesced frames have no fresh object, so they
+                    # fall back to the cached lookup for the broadcast fields.
+                    pres = status_presence
+                    if pres is None:
+                        pres = await run_in_threadpool(
+                            self._presence.get_presence, uid
+                        )
                     if pres and pres.custom_status:
                         cs_text = pres.custom_status.text
                         cs_emoji = pres.custom_status.emoji
