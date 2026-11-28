@@ -40,13 +40,23 @@ from src.core.embeds.validator import (
 )
 from src.core.embeds.validator.message import _validate_message_color
 
+# The autouse patch below replaces ``src.utils.security.URLValidator`` for the
+# whole module. Capture the real class first so range decisions can be
+# delegated to the central gate instead of a local reimplementation, and fail
+# closed if the central gate cannot be imported.
+try:
+    from src.utils.security import URLValidator as _CentralURLValidator
+except Exception:  # pragma: no cover - security module ships with the tree
+    _CentralURLValidator = None
+
 
 class _PermissiveURLValidator:
     """Test double for src.utils.security.URLValidator.
 
     Accepts every public hostname and resolves it to 1.2.3.4 so URL
-    acceptance tests are deterministic and offline-safe. IP literals and
-    localhost-like hostnames are rejected, mirroring the real validator.
+    acceptance tests are deterministic and offline-safe. Localhost-like
+    hostnames and non-public IP literals are rejected by delegating the range
+    decision to the central ``URLValidator.is_private_ip`` gate.
     """
 
     def validate_url_for_request(self, url: str) -> Tuple[str, str]:
@@ -65,14 +75,19 @@ class _PermissiveURLValidator:
             ip = ip_address(bare)
         except ValueError:
             return hostname, "1.2.3.4"
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        # Delegate EVERY range decision to the central SSRF gate. Raw
+        # ``ipaddress`` predicates accept RFC 6598 CGNAT (100.64.0.0/10), its
+        # IPv4-mapped form and deprecated IPv6 site-local (fec0::/10), so a
+        # test using this double could not detect those bypasses. Never fall
+        # back to a hand-rolled policy: refuse when the gate is unavailable or
+        # rejects the address.
+        if _CentralURLValidator is None:
+            raise ValueError("SSRF gate unavailable; refusing URL")
+        try:
+            forbidden = _CentralURLValidator().is_private_ip(str(ip))
+        except Exception as exc:
+            raise ValueError("SSRF gate unavailable; refusing URL") from exc
+        if forbidden:
             raise ValueError(f"Hostname {hostname} resolves to forbidden IP {bare}")
         return hostname, "1.2.3.4"
 
@@ -411,3 +426,55 @@ class TestInternalHelpers:
         issues: list[str] = []
         assert _coerce_dimension(value, "width", issues) is None
         assert len(issues) == 1
+
+
+class TestUrlValidatorDoubleRangePolicy:
+    """The stand-in validator enforces the central SSRF range policy.
+
+    Raw ``ipaddress`` predicates accepted RFC 6598 CGNAT (100.64.0.0/10), its
+    IPv4-mapped form and deprecated IPv6 site-local (fec0::/10). A test double
+    that drifts from the central gate silently hides those SSRF bypasses, so
+    every range decision now goes through ``URLValidator.is_private_ip``.
+    """
+
+    @pytest.mark.parametrize(
+        "ip",
+        [
+            "fec0::1",  # deprecated IPv6 site-local
+            "feff::1",  # last address in fec0::/10
+            "100.64.0.1",  # RFC 6598 CGNAT
+            "100.127.255.255",  # last address in CGNAT space
+            "64:ff9b::7f00:1",  # NAT64 embedding loopback
+            "64:ff9b::a00:1",  # NAT64 embedding private IPv4
+            "::ffff:100.64.0.1",  # IPv4-mapped CGNAT
+        ],
+    )
+    def test_bypass_ranges_rejected(self, ip):
+        url = f"http://[{ip}]/" if ":" in ip else f"http://{ip}/"
+        with pytest.raises(ValueError):
+            _PermissiveURLValidator().validate_url_for_request(url)
+
+    def test_cgnat_rejected_at_embed_gate(self):
+        # Plain IPv4 literals pass the embed shape check, so this exercises
+        # the patched validator through the real gate instead of the shape
+        # regex that filters bracketed IPv6.
+        with pytest.raises(InvalidUrlError):
+            validate_url("http://100.64.0.1/x.png", "url")
+
+    @pytest.mark.parametrize(
+        "ip",
+        ["93.184.216.34", "8.8.8.8", "2606:4700::1111", "::ffff:8.8.8.8"],
+    )
+    def test_public_addresses_accepted(self, ip):
+        url = f"https://[{ip}]/" if ":" in ip else f"https://{ip}/"
+        assert _PermissiveURLValidator().validate_url_for_request(url) == (
+            ip,
+            "1.2.3.4",
+        )
+
+    @pytest.mark.parametrize(
+        "url",
+        ["https://example.com/x.png", "https://93.184.216.34/x.png"],
+    )
+    def test_public_url_accepted_at_embed_gate(self, url):
+        assert validate_url(url, "url") == url
