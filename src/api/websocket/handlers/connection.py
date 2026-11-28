@@ -2,6 +2,7 @@
 Connection handlers - Handle connection-related opcodes (heartbeat, identify, resume).
 """
 
+import asyncio
 from collections import OrderedDict
 from typing import Optional, Dict, Any, Tuple, TYPE_CHECKING
 
@@ -413,10 +414,16 @@ class ConnectionHandler:
         token_info: Optional[TokenInfo] = None,
     ) -> Dict[str, Any]:
         """Build the READY event payload."""
-        user_data: Dict[str, Any] = {"id": str(user_id)}
-        guilds = []
 
-        if self._auth:
+        # The user row, presence status and guild list are independent reads:
+        # each is keyed only by the already-verified ``user_id`` and fills a
+        # disjoint part of the payload. Gathering them removes three
+        # sequential threadpool round trips per IDENTIFY without changing any
+        # value, fallback or authorization decision.
+        async def _resolve_user_data() -> Dict[str, Any]:
+            fallback = {"id": str(user_id)}
+            if not self._auth:
+                return fallback
             # Verification already resolved the user row's username into
             # TokenInfo. Reuse that verified value instead of issuing a second
             # user-row read on every connection. Only a missing/partial verdict
@@ -427,71 +434,80 @@ class ConnectionHandler:
                 else None
             )
             if verified_username:
-                user_data = {
+                return {
                     "id": str(user_id),
                     "username": verified_username,
                     "discriminator": "0",
                     "avatar": None,
                     "bot": False,
                 }
-            else:
-                try:
-                    user = await run_in_threadpool(self._auth.get_user, user_id)
-                    if user:
-                        user_data = {
-                            "id": str(user_id),
-                            "username": user.username,
-                            "discriminator": "0",
-                            "avatar": None,
-                            "bot": False,
-                        }
-                except Exception as member_error:
-                    logger.debug(
-                        f"ready payload member lookup failed: {member_error}"
-                    )
+            try:
+                user = await run_in_threadpool(self._auth.get_user, user_id)
+                if user:
+                    return {
+                        "id": str(user_id),
+                        "username": user.username,
+                        "discriminator": "0",
+                        "avatar": None,
+                        "bot": False,
+                    }
+            except Exception as member_error:
+                logger.debug(f"ready payload member lookup failed: {member_error}")
+            return fallback
 
-        # P1 parity: the client reads data.user.presence.status on boot to
-        # honour the server-known status (including a persisted idle/dnd).
-        # Without this object every reconnect silently reset to "online".
-        presence_status = "online"
-        if self._presence:
+        async def _resolve_presence_status() -> str:
+            # P1 parity: the client reads data.user.presence.status on boot to
+            # honour the server-known status (including a persisted idle/dnd).
+            # Without this object every reconnect silently reset to "online".
+            if not self._presence:
+                return "online"
             try:
                 status_enum = await self._read_presence_status(
                     status_memo if status_memo is not None else _StatusMemo(),
                     user_id,
                 )
-                presence_status = (
+                return (
                     status_enum.value
                     if hasattr(status_enum, "value")
                     else str(status_enum)
                 )
             except Exception as status_error:
                 logger.debug(f"ready payload presence status failed: {status_error}")
-        user_data["presence"] = {"status": presence_status}
+                return "online"
 
-        # Resolve guilds through the INJECTED servers boundary only, so the
-        # handler stays fully self-contained (and unit tests never touch a
-        # live database). Reaching into the process-global ``src.api`` here
-        # used to fire a real ``get_servers`` query from an AnyIO worker
-        # thread on every identify; each distinct worker thread then held a
-        # SQLite pool connection in thread-local state forever, exhausting
-        # the shared pool (max 16) and stalling later identifies for the
-        # full connect timeout. The gateway always injects the servers
-        # module, so a handler without one simply reports no guilds.
-        servers_mod = self._servers
-        if servers_mod:
+        async def _resolve_guilds() -> list:
+            # Resolve guilds through the INJECTED servers boundary only, so the
+            # handler stays fully self-contained (and unit tests never touch a
+            # live database). Reaching into the process-global ``src.api`` here
+            # used to fire a real ``get_servers`` query from an AnyIO worker
+            # thread on every identify; each distinct worker thread then held a
+            # SQLite pool connection in thread-local state forever, exhausting
+            # the shared pool (max 16) and stalling later identifies for the
+            # full connect timeout. The gateway always injects the servers
+            # module, so a handler without one simply reports no guilds.
+            servers_mod = self._servers
+            if not servers_mod:
+                return []
             try:
                 servers = await run_in_threadpool(servers_mod.get_servers, user_id)
-                for server in servers or []:
-                    guilds.append(
-                        {
-                            "id": str(server.id),
-                            "name": server.name,
-                            "unavailable": False,
-                        }
-                    )
+                return [
+                    {
+                        "id": str(server.id),
+                        "name": server.name,
+                        "unavailable": False,
+                    }
+                    for server in servers or []
+                ]
             except Exception as payload_error:
                 logger.debug(f"ready payload enrichment failed: {payload_error}")
+                return []
+
+        user_data, presence_status, guilds = await asyncio.gather(
+            _resolve_user_data(),
+            _resolve_presence_status(),
+            _resolve_guilds(),
+        )
+        user_data["presence"] = {"status": presence_status}
 
         return {
             "v": 10,
