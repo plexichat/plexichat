@@ -229,7 +229,20 @@ class SumManagerSnapshots(SumManagerProtocol):
             import utils.logger as logger
 
             logger.debug("PlexiSum update emit failed", exc_info=True)
-        return self.get_workbook(user_id, workbook_id)
+        # ``workbook`` was resolved and authorized by the ``_workbook`` call
+        # above. Reusing it for hydration avoids a second SELECT of the same
+        # row and a second run of the same ``_authorize`` live gate.
+        # The blob promotion changed current_revision and updated_at, so
+        # project those from the values just written; every other field
+        # get_workbook() reads (identity, scope, owner, permissions) is
+        # untouched by a revision publish. get_workbook() discards this
+        # prefetch unless it carries a genuine integer id matching
+        # workbook_id, so a stale/attacker-shaped row still falls back to the
+        # live-gated read.
+        projected = dict(workbook)
+        projected["current_revision"] = revision
+        projected["updated_at"] = now
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
     # ── sheet management ─────────────────────────────────────────────────────
 
