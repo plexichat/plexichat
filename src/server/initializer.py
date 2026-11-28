@@ -86,10 +86,12 @@ def backfill_automod_default_rules(db: Any, automod_module: Any = None) -> int:
         all_servers = cast(_ServerQueryDatabase, db).fetch_all(
             "SELECT id, owner_id FROM srv_servers WHERE deleted = 0"
         )
-        server_count = 0
+        # ``all_servers`` is a materialised list, so its length is the server
+        # count. Incrementing per row recomputed a value len() already gives
+        # in O(1).
+        server_count = len(all_servers)
         for srv in all_servers:
             automod_module.ensure_default_rules(srv["id"], srv["owner_id"])
-            server_count += 1
         if server_count:
             logger.info(
                 "Verified automod rules across %d server(s)",
