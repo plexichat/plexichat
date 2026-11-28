@@ -218,7 +218,16 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
 
 
 def _seed_default_admin_roles(db, admin_id: int, now: int) -> None:
-    """Create the system super-admin role and a delegable standard role."""
+    """Create the system super-admin role and a delegable standard role.
+
+    ``admin.setup()`` runs in every worker, so two workers can reach this seed
+    at the same time on a fresh install. Every write below is therefore an
+    atomic create-if-absent: the role name and the assignment pair are
+    UNIQUE/PK in the schema, so a racing insert is ignored instead of aborting
+    one worker's startup. After a conflicting insert the surviving row is
+    re-read so both workers converge on the same role id and the assignment
+    never points at a row that lost the race.
+    """
     import json
     import utils.logger as logger
     from src.utils.encryption import generate_snowflake_id
@@ -238,12 +247,38 @@ def _seed_default_admin_roles(db, admin_id: int, now: int) -> None:
             super_admin.get("id") if isinstance(super_admin, dict) else super_admin[0]
         )
     else:
-        super_admin_id = generate_snowflake_id()
-        db.execute(
-            """INSERT INTO admin_roles
-               (id, name, description, permissions, created_at, created_by, is_system, position)
-               VALUES (?, 'super_admin', 'Full system access with all permissions', ?, ?, ?, 1, 100)""",
-            (super_admin_id, json.dumps({"*": True}), now, admin_id),
+        db.insert_or_ignore(
+            "admin_roles",
+            [
+                "id",
+                "name",
+                "description",
+                "permissions",
+                "created_at",
+                "created_by",
+                "is_system",
+                "position",
+            ],
+            (
+                generate_snowflake_id(),
+                "super_admin",
+                "Full system access with all permissions",
+                json.dumps({"*": True}),
+                now,
+                admin_id,
+                1,
+                100,
+            ),
+        )
+        # Another worker may have inserted first. Re-read the winner so the
+        # assignment below never points at a row that lost the insert race.
+        super_admin = db.fetch_one(
+            "SELECT id FROM admin_roles WHERE name = ?", ("super_admin",)
+        )
+        if not super_admin:
+            raise RuntimeError("Failed to seed the super_admin role")
+        super_admin_id = (
+            super_admin.get("id") if isinstance(super_admin, dict) else super_admin[0]
         )
 
     # A forced reset deletes the admin row but leaves the system roles in
@@ -251,7 +286,8 @@ def _seed_default_admin_roles(db, admin_id: int, now: int) -> None:
     # was empty, so resetting an existing install recreated ``admin`` with no
     # role at all and every permission-gated endpoint answered 403 while login
     # still succeeded. Always ensure the built-in account is tied to the
-    # existing super-admin role.
+    # existing super-admin role. The ON CONFLICT guard keeps this atomic when
+    # two workers seed the same account concurrently.
     assigned = db.fetch_one(
         """SELECT 1 AS assigned FROM admin_role_assignments
            WHERE admin_id = ? AND role_id = ?""",
@@ -260,7 +296,7 @@ def _seed_default_admin_roles(db, admin_id: int, now: int) -> None:
     if not assigned:
         db.execute(
             """INSERT INTO admin_role_assignments (admin_id, role_id, assigned_at, assigned_by)
-               VALUES (?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?) ON CONFLICT (admin_id, role_id) DO NOTHING""",
             (admin_id, super_admin_id, now, admin_id),
         )
 
@@ -270,16 +306,27 @@ def _seed_default_admin_roles(db, admin_id: int, now: int) -> None:
         "SELECT id FROM admin_roles WHERE name = ?", ("support_admin",)
     )
     if not standard:
-        standard_id = generate_snowflake_id()
-        db.execute(
-            """INSERT INTO admin_roles
-               (id, name, description, permissions, created_at, created_by, is_system, position)
-               VALUES (?, 'support_admin', 'Limited administrative access', ?, ?, ?, 0, 10)""",
+        db.insert_or_ignore(
+            "admin_roles",
+            [
+                "id",
+                "name",
+                "description",
+                "permissions",
+                "created_at",
+                "created_by",
+                "is_system",
+                "position",
+            ],
             (
-                standard_id,
+                generate_snowflake_id(),
+                "support_admin",
+                "Limited administrative access",
                 json.dumps({"admin.read": True, "admin.edit": True}),
                 now,
                 admin_id,
+                0,
+                10,
             ),
         )
 
