@@ -249,6 +249,18 @@ class BotMixin(AuthManagerProtocol):
         return bot
 
     def disable_bot(self, owner_id: int, bot_id: int) -> bool:
+        # Owner-only mutation: gate on the authoritative row with the same
+        # genuine-integer check the sibling owner operations use. A bare SQL
+        # ``owner_id = ?`` comparison lets a malformed-but-coercible stored
+        # owner id (``100.0``, ``True``, ``"100"``) coerce to a stranger's id
+        # and hand them the ability to kill this bot's token.
+        bot_row = self._db.fetch_one(
+            "SELECT owner_id FROM auth_bots WHERE id = ?", (bot_id,)
+        )
+        if not bot_row:
+            raise UserNotFoundError("Bot not found")
+        if not _is_genuine_bot_owner(bot_row["owner_id"], owner_id):
+            raise PermissionDeniedError("Bot not found or not owned by you")
         cursor = self._db.execute(
             "UPDATE auth_bots SET disabled = 1 WHERE id = ? AND owner_id = ?",
             (bot_id, owner_id),
@@ -261,6 +273,15 @@ class BotMixin(AuthManagerProtocol):
         return True
 
     def enable_bot(self, owner_id: int, bot_id: int) -> bool:
+        # Mirror of ``disable_bot``: re-enabling a bot revives its token, so
+        # the same genuine-owner gate applies before the write.
+        bot_row = self._db.fetch_one(
+            "SELECT owner_id FROM auth_bots WHERE id = ?", (bot_id,)
+        )
+        if not bot_row:
+            raise UserNotFoundError("Bot not found")
+        if not _is_genuine_bot_owner(bot_row["owner_id"], owner_id):
+            raise PermissionDeniedError("Bot not found or not owned by you")
         cursor = self._db.execute(
             "UPDATE auth_bots SET disabled = 0 WHERE id = ? AND owner_id = ?",
             (bot_id, owner_id),
