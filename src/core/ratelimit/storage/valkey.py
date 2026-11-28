@@ -619,6 +619,11 @@ class ValkeyStorage(RateLimitStorage):
         The lock name matches the async mutators, the public lock helpers and
         the token-bucket path (``extlock:<key>``), so every writer serialises
         on the same lock. Data itself stays under ``full_key``.
+        A broker error during the read-modify-write is equally unsafe: the
+        authoritative bucket is unchanged, so returning ``default`` would
+        report a deduction that never happened. Raise
+        :class:`RateLimitStoreUnavailable` in that case too, matching
+        :meth:`update_bucket`.
         """
         client = get_client()
         if not client or not is_available():
@@ -638,8 +643,10 @@ class ValkeyStorage(RateLimitStorage):
             bucket = _bucket_state(client, full_key) or {}
             result = mutate(bucket)
             client.set_json(full_key, bucket, ttl=self.DEFAULT_BUCKET_TTL)
-        except ValkeyOperationError:
-            return default
+        except ValkeyOperationError as exc:
+            raise RateLimitStoreUnavailable(
+                f"rate-limit bucket write failed for {key!r}: {exc}"
+            ) from exc
         finally:
             # The client verifies the token before deleting the lock key, so
             # a late holder cannot free a lock another worker now owns.
@@ -935,9 +942,11 @@ class ValkeyStorage(RateLimitStorage):
 
         The lock is held across the whole get->mutate->set sequence, so two
         workers (or the blocking path) cannot lose each other's update.
-        Returns ``default`` when the backend is unavailable or errors, but
-        FAILS CLOSED (raises) when the distributed lock cannot be acquired --
-        an unlocked read-modify-write silently drops the counter deduction.
+        Returns ``default`` only when the backend is unavailable. A broker
+        error during the read-modify-write, or an unacquirable distributed
+        lock, FAILS CLOSED (raises ``RateLimitStoreUnavailable``): the
+        authoritative bucket is unchanged, so reporting ``default`` would
+        claim a deduction that never happened.
         """
         client = get_client()
         if not client or not is_available():
@@ -956,8 +965,10 @@ class ValkeyStorage(RateLimitStorage):
             bucket = await _abucket_state(client, full_key) or {}
             result = mutate(bucket)
             await client.aset_json(full_key, bucket, ttl=self.DEFAULT_BUCKET_TTL)
-        except ValkeyError:
-            return default
+        except ValkeyError as exc:
+            raise RateLimitStoreUnavailable(
+                f"rate-limit bucket write failed for {key!r}: {exc}"
+            ) from exc
         finally:
             await client.arelease_lock(f"extlock:{key}", token)
         # Prune after the lock is released (see _locked_update).
