@@ -48,6 +48,40 @@ _PEPPER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_RETRY_SECONDS = 0.02
 
+# A KEK change must NEVER invalidate the whole shared Valkey keyspace. Every
+# worker uses the same prefixed keyspace, so a bare ``*`` pattern SCANs
+# and DELs the coordination state of the entire fleet: Snowflake node-id leases
+# (``snowflake:node-lease:*``), distributed locks (``lock:*``), rate-limit
+# buckets (``ratelimit:*``), OTP replay claims (``admin_otp_claim:*``) and
+# gateway/presence leases. Losing those mid-rotation lets two workers claim the
+# same snowflake id, breaks mutual exclusion and drops live credentials. Only
+# read-cache namespaces that can hold decrypted key material are dropped; this
+# tuple is fixed and small, so no caller can widen the scope at runtime.
+_KEK_CACHE_INVALIDATION_PREFIXES = (
+    "cache:",
+    "token_verify:",
+    "user_data:",
+    "user_by_username:",
+    "user_profile:",
+    "current_user_api:",
+)
+
+
+def _invalidate_kek_bound_cache() -> int:
+    """Drop KEK-sensitive cache keys only, never the shared keyspace.
+
+    Returns the total number of entries invalidated. Cache invalidation is
+    best effort here: the decryption failure itself is the fail-closed
+    decision, so a partial failure still returns what was cleared.
+    """
+    from src.core.database import invalidate_pattern
+
+    total = 0
+    for prefix in _KEK_CACHE_INVALIDATION_PREFIXES:
+        total += int(invalidate_pattern(f"{prefix}*") or 0)
+    return total
+
+
 
 class Keyring:
     """
@@ -351,9 +385,9 @@ class Keyring:
             try:
                 from src.core.database import invalidate_pattern
 
-                count = invalidate_pattern("*")
+                count = _invalidate_kek_bound_cache()
                 logger.warning(
-                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys."
+                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys in bounded cache namespaces."
                 )
             except Exception as ce:
                 logger.error(
