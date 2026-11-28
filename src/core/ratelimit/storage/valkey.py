@@ -3,8 +3,10 @@ Valkey storage backend for rate limiting.
 Distributed implementation for multi-instance deployments.
 """
 
+import json
+import math
 import time
-from typing import Optional, List, Dict, Any, Callable, cast
+from typing import Optional, List, Dict, Any, Callable
 
 from src.core.database.valkey_client import (
     get_client,
@@ -14,6 +16,120 @@ from src.core.database.valkey_client import (
 )
 from ..exceptions import RateLimitStoreUnavailable
 from .base import RateLimitStorage
+
+
+# --- Bounded decode of the peer-writable shared bucket state ---------------
+# Bucket JSON under ``ratelimit:<key>`` is written into the shared Valkey tier
+# by whichever worker spent a token / updated a counter, and every sibling
+# worker reads it back. A peer with cache-write access can therefore plant an
+# arbitrary JSON document under a bucket key. The old reader called
+# ``get_json`` (plain ``json.loads``, no shape bound) and installed the decoded
+# mapping directly as the mutable bucket that is written straight back. An
+# oversized or deeply nested document could exhaust this worker's
+# memory/stack on every bucket check and poison the enforcement state. Decode
+# under hard byte/depth/node/key/string ceilings instead and fail closed
+# (``None`` -> empty bucket) on any violation, so the caller recomputes from
+# an authoritative increment rather than trusting the poisoned snapshot.
+MAX_BUCKET_STATE_BYTES = 64 * 1024
+MAX_BUCKET_STATE_DEPTH = 12
+MAX_BUCKET_STATE_NODES = 1024
+MAX_BUCKET_STATE_KEYS = 128
+MAX_BUCKET_STATE_KEY_CHARS = 256
+MAX_BUCKET_STATE_STRING_CHARS = 16 * 1024
+MAX_BUCKET_STATE_SEQUENCE = 512
+
+
+def decode_bucket_state(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded bucket-state mapping, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from the shared tier (the byte ceiling is
+    applied BEFORE ``json.loads`` can allocate for it) or an already-decoded
+    mapping from a client/fake exposing only the higher-level JSON helper.
+    The shape walk is iterative so attacker-controlled nesting can never
+    exhaust the Python stack. ``raw`` is never mutated.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except UnicodeEncodeError:
+            return None
+        # Pre-parse ceiling: a peer cannot pin unbounded json.loads work.
+        if not encoded or len(encoded) > MAX_BUCKET_STATE_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError, RecursionError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict):
+        return None
+    nodes = 0
+    total_bytes = 0
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_BUCKET_STATE_NODES or depth > MAX_BUCKET_STATE_DEPTH:
+            return None
+        if node is None or isinstance(node, bool):
+            total_bytes += 5
+        elif isinstance(node, int):
+            total_bytes += 20
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return None
+            total_bytes += 24
+        elif isinstance(node, str):
+            if len(node) > MAX_BUCKET_STATE_STRING_CHARS:
+                return None
+            encoded_len = len(node.encode("utf-8"))
+            if encoded_len > MAX_BUCKET_STATE_STRING_CHARS:
+                return None
+            total_bytes += encoded_len
+        elif isinstance(node, (list, tuple)):
+            if len(node) > MAX_BUCKET_STATE_SEQUENCE:
+                return None
+            total_bytes += 1
+            for item in node:
+                stack.append((item, depth + 1))
+        elif isinstance(node, dict):
+            if len(node) > MAX_BUCKET_STATE_KEYS:
+                return None
+            total_bytes += 1
+            for key, item in node.items():
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or len(key) > MAX_BUCKET_STATE_KEY_CHARS
+                ):
+                    return None
+                total_bytes += len(key.encode("utf-8"))
+                stack.append((item, depth + 1))
+        else:
+            # Unexpected Python object from the shared tier: never reflect it.
+            return None
+        if total_bytes > MAX_BUCKET_STATE_BYTES:
+            return None
+    return value
+
+
+def _bucket_state(client: Any, full_key: str) -> Optional[Dict[str, Any]]:
+    """Bounded, fail-closed read of a shared bucket (blocking client)."""
+    raw = client.get(full_key) if hasattr(client, "get") else None
+    candidate = raw if raw is not None else client.get_json(full_key)
+    return decode_bucket_state(candidate) if candidate is not None else None
+
+
+async def _abucket_state(client: Any, full_key: str) -> Optional[Dict[str, Any]]:
+    """Bounded, fail-closed read of a shared bucket (async client)."""
+    raw = await client.aget(full_key) if hasattr(client, "aget") else None
+    candidate = raw if raw is not None else await client.aget_json(full_key)
+    return decode_bucket_state(candidate) if candidate is not None else None
+
+
 
 
 # The token-bucket evaluation is one Lua script shared by the blocking and the
@@ -360,7 +476,7 @@ class ValkeyStorage(RateLimitStorage):
 
         full_key = self._get_key(key)
         try:
-            return cast(Optional[Dict[str, Any]], client.get_json(full_key))
+            return _bucket_state(client, full_key)
         except ValkeyOperationError:
             return None
 
@@ -463,7 +579,9 @@ class ValkeyStorage(RateLimitStorage):
                 f"could not acquire distributed rate-limit lock for {key!r}"
             )
         try:
-            bucket = cast(Dict[str, Any], client.get_json(full_key) or {})
+            # Peer-writable shared bucket: decode under hard bounds before
+            # the mapping is mutated and written back (fail closed).
+            bucket = _bucket_state(client, full_key) or {}
             result = mutate(bucket)
             client.set_json(full_key, bucket, ttl=self.DEFAULT_BUCKET_TTL)
         except ValkeyOperationError:
@@ -780,7 +898,8 @@ class ValkeyStorage(RateLimitStorage):
                 f"could not acquire distributed rate-limit lock for {key!r}"
             )
         try:
-            bucket = cast(Dict[str, Any], await client.aget_json(full_key) or {})
+            # Bounded decode of the peer-writable shared bucket (fail closed).
+            bucket = await _abucket_state(client, full_key) or {}
             result = mutate(bucket)
             await client.aset_json(full_key, bucket, ttl=self.DEFAULT_BUCKET_TTL)
         except ValkeyError:
@@ -798,7 +917,7 @@ class ValkeyStorage(RateLimitStorage):
 
         full_key = self._get_key(key)
         try:
-            return cast(Optional[Dict[str, Any]], await client.aget_json(full_key))
+            return await _abucket_state(client, full_key)
         except ValkeyError:
             return None
 
@@ -1048,7 +1167,8 @@ class ValkeyStorage(RateLimitStorage):
                 f"could not acquire distributed rate-limit lock for {key!r}"
             )
         try:
-            state = cast(Dict[str, Any], await client.aget_json(full_key) or {})
+            # Bounded decode of the peer-writable shared bucket (fail closed).
+            state = await _abucket_state(client, full_key) or {}
             mutate_fn(state)
             int_ttl = int(ttl) if ttl is not None else self.DEFAULT_BUCKET_TTL
             await client.aset_json(full_key, state, ttl=int_ttl)
