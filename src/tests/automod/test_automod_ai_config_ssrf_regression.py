@@ -19,8 +19,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-import src
-
 
 @contextmanager
 def _schema_without_app():
@@ -54,16 +52,11 @@ with _schema_without_app():
     from src.api.schemas.admin.automod import AutomodConfigUpdateRequest
 
 # Importing the schema also wires ``src.api`` onto its parent as an attribute.
-# A later ``import src.api as api`` resolves through that parent attribute
-# instead of ``sys.modules``, so tests that swap ``sys.modules["src.api"]`` for
-# a double would receive the real module.  Pytest imports every collected test
-# module before any test runs, so drop the parent attribute at import time (as
-# the replay-sanitize test does) to keep both sys.modules-based patching and
-# real-package imports working in a combined run.  The context manager above
-# already removes the stub from sys.modules and from the parent; this pop also
-# covers the case where the real package was wired onto the parent, so neither
-# side's import residue leaks into later tests.
-src.__dict__.pop("api", None)
+# The stub above is removed from both places when it is dropped; the real
+# package's attribute is deliberately left in place now.  Popping it at
+# collection time used to leave every worker without ``src.api`` for the rest
+# of the session, which broke ``monkeypatch.setattr("src.api.<name>", ...)``
+# in unrelated tests, so this module no longer touches the parent attribute.
 
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]

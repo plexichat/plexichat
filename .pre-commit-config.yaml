@@ -121,3 +121,16 @@ repos:
         pass_filenames: false
         #  Reads the two lock files and nothing else; see pip-audit above.
         files: ^requirements/(base|dev)[^/]*\.(txt|in)$
+
+      #  Two migrations may never claim the same version. The tracker records
+      #  applied history and checksums per version, so a duplicate is one
+      #  migration that can never run plus a server that refuses to start on
+      #  every install that applied the other one ("Migration NNN is BLOCKED:
+      #  checksum mismatch with recorded history"). Renumbering also has to
+      #  update the docstring, which the same gate checks.
+      - id: migration-versions
+        name: migration versions unique
+        entry: python ci-tooling/check_migration_versions.py
+        language: system
+        pass_filenames: false
+        files: ^src/core/migrations/migrations/.*\.py$

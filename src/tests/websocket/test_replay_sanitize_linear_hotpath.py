@@ -16,20 +16,17 @@ A deque-based eviction keeps exact FIFO order and stays linear.
 
 import time
 
-import src
 import src.api.websocket.session as smod
 from src.api.websocket.session import Session
 
 # Importing ``src.api.websocket.session`` wires the real ``src.api`` package
 # onto its parent as the ``src.api`` attribute (in addition to sys.modules).
-# A later ``import src.api as api`` then resolves through that parent
-# attribute rather than sys.modules, so a test that swaps
-# ``sys.modules["src.api"]`` for a double still receives the *real* module
-# (see the recent-chat read-gate batching tests, which fail closed on the real
-# servers graph).  Pytest imports every collected test module before any test
-# runs, so this needs to happen at import time: drop the attribute the import
-# added so sys.modules-based patching keeps working in a combined run.
-src.__dict__.pop("api", None)
+# The attribute used to be dropped here so that ``sys.modules``-based doubles
+# would win, but that pop runs at collection time for every worker and left the
+# package without its ``api`` attribute for the whole session, so any later
+# ``monkeypatch.setattr("src.api.<name>", ...)`` failed with "module 'src' has
+# no attribute 'api'".  Tests that need a double install it on the module
+# object they exercise; the attribute is left alone.
 
 N = 10_000
 # With size measurement stubbed, the shifting loop takes well over 100ms at

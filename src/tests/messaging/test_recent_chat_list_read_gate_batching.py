@@ -131,7 +131,11 @@ def _fake_api(monkeypatch):
     fake = ModuleType("src.api")
     holder = {"servers": None}
     fake.get_servers = lambda: holder["servers"]
+    # ``import src.api as api`` binds the parent package attribute first, so
+    # replacing ``sys.modules`` alone is not enough once any other test module
+    # in the process has imported the real API; the stub must own both.
     monkeypatch.setitem(sys.modules, "src.api", fake)
+    monkeypatch.setattr(sys.modules["src"], "api", fake, raising=False)
     return holder
 
 

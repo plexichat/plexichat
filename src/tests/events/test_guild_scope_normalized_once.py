@@ -68,7 +68,11 @@ class _RecordingCache:
 def _stub_api(monkeypatch):
     """Isolate the resolver from the (slow, route-heavy) src.api package."""
     api_stub = types.ModuleType("src.api")
+    # ``import src.api as api`` binds the parent package attribute first, so
+    # replacing ``sys.modules`` alone is not enough once any other test module
+    # in the process has imported the real API; the stub must own both.
     monkeypatch.setitem(sys.modules, "src.api", api_stub)
+    monkeypatch.setattr(sys.modules["src"], "api", api_stub, raising=False)
     return api_stub
 
 

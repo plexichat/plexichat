@@ -50,6 +50,25 @@ supplychain:pinned_deps:
     - python ci-tooling/check_pinned_deps.py
   allow_failure: false
 
+# A migration's version is its filename prefix, and the tracker keys applied
+# history (and the checksum it re-verifies at startup) by that number. Two
+# files sharing one number means the second can never apply, and every install
+# that applied the first refuses to boot with "Migration NNN is BLOCKED:
+# checksum mismatch with recorded history" -- which is how two `015_*`
+# migrations reached dev. This gate rejects the condition before it ships, and
+# also catches a renumber that left the old number in the docstring.
+supplychain:migration_versions:
+  stage: security
+  timeout: 10m
+  image: python:3.14.8-slim-trixie
+  needs: []
+  rules:
+    - if: '$RUN_LIVE_SMOKE != "1"'
+  before_script: []
+  script:
+    - python ci-tooling/check_migration_versions.py
+  allow_failure: false
+
 # A token is a capability, so the gates below deliberately declare none: they
 # read the checkout and the policy files, and nothing else. The permission
 # checker enforces the same rule on every other job -- privileged variables
