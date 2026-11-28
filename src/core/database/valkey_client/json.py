@@ -57,10 +57,13 @@ class JSONMixin(ValkeyClientBase):
         # DEV bounded decoder: reject oversized/malformed shared values.
         bounded = decode_bounded_json(value)
         # Branch shared-cache decoder: enforce the equivalent bound on the
-        # cache side as well (both decoders must accept the value).
+        # cache side as well (both decoders must accept the value). The bounded
+        # decode above already performed the single json.loads of the raw blob;
+        # hand it the decoded object so this pass only re-checks shape instead
+        # of parsing the identical bytes a second time.
         from ..cache.bounded import decode_cached_value
 
-        decoded = decode_cached_value(value)
+        decoded = decode_cached_value(bounded) if bounded is not None else None
         if bounded is None or decoded is None:
             logger.warning(
                 f"Rejected oversized/malformed shared JSON value for {key}"
@@ -77,7 +80,9 @@ class JSONMixin(ValkeyClientBase):
         bounded = decode_bounded_json(value)
         from ..cache.bounded import decode_cached_value
 
-        decoded = decode_cached_value(value)
+        # Reuse the single parse done by decode_bounded_json above; the cache
+        # decoder only has to re-validate the shape of that decoded object.
+        decoded = decode_cached_value(bounded) if bounded is not None else None
         if bounded is None or decoded is None:
             logger.warning(
                 f"Rejected oversized/malformed shared JSON value (async) for {key}"
@@ -122,7 +127,10 @@ class JSONMixin(ValkeyClientBase):
             if value is None:
                 continue
             bounded = decode_bounded_json(value)
-            cached = decode_cached_value(value)
+            # One json.loads per value: the bounded decode already parsed the
+            # text, so validate the decoded object's shape instead of re-parsing
+            # the same bytes.
+            cached = decode_cached_value(bounded) if bounded is not None else None
             if bounded is None or cached is None:
                 # DEV: warn about the rejected value and skip it.
                 logger.warning(
