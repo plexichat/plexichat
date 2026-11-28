@@ -48,7 +48,13 @@ from typing import Dict, Optional
 
 import utils.logger as logger
 
-LEASE_PREFIX = "snowflake:node-lease:"
+# Shared broker keys live under the repo key_prefix (default "plexichat:").
+# Build the lease key with that canonical namespace so a lightweight client
+# that does not apply ValkeyClient._prefixed_key cannot drop a bare
+# "snowflake:node-lease:<id>" key into another app/environment on the same
+# broker. The wrapper is idempotent for already-prefixed keys, so SET NX
+# claim, token refresh and owner-validated release keep identical semantics.
+LEASE_PREFIX = "plexichat:snowflake:node-lease:"
 DEFAULT_LEASE_TTL = 300  # seconds
 NODE_ID_SPACE = 1024  # 10 bits: 5-bit datacenter + 5-bit worker
 
