@@ -854,15 +854,31 @@ async def get_pinned_messages(
                 polls_mod=api.get_polls(),
             )
 
-        _, author_cache, poll_results_map = await asyncio.gather(
+        async def _resolve_suppressed_ids() -> set:
+            # This read is independent of the other page enrichments: it is
+            # keyed only by the message ids the already-authorized pins lookup
+            # returned and fills the disjoint ``suppress_embeds`` field. The
+            # batch helper keeps its own per-id fallback, so a slow embeds
+            # query no longer serializes behind the other reads.
+            return await run_in_threadpool(
+                batch_embed_suppressed_ids,
+                [m.id for m in messages if getattr(m, "id", None) is not None],
+                embeds_mod=api.get_embeds(),
+            )
+
+        results = await asyncio.gather(
             _resolve_attachment_file_ids(),
             _resolve_authors(),
             _resolve_poll_results(),
+            _resolve_suppressed_ids(),
+            return_exceptions=True,
         )
-        suppressed_ids = batch_embed_suppressed_ids(
-            [m.id for m in messages if getattr(m, "id", None) is not None],
-            embeds_mod=api.get_embeds(),
-        )
+        _, author_cache, poll_results_map, suppressed_ids = results
+        # Preserve the original failure ordering: a failed suppression read
+        # aborted only after the other three enrichment reads had resolved.
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         result = []
         for m in messages:
             author_id = m.author_id
