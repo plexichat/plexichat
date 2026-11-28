@@ -401,6 +401,31 @@ def _query_reads_invite_state(query: str) -> bool:
     return bool(_INVITE_STATE_TABLE_RE.search(query))
 
 
+# Role-assignment and role-permission rows carry the authorization state
+# behind every server permission verdict. ``get_permissions_bulk`` and
+# ``get_channel_view_user_ids`` read ``srv_member_roles`` joined with
+# ``srv_roles`` through ``Database.fetch_all``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's role revocation (DELETE from ``srv_member_roles``) or
+# permission change (UPDATE ``srv_roles.permissions``) cannot clear this
+# instance's cached rows, so a stale grant kept authorizing access here
+# until the short TTL expired. Reads touching either table bypass both
+# lookup and fill. Word-boundary matching fails closed: an over-match only
+# disables a short-lived cache; an under-match re-opens the stale grant.
+_MEMBER_ROLE_STATE_TABLE_RE = re.compile(r"\bsrv_member_roles\b", re.IGNORECASE)
+_ROLE_STATE_TABLE_RE = re.compile(r"\bsrv_roles\b", re.IGNORECASE)
+
+
+def _query_reads_member_role_state(query: str) -> bool:
+    """True when a SELECT reads member-role assignment authorization state."""
+    return bool(_MEMBER_ROLE_STATE_TABLE_RE.search(query))
+
+
+def _query_reads_role_state(query: str) -> bool:
+    """True when a SELECT reads role permission-grant authorization state."""
+    return bool(_ROLE_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -986,6 +1011,8 @@ class DatabaseExecutionMixin:
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
             or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1067,6 +1094,8 @@ class DatabaseExecutionMixin:
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
             or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
