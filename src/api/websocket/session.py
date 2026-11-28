@@ -52,6 +52,17 @@ MAX_GLOBAL_CONNECTIONS_PER_USER = 256
 #: Maximum members packed into one registry SREM while capping the shared set.
 _CONNECTION_REGISTRY_SREM_CHUNK = 100
 
+#: Request-path counts must never materialise the whole shared registry SET.
+#: SSCAN it in small pages and stop after a bounded number of members/pages.
+#: The write side hard-caps the key at ``MAX_GLOBAL_CONNECTIONS_PER_USER``, so a
+#: larger key can only come from a peer running older code or writing it directly.
+_CONNECTION_REGISTRY_SCAN_PAGE = 64
+_CONNECTION_REGISTRY_SCAN_CAP = MAX_GLOBAL_CONNECTIONS_PER_USER
+_CONNECTION_REGISTRY_SCAN_PAGES = (
+    (_CONNECTION_REGISTRY_SCAN_CAP + _CONNECTION_REGISTRY_SCAN_PAGE - 1)
+    // _CONNECTION_REGISTRY_SCAN_PAGE
+)
+
 #: Atomic cross-worker connection teardown. Releasing a socket mutates three
 #: related shared keys: the authoritative ``conn:<id>:info`` hash, the global
 #: ``stats:total_connections`` counter and this user's registry SET member.
@@ -84,6 +95,51 @@ def connection_registry_key(user_id: int) -> str:
     """Key of the cross-worker gateway connection set for ``user_id``."""
     return f"{CONNECTION_REGISTRY_PREFIX}{user_id}"
 
+
+def _bounded_registry_members(client: Any, key: str) -> tuple:
+    """Return ``(members, complete)`` for the shared connection-registry SET.
+
+    ``gateway:connections:<uid>`` is written by every worker, so one large key
+    used to be read into a full Python set on every worker that counted sockets
+    for the admission decision. Read it with paged ``SSCAN`` instead: each page
+    is capped and the scan stops after a bounded number of members/pages. A
+    truncated or failed scan is reported as incomplete so the caller fails
+    closed instead of undercounting and admitting another socket.
+
+    A client with no SSCAN surface degrades to the legacy SMEMBERS read and is
+    reported complete, so older brokers/clients keep their existing behaviour.
+    """
+    scan = getattr(client, "sscan", None)
+    if not callable(scan):
+        return set(client.smembers(key)), True
+
+    members: Set[Any] = set()
+    cursor = 0
+    pages = 0
+    while True:
+        try:
+            result = scan(key, cursor, count=_CONNECTION_REGISTRY_SCAN_PAGE)
+        except Exception:
+            # Broker error: no trustworthy view of the set -> fail closed.
+            return set(), False
+        try:
+            next_cursor, batch = result
+            next_cursor = int(next_cursor)
+            batch_iter = iter(batch)
+        except (TypeError, ValueError):
+            # Not a real SSCAN implementation (e.g. a loose stub): keep the
+            # legacy read rather than changing behaviour for that client.
+            return set(client.smembers(key)), True
+        for member in batch_iter:
+            if len(members) >= _CONNECTION_REGISTRY_SCAN_CAP:
+                return members, False
+            members.add(member)
+        cursor = next_cursor
+        if cursor == 0:
+            return members, True
+        pages += 1
+        if pages >= _CONNECTION_REGISTRY_SCAN_PAGES:
+            return members, False
 
 def _now_ms() -> int:
     """Wall-clock milliseconds, used only for connection lease deadlines."""
@@ -1330,8 +1386,15 @@ class SessionManager:
             client = get_valkey_client()
             if client:
                 try:
-                    # smembers returns a set of strings like "worker_id:connection_id"
-                    global_conns = client.smembers(connection_registry_key(user_id))
+                    global_conns, complete = _bounded_registry_members(
+                        client, connection_registry_key(user_id)
+                    )
+                    if not complete:
+                        # Fail closed: a truncated/failed read cannot prove the
+                        # user is under the cap. Report the cap so
+                        # can_user_connect denies and offline detection keeps
+                        # the user online until a complete view is available.
+                        return max(1, self._max_connections_per_user)
                     # A crashed worker never runs clear_all_global_sessions(),
                     # so its members would keep the user "connected" on every
                     # sibling node (and suppress the offline transition). Drop
