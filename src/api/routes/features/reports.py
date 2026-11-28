@@ -305,6 +305,22 @@ _REPORT_DETAIL_TEXT_FIELDS = (
 )
 
 
+def _safe_report_label(value):
+    """Strip control characters from a stored report status label on read.
+
+    ``status`` and ``category`` are free-text columns on the same stored
+    report row. The admin listing (``admin/moderation.py``) already normalises
+    both with ``_safe_label`` before emitting them, but this detail read still
+    returned ``status`` verbatim. A C0/C1, line-separator or bidi character in
+    a legacy row can forge a line in a moderation log or split a downstream
+    parser when the report is rendered to a reviewer. ``None`` is preserved so
+    the response shape does not change.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
+
+
 def _safe_message_content(content) -> Optional[str]:
     """Return a bounded, control-free preview of a reported message.
 
@@ -908,5 +924,12 @@ async def get_report_details(
     for field in _REPORT_DETAIL_TEXT_FIELDS:
         if isinstance(data.get(field), str):
             data[field] = redact_secrets(data[field])
+
+    # ``status`` is the one free-text label on this row that the redact loop
+    # above does not cover. The sibling admin listing normalises it with
+    # ``_safe_label``; apply the same read-time normaliser here for both the
+    # reporter-safe and admin branches (the single dict is emitted once).
+    if "status" in data:
+        data["status"] = _safe_report_label(data["status"])
 
     return {"report": stringify_snowflake_ids(data)}
