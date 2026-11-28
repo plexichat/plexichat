@@ -2,6 +2,7 @@
 Webhook execution mixin.
 """
 
+import html
 import re
 from typing import Any, Dict, List, Optional
 
@@ -207,6 +208,13 @@ class WebhookExecutionMixin(WebhookManagerTrait):
                     ["username_too_long"],
                 )
             username = re.sub(r"<[^>]*>", "", username)
+            # SECURITY: the tag-strip above is a blacklist, not an encoder.
+            # Input with no closing '>' (e.g. '<img src=x onerror=alert(1)')
+            # or a bare attribute breakout ('" onmouseover="alert(1)')
+            # survives it and is reflected verbatim in WebhookMessage.username
+            # and the execute API response. Escape HTML metacharacters so the
+            # override cannot become markup in a client that renders it raw.
+            username = html.escape(username, quote=True)
 
         if avatar_url:
             avatar_url = self._validate_avatar_url(avatar_url)
