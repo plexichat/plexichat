@@ -59,6 +59,44 @@ _L1_MAX_TTL_SECONDS = 30
 _SWR_MAX_STALE_SECONDS = 15
 _SWR_DEFAULT_STALE_SECONDS = 5
 
+# --- Bounded cross-worker coalescing -----------------------------------------
+# ``single_flight``/SWR above are process-local: N replicas can still miss the
+# same shared key at the same instant and each recompute it. The opt-in
+# ``cross_worker_flight`` mode takes a short-lived, token-guarded claim on the
+# shared backend before recomputing. Only the claim holder computes; every
+# other worker waits on the claim (for a bounded window) and then re-reads the
+# value it published. Both windows are hard-capped so a crashed holder is
+# reclaimable after the claim TTL and no waiter can block indefinitely.
+_CROSS_WORKER_CLAIM_TTL_SECONDS = 5
+_CROSS_WORKER_WAIT_TIMEOUT_SECONDS = 6
+_CROSS_WORKER_MAX_CLAIM_TTL_SECONDS = 30
+_CROSS_WORKER_MAX_WAIT_TIMEOUT_SECONDS = 60
+# Distinct from ``None``: a legitimately cached ``None`` must still be reusable.
+_CROSS_WORKER_MISS = object()
+
+
+def _cross_worker_windows() -> Tuple[int, float]:
+    """Bounded (claim TTL seconds, wait timeout seconds) for a flight claim.
+
+    The wait is at least as long as the claim TTL, so a waiter can always
+    outlast a holder that crashed before releasing, but never exceeds the
+    hard ceiling however the constants are tuned.
+    """
+    claim = min(
+        max(1, _CROSS_WORKER_CLAIM_TTL_SECONDS),
+        _CROSS_WORKER_MAX_CLAIM_TTL_SECONDS,
+    )
+    wait = min(
+        max(claim, _CROSS_WORKER_WAIT_TIMEOUT_SECONDS),
+        _CROSS_WORKER_MAX_WAIT_TIMEOUT_SECONDS,
+    )
+    return claim, float(wait)
+
+
+def _cross_worker_claim_key(cache_key: str) -> str:
+    """Claim namespace for a shared cache key (kept apart from value keys)."""
+    return f"cacheflight:{cache_key}"
+
 
 # --- Bounded decode of the cross-worker cache read ------------------------
 # The Valkey tier behind ``@cached`` is written by whichever worker computed
@@ -172,6 +210,31 @@ def _bounded_decode(raw: Any) -> Optional[Any]:
     if _shared_decode_cached_value is not None:
         return _shared_decode_cached_value(raw)
     return decode_cached_value(raw)
+
+
+def _shared_read(cache_key: str) -> Tuple[bool, Any]:
+    """Read the shared tier under the same bounded, fail-closed rules.
+
+    Returns ``(had_value, bounded_value)``. ``bounded_value`` is ``None`` when
+    the key was absent, the value violated the decode bounds, or the backend
+    failed -- every case the caller must treat as a miss and recompute. Backend
+    failures are counted/logged here so the normal read path and the
+    post-claim re-read share identical accounting.
+    """
+    client = get_client()
+    if client is None or not is_available():
+        return False, None
+    try:
+        raw = client.get(cache_key) if hasattr(client, "get") else None
+        candidate = raw if raw is not None else client.get_json(cache_key)
+        if candidate is None:
+            return False, None
+        bounded = _bounded_decode(candidate)
+        return True, bounded
+    except ValkeyOperationError as e:
+        _cache_stats["errors"] += 1
+        logger.warning(f"Cache GET failed for {cache_key}: {e}")
+        return False, None
 
 
 # First-parameter names that mark the decorated callable as a method. The
@@ -331,6 +394,7 @@ def cached(
     single_flight: bool = False,
     stale_while_revalidate: bool = False,
     stale_ttl: Optional[int] = None,
+    cross_worker_flight: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator to cache function results in Valkey with in-memory fallback.
 
@@ -362,6 +426,12 @@ def cached(
             copy and any in-flight refresh. Default ``False``.
         stale_ttl: Stale window in seconds for ``stale_while_revalidate``;
             bounded by ``_SWR_MAX_STALE_SECONDS``. Ignored unless SWR is on.
+        cross_worker_flight: Opt-in. On a shared-cache miss, take a bounded,
+            token-guarded claim on the shared backend before recomputing so only
+            one worker in the fleet computes the value. Other workers wait for
+            the claim (bounded) and reuse the value it published; the claim is
+            released on every exit path. Takes precedence over ``single_flight``.
+            Default ``False``.
 
     When applied to a method (first parameter named ``self``/``cls``), the
     bound instance is excluded from the default cache key so that cache
@@ -488,6 +558,126 @@ def cached(
                         _swr_meta.pop(next(iter(_swr_meta)))
             return True
 
+        # --- cross-worker coalescing ----------------------------------------
+        async def _plain_compute_async(
+            cache_key: str, gen: int, call_args: tuple, call_kwargs: dict
+        ) -> Any:
+            async_func = cast(Callable[..., Awaitable[Any]], func)
+            result = await async_func(*call_args, **call_kwargs)
+            _store(cache_key, ensure_serializable(result), gen)
+            return result
+
+        def _plain_compute_sync(
+            cache_key: str, gen: int, call_args: tuple, call_kwargs: dict
+        ) -> Any:
+            result = func(*call_args, **call_kwargs)
+            _store(cache_key, ensure_serializable(result), gen)
+            return result
+
+        def _claim_ops(async_mode: bool) -> Tuple[Any, Any]:
+            """Return ``(acquire, release)`` claim callables, or ``(None, None)``.
+
+            A client without the distributed-lock mixin (or an unavailable
+            backend) cannot coalesce across workers; callers then take the
+            ordinary compute path, which still returns correct data (fail
+            closed: no value is invented and no unbounded data is served).
+            """
+            client = get_client()
+            if client is None or not is_available():
+                return None, None
+            if async_mode:
+                acq = getattr(client, "aacquire_lock", None)
+                rel = getattr(client, "arelease_lock", None)
+            else:
+                acq = getattr(client, "acquire_lock", None)
+                rel = getattr(client, "release_lock", None)
+            if callable(acq) and callable(rel):
+                return acq, rel
+            return None, None
+
+        def _reuse_if_published(cache_key: str) -> Any:
+            """Return a value another worker published, or the MISS sentinel."""
+            _, bounded = _shared_read(cache_key)
+            if bounded is None:
+                return _CROSS_WORKER_MISS
+            _cache_stats["hits"] += 1
+            logger.debug(f"CACHE HIT (cross-worker flight): {cache_key}")
+            return reconstruct_object(bounded)
+
+        async def _cross_worker_compute_async(
+            cache_key: str, gen: int, call_args: tuple, call_kwargs: dict
+        ) -> Any:
+            acq, rel = _claim_ops(async_mode=True)
+            if acq is None:
+                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+            claim_ttl, wait_timeout = _cross_worker_windows()
+            claim_key = _cross_worker_claim_key(cache_key)
+            try:
+                token = await acq(
+                    claim_key,
+                    timeout=wait_timeout,
+                    lock_timeout=claim_ttl * 1000,
+                )
+            except Exception as e:  # a backend refusal must not break a request
+                logger.debug(f"Cross-worker claim failed for {cache_key}: {e}")
+                token = None
+            if not token:
+                # Bounded wait expired: another worker may have published while
+                # we queued. Reuse that value, else compute locally. Never serve
+                # an unbounded/oversized peer value (fail closed).
+                reused = _reuse_if_published(cache_key)
+                if reused is not _CROSS_WORKER_MISS:
+                    return reused
+                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+            try:
+                # A leader that finished while we waited may have published
+                # already; reuse it instead of recomputing.
+                reused = _reuse_if_published(cache_key)
+                if reused is not _CROSS_WORKER_MISS:
+                    return reused
+                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+            finally:
+                # Release on success, compute error, store error, cancellation.
+                # The backend's token guard stops a stale holder from freeing a
+                # claim another worker re-acquired after TTL expiry.
+                try:
+                    await rel(claim_key, token)
+                except Exception as e:
+                    logger.debug(f"Cross-worker claim release failed for {cache_key}: {e}")
+
+        def _cross_worker_compute_sync(
+            cache_key: str, gen: int, call_args: tuple, call_kwargs: dict
+        ) -> Any:
+            acq, rel = _claim_ops(async_mode=False)
+            if acq is None:
+                return _plain_compute_sync(cache_key, gen, call_args, call_kwargs)
+            claim_ttl, wait_timeout = _cross_worker_windows()
+            claim_key = _cross_worker_claim_key(cache_key)
+            try:
+                token = acq(
+                    claim_key,
+                    timeout=wait_timeout,
+                    lock_timeout=claim_ttl * 1000,
+                )
+            except Exception as e:
+                logger.debug(f"Cross-worker claim failed for {cache_key}: {e}")
+                token = None
+            if not token:
+                reused = _reuse_if_published(cache_key)
+                if reused is not _CROSS_WORKER_MISS:
+                    return reused
+                return _plain_compute_sync(cache_key, gen, call_args, call_kwargs)
+            try:
+                reused = _reuse_if_published(cache_key)
+                if reused is not _CROSS_WORKER_MISS:
+                    return reused
+                return _plain_compute_sync(cache_key, gen, call_args, call_kwargs)
+            finally:
+                try:
+                    rel(claim_key, token)
+                except Exception as e:
+                    logger.debug(f"Cross-worker claim release failed for {cache_key}: {e}")
+
         # --- async paths ---------------------------------------------------
 
         async def _compute_async(
@@ -575,36 +765,29 @@ def cached(
                 return value
 
             if valkey_ready:
-                assert client is not None
-                try:
-                    # Prefer the raw GET so the byte ceiling applies BEFORE
-                    # json.loads. Fall back to get_json for clients that only
-                    # expose the higher-level helper.
-                    raw = client.get(cache_key) if hasattr(client, "get") else None
-                    candidate = raw if raw is not None else client.get_json(cache_key)
-                    had_value = candidate is not None
-                    bounded = _bounded_decode(candidate) if had_value else None
-                    if bounded is not None:
-                        _cache_stats["hits"] += 1
-                        logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                        # Keep the local L1 warm so lookups still succeed from
-                        # memory if Valkey goes down after this hit.
-                        _store(cache_key, bounded, gen)
-                        return reconstruct_object(bounded)
-                    if had_value:
-                        # A value existed but violated the bounds: count it as
-                        # an error and fall through to recompute fail-closed.
-                        _cache_stats["errors"] += 1
-                        logger.warning(
-                            "Refusing unbounded shared cache value; "
-                            "rejected oversized/malformed value "
-                            f"for {cache_key}"
-                        )
-                except ValkeyOperationError:
+                had_value, bounded = _shared_read(cache_key)
+                if bounded is not None:
+                    _cache_stats["hits"] += 1
+                    logger.debug(f"CACHE HIT (Valkey): {cache_key}")
+                    # Keep the local L1 warm so lookups still succeed from
+                    # memory if Valkey goes down after this hit.
+                    _store(cache_key, bounded, gen)
+                    return reconstruct_object(bounded)
+                if had_value:
+                    # A value existed but violated the bounds: count it as an
+                    # error and fall through to recompute fail-closed.
                     _cache_stats["errors"] += 1
+                    logger.warning(
+                        "Refusing unbounded shared cache value; "
+                        "rejected oversized/malformed value "
+                        f"for {cache_key}"
+                    )
 
             _cache_stats["misses"] += 1
             logger.debug(f"CACHE MISS: {cache_key}")
+
+            if cross_worker_flight:
+                return await _cross_worker_compute_async(cache_key, gen, args, kwargs)
 
             if single_flight:
                 fut, leader = _async_flight(cache_key, gen)
@@ -693,36 +876,29 @@ def cached(
                 return value
 
             if valkey_ready:
-                assert client is not None
-                try:
-                    # Prefer the raw GET so the byte ceiling applies BEFORE
-                    # json.loads. Fall back to get_json for clients that only
-                    # expose the higher-level helper.
-                    raw = client.get(cache_key) if hasattr(client, "get") else None
-                    candidate = raw if raw is not None else client.get_json(cache_key)
-                    had_value = candidate is not None
-                    bounded = _bounded_decode(candidate) if had_value else None
-                    if bounded is not None:
-                        _cache_stats["hits"] += 1
-                        logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                        # Keep the local L1 warm so lookups still succeed from
-                        # memory if Valkey goes down after this hit.
-                        _store(cache_key, bounded, gen)
-                        return reconstruct_object(bounded)
-                    if had_value:
-                        # A value existed but violated the bounds: count it as
-                        # an error and fall through to recompute fail-closed.
-                        _cache_stats["errors"] += 1
-                        logger.warning(
-                            "Refusing unbounded shared cache value; "
-                            "rejected oversized/malformed value "
-                            f"for {cache_key}"
-                        )
-                except ValkeyOperationError:
+                had_value, bounded = _shared_read(cache_key)
+                if bounded is not None:
+                    _cache_stats["hits"] += 1
+                    logger.debug(f"CACHE HIT (Valkey): {cache_key}")
+                    # Keep the local L1 warm so lookups still succeed from
+                    # memory if Valkey goes down after this hit.
+                    _store(cache_key, bounded, gen)
+                    return reconstruct_object(bounded)
+                if had_value:
+                    # A value existed but violated the bounds: count it as an
+                    # error and fall through to recompute fail-closed.
                     _cache_stats["errors"] += 1
+                    logger.warning(
+                        "Refusing unbounded shared cache value; "
+                        "rejected oversized/malformed value "
+                        f"for {cache_key}"
+                    )
 
             _cache_stats["misses"] += 1
             logger.debug(f"CACHE MISS: {cache_key}")
+
+            if cross_worker_flight:
+                return _cross_worker_compute_sync(cache_key, gen, args, kwargs)
 
             if single_flight:
                 flight, leader = _sync_flight(cache_key)

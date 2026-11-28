@@ -135,7 +135,11 @@ async def _dispatch_presence_event(
         logger.debug(f"Failed to dispatch presence event for user {user_id}: {e}")
 
 
-@cached(ttl=5, prefix="presence_targets")
+# Shared, per-user key: every worker handling a presence change for this user
+# can miss it at the same instant. The process-local single-flight tier only
+# collapses misses inside one worker; collapse this fleet-wide stampede onto a
+# single short-lived claim so the expensive audience query runs once per burst.
+@cached(ttl=5, prefix="presence_targets", cross_worker_flight=True)
 def _get_presence_targets(user_id: int) -> list:
     """
     Identify all users who should receive presence notifications for a given user.
