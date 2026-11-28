@@ -80,6 +80,41 @@ class APIConfig:
     max_worker_threads: int = 16
 
 
+def _log_safe_api_conf(value: Any) -> Any:
+    """Return a copy of operator API config safe to interpolate in logs.
+
+    ``api.cors_origins`` is operator-supplied and may carry HTTP userinfo
+    (``https://user:password@origin``) or token-bearing query strings. Both
+    startup DEBUG records interpolated it verbatim, writing the credential to
+    the log sink. Redact only the URL-bearing field via the shared helper so
+    operators still see which origins were configured.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    if not isinstance(value, dict):
+        return value
+    safe = dict(value)
+    origins = safe.get("cors_origins")
+    if isinstance(origins, str):
+        safe["cors_origins"] = [redact_url(origins)]
+    elif isinstance(origins, (list, tuple)):
+        safe["cors_origins"] = [
+            redact_url(o if isinstance(o, str) else str(o)) for o in origins
+        ]
+    return safe
+
+
+def _log_safe_cors_origins(origins: Any) -> Any:
+    """Redact operator CORS origins before they reach a log record."""
+    from src.core.webhooks.url_safety import redact_url
+
+    if isinstance(origins, str):
+        return [redact_url(origins)]
+    if isinstance(origins, (list, tuple)):
+        return [redact_url(o if isinstance(o, str) else str(o)) for o in origins]
+    return origins
+
+
 def _build_api_config() -> APIConfig:
     """Read, validate and materialise an :class:`APIConfig` from the source.
 
@@ -134,8 +169,8 @@ def _build_api_config() -> APIConfig:
 
     import utils.logger as logger
 
-    logger.debug(f"Raw api_conf: {api_conf}")
-    logger.debug(f"cors_origins from conf: {cors_origins}")
+    logger.debug(f"Raw api_conf: {_log_safe_api_conf(api_conf)}")
+    logger.debug(f"cors_origins from conf: {_log_safe_cors_origins(cors_origins)}")
     logger.debug(f"allow_wildcard from conf: {allow_wildcard}")
 
     if cors_origins == ["*"] or "*" in cors_origins:
