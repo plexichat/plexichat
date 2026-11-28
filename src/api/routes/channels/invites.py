@@ -741,9 +741,9 @@ class ChannelInvitesMixin(ChannelBase):
     ) -> None:
         """Fan out GUILD_CREATE / member-add events for a successful join.
 
-        The four storage reads are independent, so they run in a single
-        ``asyncio.gather`` instead of three concurrent reads followed by a
-        sequential fourth. Each collection is capped exactly once. Kept as a
+        The five storage reads are independent, so they run in a single
+        ``asyncio.gather`` instead of four concurrent reads followed by a
+        sequential fifth. Each collection is capped exactly once. Kept as a
         named coroutine (rather than an inline closure) so the query fan-out
         is directly testable; failure handling and the ``ws_is_setup`` gate
         are unchanged.
@@ -771,14 +771,26 @@ class ChannelInvitesMixin(ChannelBase):
                     fetch, sid, exclude_user_id=current_user.user_id
                 )
 
+            async def _joined_user():
+                # The joiner's own row is needed only for the member-add
+                # payload. It is keyed solely by the already-verified caller
+                # id, so resolve it with the other four reads rather than
+                # paying a fifth serialized threadpool round trip after the
+                # GUILD_CREATE dispatch. A missing auth module yields None,
+                # exactly as before.
+                if not auth:
+                    return None
+                return await run_in_threadpool(auth.get_user, current_user.user_id)
+
             results = await asyncio.gather(
                 _fetch_sync(servers_mod.get_server, sid, current_user.user_id),
                 _fetch_sync(servers_mod.get_channels, current_user.user_id, sid),
                 _fetch_sync(servers_mod.get_roles, current_user.user_id, sid),
                 _member_ids(),
+                _joined_user(),
                 return_exceptions=True,
             )
-            server, channels, roles, member_ids = results
+            server, channels, roles, member_ids, joined_user = results
             if isinstance(server, BaseException):
                 server = None
             if isinstance(roles, BaseException):
@@ -821,15 +833,18 @@ class ChannelInvitesMixin(ChannelBase):
                 )
                 await dispatcher.dispatch_event(event, [current_user.user_id])
 
+            # Preserve the original failure ordering: a failed joiner lookup
+            # aborted the fan-out only after GUILD_CREATE had been dispatched.
+            if isinstance(joined_user, BaseException):
+                raise joined_user
+
             user_data = None
-            if auth:
-                user = await run_in_threadpool(auth.get_user, current_user.user_id)
-                if user:
-                    user_data = {
-                        "id": str(user.id),
-                        "username": user.username,
-                        "avatar_url": user.avatar_url,
-                    }
+            if joined_user:
+                user_data = {
+                    "id": str(joined_user.id),
+                    "username": joined_user.username,
+                    "avatar_url": joined_user.avatar_url,
+                }
 
             member_event = events_mod.create_guild_member_add(
                 server_id=int(sid or 0),
