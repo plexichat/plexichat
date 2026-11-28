@@ -8,7 +8,9 @@ from typing import Optional, Annotated
 from datetime import datetime, timezone
 import csv
 import io
+import ipaddress
 import json
+import re
 import time
 
 from pydantic import BeforeValidator
@@ -157,6 +159,60 @@ _CSV_EXPORT_HEADER = [
 # (a JS Number would round a 64-bit id past 2**53).
 _JSON_SNOWFLAKE_COLUMNS = ("admin_id", "target_id", "target_user_id")
 
+# Exported rows are a downloadable artifact that leaves the authenticated list
+# view and is stored/shared, so sanitisation must be stricter than on-screen
+# reads. ``redact_secrets`` catches ``key=value`` secrets but deliberately
+# leaves IP literals and URL userinfo (``https://user:pass@host``) intact, so
+# both were previously copied verbatim into the CSV/JSON export. Close those
+# two gaps at the single export boundary.
+_EXPORT_REDACTED = "[REDACTED]"
+_URL_USERINFO_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@"
+)
+_IPV4_LITERAL_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_IPV6_LITERAL_RE = re.compile(
+    r"\b(?=[0-9A-Fa-f:]{2,}\b)(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b"
+)
+
+
+def _mask_ip_literals(text: str) -> str:
+    """Replace IP literals embedded in free text with a fixed placeholder."""
+
+    def _v4(match):
+        try:
+            ipaddress.IPv4Address(match.group())
+        except ValueError:
+            return match.group()
+        return _EXPORT_REDACTED
+
+    def _v6(match):
+        try:
+            ipaddress.IPv6Address(match.group())
+        except ValueError:
+            return match.group()
+        return _EXPORT_REDACTED
+
+    return _IPV6_LITERAL_RE.sub(_v6, _IPV4_LITERAL_RE.sub(_v4, text))
+
+
+def _export_safe_value(key, value):
+    """Sanitise one audit row field before it enters a downloadable export.
+
+    The generic secret scrub runs first (tokens/passwords in ``key=value`` form
+    stay redacted), then the two classes it ignores are closed: credentials in
+    URL userinfo and IP literals. The dedicated ``ip_address`` column is masked
+    in full (IPv4 or IPv6) rather than relying on free-text matching.
+    """
+    if key == "ip_address":
+        return _EXPORT_REDACTED if value else value
+    scrubbed = redact_secrets(value)
+    if not isinstance(scrubbed, str):
+        return scrubbed
+    scrubbed = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group('scheme')}{_EXPORT_REDACTED}@", scrubbed
+    )
+    return _mask_ip_literals(scrubbed)
+
 
 def _iter_audit_export_rows(db, first_page, conditions, params, page_size, max_rows):
     """Yield audit rows in bounded, keyset-paginated pages.
@@ -213,15 +269,15 @@ def _iter_audit_csv(rows):
         )
         writer.writerow(
             [
-                _csv_cell(redact_secrets(log["id"])),
-                _csv_cell(redact_secrets(log["admin_id"])),
-                _csv_cell(redact_secrets(log["action"])),
-                _csv_cell(redact_secrets(log.get("target_type", ""))),
-                _csv_cell(redact_secrets(log.get("target_id", ""))),
-                _csv_cell(redact_secrets(log.get("details", ""))),
-                _csv_cell(redact_secrets(log.get("ip_address", ""))),
-                _csv_cell(redact_secrets(log.get("user_agent", ""))),
-                _csv_cell(redact_secrets(log["status"])),
+                _csv_cell(_export_safe_value("id", log["id"])),
+                _csv_cell(_export_safe_value("admin_id", log["admin_id"])),
+                _csv_cell(_export_safe_value("action", log["action"])),
+                _csv_cell(_export_safe_value("target_type", log.get("target_type", ""))),
+                _csv_cell(_export_safe_value("target_id", log.get("target_id", ""))),
+                _csv_cell(_export_safe_value("details", log.get("details", ""))),
+                _csv_cell(_export_safe_value("ip_address", log.get("ip_address", ""))),
+                _csv_cell(_export_safe_value("user_agent", log.get("user_agent", ""))),
+                _csv_cell(_export_safe_value("status", log["status"])),
                 _csv_cell(timestamp),
             ]
         )
@@ -239,7 +295,7 @@ def _iter_audit_json(rows):
         for key in _JSON_SNOWFLAKE_COLUMNS:
             if row.get(key) is not None:
                 row[key] = str(row[key])
-        payload = {key: redact_secrets(value) for key, value in row.items()}
+        payload = {key: _export_safe_value(key, value) for key, value in row.items()}
         if not first:
             yield ","
         yield json.dumps(payload, default=str, ensure_ascii=False)
