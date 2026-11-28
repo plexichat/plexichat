@@ -1141,6 +1141,61 @@ async def delete_automod_rule(rule_id: SnowflakeIDParam, request: Request):
         )
 
 
+# The global AutoMod config's ``ai`` section carries live backend credentials
+# (``api_key`` for the custom/openai/perspective adapters).  The config *read*
+# route is gated by ``automod.read``, which any moderator-level role can hold;
+# emitting those values verbatim let such a role lift the configured API key
+# without ever holding the scope that set it.  Mask credential fields unless
+# the caller also holds ``admin.moderation.config`` -- the scope that may write
+# (and therefore already knows) the secret.
+_AUTOMOD_SECRET_MASK = "********"
+_AUTOMOD_SECRET_FIELDS = frozenset(
+    {
+        "apikey",
+        "clientsecret",
+        "secret",
+        "secretkey",
+        "token",
+        "accesstoken",
+        "password",
+        "credential",
+        "credentials",
+        "privatekey",
+    }
+)
+
+
+def _is_automod_secret_field(key: Any) -> bool:
+    normalized = "".join(ch for ch in str(key).lower() if ch.isalnum())
+    return normalized in _AUTOMOD_SECRET_FIELDS
+
+
+def _mask_automod_ai_secrets(value: Any) -> Any:
+    """Return a copy of an AI config with credential values masked."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                _AUTOMOD_SECRET_MASK
+                if _is_automod_secret_field(key)
+                else _mask_automod_ai_secrets(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_mask_automod_ai_secrets(item) for item in value]
+    return value
+
+
+def _may_read_automod_secrets(admin_id: int) -> bool:
+    """True only with the scope that owns the AI credentials."""
+    from src.core.admin.permissions import check_admin_permission
+
+    db = api.get_db()
+    if db is None:
+        return False
+    return bool(check_admin_permission(admin_id, "admin.moderation.config", db))
+
+
 @router.get(
     "/automod/config",
     response_model=AutomodConfigResponse,
@@ -1154,11 +1209,15 @@ async def get_automod_config(request: Request):
     Retrieve the global configuration settings for the AutoMod system.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "automod.read")
+    admin_id = require_admin_permission(request, "automod.read")
     automod_config = config.get("automod", {}) or {}
+    ai = automod_config.get("ai", {}) or {}
     return AutomodConfigResponse(
         enabled=automod_config.get("enabled", True),
-        ai=automod_config.get("ai", {}),
+        # ``automod.read`` alone must not expose live AI backend credentials.
+        # Only a holder of the scope that may write this config (and therefore
+        # already knows the key) receives the unmasked values.
+        ai=ai if _may_read_automod_secrets(admin_id) else _mask_automod_ai_secrets(ai),
     )
 
 
