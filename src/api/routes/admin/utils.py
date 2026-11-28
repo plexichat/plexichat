@@ -9,6 +9,7 @@ import hashlib
 import html
 import os
 import re
+from stat import S_ISREG
 import time
 import utils.config as config
 import utils.logger as logger
@@ -749,10 +750,14 @@ def load_admin_template(template_name: str, csp_nonce: Optional[str] = None) -> 
     except ValueError:
         return "<h1>Template Error</h1>"
 
-    # Allowlist AND resolved-path confinement: even if the allowlist grows a
-    # name with a traversal sequence, safe_join + is_relative_to keep the read
-    # inside the shipped template root (no symlink or sibling-prefix escapes).
-    if not template_path.is_file() or not template_path.resolve().is_relative_to(
+    # One stat serves the regular-file gate, the size cap and the cache
+    # signature. This used to stat the same template file twice per page
+    # render (Path.is_file() followed by Path.stat()).
+    try:
+        st = template_path.stat()
+    except OSError:
+        return "<h1>Template Error</h1>"
+    if not S_ISREG(st.st_mode) or not template_path.resolve().is_relative_to(
         template_root.resolve()
     ):
         return "<h1>Template Error</h1>"
@@ -760,11 +765,10 @@ def load_admin_template(template_name: str, csp_nonce: Optional[str] = None) -> 
     try:
         # Bound the read so a corrupt/tampered checkout cannot turn one page
         # load into an unbounded allocation.
-        stat = template_path.stat()
-        if stat.st_size > _MAX_ADMIN_TEMPLATE_BYTES:
+        if st.st_size > _MAX_ADMIN_TEMPLATE_BYTES:
             logger.error(f"Admin template too large: {template_name}")
             return "<h1>Template Error</h1>"
-        signature = (str(template_path), stat.st_mtime_ns)
+        signature = (str(template_path), st.st_mtime_ns)
         cached = _ADMIN_TEMPLATE_CACHE.get(template_name)
         if cached is not None and cached[0] == signature:
             content = cached[1]
