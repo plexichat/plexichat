@@ -204,7 +204,12 @@ class Interaction:
     server_id: Optional[SnowflakeID]
     channel_id: Optional[SnowflakeID]
     user_id: SnowflakeID
-    token: str
+    # Live bearer credential: this token is the sole authentication an
+    # anonymous caller presents to /applications/interactions/{token}/callback.
+    # token_hash is already excluded from repr; the plaintext token must be
+    # too, or a routine repr(interaction)/str(interaction) in a debug log or
+    # traceback writes it verbatim to the sink.
+    token: str = field(repr=False)
     version: int
     message_id: Optional[SnowflakeID]
     locale: Optional[str]
