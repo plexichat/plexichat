@@ -628,6 +628,50 @@ class GatewayDispatcher:
             f"{event.event_type.value} to {len(user_ids)} users; event dropped"
         )
 
+    def _connection_owner_is_local(self, connection: Any) -> bool:
+        """True only when THIS worker owns ``connection`` (owner-scoped fan-out).
+
+        A gateway event travels two lanes: the emitting worker's local fan-out
+        and the shared cross-worker bus, which every other worker re-fans out
+        to its own sockets. Selecting recipients purely from the process-local
+        registry is unsafe when a socket appears in more than one worker's
+        registry (cross-worker resume/hydration, or a lingering shadow of a
+        connection whose owner moved): every worker holding that socket sends
+        the same frame and one client receives the event more than once.
+
+        The authoritative owner is read from the shared per-connection record
+        written at registration time (``conn:<id>:info.worker`` -- the key the
+        session manager maintains). Only the owning worker delivers locally;
+        a sibling-owned socket is left to the bus replay. When the shared
+        record has no owner (legacy socket, expired hash, broker unavailable,
+        or a raising client) the gate falls back to local delivery, preserving
+        at-least-once semantics instead of losing an event because ownership
+        could not be proven.
+        """
+        local_worker = getattr(self._session_manager, "worker_id", None)
+        connection_id = getattr(connection, "connection_id", None)
+        if not local_worker or not connection_id:
+            return True
+        try:
+            from src.core.database import get_valkey_client, valkey_available
+
+            if not valkey_available():
+                return True
+            client = get_valkey_client()
+            if client is None:
+                return True
+            owner = client.hget(f"conn:{connection_id}:info", "worker")
+        except Exception:
+            return True
+        if isinstance(owner, bytes):
+            try:
+                owner = owner.decode("utf-8", "replace")
+            except Exception:
+                return True
+        if not isinstance(owner, str) or not owner:
+            return True
+        return owner == local_worker
+
     async def dispatch_event(
         self,
         event: Event,
@@ -653,6 +697,14 @@ class GatewayDispatcher:
         user_ids = [uid for uid in user_ids if type(uid) is int]
 
         connections = self._session_manager.get_connections_for_users(user_ids)
+        # OWNER-SCOPED FAN-OUT: the same event also goes out on the shared
+        # bus. Deliver a locally listed socket only when the shared registry
+        # says THIS worker owns it; a sibling-owned socket is delivered by
+        # the owning worker's bus replay instead. An unknown owner falls back
+        # to local delivery (at-least-once, never a silent loss).
+        connections = [
+            conn for conn in connections if self._connection_owner_is_local(conn)
+        ]
 
         # Use DEBUG level for dispatch events to reduce log noise
         logger.debug(
