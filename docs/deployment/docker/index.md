@@ -153,7 +153,7 @@ For detailed steps, see [Quick start](quick-start.md).
 ## Security considerations
 
 - Development `.env` examples use placeholder passwords. Do not use them in production.
-- Production requires strong, unique values for `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `BACKUP_RESTIC_PASSWORD` (`plexichat/.env.example:17`, `plexichat/docker-compose.yml`).
+- Production requires strong, unique values for `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `BACKUP_RESTIC_PASSWORD` (`plexichat/.env.example`, `plexichat/docker-compose.yml`).
 - Self-signed certificates are generated in the `certs` volume on first boot (`plexichat/docker-compose.yml`). Replace them with Let's Encrypt certificates for production.
 - All services communicate over the internal `plexichat_default` network. Only `client` (80/443) and `backend` (8000/TCP, 30000–30100/UDP) publish host ports by default.
 
