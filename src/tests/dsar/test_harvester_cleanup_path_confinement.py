@@ -22,6 +22,13 @@ class _AuditStub:
         return None
 
 
+class _FakeCursor:
+    rowcount = 1
+
+    def close(self):
+        pass
+
+
 class _FakeDB:
     def __init__(self, rows):
         self._rows = rows
@@ -30,10 +37,14 @@ class _FakeDB:
     def fetch_all(self, sql, params=()):
         if "dsar_requests" in sql and "status = 'ready'" in sql:
             return self._rows
+        # The multi-node sweep identifies its claimed rows by per-cycle token.
+        if "claim_token" in sql and "dsar_requests" in sql:
+            return [{"id": row["id"]} for row in self._rows]
         return []
 
     def execute(self, sql, params=()):
         self.updated.append((sql, params))
+        return _FakeCursor()
 
 
 @pytest.fixture

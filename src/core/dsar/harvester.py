@@ -2,6 +2,7 @@ import os
 import re
 import time
 import threading
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -311,6 +312,69 @@ class DSARHarvester:
                 return False
         return True
 
+    # ---- Multi-node safe expiry sweep -----------------------------------
+    # Every API/worker node runs the harvester against the SAME database. The
+    # due SELECT is only a hint: two nodes can read the same 'ready' row in a
+    # tick, both scrub its PII export and both flip it. One conditional UPDATE
+    # (ready -> expiring) claims a row for a single node; a per-cycle token
+    # lets that node identify exactly the rows it won. A node that dies
+    # mid-sweep leaves 'expiring' rows behind, so a bounded lease returns them
+    # to 'ready' for a later cycle (at-least-once, never a permanent leak).
+    EXPIRY_LEASE_MS = 5 * 60 * 1000
+
+    def _reclaim_expired_expiry_claims(self, now: int) -> None:
+        """Release claims whose lease lapsed so a dead node cannot block expiry."""
+        cutoff = now - (self.EXPIRY_LEASE_MS // 1000)
+        self._db.execute(
+            "UPDATE dsar_requests SET status = 'ready', claimed_at = NULL, "
+            "claim_token = NULL "
+            "WHERE status = 'expiring' AND claimed_at <= ?",
+            (cutoff,),
+        )
+
+    def _claim_expired_rows(self, ids, now: int) -> tuple:
+        """Atomically claim still-'ready' rows; return ``(token, won_ids)``.
+
+        The conditional UPDATE is the single-winner decision: a sibling node
+        racing on the same ids sees those rows already 'expiring' and affects
+        zero of them. Fail closed when the driver cannot report an affected
+        row count -- an unknown count must never be read as "we won".
+        """
+        token = f"{now}-{uuid.uuid4().hex}"
+        if not ids:
+            return token, []
+        placeholders = ",".join("?" for _ in ids)
+        cursor = self._db.execute(
+            "UPDATE dsar_requests SET status = 'expiring', claimed_at = ?, "
+            f"claim_token = ? WHERE id IN ({placeholders}) AND status = 'ready'",
+            (now, token, *ids),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or rowcount < 1:
+            return token, []
+        rows = self._db.fetch_all(
+            "SELECT id FROM dsar_requests "
+            f"WHERE status = 'expiring' AND claim_token = ? AND id IN ({placeholders})",
+            (token, *ids),
+        )
+        won = {int(r["id"]) for r in rows}
+        return token, [i for i in ids if i in won]
+
+    def _finish_expiry_claims(self, ids, token: str) -> None:
+        """Flip this node's claimed rows to their terminal 'expired' state."""
+        if not ids:
+            return
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self._db.execute(
+                "UPDATE dsar_requests SET status = 'expired', "
+                "claimed_at = NULL, claim_token = NULL "
+                f"WHERE id IN ({placeholders}) AND status = 'expiring' "
+                "AND claim_token = ?",
+                (*chunk, token),
+            )
+
     def _cleanup_expired(self):
         """Expire ready requests whose retention window has passed.
 
@@ -318,6 +382,10 @@ class DSARHarvester:
         file. Flipping the row alone left full PII archives on disk
         forever for users who never polled their download - a GDPR
         retention time-bomb.
+
+        MULTI-NODE: the due SELECT is a hint, not a claim. Rows are claimed
+        with one conditional UPDATE before any file is touched, and the
+        terminal flip is conditional on still owning the claim.
         """
         try:
             now = int(time.time())
@@ -329,14 +397,9 @@ class DSARHarvester:
                 (now,),
             )
             if expired:
-                from .manager import DSARManager
-
-                # One manager for the whole batch (the audit log and storage
-                # backend are shared), and one status UPDATE per chunk instead
-                # of one per expired row. The old per-row loop was an N+1 that
-                # grew linearly with the number of expired exports.
-                manager = DSARManager(self._db)
-                ids = []
+                # Confinement is decided before claiming: an unsafe row must
+                # never be claimed or emit any write.
+                candidates = []
                 for req in expired:
                     row = dict(req)
                     if not self._expired_export_path_is_safe(row):
@@ -346,30 +409,35 @@ class DSARHarvester:
                             f"root or is not bound to this request id"
                         )
                         continue
-                    try:
-                        manager._scrub_export_files(row)
-                    except Exception as scrub_err:
-                        logger.error(
-                            f"Harvester: failed to delete expired export "
-                            f"file for request {row.get('id')}: {scrub_err}"
-                        )
-                    ids.append(row["id"])
+                    candidates.append(row)
 
-                # Chunked IN() keeps the statement under SQLite's variable cap
-                # while still collapsing a typical expiry batch to one query.
-                for start in range(0, len(ids), 500):
-                    chunk = ids[start : start + 500]
-                    placeholders = ",".join("?" for _ in chunk)
-                    self._db.execute(
-                        "UPDATE dsar_requests SET status = 'expired' "
-                        f"WHERE id IN ({placeholders})",
-                        tuple(chunk),
+                if candidates:
+                    self._reclaim_expired_expiry_claims(now)
+                    token, won_ids = self._claim_expired_rows(
+                        [row["id"] for row in candidates], now
                     )
+                    if won_ids:
+                        from .manager import DSARManager
 
-                logger.info(
-                    f"Harvester: expired and deleted files for "
-                    f"{len(expired)} DSAR requests"
-                )
+                        # One manager for the whole batch (audit log and
+                        # storage backend are shared).
+                        manager = DSARManager(self._db)
+                        won = set(won_ids)
+                        for row in candidates:
+                            if row["id"] not in won:
+                                continue
+                            try:
+                                manager._scrub_export_files(row)
+                            except Exception as scrub_err:
+                                logger.error(
+                                    f"Harvester: failed to delete expired export "
+                                    f"file for request {row.get('id')}: {scrub_err}"
+                                )
+                        self._finish_expiry_claims(won_ids, token)
+                        logger.info(
+                            f"Harvester: expired and deleted files for "
+                            f"{len(won_ids)} DSAR requests"
+                        )
             self._sweep_orphaned_files()
         except Exception as e:
             logger.error(f"Harvester: Failed to cleanup expired requests: {e}")
