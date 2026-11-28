@@ -1,126 +1,177 @@
 # Password guidance
 
-Your password is the first factor protecting your Plexichat account. Plexichat validates every new password against the server's policy before storing it, and stores only a peppered Argon2id hash — never the password itself.
+Your password is the first line of defense for your Plexichat account. This guide describes the password policy Plexichat enforces, how credentials are stored and verified, and how to choose, change, and recover a password safely.
 
-The policy is set by your server administrator. The defaults below come from the committed configuration (`src/config_defaults_authentication.py`) and validator (`src/core/auth/passwords.py`); your server may differ. To see the policy actually in force, ask the server (the default API prefix is `/api/v1`):
+Server administrators can change the policy for their installation. The validation error your server returns is always authoritative over the defaults documented here.
 
-```sh
-curl -sS https://chat.example.com/api/v1/auth/password-requirements
+## 1. What passwords defend against
+
+Attackers do not guess passwords one at a time. Automated tooling tries large volumes of candidates:
+
+- **Brute force** — systematically trying many combinations.
+- **Dictionary attacks** — trying common words and previously leaked passwords.
+- **Credential stuffing** — replaying username/password pairs leaked from other services.
+- **Unicode lookalikes** — substituting fullwidth letters, ligatures, or the Kelvin sign for ASCII characters to evade a naive blacklist.
+
+Long, unique passwords make each of these impractical. Plexichat's policy and storage design are built around that fact.
+
+## 2. How Plexichat protects passwords
+
+### Peppered Argon2id hashing
+
+Plexichat never stores a plaintext password. `src/utils/encryption/core/password.py` hashes credentials with **peppered Argon2id**: the password is pre-hashed with a server-side pepper, then passed to Argon2id. The stored value is an envelope of the form:
+
+```text
+$plexichat$pepper-v1$pid=<pepper-id>$<argon2id-phc>
 ```
 
-Example response with default settings:
+Verification accepts only this envelope format; legacy or unpeppered hashes are not accepted under any configuration. On a successful login, a hash pinned to an old pepper or outdated Argon2 parameters is transparently upgraded (`needs_rehash`).
 
-```json
-{
-  "min_length": 12,
-  "max_length": 128,
-  "require_uppercase": true,
-  "require_lowercase": true,
-  "require_digit": true,
-  "require_special": true,
-  "age_gate_enabled": false,
-  "age_verification_type": "boolean",
-  "minimum_age": 13,
-  "docs_enabled": true
-}
-```
+Argon2id is deliberately memory-hard, which raises the cost of offline cracking if a database is stolen. The pepper means a stolen database alone is not enough to verify guesses.
 
-`age_gate_enabled`, `age_verification_type`, `minimum_age`, and `docs_enabled` describe sign-up/account settings and the documentation server, not password strength rules.
+### Timing equalization
 
-## Requirements enforced on every password
+When a username does not exist, or a credential check fails early, the server still runs a hash verification against a dummy hash (`_dummy_hash_for_timing()` in the hashing mixin and `_dummy_password_hash` in the password manager). This keeps the response time close to the real-account path so an attacker cannot enumerate users by timing.
 
-Registration, password change, and password reset all call `validate_password()` in `src/core/auth/passwords.py`. With default settings:
+### Rate limiting and lockout
+
+Failed logins are throttled per user and per IP. The committed defaults in `src/config_defaults_authentication.py` are:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `max_failed_attempts` | `5` | Failures allowed inside the window before lockout |
+| `failed_login_window_minutes` | `15` | Window used to count failures |
+| `lockout_duration_minutes` | `15` | How long a locked account stays locked |
+| `lockout_min_distinct_ips` | `2` | Distinct source IPs required before an account-wide lockout |
+
+A single attacker hammering from one address is therefore governed primarily by per-IP throttling; account-wide lockout requires failures from at least two distinct IPs, which reduces the chance that one hostile client can lock out a legitimate user. See [Rate limits](../rate-limits.md) for the broader throttling model.
+
+### Breach-list screening, fail closed
+
+Before composition checks, `validate_password()` compares the candidate against a bundled list of **10,000** common and breached passwords at `src/core/auth/data/common-passwords.txt`. Both the list entries and the candidate are reduced to NFKC + casefold forms, so a lookalike such as `Pａssword123!` is recognized as the same password as `Password123!`.
+
+The check is enabled by default (`reject_common_passwords` defaults to `True`) and is deliberately **fail closed**: if the list cannot be read, validation rejects the candidate rather than silently skipping the control.
+
+## 3. Password policy
+
+`src/core/auth/passwords.py` exposes `validate_password()` and `get_password_config()`. Policy comes from the `authentication.password` section of the server configuration. The built-in defaults are:
 
 | Rule | Default |
 | --- | --- |
 | Minimum length | 12 characters |
 | Maximum length | 128 characters |
-| Uppercase letter | Required (`[A-Z]`) |
-| Lowercase letter | Required (`[a-z]`) |
-| Digit | Required (`\d`) |
-| Special character | Required |
-| Known common/breached password | Rejected |
+| Uppercase letter | Required (`A-Z`) |
+| Lowercase letter | Required (`a-z`) |
+| Digit | Required (`0-9`) |
+| Special character | Required (see below) |
+| Common/breached password | Rejected |
 
-Details worth knowing:
+The accepted special characters are exactly those matched by the validator's regular expression:
 
-- There is an absolute ceiling of 1024 characters (`_ABSOLUTE_MAX_PASSWORD_LENGTH`), matching the API request-schema cap. An operator-configured larger `max_length` cannot bypass it.
-- The accepted "special" characters are exactly those in the validator's regex: ``!@#$%^&*(),.?":{}|<>_-+=[]\;'/`~``.
-- The common-password check is on by default (the code defaults `reject_common_passwords` to true; an operator may set `authentication.password.reject_common_passwords: false`). The bundled list at `src/core/auth/data/common-passwords.txt` has 10,000 entries. List entries and your candidate are compared in both `casefold()` and NFKC+casefold forms, so lookalikes such as `Pａssword123!` match the ASCII entry. If the list cannot be read, validation fails closed with a "temporarily unavailable" message rather than silently dropping the check.
-- Plexichat does not check whether the password contains your username or email address, and does not reject simple variations beyond the normalized exact-match list check.
+```text
+! @ # $ % ^ & * ( ) , . ? " : { } | < > _ - + = [ ] \ ; ' / ` ~
+```
 
-Common rejection messages are:
+There is also a hard ceiling of **1024 characters** (`_ABSOLUTE_MAX_PASSWORD_LENGTH`) that applies regardless of configuration, and which matches the request-schema cap. Every credential-setting path — registration, change, and reset — validates before hashing, so a misconfigured or very large `max_length` can never hand an unbounded string to the hasher.
+
+### Strength score
+
+`validate_password()` returns a `PasswordValidation` with `valid`, `score`, and `issues`. The score starts at 0 and gains:
+
+- +1 for meeting the minimum length
+- +1 for each of uppercase, lowercase, digit, and special character (up to +4)
+- +1 for a length of at least 16
+- +1 for a length of at least 20
+
+The result is capped at **5**. The score is guidance; a password is accepted only when `valid` is `True`, which requires zero issues.
+
+### Messages you may see
+
+The validator produces precise issues, for example:
 
 ```text
 Password must be at least 12 characters
 Password must be at most 128 characters
 Password must contain at least one uppercase letter
+Password must contain at least one lowercase letter
+Password must contain at least one digit
+Password must contain at least one special character
 Password is too common; choose a less predictable password
+Password strength policy is temporarily unavailable; please try again later (...)
 ```
 
-The validator also returns a `score` from 0 to 5: one point for meeting the minimum length, one for each of uppercase/lowercase/digit/special, one for length 16 or more, and one for length 20 or more, capped at 5. The score is informational — acceptance is decided by the `valid` flag and the `issues` list, not by the score.
+The last message means the server could not read its breach list and rejected the password as a safety measure; retry later or contact your administrator.
 
-## How Plexichat protects passwords
+### What the policy does *not* check
 
-- **Peppered Argon2id hashes.** `hash_password()` pre-hashes the password with HMAC-SHA256 using the server pepper and stores a versioned envelope of the form `$plexichat$pepper-v1$pid=<id>$<argon2id-phc>`. Peppering is mandatory and verification rejects hashes outside this format.
-- **Timing equalization.** When a username is unknown, or a supplied password is empty, the server verifies against a precomputed dummy hash so the response time does not reveal whether the account exists.
-- **Failed-login throttling and lockout.** Defaults under `authentication.security`: a user/IP pair is throttled after twice `max_failed_attempts` (5) failures within `failed_login_window_minutes` (15). Account lockout additionally requires failures from at least `lockout_min_distinct_ips` (2) distinct IPs in that window, and lasts `lockout_duration_minutes` (15). These values are server configuration and may differ.
-- **Backup codes rotate with the password.** `change_password()` writes the new hash and clears stored 2FA backup-code digests in the same conditional database update. Two-factor authentication stays enabled, but fresh backup codes must be generated after the change.
+- It does not compare the password against your username or email address.
+- It does not detect arbitrary mutations of a common password (for example adding a digit or swapping a symbol). Unicode confusables are normalized, but substitution/correlation heuristics are not applied.
 
-## Choosing a strong password
+Choose a password that is unique and not derived from any published example on your own.
 
-- **Favor length.** A longer password or passphrase is harder to crack than a short, complex one. Lengths of 16 and 20 characters earn extra score points.
-- **Use a passphrase you make up yourself.** Combine unrelated words. Do not use published examples such as `correct-horse-battery-staple`, song lyrics, or quotations.
-- **Avoid predictable patterns.** `Password123!` and similar constructs are exactly what common-password lists contain.
-- **Never reuse a password.** One breach otherwise compromises every service that shares it.
-- **Use a password manager.** It can generate random, unique passwords and store them in an encrypted vault. Plexichat does not endorse a particular manager.
+### Check a candidate locally
 
-## Setting or changing your password
+From the repository root, with the backend environment active:
 
-At registration (`POST /api/v1/auth/register`), a weak password is rejected with `WeakPasswordError` carrying the validator's issues. The authenticated core call for an existing account is `change_password(user_id, old_password, new_password)`: it verifies the current password before applying the new one and rejects weak replacements the same way.
-
-Self-service reset works when email is configured on the server:
-
-```sh
-curl -sS -X POST https://chat.example.com/api/v1/auth/password-reset/request \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com"}'
-
-curl -sS -X POST https://chat.example.com/api/v1/auth/password-reset/confirm \
-  -H 'Content-Type: application/json' \
-  -d '{"token":"<token-from-email>","new_password":"<a-strong-unique-password>"}'
+```bash
+python -c 'from src.core.auth.passwords import validate_password; r = validate_password("Corr3ct-Horse-Battery!"); print(r.valid, r.score, r.issues)'
 ```
 
-Both return `{"success": true, "message": null}` on success. The request endpoint deliberately responds the same way for unknown addresses and when email is not configured, so it cannot be used to enumerate accounts. On confirmation, an invalid or expired token returns `401`, and a password that fails the policy returns `400`. New passwords are capped at 1024 characters by the request schema.
+The first value is `valid`, the second is the 0–5 score, and the third is the list of issues. Remember that your server's configuration may be stricter than these defaults.
 
-## If you suspect your password is compromised
+## 4. Choosing a strong password
 
-1. Change your Plexichat password immediately, and change it everywhere else you reused it.
-2. Review and revoke active sessions:
+**Use length.** Length matters more than complexity. A longer password or passphrase is harder to crack than a short, intricate one — Plexichat awards extra score points at 16 and 20 characters for exactly this reason.
 
-   ```sh
-   curl -sS -H 'Authorization: Bearer <token>' \
-     https://chat.example.com/api/v1/auth/sessions
-   curl -sS -X DELETE -H 'Authorization: Bearer <token>' \
-     https://chat.example.com/api/v1/auth/sessions/<session_id>
-   curl -sS -X POST -H 'Authorization: Bearer <token>' \
-     -H 'Content-Type: application/json' \
-     -d '{"except_current":true}' \
-     https://chat.example.com/api/v1/auth/sessions/revoke-all
-   ```
+**Use a passphrase.** A sequence of unrelated words you choose yourself is easier to remember and, when long enough, harder to guess. Do not reuse published examples such as `correct-horse-battery-staple`, song lyrics, or famous quotes; generate your own words.
 
-   The `except_current` option keeps the session used for the request alive.
-3. Enable two-factor authentication if it is not already on. TOTP authenticator apps produce 6-digit codes on a 30-second interval; backup codes are issued in `XXXX-XXXX` format.
-4. Review recent messages, connections, and settings for changes you did not make.
+**Do not reuse or share.** A reused password means one unrelated breach compromises your Plexichat account. Use a unique password for every service, and never share a password directly — use a password manager's secure sharing feature if you must grant access.
+
+**Use a password manager.** A manager can generate random passwords, keep them in an encrypted vault, and autofill them. Plexichat does not endorse a particular product; choose one that meets your security needs.
+
+## 5. Changing and resetting a password
+
+These are the operations exposed by `src/core/auth/managers/password.py` and `src/core/auth/passwords.py`:
+
+- `change_password(user_id, old_password, new_password)` — requires the current password. The old password is verified before the new one is accepted, and the new one must pass `validate_password()`; otherwise `WeakPasswordError` is raised (defined in `src/core/auth/exceptions.py`).
+- `verify_user_password(user_id, password)` — re-confirms your password for a sensitive action (for example a password or email change, or 2FA setup) without creating a session.
+- `request_password_reset(email)` — sends a reset email when email is configured.
+- `reset_password(token, new_password)` — completes a reset using the token from the email. The new password is validated with the same policy as a change.
+
+Changing or resetting a password clears stored 2FA backup-code hashes, so generate new backup codes afterwards if you use two-factor authentication.
+
+For server-generated credentials — such as OAuth auto-link registration — `generate_policy_compliant_password(token_bytes=32)` produces a CSPRNG password with one guaranteed character from every required character class. This keeps full entropy while ensuring the generated value passes the policy deterministically.
+
+## 6. Two-factor authentication
+
+A strong password protects against offline guessing; two-factor authentication (2FA) protects against a password that is already stolen. See [Two-factor authentication](./two-factor-authentication.md) for setup steps.
+
+Committed defaults in `src/config_defaults_authentication.py` and `src/core/auth/totp.py`:
+
+- Authenticator apps use **6-digit TOTP codes** with a **30-second** interval.
+- You receive **10 backup codes** in `XXXX-XXXX` format (8 hexadecimal characters, dashed in the middle). Treat each as a single-use password.
+- Used TOTP codes are tracked in a replay-prevention cache so a code cannot be submitted twice within its validity window.
+
+Backup codes are randomly generated and stored as SHA-256 digests; unlike passwords, they are high-entropy tokens, so Argon2id is not used for them.
+
+Passkeys are also supported as an alternative to a typed password; see [Passkeys](./passkeys.md).
+
+## 7. If you suspect compromise
+
+1. Change your Plexichat password immediately, and change it anywhere else you reused it.
+2. Review active sessions with `GET /api/v1/auth/sessions` and revoke unknown ones with `DELETE /api/v1/auth/sessions/{session_id}` or `POST /api/v1/auth/sessions/revoke-all`. These routes are implemented in `src/api/routes/auth/sessions.py`; see the [authentication API](../api/authentication.md).
+3. Enable 2FA if it is not already enabled, and regenerate backup codes.
+4. Review recent messages, connections, and settings for unauthorized changes.
 5. Report suspicious activity to your server administrator.
 
-## Related documentation
+You can also check whether your email address appears in a known breach at [Have I Been Pwned](https://haveibeenpwned.com/). Never enter your Plexichat password on a third-party site. Many password managers provide the same breach alerting internally.
 
-- [Two-factor authentication](./two-factor-authentication.md)
-- [Passkeys](./passkeys.md)
-- [Get started](./getting-started.md)
-- [End-user documentation](./index.md)
-- [Security logout](./security-logout.md)
-- [Access blocked](./access-blocked.md)
-- [Configuration](../configuration.md)
-- [Default configuration](../default-config.md)
-- [Authentication API](../api/authentication.md)
+## 8. Related documentation
+
+- [Configuration](../configuration.md) — server-side policy settings.
+- [Rate limits](../rate-limits.md) — request and login throttling.
+- [Security logout](./security-logout.md) — ending sessions everywhere.
+- [NIST SP 800-63B: Digital Identity Guidelines](https://pages.nist.gov/800-63-3/sp800-63b.html)
+- [CISA: Use Strong Passwords](https://www.cisa.gov/secure-our-world/use-strong-passwords)
+
+*Reflects Plexichat defaults in the committed configuration and password modules.*
