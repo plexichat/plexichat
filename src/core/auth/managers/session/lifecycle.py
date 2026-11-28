@@ -37,6 +37,12 @@ from ...tokens import create_ws_ticket
 # binds per query keeps the admin overview's fan-out constant in the user set.
 _SESSION_BULK_IN_CHUNK = 500
 
+# A site-wide purge must never put an unbounded list of session ids on the
+# cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# each user's revoked sessions into several bounded events.
+_MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS = 256
+
 
 class LifecycleMixin(AuthManagerProtocol):
     def _session_expire_hours(
@@ -946,12 +952,71 @@ class LifecycleMixin(AuthManagerProtocol):
         return len(revoked_ids)
 
     def logout_all_users(self) -> int:
+        # Capture the live sessions before the purge so every sibling worker
+        # can close exactly these sessions. The SECURITY_LOGOUT hint pushed by
+        # the admin route is client-side only; without a bounded cross-worker
+        # revocation an already-open socket on a sibling worker stays
+        # authenticated server-side until its own per-socket re-check/expiry.
+        rows = self._db.fetch_all(
+            "SELECT user_id, id FROM auth_sessions WHERE revoked = 0"
+        )
+        revoked_by_user: Dict[int, List[int]] = {}
+        for row in rows:
+            uid = int(row["user_id"])
+            revoked_by_user.setdefault(uid, []).append(int(row["id"]))
+
         self._db.execute("UPDATE auth_sessions SET revoked = 1 WHERE revoked = 0")
-        # Invalidate after the write so a concurrent verify_token cannot
-        # re-cache a still-valid row in between (as in logout_all above).
+        # Invalidate after the write so a concurrent verify cannot re-cache a
+        # still-live TokenInfo (as in logout_all above).
         invalidate_pattern("token_verify:*")
+        self._emit_logout_all_users_revocation(revoked_by_user)
         logger.info("Site-wide session purge: all users logged out")
         return 1
+
+    def _emit_logout_all_users_revocation(
+        self, revoked_by_user: Dict[int, List[int]]
+    ) -> None:
+        """Publish bounded per-user revocations for a site-wide purge.
+
+        Each worker's dispatcher only knows its own sockets, so the purge must
+        reach every worker over the shared event bus. ``session_revoked`` is a
+        recognised server-side revocation action (see
+        ``_cross_worker_revocation_target``); the explicit ``revoke`` marker and
+        exact ``session_ids`` bind closure to the rows this purge actually
+        revoked, so a replay cannot close a socket created under a newer
+        session. User ids are taken from the authoritative rows, never from the
+        event audience. Ids are chunked so no envelope is unbounded.
+
+        Non-raising: the purge has already committed by the time this runs.
+        """
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            for uid, ids in revoked_by_user.items():
+                if not ids:
+                    # Fail safe: close all of this user's sockets when the
+                    # enumeration yielded no ids (no ids -> user-wide close).
+                    emit_security_alert(
+                        uid, "session_revoked", detail={"revoke": True}
+                    )
+                    continue
+                for start in range(
+                    0, len(ids), _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+                ):
+                    emit_security_alert(
+                        uid,
+                        "session_revoked",
+                        detail={
+                            "revoke": True,
+                            "session_ids": ids[
+                                start : start
+                                + _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+                            ],
+                        },
+                    )
+        except Exception as exc:
+            # The purge already committed; an alert failure is advisory.
+            logger.debug(f"logout_all_users revocation alert not emitted: {exc}")
 
     def _session_from_row(self, r) -> Session:
         """Build one (live, non-revoked) Session from a row.
