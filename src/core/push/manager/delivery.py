@@ -362,7 +362,36 @@ class DeliveryMixin(PushManagerBase):
         sound = _bounded_text(sound, "sound", MAX_SOUND_LENGTH)
         data = _bounded_data(data)
 
-        tokens = await asyncio.to_thread(self._lookup_user_tokens, user_id)
+        # These two reads are independent: both are keyed only by the
+        # already-authorized recipient id (plus the server scope carried in
+        # the already-bounded payload), they fill disjoint fields (the device
+        # token list vs the per-server mobile_push preference), and neither
+        # consults the other's result. Resolve them together so one push does
+        # not pay two serialized threadpool round trips. Each read keeps its
+        # own fallback: an empty token list still short-circuits, and a
+        # failed/missing preference still fails closed below.
+        async def _mobile_push_allowed() -> bool:
+            if not self._notifications:
+                return True
+            try:
+                settings = await asyncio.to_thread(
+                    self._notifications.get_notification_settings,
+                    user_id,
+                    _notification_server_id(data),
+                )
+                return bool(settings.mobile_push)
+            except Exception as e:
+                # FAIL CLOSED: same gate as the synchronous path. A failed
+                # preference lookup must suppress, never grant, device push.
+                logger.warning(
+                    f"Push settings lookup failed; suppressing push (fail closed): {e}"
+                )
+                return False
+
+        tokens, mobile_push_allowed = await asyncio.gather(
+            asyncio.to_thread(self._lookup_user_tokens, user_id),
+            _mobile_push_allowed(),
+        )
         if not tokens:
             return 0
         # One user cannot hold more than MAX_TOKENS_PER_USER tokens; bound here
@@ -371,22 +400,8 @@ class DeliveryMixin(PushManagerBase):
         if not device_tokens:
             return 0
 
-        if self._notifications:
-            try:
-                settings = await asyncio.to_thread(
-                    self._notifications.get_notification_settings,
-                    user_id,
-                    _notification_server_id(data),
-                )
-                if not settings.mobile_push:
-                    return 0
-            except Exception as e:
-                # FAIL CLOSED: same gate as the synchronous path. A failed
-                # preference lookup must suppress, never grant, device push.
-                logger.warning(
-                    f"Push settings lookup failed; suppressing push (fail closed): {e}"
-                )
-                return 0
+        if not mobile_push_allowed:
+            return 0
 
         claim_store = getattr(self, "_delivery_claim_store", None)
         claim_key = (
