@@ -11,7 +11,86 @@ from .helpers import _get_thread_internal
 from .protocol import ThreadProtocol
 
 
+# Write-time re-assertion of the authority predicate that authorizes thread
+# management. ``can_manage_thread`` decides from a single read snapshot that
+# the actor is either the thread's owner or holds a server-scoped
+# ``threads.manage`` grant (an administrator/wildcard grant counts too). The
+# state-changing UPDATE below is a separate, autocommitted statement whose
+# WHERE only re-checks ``state``; without this guard an ownership transfer or
+# role revocation landing between the gate and the write lets a stale,
+# previously-authorized actor archive the thread. The predicate below
+# recomputes ownership from the row being written and the role grants from the
+# authoritative server/member/role tables *as the write executes*. Fixed SQL
+# text; every external value stays a bound parameter.
+_THREAD_AUTHORITY_GUARD_SQL = (
+    "(owner_id = ? "
+    "OR EXISTS (SELECT 1 FROM srv_servers mgr_s "
+    "WHERE mgr_s.id = thread_threads.server_id AND mgr_s.deleted = 0 "
+    "AND mgr_s.owner_id = ?) "
+    "OR EXISTS (SELECT 1 FROM srv_members mgr_m "
+    "JOIN srv_member_roles mgr_mr ON mgr_mr.member_id = mgr_m.id "
+    "JOIN srv_roles mgr_r ON mgr_r.id = mgr_mr.role_id "
+    "WHERE mgr_m.server_id = thread_threads.server_id "
+    "AND mgr_m.user_id = ? "
+    "AND mgr_r.server_id = thread_threads.server_id "
+    "AND mgr_r.deleted = 0 "
+    "AND (mgr_r.permissions LIKE '%\"threads.manage\":true%' "
+    "OR mgr_r.permissions LIKE '%\"threads.manage\": true%' "
+    "OR mgr_r.permissions LIKE '%\"threads.*\":true%' "
+    "OR mgr_r.permissions LIKE '%\"threads.*\": true%' "
+    "OR mgr_r.permissions LIKE '%\"administrator\":true%' "
+    "OR mgr_r.permissions LIKE '%\"administrator\": true%' "
+    "OR mgr_r.permissions LIKE '%\"*\":true%' "
+    "OR mgr_r.permissions LIKE '%\"*\": true%')) "
+    # A channel-scoped member/role override can also carry threads.manage.
+    # Override target ids are user ids for 'member' and role ids for 'role'.
+    "OR EXISTS (SELECT 1 FROM srv_channel_overrides co "
+    "WHERE co.channel_id = thread_threads.channel_id "
+    "AND ((co.target_type = 'member' AND co.target_id = ?) "
+    "OR (co.target_type = 'role' AND EXISTS (SELECT 1 FROM srv_members cm "
+    "JOIN srv_member_roles mr ON mr.member_id = cm.id "
+    "WHERE cm.server_id = thread_threads.server_id "
+    "AND cm.user_id = ? AND mr.role_id = co.target_id))) "
+    "AND (co.allow LIKE '%\"threads.manage\":true%' "
+    "OR co.allow LIKE '%\"threads.manage\": true%')))" 
+)
+
+
+def _thread_authority_params(user_id: int):
+    uid = int(user_id)
+    return (uid, uid, uid, uid, uid)
+
+
 class ThreadStateMixin(ThreadProtocol):
+    def _assert_thread_authority_at_write(
+        self, user_id: int, thread_id: int
+    ) -> None:
+        """Deny with no side effect if the actor lost authority since the gate.
+
+        A no-op ``UPDATE`` is the atomic authority check: every driver in this
+        codebase reports matched-row counts for ``UPDATE``. The WHERE
+        re-derives both halves of the predicate from authoritative tables, so
+        a concurrent ownership transfer or role revocation makes it match zero
+        rows and we refuse before the state-changing UPDATE runs.
+        """
+        cursor = self._db.execute(
+            f"UPDATE thread_threads SET id = id "
+            f"WHERE id = ? AND {_THREAD_AUTHORITY_GUARD_SQL}",
+            (int(thread_id), *_thread_authority_params(user_id)),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount <= 0
+        ):
+            raise PermissionDeniedError(
+                "Thread ownership or role grant changed concurrently; "
+                "refusing to archive",
+                "threads.manage",
+            )
+
+
     def _unarchive_thread_internal(self, thread_id: int) -> None:
         # Bump last_message_at to NOW in the same UPDATE that clears the
         # archived state: the auto-archive window is measured from
@@ -40,6 +119,11 @@ class ThreadStateMixin(ThreadProtocol):
 
         if not self.can_manage_thread(user_id, thread_id):
             raise PermissionDeniedError("Cannot archive thread", "threads.manage")
+
+        # Re-assert the full authority predicate at write time. The gate above
+        # sampled it once; a concurrent ownership transfer or role revocation
+        # in the gate->write window must abort before any state change.
+        self._assert_thread_authority_at_write(user_id, thread_id)
 
         if thread.state == ThreadState.ARCHIVED:
             return thread
