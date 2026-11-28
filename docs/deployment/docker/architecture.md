@@ -159,9 +159,9 @@ Automated encrypted and deduplicated backups.
 
 These services start only with `--profile`.
 
-*   **Shieldstral (AI moderation):** Profile `ai`. Image `ghcr.io/ggml-org/llama.cpp:server-b10614`, model at `/models/shieldstral/Shieldstral-1.0-3B-Q4_K_M.gguf` (configurable via `SHIELDSTRAL_MODEL`, `SHIELDSTRAL_MMPROJ`, `SHIELDSTRAL_CONTEXT`, `SHIELDSTRAL_GPU_LAYERS`). Health check `curl -sf http://localhost:8080/health`.
-*   **Meilisearch:** Profiles `search` and `search-meilisearch`. Image `getmeili/meilisearch:v1.12` at `meilisearch:7700` (`MEILI_MASTER_KEY` from `MEILISEARCH_API_KEY`). Health check `wget`/`curl` on `/health`.
-*   **Elasticsearch:** Profile `search-elastic`. Image `docker.elastic.co/elasticsearch/elasticsearch:8.15.0` at `elasticsearch:9200` (`ES_JAVA_OPTS`, single-node, security disabled). Health check `curl -sf http://localhost:9200/_cluster/health`.
+*   **Shieldstral (AI moderation):** Profile `ai`. Image `ghcr.io/ggml-org/llama.cpp:server-b12464`, model at `/models/shieldstral/Shieldstral-1.0-3B-Q4_K_M.gguf` (configurable via `SHIELDSTRAL_MODEL`, `SHIELDSTRAL_MMPROJ`, `SHIELDSTRAL_CONTEXT`, `SHIELDSTRAL_GPU_LAYERS`). Health check `curl -sf http://localhost:8080/health`.
+*   **Meilisearch:** Profiles `search` and `search-meilisearch`. Image `getmeili/meilisearch:v1.15` at `meilisearch:7700` (`MEILI_MASTER_KEY` from `MEILISEARCH_API_KEY`). Health check `wget`/`curl` on `/health`.
+*   **Elasticsearch:** Profile `search-elastic`. Image `docker.elastic.co/elasticsearch/elasticsearch:8.19.0` at `elasticsearch:9200` (`ES_JAVA_OPTS`, single-node, security disabled). Health check `curl -sf http://localhost:9200/_cluster/health`.
 
 ## Networks
 
