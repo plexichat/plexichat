@@ -13,6 +13,14 @@ from .base import ValkeyClientBase, ValkeyOperationError, ValkeyValue, encode_sc
 # behaviour.
 _MAX_SADD_MEMBERS = 500
 
+# A caller-supplied member list is placed in one SREM command, so a large
+# fan-out can build a command that exceeds the broker's size limit. Cap the
+# members per round trip. SREM is idempotent for membership, so when any
+# chunk fails the ENTIRE member list is retried in bounded chunks; a partial
+# count is never returned as complete. Small lists keep the original
+# single-round-trip, fail-closed behaviour.
+_MAX_SREM_MEMBERS = 500
+
 
 class SetMixin(ValkeyClientBase):
     """Set commands, in blocking and awaitable form."""
@@ -110,27 +118,94 @@ class SetMixin(ValkeyClientBase):
                 logger.error("SADD full retry failed; refusing a partial count")
                 raise
 
-    def srem(self, key: str, *values: ValkeyValue) -> int:
-        self._ensure_connected()
+    def _srem_chunk(self, full_key: str, encoded: List[Any]) -> int:
+        """One bounded SREM round trip; returns its removed-member count."""
         client = self._client
         assert client is not None
-        full_key = self._prefixed_key(self._sanitize_key(key))
-
         try:
-            return int(client.srem(full_key, self._encode_set_values(values)))
+            count = client.srem(full_key, encoded)
+            logger.debug(f"GLIDE SREM: {len(encoded)} members, {count} removed")
+            return int(count)
         except Exception as e:
-            logger.error(f"GLIDE SREM failed for {key}: {e}")
+            logger.error(f"GLIDE SREM failed: {e}")
             raise ValkeyOperationError(f"SREM failed: {e}")
+
+    async def _asrem_chunk(self, full_key: str, encoded: List[Any]) -> int:
+        """Async counterpart of :meth:`_srem_chunk`."""
+        aclient = self._ensure_aconnected()
+        try:
+            count = await aclient.srem(full_key, encoded)
+            logger.debug(f"GLIDE SREM (async): {len(encoded)} members, {count} removed")
+            return int(count)
+        except Exception as e:
+            logger.error(f"GLIDE SREM (async) failed: {e}")
+            raise ValkeyOperationError(f"SREM failed: {e}")
+
+    @staticmethod
+    def _srem_chunks(encoded: List[Any]) -> List[List[Any]]:
+        return [
+            encoded[start : start + _MAX_SREM_MEMBERS]
+            for start in range(0, len(encoded), _MAX_SREM_MEMBERS)
+        ]
+
+    def srem(self, key: str, *values: ValkeyValue) -> int:
+        """Remove members from a set in bounded Valkey round trips.
+
+        A caller-supplied member list larger than ``_MAX_SREM_MEMBERS`` is
+        split so no single SREM command can exceed the broker's size limit.
+        If any chunk raises, the ENTIRE member list is retried in bounded
+        chunks instead of returning a partial count. SREM is idempotent for
+        membership, so members removed on the first pass simply count as
+        zero on the retry and the accumulated count stays accurate. Small
+        lists keep the original single-round-trip, fail-closed behaviour.
+        """
+        if not values:
+            return 0
+        self._ensure_connected()
+        full_key = self._prefixed_key(self._sanitize_key(key))
+        encoded = self._encode_set_values(values)
+        if len(encoded) <= _MAX_SREM_MEMBERS:
+            return self._srem_chunk(full_key, encoded)
+        chunks = self._srem_chunks(encoded)
+        total = 0
+        try:
+            for chunk in chunks:
+                total += self._srem_chunk(full_key, chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(f"SREM chunk failed ({exc}); retrying the full member list")
+            try:
+                for chunk in chunks:
+                    total += self._srem_chunk(full_key, chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("SREM full retry failed; refusing a partial count")
+                raise
 
     async def asrem(self, key: str, *values: ValkeyValue) -> int:
-        aclient = self._ensure_aconnected()
+        """Async counterpart of :meth:`srem` with the same bound and retry."""
+        if not values:
+            return 0
+        self._ensure_aconnected()
         full_key = self._prefixed_key(self._sanitize_key(key))
-
+        encoded = self._encode_set_values(values)
+        if len(encoded) <= _MAX_SREM_MEMBERS:
+            return await self._asrem_chunk(full_key, encoded)
+        chunks = self._srem_chunks(encoded)
+        total = 0
         try:
-            return int(await aclient.srem(full_key, self._encode_set_values(values)))
-        except Exception as e:
-            logger.error(f"GLIDE SREM (async) failed for {key}: {e}")
-            raise ValkeyOperationError(f"SREM failed: {e}")
+            for chunk in chunks:
+                total += await self._asrem_chunk(full_key, chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(f"SREM chunk failed ({exc}); retrying the full member list")
+            try:
+                for chunk in chunks:
+                    total += await self._asrem_chunk(full_key, chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("SREM full retry failed; refusing a partial count")
+                raise
 
     def smembers(self, key: str) -> Set[str]:
         self._ensure_connected()
