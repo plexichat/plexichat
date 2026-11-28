@@ -66,6 +66,16 @@ _REFRESH_LUA = (
     "else return 0 end"
 )
 
+# Atomically delete the lease only while we still own it. A plain
+# GET-then-DELETE lets the lease expire and be reclaimed by another node
+# between the two calls, so a late releaser would delete the new owner's
+# claim (losing that node's lease and allowing a snowflake-id collision).
+_RELEASE_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) "
+    "else return 0 end"
+)
+
 # Process-wide refresh state. A single daemon thread refreshes every live
 # lease; leases register on start() and unregister on release().
 _refresh_lock = threading.Lock()
@@ -220,6 +230,14 @@ class NodeIdLease:
         self._active = False
         _unregister(self)
         try:
+            # Owner-validated release: check-and-delete must be one atomic
+            # operation, otherwise a lease that expired and was reclaimed
+            # between GET and DELETE would be freed for its new owner. The
+            # real Valkey client exposes eval_lua; lightweight clients fall
+            # back to the best-effort GET + DELETE path.
+            eval_lua = getattr(self.client, "eval_lua", None)
+            if callable(eval_lua):
+                eval_lua(_RELEASE_LUA, [self.key], [self.token])
             if self.client.get(self.key) == self.token:
                 self.client.delete(self.key)
         except Exception as exc:
