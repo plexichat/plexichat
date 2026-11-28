@@ -43,6 +43,7 @@ from .utils import (
 from ._audit import log_admin_mutation
 from ._summary_cache import get_or_compute
 from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.security.hardening import HardeningViolation, parse_id
 import src.api as api
 import utils.logger as logger
@@ -54,6 +55,22 @@ router = APIRouter()
 # gate runs before the cache is read, so a cached page is never served to a
 # caller without the matching read scope.
 _REPORTS_TTL_SECONDS = 2.0
+
+_REPORT_TEXT_FIELDS = (
+    "reason",
+    "category",
+    "details",
+    "message_content",
+    "admin_notes",
+    "resolution",
+)
+
+
+def _scrub_report_item(item: Dict[str, Any]) -> None:
+    """Redact secrets in one report row's free-text fields, in place."""
+    for field in _REPORT_TEXT_FIELDS:
+        if field in item:
+            item[field] = redact_secrets(item[field])
 
 # A page of reports references several user ids per row (reporter, reported
 # user, assignee, reviewer). Resolving those with one ``SELECT ... WHERE id = ?``
@@ -510,6 +527,7 @@ async def get_enhanced_reports(
         # moderator UI.  Normalize control characters out of those two fields
         # without touching the report body itself.
         for item in items:
+            _scrub_report_item(item)
             if "status" in item:
                 item["status"] = _safe_label(item["status"])
             if "category" in item:
