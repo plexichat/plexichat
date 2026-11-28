@@ -20,6 +20,7 @@ from src.api.schemas.reactions import ReactionResponse, ReactionUserResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core import ratelimit
 from src.core.database import cached, invalidate_pattern
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.reactions.exceptions import InvalidEmojiError, MessageNotFoundError
 import utils.logger as logger
 # Bulk reaction removals are privileged/moderator-style state changes. Record
@@ -28,6 +29,40 @@ import utils.logger as logger
 from src.api.routes.admin._audit import log_admin_mutation
 
 router = APIRouter(tags=["Reactions"])
+
+
+# --- per-request coalescing of the message -> conversation identity ----------
+#
+# Every reaction mutation runs the live view gate (``_require_channel_view``),
+# which resolves the message's conversation id, and then re-resolves the *same*
+# message identity in the post-write event fan-out (``_dispatch_reaction_event``)
+# to find the recipient audience. Outside a memo that is two identical lookups
+# per request. Both sites now go through a request-local store keyed by the full
+# (user, message) identity, so the second lookup is served from a per-request
+# dict. The store lives only for this ASGI request (see ``request_local``): the
+# live permission gate still runs on every request, so a revocation between
+# requests is never served from a stale verdict. ``None`` is memoised too (a
+# missing conversation stays missing for this request); an authoritative
+# exception is never memoised and still propagates to the gate's fail-closed
+# path.
+def _reaction_conversation_cache_key(user_id, message_id) -> str:
+    """Request-local memo key for a reaction conversation-id resolution."""
+    return f"reaction:conv:{int(user_id)}:{int(message_id)}"
+
+
+def _resolve_reaction_conversation_id(reactions, user_id, message_id):
+    """Resolve a message's conversation id at most once per request.
+
+    The caller's live view gate and the post-write event payload both need the
+    same ``get_conversation_id_from_message(message_id)`` verdict. The memo
+    holds exactly what that authoritative resolver returned, including
+    ``None``; exceptions propagate uncached. No identity or verdict crosses a
+    request or viewer boundary because the backing store is request-local.
+    """
+    return coalesced_cache_get(
+        _reaction_conversation_cache_key(user_id, message_id),
+        loader=lambda: reactions.get_conversation_id_from_message(message_id),
+    )
 
 
 # GET /channels/{id}/messages/{id}/reactions is the hottest read in this
@@ -187,7 +222,7 @@ def _require_channel_view(reactions, user_id: int, mid: int, action: str) -> Non
         # for DMs. This is the pre-existing wired control, unchanged.
         return
 
-    conv_id = reactions.get_conversation_id_from_message(mid)
+    conv_id = _resolve_reaction_conversation_id(reactions, user_id, mid)
     try:
         srv_channel = (
             servers_mod.get_channel_by_conversation(conv_id) if conv_id else None
@@ -249,8 +284,11 @@ async def _dispatch_reaction_event(
         if not reactions:
             return
 
-        # Get the conversation ID from the message
-        conversation_id = reactions.get_conversation_id_from_message(message_id)
+        # Get the conversation ID from the message (shared with the live
+        # gate through the request-local memo -- one lookup per request).
+        conversation_id = _resolve_reaction_conversation_id(
+            reactions, user_id, message_id
+        )
         if not conversation_id:
             return
 
