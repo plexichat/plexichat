@@ -138,9 +138,16 @@ server:
   reload: false
 ```
 
-Never enable `api.debug` or `server.reload` in production. Debug mode
-exposes stack traces, enables the interactive debugger, and reduces
-performance.
+Never enable `api.debug` or `server.reload` in production. `api.debug` does
+not by itself expose stack traces: the authoritative gate is
+`_debug_detail_allowed` in `src/api/middleware/error_handling.py`, which
+requires `api.debug` **and** a valid internal/self-test request (a localhost
+peer plus the constant-time-checked `X-Plexichat-Internal-Secret` header,
+`src.api.is_self_test_request`). A raw exception message is returned only to
+that internal caller; a traceback in `error.traceback` additionally requires
+`selftest.capture_stack_traces` and the `X-Plexichat-SelfTest-Debug: true`
+header. Enabling `api.debug` alone unlocks neither, and there is no
+interactive debugger. See [Errors](../../errors.md).
 
 Use this only for local development:
 
