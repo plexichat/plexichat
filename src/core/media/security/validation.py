@@ -274,6 +274,13 @@ _ACTIVE_MARKUP_TOKENS = (
     b"vbscript:",
     b"data:text/html",
 )
+# ``_sanitize_css`` runs once per ``<style>`` element on every SVG upload and
+# used to build this scanner with ``re.compile(...)`` on each pass through the
+# element-walk loop. The pattern and flags are invariant, so compile them once
+# at import; ``finditer``/``group(1)`` semantics are unchanged.
+_SVG_CSS_URL_PATTERN = re.compile(
+    r'url\s*\(\s*[\'"]?([^\'"]*)[\'"]?\s*\)', re.IGNORECASE
+)
 # HTML/SVG permit whitespace before ``=`` (``onload =...``, ``onerror\t=``),
 # so match the handler name followed by optional whitespace and ``=``.
 _ACTIVE_EVENT_RE = re.compile(
@@ -560,14 +567,7 @@ class FileValidator:
             - url(ws:...)
             - url(wss:...)
             """
-            import re
-
-            # Pattern to find url() function calls
-            url_pattern = re.compile(
-                r'url\s*\(\s*[\'"]?([^\'"]*)[\'"]?\s*\)', re.IGNORECASE
-            )
-
-            for match in url_pattern.finditer(css_content):
+            for match in _SVG_CSS_URL_PATTERN.finditer(css_content):
                 url_value = match.group(1).strip()
 
                 # First, check if it's a safe data URI (data:image/...)
