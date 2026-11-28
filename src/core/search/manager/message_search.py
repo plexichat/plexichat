@@ -156,13 +156,16 @@ class MessageSearchMixin(SearchManagerBase):
         # messages from private channels the searcher cannot access.
         results = self._verify_results_visible(user_id, results)
 
-        results = self._enrich_message_results(results, user_id)
-
+        # Rank first, trim to the requested page, THEN enrich. This path
+        # over-fetches ``limit*2`` rows to survive post-filters; enrichment
+        # resolves display names for every row it sees, while ranking reads
+        # none of those fields. Enriching the surplus rows was pure work that
+        # ``results[:limit]`` immediately threw away.
         results = self._ranking_engine.rank_message_results(
             results, parsed, self._get_timestamp()
         )
-
         final = results[:limit]
+        final = self._enrich_message_results(final, user_id)
         cache.put(cache_key, final)
         return final
 
@@ -290,11 +293,20 @@ class MessageSearchMixin(SearchManagerBase):
             # across pages of this one request to avoid repeating the same
             # bulk ACL queries for recurring channel/conversation ids.
             filtered = self._verify_results_visible(user_id, filtered, access_cache)
-            filtered = self._enrich_message_results(filtered, user_id)
             filtered = self._ranking_engine.rank_message_results(
                 filtered, parsed, self._get_timestamp()
             )
-            collected.extend(filtered)
+            # A backend page is deliberately larger than the requested page so
+            # post-filters can drop rows. Only rows that can actually land on
+            # the returned page are worth enriching: name hydration issues
+            # bulk cache/SQL lookups per row and the surplus was discarded by
+            # the old ``collected[:limit]`` slice. Ranking runs before this
+            # trim (it reorders by score), so the returned rows and their
+            # order are unchanged.
+            remaining = limit - len(collected)
+            if len(filtered) > remaining:
+                filtered = filtered[:remaining]
+            collected.extend(self._enrich_message_results(filtered, user_id))
 
             next_cursor = page_next_cursor
             if not page_next_cursor or page_next_cursor == page_cursor:
