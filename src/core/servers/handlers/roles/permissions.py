@@ -6,6 +6,84 @@ from typing import Optional, List, Dict, Any
 from src.core.base import SnowflakeID
 from src.core.database import cached
 
+# --- Bounded decode of the cross-worker permission cache -------------------
+# ``perms:{user}:{server}:{channel}`` is written into the shared Valkey cache
+# by whichever worker resolved it (``cache_set`` at the end of
+# ``get_permissions``) and read back by every sibling worker.  A stale, corrupt
+# or peer-poisoned value on that shared channel therefore reaches this worker
+# WITHOUT passing through the validated cross-worker event decoder.  The old
+# reader fed the raw string straight to ``json.loads`` and installed the result
+# as an authoritative permission map in the in-memory cache.  Decode under
+# hard byte/shape bounds instead and recompute from the database on any
+# violation (fail closed).
+MAX_CACHED_PERMISSION_BYTES = 32 * 1024
+MAX_CACHED_PERMISSION_KEYS = 256
+MAX_CACHED_PERMISSION_KEY_CHARS = 128
+
+
+def decode_cached_permissions(raw: Any) -> Optional[Dict[str, bool]]:
+    """Return a bounded ``{permission: bool}`` map, or ``None`` on any violation.
+
+    Accepts raw JSON text from Valkey (the common case), bytes, or an
+    already-decoded mapping.  Never mutates ``raw``; the returned dict is a
+    fresh copy whose values are genuine booleans, so a truthy string/int can
+    never be interpreted as a grant.  Every malformed or oversized input is
+    refused so the caller recomputes from authoritative rows.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except UnicodeEncodeError:
+            return None
+        # Pre-parse byte ceiling: refuse an oversized buffer before json.loads
+        # can allocate for it; never let a peer pin unbounded parse work.
+        if len(encoded) > MAX_CACHED_PERMISSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_CACHED_PERMISSION_KEYS:
+        return None
+    result: Dict[str, bool] = {}
+    for key, allowed in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > MAX_CACHED_PERMISSION_KEY_CHARS
+            or not isinstance(allowed, bool)
+        ):
+            return None
+        result[key] = allowed
+    return result
+
+
+def _read_shared_permissions(cache_key: str) -> Optional[Dict[str, bool]]:
+    """Read the shared permission snapshot through the bounded decoder.
+
+    A raw GET applies the byte ceiling *before* any JSON parse or reflective
+    object reconstruction (``cache_get`` runs ``reconstruct_object`` over the
+    whole payload).  On a Valkey miss, fall back to the in-memory tier through
+    ``cache_get`` so a copy written by a worker whose Valkey write failed is
+    still honoured -- it is decoded under the same bounds.
+    """
+    from src.core.database import cache_get, get_valkey_client, valkey_available
+
+    if valkey_available():
+        client = get_valkey_client()
+        if client is not None and hasattr(client, "get"):
+            try:
+                raw = client.get(cache_key)
+            except Exception:
+                raw = None
+            if raw is not None:
+                return decode_cached_permissions(raw)
+    return decode_cached_permissions(cache_get(cache_key))
+
 from ...channel_access_cache import get_channel_access_cache
 from ...permission_utils import (
     calculate_base_permissions,
@@ -148,15 +226,11 @@ class RolePermissionMixin(RoleHandlerProtocol):
             return mem_cached
 
         # 2. Try Valkey
-        from src.core.database import cache_get, cache_set, valkey_available
+        from src.core.database import cache_set, valkey_available
 
         if valkey_available():
-            valkey_cached = cache_get(cache_key)
-            if valkey_cached is not None:
-                if isinstance(valkey_cached, str):
-                    perms = json.loads(valkey_cached)
-                else:
-                    perms = valkey_cached
+            perms = _read_shared_permissions(cache_key)
+            if perms is not None:
                 self.manager._cache_set(
                     self.manager._permission_cache_prefix, cache_key, perms
                 )
