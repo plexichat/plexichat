@@ -5,7 +5,8 @@ Handles client-submitted response time telemetry data.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
+from pydantic import ValidationError
 import hashlib
 import json
 import re
@@ -47,18 +48,27 @@ def _anonymize_client_id(user_id: Any) -> Optional[str]:
     return f"anon_{digest}"
 
 
+async def _no_submission() -> None:
+    """HTTP callers supply the telemetry body as raw bytes, not a model field."""
+    return None
+
+
 @router.post(
     "/response-times",
     response_model=TelemetryResponse,
     summary="Submit response times",
     responses={
+        400: {"model": ErrorResponse, "description": "Invalid request body"},
+        413: {"model": ErrorResponse, "description": "Payload too large"},
         429: {"model": ErrorResponse, "description": "Too many requests"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def submit_response_times(
-    submission: TelemetrySubmission,
-    request: Request,
+    submission: Annotated[
+        Optional[TelemetrySubmission], Depends(_no_submission)
+    ] = None,
+    request: Request = None,  # type: ignore[assignment]
     current_user: Optional[TokenInfo] = Depends(get_optional_user),
 ) -> TelemetryResponse:
     """
@@ -66,6 +76,21 @@ async def submit_response_times(
 
     Data is stored for analysis of client-perceived performance.
     """
+    # SEC-246: read and bound the caller's JSON body here. A FastAPI model
+    # body parameter makes the framework buffer and decode the entire document
+    # via ``request.json()`` BEFORE this handler runs, so the old trailing
+    # ``read_body_capped`` call could not protect the parse itself. The sibling
+    # CSP-report route caps its stream before decoding; do the same here and
+    # validate the bounded bytes ourselves.
+    if submission is None:
+        raw = await read_body_capped(request, _MAX_TELEMETRY_BODY_BYTES)
+        try:
+            submission = TelemetrySubmission.model_validate_json(raw)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": 400, "message": "Invalid request body"}},
+            ) from exc
     # Key the bucket on the trusted-proxy-aware client IP, exactly as every
     # other rate-limited route does. Using the raw socket peer made every
     # client behind a reverse proxy share one deployment-wide telemetry
@@ -90,10 +115,6 @@ async def submit_response_times(
                 }
             },
         )
-
-    # Enforce the raw-body ceiling before the broad try/except below so an
-    # oversized flush returns 413 instead of being swallowed as a soft failure.
-    await read_body_capped(request, _MAX_TELEMETRY_BODY_BYTES)
 
     user_id = current_user.user_id if current_user else None
 
