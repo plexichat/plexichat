@@ -43,7 +43,7 @@ Defaults are defined in `src/config_defaults.py`. The gateway uses them in `src/
 
 *   How long the server waits for a heartbeat ACK before it closes the connection.
 *   The value must be greater than `heartbeat_interval_ms`.
-*   Default is `60000` ms (60 seconds, 1.5x the heartbeat).
+*   Default is `60000` ms (60 seconds, ~1.33x the heartbeat).
 *   For unstable mobile networks, increase to `90000`–`120000`.
 *   For stable datacenter links, you can use `45000`.
 
