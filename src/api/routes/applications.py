@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request, Depends, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import read_body_capped
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -213,6 +214,19 @@ MAX_CALLBACK_EMBEDS = 10
 MAX_CALLBACK_ATTACHMENTS = 10
 MAX_CALLBACK_CHOICES = 25
 MAX_CALLBACK_DATA_LENGTH = 64 * 1024
+
+# The per-field ceilings above are checked inside the handler, but a FastAPI
+# body parameter makes the framework call ``request.json()`` and build the
+# whole ``Dict[str, Any]`` graph BEFORE that handler runs. Bound the raw bytes
+# in a dependency so an anonymous caller cannot force a multi-megabyte decode
+# just to have it rejected as too large. The serialized ``data`` is capped at
+# 64 KiB and the envelope (application_id/type) is tiny, leaving ample room.
+_MAX_INTERACTION_CALLBACK_BODY_BYTES = 128 * 1024
+
+
+async def _cap_interaction_callback_body(request: Request) -> None:
+    """Reject an oversized interaction callback before FastAPI decodes it."""
+    await read_body_capped(request, _MAX_INTERACTION_CALLBACK_BODY_BYTES)
 
 
 def _validate_interaction_callback_data(
@@ -683,6 +697,7 @@ async def regenerate_secret(
 
 @router.post(
     "/interactions/{interaction_token}/callback",
+    dependencies=[Depends(_cap_interaction_callback_body)],
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Respond to an interaction",
     responses={
