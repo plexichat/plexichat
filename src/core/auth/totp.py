@@ -403,7 +403,11 @@ def decrypt_totp_secret(
 
     fingerprint = _totp_secret_fingerprint(encrypted_secret)
     cached = _TOTP_SECRET_CACHE.get(user_id)
-    if cached is not None and cached[0] == fingerprint:
+    # ``cached[0]`` and ``fingerprint`` are both 32-byte SHA-256 digests.
+    # Route the binding check through the same constant-time choke point as
+    # ``verify_backup_code`` below: a plain ``==`` short-circuits on the first
+    # differing byte and leaks a prefix oracle on the 2FA verification path.
+    if cached is not None and hmac.compare_digest(cached[0], fingerprint):
         return cached[1]
 
     secret = decrypt_data(encrypted_secret)
