@@ -300,7 +300,12 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "UPDATE sum_workbooks SET pinned = ? WHERE id = ?",
             (1 if pinned else 0, int(workbook_id)),
         )
-        return self.get_workbook(user_id, workbook_id)
+        # Refresh the denormalized flag carried by the verified snapshot
+        # from the value just written, so the hydrated result is identical
+        # to a fresh read without a second row read or authorization gate.
+        projected = dict(row)
+        projected["pinned"] = 1 if pinned else 0
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
     def set_template(
         self, user_id: int, workbook_id: int, is_template: bool
@@ -326,10 +331,46 @@ class SumManagerWorkbooks(SumManagerProtocol):
             int(workbook_id),
             user_id,
         )
-        return self.get_workbook(user_id, workbook_id)
+        projected = dict(row)
+        projected["is_template"] = 1 if is_template else 0
+        projected["updated_at"] = now
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
-    def get_workbook(self, user_id: int, workbook_id: int) -> Dict[str, Any]:
-        row = self._workbook(user_id, workbook_id)
+    def get_workbook(
+        self,
+        user_id: int,
+        workbook_id: int,
+        *,
+        workbook: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        # ``workbook`` is an optional same-request prefetch: set_pinned /
+        # set_template already resolved and authorized the FULL row via
+        # ``_workbook`` before writing. Reusing that verified row here
+        # avoids a second SELECT of the identical workbook row and a second
+        # run of the same ``_authorize`` live gate for the same snapshot.
+        # A prefetch that does not belong to ``workbook_id`` (or is
+        # malformed) is discarded and the original live-gated read runs,
+        # so a stale or attacker-shaped row can never widen access.
+        prefetched = None
+        if workbook is not None:
+            try:
+                row_id = (
+                    workbook.get("id")
+                    if isinstance(workbook, dict)
+                    else getattr(workbook, "id", None)
+                )
+                # Only a genuine integer id from an authoritative row may
+                # attest identity: int() laundering ("05" -> 5, True -> 1)
+                # must not be accepted as a matching prefetch.
+                if type(row_id) is int and row_id == int(workbook_id):
+                    prefetched = workbook
+            except (TypeError, ValueError, AttributeError):
+                prefetched = None
+        row = (
+            prefetched
+            if prefetched is not None
+            else self._workbook(user_id, workbook_id)
+        )
         # Read sheet metadata from the already-materialized live connection
         # rather than serializing the whole workbook into a container and
         # reopening it (and replaying additive-schema DDL) just to list sheets.
