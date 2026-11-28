@@ -11,6 +11,8 @@ Outcomes are always distinguishable for the client:
 * internal error -> ERROR frame with code ``internal_error`` + server log
 """
 
+import asyncio
+
 from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
 
 import utils.logger as logger
@@ -224,18 +226,6 @@ class GuildHandler:
                 seen_users.add(u_id)
                 user_ids.append(u_id)
 
-        users_map: Dict[int, Any] = {}
-        bulk_users = getattr(auth, "get_users_bulk", None) if auth else None
-        if callable(bulk_users):
-            for chunk in _chunk_ids(user_ids):
-                try:
-                    users_map.update(await run_in_threadpool(bulk_users, chunk) or {})
-                except Exception as user_error:
-                    # A per-chunk failure only degrades the affected names to
-                    # the "User <id>" fallback; it never reintroduces per-id
-                    # lookups.
-                    logger.debug(f"guild member user lookup failed: {user_error}")
-
         # Presence is a SEPARATE privileged payload. ``GUILD_MEMBERS_CHUNK`` is
         # authorized at dispatch time only by ``GUILD_MEMBERS`` (see
         # ``EVENT_INTENT_MAP``), so without an explicit gate here a connection
@@ -252,24 +242,53 @@ class GuildHandler:
             connection_intents & GatewayIntent.GUILD_PRESENCES
         )
 
+        users_map: Dict[int, Any] = {}
         presences_map: Dict[int, Any] = {}
+
+        # These enrichment reads are independent: both are keyed only by the
+        # distinct member ids the membership gate already authorized, they
+        # write disjoint maps (identities vs presence), and neither mutates
+        # the other's data. Resolve every chunk of both helpers concurrently so
+        # a chunked roster pays one threadpool wait instead of a serialized
+        # wait per helper/chunk. Each read keeps its own per-field fallback:
+        # gather(return_exceptions=True) isolates a failure to that one field.
+        bulk_users = getattr(auth, "get_users_bulk", None) if auth else None
         visible_presences = (
             getattr(presence_module, "get_visible_presences_bulk", None)
             if presence_module
             else None
         )
-        if include_presences and callable(visible_presences):
-            for chunk in _chunk_ids(user_ids):
-                try:
-                    # ``user_id`` is the authenticated viewer: the bulk helper
-                    # scopes block/invisible filtering to this connection.
-                    presences_map.update(
-                        await run_in_threadpool(visible_presences, user_id, chunk) or {}
-                    )
-                except Exception as status_error:
+        user_chunks = list(_chunk_ids(user_ids)) if callable(bulk_users) else []
+        presence_chunks = (
+            list(_chunk_ids(user_ids))
+            if include_presences and callable(visible_presences)
+            else []
+        )
+        reads = [run_in_threadpool(bulk_users, chunk) for chunk in user_chunks] + [
+            run_in_threadpool(visible_presences, user_id, chunk)
+            for chunk in presence_chunks
+        ]
+        if reads:
+            results = await asyncio.gather(*reads, return_exceptions=True)
+            for chunk, result in zip(user_chunks, results[: len(user_chunks)]):
+                if isinstance(result, BaseException):
+                    # A per-chunk failure only degrades the affected names to
+                    # the "User <id>" fallback; it never reintroduces per-id
+                    # lookups.
+                    logger.debug(f"guild member user lookup failed: {result}")
+                    continue
+                users_map.update(result or {})
+
+            offset = len(user_chunks)
+            for chunk, result in zip(
+                presence_chunks, results[offset : offset + len(presence_chunks)]
+            ):
+                if isinstance(result, BaseException):
                     # Fail closed: a missing entry means "offline" for that
                     # chunk, never a raw presence read.
-                    logger.debug(f"guild member presence lookup failed: {status_error}")
+                    logger.debug(f"guild member presence lookup failed: {result}")
+                    continue
+                presences_map.update(result or {})
 
         member_list: List[Dict[str, Any]] = []
         for m in members:
