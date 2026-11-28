@@ -1,19 +1,49 @@
 # Approval workflows
 
-Require multiple admins to approve sensitive operations before they execute. Use approval workflows to add a consensus step for destructive actions, keep an audit trail of decisions, and handle timeouts for stale requests.
+Approval workflows add a second pair of eyes to sensitive administrative actions. Instead of one admin performing a destructive operation immediately, a request is recorded and other admins vote on it. This guide explains the policy, the request lifecycle, the stored schema, and the HTTP API.
+
+An approval is a **decision record**, not an executor. Reaching `status = "approved"` unblocks the protected action; it does not run it. The admin (or client) that attempted the action must retry the original endpoint after the decision.
 
 ## Before you begin
 
 You need:
 
-* An admin account with `admin.approvals` permission. See [RBAC](rbac.md).
-* `admin_ui.approval_workflows.enabled` set to `true` in your configuration.
+- An admin account with the `admin.approvals` permission. Every endpoint below checks it. The permission is declared in `PERMISSION_SCOPES` in `src/core/admin/permissions.py`; see [RBAC](rbac.md).
+- Access to the `admin_ui.approval_workflows` section of your configuration file or admin panel.
+- At least two admin accounts if you want real consensus. With exactly one row in `admin_users`, the built-in single-admin bypass applies (see [Single-admin deployments](#single-admin-deployments)).
 
-All enforcement logic is in `src/core/admin/permissions.py` and `src/core/admin/logging.py`.
+The implementation is split across these files:
+
+| Concern | Source |
+|---|---|
+| Action vocabulary, policy checks, audit writes | `src/core/admin/permissions.py` |
+| HTTP endpoints and vote logic | `src/api/routes/admin/approvals.py` |
+| Tables and indexes | `src/core/admin/schema.py` |
+| Shipped defaults | `src/config_defaults.py` |
+
+## How approvals work
+
+```text
+Admin attempts a sensitive action
+        |
+        v
+POST /api/v1/admin/approvals/request  --> row in admin_approvals (status=pending)
+        |
+        v
+Other admins: comment / approve / reject
+        |
+        v
+current_approvals >= required_approvals --> status=approved (or rejected / cancelled)
+        |
+        v
+Original action is retried by the caller and authorized by its own endpoint
+```
+
+The action itself is authorized by its normal route and permission scope. Approval workflows do not grant new permissions, and they do not bypass the permission check on the protected endpoint. Every request, vote, and decision is also written to the audit trail; see [Audit logging](audit-logging.md).
 
 ## Configure approval workflows
 
-Configure workflows under `admin_ui.approval_workflows` in `config.yaml`:
+Set the options under `admin_ui.approval_workflows` in `config.yaml`:
 
 ```yaml
 admin_ui:
@@ -26,92 +56,102 @@ admin_ui:
       - servers.delete
     approval_required_admins: 2
     approval_timeout_hours: 48
-    auto_approve_after_hours: 72
 ```
 
-### Configuration options
+These are the shipped defaults in `src/config_defaults.py`.
 
-| Option | Type | Default | Description |
+| Option | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `true` | Enable or disable approval workflows. |
-| `single_admin_bypass` | boolean | `true` | Bypass approval when only one admin exists. |
-| `require_approval_for` | array of strings | `["users.force_purge", "users.delete", "servers.delete"]` | Actions that require approval. |
-| `approval_required_admins` | integer | `2` | How many distinct admins must approve. |
-| `approval_timeout_hours` | integer | `48` | Hours before a pending request expires. |
-| `auto_approve_after_hours` | integer | `72` | Hours after which the system can auto-approve, if that feature is enabled in your deployment. |
+| `enabled` | boolean | `true` | Turn workflow handling on. The core helper `check_approval_required` treats a *missing* key as `false` (fail closed); the shipped configuration sets it to `true`. |
+| `single_admin_bypass` | boolean | `true` | Skip approval when `admin_users` contains exactly one admin. |
+| `require_approval_for` | list of strings | `["users.force_purge", "users.delete", "servers.delete"]` | Extra action names that require approval. The built-in list described below is **always** enforced and cannot be removed here. |
+| `approval_required_admins` | integer | `2` | Number of distinct admins whose approval moves a request to `approved`. Stored per row as `required_approvals` when the request is created. |
+| `approval_timeout_hours` | integer | `48` | Lifetime of a request. `expires_at` is set to creation time plus this many hours. |
 
-You can add any action from the approval list in `src/core/admin/permissions.py` to `require_approval_for`, including `config.security`, `admin.roles`, `migrations.run`, `search.reindex`, and `artifacts.force_delete`.
+Two notes about configuration:
 
-## Understand actions that require approval
+- `require_approval_for` only **adds** actions. `is_approval_required_action` in `src/core/admin/permissions.py` returns `true` for any action in the built-in `APPROVAL_REQUIRED_ACTIONS` set regardless of this list. To cover more operations, add their route-level action names, for example:
 
-By default, the following actions require approval:
+  ```yaml
+  admin_ui:
+    approval_workflows:
+      require_approval_for:
+        - users.force_purge
+        - users.delete
+        - servers.delete
+        - config.security
+        - admin.roles
+  ```
 
-* `users.force_purge` — Immediately purge a user account.
-* `users.delete` — Delete a user account.
-* `servers.delete` — Delete a server.
+- The shipped defaults also contain `admin_ui.approval_workflows.auto_approve_after_hours: 72`. Nothing in the approval workflow reads that key: it does not auto-approve anything and can be left at its default. Do not confuse it with `dsar.auto_approve_after_hours`, which is a separate DSAR setting.
 
-To require approval for additional sensitive operations, add them to `require_approval_for`. For example, to require approval before modifying security configuration:
+Host restrictions from `admin_ui.host_restriction` apply to every endpoint (default allowed hosts: `127.0.0.1`, `localhost`, `::1`). See the [configuration overview](../configuration.md).
 
-```yaml
-admin_ui:
-  approval_workflows:
-    require_approval_for:
-      - users.force_purge
-      - users.delete
-      - servers.delete
-      - config.security
-      - admin.roles
-```
+## Actions that always require approval
 
-## Review the approval lifecycle
+These names come from `APPROVAL_REQUIRED_ACTIONS` in `src/core/admin/permissions.py` and are enforced even if `require_approval_for` is empty:
 
-### 1. Request creation
+| Action | What it protects |
+|---|---|
+| `users.force_purge` | Force-purging user accounts |
+| `users.delete` | Deleting user accounts |
+| `servers.delete` | Deleting servers |
+| `config.security` | Modifying security configuration |
+| `admin.roles` | Modifying admin roles |
+| `migrations.run` | Running a database migration |
+| `migrations.rollback` | Rolling back a database migration |
+| `migrations.apply_all` | Applying all pending migrations |
+| `migrations.emergency_override` | Minting an emergency migration delay-bypass token |
+| `search.reindex` | Full search reindex (mass message decryption) |
+| `artifacts.force_delete` | Force-deleting artifacts across every server |
 
-When an admin attempts a sensitive action:
+Use one of these exact strings as `action_type` when creating a request through the API.
 
-1. The system checks whether `enabled` is `true` and whether the action is in `require_approval_for`.
-2. If `single_admin_bypass` is `true` and only one row exists in `admin_users`, the action bypasses approval and executes immediately. See `src/core/admin/permissions.py`.
-3. Otherwise, the system inserts a row into `admin_approvals` with `status = 'pending'` and notifies other admins.
-4. Super-admin holders of `*` bypass approval checks. See `src/core/admin/permissions.py`.
+## Review the request lifecycle
 
-The original action does not execute until the request reaches `approved`.
+### Create a request
 
-### 2. Discussion and voting
+Requests are created through `POST /api/v1/admin/approvals/request`. The route:
 
-Admins with `admin.approvals` can:
+1. Requires `admin.approvals` and a valid admin bearer token.
+2. Recomputes `is_approval_required_action`. For the built-in actions, a request is still created when `enabled` is `false`; for non-built-in actions, `enabled: false` and a non-matching action both return `success: true` without creating a row.
+3. Applies `single_admin_bypass` by counting rows in `admin_users`.
+4. Inserts an `admin_approvals` row with `status = 'pending'`, `current_approvals = 0`, `required_approvals` from `approval_required_admins`, and `expires_at = now_ms + (approval_timeout_hours * 3_600_000)`.
+5. Invalidates the cached approval list, writes an `approval.request` audit entry, and records an `approval_requested` system alert for the Alerts tab.
 
-* **Approve** the request.
-* **Reject** the request with a reason.
-* **Comment** on the request to discuss evidence.
-* **Cancel** their own request, or any pending request if they are a super admin.
+The core helper `check_approval_required` in `src/core/admin/permissions.py` implements the same gate for core callers. It also lets a holder of the `*` permission bypass approval, and it creates the row via `_create_approval_request`. The HTTP route above is the production entry point for admin clients.
 
-The system enforces these rules:
+### Discuss and vote
 
-* An admin cannot approve their own request.
-* Each admin can approve a request only once.
-* A rejected or expired request cannot be approved.
+Admins with `admin.approvals` can approve, reject, comment on, or cancel a request. The route enforces:
 
-### 3. Execution
+- **No self-approval:** the requester's admin id cannot approve their own request (`403`).
+- **One vote per admin:** `approved_by` is a JSON list of admin ids; a repeat vote is rejected (`400`).
+- **Pending and unexpired only:** approval and rejection are refused with `400` once `expires_at` has passed or the row is no longer `pending`.
+- **Atomic consensus:** the vote is a single conditional `UPDATE` guarded on status, expiry, and the previous `approved_by` value. A concurrent vote that wins the race causes a re-read and retry (up to five attempts); a persistent conflict returns `409`.
+- When `current_approvals + 1 >= required_approvals`, the row is set to `approved`; otherwise it stays `pending`.
 
-After `current_approvals` reaches `required_approvals`:
+A rejection sets `status = 'rejected'` and stores `rejected_by` plus `rejection_reason`. Cancellation sets `status = 'cancelled'` and is limited to the requester or a super admin holding `*`.
 
-* The row status changes to `approved`.
-* The original action becomes eligible to execute.
-* The decision is written to `admin_audit_log`.
+Expired requests are **not** rewritten to an `expired` status. They remain `pending` in storage, but every approval and rejection is blocked at write time by the `expires_at` guard. Clean them up like any other closed request.
+
+### Execute the protected action
+
+After the row is `approved`, retry the original operation through its own endpoint. The approval service does not call it for you, and approval alone never replaces the underlying permission check. Decisions appear in the audit log as `approval.approve`, `approval.reject`, `approval.cancel`, and `approval.comment`; the vote actions that mutate privileges are also forced to the database audit table via `PRIVILEGE_MUTATING_ACTIONS`.
 
 ## Review the database schema
 
-### admin_approvals table
+Defined in `src/core/admin/schema.py`. All timestamps are Unix epoch **milliseconds**.
 
 ```sql
-CREATE TABLE admin_approvals (
+CREATE TABLE IF NOT EXISTS admin_approvals (
     id INTEGER PRIMARY KEY,
     requested_by INTEGER NOT NULL,
-    action_type VARCHAR(100) NOT NULL,
-    target_type VARCHAR(50),
+    action_type TEXT NOT NULL,
+    target_type TEXT,
     target_id INTEGER,
     action_details TEXT,
-    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    status TEXT NOT NULL DEFAULT 'pending',
     required_approvals INTEGER NOT NULL DEFAULT 2,
     current_approvals INTEGER NOT NULL DEFAULT 0,
     approved_by TEXT,
@@ -121,158 +161,155 @@ CREATE TABLE admin_approvals (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
-```
 
-* `expires_at` and `created_at` are Unix timestamps in milliseconds.
-* `approved_by` stores a JSON array of admin IDs that approved.
-* `status` is `pending`, `approved`, `rejected`, `expired`, or `cancelled`.
-
-### admin_approval_comments table
-
-```sql
-CREATE TABLE admin_approval_comments (
+CREATE TABLE IF NOT EXISTS admin_approval_comments (
     id INTEGER PRIMARY KEY,
     approval_id INTEGER NOT NULL,
     admin_id INTEGER NOT NULL,
     comment TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (approval_id) REFERENCES admin_approvals(id) ON DELETE CASCADE
 );
 ```
 
+Details worth knowing:
+
+- `status` values actually written by the API are `pending`, `approved`, `rejected`, and `cancelled`. There is no `expired` transition.
+- `approved_by` is stored as a JSON array of admin ids in a `TEXT` column. The serializer also accepts legacy CSV/integer values when reading older rows.
+- `id`, `requested_by`, `target_id`, and `rejected_by` are 64-bit snowflakes. JSON responses emit them as decimal strings so JavaScript clients do not round them above 2^53.
+- Indexes: `idx_admin_approvals_requested`, `idx_admin_approvals_status`, `idx_admin_approvals_status_created`, `idx_admin_approvals_action`, `idx_admin_approvals_target`, `idx_admin_approvals_expires`, and `idx_admin_approval_comments_approval`.
+
 ## Use the approval API
 
-All approval endpoints require the `admin.approvals` permission unless noted. Host restrictions from `admin_ui.host_restriction` also apply.
-
-### Create an approval request
+All routes are under the admin router path (default `/admin`) mounted at the API prefix (default `/api/v1`), so the examples use `/api/v1/admin/...`. Authenticate with an admin bearer token:
 
 ```http
-POST /api/v1/admin/approvals/request
-Content-Type: application/json
-
-{
-  "action_type": "users.force_purge",
-  "target_type": "user",
-  "target_id": 12345,
-  "action_details": "Spam account - multiple reports"
-}
+Authorization: Bearer YOUR_ADMIN_TOKEN
 ```
 
-The system creates this request automatically when you call a sensitive endpoint that requires approval.
+Successful mutations return `{"success": true, "message": "..."}`. Errors use the standard error envelope with an `error.code` and `error.message`.
 
-### List approvals
+### Create a request
 
-```http
-GET /api/v1/admin/approvals?status=pending
-GET /api/v1/admin/approvals?action_type=users.force_purge
-GET /api/v1/admin/approvals?status=pending&action_type=users.force_purge
+```bash
+curl -X POST 'https://plexichat.example/api/v1/admin/approvals/request' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "action_type": "users.force_purge",
+        "target_type": "user",
+        "target_id": "123456789012345678",
+        "action_details": "Spam account, multiple reports"
+      }'
 ```
 
-### Get approval details
+Field limits: `action_type` 100 characters, `target_type` 50, `action_details` 1000. `target_id` is optional and accepts a snowflake string.
+
+### List requests
+
+```bash
+curl -G 'https://plexichat.example/api/v1/admin/approvals' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' \
+  --data-urlencode 'status=pending' \
+  --data-urlencode 'action_type=users.force_purge' \
+  --data-urlencode 'limit=100' \
+  --data-urlencode 'offset=0'
+```
+
+`limit` defaults to `100` (range 1–500) and `offset` to `0` (maximum 1,000,000). The response is `{"approvals": [...]}`. The rendered list is cached briefly and invalidated whenever a request is created or decided.
+
+### Get a request
 
 ```http
 GET /api/v1/admin/approvals/{approval_id}
 ```
 
-### Approve a request
+Returns `404` when the id does not exist.
 
-```http
-POST /api/v1/admin/approvals/{approval_id}/approve
+### Approve
+
+```bash
+curl -X POST 'https://plexichat.example/api/v1/admin/approvals/123456789012345678/approve' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN'
 ```
 
-### Reject a request
+No request body is used. A successful vote returns `Approval recorded`.
 
-```http
-POST /api/v1/admin/approvals/{approval_id}/reject
-Content-Type: application/json
+### Reject
 
-{
-  "decision": "reject",
-  "reason": "Insufficient evidence for purge"
-}
+```bash
+curl -X POST 'https://plexichat.example/api/v1/admin/approvals/123456789012345678/reject' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"decision": "reject", "reason": "Insufficient evidence"}'
 ```
 
-### Cancel a request
+The `decision` field is required and must be `approve` or `reject`; this endpoint requires `reject`. `reason` is optional (maximum 500 characters).
+
+### Cancel
 
 ```http
 DELETE /api/v1/admin/approvals/{approval_id}
 ```
 
-You can cancel a pending request if you are the original requester or a super admin (position 100).
+Only the requester or a holder of `*` can cancel another admin's pending request. A concurrent decision produces `409`; retry with a fresh read.
 
-### Comment on a request
+### Comment
 
-```http
-POST /api/v1/admin/approvals/{approval_id}/comments
-Content-Type: application/json
-
-{
-  "comment": "I reviewed the evidence and it looks legitimate."
-}
+```bash
+curl -X POST 'https://plexichat.example/api/v1/admin/approvals/123456789012345678/comments' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"comment": "Reviewed the reports; purge is justified."}'
 ```
 
-Get comments:
-
-```http
-GET /api/v1/admin/approvals/{approval_id}/comments
+```bash
+curl -G 'https://plexichat.example/api/v1/admin/approvals/123456789012345678/comments' \
+  -H 'Authorization: Bearer YOUR_ADMIN_TOKEN' \
+  --data-urlencode 'limit=200' \
+  --data-urlencode 'offset=0'
 ```
 
-## Handle single-admin deployments
+Comments are 1–1000 characters. The list defaults to `200` items (maximum 500) with `offset` up to 1,000,000.
 
-When `single_admin_bypass` is `true` and only one admin exists in `admin_users`:
+## Single-admin deployments
 
-* Approval is bypassed automatically.
-* The action executes immediately.
-* The bypass is logged for audit purposes with a warning.
+With `single_admin_bypass: true` and exactly one row in `admin_users`, both the HTTP route and the core helper skip approval creation and let the action proceed. This keeps first-boot and small deployments usable.
 
-This keeps single-admin deployments operable. For multi-admin deployments, keep `single_admin_bypass` enabled only if you want the first admin to operate without waiting during initial setup. Disable it once a second admin exists if you require consensus for every sensitive action.
-
-## Understand security enforcement
-
-| Rule | How it is enforced |
-|---|---|
-| View and manage approvals | Requires `admin.approvals`. See `src/core/admin/permissions.py` in `PERMISSION_SCOPES`. |
-| No self-approval | The requester cannot count toward `current_approvals`. |
-| One approval per admin | `approved_by` tracks distinct admin IDs. |
-| Timeout handling | Requests with `expires_at` in the past transition to `expired` on the next check. |
-| Hierarchy for cancellation | Only the requester or an admin at position 100 can cancel another admin's request. |
-| Audit trail | Every request, approval, rejection, cancellation, and expiration writes to `admin_audit_log`. |
+If you require consensus for every sensitive action, add a second admin and set `single_admin_bypass: false`. Keep in mind that holders of `*` bypass the core helper's approval check, so a super admin can still act without waiting in that path.
 
 ## Follow best practices
 
-* Provide clear `action_details` so reviewers can decide quickly.
-* Respond to pending requests promptly. The default timeout is 48 hours.
-* Use comments to document the reason for each approval or rejection.
-* Review expired and approved rows regularly and clean them up.
-* Set `approval_required_admins` and `approval_timeout_hours` based on the risk of the action.
+- Give reviewers enough context in `action_details`; they see the action name, target, and whatever text you provide.
+- Set `approval_required_admins` to the number of independent reviewers you actually have. A value higher than the number of eligible admins leaves requests permanently pending.
+- Keep `approval_timeout_hours` short enough that stale requests do not accumulate, and review the queue regularly.
+- Use comments to record why a decision was made; they are separate from the audit entry.
+- Do not rely on `admin_ui.approval_workflows.auto_approve_after_hours`; it is not read by this workflow.
 
 ## Troubleshoot approval workflows
 
-### The approval request is not created
+### No request is created
 
-* Check that `admin_ui.approval_workflows.enabled` is `true`.
-* Verify the action is in `require_approval_for`.
-* Confirm the acting admin has the underlying permission for the action (for example, `users.delete`), and if the caller is checking `admin.approvals` explicitly, verify that as well.
-* Check `single_admin_bypass`: with one admin, requests are intentionally not created.
+- Confirm the acting admin has `admin.approvals` and a valid bearer token.
+- Check `admin_ui.approval_workflows.enabled`, the action name, and `single_admin_bypass` (one admin means no request).
+- Verify the action is either in the built-in set or listed in `require_approval_for`.
 
-### Approvals are not counting
+### A vote is rejected
 
-* Confirm the approving admin is not the original requester.
-* Verify the request is still `pending`.
-* Check that the same admin has not already approved that `approval_id`.
+- `403` means the requester tried to approve their own request.
+- `400` means the request is no longer `pending`, has expired, or the admin has already voted.
+- `409` means another vote or decision landed at the same time; re-read the row and retry. Expired rows cannot be approved or rejected, even if they still show `status: "pending"`.
 
-### The action does not execute after approval
+### The protected action did not run
 
-* Verify `current_approvals` equals `required_approvals` and `status` is `approved`.
-* Call the original action endpoint again after approval. Approval unblocks the action; it does not execute it automatically.
+Approval does not execute it. Check that `status` is `approved` and `current_approvals >= required_approvals`, then retry the original endpoint with the underlying permission.
 
 ### Requests expire too quickly
 
-* Increase `approval_timeout_hours`.
-* Check that admins are notified. Configure `admin_ui.notifications.email_on_approval_required` or `admin_ui.notifications.webhook_url`.
-* Review `auto_approve_after_hours` if your deployment uses auto-approval.
+Increase `approval_timeout_hours`. In-app `approval_requested` alerts are recorded when requests are created; delivery failures are best-effort and do not block the workflow.
 
 ## Related documentation
 
-* [RBAC](rbac.md) — How roles and hierarchy control who can approve.
-* [Audit logging](audit-logging.md) — How approval decisions appear in the audit trail.
-* [Configuration overview](../configuration.md) — Where to set `admin_ui.approval_workflows`.
+- [RBAC](rbac.md) — permission scopes, roles, and the `*` super-admin permission.
+- [Audit logging](audit-logging.md) — where approval decisions are recorded and how to export them.
+- [Configuration overview](../configuration.md) — where to set `admin_ui.approval_workflows`.
