@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 
-from .base import PushManagerBase
+from .base import PushManagerBase, PUSH_TOKEN_PRELOAD
 from .async_fanout import (
     DEFAULT_CONCURRENCY,
     DEFAULT_ITEM_TIMEOUT_S,
@@ -250,7 +250,7 @@ class DeliveryMixin(PushManagerBase):
         sound = _bounded_text(sound, "sound", MAX_SOUND_LENGTH)
         data = _bounded_data(data)
 
-        tokens = self.get_user_tokens(user_id)
+        tokens = self._lookup_user_tokens(user_id)
         if not tokens:
             return 0
 
@@ -362,7 +362,7 @@ class DeliveryMixin(PushManagerBase):
         sound = _bounded_text(sound, "sound", MAX_SOUND_LENGTH)
         data = _bounded_data(data)
 
-        tokens = await asyncio.to_thread(self.get_user_tokens, user_id)
+        tokens = await asyncio.to_thread(self._lookup_user_tokens, user_id)
         if not tokens:
             return 0
         # One user cannot hold more than MAX_TOKENS_PER_USER tokens; bound here
@@ -503,13 +503,24 @@ class DeliveryMixin(PushManagerBase):
         # the helper also stops an oversized input early instead of
         # materialising the whole list just to slice it.
         users = _bounded_unique_users(user_ids, MAX_BULK_PUSH_USERS)
+        if not users:
+            return 0
+        # ONE grouped token lookup for the whole audience instead of one
+        # query per recipient via send_push. The ContextVar exposes the
+        # preloaded records to each send_push without changing its public
+        # signature or leaking state across concurrent bulk calls.
+        tokens_by_user = self.get_users_tokens(users)
+        preload_token = PUSH_TOKEN_PRELOAD.set(tokens_by_user)
         total_sent = 0
-        for user_id in users:
-            try:
-                sent = self.send_push(user_id, title, body, data)
-                total_sent += sent
-            except Exception as e:
-                logger.debug(f"Failed to send push to user {user_id}: {e}")
+        try:
+            for user_id in users:
+                try:
+                    sent = self.send_push(user_id, title, body, data)
+                    total_sent += sent
+                except Exception as e:
+                    logger.debug(f"Failed to send push to user {user_id}: {e}")
+        finally:
+            PUSH_TOKEN_PRELOAD.reset(preload_token)
         return total_sent
 
     async def send_bulk_push_async(
@@ -540,6 +551,11 @@ class DeliveryMixin(PushManagerBase):
         )
         if not users:
             return 0
+        # Resolve the whole audience with one grouped lookup off-loop, then
+        # let each user job consume its own preloaded records. Platform
+        # routing and the per-user mobile_push gate stay in send_push_async.
+        tokens_by_user = await asyncio.to_thread(self.get_users_tokens, users)
+        preload_token = PUSH_TOKEN_PRELOAD.set(tokens_by_user)
 
         async def send_user(user_id: int) -> int:
             try:
@@ -548,11 +564,14 @@ class DeliveryMixin(PushManagerBase):
                 logger.debug(f"Failed to send push to user {user_id}: {e}")
                 return 0
 
-        results = await bounded_fanout(
-            users,
-            send_user,
-            concurrency=USER_FANOUT_CONCURRENCY,
-            max_queue=USER_FANOUT_QUEUE_SIZE,
-            timeout=PUSH_SEND_TIMEOUT_S * 2,
-        )
+        try:
+            results = await bounded_fanout(
+                users,
+                send_user,
+                concurrency=USER_FANOUT_CONCURRENCY,
+                max_queue=USER_FANOUT_QUEUE_SIZE,
+                timeout=PUSH_SEND_TIMEOUT_S * 2,
+            )
+        finally:
+            PUSH_TOKEN_PRELOAD.reset(preload_token)
         return sum(result or 0 for result in results)
