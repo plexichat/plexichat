@@ -40,6 +40,22 @@ CONNECTION_LEASE_TTL_S = 120
 MAX_CONNECTION_ORPHANS_PER_CHECK = 64
 
 
+#: Cross-worker gateway connection registry. This namespace must never begin
+#: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
+#: ``user:<uid>*`` are handed to ``invalidate_pattern``, which SCANs and
+#: bulk-DELETEs every matching Valkey key. A registry keyed
+#: ``user:<uid>:connections`` was therefore wiped by an unrelated avatar or
+#: profile update on any node, dropping the global per-user connection count
+#: (and the bounded ghost-lease bookkeeping) until sockets re-registered.
+#: ``gateway:connections:`` cannot match those globs.
+CONNECTION_REGISTRY_PREFIX = "gateway:connections:"
+
+
+def connection_registry_key(user_id: int) -> str:
+    """Key of the cross-worker gateway connection set for ``user_id``."""
+    return f"{CONNECTION_REGISTRY_PREFIX}{user_id}"
+
+
 def _now_ms() -> int:
     """Wall-clock milliseconds, used only for connection lease deadlines."""
     return int(time.time() * 1000)
@@ -682,9 +698,9 @@ class SessionManager:
 
             # 2. Add to user's global connection set
             client.sadd(
-                f"user:{user_id}:connections", f"{self._worker_id}:{connection_id}"
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
             )
-            client.expire(f"user:{user_id}:connections", 86400)  # 24h safety TTL
+            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
 
             # 3. Register worker location for this connection plus a bounded
             #    lease. HEARTBEAT handling refreshes the lease; a crashed
@@ -712,7 +728,7 @@ class SessionManager:
         try:
             client.decr("stats:total_connections")
             client.srem(
-                f"user:{user_id}:connections", f"{self._worker_id}:{connection_id}"
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
             )
             client.delete(f"conn:{connection_id}:info")
         except Exception as e:
@@ -789,7 +805,7 @@ class SessionManager:
                     orphan = True
             if orphan:
                 try:
-                    client.srem(f"user:{user_id}:connections", member)
+                    client.srem(connection_registry_key(user_id), member)
                 except Exception as e:
                     logger.debug(f"Valkey orphan connection prune failed: {e}")
             else:
@@ -879,7 +895,7 @@ class SessionManager:
             if client:
                 try:
                     # smembers returns a set of strings like "worker_id:connection_id"
-                    global_conns = client.smembers(f"user:{user_id}:connections")
+                    global_conns = client.smembers(connection_registry_key(user_id))
                     # A crashed worker never runs clear_all_global_sessions(),
                     # so its members would keep the user "connected" on every
                     # sibling node (and suppress the offline transition). Drop
@@ -1114,7 +1130,7 @@ class SessionManager:
             if not owner_worker:
                 owner_worker = self._worker_id
             client.srem(
-                f"user:{user_id}:connections",
+                connection_registry_key(user_id),
                 f"{owner_worker}:{connection_id}",
             )
         except Exception as e:

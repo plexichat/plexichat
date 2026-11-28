@@ -2,7 +2,7 @@
 
 Regression for the multi-node gap where a crashed worker never runs its
 clean-shutdown cleanup, leaving its ``<worker>:<conn>`` members in the global
-``user:{id}:connections`` Valkey set. Sibling workers counted those ghosts as
+``gateway:connections:<id>`` Valkey set. Sibling workers counted those ghosts as
 live sockets, which both consumed the per-user connection cap and short-
 circuited ``_dispatch_offline_presence`` -- rendering the user permanently
 online on other nodes. Each connection now carries a bounded lease refreshed
@@ -96,7 +96,7 @@ def test_crashed_worker_ghost_is_pruned_after_bounded_lease(monkeypatch):
     deadline = t0 + session_module.CONNECTION_LEASE_TTL_S * 1000
     monkeypatch.setattr(session_module, "_now_ms", lambda: deadline + 1)
     assert sm.get_user_connection_count(42) == 0
-    assert fake.sets.get("user:42:connections", set()) == set()
+    assert fake.sets.get(session_module.connection_registry_key(42), set()) == set()
 
 
 def test_heartbeat_refreshed_lease_is_not_pruned(monkeypatch):
@@ -116,7 +116,7 @@ def test_heartbeat_refreshed_lease_is_not_pruned(monkeypatch):
     deadline = t0 + session_module.CONNECTION_LEASE_TTL_S * 1000
     monkeypatch.setattr(session_module, "_now_ms", lambda: deadline + 1)
     assert sm.get_user_connection_count(7) == 1
-    assert "node-B:conn-live" in fake.sets["user:7:connections"]
+    assert "node-B:conn-live" in fake.sets[session_module.connection_registry_key(7)]
 
 
 def test_orphan_inspection_is_bounded(monkeypatch):
@@ -124,7 +124,7 @@ def test_orphan_inspection_is_bounded(monkeypatch):
     sm = _manager(monkeypatch, fake)
     monkeypatch.setattr(session_module, "_now_ms", lambda: 30_000)
 
-    key = "user:9:connections"
+    key = session_module.connection_registry_key(9)
     cap = session_module.MAX_CONNECTION_ORPHANS_PER_CHECK
     fake.sets[key] = {f"ghost-worker:c{i}" for i in range(cap + 10)}
     # No info hashes at all: every inspected member is an orphan.
