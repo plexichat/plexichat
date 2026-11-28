@@ -651,7 +651,16 @@ class Keyring:
         return self._with_file_lock(_impl)
 
     def get_key(self, version: Optional[int] = None) -> Tuple[int, bytes]:
-        """Get a specific key version or the current one."""
+        """Get a specific key version or the current one.
+
+        Read-only fast path: once key material is loaded it is immutable
+        (rotation only adds new versions), so a plain dict lookup is enough.
+        Taking the thread + file lock here made every row of a batch decrypt
+        open and flock the lock file just to read an already-cached key.
+        """
+        v = version if version is not None and version != 0 else self.current_version
+        if self.keys and v in self.keys:
+            return v, self.keys[v]
 
         def _get_key_impl():
             if not self.keys:
