@@ -47,6 +47,43 @@ def _coordinate_snowflake_node_id(valkey_client) -> None:
     )
 
 
+def backfill_automod_default_rules(db: Any, automod_module: Any = None) -> int:
+    """Backfill default automod rules for legacy servers, on demand.
+
+    Servers created through ``create_server`` already receive their default
+    rules, so this only repairs rows that predate that wiring. Loading every
+    server and issuing a rule query per row is O(N) work that used to sit on
+    the module-init path shared by ``start`` and ``pre-flight``. Callers now
+    invoke this once, off that path, and only when ``automod.enabled`` is set:
+    a disabled feature does no database work at all. Never raises into boot.
+
+    Returns the number of servers examined (0 when disabled or unavailable).
+    """
+    automod_config = config.get("automod", {}) or {}
+    if not automod_config.get("enabled", True):
+        logger.info("Automod disabled; skipping default-rules backfill")
+        return 0
+    if automod_module is None:
+        from src.core import automod as automod_module
+    try:
+        all_servers = cast(_ServerQueryDatabase, db).fetch_all(
+            "SELECT id, owner_id FROM srv_servers WHERE deleted = 0"
+        )
+        server_count = 0
+        for srv in all_servers:
+            automod_module.ensure_default_rules(srv["id"], srv["owner_id"])
+            server_count += 1
+        if server_count:
+            logger.info(
+                "Verified automod rules across %d server(s)",
+                server_count,
+            )
+        return server_count
+    except Exception as e:
+        logger.warning(f"Failed to ensure default rules for servers: {e}")
+        return 0
+
+
 def initialize_modules(
     modules_store: dict, worker_id: str
 ) -> Tuple[Any, Tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any]]:
@@ -508,21 +545,12 @@ def initialize_modules(
     )
     modules_store["antispam"] = antispam
 
-    try:
-        all_servers = cast(_ServerQueryDatabase, db).fetch_all(
-            "SELECT id, owner_id FROM srv_servers WHERE deleted = 0"
-        )
-        server_count = 0
-        for srv in all_servers:
-            automod.ensure_default_rules(srv["id"], srv["owner_id"])
-            server_count += 1
-        if server_count:
-            logger.info(
-                "Verified automod rules across %d server(s)",
-                server_count,
-            )
-    except Exception as e:
-        logger.warning(f"Failed to ensure default rules for servers: {e}")
+    # The legacy automod-rule backfill is deliberately NOT run here. It
+    # fetches every non-deleted server and issues a rule query per row, i.e.
+    # O(N) eager work on the module-init path shared by ``start`` and
+    # ``pre-flight``. New servers already get their rules at creation; the
+    # serving lifespan invokes ``backfill_automod_default_rules`` once, after
+    # the port is bound, for rows that predate that wiring.
 
     timed_init(
         "events",
