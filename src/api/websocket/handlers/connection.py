@@ -545,9 +545,12 @@ class ConnectionHandler:
                 await self._dispatch_presence_to_friends(user_id, "offline", None, None)
                 return
 
+            # ``set_status`` rehydrates the row and returns it; keep the result
+            # so the broadcast below does not re-read the same presence row.
+            fresh_presence = None
             if current_status == UserStatus.OFFLINE:
                 try:
-                    await run_in_threadpool(
+                    fresh_presence = await run_in_threadpool(
                         self._presence.set_status, user_id, UserStatus.ONLINE
                     )
                     current_status = UserStatus.ONLINE
@@ -559,10 +562,17 @@ class ConnectionHandler:
 
             # Reflect the persisted custom status (text and/or emoji-only) so
             # friends' clients do not see it flash to null on reconnect.
+            # Reuse the row rehydrated by ``set_status`` instead of issuing a
+            # second identical presence read on every connect. Paths without a
+            # successful write keep the original explicit lookup and values.
             custom_text: Optional[str] = None
             custom_emoji: Optional[str] = None
             try:
-                pres = await run_in_threadpool(self._presence.get_presence, user_id)
+                pres = fresh_presence
+                if pres is None:
+                    pres = await run_in_threadpool(
+                        self._presence.get_presence, user_id
+                    )
                 if pres and pres.custom_status:
                     custom_text = pres.custom_status.text
                     custom_emoji = pres.custom_status.emoji
