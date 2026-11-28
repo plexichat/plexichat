@@ -531,6 +531,32 @@ class StickerManager(StickerUsageDiscoveryMixin):
         )
         return [self._row_to_pack(row) for row in rows]
 
+    def get_server_pack(
+        self, user_id: int, server_id: int
+    ) -> Optional[StickerPack]:
+        """Return the server's sticker pack using one bounded query.
+
+        ``get_server_packs`` materialises every pack for the server so the
+        sticker-upload route can pick one with ``next(...)``. That selection
+        is a WHERE/ORDER/LIMIT decision: push it into SQL so the hot path
+        reads at most one row. The server-membership gate and the
+        ``created_at DESC`` ordering are identical to ``get_server_packs``;
+        a missing row returns ``None`` so callers keep the fail-closed
+        "create the default pack" behaviour.
+        """
+        if not self._is_server_member(user_id, server_id):
+            raise PermissionDeniedError("Not a member of this server")
+        row = self._db.fetch_one(
+            "SELECT p.*, COUNT(s.id) as sticker_count FROM sticker_packs p "
+            "LEFT JOIN sticker_stickers s ON p.id = s.pack_id "
+            "WHERE p.server_id = ? AND p.pack_type = ? GROUP BY p.id "
+            "ORDER BY p.created_at DESC LIMIT 1",
+            (server_id, PackType.SERVER.value),
+        )
+        if not row:
+            return None
+        return self._row_to_pack(row)
+
     def _purge_sticker_media(self, user_id: int, url: Optional[str]) -> None:
         """Best-effort deletion of the media file backing a sticker's URL.
 

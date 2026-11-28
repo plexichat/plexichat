@@ -506,9 +506,12 @@ async def create_sticker(
         # bytes; rejecting here also avoids creating an orphaned server pack.
         content = await read_upload_capped(image, STICKER_MAX_UPLOAD_BYTES)
 
-        # Get or create server pack
-        packs = stickers_mod.get_server_packs(current_user.user_id, sid)
-        target_pack = next((p for p in packs if p.pack_type == PackType.SERVER), None)
+        # Get or create server pack. The previous path fetched every pack
+        # for the server and scanned them in Python with next(...); that
+        # selection is now one WHERE/ORDER/LIMIT query, with the same
+        # membership gate and ordering and the same "create if absent" fall
+        # through.
+        target_pack = stickers_mod.get_server_pack(current_user.user_id, sid)
 
         if not target_pack:
             # Create default server pack

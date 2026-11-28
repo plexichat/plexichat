@@ -170,6 +170,9 @@ class _StubStickers:
     def get_server_packs(self, user_id, sid):
         return [_Pack()]
 
+    def get_server_pack(self, user_id, sid):
+        return [_Pack()][0]
+
     def create_pack(self, **kwargs):
         self.pack_creations += 1
         return _Pack()

@@ -61,6 +61,7 @@ __all__ = [
     "create_pack",
     "get_pack",
     "get_server_packs",
+    "get_server_pack",
     "delete_pack",
     "add_sticker",
     "get_sticker",
@@ -121,6 +122,11 @@ def get_pack(pack_id: int, user_id: int) -> Optional[StickerPack]:
 def get_server_packs(user_id: int, server_id: int) -> List[StickerPack]:
     """Get all sticker packs for a server."""
     return _get_manager().get_server_packs(user_id, server_id)
+
+
+def get_server_pack(user_id: int, server_id: int) -> Optional[StickerPack]:
+    """Get the single bounded server sticker pack (members only)."""
+    return _get_manager().get_server_pack(user_id, server_id)
 
 
 def delete_pack(user_id: int, pack_id: int) -> bool:
