@@ -92,6 +92,9 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
     else:
         scope = request
 
+    if scope is None:
+        return None
+
     # Direct client IP from the socket
     client = scope.get("client")
     direct_ip = client[0] if client else None
