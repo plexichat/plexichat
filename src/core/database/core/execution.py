@@ -266,25 +266,6 @@ def _query_reads_api_token_scope_state(query: str) -> bool:
     """True when a SELECT reads API-token scope grant / revocation state."""
     return bool(_API_TOKEN_SCOPE_STATE_TABLE_RE.search(query))
 
-# Bot accounts carry the bearer token hash and the ``disabled`` flag that gate
-# every bot-token verification. ``_verify_bot_token`` (and its LifecycleMixin
-# mirror) reads ``SELECT * FROM auth_bots WHERE id = ?`` and uses ``disabled``,
-# ``token_hash`` and ``permissions`` from that row directly as the auth verdict.
-# The per-instance query-result cache has no cross-worker invalidation: a
-# sibling worker's ``disable_bot()`` / ``regenerate_bot_token()`` /
-# ``update_bot_permissions()`` / ``delete_bot()`` commits its write through its
-# own Database instance, so this instance's cached pre-write ``disabled = 0``
-# row keeps a killed or rotated bot token authenticating until the short TTL
-# expires. Reads touching this table are classified as auth state and bypass
-# both the lookup and the fill. Word-boundary matching fails closed: an
-# over-match only disables a short-lived cache, an under-match re-opens the
-# stale-bot window.
-_BOT_TOKEN_STATE_TABLE_RE = re.compile(r"\bauth_bots\b", re.IGNORECASE)
-
-
-def _query_reads_bot_token_state(query: str) -> bool:
-    """True when a SELECT reads bot token credential / revocation state."""
-    return bool(_BOT_TOKEN_STATE_TABLE_RE.search(query))
 
 
 
@@ -305,6 +286,24 @@ _BOT_TOKEN_STATE_TABLE_RE = re.compile(r"\bauth_bots\b", re.IGNORECASE)
 def _query_reads_bot_token_state(query: str) -> bool:
     """True when a SELECT reads bot-token credential / disabled state."""
     return bool(_BOT_TOKEN_STATE_TABLE_RE.search(query))
+
+
+# Ban records gate server membership: ``add_member`` and the automod ban check
+# call ``fetch_one("SELECT 1 FROM srv_bans WHERE server_id = ? AND user_id = ?")``
+# and treat a returned row as the authorization verdict. ``fetch_one`` serves
+# this from a cache private to one Database instance with no cross-worker
+# invalidation. A sibling worker banning the user (INSERT INTO srv_bans) cannot
+# clear this instance's cached ``None`` ("not banned") row, so a banned user
+# kept being admitted until the short TTL expired. Reads touching this table
+# are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the banned-user admission window.
+_BAN_STATE_TABLE_RE = re.compile(r"\bsrv_bans\b", re.IGNORECASE)
+
+
+def _query_reads_ban_state(query: str) -> bool:
+    """True when a SELECT reads ban-record / membership-gate state."""
+    return bool(_BAN_STATE_TABLE_RE.search(query))
 
 
 def _convert_ddl_fragment(fragment: str) -> str:
@@ -886,7 +885,7 @@ class DatabaseExecutionMixin:
             or _query_reads_auth_session_state(query)
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
-            or _query_reads_bot_token_state(query)
+            or _query_reads_ban_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -962,7 +961,7 @@ class DatabaseExecutionMixin:
             or _query_reads_auth_session_state(query)
             or _query_reads_bot_token_state(query)
             or _query_reads_api_token_scope_state(query)
-            or _query_reads_bot_token_state(query)
+            or _query_reads_ban_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
