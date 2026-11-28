@@ -510,6 +510,29 @@ def _query_reads_feature_state(query: str) -> bool:
     return bool(_FEATURE_STATE_TABLE_RE.search(query))
 
 
+# IP-blacklist rows carry the ``expires_at`` verdict read by
+# ``IpBlacklistMixin.is_ip_blocked`` through ``Database.fetch_one``
+# (``SELECT expires_at FROM auth_ip_blacklist WHERE ip_index = ? ...``). That
+# boolean is the outermost request gate: ``IPBlockingMiddleware`` rejects every
+# HTTP/WS request from a listed IP, and ``get_blocked_ips`` is the admin list.
+# Unlike the token tables, this read has no atomic re-check in the write path.
+# ``block_ip`` (upsert) and ``unblock_ip`` (DELETE) commit from sibling workers
+# and can only clear THEIR OWN Database instance's private query-result cache;
+# this worker kept serving a cached blocked row across a sibling unblock until
+# the short TTL expired. The shared ``ip_blocked:*`` verdict cache invalidated
+# by those writes does not reach the per-instance query-result cache, so the
+# re-read still saw the stale row. Reads touching the table are classified as
+# auth state and bypass both the lookup and the fill. Word-boundary matching
+# fails closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-gate window.
+_IP_BLOCKLIST_STATE_TABLE_RE = re.compile(r"\bauth_ip_blacklist\b", re.IGNORECASE)
+
+
+def _query_reads_ip_blocklist_state(query: str) -> bool:
+    """True when a SELECT reads IP-blacklist authz / request-gate state."""
+    return bool(_IP_BLOCKLIST_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1101,6 +1124,7 @@ class DatabaseExecutionMixin:
             or _query_reads_role_state(query)
             or _query_reads_feature_state(query)
             or _query_reads_auth_user_state(query)
+            or _query_reads_ip_blocklist_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1188,6 +1212,7 @@ class DatabaseExecutionMixin:
             or _query_reads_role_state(query)
             or _query_reads_feature_state(query)
             or _query_reads_auth_user_state(query)
+            or _query_reads_ip_blocklist_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
