@@ -13,7 +13,7 @@ Outcomes are always distinguishable for the client:
 
 import asyncio
 
-from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
 
 import utils.logger as logger
 import src.core.events as events_mod
@@ -37,6 +37,35 @@ _MAX_PAGES = 50
 # per-request dedup below keeps the number of round trips proportional to
 # ``ceil(distinct_users / 500)`` instead of to the member count.
 _BULK_LOOKUP_CHUNK_SIZE = 500
+
+# Chunking bounds each *statement*, not the number of statements in flight. A
+# large roster still fans out one identity read and one presence read per 500
+# chunk, and a semaphore-less ``gather`` started every one of them at once; a
+# single GUILD_MEMBERS_CHUNK request could therefore hold enough DB/threadpool
+# connections to exhaust the worker's pool and starve unrelated requests.
+# Sibling fan-outs already cap in-flight work (a fixed semaphore for evidence
+# URL checks, a bounded worker pool for push delivery). Apply the same ceiling
+# here: the reads still overlap, but at most this many shared-store round trips
+# are live for one fan-out.
+_ENRICHMENT_READ_CONCURRENCY = 4
+
+
+async def _bounded_bulk_reads(reads, *, concurrency: int = _ENRICHMENT_READ_CONCURRENCY):
+    """Run independent bulk reads under a bounded semaphore.
+
+    ``results`` keeps the input order regardless of completion order, and every
+    read keeps its own failure: a raise is captured at its original index so the
+    caller's per-field fail-closed fallbacks still apply. The semaphore is
+    created per call from the module constant so concurrent requests never share
+    a loop-bound lock.
+    """
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+    async def _one(read):
+        async with sem:
+            return await read
+
+    return await asyncio.gather(*(_one(read) for read in reads), return_exceptions=True)
 
 
 def _chunk_ids(user_ids: List[int]):
@@ -264,12 +293,16 @@ class GuildHandler:
             if include_presences and callable(visible_presences)
             else []
         )
-        reads = [run_in_threadpool(bulk_users, chunk) for chunk in user_chunks] + [
-            run_in_threadpool(visible_presences, user_id, chunk)
+        # ``callable()`` above is the runtime proof; the casts carry it to the
+        # type checker, which cannot follow a getattr() capability probe.
+        users_reader = cast(Callable[..., Any], bulk_users)
+        presence_reader = cast(Callable[..., Any], visible_presences)
+        reads = [run_in_threadpool(users_reader, chunk) for chunk in user_chunks] + [
+            run_in_threadpool(presence_reader, user_id, chunk)
             for chunk in presence_chunks
         ]
         if reads:
-            results = await asyncio.gather(*reads, return_exceptions=True)
+            results = await _bounded_bulk_reads(reads)
             for chunk, result in zip(user_chunks, results[: len(user_chunks)]):
                 if isinstance(result, BaseException):
                     # A per-chunk failure only degrades the affected names to
