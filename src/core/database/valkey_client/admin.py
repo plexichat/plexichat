@@ -6,6 +6,16 @@ import utils.logger as logger
 from .base import ValkeyClientBase, ValkeyOperationError
 
 
+# A prefix flush can match a very large keyspace: SCAN accumulates the entire
+# matching key set and a single DEL over all of it builds a command that can
+# exceed the broker's size limit and monopolise the shared broker's event loop.
+# Bound the keys in one DEL round trip (mirroring basic._MAX_DELETE_KEYS). DEL is
+# idempotent, so when any chunk fails the ENTIRE key set is retried in bounded
+# chunks and a partial count is never reported as complete. A small key set
+# keeps the single-round-trip, fail-closed behaviour.
+_MAX_FLUSH_DELETE_KEYS = 500
+
+
 class AdminMixin(ValkeyClientBase):
     """Health and keyspace administration, blocking and awaitable."""
 
@@ -79,6 +89,88 @@ class AdminMixin(ValkeyClientBase):
 
         return result
 
+    @staticmethod
+    def _flush_delete_chunks(keys: List[str]) -> List[List[str]]:
+        return [
+            keys[start : start + _MAX_FLUSH_DELETE_KEYS]
+            for start in range(0, len(keys), _MAX_FLUSH_DELETE_KEYS)
+        ]
+
+    def _flush_delete_chunk(self, client: Any, full_keys: List[str]) -> int:
+        """One bounded DEL round trip over already-prefixed scan keys."""
+        try:
+            count = client.delete(full_keys)
+            logger.debug(
+                f"GLIDE flush_prefix DELETE: {len(full_keys)} keys, {count} deleted"
+            )
+            return int(count)
+        except Exception as e:
+            logger.error(f"GLIDE flush_prefix DELETE failed: {e}")
+            raise ValkeyOperationError(f"flush_prefix DELETE failed: {e}")
+
+    async def _aflush_delete_chunk(self, aclient: Any, full_keys: List[str]) -> int:
+        """Async counterpart of :meth:`_flush_delete_chunk`."""
+        try:
+            count = await aclient.delete(full_keys)
+            logger.debug(
+                f"GLIDE flush_prefix DELETE (async): {len(full_keys)} keys, "
+                f"{count} deleted"
+            )
+            return int(count)
+        except Exception as e:
+            logger.error(f"GLIDE flush_prefix DELETE (async) failed: {e}")
+            raise ValkeyOperationError(f"flush_prefix DELETE failed: {e}")
+
+    def _bounded_flush_delete(self, client: Any, keys: List[str]) -> int:
+        """Delete a scan-derived key set in bounded DELs with full retry.
+
+        On any chunk failure the ENTIRE key set is retried, so a half-finished
+        flush is never reported as a complete delete count. DEL is idempotent,
+        so keys removed on the first pass simply count zero on the retry and the
+        accumulated count stays accurate.
+        """
+        chunks = self._flush_delete_chunks(keys)
+        if len(chunks) == 1:
+            return self._flush_delete_chunk(client, chunks[0])
+        total = 0
+        try:
+            for chunk in chunks:
+                total += self._flush_delete_chunk(client, chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(
+                f"flush_prefix chunk failed ({exc}); retrying the full key set"
+            )
+            try:
+                for chunk in chunks:
+                    total += self._flush_delete_chunk(client, chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("flush_prefix full retry failed; refusing a partial count")
+                raise
+
+    async def _abounded_flush_delete(self, aclient: Any, keys: List[str]) -> int:
+        """Async counterpart of :meth:`_bounded_flush_delete`."""
+        chunks = self._flush_delete_chunks(keys)
+        if len(chunks) == 1:
+            return await self._aflush_delete_chunk(aclient, chunks[0])
+        total = 0
+        try:
+            for chunk in chunks:
+                total += await self._aflush_delete_chunk(aclient, chunk)
+            return total
+        except ValkeyOperationError as exc:
+            logger.warning(
+                f"flush_prefix (async) chunk failed ({exc}); retrying the full key set"
+            )
+            try:
+                for chunk in chunks:
+                    total += await self._aflush_delete_chunk(aclient, chunk)
+                return total
+            except ValkeyOperationError:
+                logger.error("flush_prefix full retry failed; refusing a partial count")
+                raise
+
     def flush_prefix(self) -> int:
         self._ensure_connected()
         client = self._client
@@ -89,7 +181,7 @@ class AdminMixin(ValkeyClientBase):
             raw_keys = self._scan_keys(client, pattern)
             keys = self._decode_list(raw_keys) if raw_keys else []
             if keys:
-                return int(client.delete(keys))
+                return self._bounded_flush_delete(client, keys)
             return 0
         except Exception as e:
             logger.error(f"GLIDE flush_prefix failed: {e}")
@@ -103,7 +195,7 @@ class AdminMixin(ValkeyClientBase):
             raw_keys = await self._ascan_keys(aclient, pattern)
             keys = self._decode_list(raw_keys) if raw_keys else []
             if keys:
-                return int(await aclient.delete(keys))
+                return await self._abounded_flush_delete(aclient, keys)
             return 0
         except Exception as e:
             logger.error(f"GLIDE flush_prefix (async) failed: {e}")
