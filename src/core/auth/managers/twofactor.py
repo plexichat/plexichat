@@ -190,6 +190,23 @@ def clear_twofa_attempts() -> None:
         _TWOFA_ATTEMPTS_BYTES = 0
 
 
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot determine the
+    affected-row count. Neither means "the row was updated", so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale 2FA challenge or
+    backup code be replayed. ``bool`` is excluded explicitly because it is an
+    ``int`` subclass but is never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
+
 class TwoFactorMixin(AuthManagerProtocol):
     # Backwards-compatible alias: the process-wide store is the module-level
     # bounded LRU above. ``.clear()`` (used by the test suite) still works.
@@ -497,8 +514,9 @@ class TwoFactorMixin(AuthManagerProtocol):
                     user_row["backup_codes_hash"],
                 ),
             )
-            if getattr(cursor, "rowcount", 0) == 0:
-                # The same code was consumed concurrently; treat as a failure.
+            if not _conditional_update_consumed(cursor):
+                # The same code was consumed concurrently, or the driver could
+                # not report an affected-row count; treat as a failure.
                 self._db.execute(
                     "UPDATE auth_2fa_challenges SET attempts = attempts + 1 WHERE id = ?",
                     (row["id"],),
@@ -511,7 +529,7 @@ class TwoFactorMixin(AuthManagerProtocol):
             "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 WHERE id = ? AND used = 0",
             (row["id"],),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        if not _conditional_update_consumed(cursor):
             raise TokenInvalidError("Expired/Used")
 
         ip_address = None
