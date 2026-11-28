@@ -513,7 +513,14 @@ def resolve_channel_event_recipients(
     # the caller's guild hint when present (free); callers without one (polls,
     # some read paths) need one channel lookup to discover it, which the
     # server-channel branch below reuses so the hot path stays at one lookup.
-    server_scope = _coerce_scope_id(guild_id)
+    # Normalize the caller's guild hint once: it feeds both the RBAC scope
+    # and the cache key below. _coerce_scope_id is strict (bool and
+    # non-coercible values become None), so reusing this local preserves
+    # fail-closed keying. Keep the hint-derived value here, not the
+    # channel-derived server_scope, so a channel lookup cannot change the
+    # cache key.
+    guild_scope = _coerce_scope_id(guild_id)
+    server_scope = guild_scope
     channel = None
     if server_scope is None and servers is not None:
         try:
@@ -531,7 +538,7 @@ def resolve_channel_event_recipients(
 
     cache_parts = (
         _coerce_scope_id(channel_id),
-        _coerce_scope_id(guild_id),
+        guild_scope,
         actor,
         tuple(sorted(exclude)),
         _stable_identity(servers),
