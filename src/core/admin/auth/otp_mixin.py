@@ -2,6 +2,7 @@
 OTP verification mixin providing verify_otp_setup and verify_otp.
 """
 
+import hmac
 import json
 import re
 import secrets
@@ -94,12 +95,15 @@ def _same_otp_code(last_code: Any, presented_code: Any) -> bool:
     which is exactly why the reuse guard exists. Comparing it with ``==``
     short-circuits at the first differing character and leaks a prefix oracle
     to a timing observer. Route string comparisons through the shared
-    constant-time helper, matching the backup-code path below. Non-string
-    values keep their original equality semantics (fail-closed for None).
+    constant-time helper, matching the backup-code path below. Malformed
+    (non-string) values fail closed instead of taking a short-circuit ``==``
+    fallback, which would leak a prefix oracle for a still-live secret.
     """
-    if isinstance(last_code, str) and isinstance(presented_code, str):
-        return constant_time_compare(last_code, presented_code)
-    return last_code == presented_code
+    if not isinstance(last_code, str) or not isinstance(presented_code, str):
+        return False
+    return hmac.compare_digest(
+        last_code.encode("utf-8"), presented_code.encode("utf-8")
+    )
 
 
 class OTPMixin(SessionMixin, PasswordMixin):
