@@ -66,6 +66,9 @@ from .validation import (
     validate_avatar_upload,
 )
 
+# Secret-bearing image responses are served with no-store. CORS is never
+# assembled here: the response-policy middleware applies the configured
+# origin allowlist to every response, so a handler cannot widen it.
 router = APIRouter(tags=["Avatars"])
 
 
@@ -292,9 +295,8 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                     content=svg_content,
                     media_type="image/svg+xml",
                     headers={
-                        "Cache-Control": "public, max-age=3600",
+                        "Cache-Control": "no-store",  # user bytes may embed credentials
                         "ETag": f'"{svg_etag}"',
-                        "Access-Control-Allow-Origin": "*",
                         "Cross-Origin-Resource-Policy": "cross-origin",
                         "X-Content-Type-Options": "nosniff",
                         "Content-Disposition": content_disposition(
@@ -327,11 +329,9 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
             content=avatar_data,
             media_type=served_content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(avatar_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
@@ -688,9 +688,8 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                         content=svg_content,
                         media_type="image/svg+xml",
                         headers={
-                            "Cache-Control": "public, max-age=3600",
+                            "Cache-Control": "no-store",  # user bytes may embed credentials
                             "ETag": f'"{svg_etag}"',
-                            "Access-Control-Allow-Origin": "*",
                             "Cross-Origin-Resource-Policy": "cross-origin",
                             "X-Content-Type-Options": "nosniff",
                             "Content-Disposition": content_disposition(
@@ -728,11 +727,9 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
             content=icon_data,
             media_type=served_content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(icon_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
