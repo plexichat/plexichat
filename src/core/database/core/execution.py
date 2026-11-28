@@ -448,6 +448,27 @@ def _query_reads_device_trust_state(query: str) -> bool:
     return bool(_DEVICE_TRUST_STATE_TABLE_RE.search(query))
 
 
+# Per-user feature-flag / tier rows carry authorization state: ``has_feature``
+# gates capability flags (e.g. ``can_voice``) and ``get_user_tier`` selects the
+# quota/multiplier tier, both read through ``get_user_features`` ->
+# ``db.fetch_one("SELECT ... FROM user_features WHERE user_id = ?")``. The
+# per-instance query cache has no cross-worker invalidation: an admin tier
+# revoke / feature-flag withdrawal committed by a sibling worker (another
+# process or sqlite handle) cannot clear this instance's cached permissive
+# ``user_features`` row, so the revoked grant kept authorizing here until the
+# short TTL expired. Reads touching this table are classified as auth state
+# and bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-grant window. Near-miss tables (``user_features_audit``,
+# ``user_feature_usage``) do not feed a verdict and stay cacheable.
+_FEATURE_STATE_TABLE_RE = re.compile(r"\buser_features\b", re.IGNORECASE)
+
+
+def _query_reads_feature_state(query: str) -> bool:
+    """True when a SELECT reads per-user feature-flag / tier authz state."""
+    return bool(_FEATURE_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1036,6 +1057,7 @@ class DatabaseExecutionMixin:
             or _query_reads_device_trust_state(query)
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
+            or _query_reads_feature_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1120,6 +1142,7 @@ class DatabaseExecutionMixin:
             or _query_reads_device_trust_state(query)
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
+            or _query_reads_feature_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
