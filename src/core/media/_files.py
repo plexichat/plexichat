@@ -43,6 +43,12 @@ _LOCK_RETRY_BASE_DELAY_S = 0.02
 # layer, so an arbitrarily large erasure degrades to a handful of queries.
 _SHARED_CHECKSUM_CHUNK = 400
 
+# A message page can carry an unbounded number of attachment URLs. Bound the
+# ``IN (...)`` list used by ``get_files_by_filenames`` so no single statement
+# exceeds the execution layer's shared bind ceiling (500 slots, the same
+# limit used by the other bulk lookups in the codebase).
+_FILENAME_BULK_CHUNK_SIZE = 500
+
 
 def _is_db_lock_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
@@ -203,22 +209,48 @@ class _FilesMixin:
     def get_files_by_filenames(self, filenames: List[str]) -> Dict[str, MediaFile]:
         if not filenames:
             return {}
-        placeholders = ",".join("?" for _ in filenames)
-        rows = self._db.fetch_all(
-            f"SELECT * FROM media_files WHERE filename IN ({placeholders}) "
-            f"AND deleted = 0",
-            tuple(filenames),
-        )
-        result = {}
-        for row in rows:
-            # ``fetch_all`` may return mapping or tuple rows (see
-            # docs/admin-hardening.md); ``SELECT *`` follows the
-            # ``media_files`` schema order, where ``filename`` is second.
-            key = row["filename"] if isinstance(row, dict) else row[1]
-            file = self._row_to_media_file(row)
-            result[key] = file
-            self._cache_meta_from_file(file)
-        return result
+        # Deduplicate so a repeated filename never wastes a bind slot, then
+        # split the lookup into bounded ``IN (...)`` statements. A caller can
+        # supply an arbitrarily long list (a message page with thousands of
+        # attachments), and one statement with that many binds exceeds the
+        # SQLite/Postgres parameter ceiling.
+        unique: List[str] = []
+        seen = set()
+        for filename in filenames:
+            if filename not in seen:
+                seen.add(filename)
+                unique.append(filename)
+        result: Dict[str, MediaFile] = {}
+        try:
+            for start in range(0, len(unique), _FILENAME_BULK_CHUNK_SIZE):
+                chunk = unique[start : start + _FILENAME_BULK_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    f"SELECT * FROM media_files WHERE filename IN ({placeholders}) "
+                    f"AND deleted = 0",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    # ``fetch_all`` may return mapping or tuple rows (see
+                    # docs/admin-hardening.md); ``SELECT *`` follows the
+                    # ``media_files`` schema order, where ``filename`` is second.
+                    key = row["filename"] if isinstance(row, dict) else row[1]
+                    file = self._row_to_media_file(row)
+                    result[key] = file
+                    self._cache_meta_from_file(file)
+            return result
+        except Exception as e:
+            # Full fallback: a failing chunk must not silently drop the
+            # attachments owned by every other chunk. Re-read the entire
+            # requested list through the original single-file path, which is
+            # what the serializer did before this bulk helper existed.
+            logger.debug("batch filename lookup failed (%s); using per-file reads", e)
+            result = {}
+            for filename in filenames:
+                file = self.get_file_by_filename(filename)
+                if file is not None:
+                    result[filename] = file
+            return result
 
     # ── file data access ───────────────────────────────────────────────────────
 
