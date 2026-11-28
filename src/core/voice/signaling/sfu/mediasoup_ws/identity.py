@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 
 import utils.logger as logger
 import utils.config as _voice_config
@@ -24,6 +25,14 @@ _log = logging.getLogger(__name__)
 # reproduces across calls — preventing Janus mediasoup-demo
 # reconnections from spinning a brand new room every time.
 _STABLE_PEER_SECRET: bytes = b""
+
+# Dev-only, explicitly gated escape hatch. NEVER a shared/public constant:
+# the value generated here is random per process, so local development keeps
+# stable-within-process IDs without giving every misconfigured deployment the
+# same predictable HMAC key.
+_DEV_EPHEMERAL_SECRET_OPT_IN = "PLEXICHAT_ALLOW_EPHEMERAL_STABLE_PEER_SECRET"
+_TRUTHY_OPT_IN = frozenset({"1", "true", "yes", "on"})
+_EPHEMERAL_DEV_SECRET: bytes = b""
 
 
 def _load_stable_peer_secret() -> bytes:
@@ -91,21 +100,53 @@ def _load_stable_peer_secret() -> bytes:
     return b""
 
 
-def _stable_peer_id(purpose: bytes) -> str:
-    """Compute a stable, deterministic hex-encoded peer/room identifier.
+def _resolve_signing_secret() -> bytes:
+    """Return the HMAC signing key, failing closed when no key is configured.
 
-    The output is identical across processes / restarts because we
-    mix a deployment-scoped secret with the ``purpose`` payload via
-    HMAC-SHA256. Two callers using the same ``purpose`` will get the
-    same hex string, so Janus mediasoup reconnections latch onto the
-    same room rather than spinning a fresh one every time.
+    Peer/room identifiers are HMAC-SHA256 derived, so the key must be
+    deployment-scoped. A hard-coded literal would let every misconfigured
+    production instance share a public key; instead we raise a clear error.
 
-    If the secret is empty (no deployment config), this still returns
-    a *deterministic* value — the operator just loses the
-    deploy-wide uniqueness guarantee. Operators MUST configure a
-    secret before production use.
+    Local development can explicitly opt into an ephemeral, per-process
+    random key via ``PLEXICHAT_ALLOW_EPHEMERAL_STABLE_PEER_SECRET``. That key
+    is never a published constant and rotates on every process start.
     """
-    secret = _load_stable_peer_secret() or b"plexichat-dev-fallback"
+    global _EPHEMERAL_DEV_SECRET
+    secret = _load_stable_peer_secret()
+    if secret:
+        return secret
+    opt_in = os.environ.get(_DEV_EPHEMERAL_SECRET_OPT_IN, "").strip().lower()
+    if opt_in in _TRUTHY_OPT_IN:
+        if not _EPHEMERAL_DEV_SECRET:
+            _EPHEMERAL_DEV_SECRET = secrets.token_bytes(32)
+            _log.warning(
+                "mediasoup_ws: PLEXICHAT_ALLOW_EPHEMERAL_STABLE_PEER_SECRET "
+                "is set; using an ephemeral per-process signing key. "
+                "peer_id values rotate on restart. Do not use in production."
+            )
+        return _EPHEMERAL_DEV_SECRET
+    raise RuntimeError(
+        "mediasoup_ws: no deployment-scoped stable-peer secret is configured; "
+        "refusing to derive peer/room identifiers with a public fallback key. "
+        "Set voice.mediated.stable_peer_secret or "
+        "PLEXICHAT_VOICE_STABLE_PEER_SECRET. For local development only, set "
+        f"{_DEV_EPHEMERAL_SECRET_OPT_IN}=1 to use an ephemeral per-process key."
+    )
+
+
+def _stable_peer_id(purpose: bytes) -> str:
+    """Compute a stable peer/room identifier from the deployment secret.
+
+    The deployment-scoped key is HMAC-SHA256 mixed with ``purpose``, so the
+    same deployment and purpose yield the same hex string across calls and
+    restarts; Janus/mediasoup reconnections then latch onto the same room.
+
+    This FAILS CLOSED when no key is configured: there is deliberately no
+    public fallback literal, because a misconfigured production deployment
+    must never HMAC-sign identifiers with a guessable shared key. The only
+    opt-out is the explicit dev gate in ``_resolve_signing_secret``.
+    """
+    secret = _resolve_signing_secret()
     digest = hmac.new(secret, purpose, hashlib.sha256).hexdigest()
     return digest[:32]
 
