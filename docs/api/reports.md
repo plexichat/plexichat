@@ -69,7 +69,7 @@ The paths in the table omit the `/api/v1` prefix shown in the base URL above.
 
 *   Each submission surface is throttled per user to **10 reports per rolling
     60 seconds** (cache keys `reports:submit:<user_id>` and
-    `reports:enhanced:<user_id>`). Exceeding the limit returns `429`; if the
+    `reports:enhanced:<user_id>`). Exceeding the limit returns `429` with message `Too many reports submitted. Please slow down.` (source: `src/api/routes/reports.py::_check_report_rate_limit`); if the
     rate-limit store is unavailable the API fails closed with `503`.
 *   You cannot report your own message or your own account; this returns `400`.
 *   Only one active report per reporter and target is kept. The enhanced route
@@ -159,7 +159,7 @@ When an identical open report already exists:
 | `400` | Invalid ID format, invalid category, cannot report your own message, message not found or not accessible, or an oversized payload. |
 | `401` | Not authenticated. |
 | `403` | A user token is required (bot token). |
-| `429` | Too many reports submitted. Slow down. |
+| `429` | Too many reports submitted. Please slow down. |
 | `500` | Internal server error. |
 | `503` | Report submission temporarily unavailable (messaging or rate-limit backend unavailable). |
 
@@ -214,7 +214,7 @@ curl -X POST https://api.plexichat.com/api/v1/reports/users \
 | `400` | Invalid user ID, invalid category, cannot report yourself, reported user not found, invalid evidence message ID, or an oversized payload. |
 | `401` | Not authenticated. |
 | `403` | A user token is required (bot token). |
-| `429` | Too many reports submitted. Slow down. |
+| `429` | Too many reports submitted. Please slow down. |
 | `500` | Internal server error. |
 | `503` | Report submission temporarily unavailable (database or rate-limit backend unavailable). |
 
@@ -306,7 +306,7 @@ from the request):
 | `400` | Invalid `target_type`, category, priority, evidence URL, or ID; cannot report your own content; message or user not found. |
 | `401` | Not authenticated. |
 | `403` | A user token is required (bot token). |
-| `429` | Too many reports submitted. Slow down. |
+| `429` | Too many reports submitted. Please slow down. |
 | `500` | Internal server error. |
 | `503` | Report submission temporarily unavailable (database or rate-limit backend unavailable). |
 
