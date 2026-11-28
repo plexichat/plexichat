@@ -155,6 +155,15 @@ class ProfileMixin(AuthManagerProtocol):
                 )
                 params.extend([email_index, email_encrypted, 0])
 
+                # A changed recovery address is a credential transition just
+                # like a password change/reset. 2FA backup codes are standalone
+                # second factors minted under the old account identity: a code
+                # copied alongside the old address would keep working after the
+                # victim moved to a new address to reclaim the account. Retire
+                # the stored digests in the authoritative UPDATE so a failed or
+                # unique-colliding write cannot leave live codes behind.
+                updates.append("backup_codes_hash = NULL")
+
                 # Recovery-token replay fix: an email token row carries only a
                 # user id, not the address it was minted for. Without this, a
                 # token mailed to an address the user used to control can be
