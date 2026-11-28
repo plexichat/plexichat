@@ -69,7 +69,13 @@ class SharedConfigEpoch:
         except Exception:
             value = None
         with self._lock:
-            if value is not None:
+            # Monotonic guard: a shared counter that reports an older epoch
+            # than one already observed (Valkey restart/FLUSHDB, a stale
+            # replica read) must never be adopted. Doing so would move
+            # ``version()`` backwards, letting a worker treat a stale document
+            # as fresh and re-apply old config. Fail closed by keeping the
+            # high-water mark; local increments still move the version forward.
+            if value is not None and int(value) > self._shared:
                 self._shared = int(value)
             # Always advance locally so same-process readers observe the change
             # even when the shared backend is unavailable.
