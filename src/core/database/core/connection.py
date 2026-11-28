@@ -325,8 +325,9 @@ class DatabaseConnectionMixin:
             duration = time.time() - start_time
             self.monitor.record_acquisition(duration)
 
+            acquired_at = time.time()
             self._local.connection = conn
-            self._local.last_valid_check = time.time()
+            self._local.last_valid_check = acquired_at
             self.transaction_depth = 0
             self.in_transaction = False
 
@@ -335,10 +336,10 @@ class DatabaseConnectionMixin:
                 conn_id,
                 {
                     "connection": conn,
-                    "created_at": time.time(),
-                    "last_used": time.time(),
+                    "created_at": acquired_at,
+                    "last_used": acquired_at,
                     "thread_id": threading.current_thread().ident,
-                    "acquired_at": time.time(),
+                    "acquired_at": acquired_at,
                 },
             )
             self._touch_pool(conn, in_transaction=bool(self.in_transaction))
