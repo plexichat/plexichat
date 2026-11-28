@@ -469,6 +469,34 @@ def check_admin_permission(
     return result.has_permission
 
 
+def _validated_approval_actor_id(value, field: str) -> int:
+    """Return a genuine admin id for an approval-workflow actor.
+
+    ``admin_id`` / ``requested_by`` are used to decide super-admin approval
+    bypasses and are written verbatim into ``admin_approvals.requested_by``.
+    SQLite's INTEGER affinity promotes coercible values into a *different,
+    real* account id: ``True`` -> 1, ``7.9`` -> 7 and ``"7"`` -> 7. A direct
+    core caller of the approval workflow could therefore file a request
+    attributed to an account that never filed it, or ride a forged id into a
+    super-admin bypass. Reject bools, floats, junk, negatives and out-of-range
+    values; normalise canonical decimal strings (the HTTP layer's
+    ``SnowflakeID`` is a ``str`` subclass) to a genuine in-range ``int``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if type(value) is int:
+        actor = value
+    elif isinstance(value, str):
+        if not value or not all("0" <= ch <= "9" for ch in value):
+            raise ValueError(f"invalid {field}")
+        actor = int(value)
+    else:
+        raise ValueError(f"invalid {field}")
+    if not 1 <= actor <= 2**63 - 1:
+        raise ValueError(f"invalid {field}")
+    return actor
+
+
 def check_approval_required(
     admin_id: int, action: str, db, config: Optional[Dict[str, Any]] = None
 ) -> AdminPermission:
@@ -485,6 +513,7 @@ def check_approval_required(
         AdminPermission with approval requirements
     """
     try:
+        admin_id = _validated_approval_actor_id(admin_id, "admin_id")
         # Get admin config
         admin_config = config or {}
         approval_config = admin_config.get("approval_workflows", {})
@@ -589,6 +618,7 @@ def _create_approval_request(
 ) -> int:
     """Create an approval request for an action."""
     try:
+        requested_by = _validated_approval_actor_id(requested_by, "requested_by")
         now = int(time.time() * 1000)
         expires_hours = config.get("approval_timeout_hours", 48)
         expires_at = now + (expires_hours * 3600 * 1000)
