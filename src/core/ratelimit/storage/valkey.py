@@ -110,6 +110,12 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         local hourly_limit = tonumber(ARGV[6]) or 0
         local daily_limit = tonumber(ARGV[7]) or 0
         local effective_limit = tonumber(ARGV[8]) or capacity
+        -- SECURITY (multi-node): the shared hourly/daily quota deadlines
+        -- must never move backwards. last_update is the bucket's monotonic
+        -- high-water clock; deriving the deadlines from it stops a lagging
+        -- worker from shortening the shared window and handing a later
+        -- worker an early quota reset.
+        local quota_now = math.max(now, last_update)
 
         local state = {}
         local tokens = capacity
@@ -145,17 +151,17 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         if allowed and hourly_limit > 0 then
             local hourly_reset = tonumber(state.hourly_reset)
             if not hourly_reset then
-                hourly_reset = now + 3600
+                hourly_reset = quota_now + 3600
             end
             local hourly_count = tonumber(state.hourly_count) or 0
-            if now >= hourly_reset then
-                hourly_reset = now + 3600
+            if quota_now >= hourly_reset then
+                hourly_reset = quota_now + 3600
                 hourly_count = 0
             end
             if hourly_count + cost <= hourly_limit then
                 hourly_count = hourly_count + cost
             else
-                secondary_reset_after = hourly_reset - now
+                secondary_reset_after = math.max(0, hourly_reset - now)
             end
             state.hourly_reset = hourly_reset
             state.hourly_count = hourly_count
@@ -164,17 +170,17 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         if allowed and secondary_reset_after == nil and daily_limit > 0 then
             local daily_reset = tonumber(state.daily_reset)
             if not daily_reset then
-                daily_reset = now + 86400
+                daily_reset = quota_now + 86400
             end
             local daily_count = tonumber(state.daily_count) or 0
-            if now >= daily_reset then
-                daily_reset = now + 86400
+            if quota_now >= daily_reset then
+                daily_reset = quota_now + 86400
                 daily_count = 0
             end
             if daily_count + cost <= daily_limit then
                 daily_count = daily_count + cost
             else
-                secondary_reset_after = daily_reset - now
+                secondary_reset_after = math.max(0, daily_reset - now)
             end
             state.daily_reset = daily_reset
             state.daily_count = daily_count
