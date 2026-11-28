@@ -96,6 +96,13 @@ _FAIL_CLOSED_KEY_PREFIXES += ("admin_login_account:",)
 # config line plus a limiter outage leaves token verification (and candidate-
 # token guessing from that source) unbounded. Keep it fail-closed.
 _FAIL_CLOSED_KEY_PREFIXES += ("token_verify:",)
+# Pre-upgrade WebSocket handshake floods are charged under
+# ``websocket:handshake:`` by the gateway handshake guard. They are a pre-auth
+# connection/task-exhaustion budget, so a limiter fault must deny the upgrade
+# even when an operator armed the global fail-open override; a per-process
+# fallback would give every worker its own full flood budget under
+# --scale backend=N.
+_FAIL_CLOSED_KEY_PREFIXES += ("websocket:handshake:",)
 
 
 def _require_fail_closed() -> bool:

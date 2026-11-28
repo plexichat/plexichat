@@ -201,6 +201,48 @@ _MAX_TRACKED_PEERS = 4096
 _WINDOW_SECONDS = 60.0
 _DEFAULT_HANDSHAKE_LIMIT = 120
 
+#: Shared atomic counter namespace for pre-upgrade handshake floods. The
+#: process-local sliding window below is only a cheap fast path; once a
+#: distributed store is configured the authoritative verdict comes from this
+#: shared counter. Registered as fail-closed in
+#: ``src.core.database.cache.rate_limit`` so a broker fault refuses the
+#: upgrade instead of reopening an unbounded pre-auth corridor.
+_HANDSHAKE_FLOOD_KEY_PREFIX = "websocket:handshake:"
+
+
+def _require_fail_closed() -> bool:
+    """Whether a missing shared limiter must deny public handshakes."""
+    import os
+
+    return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
+
+
+def _shared_flood_allowed(peer_key: str, limit: int) -> "Optional[bool]":
+    """Cross-worker verdict from the shared atomic limiter, or ``None``.
+
+    ``None`` means no distributed store is configured (single-worker
+    deployments and tests), where the bounded local window stays the sole
+    verdict. With a shared store present EVERY worker must spend a slot in the
+    same atomic counter: otherwise N workers hand one peer N independent
+    budgets and the fleet-wide handshake ceiling is exceeded. A backend fault
+    returns ``False`` so an outage cannot reopen the connection-exhaustion
+    corridor.
+    """
+    try:
+        from src.core.database.valkey_client import get_client, is_available
+
+        client = get_client()
+        if not client or not is_available():
+            return None
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"{_HANDSHAKE_FLOOD_KEY_PREFIX}{peer_key}", limit, int(_WINDOW_SECONDS)
+        )
+        return bool(allowed)
+    except Exception:
+        return False
+
 
 def _handshake_limit() -> int:
     """Read the configured per-minute handshake ceiling; default is fail-safe."""
@@ -313,12 +355,27 @@ def validate_handshake(websocket: Any, is_selftest: bool = False) -> None:
     # Self-test traffic is internal and exempt from this public ceiling.
     if not is_selftest:
         limit = _handshake_limit()
-        if limit > 0 and not _handshake_rate_limiter.allow(
-            _peer_key(websocket), limit, time.monotonic()
-        ):
-            raise HandshakeRejected(
-                "Too many gateway handshake attempts", HANDSHAKE_THROTTLE_CLOSE_CODE
-            )
+        if limit > 0:
+            peer = _peer_key(websocket)
+            now = time.monotonic()
+            # Bounded per-process pre-filter: cheap early rejection and the
+            # sole verdict when no shared store is configured. It can only
+            # tighten the shared decision, never widen it.
+            if not _handshake_rate_limiter.allow(peer, limit, now):
+                raise HandshakeRejected(
+                    "Too many gateway handshake attempts",
+                    HANDSHAKE_THROTTLE_CLOSE_CODE,
+                )
+            shared = _shared_flood_allowed(peer, limit)
+            if shared is None:
+                # No distributed store: a hardened deployment must not mint a
+                # per-worker budget for what is meant to be a fleet-wide cap.
+                shared = not _require_fail_closed()
+            if not shared:
+                raise HandshakeRejected(
+                    "Too many gateway handshake attempts",
+                    HANDSHAKE_THROTTLE_CLOSE_CODE,
+                )
 
     # FAIL CLOSED on missing metadata: ``_UNINSPECTABLE`` flows through the
     # readers below and is treated as a rejection. Using ``{}``/``None`` as the
