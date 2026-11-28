@@ -1,3 +1,4 @@
+import hashlib
 from typing import Optional, List, Dict
 
 from src.core.base import SnowflakeID
@@ -8,6 +9,42 @@ from ..models import (
     NotificationLevel,
 )
 from .helpers import row_to_settings, row_to_channel_override
+
+
+# The notification-settings cache key joins two caller-influenced SnowflakeID
+# values with ``:``. SnowflakeIDs are normally decimal ids, but string ids do
+# reach this layer (tokens / DB rows), and a value carrying the delimiter can
+# forge the key of a DIFFERENT argument tuple: ("1:2", None) and (1, "2:global")
+# both produced ``notif_settings:1:2:global``. A glob metacharacter in such a
+# value can also widen any invalidation pattern derived from the key. Render
+# each id as exactly one bounded, delimiter-free, glob-inert segment. Decimal
+# ids pass through unchanged so every existing key keeps its legacy shape.
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _cache_key_segment(value: object) -> str:
+    """Encode ``value`` as a single bounded, delimiter-free key segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
+def _notification_settings_cache_key(
+    user_id: SnowflakeID, server_id: Optional[SnowflakeID]
+) -> str:
+    """Single source of truth for per-(user, server) settings cache keys."""
+    scope = "global" if server_id is None else _cache_key_segment(server_id)
+    return f"notif_settings:{_cache_key_segment(user_id)}:{scope}"
 
 
 from .protocol import NotificationProtocol
@@ -105,7 +142,7 @@ class SettingsMixin(NotificationProtocol):
     def get_notification_settings(
         self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
     ) -> NotificationSettings:
-        cache_key = f"notif_settings:{user_id}:{server_id if server_id is not None else 'global'}"
+        cache_key = _notification_settings_cache_key(user_id, server_id)
         if valkey_available():
             cached = cache_get(cache_key)
             if cached:
@@ -230,7 +267,7 @@ class SettingsMixin(NotificationProtocol):
                 ),
             )
 
-        cache_key = f"notif_settings:{user_id}:{server_id if server_id is not None else 'global'}"
+        cache_key = _notification_settings_cache_key(user_id, server_id)
         if valkey_available():
             cache_delete(cache_key)
 
