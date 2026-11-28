@@ -122,7 +122,10 @@ class CacheOpsMixin(ServerProtocol):
         Role permission changes and role deletion affect every member who held
         the role, so the caches cannot be keyed to a single user. Clears both
         the bare ``perms:`` tier and the prefixed ``srv_permission:`` tier for
-        the whole server, plus the ``has_perm`` decorator tier.
+        the whole server, plus the ``has_perm`` decorator tier. It also drops
+        the cached ``Member`` role-id snapshots (``member_data:*``) and the
+        member-list/roster tiers, which otherwise keep serving a removed role
+        to HTTP readers and gateway member chunks until their TTL expires.
         """
         from src.core.database import invalidate_pattern
 
@@ -132,6 +135,19 @@ class CacheOpsMixin(ServerProtocol):
         invalidate_pattern(f"perms:*:{server_id}:*")
         invalidate_pattern(f"srv_permission:perms:*:{server_id}:*")
         invalidate_pattern("has_perm:*")
+        # A role-wide change also changes every holder's cached *Member*
+        # snapshot. ``MemberHandler.get_member`` memoises the member's role ids
+        # under ``member_data:*`` for 30s, and the roster tiers embed the same
+        # ids; deleting/editing/moving a role therefore kept the removed role
+        # in those payloads (including the gateway GUILD_MEMBERS_CHUNK roles)
+        # until TTL expiry -- a stale permission snapshot carried by live
+        # connections. Evict the member namespace and both roster tiers here,
+        # at the mutation boundary, alongside the RBAC epoch bump. These are
+        # conservative full-namespace clears: role mutations are rare, and a
+        # miss always recomputes from the authoritative tables (fail closed).
+        invalidate_pattern("member_data:*")
+        invalidate_pattern("server_members_api:*")
+        self._invalidate_roster_caches(server_id)
         # A role-wide change invalidates every member's channel-view decision
         # in the server; advancing the server epoch retires them all at once.
         get_channel_access_cache().bump(server_id)
