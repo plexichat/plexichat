@@ -211,7 +211,12 @@ class PollManagerBase(BaseManager):
     def _row_to_poll(self, row) -> Poll:
         raise NotImplementedError
 
-    def get_results(self, poll_id: SnowflakeID, user_id: SnowflakeID) -> PollResults:
+    def get_results(
+        self,
+        poll_id: SnowflakeID,
+        user_id: SnowflakeID,
+        poll=None,
+    ) -> PollResults:
         raise NotImplementedError
 
     def _end_poll(self, poll_id: SnowflakeID):
