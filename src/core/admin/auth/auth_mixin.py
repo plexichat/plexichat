@@ -113,7 +113,16 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             "totp_enabled, must_setup_otp FROM admin_users WHERE username = ?",
             (username,),
         )
+        import src.utils.encryption as encryption
+
         if not row:
+            # Equalize timing with the found-user path: an unknown admin
+            # username must be indistinguishable from a known one with a
+            # wrong password. Passing an empty hash to verify_password is the
+            # established timing-ballast path -- it still runs a real Argon2id
+            # verification (against the hasher's dummy hash) before failing,
+            # and returns the exact same error shape as a wrong password.
+            encryption.verify_password(password, "")
             return AdminLoginResult(success=False, error="Invalid credentials")
 
         if isinstance(row, dict):
@@ -126,8 +135,6 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             password_hash = row[1]
             totp_enabled = bool(row[4]) if len(row) > 4 else False
             must_setup_otp = bool(row[5]) if len(row) > 5 else False
-
-        import src.utils.encryption as encryption
 
         # Passwords stored outside Argon2 are legacy credentials and are not
         # accepted. This prevents a leaked unsalted digest from becoming a
