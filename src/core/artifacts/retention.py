@@ -83,6 +83,43 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    ``purge_expired`` is also reachable directly from module-level callers,
+    so its ``actor_id`` argument is caller-controlled. A forged value would
+    attribute a privileged bulk artifact deletion to the wrong principal in
+    the tamper-evident audit trail. Prefer the identity the auth middleware
+    bound to this request; keep the explicit value only for non-request
+    callers (background cycles, workers and test doubles). This mirrors the
+    pin/unpin and reaction-removal audit sinks.
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
 def _audit_purge(removed: int, cutoff_ms: int, actor_id: Any = None) -> None:
     """Append tamper-evident evidence of a completed artifact purge.
 
@@ -102,9 +139,13 @@ def _audit_purge(removed: int, cutoff_ms: int, actor_id: Any = None) -> None:
     try:
         from src.core.telemetry.audit import AuditChain
 
+        # The actor is a privileged audit field: bind it to the identity the
+        # server authenticated for this request instead of trusting the
+        # caller-supplied argument. Non-request callers keep their value.
+        audit_actor = _server_authoritative_actor(actor_id)
         AuditChain().append(
             action="artifact.retention_purge",
-            actor_id=actor_id if actor_id is not None else "system",
+            actor_id=audit_actor if audit_actor is not None else "system",
             target_type="artifact",
             details={"purged": removed, "cutoff_ms": cutoff_ms},
         )
