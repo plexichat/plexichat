@@ -353,11 +353,23 @@ class CacheOpsMixin(ServerProtocol):
         from .member_role_rows_cache import (
             _MISS as _ROLE_ROWS_MISS,
             get_cached_member_role_rows,
+            member_role_rows_version,
             prime_member_role_rows,
         )
 
         sid, uid = int(server_id), int(user_id)
-        cached = get_cached_member_role_rows(sid, uid)
+        # Capture the decision identity BEFORE the slow, DB-backed resolver
+        # runs. ``prime_member_role_rows`` files under this exact version: if a
+        # role change / kick commits mid-resolution, its epoch bump retires the
+        # captured key so a PRE-revocation role set cannot be replayed under
+        # the NEW epoch for the rest of the TTL. Re-deriving the version at
+        # prime time would file the stale rows in the freshly invalidated
+        # namespace.
+        try:
+            version = member_role_rows_version(sid, uid)
+        except Exception:
+            version = None  # cache unusable: skip filing, never guess a version
+        cached = get_cached_member_role_rows(sid, uid, version)
         if cached is not _ROLE_ROWS_MISS:
             return cached
 
@@ -377,4 +389,4 @@ class CacheOpsMixin(ServerProtocol):
         # Freeze once and return the same immutable snapshot a cache hit
         # returns; role rows carry the permission vocabulary behind every
         # hierarchy decision, so no caller may hold a mutable handle to them.
-        return prime_member_role_rows(sid, uid, rows)
+        return prime_member_role_rows(sid, uid, rows, version)

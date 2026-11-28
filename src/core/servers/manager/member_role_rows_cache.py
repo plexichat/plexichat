@@ -85,23 +85,50 @@ def _freeze_rows(rows: _RoleRows) -> tuple:
     return tuple(_freeze(dict(row)) for row in rows)
 
 
-def _cache_key(server_id: Any, user_id: Any) -> tuple:
-    """Full identity of a member-roles read, including the RBAC epoch.
+def member_role_rows_version(server_id: Any, user_id: Any) -> tuple:
+    """Capture the RBAC epoch a role-rows resolution will be filed under.
 
-    The version is derived on every call rather than supplied by a caller, so
-    a stale version can never be presented to reuse a revoked role set: after
-    a bump the key simply changes and the old entry is unreachable.
+    Call this BEFORE the slow authoritative join. The captured value is passed
+    to ``get_cached_member_role_rows`` / ``prime_member_role_rows`` so a role
+    write, kick or override rewrite that commits mid-resolution retires the
+    captured key: an in-flight pre-revocation role set filed under it cannot
+    repopulate the namespace the mutation just invalidated. Epochs are
+    monotonic, so a bump always yields a strictly newer version than one
+    captured before it.
     """
     sid, uid = int(server_id), int(user_id)
-    server_epoch, user_epoch = get_channel_access_cache().version(sid, uid)
+    return get_channel_access_cache().version(sid, uid)
+
+
+def _cache_key(server_id: Any, user_id: Any, version: Any = None) -> tuple:
+    """Full identity of a member-roles read, including the RBAC epoch.
+
+    When ``version`` is supplied it is the epoch captured before the
+    authoritative resolution began; filing under it (instead of a freshly
+    re-derived one) keeps a mutation that committed mid-resolution from
+    reviving stale rows under the new epoch. Without it the version is derived
+    on every call, which is safe for isolated callers that do no slow work
+    between the key computation and the value write.
+    """
+    sid, uid = int(server_id), int(user_id)
+    if version is None:
+        server_epoch, user_epoch = get_channel_access_cache().version(sid, uid)
+    else:
+        server_epoch, user_epoch = int(version[0]), int(version[1])
     return (sid, uid, server_epoch, user_epoch)
 
 
-def get_cached_member_role_rows(server_id: Any, user_id: Any) -> Any:
+def get_cached_member_role_rows(
+    server_id: Any, user_id: Any, version: Any = None
+) -> Any:
     """Return the cached frozen role rows, or ``_MISS`` on a miss.
 
-    Any cache failure is treated as a miss: callers resolve from the database
-    on ``_MISS``, so a broken cache can only cost a query, never grant access.
+    ``version`` is the epoch captured before the authoritative resolution
+    began; when supplied the lookup is keyed to it, so a mutation that
+    committed mid-resolution cannot make a freshly filed stale rows set
+    reachable. Any cache failure is treated as a miss: callers resolve from
+    the database on ``_MISS``, so a broken cache can only cost a query, never
+    grant access.
 
     Values are immutable, so the frozen tuple is handed straight back; the
     ``tuple(...)`` call is idempotent for an already-frozen value (it returns
@@ -109,7 +136,9 @@ def get_cached_member_role_rows(server_id: Any, user_id: Any) -> Any:
     cached shape without ever exposing a mutable row to a caller.
     """
     try:
-        value = _member_role_rows_cache.get(_cache_key(server_id, user_id), _MISS)
+        value = _member_role_rows_cache.get(
+            _cache_key(server_id, user_id, version), _MISS
+        )
     except Exception:  # pragma: no cover - defensive; never fail a caller open
         return _MISS
     if value is _MISS or not isinstance(value, tuple):
@@ -120,10 +149,14 @@ def get_cached_member_role_rows(server_id: Any, user_id: Any) -> Any:
 
 
 def prime_member_role_rows(
-    server_id: Any, user_id: Any, rows: _RoleRows
+    server_id: Any, user_id: Any, rows: _RoleRows, version: Any = None
 ) -> List[Dict[str, Any]]:
     """Cache a deeply immutable snapshot of an authoritative role-row list.
 
+    ``version`` must be the epoch captured when the authoritative read began.
+    Filing under it (rather than a freshly derived one) retires any rows
+    computed before a role write that committed mid-read: the bump's new epoch
+    cannot resurrect the stale grant in the namespace it just invalidated.
     Returns the frozen snapshot so an authoritative (miss) read can hand back
     the exact same immutable value a later cache hit returns -- hit and miss
     are indistinguishable to callers, and neither can be mutated into a grant.
@@ -133,7 +166,9 @@ def prime_member_role_rows(
     """
     frozen = _freeze_rows(rows)
     try:
-        _member_role_rows_cache.set(_cache_key(server_id, user_id), frozen)
+        _member_role_rows_cache.set(
+            _cache_key(server_id, user_id, version), frozen
+        )
     except Exception:  # pragma: no cover - cache is an accelerator only
         pass
     return cast(List[Dict[str, Any]], frozen)
@@ -158,6 +193,7 @@ def member_role_rows_cache_stats() -> dict:
 __all__ = [
     "get_cached_member_role_rows",
     "prime_member_role_rows",
+    "member_role_rows_version",
     "invalidate_member_role_rows_cache",
     "member_role_rows_cache_stats",
     "MEMBER_ROLE_ROWS_TTL_SECONDS",
