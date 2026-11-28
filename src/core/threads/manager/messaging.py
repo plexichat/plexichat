@@ -223,19 +223,18 @@ class ThreadMessagingMixin(ThreadProtocol):
             (row["id"],),
         )
 
+        # Both values live on the same thread_threads row and are derived from
+        # the pre-update row plus the already-pruned thread_messages table.
+        # Two autocommitted UPDATEs used to leave a window where message_count
+        # was decremented but last_message_at was still stale; one statement
+        # writes both atomically and halves the writes on this hot path.
         self._db.execute(
             """UPDATE thread_threads
-               SET message_count = MAX(message_count - 1, 0)
-               WHERE id = ?""",
-            (thread_id,),
-        )
-
-        self._db.execute(
-            """UPDATE thread_threads
-               SET last_message_at = (
-                   SELECT MAX(tm.created_at) FROM thread_messages tm
-                   WHERE tm.thread_id = thread_threads.id
-               )
+               SET message_count = MAX(message_count - 1, 0),
+                   last_message_at = (
+                       SELECT MAX(tm.created_at) FROM thread_messages tm
+                       WHERE tm.thread_id = thread_threads.id
+                   )
                WHERE id = ?""",
             (thread_id,),
         )
@@ -389,18 +388,16 @@ class ThreadMessagingMixin(ThreadProtocol):
                 affected_thread_ids.append(thread_id)
 
         for thread_id in affected_thread_ids:
+            # One write per affected thread: both counters read the same
+            # pre-update row and the pruned thread_messages table, so the old
+            # pair of autocommitted UPDATEs collapses into a single statement.
             self._db.execute(
                 """UPDATE thread_threads
-                   SET message_count = MAX(message_count - 1, 0)
-                   WHERE id = ?""",
-                (thread_id,),
-            )
-            self._db.execute(
-                """UPDATE thread_threads
-                   SET last_message_at = (
-                       SELECT MAX(tm.created_at) FROM thread_messages tm
-                       WHERE tm.thread_id = thread_threads.id
-                   )
+                   SET message_count = MAX(message_count - 1, 0),
+                       last_message_at = (
+                           SELECT MAX(tm.created_at) FROM thread_messages tm
+                           WHERE tm.thread_id = thread_threads.id
+                       )
                    WHERE id = ?""",
                 (thread_id,),
             )
