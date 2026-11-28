@@ -24,7 +24,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 #: Hard ceiling for the cumulative observability counters.  A long-lived
 #: worker can ingest billions of events; the registry's ``_seen`` set is capped
@@ -35,6 +35,11 @@ from typing import Dict, Union
 #: counter means "at least MAX_COUNTER" instead of an exact total.  The
 #: dedupe decisions themselves are untouched by this bound.
 MAX_COUNTER = (1 << 32) - 1
+
+#: Upper bound for a publisher-stamped monotonic order value (milliseconds
+#: since the epoch in production). Bools are rejected separately because
+#: ``bool`` subclasses ``int``; values outside this range are legacy/unordered.
+MAX_ORDER_VALUE = (1 << 63) - 1
 
 
 class CrossWorkerDedupe:
@@ -58,6 +63,12 @@ class CrossWorkerDedupe:
         self._max_counter = max(1, int(max_counter))
         self._seen: "OrderedDict[str, float]" = OrderedDict()
         self._lock = threading.Lock()
+        # Per-resource monotonic watermark for cross-worker deliveries.
+        # This registry belongs to ONE worker instance, so the watermarks do
+        # not leak between in-process peers. Bounded exactly like ``_seen``.
+        self._watermarks: "OrderedDict[str, int]" = OrderedDict()
+        self._stale_drops = 0
+        self._stale_drops_saturated = False
         # Observability counters — surface via health/dashboards.  These are
         # saturating (see ``MAX_COUNTER``) so they cannot grow without reset
         # over a long-lived worker's lifetime.
@@ -94,6 +105,47 @@ class CrossWorkerDedupe:
                 return True
             self._store(event_id)
             return False
+
+    def is_stale(self, key: str, version: object) -> bool:
+        """True when ``version`` predates the newest delivery for ``key``.
+
+        ``key`` identifies one logical resource on the bus (a resource id such
+        as ``artifact_id:<id>``), and ``version`` is the monotonic value the
+        publishing worker stamped in the envelope. A delayed peer delivery of
+        an older artifact/workbook revision (or of a delete that predates a
+        re-add) must not overwrite newer state on this node, so the receiver
+        drops it before fan-out.
+
+        Missing, non-integer, boolean or out-of-range versions are treated as
+        unordered legacy envelopes and are allowed through (duplicate-by-id
+        suppression still applies). That keeps mixed-version workers working
+        and, importantly, never turns a security event into a fail-open drop.
+        The watermark registry is FIFO-bounded by ``max_entries``, so it cannot
+        become an unbounded retained-resource map.
+        """
+        if not key or isinstance(version, bool) or not isinstance(version, int):
+            return False
+        if version < 0 or version > MAX_ORDER_VALUE:
+            return False
+        with self._lock:
+            previous = self._watermarks.get(key)
+            if previous is not None and version < previous:
+                if self._stale_drops >= self._max_counter:
+                    self._stale_drops_saturated = True
+                else:
+                    self._stale_drops += 1
+                return True
+            if key in self._watermarks:
+                del self._watermarks[key]
+            self._watermarks[key] = version
+            while len(self._watermarks) > self._max_entries:
+                self._watermarks.popitem(last=False)
+            return False
+
+    def watermark(self, key: str) -> Optional[int]:
+        """Current monotonic watermark for ``key`` (tests/observability)."""
+        with self._lock:
+            return self._watermarks.get(key)
 
     def _record_duplicate_locked(self) -> None:
         """Bump the duplicate counter with a hard ceiling.  Lock held."""
@@ -152,10 +204,13 @@ class CrossWorkerDedupe:
         """
         with self._lock:
             self._seen.clear()
+            self._watermarks.clear()
             self._duplicates = 0
             self._evictions = 0
+            self._stale_drops = 0
             self._duplicates_saturated = False
             self._evictions_saturated = False
+            self._stale_drops_saturated = False
 
     def metrics(self) -> Dict[str, Union[int, bool]]:
         """Return a snapshot of the dedupe cache size and counters.
@@ -173,6 +228,8 @@ class CrossWorkerDedupe:
                 "evictions": self._evictions,
                 "duplicates_saturated": self._duplicates_saturated,
                 "evictions_saturated": self._evictions_saturated,
+                "stale_drops": self._stale_drops,
+                "stale_drops_saturated": self._stale_drops_saturated,
                 "max_counter": self._max_counter,
             }
 

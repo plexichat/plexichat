@@ -17,7 +17,7 @@ from typing import Any, Optional, List, Callable, Dict, Tuple
 import utils.logger as logger
 from src.core.base import SnowflakeID
 
-from .dedupe import CrossWorkerDedupe, cross_worker_dedupe
+from .dedupe import MAX_ORDER_VALUE, CrossWorkerDedupe, cross_worker_dedupe
 from .models import Event
 from .router import EventRouter
 
@@ -33,6 +33,11 @@ _CROSS_WORKER_CHANNEL = "events:cross_worker"
 # payload happens to contain the same bytes.
 _ENVELOPE_ID_MARKER = "__plexichat_envelope_id_9c2f41ab__"
 _ENVELOPE_ID_JSON = json.dumps(_ENVELOPE_ID_MARKER)
+# Monotonic order stamp. Like the id it is stamped on every publication rather
+# than being part of the template identity, so template reuse can never pin an
+# old timestamp onto a fresh event (or vice versa).
+_ORDER_MARKER = "__plexichat_envelope_order_2f7d19c3__"
+_ORDER_JSON = json.dumps(_ORDER_MARKER)
 _MAX_ENVELOPE_TEMPLATES = 64
 
 # The cross-worker channel is shared: every worker decodes every message, so a
@@ -428,6 +433,7 @@ class EventManager:
                 template = json.dumps(
                     {
                         "id": _ENVELOPE_ID_MARKER,
+                        "ts": _ORDER_MARKER,
                         "t": event.event_type.value,
                         "d": wire_data,
                         # SECURITY: recipients reach here via the router,
@@ -446,6 +452,20 @@ class EventManager:
             # in the template; replacing one occurrence swaps only this
             # publication's id and leaves the wire shape byte-identical.
             payload = template.replace(_ENVELOPE_ID_JSON, json.dumps(event_id), 1)
+            # Carry the event's own creation time so a receiving worker can
+            # reject a delayed peer delivery that predates the newest state it
+            # already applied for the same resource. Clamp hostile/faulty
+            # timestamps to the same bound the receiver accepts; a missing or
+            # invalid value falls back to the publish clock.
+            order = getattr(event, "timestamp", None)
+            if (
+                isinstance(order, bool)
+                or not isinstance(order, int)
+                or order < 0
+                or order > MAX_ORDER_VALUE
+            ):
+                order = int(time.time() * 1000)
+            payload = payload.replace(_ORDER_JSON, json.dumps(order), 1)
         except (TypeError, ValueError) as e:
             logger.warning(
                 "Cross-worker publish skipped for %s: payload not serializable (%s)",

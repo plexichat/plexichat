@@ -320,6 +320,45 @@ def _get_worker_id() -> str:
     return "unknown"
 
 
+# Resource ids that identify one piece of state on the bus. The ordering key
+# deliberately omits the event type: a delayed ARTIFACT_DELETE must be compared
+# with a newer ARTIFACT_CREATE for the SAME artifact, not filed under a
+# different key where it would escape the guard and resurrect the deletion.
+_CROSS_WORKER_ORDER_ID_FIELDS = (
+    "artifact_id",
+    "workbook_id",
+    "message_id",
+    "conversation_id",
+    "channel_id",
+    "server_id",
+    "user_id",
+    "id",
+)
+
+# Session revocations must ALWAYS reach the receiving worker: a stale
+# revocation is harmless (it closes only the sockets named by its session ids)
+# while dropping one would leave a revoked principal's socket open. Ordering
+# never gates fail-closed authorization events.
+_CROSS_WORKER_ORDER_EXEMPT_TYPES = frozenset(
+    {"SECURITY_LOGOUT", "SECURITY_ALERT"}
+)
+
+
+def _cross_worker_order_key(event_type: str, event_data: object) -> Optional[str]:
+    """Bounded per-resource key for the monotonic cross-worker guard."""
+    if event_type in _CROSS_WORKER_ORDER_EXEMPT_TYPES or not isinstance(
+        event_data, dict
+    ):
+        return None
+    for field in _CROSS_WORKER_ORDER_ID_FIELDS:
+        value = event_data.get(field)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            text = str(value)[:128]
+            if text:
+                return f"{field}:{text}"
+    return None
+
+
 async def _handle_cross_worker_message(raw_message: str) -> None:
     """Parse a cross-worker event and dispatch it to local connections."""
     try:
@@ -353,6 +392,20 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     user_ids: list = payload.get("u", [])
 
     if not event_type or not user_ids:
+        return
+
+    # Monotonic delivery guard. The publisher stamps each envelope with the
+    # event's creation time; a re-delivered/queued older event must not be
+    # fanned out after a newer revision of the same resource was applied on
+    # this node. Security revocations are exempt (see the helper above), and
+    # envelopes without a usable stamp keep legacy mixed-version behaviour.
+    order_key = _cross_worker_order_key(event_type, event_data)
+    if order_key is not None and _cross_worker_dedupe.is_stale(
+        order_key, payload.get("ts")
+    ):
+        logger.debug(
+            "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
+        )
         return
 
     # The publisher carries the authoritative routing scope in its own
