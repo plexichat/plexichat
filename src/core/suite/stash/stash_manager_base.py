@@ -62,9 +62,22 @@ def _is_public_http_host(host: str) -> bool:
         if "." not in normalized:
             return False
         return all(_HOST_LABEL_RE.match(label) for label in normalized.split("."))
-    # is_global is False for loopback, private, link-local, reserved, multicast
-    # and unspecified addresses on both IPv4 and IPv6.
-    return bool(address.is_global)
+    # Delegate the address-range policy to the central SSRF gate. Raw
+    # ``ipaddress`` predicates (``is_global``/``is_private``/...) do not flag
+    # deprecated IPv6 site-local (fec0::/10), NAT64 transition addresses or,
+    # on some Python releases, RFC 6598 CGNAT and its IPv4-mapped form, so a
+    # link host in any of those ranges was accepted as a public preview target.
+    # Fail closed when the shared gate is unavailable.
+    try:
+        from src.core.security.errors import OutboundUrlRejected
+        from src.core.security.outbound import reject_forbidden_ip_literal
+    except (ImportError, ModuleNotFoundError):
+        return False
+    try:
+        reject_forbidden_ip_literal(str(address), "link_url")
+    except OutboundUrlRejected:
+        return False
+    return True
 
 
 class StashManagerBase(StashManagerProtocol):
