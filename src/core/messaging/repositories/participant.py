@@ -134,6 +134,23 @@ class ParticipantRepository(BaseRepository[Participant]):
         rows = self._fetch_all(sql, tuple(params))
         return [row["user_id"] for row in rows]
 
+    def count_by_conversation(self, conversation_id: SnowflakeID) -> int:
+        """Count participants in a conversation without hydrating any rows.
+
+        Callers that only need to know whether a conversation still has members
+        must not pay for one full row per participant. A single scalar COUNT
+        answers the same predicate with one bounded row regardless of group
+        size, and keeps the authoritative ``msg_participants`` predicate.
+        """
+        row = self._fetch_one(
+            "SELECT COUNT(*) as count FROM msg_participants WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        if not row:
+            return 0
+        count = row["count"] if isinstance(row, dict) else row[0]
+        return int(count or 0)
+
     def exists(self, conversation_id: SnowflakeID, user_id: SnowflakeID) -> bool:
         """Check if user is a participant."""
         row = self._fetch_one(

@@ -672,10 +672,11 @@ class ConversationService(BaseService):
         # Remove participant
         self._participant_svc.remove_participant(conversation_id, user_id)
 
-        # If this was the last participant, delete the conversation.
-        if not self._participant_svc._repo.get_user_ids_by_conversation(
-            conversation_id
-        ):
+        # If this was the last participant, delete the conversation. Only the
+        # emptiness of the roster matters, so ask for a scalar COUNT instead of
+        # materializing every remaining participant user id (which scaled with
+        # group size for a boolean verdict).
+        if self._participant_svc._repo.count_by_conversation(conversation_id) == 0:
             return self.delete_conversation(user_id, conversation_id)
 
         return True
