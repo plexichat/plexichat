@@ -594,14 +594,26 @@ class OAuth2Flow:
         if token_record["application_id"] != application_id:
             raise InvalidGrantError("Token was not issued to this application")
 
-        if token_record["revoked"]:
-            raise TokenRevokedError()
-
         if not token_record["refresh_token_hash"]:
             raise InvalidGrantError("No refresh token associated")
 
         if not verify_token_hash(parsed["secret"], token_record["refresh_token_hash"]):
             raise InvalidGrantError("Invalid refresh token")
+
+        # SECURITY: authenticated refresh-token reuse is a credential-leak
+        # signal. The conditional consume below makes each refresh token
+        # single-use, but a stolen token redeemed once mints a NEW token pair
+        # that stays live when the victim later presents the same (now
+        # revoked) token and trips reuse detection. Leaving that replacement
+        # pair valid lets an attacker keep a working session after the theft
+        # was detected. Revoke the whole family -- every live token for this
+        # user on this application -- before reporting the replay. This check
+        # runs AFTER secret verification so a stranger who merely guesses a
+        # token id cannot force a family-wide revocation (a DoS primitive) or
+        # learn that the token was revoked (an existence oracle).
+        if token_record["revoked"]:
+            self.revoke_user_tokens(application_id, token_record["user_id"])
+            raise TokenRevokedError()
 
         # SECURITY: consume the refresh token atomically. The ``revoked``
         # check above is only a fast-fail — two concurrent refreshes can both
