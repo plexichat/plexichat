@@ -357,6 +357,32 @@ class TwoFactorMixin(AuthManagerProtocol):
             token=token,
         )
 
+    def _revoke_sessions_on_challenge_replay(self, user_id: int) -> None:
+        """Revoke the derived session family after an authenticated replay.
+
+        A 2FA challenge redeems into a fresh session. Presenting the same
+        challenge secret again after it was consumed means the credential has
+        leaked, so every live session for the account dies with it. This is
+        only called after the challenge secret has been verified in constant
+        time; a wrong secret is rejected before reaching here and therefore
+        cannot be used as a user-wide logout primitive.
+        """
+        try:
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+                (user_id,),
+            )
+            invalidate_pattern("token_verify:*")
+            close_user_gateway_connections(user_id, "2FA challenge replay")
+            self._log_audit(AuditEventType.SESSION_REVOKED, user_id, True)
+        except Exception as e:
+            # Fail closed and loud: a revocation failure must not silently
+            # leave the replay-derived session family live.
+            logger.warning(
+                f"Failed to revoke sessions on 2FA challenge replay for user {user_id}: {e}",
+                exc_info=True,
+            )
+
     def complete_2fa(
         self,
         challenge_token: str,
@@ -372,10 +398,19 @@ class TwoFactorMixin(AuthManagerProtocol):
         )
         if not row:
             raise TokenInvalidError("Expired/Used")
-        if row["used"]:
-            raise TokenInvalidError("Expired/Used")
         stored_hash = row.get("challenge_hash") or row.get("token_hash")
+        # SECURITY: verify the challenge secret in constant time BEFORE any
+        # replay/state disclosure. Testing ``used`` first turned a consumed
+        # challenge id into an existence oracle and let a non-holder trigger
+        # the family-wide revocation below with a guessed secret (a DoS).
         if not stored_hash or not verify_token_hash(parsed["secret"], stored_hash):
+            raise TokenInvalidError("Expired/Used")
+        if row["used"]:
+            # Authenticated replay: the secret is correct but the challenge
+            # was already consumed. Treat that as compromise and revoke every
+            # session the first redemption (and any earlier login) derived
+            # for this account before reporting the replay.
+            self._revoke_sessions_on_challenge_replay(int(row["user_id"]))
             raise TokenInvalidError("Expired/Used")
         if row["expires_at"] < self._get_timestamp():
             raise TokenExpiredError("Expired")
@@ -530,6 +565,10 @@ class TwoFactorMixin(AuthManagerProtocol):
             (row["id"],),
         )
         if not _conditional_update_consumed(cursor):
+            # Another request won the single-use claim with the same verified
+            # challenge secret: an authenticated replay. Revoke the derived
+            # session family just as the explicit ``used`` replay does.
+            self._revoke_sessions_on_challenge_replay(int(row["user_id"]))
             raise TokenInvalidError("Expired/Used")
 
         ip_address = None
