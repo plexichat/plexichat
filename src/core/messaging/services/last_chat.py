@@ -187,6 +187,10 @@ class LastChatService:
         cache_key = f"last_chat:{user_id}"
         cached = cache_get(cache_key)
         if cached:
+            # The L1 tier hands out its stored object by reference: normalize
+            # a copy so one request cannot rewrite the shared cached dict for
+            # every other request in this worker (and drift from Valkey).
+            cached = dict(cached)
             # Coerce legacy string IDs to int for type compatibility
             conv_id = self._safe_int(cached.get("conversation_id"))
             msg_id = self._safe_int(cached.get("last_message_id"))
