@@ -21,7 +21,6 @@ import utils.logger as logger
 from src.core.media._streaming import is_seekable_stream, iter_bounded_chunks
 from src.core.security.hardening import content_disposition, sanitize_header_filename
 
-from .config import get_api_config
 from .lru_cache import LRUCache
 from .schemas.common import ErrorResponse
 
@@ -262,11 +261,10 @@ def _parse_byte_range(range_header: Optional[str], size: int) -> tuple[int, int,
 
 def register_attachment_route(app: FastAPI) -> None:
     """Register the attachment-serving endpoint on ``app``."""
-    config = get_api_config()
-    # The config snapshot is already captured once at registration; freeze the
-    # origin policy too so request handling does no config/list work at all.
-    allowed_origins = frozenset(config.cors_origins)
-    allow_any_origin = "*" in allowed_origins
+    # CORS is deliberately not assembled here. A signed URL is a bearer
+    # credential and the body it unlocks is secret/one-time data; the
+    # configured origin allowlist is applied centrally by CORSMiddleware
+    # and SecurityHeadersMiddleware, so a handler cannot widen it.
 
     @app.get(
         "/api/v1/media/attachments/{filename:path}",
@@ -663,11 +661,6 @@ def register_attachment_route(app: FastAPI) -> None:
                 content_length = end - start + 1
                 status_code = 206 if is_partial else 200
 
-                # Add CORS headers from the policy frozen at registration.
-                cors_headers = _cors_headers(
-                    request.headers.get("Origin"), allowed_origins, allow_any_origin
-                )
-
                 # Only browser-renderable media types are served inline (the
                 # verdict is cached per file); everything else is forced to an
                 # attachment so a mis-declared HTML/SVG payload cannot render
@@ -685,12 +678,13 @@ def register_attachment_route(app: FastAPI) -> None:
                     # our origin. Pin the declared type for every attachment,
                     # including the inline image/video/audio case.
                     "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, max-age=3600",
+                    # Signed attachment URLs are bearer credentials; never let a
+                    # shared or client cache retain the body they unlock.
+                    "Cache-Control": "no-store",
                     "ETag": etag,
                     "Accept-Ranges": "bytes",
                     "Vary": "Origin, Range",
                     "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
-                    **cors_headers,
                 }
                 if is_seekable:
                     headers["Content-Length"] = str(content_length)
