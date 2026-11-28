@@ -204,6 +204,12 @@ class SendMixin(BaseService, MessageServiceProtocol):
 
             attachment_list: List[Attachment] = []
             if attachments:
+                # PERF-145: ``_get_config`` is a pure dict lookup, and this key
+                # is a constant for the whole batch. Resolve it once into a
+                # local before the loop instead of re-reading it for every
+                # attachment. The config is not mutated during the loop, so
+                # the per-attachment verdict is unchanged.
+                encrypt_attachments = self._get_config("encrypt_attachments")
                 bulk_data = []
                 for att_data in attachments:
                     att_id = self._generate_id()
@@ -220,7 +226,7 @@ class SendMixin(BaseService, MessageServiceProtocol):
                     self._validate_attachment_url(normalized_url)
                     encrypted_url = None
                     stored_url = normalized_url
-                    if self._get_config("encrypt_attachments"):
+                    if encrypt_attachments:
                         encrypted_url = encrypt_data(normalized_url)
                         stored_url = "[encrypted]"
                     bulk_data.append(
