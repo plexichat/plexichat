@@ -645,6 +645,19 @@ class ServerOpsMixin(ServerProtocol):
         cache_delete(f"server:{server_id}")
         self._invalidate_permission_caches(server_id, user_id)
         self._invalidate_permission_caches(server_id, new_owner_id)
+        # Ownership is an authorization-relevant field: the cached Member
+        # snapshots (``member_data:*``) and both per-viewer roster tiers
+        # embed data filled behind ownership/membership gates. Sibling
+        # member/server mutations (update_member, the role-wide funnel,
+        # join/kick/ban and channel overrides) evict these tiers at the
+        # write boundary; core-only ownership-transfer callers
+        # (admin/bot/automation) never traverse an HTTP helper, so evict
+        # here. Fail closed: a miss recomputes from the authoritative
+        # tables.
+        invalidate_pattern(f"member_data:*{user_id}*")
+        invalidate_pattern(f"member_data:*{new_owner_id}*")
+        invalidate_pattern("server_members_api:*")
+        self._invalidate_roster_caches(server_id)
 
         self._log_audit(
             server_id,
