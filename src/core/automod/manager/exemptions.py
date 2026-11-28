@@ -1,5 +1,5 @@
 import json
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from src.core.base import SnowflakeID
 from ..models import Rule, Exemption
@@ -95,12 +95,47 @@ class ExemptionMixin(AutoModProtocol):
 
         return False
 
+    def _get_rule_exempted_rule_ids(
+        self,
+        server_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        user_role_ids: List[SnowflakeID],
+    ) -> set:
+        """Batch the rule-scoped exemptions relevant to one message.
+
+        ``_is_exempt_from_rule`` used to issue up to two ``automod_exemptions``
+        reads per rule (a channel probe and a role probe, both bound to
+        ``rule_id``). With M rules a single message therefore cost 2M round
+        trips for probes whose inputs -- server, channel and the author's
+        role set -- are identical for every rule. Answer them once here and
+        share the resulting rule-id set with every rule evaluation. Callers
+        that invoke ``_is_exempt_from_rule`` directly (without the set) keep
+        the original per-rule probes.
+        """
+        params: List[Any] = [server_id, channel_id]
+        clauses = ["(target_type = 'channel' AND target_id = ?)"]
+        if user_role_ids:
+            placeholders = ",".join("?" * len(user_role_ids))
+            clauses.append(
+                f"(target_type = 'role' AND target_id IN ({placeholders}))"
+            )
+            params.extend(user_role_ids)
+        sql = (
+            "SELECT rule_id FROM automod_exemptions "
+            "WHERE server_id = ? AND rule_id IS NOT NULL AND ("
+            + " OR ".join(clauses)
+            + ")"
+        )
+        rows = self._db.fetch_all(sql, tuple(params))
+        return {row["rule_id"] for row in rows}
+
     def _is_exempt_from_rule(
         self,
         rule: Rule,
         user_id: SnowflakeID,
         channel_id: SnowflakeID,
         user_role_ids: Optional[List[SnowflakeID]] = None,
+        exempt_rule_ids: Optional[set] = None,
     ) -> bool:
         if channel_id in rule.exempt_channels:
             return True
@@ -121,6 +156,12 @@ class ExemptionMixin(AutoModProtocol):
         if rule.applied_roles:
             if not (held_roles & set(rule.applied_roles)):
                 return True
+
+        if exempt_rule_ids is not None:
+            # The rule-scoped channel/role probes were coalesced into one
+            # message-scoped query above; membership is now an in-memory set
+            # lookup. No per-rule DB round trip remains on the hot path.
+            return rule.id in exempt_rule_ids
 
         channel_exempt = self._db.fetch_one(
             """SELECT id FROM automod_exemptions 

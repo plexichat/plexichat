@@ -80,13 +80,25 @@ class EvaluationMixin(AutoModProtocol):
             f"Checking {len(rules)} rules (scope={rule_scope}) for server {server_id}"
         )
 
+        # Rule-scoped channel/role exemption probes depend only on this one
+        # message (server, channel and the already-resolved role set), never
+        # on the individual rule. Answer them with a single query instead of
+        # up to two per rule and consult the result in memory in the loop.
+        exempt_rule_ids = (
+            self._get_rule_exempted_rule_ids(server_id, channel_id, user_role_ids)
+            if rules
+            else set()
+        )
+
         violations = []
         actions_to_take = []
         context = dict(context or {})
         context.setdefault("automod_manager", self)
 
         for rule in rules:
-            if self._is_exempt_from_rule(rule, user_id, channel_id, user_role_ids):
+            if self._is_exempt_from_rule(
+                rule, user_id, channel_id, user_role_ids, exempt_rule_ids
+            ):
                 logger.debug(f"User {user_id} is exempt from rule '{rule.name}'")
                 continue
 
