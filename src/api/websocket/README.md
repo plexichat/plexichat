@@ -47,7 +47,7 @@ Fans out events:
 
 - Sends to explicit user lists or server member sets.
 - Filters by intents.
-- Applies per-connection rate limiting (120 events per 60 seconds; exceeding closes with 4008).
+- Applies a per-connection outbound rate budget (120 events per 60 seconds): excess dispatch frames are dropped and counted, not closed. `4008 RATE_LIMITED` is reserved for connection-capacity rejection at admission (`gateway.py`, `handlers/connection.py`).
 - Supports cross-worker delivery via Valkey pub/sub.
 
 ### Session (`session.py`)
@@ -189,7 +189,7 @@ Artifact helpers live in `src/api/websocket/artifacts.py` (`relay_artifact_op`, 
 
 ## Rate limiting
 
-- Outbound dispatch: 120 events per 60 seconds per connection. Exceeding closes with 4008 (`RATE_LIMITED`).
+- Outbound dispatch: 120 events per 60 seconds per connection. Excess frames are dropped and counted; the socket stays open. `4008 RATE_LIMITED` is emitted only when a connection cap is hit at admission (`gateway.py`, `handlers/connection.py`).
 - Inbound throttling for expensive opcodes: `PRESENCE_UPDATE` (5 per 10 s), `TYPING_START` (10 per 10 s), `REQUEST_GUILD_MEMBERS` (2 per 10 s), `HEARTBEAT` (10 per 10 s). Over-budget frames are dropped without closing.
 
 ## Health and readiness
