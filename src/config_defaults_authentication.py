@@ -105,6 +105,9 @@ def get_authentication_defaults(data_dir: Path) -> Dict[str, Any]:
         "sessions": {
             "token_bytes": 32,
             "expire_hours": 168,
+            # Absolute ceiling from session creation. Idle extension may
+            # move expires_at forward, but no session may outlive this.
+            "absolute_timeout_hours": 720,
             "max_per_user": 10,
             "extend_on_activity": True,
             "extend_threshold_hours": 24,

@@ -25,6 +25,7 @@ from ...tokens import (
 from ..protocol import AuthManagerProtocol
 
 from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+from ...session_lifetime import absolute_session_expired
 
 
 from typing import Dict, Tuple
@@ -278,6 +279,12 @@ class LifecycleMixin(AuthManagerProtocol):
 
         if is_expired(row["expires_at"], self._get_timestamp()):
             raise TokenExpiredError("Expired")
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
+            raise TokenExpiredError("Session lifetime exceeded")
 
         if self._config.get("security", {}).get("token_binding", False):
             if not ip_address:
@@ -742,6 +749,14 @@ class LifecycleMixin(AuthManagerProtocol):
         ):
             return None
         if is_expired(row["expires_at"], self._get_timestamp()):
+            return None
+        # Absolute ceiling: a stolen refresh bearer kept warm must not
+        # be able to mint fresh credentials forever.
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
             return None
         # N644: verify the PRESENTED refresh credential's context against the
         # session's bound indexes, mirroring the fail-closed gate in

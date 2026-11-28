@@ -20,6 +20,7 @@ from ...tokens import (
 from ..protocol import AuthManagerProtocol
 
 from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+from ...session_lifetime import absolute_session_expired
 
 # CORRECTNESS FIX: the cached verifier reconstructs its return value from JSON
 # on a hit. Without registering TokenInfo on the reconstruction allowlist, a
@@ -173,6 +174,12 @@ class VerificationMixin(AuthManagerProtocol):
         now = self._get_timestamp()
         if is_expired(row["expires_at"], now):
             raise TokenExpiredError("Expired")
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            now,
+        ):
+            raise TokenExpiredError("Session lifetime exceeded")
 
         if self._config.get("security", {}).get("token_binding", False):
             if not ip_address:
