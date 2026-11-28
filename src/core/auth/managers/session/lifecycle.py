@@ -43,6 +43,11 @@ _SESSION_BULK_IN_CHUNK = 500
 # each user's revoked sessions into several bounded events.
 _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS = 256
 
+# A single bulk revoke must never put an unbounded list of session ids on
+# the cross-worker wire. Match the receiver cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` (256).
+_MAX_BULK_REVOKE_REVOCATION_SESSIONS = 256
+
 
 class LifecycleMixin(AuthManagerProtocol):
     def _session_expire_hours(
@@ -1184,11 +1189,24 @@ class LifecycleMixin(AuthManagerProtocol):
             try:
                 from src.core.events.gateway_emit import emit_security_alert
 
-                emit_security_alert(
-                    user_id,
-                    "session_revoked",
-                    detail={"revoke": True, "session_ids": revoked_ids},
-                )
+                # The receiver caps a single remote revocation at
+                # ``_MAX_REMOTE_REVOCATION_SESSIONS`` ids and the publisher bounds
+                # the cross-worker envelope, so one unbounded alert would leave
+                # sessions past the cap authenticated on sibling workers. Chunk
+                # them exactly as logout_all / password reset do.
+                for start in range(
+                    0, len(revoked_ids), _MAX_BULK_REVOKE_REVOCATION_SESSIONS
+                ):
+                    emit_security_alert(
+                        user_id,
+                        "session_revoked",
+                        detail={
+                            "revoke": True,
+                            "session_ids": revoked_ids[
+                                start : start + _MAX_BULK_REVOKE_REVOCATION_SESSIONS
+                            ],
+                        },
+                    )
             except Exception as exc:
                 logger.debug(f"session_revoked alert not emitted: {exc}")
             # Close them one by one by auth-session id rather than blanket
