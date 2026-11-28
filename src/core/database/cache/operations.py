@@ -114,24 +114,40 @@ def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
 
 
 def cache_delete(key: str) -> bool:
-    """Delete a value from cache, falling back to in-memory cache."""
+    """Delete a value from the shared cache, then drop local state.
+
+    The authoritative shared delete runs BEFORE local L1 entries are dropped.
+    A cached read rehydrates a local miss from Valkey, so dropping L1 first --
+    or unconditionally, even when the broker delete failed -- left the shared
+    copy live with no local owner: the very next read resurrected a value the
+    caller had already asked to invalidate. The generation is bumped up front
+    so a refresh captured before the delete cannot write stale data back while
+    it runs; local eviction happens only once the shared delete succeeds (fail
+    closed). With no shared tier to reconcile it stays unconditional.
+    """
     client = get_client()
-    deleted = False
-    if client and is_available():
-        try:
-            client.delete(key)
-            logger.debug(f"Cache DELETE: {key}")
-            deleted = True
-        except ValkeyOperationError as e:
-            stats = get_cache_stats()
-            stats["errors"] += 1
-            logger.warning(f"Cache DELETE failed for {key}: {e}")
-    if mem_cache_delete(key):
-        deleted = True
-    # Drop coalescing/SWR state and bump the generation so any refresh that
-    # started before this delete discards its stale write.
+    if not client or not is_available():
+        # No shared tier to reconcile: local eviction stays unconditional.
+        clear_flight_for_key(key)
+        return bool(mem_cache_delete(key))
+
+    # Bump the generation and drop coalescing/SWR state before the delete so a
+    # refresh captured earlier cannot write stale data back while it runs.
     clear_flight_for_key(key)
-    return deleted
+
+    try:
+        client.delete(key)
+        logger.debug(f"Cache DELETE: {key}")
+    except ValkeyOperationError as e:
+        stats = get_cache_stats()
+        stats["errors"] += 1
+        logger.warning(f"Cache DELETE failed for {key}: {e}")
+        # The shared copy is still live: keep local L1 so the delete can be
+        # retried and no subsequent read rehydrates an invalidated value.
+        return False
+
+    mem_cache_delete(key)
+    return True
 
 
 def invalidate_cached(key: str) -> bool:
