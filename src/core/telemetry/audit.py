@@ -613,7 +613,15 @@ class AuditChain:
                             return self._fail(
                                 strict, count, f"sequence gap at line {line_num}"
                             )
-                        if record.get("prev") != expected_prev:
+                        prev = record.get("prev")
+                        # Constant-time: a short-circuiting ``!=`` on the chain
+                        # link leaks a byte-by-byte oracle for a forged ``prev``
+                        # hash. The isinstance guard makes a missing/non-string
+                        # link fail closed instead of raising out of here.
+                        if not (
+                            isinstance(prev, str)
+                            and hmac.compare_digest(prev, expected_prev)
+                        ):
                             return self._fail(
                                 strict, count, f"prev_hash mismatch at line {line_num}"
                             )
@@ -658,7 +666,14 @@ class AuditChain:
                         count,
                         f"entry count {count} does not match head count {head['count']}",
                     )
-                if expected_prev != head["last_hash"]:
+                head_last_hash = head["last_hash"]
+                # Constant-time tail check: the head commitment is itself a
+                # secret-derived chain link, so compare it the same way. The
+                # isinstance guard keeps a malformed sidecar from raising.
+                if not (
+                    isinstance(head_last_hash, str)
+                    and hmac.compare_digest(expected_prev, head_last_hash)
+                ):
                     return self._fail(
                         strict, count, "head hash mismatch (tail truncation)"
                     )
