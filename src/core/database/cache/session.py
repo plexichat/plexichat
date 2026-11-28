@@ -17,6 +17,7 @@ from ..valkey_client import (
 from .operations import cache_delete, cache_set, invalidate_pattern
 from .base import default_ttl, mem_cache_delete, mem_cache_get, mem_cache_matching_keys
 from .request_local import coalesced_cache_get, invalidate_request_key
+from .decorators import clear_flight_for_key
 
 
 def _glob_safe_id(value: Any) -> Optional[str]:
@@ -96,6 +97,31 @@ def _bound_user_session_index(client: Any, user_id: int, reserve: int = 1) -> No
         except ValkeyOperationError as e:
             logger.debug(f"Could not cap session index for user {user_id}: {e}")
 
+
+
+# Broker deletes are chunked so one bulk invalidation cannot build an
+# oversized DEL command, mirroring operations._INVALIDATE_DELETE_BATCH and
+# rate_limit._COUNTER_DELETE_BATCH.
+_USER_SESSION_DELETE_BATCH = 500
+
+
+def _shared_user_session_teardown(client: Any, keys: list) -> bool:
+    """Delete the authoritative Valkey session payloads and user index.
+
+    Returns ``True`` only when every shared key was handed to the broker
+    without error. A broker failure returns ``False`` so the caller keeps its
+    local L1 ownership and reports a zero removal count instead of a release
+    the shared store never saw -- the same fail-closed ordering as
+    connection/session/lease release, namespace-cache invalidation and
+    rate-limit counter resets.
+    """
+    try:
+        for start in range(0, len(keys), _USER_SESSION_DELETE_BATCH):
+            client.delete(*keys[start : start + _USER_SESSION_DELETE_BATCH])
+    except Exception as e:
+        logger.warning(f"Shared user-session teardown failed: {e}")
+        return False
+    return True
 
 def cache_session(
     session_id: str, user_id: int, data: Dict[str, Any], ttl: Optional[int] = None
@@ -183,43 +209,52 @@ def invalidate_user_sessions(user_id: int) -> int:
     Clears BOTH cache tiers: the Valkey ``user_sessions`` set (when Valkey is
     available) AND the in-memory fallback entries. Previously this was a
     silent no-op whenever Valkey was down, even though ``cache_session``
-    keeps serving sessions from the in-memory tier — "logout everywhere"
+    keeps serving sessions from the in-memory tier -- "logout everywhere"
     deleted nothing and stale sessions stayed valid until TTL expiry.
+
+    The authoritative shared delete now runs BEFORE local L1 ownership is
+    dropped. ``cache_delete`` evicts unconditionally and its return value was
+    ignored, so a failed broker DELETE/SREM still produced a positive
+    ``invalidated`` count while ``session:<sid>`` and ``user_sessions:<uid>``
+    stayed live for sibling workers. On a broker error this returns ``0``
+    and leaves local entries intact so a later call can retry both tiers
+    (fail closed).
     """
     client = get_client()
-    invalidated = 0
+    broker = bool(client and is_available())
+    session_ids: list = []
 
-    if client and is_available():
-        try:
-            # Only live payloads count as cached sessions; stale index
-            # members (TTL expiry / eviction / crashed worker) are pruned
-            # first so the returned count is not a false "has sessions"
-            # verdict.
-            session_ids = _live_user_session_ids(client, user_id)
-            if session_ids:
-                keys_to_delete = [f"session:{sid}" for sid in session_ids]
-                keys_to_delete.append(f"user_sessions:{user_id}")
-                for key in keys_to_delete:
-                    cache_delete(key)
-                invalidated += len(session_ids)
-                logger.debug(
-                    f"Invalidated {len(session_ids)} Valkey-cached sessions "
-                    f"for user {user_id}"
-                )
-        except ValkeyOperationError as e:
-            logger.warning(f"Failed to invalidate sessions for user {user_id}: {e}")
+    if broker:
+        # Only live payloads count as cached sessions; stale index members
+        # (TTL expiry / eviction / crashed worker) are pruned first so the
+        # returned count is not a false "has sessions" verdict.
+        session_ids = _live_user_session_ids(client, user_id)
+        keys_to_delete = [f"session:{sid}" for sid in session_ids]
+        keys_to_delete.append(f"user_sessions:{user_id}")
+        # Authoritative tier first: local eviction is conditional on success.
+        if not _shared_user_session_teardown(client, keys_to_delete):
+            return 0
 
+    invalidated = len(session_ids)
     invalidated += _invalidate_mem_user_sessions(user_id)
+    # Mirror cache_delete's generation/SWR bump without touching the shared
+    # tier again (already torn down above).
+    for sid in session_ids:
+        clear_flight_for_key(f"session:{sid}")
+    clear_flight_for_key(f"user_sessions:{user_id}")
 
     if invalidated == 0:
         logger.debug(f"No cached sessions found for user {user_id}")
     return invalidated
 
-
 def _invalidate_mem_user_sessions(user_id: int) -> int:
     """Clear the user's session entries from the in-memory fallback tier.
 
-    Returns the number of memory-tier sessions invalidated.
+    Returns the number of memory-tier sessions invalidated. The shared
+    ``user_sessions`` index is deleted wholesale by the caller's authoritative
+    teardown before this runs, so no shared call is made here: a best-effort
+    SREM *after* the local pop reintroduced exactly the local/broker divergence
+    this path is meant to prevent.
     """
     count = 0
     for key in mem_cache_matching_keys("session:*"):
@@ -228,17 +263,7 @@ def _invalidate_mem_user_sessions(user_id: int) -> int:
             continue
         if mem_cache_delete(key):
             count += 1
-            # Best-effort: drop the membership record from Valkey too, in
-            # case this session was tracked there while its payload only
-            # ever lived in memory.
-            client = get_client()
-            if client and is_available():
-                try:
-                    client.srem(f"user_sessions:{user_id}", str(key)[len("session:") :])
-                except ValkeyOperationError:
-                    pass
     return count
-
 
 def invalidate_user_servers(user_id: int) -> int:
     """Invalidate every per-user server-list cache entry for ``user_id``.
