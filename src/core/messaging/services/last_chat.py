@@ -21,6 +21,13 @@ from src.core.security.hardening import HardeningViolation, parse_id
 # caller supplies more rows than the route's cap.
 _RECENT_CHAT_BATCH_CHUNK = 500
 
+# The per-row channel-gate resolver issued ``channel_exists`` plus
+# ``get_channel_by_conversation`` for every recent-chat row. Both are
+# membership-agnostic reads over ``srv_channels``, so bind the page's ids in
+# one bounded IN query per chunk. Keep the ceiling below SQLite's variable
+# limit even with two bind lists in one statement.
+_RECENT_CHAT_CHANNEL_BATCH_CHUNK = 400
+
 # ``user_last_chat`` columns in schema order (see
 # ``src/core/chat_tracking/schema.py``). ``fetch_one``/``fetch_all`` may
 # return a mapping or a bare tuple depending on the database adapter (see
@@ -333,6 +340,138 @@ class LastChatService:
         return (channel_id, server_id)
 
     @staticmethod
+    def _bulk_conversation_channel_bindings(servers, conversation_ids):
+        """Resolve the page's membership-agnostic channel bindings in bulk.
+
+        ``_resolve_conversation_channel`` used to pay one ``channel_exists``
+        probe plus (for non-channel-id conversations) one
+        ``get_channel_by_conversation`` probe per row. Both probes are plain
+        SQL reads over ``srv_channels`` with no viewer state, so the whole
+        page is resolved with one bounded ``IN`` query per chunk. Anything the
+        bulk read cannot prove is left out of the map so the caller keeps the
+        exact per-row resolver: channel-id form rows (whose verdict still
+        needs the viewer-scoped ``get_channel``), alternate servers modules
+        without a manager/DB, uninitialised stores, and transient failures.
+        No gate is widened and the caller's page order is untouched.
+        """
+        if servers is None:
+            return None
+        if getattr(servers, "_setup_complete", True) is False:
+            return None
+        if not callable(getattr(servers, "channel_exists", None)) or not callable(
+            getattr(servers, "get_channel_by_conversation", None)
+        ):
+            return None
+        manager = None
+        try:
+            manager = servers._get_manager()
+        except Exception:
+            manager = servers if hasattr(servers, "_db") else None
+        db = getattr(manager, "_db", None)
+        if db is None or not hasattr(db, "fetch_all"):
+            return None
+
+        bindings: Dict[int, Any] = {}
+        try:
+            for start in range(
+                0, len(conversation_ids), _RECENT_CHAT_CHANNEL_BATCH_CHUNK
+            ):
+                chunk = conversation_ids[
+                    start : start + _RECENT_CHAT_CHANNEL_BATCH_CHUNK
+                ]
+                wanted = set(chunk)
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.fetch_all(
+                    "SELECT id, server_id, conversation_id, deleted FROM srv_channels "
+                    f"WHERE id IN ({placeholders}) "
+                    f"OR conversation_id IN ({placeholders})",
+                    tuple(chunk) + tuple(chunk),
+                )
+                by_channel_id = set()
+                by_conversation = {}
+                for row in rows or []:
+                    # Canonical adapters return dict-style rows; anything else
+                    # is left unresolved so the per-row gate decides.
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        cid = int(row["id"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if cid in wanted:
+                        by_channel_id.add(cid)
+                    raw_conv = row.get("conversation_id")
+                    if raw_conv is None:
+                        continue
+                    try:
+                        conv = int(raw_conv)
+                    except (TypeError, ValueError):
+                        continue
+                    if conv in wanted:
+                        by_conversation.setdefault(conv, []).append(row)
+                for conv in chunk:
+                    # The channel-id form reports "exists" even for a deleted
+                    # row, and the old resolver still asks the viewer-scoped
+                    # ``get_channel`` for server_id. Keep that path verbatim.
+                    if conv in by_channel_id:
+                        continue
+                    exact = []
+                    for row in by_conversation.get(conv) or []:
+                        if row.get("deleted"):
+                            continue
+                        try:
+                            match_conv = int(row.get("conversation_id"))
+                        except (TypeError, ValueError):
+                            continue
+                        if match_conv == conv:
+                            exact.append(row)
+                    if not exact:
+                        bindings[conv] = None  # genuine DM/group: no gate
+                        continue
+                    row = exact[0]
+                    try:
+                        channel_id = int(row["id"])
+                        server_id = int(row["server_id"])
+                    except (TypeError, ValueError, KeyError):
+                        bindings[conv] = False  # fail closed
+                        continue
+                    bindings[conv] = (channel_id, server_id)
+        except Exception as exc:
+            logger.debug(f"recent-chat channel binding batch failed: {exc}")
+            return None
+        return bindings
+
+    @classmethod
+    def _batch_resolve_conversation_channels(cls, user_id, normalized, servers):
+        """Resolve a whole page's channel gates, preserving page order."""
+        conv_ids: List[int] = []
+        seen = set()
+        for data in normalized:
+            raw_conv = data.get("conversation_id")
+            if not raw_conv:
+                continue
+            try:
+                conv_id = parse_id(raw_conv, "conversation_id")
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+            if conv_id in seen:
+                continue
+            seen.add(conv_id)
+            conv_ids.append(conv_id)
+        if not conv_ids:
+            return {}
+        bindings = cls._bulk_conversation_channel_bindings(servers, conv_ids)
+        resolved = {}
+        for conv_id in conv_ids:
+            if bindings is not None and conv_id in bindings:
+                resolved[conv_id] = bindings[conv_id]
+            else:
+                resolved[conv_id] = cls._resolve_conversation_channel(
+                    user_id, conv_id, servers
+                )
+        return resolved
+
+    @staticmethod
     def _has_channel_read_permission(user_id, server_id, channel_id, servers):
         """The original, fail-closed per-row ``messages.read`` gate."""
         has_permission = getattr(servers, "has_permission", None)
@@ -480,18 +619,9 @@ class LastChatService:
         # the same per-channel, fail-closed decision; only the verdict source
         # moves from N lookups to the batch map.
         servers = self._get_servers_module()
-        resolved = {}
-        for data in normalized:
-            raw_conv = data.get("conversation_id")
-            if not raw_conv:
-                continue
-            try:
-                conv_id = parse_id(raw_conv, "conversation_id")
-            except (HardeningViolation, TypeError, ValueError):
-                continue
-            resolved[conv_id] = self._resolve_conversation_channel(
-                user_id, conv_id, servers
-            )
+        resolved = self._batch_resolve_conversation_channels(
+            user_id, normalized, servers
+        )
         verdicts = self._batch_recent_chat_read_verdicts(user_id, resolved, servers)
 
         results = []
