@@ -11,6 +11,22 @@ import requests
 import utils.logger as logger
 
 
+def _log_safe_status_target(base_url: object) -> str:
+    """Return the remote status probe target with operator userinfo stripped.
+
+    ``--base-url`` is operator-supplied and may carry HTTP userinfo
+    (``https://svc:PASSWORD@statushost/probe``). The remote-status startup
+    banner printed it verbatim, writing the password to the startup output.
+    Route it through the shared ``redact_url`` helper so credentials, query
+    and fragment never reach the output while the scheme, host and path stay
+    visible. The import is local because remote status mode runs before
+    ``logger.setup()`` and deliberately avoids importing the application.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(base_url if isinstance(base_url, str) else str(base_url or ""))
+
+
 def _is_port_in_use(host: str, port: int) -> bool:
     """Check if a TCP port is already in use."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -60,7 +76,10 @@ def handle_selftest(
 
         # NOTE: utils.logger is unusable here (logger.setup runs inside
         # _run_startup, which remote mode skips); the probe prints plainly.
-        print(f"Status mode: probing {base_url} (no local server)...")
+        print(
+            f"Status mode: probing {_log_safe_status_target(base_url)} "
+            "(no local server)..."
+        )
         sys.exit(0 if summarize(run_status_checks(base_url)) else 1)
 
     logger.info("Starting Self-Test Mode...")
