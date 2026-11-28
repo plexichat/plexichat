@@ -3,16 +3,50 @@ from typing import Optional, List
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
+from src.core.security.hardening import HardeningViolation
 
 from ..models import ApplicationInstallation
 from ..exceptions import (
     ApplicationNotFoundError,
     InstallationExistsError,
     InstallationNotFoundError,
+    InvalidScopeError,
     PermissionDeniedError,
+)
+from ..oauth.scopes import (
+    VALID_SCOPES,
+    require_allowed_scopes,
+    require_valid_scopes,
+    scopes_are_subset,
 )
 from .row_mappers import row_to_installation
 from .protocol import ApplicationManagerProtocol
+
+
+def _scopes_within_app_ceiling(app, scopes: Optional[List[str]]) -> List[str]:
+    """Only record install scopes that fit the application's registered ceiling.
+
+    ``app_applications.allowed_scopes`` is the ceiling an application
+    registered at creation/update time. Installer-supplied scopes used to be
+    written to ``app_installations`` verbatim, so a caller could record a
+    grant broader than anything the application was ever allowed to request --
+    the same escalation the OAuth flow already blocks. Enforce that ceiling at
+    this core boundary, before any row is written. A legacy/empty ceiling
+    means the full default set, matching the OAuth flow's interpretation.
+    """
+    if not scopes:
+        return []
+    try:
+        requested = require_valid_scopes(scopes)
+        ceiling = require_allowed_scopes(app.allowed_scopes or sorted(VALID_SCOPES))
+    except HardeningViolation as exc:
+        raise InvalidScopeError(str(exc)) from exc
+    if not scopes_are_subset(requested, ceiling):
+        denied = sorted(set(requested) - set(ceiling))
+        raise InvalidScopeError(
+            "Application is not permitted to grant: " + ", ".join(denied)
+        )
+    return requested
 
 
 class InstallationMixin(ApplicationManagerProtocol):
@@ -27,6 +61,8 @@ class InstallationMixin(ApplicationManagerProtocol):
         app = self.get_application(application_id)
         if not app:
             raise ApplicationNotFoundError("Application not found")
+
+        scopes = _scopes_within_app_ceiling(app, scopes)
 
         existing = self._db.fetch_one(
             "SELECT id FROM app_installations WHERE application_id = ? AND server_id = ?",
