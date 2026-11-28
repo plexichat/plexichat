@@ -12,6 +12,11 @@ from ..models import (
 )
 from src.core.base import SnowflakeID
 
+# Bound the ``id IN (...)`` of the bulk user-existence check used by
+# mention validation. A single message can name thousands of users; one
+# bind variable per id would cross the backend variable ceiling.
+_USERS_EXIST_CHUNK_SIZE = 500
+
 
 # Notification previews are copied verbatim into websocket events, push
 # payloads, log lines and the HTTP response. C0/C1 controls and DEL let a
@@ -146,6 +151,62 @@ def get_blocked_user_ids(relationships, db, user_id: int) -> set:
         for row in rows:
             blocked.add(row["blocker_id"])
     return blocked
+
+
+def users_exist_bulk(db, user_ids, auth=None):
+    """Resolve ``user_id -> exists`` for a batch in bounded statements.
+
+    Set-based twin of ``BaseManager._user_exists`` for mention validation: a
+    message naming N distinct users used to issue N ``SELECT 1 FROM auth_users
+    WHERE id = ?`` round trips (or N auth ``get_user`` calls). Ids are
+    deduplicated, chunked under the backend bind cap and checked against the
+    same ``auth_users`` table the scalar helper uses, so the verdict for any
+    id is identical. When an auth module is wired, its own bulk resolver is
+    used (also chunked) to keep that module's existence semantics; a module
+    without a bulk resolver, or any backend failure, returns ``None`` so the
+    caller falls back to the exact per-user helper rather than granting or
+    denying existence on a guess.
+    """
+    ids = []
+    seen = set()
+    for uid in user_ids:
+        if uid in seen:
+            continue
+        seen.add(uid)
+        ids.append(uid)
+    if not ids:
+        return {}
+
+    if auth is not None:
+        getter = getattr(auth, "get_users_bulk", None)
+        if not callable(getter):
+            return None
+        found = {}
+        for start in range(0, len(ids), _USERS_EXIST_CHUNK_SIZE):
+            chunk = ids[start : start + _USERS_EXIST_CHUNK_SIZE]
+            try:
+                users = getter(chunk) or {}
+            except Exception:
+                return None
+            for uid in chunk:
+                found[uid] = users.get(uid) is not None
+        return found
+
+    found = {}
+    for start in range(0, len(ids), _USERS_EXIST_CHUNK_SIZE):
+        chunk = ids[start : start + _USERS_EXIST_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = db.fetch_all(
+                f"SELECT id FROM auth_users WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+        except Exception:
+            return None
+        existing = {row["id"] for row in rows or []}
+        for uid in chunk:
+            found[uid] = uid in existing
+    return found
 
 
 def truncate_content(content: str, config: Dict[str, Any]) -> str:

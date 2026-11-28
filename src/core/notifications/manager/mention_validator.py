@@ -1,6 +1,8 @@
 import re
 from typing import Dict, Optional, List
 
+import utils.logger as logger
+
 import utils.config as _mention_config
 
 from ..models import Mention, MentionType, MentionPosition
@@ -206,6 +208,38 @@ class MentionValidationMixin(NotificationProtocol):
             else:
                 mass_mention_error = "Cannot use @everyone/@here in DMs"
 
+        # USER-mention existence N+1: validation used to call ``_user_exists``
+        # once per mention (one auth/DB round trip per mentioned recipient,
+        # repeated when the same user was named twice). Resolve the distinct
+        # target set first, then reuse the verdict in the loop. A single
+        # distinct user keeps the exact old scalar call; several are resolved
+        # in one bounded batch. On any backend failure the batch resolver
+        # returns None and the loop falls back to per-mention ``_user_exists``,
+        # so no mention is silently accepted or dropped.
+        user_targets = []
+        user_targets_seen = set()
+        for _m in mentions:
+            if _m.mention_type != MentionType.USER or _m.target_id is None:
+                continue
+            if _m.target_id in user_targets_seen:
+                continue
+            user_targets_seen.add(_m.target_id)
+            user_targets.append(_m.target_id)
+        users_exist = None
+        if len(user_targets) == 1:
+            _uid = user_targets[0]
+            users_exist = {_uid: bool(self._user_exists(_uid))}
+        elif len(user_targets) > 1:
+            try:
+                from .helpers import users_exist_bulk
+
+                users_exist = users_exist_bulk(
+                    self._db, user_targets, getattr(self, "_auth", None)
+                )
+            except Exception as e:
+                logger.debug(f"bulk user-existence resolution failed: {e}")
+                users_exist = None
+
         for mention in mentions:
             m = Mention(
                 mention_type=mention.mention_type,
@@ -217,11 +251,18 @@ class MentionValidationMixin(NotificationProtocol):
             )
 
             if mention.mention_type == MentionType.USER:
-                if mention.target_id is None or not self._user_exists(
-                    mention.target_id
-                ):
+                target_id = mention.target_id
+                if target_id is None:
                     m.valid = False
                     m.error = "User not found"
+                else:
+                    if users_exist is not None and target_id in users_exist:
+                        exists = users_exist[target_id]
+                    else:
+                        exists = self._user_exists(target_id)
+                    if not exists:
+                        m.valid = False
+                        m.error = "User not found"
 
             elif mention.mention_type == MentionType.ROLE:
                 # SECURITY: roles are server-scoped. In a DM/server-less
