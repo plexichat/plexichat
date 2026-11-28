@@ -57,6 +57,10 @@ class SumManagerAdmin(SumManagerProtocol):
         unknown = set(permissions) - allowed
         if unknown:
             raise SumValidationError(f"Unknown permissions: {sorted(unknown)}")
+        # PERF-149: normalize and order the permission set once, then reuse
+        # that same ordered list for the stored grant, the audit record and
+        # the response. Sorting it three times was redundant.
+        ordered_permissions = sorted(set(permissions))
         now = int(time.time() * 1000)
         if expires_at is not None and int(expires_at) <= now:
             raise SumValidationError("expires_at must be in the future")
@@ -67,7 +71,7 @@ class SumManagerAdmin(SumManagerProtocol):
                 grant_id,
                 workbook_id,
                 int(subject_id),
-                self._json(sorted(set(permissions))),
+                self._json(ordered_permissions),
                 int(expires_at) if expires_at is not None else None,
                 user_id,
                 now,
@@ -81,14 +85,14 @@ class SumManagerAdmin(SumManagerProtocol):
             {
                 "grant_id": str(grant_id),
                 "subject_id": int(subject_id),
-                "permissions": sorted(set(permissions)),
+                "permissions": ordered_permissions,
             },
         )
         return {
             "id": str(grant_id),
             "workbook_id": str(workbook_id),
             "subject_id": str(subject_id),
-            "permissions": sorted(set(permissions)),
+            "permissions": ordered_permissions,
             "expires_at": int(expires_at) if expires_at is not None else None,
             "created_at": now,
         }
