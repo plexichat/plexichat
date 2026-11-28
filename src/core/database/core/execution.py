@@ -342,6 +342,30 @@ def _query_reads_passkey_credential_state(query: str) -> bool:
     """True when a SELECT reads passkey credential / revocation state."""
     return bool(_PASSKEY_CREDENTIAL_STATE_TABLE_RE.search(query))
 
+
+# Passkey challenge rows are single-use bearer challenges: both
+# ``PasskeyManager.verify_registration`` and ``PasskeyManager.verify_authentication``
+# read ``auth_passkey_challenges`` with ``used = 0`` as the verdict that the
+# challenge may still be redeemed for a credential registration or a fresh,
+# fully authenticated session. The per-instance query-result cache has no
+# cross-worker invalidation, so a sibling worker consuming the challenge
+# (``UPDATE ... SET used = 1``) or the reaper deleting expired challenges cannot
+# clear this instance's cached ``used = 0`` row. A spent/deleted challenge would
+# be treated as redeemable here until the short TTL expired. Reads touching the
+# table are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the single-use replay window. The credential
+# table (``auth_passkeys``) is classified separately and does not cover the
+# challenge table.
+_PASSKEY_CHALLENGE_STATE_TABLE_RE = re.compile(
+    r"\bauth_passkey_challenges\b", re.IGNORECASE
+)
+
+
+def _query_reads_passkey_challenge_state(query: str) -> bool:
+    """True when a SELECT reads passkey-challenge single-use credential state."""
+    return bool(_PASSKEY_CHALLENGE_STATE_TABLE_RE.search(query))
+
 # 2FA challenge rows are single-use bearer challenges: ``complete_2fa`` reads
 # ``auth_2fa_challenges`` and treats ``used = 0`` as the verdict that the
 # challenge is still redeemable for a fresh, fully authenticated session. The
@@ -1192,6 +1216,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
@@ -1284,6 +1309,7 @@ class DatabaseExecutionMixin:
             or _query_reads_api_token_scope_state(query)
             or _query_reads_ban_state(query)
             or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
             or _query_reads_member_state(query)
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
