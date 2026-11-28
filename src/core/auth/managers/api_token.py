@@ -84,6 +84,21 @@ def _invalidate_api_token_verify_cache() -> None:
     _API_TOKEN_VERIFY_CACHE.clear()
 
 
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None``/``-1`` when it cannot determine the
+    affected row count, and ``bool`` is an ``int`` subclass but never an
+    affected-row count. Neither is proof of a match, so both deny.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
+
 class ApiTokenMixin(AuthManagerProtocol):
     def create_api_access_token(
         self,
@@ -309,13 +324,35 @@ class ApiTokenMixin(AuthManagerProtocol):
         # Reuse the in-memory row we already fetched, avoiding a second SELECT
         return self._row_to_access_token(row)
 
-    def revoke_api_access_token(self, token_id: int, revoked_by: Optional[int]) -> bool:
+    def revoke_api_access_token(
+        self,
+        token_id: int,
+        revoked_by: Optional[int],
+        expected: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Revoke a live token, optionally CAS-guarded to an exact snapshot.
+
+        ``expected`` is the authority row a caller read before deciding
+        (rotation is the motivating caller). When supplied, the UPDATE
+        re-asserts the exact verified credential values, so a concurrent
+        revoke/rotation landing between the read and this write makes the
+        claim match no row instead of silently succeeding on a stale snapshot.
+        """
         now = self._get_timestamp()
-        cursor = self._db.execute(
-            "UPDATE auth_api_access_tokens SET revoked = 1, revoked_at = ?, revoked_by = ? WHERE id = ? AND revoked = 0",
-            (now, revoked_by, token_id),
+        sql = (
+            "UPDATE auth_api_access_tokens SET revoked = 1, revoked_at = ?, "
+            "revoked_by = ? WHERE id = ? AND revoked = 0"
         )
-        if cursor.rowcount > 0:
+        params: List[Any] = [now, revoked_by, token_id]
+        if expected is not None:
+            sql += (
+                " AND token_index = ? "
+                "AND COALESCE(token_encrypted, '') = COALESCE(?, '')"
+            )
+            params.extend([expected["token_index"], expected["token_encrypted"]])
+        cursor = self._db.execute(sql, tuple(params))
+        claimed = _conditional_update_consumed(cursor)
+        if claimed:
             invalidate_pattern("access_token_required*")
             _invalidate_api_token_verify_cache()
             self._log_audit(
@@ -339,7 +376,7 @@ class ApiTokenMixin(AuthManagerProtocol):
                 )
             except Exception as exc:
                 logger.debug(f"api token revoke audit failed: {exc}")
-        return cursor.rowcount > 0
+        return claimed
 
     def unrevoke_api_access_token(
         self, token_id: int, unrevoked_by: Optional[int]
@@ -387,6 +424,19 @@ class ApiTokenMixin(AuthManagerProtocol):
         if not existing:
             return None
 
+        # SEC-201: the SELECT above is only an authority snapshot of the live
+        # credential, verified by ``revoked = 0``. A peer rotation landing
+        # between that read and the write used to be ignored: both callers
+        # minted a successor and the loser's revoke silently matched no row,
+        # leaving an orphan credential reported as a successful rotation.
+        # Claim the exact verified snapshot with a conditional UPDATE BEFORE
+        # any successor insert. A zero, unknown or boolean rowcount is not an
+        # affirmative match and denies the rotation.
+        if not self.revoke_api_access_token(
+            token_id, rotated_by, expected=existing
+        ):
+            return None
+
         new_token = self.create_api_access_token(
             name=existing["name"],
             created_by=rotated_by,
@@ -402,7 +452,8 @@ class ApiTokenMixin(AuthManagerProtocol):
                 scope["value"],
                 rotated_by,
             )
-        self.revoke_api_access_token(token_id, rotated_by)
+        # The old row was revoked by the guarded claim above, before the
+        # successor was minted; do not revoke a second time.
         self._log_audit(
             AuditEventType.SECURITY_SETTINGS_UPDATED,
             None,
