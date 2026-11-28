@@ -37,7 +37,7 @@ Every mode runs the same server: the backend is stateless, and durable state liv
 - **Memory and disk**: the full Compose stack (backend, PostgreSQL, Valkey, RustFS, Nginx, and ClamAV) uses roughly 5 GB at idle. Plan for 5 GB minimum and 8 GB recommended, plus 10 GB of free disk space. A minimal non-ClamAV run can fit in about 4 GB.
 - **Operating system**: Linux (Ubuntu 20.04+, Debian 11+, CentOS Stream 9+, or equivalent). macOS and Windows with Docker Desktop are suitable for development. x86_64 is primary; ARM64 is supported with some dependency limitations.
 - **Production data services**: PostgreSQL 18 (`postgres:18-alpine`), Valkey 9.1.1 (`valkey/valkey:9.1.1-alpine`), and an S3-compatible store. The Compose bundle includes RustFS 1.0 for media. SQLite is supported for development and small installs only.
-- **From-source installs**: Python 3.11 or later (3.10 is not supported; the container image uses `python:3.14.8-slim-trixie`), Git 2.20+, pip 21+, plus the native libraries the image installs: `build-essential`, `git`, `ffmpeg`, `libpq-dev`, `libopus-dev`, `libsrtp2-dev`, `libvpx-dev`, and `curl`.
+- **From-source installs**: Python 3.14.8 (the container image and CI pin `python:3.14.8-slim-trixie`; older interpreters, including 3.11 and 3.13, are not supported), Git 2.20+, pip 21+, plus the native libraries the image installs: `build-essential`, `git`, `ffmpeg`, `libpq-dev`, `libopus-dev`, `libsrtp2-dev`, `libvpx-dev`, and `curl`.
 - **Ports**: 80/443 at the edge, 8000/TCP and 30000–30100/UDP on the backend. PostgreSQL (5432), Valkey (6379), RustFS (9000/9001), and ClamAV (3310) stay on the internal Docker network by default.
 
 See [System requirements](requirements.md) for hardware, scaling, and bandwidth details.
@@ -248,7 +248,7 @@ Durable data lives in named volumes: `postgres_data`, `valkey_data`, `rustfs_dat
 
 ## Run from source
 
-Use this mode for small installs, development, or debugging. Install Python 3.11+ with venv support and the native libraries, then install the hashed runtime lock:
+Use this mode for small installs, development, or debugging. Install Python 3.14.8 with venv support and the native libraries, then install the hashed runtime lock:
 
 ```bash
 sudo apt update && sudo apt upgrade -y
