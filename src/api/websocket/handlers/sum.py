@@ -318,9 +318,19 @@ class SumHandler:
             # returning the frame for the gateway to inline would let an
             # attacker spam stale ops to force unbounded snapshot builds.
             try:
-                workbook = manager.get_workbook(int(connection.user_id), workbook_id)
+                # The conflict reply rebuilds the same live, DB-backed snapshot
+                # that the apply path above already offloads via ``to_thread``.
+                # Keep these synchronous SQLite reads off the event loop too: a
+                # slow materialized-session read must not stall every other
+                # gateway connection while one stale op is rebased. The worker
+                # runs the identical calls, so the live authorization gate in
+                # ``get_workbook`` is preserved.
+                workbook = await asyncio.to_thread(
+                    manager.get_workbook, int(connection.user_id), workbook_id
+                )
                 revision = int(workbook.get("current_revision") or 0)
-                replay = manager.replay_operations(
+                replay = await asyncio.to_thread(
+                    manager.replay_operations,
                     int(connection.user_id),
                     workbook_id,
                     after_revision=base_revision,
