@@ -7,6 +7,10 @@ from typing import Any, Dict, List, Optional
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from src.core.database import cache_get, cache_get_many, cache_set
+from src.core.database.cache.request_local import (
+    channel_by_conversation_key,
+    coalesced_cache_get,
+)
 
 from ...models import Message
 from ...pagination import MessagePage
@@ -82,7 +86,15 @@ def _resolve_authoritative_server_scope(conversation_id) -> Optional[tuple]:
         # messages.read gate. Fail closed, as every peer alias gate does.
         raise ConversationAccessDeniedError("Cannot verify channel read access")
     try:
-        info = lookup(int(conversation_id))
+        # The route's live gate already resolved this same conversation-id
+        # alias on its fallback branch. Share that verdict within this
+        # request instead of issuing a second reverse lookup from the cached
+        # body's authoritative gate. None (genuine DM) is memoised too; an
+        # exception is never memoised and still fails closed below.
+        info = coalesced_cache_get(
+            channel_by_conversation_key(conversation_id),
+            loader=lambda: lookup(int(conversation_id)),
+        )
     except Exception as lookup_error:
         # An unproven lookup is NOT evidence of a missing backing channel. A
         # member denied messages.read must not search a private channel simply

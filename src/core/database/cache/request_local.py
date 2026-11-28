@@ -47,6 +47,15 @@ _COALESCE_MAX_AGE_SECONDS = 1.0
 _COALESCE_MAX_ENTRIES = 256
 
 _ATTR = "_cache_lookups"
+
+
+def channel_by_conversation_key(conversation_id: Any) -> str:
+    """Full-identity request-local key for a conversation -> channel lookup.
+
+    Shared by the route-level live gate and the cached body's authoritative
+    core gate so the same reverse lookup is paid at most once per request.
+    """
+    return f"channel_by_conversation:{int(conversation_id)}"
 _FALLBACK_STORE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "plexichat_cache_request_lookups", default=None
 )
@@ -181,6 +190,7 @@ def request_cache_scope() -> Iterator[Dict[str, Any]]:
 
 
 __all__ = [
+    "channel_by_conversation_key",
     "clear_request_cache",
     "coalesced_cache_get",
     "invalidate_request_key",

@@ -14,6 +14,10 @@ from starlette.concurrency import run_in_threadpool
 import src.api as api
 import utils.logger as logger
 from src.core.database import cached
+from src.core.database.cache.request_local import (
+    channel_by_conversation_key,
+    coalesced_cache_get,
+)
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import authenticated_cache_key
 from src.api.schemas.messages import MessageResponse
@@ -32,6 +36,60 @@ def _not_found() -> HTTPException:
     return HTTPException(
         status_code=404,
         detail={"error": {"code": 404, "message": "Channel not found"}},
+    )
+
+
+def _search_channel_key(channel_id, user_id) -> str:
+    """Full-identity memo key for a viewer's channel resolution."""
+    return f"search_messages:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _search_exists_key(channel_id) -> str:
+    """Membership-agnostic memo key for a channel existence probe."""
+    return f"search_messages:exists:{int(channel_id)}"
+
+
+def _search_get_channel(servers_mod, channel_id, user_id):
+    """Resolve ``get_channel`` once per request for the search live gate.
+
+    The gate is a route-level check that runs before the cached body; the
+    cached body's authoritative core gate resolves the same conversation-id
+    alias. Both share this request-local memo, so the alias fallback branch
+    no longer pays for a duplicate lookup. ``None`` (denial or DM) is
+    memoised; exceptions are not, and the live decision is unchanged.
+    """
+    getter = getattr(servers_mod, "get_channel", None)
+    if not callable(getter):
+        return None
+    return coalesced_cache_get(
+        _search_channel_key(channel_id, user_id),
+        loader=lambda: getter(channel_id, user_id),
+    )
+
+
+def _search_channel_exists(servers_mod, channel_id):
+    """Resolve the membership-agnostic existence probe once per request."""
+    probe = getattr(servers_mod, "channel_exists", None)
+    if not callable(probe):
+        return None
+    return coalesced_cache_get(
+        _search_exists_key(channel_id),
+        loader=lambda: bool(probe(channel_id)),
+    )
+
+
+def _search_reverse(servers_mod, channel_id):
+    """Resolve the conversation-id alias once per request.
+
+    Uses the same key as the cached body's authoritative core gate so the
+    fallback branch's lookup is reused instead of repeated.
+    """
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(reverse):
+        return None
+    return coalesced_cache_get(
+        channel_by_conversation_key(channel_id),
+        loader=lambda: reverse(channel_id),
     )
 
 
@@ -218,7 +276,9 @@ async def search_messages(
         # Resolve channel_id to conversation_id for server channels.
         channel = None
         if servers_mod:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _search_get_channel(
+                servers_mod, cid, current_user.user_id
+            )
 
         # Message routes also accept a server channel's linked conversation id
         # as the URL id. get_channel/channel_exists only know channel ids, so
@@ -245,7 +305,7 @@ async def search_messages(
                 if not callable(reverse):
                     raise _not_found()
                 try:
-                    backing = reverse(cid)
+                    backing = _search_reverse(servers_mod, cid)
                 except Exception as lookup_error:
                     logger.debug(
                         f"message search backing-channel lookup failed for {cid}: "
@@ -264,8 +324,8 @@ async def search_messages(
                         alias_channel_id = int(raw_id)
                     except (TypeError, ValueError):
                         raise _not_found()
-                    channel = servers_mod.get_channel(
-                        alias_channel_id, current_user.user_id
+                    channel = _search_get_channel(
+                        servers_mod, alias_channel_id, current_user.user_id
                     )
             # A clean `None` backing result is a genuine DM/group: no server
             # channel to gate, and the participation check below still applies.
@@ -280,7 +340,7 @@ async def search_messages(
         # the backing channel or its permission cannot be established.
         channel_exists = getattr(servers_mod, "channel_exists", None)
         is_server_channel = alias_channel_id is not None or (
-            bool(channel_exists(cid))
+            _search_channel_exists(servers_mod, cid)
             if callable(channel_exists)
             else channel is not None
         )
