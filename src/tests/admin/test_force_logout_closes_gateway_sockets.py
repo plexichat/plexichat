@@ -92,6 +92,9 @@ def _request() -> Request:
 
 
 def _patch_common(monkeypatch, dispatcher):
+    # Force-logout now requires a password step-up; this test is about socket
+    # revocation, so stub the gate (covered in test_admin_force_logout_stepup.py).
+    monkeypatch.setattr(security, "_require_admin_reauth", lambda *a, **k: None)
     monkeypatch.setattr(security, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(
         security, "require_admin_permission", lambda request, perm: ACTOR_ID

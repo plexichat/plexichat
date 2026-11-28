@@ -107,6 +107,7 @@ def _body(uid):
 
 
 def _patch(monkeypatch, db, core, actor_id=10):
+    monkeypatch.setattr(security, "_require_admin_reauth", lambda *a, **k: None)
     monkeypatch.setattr(security, "check_host_restriction", lambda r: None)
     monkeypatch.setattr(security, "require_admin_permission", lambda r, p: actor_id)
     monkeypatch.setattr(api, "get_db", lambda: db)

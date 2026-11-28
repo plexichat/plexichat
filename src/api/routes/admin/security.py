@@ -1159,6 +1159,14 @@ async def force_logout(request: Request, body: ForceLogoutRequest):
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.sessions")
+    # Session revocation disables another account exactly like lock-user, so a
+    # stolen admin session plus a scope is not enough. Require the same
+    # fresh-password step-up the sibling access-token create/rotate routes in
+    # this module enforce, before parsing the target or issuing any write. The
+    # gate reuses the account-scoped, time-bounded (15-minute) password budget
+    # and fails closed: missing, wrong, errored and over-budget confirmations
+    # are all denied with a uniform public error.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     try:
         # SECURITY: bind the caller-supplied target id through the strict
         # snowflake gate (parse_id) before ANY write. A bare ``int()`` laundered
