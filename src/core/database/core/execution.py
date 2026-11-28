@@ -352,7 +352,7 @@ def _query_reads_2fa_challenge_state(query: str) -> bool:
 # classified as auth state and bypass both the lookup and the fill. Word-
 # boundary matching fails closed: an over-match only disables a short-lived
 # cache; an under-match re-opens the stale-member window.
-_MEMBER_STATE_TABLE_RE = re.compile(r"srv_members", re.IGNORECASE)
+_MEMBER_STATE_TABLE_RE = re.compile(r"\bsrv_members\b", re.IGNORECASE)
 
 
 def _query_reads_member_state(query: str) -> bool:
