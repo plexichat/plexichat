@@ -17,7 +17,7 @@ import pytest
 import src.api as api
 from src.api.routes.messages import read_receipts
 
-pytestmark = [pytest.mark.unit, pytest.mark.performance, pytest.mark.security]
+pytestmark = [pytest.mark.unit, pytest.mark.security]
 
 USER = 42
 PRIVATE_CHANNEL = 6000
