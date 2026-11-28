@@ -61,7 +61,9 @@ repos:
               docs/.*|
               .*/README\.md|
               \.bandit-baseline\.json|
-              \.secrets\.baseline
+              \.secrets\.baseline|
+              # Generated SBOM: hex digests are package hashes, not secrets.
+              sbom/.*
           )$
 
       #  Pinned dependency vulnerability scan (tripwire on dep changes only).
