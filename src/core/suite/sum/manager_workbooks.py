@@ -619,7 +619,19 @@ class SumManagerWorkbooks(SumManagerProtocol):
                 import utils.logger as logger
 
                 logger.debug("PlexiSum artifact restore event failed", exc_info=True)
-        return self.get_workbook(user_id, workbook_id)
+        # The row fetched for authorization (deleted = 1) is the exact
+        # same row get_workbook() would read after this restore. Reuse it
+        # so hydration does not issue a second SELECT or re-run the same
+        # live gate. The write flipped ``deleted`` back to 0 and bumped
+        # ``updated_at``; project those from the values just written while
+        # every other field get_workbook() reads is unchanged.
+        # get_workbook() accepts this prefetch only on a genuine integer
+        # id matching workbook_id, so a stale, foreign or laundered row
+        # ("05", True) still falls back to the live-gated read.
+        projected = dict(row)
+        projected["deleted"] = 0
+        projected["updated_at"] = now
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
     # ── file download / upload ───────────────────────────────────────────────
 
