@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import math
 import socket
 import threading
 from collections import OrderedDict
@@ -47,6 +48,31 @@ _BLOCKED_ENDPOINT_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain
 # never a valid push service, so the HTTP client can never re-resolve the
 # hostname into the internal network. The delivery simply fails closed.
 _UNRESOLVED_ENDPOINT_PIN = "192.0.2.1"
+
+# pywebpush's ``webpush()`` defaults to ``timeout=None``: requests then has no
+# socket deadline and waits forever on a hung push service. Push sends run in
+# ``asyncio.to_thread`` workers under ``bounded_fanout``; cancelling the awaited
+# future cannot stop a thread that is blocked inside a socket, so an unbounded
+# deadline pins a thread from the shared pool and drains fleet capacity. Sibling
+# transports (APNs' httpx.Client(timeout=10.0), federation, webhooks) already
+# set a bounded deadline; Web Push must not be the outlier.
+WEB_PUSH_TIMEOUT_S = 10.0
+MAX_WEB_PUSH_TIMEOUT_S = 30.0
+
+
+def _bounded_web_push_timeout(value: Any) -> float:
+    """Return a finite, positive socket deadline; fail closed on bad input.
+
+    A non-numeric, non-finite, zero/negative or oversized value must never
+    reach requests as an unbounded (``None``) or effectively infinite deadline.
+    Fall back to the bounded default instead of trusting the supplied value.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return WEB_PUSH_TIMEOUT_S
+    seconds = float(value)
+    if not math.isfinite(seconds) or not 0.0 < seconds <= MAX_WEB_PUSH_TIMEOUT_S:
+        return WEB_PUSH_TIMEOUT_S
+    return seconds
 
 
 # One announcement fan-out delivers the SAME small ``{"title", "body", "data"}``
@@ -423,6 +449,11 @@ class WebPushMixin(PushManagerBase):
                     vapid_private_key=push_config["vapid_private_key"],
                     vapid_claims={"sub": push_config["vapid_subject"]},
                     content_encoding="aes128gcm",
+                    # Explicit bounded socket deadline: pywebpush's default is
+                    # ``timeout=None`` (no deadline at all). Fail closed to the
+                    # safe default for any invalid value rather than letting a
+                    # hung endpoint pin a to_thread worker indefinitely.
+                    timeout=_bounded_web_push_timeout(WEB_PUSH_TIMEOUT_S),
                     # pywebpush annotates this as ``requests.Session`` but only
                     # calls ``.post()``; the shim above is deliberately not a
                     # Session (it must never follow a redirect), so cast keeps
@@ -445,7 +476,9 @@ class WebPushMixin(PushManagerBase):
             # must not invalidate an otherwise-valid subscription.
             return None
         except Exception as e:
-            # Transient infrastructure failure (DNS, TLS, connection reset).
+            # Transient infrastructure failure (DNS, TLS, socket timeout,
+            # connection reset). Fail closed: skipping (None) leaves the token
+            # intact instead of deleting a still-valid subscription.
             # The subscription is still valid; skipping (None) leaves the
             # token intact instead of deleting it.
             logger.warning(f"Web Push skipped (transient) for {endpoint[:16]}...: {e}")
