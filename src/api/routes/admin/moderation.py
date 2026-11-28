@@ -266,7 +266,11 @@ def _message_report_to_response(report) -> MessageReportResponse:
         reporter_id=str(report.reporter_id),
         reported_user_id=str(report.reported_user_id),
         reason=redact_secrets(report.reason),
-        category=report.category,
+        # SEC-217: the sibling enhanced-report reads normalise and redact
+        # this same stored ``reports`` column on the way out. Keep every
+        # report read branch on the same guard so a legacy row cannot leak
+        # a credential or a bidi/control character to a reviewer.
+        category=_safe_label(redact_secrets(report.category)),
         details=redact_secrets(report.details),
         message_content=redact_secrets(report.message_content),
         status=report.status.value
@@ -276,7 +280,7 @@ def _message_report_to_response(report) -> MessageReportResponse:
         reviewed_at=report.reviewed_at,
         reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
         admin_notes=redact_secrets(report.admin_notes),
-        action_taken=report.action_taken,
+        action_taken=redact_secrets(report.action_taken),
     )
 
 
@@ -286,7 +290,11 @@ def _user_report_to_response(report) -> UserReportResponse:
         reported_user_id=str(report.reported_user_id),
         reporter_id=str(report.reporter_id),
         reason=redact_secrets(report.reason),
-        category=report.category,
+        # SEC-217: the sibling enhanced-report reads normalise and redact
+        # this same stored ``reports`` column on the way out. Keep every
+        # report read branch on the same guard so a legacy row cannot leak
+        # a credential or a bidi/control character to a reviewer.
+        category=_safe_label(redact_secrets(report.category)),
         details=redact_secrets(report.details),
         evidence_message_ids=[str(i) for i in (report.evidence_message_ids or [])],
         status=report.status.value
@@ -296,7 +304,7 @@ def _user_report_to_response(report) -> UserReportResponse:
         reviewed_at=report.reviewed_at,
         reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
         admin_notes=redact_secrets(report.admin_notes),
-        action_taken=report.action_taken,
+        action_taken=redact_secrets(report.action_taken),
     )
 
 
