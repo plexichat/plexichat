@@ -274,8 +274,28 @@ def invalidate_user_servers(user_id: int) -> int:
 
 
 def invalidate_server(server_id: int) -> int:
-    """Invalidate the server list cache."""
-    return invalidate_pattern("servers:*")
+    """Invalidate cached state for one server, never the whole namespace.
+
+    The old body was ``invalidate_pattern("servers:*")``: it ignored
+    ``server_id`` entirely, so one server update or ownership transfer evicted
+    every server's cached entries. In a multi-node deployment that turns a
+    single mutation into a fleet-wide re-fetch of a high-cardinality namespace;
+    the glob is broad in practice even though it looks anchored. Bound it to
+    the mutated server, and cover the ``server:<sid>`` row key written by
+    ``ServerManager.get_server`` so the helper clears the entry it names.
+    """
+    sid = _glob_safe_id(server_id)
+    if sid is None:
+        logger.warning(
+            "Refusing to build cache invalidation pattern from non-numeric "
+            "server id %r",
+            server_id,
+        )
+        return 0
+    total = 0
+    total += invalidate_pattern(f"server:{sid}")
+    total += invalidate_pattern(f"servers:{sid}")
+    return total
 
 
 def invalidate_server_channels(server_id: int) -> int:
