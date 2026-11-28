@@ -431,12 +431,15 @@ class SignatureMixin(WebhookManagerTrait):
             )
             return False
 
-        # Decode the signature (URL-safe or standard base64).
+        # Decode the signature (URL-safe or standard base64). Encode the
+        # header to ASCII once and reuse those exact bytes for both attempts:
+        # the fallback used to re-encode the same header a second time.
         try:
+            signature_bytes = signature_header.encode("ascii")
             try:
-                signature = base64.urlsafe_b64decode(signature_header.encode("ascii"))
+                signature = base64.urlsafe_b64decode(signature_bytes)
             except Exception:
-                signature = base64.b64decode(signature_header.encode("ascii"))
+                signature = base64.b64decode(signature_bytes)
         except Exception as e:
             logger.warning(
                 f"Webhook signature header was not valid base64 for {webhook_id}: {e}"
