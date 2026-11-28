@@ -24,6 +24,7 @@ from ..models import (
 from ..exceptions import SearchIndexError, SearchBackendError
 from src.core.security.hardening import HardeningViolation
 from src.core.webhooks.url_safety import redact_url
+from src.core.telemetry.scrubbing import redact_secrets
 from src.utils.outbound import pinned_urlopen
 
 
@@ -147,14 +148,24 @@ class ElasticsearchIndexer(BaseIndexer):
 
             except urllib.error.HTTPError as e:
                 error_body = e.read().decode() if e.fp else ""
+                # An upstream error body is attacker-influenced and can echo
+                # credentials. Keep the HTTP status for diagnostics and scrub
+                # the body before it reaches an exception message (CWE-532).
                 raise SearchBackendError(
-                    f"Elasticsearch request failed: {e.code} {error_body}",
+                    f"Elasticsearch request failed: {e.code} "
+                    f"{redact_secrets(error_body)}",
                     backend="elasticsearch",
                     original_error=e,
                 )
             except Exception as e:
+                # SEC-235: the pinned opener's errors embed the full request
+                # URL (e.g. ``invalid port in URL 'http://user:pass@host'``).
+                # The sibling construction/invalid-URL paths already route
+                # through redact_url/redact_secrets; do the same here so a
+                # credential never survives into a logged exception message.
+                # The failure reason itself stays readable.
                 raise SearchBackendError(
-                    f"Elasticsearch request failed: {e}",
+                    f"Elasticsearch request failed: {redact_secrets(str(e))}",
                     backend="elasticsearch",
                     original_error=e,
                 )
