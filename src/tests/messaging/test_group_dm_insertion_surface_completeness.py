@@ -31,6 +31,7 @@ from __future__ import annotations
 import ast
 import re
 import textwrap
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -224,8 +225,16 @@ def _calls_insertor(rel, function):
     return False
 
 
+@lru_cache(maxsize=None)
 def _scan_write_surface():
-    """Return (sql_writers, repo_insert_callers, insertor_callers)."""
+    """Return (sql_writers, repo_insert_callers, insertor_callers).
+
+    Three tests assert on different layers of the same scan, and the scan reads
+    and parses every production module -- about 35s of the module's runtime.
+    The tree does not change under a test run, so the sweep is done once and
+    the result shared; a repeat scan per test is what pushed those assertions
+    past their 60s timeout on a loaded runner.
+    """
     sql_writers, repo_callers, insertor_callers = set(), set(), set()
     for rel, path in _iter_production_sources():
         source = path.read_text(encoding="utf-8")
