@@ -66,14 +66,14 @@ def test_get_json_accepts_normal_value():
 
 
 def test_mget_json_skips_violations_and_keeps_good_values():
-    client = _client({
-        _PREFIX + "good": '{"id": 7}',
-        _PREFIX + "big": '"' + "x" * (1024 * 1024) + '"',
-        _PREFIX + "deep": "[" * 40 + "0" + "]" * 40,
-    })
-    assert client.mget_json(["good", "big", "deep", "missing"]) == {
-        "good": {"id": 7}
-    }
+    client = _client(
+        {
+            _PREFIX + "good": '{"id": 7}',
+            _PREFIX + "big": '"' + "x" * (1024 * 1024) + '"',
+            _PREFIX + "deep": "[" * 40 + "0" + "]" * 40,
+        }
+    )
+    assert client.mget_json(["good", "big", "deep", "missing"]) == {"good": {"id": 7}}
 
 
 @pytest.mark.asyncio

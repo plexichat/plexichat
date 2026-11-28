@@ -1,4 +1,5 @@
 """Stored webhook names must not be reflected as raw markup by channel listings."""
+
 from __future__ import annotations
 
 import inspect
@@ -15,8 +16,13 @@ PAYLOAD = '<img src=x onerror="alert(document.cookie)">'
 
 def _stored(name):
     return SimpleNamespace(
-        id=1, channel_id=2, server_id=3, creator_id=4,
-        name=name, avatar_url=None, created_at=0,
+        id=1,
+        channel_id=2,
+        server_id=3,
+        creator_id=4,
+        name=name,
+        avatar_url=None,
+        created_at=0,
     )
 
 

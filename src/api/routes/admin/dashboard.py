@@ -149,9 +149,7 @@ def _build_dashboard_response() -> AdminDashboardResponse:
                 feature_stats["report_categories"] = [
                     {
                         **item,
-                        "category": _safe_label(
-                            redact_secrets(item.get("category"))
-                        ),
+                        "category": _safe_label(redact_secrets(item.get("category"))),
                     }
                     for item in categories
                     if isinstance(item, dict)
@@ -336,9 +334,7 @@ async def patch_cross_worker_tuning(request: Request, body: _TuningPatch):
     # shared sink so the row is forced to the DB even when an operator disabled
     # DB audit logging, and stale request-scoped admin authorization snapshots
     # are dropped just like for role/credential mutations.
-    changes = {
-        k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates
-    }
+    changes = {k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates}
     log_admin_mutation(
         request,
         admin_id,

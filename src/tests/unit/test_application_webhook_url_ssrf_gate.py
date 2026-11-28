@@ -43,13 +43,19 @@ def _answers(ip):
     ],
 )
 def test_internal_literal_targets_are_refused(url):
-    with patch("src.utils.security.socket.getaddrinfo", return_value=_answers(url.split("//", 1)[1].split("/")[0].strip("[]"))):
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_answers(url.split("//", 1)[1].split("/")[0].strip("[]")),
+    ):
         with pytest.raises(HardeningViolation):
             validate_webhook_url(url, field=FIELD)
 
 
 def test_hostname_resolving_to_internal_address_is_refused():
-    with patch("src.utils.security.socket.getaddrinfo", return_value=_answers("169.254.169.254")):
+    with patch(
+        "src.utils.security.socket.getaddrinfo",
+        return_value=_answers("169.254.169.254"),
+    ):
         with pytest.raises(HardeningViolation) as rejection:
             validate_webhook_url("https://hooks.example.com/interactions", field=FIELD)
     assert "169.254.169.254" not in str(rejection.value)
@@ -57,6 +63,8 @@ def test_hostname_resolving_to_internal_address_is_refused():
 
 
 def test_public_endpoint_is_still_accepted():
-    with patch("src.utils.security.socket.getaddrinfo", return_value=_answers(PUBLIC_IP)):
+    with patch(
+        "src.utils.security.socket.getaddrinfo", return_value=_answers(PUBLIC_IP)
+    ):
         url = "https://hooks.example.com/interactions"
         assert validate_webhook_url(url, field=FIELD) == url

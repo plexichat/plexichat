@@ -38,9 +38,7 @@ class LocalStorage(StorageBackendBase):
             self._base_path = os.path.abspath(expanded)
         else:
             self._base_path = str(
-                resolve_config_path(
-                    "media.local_path", expanded, base=data_base_dir()
-                )
+                resolve_config_path("media.local_path", expanded, base=data_base_dir())
             )
         guard_path("media.local_path", self._base_path)
         # media.local_url is operator config that becomes the origin of every

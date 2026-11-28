@@ -11,6 +11,7 @@ The tests are non-vacuous: a positive control creates rules up to the cap, the
 next create is refused, and raising the cap lets the same create succeed. Two
 route tests drive the real handlers against the real manager.
 """
+
 from __future__ import annotations
 
 import ast
@@ -128,9 +129,13 @@ def test_admin_route_cannot_bypass_cap(automod_manager, test_server, monkeypatch
     server, owner = test_server
     _fill_to_cap(automod_manager, server, owner, 6)
     monkeypatch.setattr(admin_moderation, "check_host_restriction", lambda r: None)
-    monkeypatch.setattr(admin_moderation, "require_admin_permission", lambda r, p: owner.id)
+    monkeypatch.setattr(
+        admin_moderation, "require_admin_permission", lambda r, p: owner.id
+    )
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(admin_moderation.create_automod_rule(_admin_body(server.id), _req()))
+        asyncio.run(
+            admin_moderation.create_automod_rule(_admin_body(server.id), _req())
+        )
     assert exc.value.status_code == 400
     assert len(automod_manager.get_server_rules(server.id)) == 6
 

@@ -71,18 +71,18 @@ async def _run_callback(id_token, state):
         return real(token, *a, **k)
 
     request = SimpleNamespace(cookies={}, headers={}, client=("1.2.3.4", 1))
-    with patch.object(oauth_mod, "_decode_id_token", counting), patch.object(
-        oauth_mod.httpx, "AsyncClient", return_value=_context(id_token)
-    ), patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()), patch.object(
-        oauth_mod, "_redirect_uri_is_allowed", return_value=True
-    ), patch.object(
-        oauth_mod, "verify_oauth_state", return_value=(True, state, None)
-    ), patch.object(
-        oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"
-    ), patch.object(
-        oauth_mod.config_util,
-        "get",
-        return_value={"google": {"client_id": "id", "client_secret": "s"}},
+    with (
+        patch.object(oauth_mod, "_decode_id_token", counting),
+        patch.object(oauth_mod.httpx, "AsyncClient", return_value=_context(id_token)),
+        patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()),
+        patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=True),
+        patch.object(oauth_mod, "verify_oauth_state", return_value=(True, state, None)),
+        patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"),
+        patch.object(
+            oauth_mod.config_util,
+            "get",
+            return_value={"google": {"client_id": "id", "client_secret": "s"}},
+        ),
     ):
         with request_cache_scope():
             try:

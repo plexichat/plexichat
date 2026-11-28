@@ -58,7 +58,7 @@ def db(tmp_path):
     instance.execute(
         "INSERT INTO stash_share_links "
         "(id, item_id, token_hash, permissions_json, revoked_at) "
-        "VALUES (?, 1, ?, '[\"view_metadata\", \"download\"]', NULL)",
+        'VALUES (?, 1, ?, \'["view_metadata", "download"]\', NULL)',
         (_LINK_ID, _TOKEN_HASH),
     )
     with instance._query_cache_lock:

@@ -58,7 +58,9 @@ def _handler(presence):
 
 @pytest.mark.asyncio
 async def test_offline_connect_reuses_status_write_result():
-    custom = SimpleNamespace(text="back soon", emoji="wave", expires_at=None, created_at=1)
+    custom = SimpleNamespace(
+        text="back soon", emoji="wave", expires_at=None, created_at=1
+    )
     presence = _FakePresence(UserStatus.OFFLINE, custom)
     handler = _handler(presence)
 
@@ -82,7 +84,9 @@ async def test_non_offline_connect_keeps_explicit_presence_lookup():
 
     assert presence.set_status_calls == []
     assert presence.get_presence_calls == [(USER, True)]
-    handler._dispatch_presence_to_friends.assert_awaited_once_with(USER, "dnd", None, None)
+    handler._dispatch_presence_to_friends.assert_awaited_once_with(
+        USER, "dnd", None, None
+    )
 
 
 @pytest.mark.asyncio
@@ -98,4 +102,6 @@ async def test_failed_status_write_falls_back_to_explicit_lookup():
     await handler._dispatch_online_presence(USER)
 
     assert presence.get_presence_calls == [(USER, True)]
-    handler._dispatch_presence_to_friends.assert_awaited_once_with(USER, "offline", None, None)
+    handler._dispatch_presence_to_friends.assert_awaited_once_with(
+        USER, "offline", None, None
+    )

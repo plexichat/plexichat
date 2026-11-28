@@ -1,4 +1,5 @@
 """Regression: webhook username overrides must be HTML-escaped in payloads."""
+
 from __future__ import annotations
 
 import pytest

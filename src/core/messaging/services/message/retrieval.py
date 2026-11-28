@@ -142,15 +142,11 @@ def _require_live_channel_read_access(user_id, conversation_id) -> None:
     if not callable(has_permission):
         raise ConversationAccessDeniedError("Cannot verify channel read access")
     try:
-        allowed = bool(
-            has_permission(user_id, server_id, "messages.read", channel_id)
-        )
+        allowed = bool(has_permission(user_id, server_id, "messages.read", channel_id))
     except Exception:
         allowed = False  # unproven -> fail closed
     if not allowed:
-        raise ConversationAccessDeniedError(
-            "Cannot read messages in this channel"
-        )
+        raise ConversationAccessDeniedError("Cannot read messages in this channel")
 
 
 # L6: the rebuild previously did DELETE + RPUSH as two separate commands,

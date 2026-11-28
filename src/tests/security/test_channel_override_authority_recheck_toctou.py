@@ -30,7 +30,10 @@ def _setup(fresh_server, user_pool):
     servers.add_member(server.id, actor.id)
     servers.add_member(server.id, target.id)
     channel = servers.create_channel(
-        owner.id, server.id, "override-delete-toctou", channel_type=servers.ChannelType.TEXT
+        owner.id,
+        server.id,
+        "override-delete-toctou",
+        channel_type=servers.ChannelType.TEXT,
     )
     editor_role = servers.create_role(
         owner.id, server.id, "Override editor", permissions=dict(_EDITOR)
@@ -132,7 +135,9 @@ def test_delete_override_denied_when_target_outRanks_actor_in_gap(
     assert len(_overrides_for(test_db, channel.id)) == 1
 
 
-def test_delete_override_allowed_when_authority_unchanged(fresh_server, user_pool, test_db):
+def test_delete_override_allowed_when_authority_unchanged(
+    fresh_server, user_pool, test_db
+):
     server, owner, servers, actor, target, channel, _editor_role = _setup(
         fresh_server, user_pool
     )

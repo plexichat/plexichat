@@ -19,7 +19,10 @@ import src.api.websocket.handlers.artifacts as ha
 from src.api.websocket.artifacts import get_artifact_subscription_registry
 from src.core.artifacts.models import ArtifactType
 from src.core.artifacts.repository import get_artifact_gate_scope
-from src.core.database.cache.request_local import clear_request_cache, request_cache_scope
+from src.core.database.cache.request_local import (
+    clear_request_cache,
+    request_cache_scope,
+)
 
 pytestmark = [pytest.mark.unit]
 
@@ -124,9 +127,7 @@ def test_reauthorize_prunes_foreign_owner_with_narrow_read(monkeypatch):
     """A subscription whose owner differs is still pruned fail-closed."""
     registry = get_artifact_subscription_registry()
     own, foreign = 9110, 9111
-    db = _RecordingDB(
-        {own: _row(author_id=_USER), foreign: _row(author_id=_USER + 1)}
-    )
+    db = _RecordingDB({own: _row(author_id=_USER), foreign: _row(author_id=_USER + 1)})
     monkeypatch.setattr(ha.api, "get_db", lambda: db)
     monkeypatch.setattr(ha, "get_artifact", lambda *a, **k: None)
     monkeypatch.setattr(ha, "artifact_type_capability", lambda _t: "whiteboard")

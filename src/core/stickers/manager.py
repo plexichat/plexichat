@@ -531,9 +531,7 @@ class StickerManager(StickerUsageDiscoveryMixin):
         )
         return [self._row_to_pack(row) for row in rows]
 
-    def get_server_pack(
-        self, user_id: int, server_id: int
-    ) -> Optional[StickerPack]:
+    def get_server_pack(self, user_id: int, server_id: int) -> Optional[StickerPack]:
         """Return the server's sticker pack using one bounded query.
 
         ``get_server_packs`` materialises every pack for the server so the
@@ -855,9 +853,7 @@ class StickerManager(StickerUsageDiscoveryMixin):
         if supports_txn:
             self._db.begin_transaction()
         try:
-            self._db.execute(
-                "DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,)
-            )
+            self._db.execute("DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,))
             self._db.execute(
                 "UPDATE sticker_packs SET updated_at = ? WHERE id = ?",
                 (self._get_timestamp(), pack.id),

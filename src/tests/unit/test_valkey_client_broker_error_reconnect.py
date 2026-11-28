@@ -170,7 +170,9 @@ def test_eval_lua_connection_error_marks_client_broken(monkeypatch):
 
     client._client = _DeadHandle()
     fake_module = SimpleNamespace(Script=lambda script: object())
-    monkeypatch.setattr(base_module.importlib, "import_module", lambda name: fake_module)
+    monkeypatch.setattr(
+        base_module.importlib, "import_module", lambda name: fake_module
+    )
 
     with pytest.raises(ValkeyOperationError):
         client.eval_lua("return 1")

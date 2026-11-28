@@ -136,6 +136,4 @@ def test_successful_verification_emits_no_failed_audit_row(
     before = {r["id"] for r in _failed_rows(db)}
     assert auth_manager.verify_email(token) is True
     new_rows = [r for r in _failed_rows(db) if r["id"] not in before]
-    assert new_rows == [], (
-        "a successful verification must not be recorded as a refusal"
-    )
+    assert new_rows == [], "a successful verification must not be recorded as a refusal"

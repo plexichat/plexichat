@@ -25,6 +25,7 @@ from src.api.schemas.common import ErrorResponse, SnowflakeID
 
 router = APIRouter(prefix="/voice", tags=["Voice"])
 
+
 def _cross_site_state_change_blocked(request) -> bool:
     """Reject a cross-site GET to the voice-info state change.
 

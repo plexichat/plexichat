@@ -50,9 +50,9 @@ def test_toast_pill_clips_and_message_stays_flex_child():
     assert re.search(r"(?m)^\s*flex:\s*1\s*;", message), (
         ".toast-message must remain the flex:1 message child of .toast"
     )
-    assert re.search(r"(?m)^\s*pointer-events:\s*auto\s*;", _rule_body(css, ".toast-dismiss")), (
-        "the dismiss button must remain the interactive sibling of the message"
-    )
+    assert re.search(
+        r"(?m)^\s*pointer-events:\s*auto\s*;", _rule_body(css, ".toast-dismiss")
+    ), "the dismiss button must remain the interactive sibling of the message"
 
 
 def test_token_creation_toast_carries_unbreakable_token():

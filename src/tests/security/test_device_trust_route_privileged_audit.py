@@ -91,8 +91,8 @@ def test_device_trust_mutation_is_audited_with_actor_and_device(
     assert auth.mutations == [(handler.split("_")[0], "100", FP)]
     assert len(seen) == 1, "successful device mutation must reach the audit sink"
     args, kwargs = seen[0]
-    assert args[0] is None                 # request passed through
-    assert args[1] == 100                  # server-authenticated actor (int)
+    assert args[0] is None  # request passed through
+    assert args[1] == 100  # server-authenticated actor (int)
     assert args[2] == action
     assert args[3] == "device"
     assert kwargs["details"] == {"fingerprint": FP}

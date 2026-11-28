@@ -30,10 +30,7 @@ from src.core.servers.manager.onboarding_ops import OnboardingManager
 
 pytestmark = pytest.mark.servers
 
-_SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/servers/manager/onboarding_ops.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "core/servers/manager/onboarding_ops.py"
 _CAP = 1
 _WRITE_LOCK = threading.Lock()
 
@@ -109,9 +106,7 @@ def _manager(db, ids):
 
 
 def _create(mgr, title):
-    return mgr.create_onboarding_step(
-        7, 99, SimpleNamespace(value="read_rules"), title
-    )
+    return mgr.create_onboarding_step(7, 99, SimpleNamespace(value="read_rules"), title)
 
 
 @pytest.mark.servers
@@ -136,8 +131,7 @@ def test_two_concurrent_creates_cannot_exceed_cap():
 
     assert not any(t.is_alive() for t in threads), "concurrent creates deadlocked"
     assert len(db.rows) == _CAP, (
-        "quota bypass: concurrent creates inserted "
-        f"{len(db.rows)} rows with cap {_CAP}"
+        f"quota bypass: concurrent creates inserted {len(db.rows)} rows with cap {_CAP}"
     )
     assert len(created) == 1 and len(denied) == 1
     assert "Maximum 1 onboarding steps allowed" in str(denied[0])
@@ -161,8 +155,7 @@ def test_create_onboarding_step_keeps_atomic_guarded_insert():
     atomic = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name)
-            and t.id == "_ATOMIC_ONBOARDING_STEP_INSERT_SQL"
+            isinstance(t, ast.Name) and t.id == "_ATOMIC_ONBOARDING_STEP_INSERT_SQL"
             for t in node.targets
         ):
             atomic = node.value

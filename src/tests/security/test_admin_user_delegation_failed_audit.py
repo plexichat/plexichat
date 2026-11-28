@@ -99,8 +99,12 @@ def _sink():
 
 def _refusal(coro, sink, extra=()):
     with ExitStack() as stack:
-        stack.enter_context(patch.object(route_mod, "check_host_restriction", lambda r: None))
-        stack.enter_context(patch.object(route_mod, "require_admin_permission", return_value=7))
+        stack.enter_context(
+            patch.object(route_mod, "check_host_restriction", lambda r: None)
+        )
+        stack.enter_context(
+            patch.object(route_mod, "require_admin_permission", return_value=7)
+        )
         stack.enter_context(
             patch.object(
                 route_mod, "_load_role_for_delegation", lambda *a, **k: dict(ROLE_CTX)

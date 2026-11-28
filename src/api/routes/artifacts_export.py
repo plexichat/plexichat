@@ -56,9 +56,10 @@ def _artifact_field_for_request(prefix: str, values: tuple, loader) -> Any:
             parts.append("")
         else:
             parts.append(json.dumps(value, sort_keys=True, default=str))
-    key = prefix + hashlib.sha256(
-        "\x00".join(parts).encode("utf-8", "replace")
-    ).hexdigest()
+    key = (
+        prefix
+        + hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
+    )
     return coalesced_cache_get(key, loader=loader)
 
 

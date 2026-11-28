@@ -236,8 +236,7 @@ class TypingMixin(PresenceManagerBase):
                             )
                         now = self._get_timestamp()
                         expiry_by_user = {
-                            int(row["user_id"]): int(row["expires_at"])
-                            for row in rows
+                            int(row["user_id"]): int(row["expires_at"]) for row in rows
                         }
                         live_ids = set(
                             self._prune_expired_typing_members(
@@ -245,9 +244,7 @@ class TypingMixin(PresenceManagerBase):
                             )
                         )
                         live_rows = [
-                            row
-                            for row in rows
-                            if int(row["user_id"]) in live_ids
+                            row for row in rows if int(row["user_id"]) in live_ids
                         ]
                         if live_rows:
                             return [

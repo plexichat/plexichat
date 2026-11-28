@@ -34,10 +34,22 @@ class _SharedDB:
         if row is None:
             return None
         keys = (
-            "id", "user_id", "filename", "content_type", "total_size",
-            "chunk_size", "total_chunks", "uploaded_chunks", "uploaded_bytes",
-            "status", "created_at", "updated_at", "expires_at", "temp_path",
-            "checksum", "received_chunks",
+            "id",
+            "user_id",
+            "filename",
+            "content_type",
+            "total_size",
+            "chunk_size",
+            "total_chunks",
+            "uploaded_chunks",
+            "uploaded_bytes",
+            "status",
+            "created_at",
+            "updated_at",
+            "expires_at",
+            "temp_path",
+            "checksum",
+            "received_chunks",
         )
         return dict(zip(keys, row))
 
@@ -46,8 +58,22 @@ class _SharedDB:
             p = tuple(params)
             self.last_params = p
             self.rows[p[0]] = (
-                p[0], p[1], p[2], p[3], p[4], p[5], p[6], 0, 0, "pending",
-                p[7], p[8], p[9], p[10], None, None,
+                p[0],
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                p[5],
+                p[6],
+                0,
+                0,
+                "pending",
+                p[7],
+                p[8],
+                p[9],
+                p[10],
+                None,
+                None,
             )
         return _InsertResult()
 

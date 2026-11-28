@@ -109,8 +109,7 @@ def _seed(db, user_id, devices=1):
 
 def _notifications(user_ids):
     return [
-        SimpleNamespace(id=1000 + uid, user_id=uid, author_id=1)
-        for uid in user_ids
+        SimpleNamespace(id=1000 + uid, user_id=uid, author_id=1) for uid in user_ids
     ]
 
 
@@ -154,7 +153,8 @@ def test_fanout_hydrates_all_recipient_tokens_with_one_query():
     assert set(by_user) == set(range(1, 9))
     for uid, tokens in by_user.items():
         assert [t["token"] for t in tokens] == [
-            "u%d-d0" % uid, "u%d-d1" % uid,
+            "u%d-d0" % uid,
+            "u%d-d1" % uid,
         ]
 
 
@@ -203,9 +203,12 @@ def test_send_push_honours_preloaded_tokens_and_scalar_default():
             return "idx:" + token
 
     mgr = _Delivery()
-    assert mgr.send_push(
-        7, "t", "b", tokens=[{"token": "preloaded", "platform": "android"}]
-    ) == 1
+    assert (
+        mgr.send_push(
+            7, "t", "b", tokens=[{"token": "preloaded", "platform": "android"}]
+        )
+        == 1
+    )
     assert mgr.lookups == []
     assert mgr.sent == ["preloaded"]
 

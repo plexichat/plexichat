@@ -84,8 +84,11 @@ def test_rotation_at_cap_replaces_without_consuming_a_slot(
     assert rotated is not None
     assert rotated.id != original.id
     assert auth_manager.get_api_access_token(original.id).revoked is True
-    assert sum(
-        1
-        for t in auth_manager.list_api_access_tokens(limit=500)
-        if t.created_by == owner and not t.revoked
-    ) == cap
+    assert (
+        sum(
+            1
+            for t in auth_manager.list_api_access_tokens(limit=500)
+            if t.created_by == owner and not t.revoked
+        )
+        == cap
+    )

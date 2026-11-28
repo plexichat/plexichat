@@ -193,8 +193,7 @@ def test_demoted_moderator_cannot_unarchive_on_stale_grant(monkeypatch):
     assert "srv_roles" in guards[0]
     assert "threads.manage" in guards[0]
     assert not any(
-        sql.startswith("UPDATE thread_threads SET state")
-        for sql, _ in db.executed
+        sql.startswith("UPDATE thread_threads SET state") for sql, _ in db.executed
     )
 
 

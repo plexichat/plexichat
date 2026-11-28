@@ -107,9 +107,7 @@ def test_bulk_revoke_publishes_chunked_bounded_events(monkeypatch):
     assert all(e["d"]["detail"]["revoke"] is True for e in bus.envelopes)
     sizes = [len(e["d"]["detail"]["session_ids"]) for e in bus.envelopes]
     assert sizes and max(sizes) <= lifecycle_mod._MAX_BULK_REVOKE_REVOCATION_SESSIONS
-    covered = [
-        sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]
-    ]
+    covered = [sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]]
     assert sorted(covered) == ids
 
 
@@ -132,9 +130,7 @@ async def test_bulk_revoke_closes_sibling_worker_socket(session_manager, monkeyp
         data = dict(envelope["d"])
         data["detail"] = dict(data["detail"])
         # Mirror emit_security_alert's snowflake stringification on the wire.
-        data["detail"]["session_ids"] = [
-            str(s) for s in data["detail"]["session_ids"]
-        ]
+        data["detail"]["session_ids"] = [str(s) for s in data["detail"]["session_ids"]]
         await dispatcher.dispatch_remote_event(envelope["t"], data, envelope["u"])
 
     for ws in (first_ws, last_ws):

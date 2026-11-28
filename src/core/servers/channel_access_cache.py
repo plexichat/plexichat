@@ -113,7 +113,9 @@ class _ValkeySharedEpochStore:
         # combined decision version, so a worker could treat stale permissions
         # as fresh. Clamp at the source instead -- never hand out an epoch
         # below one this worker has already observed.
-        self._high_water: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = OrderedDict()
+        self._high_water: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
 
     def _client(self) -> Any:
@@ -248,7 +250,9 @@ class ChannelAccessCache:
         )
         # Monotone combined-version high-water per scope. Guards against a
         # shared counter dropping (backend outage) reviving a stale key.
-        self._shared_seen: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = OrderedDict()
+        self._shared_seen: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = (
+            OrderedDict()
+        )
         self._entries: "OrderedDict[_Key, bool]" = OrderedDict()
         self._expires: Dict[_Key, float] = {}
         # Min-heap of (expiry, sequence, key) ordering decisions by deadline.

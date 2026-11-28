@@ -75,9 +75,7 @@ def test_username_change_with_wrong_current_password_is_rejected():
     with patch("src.api.routes.users.profile.api.get_auth", return_value=auth):
         with pytest.raises(HTTPException) as exc:
             UsersRouter().update_current_user(
-                body=UserUpdateRequest(
-                    username="renamed", current_password="wrong"
-                ),
+                body=UserUpdateRequest(username="renamed", current_password="wrong"),
                 current_user=tok,
             )
     assert exc.value.status_code == 403

@@ -50,7 +50,9 @@ def _track_invalidation():
         calls.append(user_id)
         return real_invalidate(user_id)
 
-    return patch.object(features, "_invalidate_user_features_cache", side_effect=spy), calls
+    return patch.object(
+        features, "_invalidate_user_features_cache", side_effect=spy
+    ), calls
 
 
 def test_unchanged_feature_save_skips_row_write(db, test_user, isolated_features_cache):
@@ -100,7 +102,9 @@ def test_all_none_re_save_of_existing_row_is_noop(
 ):
     """An admin touch with no changed fields must not rewrite or evict."""
     features.setup(db)
-    first = features.set_user_features(test_user.id, admin_id=1, rate_limit_tier="alpha")
+    first = features.set_user_features(
+        test_user.id, admin_id=1, rate_limit_tier="alpha"
+    )
 
     patcher, statements = _count_feature_sql(db)
     inv_patcher, invalidations = _track_invalidation()
@@ -118,7 +122,9 @@ def test_changed_feature_save_writes_once_and_invalidates(
 ):
     """Non-vacuity: a real change still writes once and evicts exactly once."""
     features.setup(db)
-    first = features.set_user_features(test_user.id, admin_id=1, rate_limit_tier="alpha")
+    first = features.set_user_features(
+        test_user.id, admin_id=1, rate_limit_tier="alpha"
+    )
 
     patcher, statements = _count_feature_sql(db)
     inv_patcher, invalidations = _track_invalidation()

@@ -112,9 +112,7 @@ def test_oauth_token_state_read_is_classified():
     )
 
 
-def test_sibling_revoke_denies_warm_oauth_verdict(
-    db, app_manager, test_user
-):
+def test_sibling_revoke_denies_warm_oauth_verdict(db, app_manager, test_user):
     """A revoked access token is denied despite a warm ``revoked = 0`` row."""
     app, secret = _app_with_secret(app_manager, test_user.id, "cache-revoke")
     flow = _flow(db)
@@ -132,9 +130,7 @@ def test_sibling_revoke_denies_warm_oauth_verdict(
         flow.verify_access_token(token.access_token)
 
 
-def test_oauth_token_read_does_not_populate_query_cache(
-    db, app_manager, test_user
-):
+def test_oauth_token_read_does_not_populate_query_cache(db, app_manager, test_user):
     app, secret = _app_with_secret(app_manager, test_user.id, "cache-nofill")
     flow = _flow(db)
     token = _mint_token(flow, app, secret, test_user.id)

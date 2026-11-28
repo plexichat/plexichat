@@ -72,7 +72,9 @@ def test_role_wide_mutation_evicts_member_role_snapshots(recorded):
     assert cleared
 
     # The gap: cached Member role-id snapshots and roster payloads must go too.
-    assert "member_data:*" in patterns, "stale Member.roles survived a role-wide mutation"
+    assert "member_data:*" in patterns, (
+        "stale Member.roles survived a role-wide mutation"
+    )
     assert "server_members_api:*" in patterns, "stale HTTP roster survived"
     assert "srv_roster:*:%d:*" % SERVER_ID in patterns, "stale core roster survived"
 

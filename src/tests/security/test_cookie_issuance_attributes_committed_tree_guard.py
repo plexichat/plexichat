@@ -46,9 +46,7 @@ SESSIONS_MODULE = "src/api/routes/auth/sessions.py"
 
 # Max-Age/Expires, HttpOnly, Secure, SameSite and Path must all be explicit on
 # issuance; relying on Starlette defaults is unsafe for a credential cookie.
-REQUIRED_ISSUE_KWARGS = frozenset(
-    {"max_age", "httponly", "secure", "samesite", "path"}
-)
+REQUIRED_ISSUE_KWARGS = frozenset({"max_age", "httponly", "secure", "samesite", "path"})
 _EXCLUDED_COMPONENTS = frozenset({"tests", "selftest"})
 
 
@@ -184,9 +182,13 @@ def test_session_cookie_issuance_carries_all_attributes(commit_sha: str) -> None
     tree = ast.parse(source, filename=COOKIES_MODULE)
     helper = _function(tree, "set_session_cookie")
     calls = _set_cookie_calls(helper)
-    assert len(calls) == 1, f"expected one set_cookie in set_session_cookie, saw {len(calls)}"
+    assert len(calls) == 1, (
+        f"expected one set_cookie in set_session_cookie, saw {len(calls)}"
+    )
     call = calls[0]
-    assert not _has_star_kwargs(call), "set_session_cookie must not hide attributes in **kwargs"
+    assert not _has_star_kwargs(call), (
+        "set_session_cookie must not hide attributes in **kwargs"
+    )
     kwargs = _kwargs(call)
     _assert_secure_issue_kwargs(kwargs)
     assert _is_value(kwargs["key"], "plexichat_token") or (
@@ -225,7 +227,9 @@ def test_oauth_state_cookie_issuance_carries_all_attributes(commit_sha: str) -> 
     assert keys >= REQUIRED_ISSUE_KWARGS, (
         f"OAuth state cookie issuance missing {sorted(REQUIRED_ISSUE_KWARGS - keys)}"
     )
-    assert _literal_string(values["path"]), "OAuth state cookie needs an explicit scoped Path"
+    assert _literal_string(values["path"]), (
+        "OAuth state cookie needs an explicit scoped Path"
+    )
     # The login-init call must actually use those params, not a bare cookie.
     init_fn = _function(tree, "oauth_login_init")
     if init_fn is not None:
@@ -255,7 +259,9 @@ def test_rolling_cookie_header_carries_all_attributes(commit_sha: str) -> None:
         )
         and isinstance(node.value, ast.List)
     ]
-    assert len(parts_lists) == 1, "expected one parts list in the rolling cookie wrapper"
+    assert len(parts_lists) == 1, (
+        "expected one parts list in the rolling cookie wrapper"
+    )
     parts = [
         text
         for element in parts_lists[0].elts
@@ -267,11 +273,15 @@ def test_rolling_cookie_header_carries_all_attributes(commit_sha: str) -> None:
     assert "SameSite=Lax" in parts, "rolling cookie must stay SameSite=Lax"
     assert not any("Domain" in p for p in parts), "rolling cookie must stay host-only"
     source_lines = ast.get_source_segment(source, wrapper) or ""
-    assert "if session_cookie_secure():" in source_lines, "Secure must be conditional on the production default"
+    assert "if session_cookie_secure():" in source_lines, (
+        "Secure must be conditional on the production default"
+    )
     assert "Secure" in source_lines, "rolling cookie must emit Secure when enabled"
     # The pre-rotation guard is what stops this re-issued cookie from
     # overwriting a rotated or cleared credential in the browser jar.
-    assert "already_issued" in source_lines, "rolling cookie must not shadow a route-issued cookie"
+    assert "already_issued" in source_lines, (
+        "rolling cookie must not shadow a route-issued cookie"
+    )
 
 
 def test_logout_and_full_revoke_clear_the_session_cookie(commit_sha: str) -> None:
@@ -290,7 +300,9 @@ def test_logout_and_full_revoke_clear_the_session_cookie(commit_sha: str) -> Non
         assert clears, f"{name}() must clear the session cookie"
 
 
-def test_no_production_cookie_issuer_sets_domain(commit_sha: str, production_files) -> None:
+def test_no_production_cookie_issuer_sets_domain(
+    commit_sha: str, production_files
+) -> None:
     """Host-only scoping is a hard invariant across all production issuers."""
     read = _make_blob_reader(commit_sha)
     offenders: list[str] = []
@@ -311,7 +323,9 @@ def test_no_production_cookie_issuer_sets_domain(commit_sha: str, production_fil
 
 def test_shipped_templates_never_store_tokens_in_localstorage(commit_sha: str) -> None:
     """The admin bearer token stays in sessionStorage, not localStorage."""
-    proc = _git("ls-tree", "-r", "--name-only", commit_sha, "--", "src/api/templates", "static")
+    proc = _git(
+        "ls-tree", "-r", "--name-only", commit_sha, "--", "src/api/templates", "static"
+    )
     assert proc.returncode == 0, f"cannot list templates: {proc.stderr.strip()}"
     read = _make_blob_reader(commit_sha)
     offenders: list[str] = []
@@ -326,7 +340,9 @@ def test_shipped_templates_never_store_tokens_in_localstorage(commit_sha: str) -
             if "sessionStorage" in line and "token" in line.lower():
                 saw_session_storage_token = True
     assert offenders == [], f"token persisted in localStorage: {offenders}"
-    assert saw_session_storage_token, "non-vacuity: admin templates must use sessionStorage for the token"
+    assert saw_session_storage_token, (
+        "non-vacuity: admin templates must use sessionStorage for the token"
+    )
 
 
 # ---------------------------------------------------------------------------

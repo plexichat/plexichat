@@ -32,9 +32,7 @@ def _count_member_reads(monkeypatch, servers):
     return calls
 
 
-def test_channel_scoped_permissions_read_member_once(
-    monkeypatch, server_with_channels
-):
+def test_channel_scoped_permissions_read_member_once(monkeypatch, server_with_channels):
     (
         server,
         owner,

@@ -20,7 +20,10 @@ import pytest
 
 import src.api.websocket.handlers.artifacts as ha
 from src.api.websocket.artifacts import get_artifact_subscription_registry
-from src.core.database.cache.request_local import clear_request_cache, request_cache_scope
+from src.core.database.cache.request_local import (
+    clear_request_cache,
+    request_cache_scope,
+)
 
 pytestmark = [pytest.mark.unit]
 

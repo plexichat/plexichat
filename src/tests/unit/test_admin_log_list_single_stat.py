@@ -1,4 +1,5 @@
 """Bounded work: list_logs() must stat each listed log file exactly once."""
+
 import os
 
 from src.core.admin import logs as admin_logs

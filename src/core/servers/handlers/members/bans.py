@@ -105,9 +105,7 @@ class MemberBanMixin:
             # with a 403. The success path writes a MEMBER_BAN row, so the
             # refusal must leave the same forced-DB trail with one fixed
             # reason instead of an invisible 403.
-            self._audit_member_ban_denial(
-                user_id, member_user_id, "member_ban_denied"
-            )
+            self._audit_member_ban_denial(user_id, member_user_id, "member_ban_denied")
             raise
 
         existing = self.db.fetch_one(
@@ -217,7 +215,9 @@ class MemberBanMixin:
                         (server_id,),
                     )
                     conv_ids = [
-                        ch["conversation_id"] for ch in channels if ch["conversation_id"]
+                        ch["conversation_id"]
+                        for ch in channels
+                        if ch["conversation_id"]
                     ]
                     if conv_ids and hasattr(
                         self.manager._messaging, "remove_participant_from_conversations"
@@ -342,14 +342,20 @@ class MemberBanMixin:
         # internal callers working as before.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
-                maximum=MAX_SERVER_BANS_PAGE, default=MAX_SERVER_BANS_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_SERVER_BANS_PAGE,
+                default=MAX_SERVER_BANS_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0,
-            maximum=MAX_SERVER_BANS_OFFSET, default=0,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_SERVER_BANS_OFFSET,
+            default=0,
         )
 
         query = "SELECT * FROM srv_bans WHERE server_id = ?"

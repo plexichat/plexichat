@@ -179,7 +179,10 @@ class SumManagerOperations(SumManagerProtocol):
                 raise SumStorageError("Workbook file could not be updated") from exc
 
             self._check_range_permissions(
-                int(workbook_id), int(sheet_id), normalized, user_id,
+                int(workbook_id),
+                int(sheet_id),
+                normalized,
+                user_id,
                 workbook=workbook,
             )
 

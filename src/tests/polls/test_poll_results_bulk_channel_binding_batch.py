@@ -123,21 +123,37 @@ def _wire(monkeypatch, servers):
 
 
 def _fixture(viewable, channels=None):
-    channels = channels if channels is not None else [
-        {"id": CHANNEL_A, "server_id": SERVER, "conversation_id": CONV_A, "deleted": 0},
-        {"id": CHANNEL_B, "server_id": SERVER, "conversation_id": CONV_B, "deleted": 0},
-    ]
+    channels = (
+        channels
+        if channels is not None
+        else [
+            {
+                "id": CHANNEL_A,
+                "server_id": SERVER,
+                "conversation_id": CONV_A,
+                "deleted": 0,
+            },
+            {
+                "id": CHANNEL_B,
+                "server_id": SERVER,
+                "conversation_id": CONV_B,
+                "deleted": 0,
+            },
+        ]
+    )
     poll_rows = [
         {"id": POLL_A, "message_id": MSG_A},
         {"id": POLL_B, "message_id": MSG_B},
         {"id": POLL_DM, "message_id": MSG_DM},
     ]
     db = _DB(poll_rows, channels)
-    messaging = _Messaging([
-        types.SimpleNamespace(id=MSG_A, conversation_id=CONV_A),
-        types.SimpleNamespace(id=MSG_B, conversation_id=CONV_B),
-        types.SimpleNamespace(id=MSG_DM, conversation_id=CONV_DM),
-    ])
+    messaging = _Messaging(
+        [
+            types.SimpleNamespace(id=MSG_A, conversation_id=CONV_A),
+            types.SimpleNamespace(id=MSG_B, conversation_id=CONV_B),
+            types.SimpleNamespace(id=MSG_DM, conversation_id=CONV_DM),
+        ]
+    )
     servers = _Servers(db, viewable=viewable)
     return db, messaging, servers
 

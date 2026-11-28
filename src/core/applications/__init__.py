@@ -749,7 +749,9 @@ def get_user_authorized_apps(
     callers; the HTTP route always supplies a capped limit/offset.
     """
     return _get_manager().get_user_authorized_apps(
-        user_id, limit=limit, offset=offset,
+        user_id,
+        limit=limit,
+        offset=offset,
     )
 
 

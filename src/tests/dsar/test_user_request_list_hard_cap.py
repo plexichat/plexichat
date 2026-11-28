@@ -95,12 +95,11 @@ def test_route_declares_bounded_pagination_and_forwards_it():
     assert "limit" in sig.parameters and "offset" in sig.parameters
     assert sig.parameters["limit"].default.default == 100
     assert _bounds(sig.parameters["limit"].default) == {
-        "ge": 1, "le": MAX_USER_PAGE_SIZE
+        "ge": 1,
+        "le": MAX_USER_PAGE_SIZE,
     }
     assert sig.parameters["offset"].default.default == 0
-    assert _bounds(sig.parameters["offset"].default) == {
-        "ge": 0, "le": MAX_USER_OFFSET
-    }
+    assert _bounds(sig.parameters["offset"].default) == {"ge": 0, "le": MAX_USER_OFFSET}
 
     fake = Mock(return_value=[])
     with patch.object(routes, "get_user_requests", fake):

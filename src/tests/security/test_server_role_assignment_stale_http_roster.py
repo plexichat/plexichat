@@ -27,8 +27,7 @@ from src.core.servers.handlers.roles.assignments import RoleAssignmentMixin
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 _SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/servers/handlers/roles/assignments.py"
+    Path(__file__).resolve().parents[2] / "core/servers/handlers/roles/assignments.py"
 )
 
 
@@ -37,8 +36,7 @@ def _func(tree, name):
         (
             n
             for n in ast.walk(tree)
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and n.name == name
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
         ),
         None,
     )

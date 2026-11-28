@@ -82,6 +82,7 @@ def _inject_on(db: Any, marker: str) -> Dict[str, Any]:
 # revoke_device
 # ---------------------------------------------------------------------------
 
+
 def test_revoke_session_failure_rolls_back_device_delete(db, auth_manager, monkeypatch):
     fp = f"atomic_revoke_{uuid.uuid4().hex[:8]}"
     user = _register_with_device(auth_manager, "atom_revoke", fp)
@@ -99,8 +100,18 @@ def test_revoke_session_failure_rolls_back_device_delete(db, auth_manager, monke
     # Everything rolled back: the device is still present and the session the
     # attacker holds is still live. The old autocommit code left the device
     # deleted while the session write never committed.
-    assert db.fetch_one("SELECT id FROM auth_devices WHERE id = ?", (device_id,)) is not None
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))["revoked"]) == 0
+    assert (
+        db.fetch_one("SELECT id FROM auth_devices WHERE id = ?", (device_id,))
+        is not None
+    )
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))[
+                "revoked"
+            ]
+        )
+        == 0
+    )
 
 
 def test_revoke_success_commits_delete_and_sessions(db, auth_manager):
@@ -109,13 +120,23 @@ def test_revoke_success_commits_delete_and_sessions(db, auth_manager):
     device_id, sid = _device_and_session(db, user.id, fp)
 
     assert auth_manager.revoke_device(user.id, device_id) is True
-    assert db.fetch_one("SELECT id FROM auth_devices WHERE id = ?", (device_id,)) is None
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))["revoked"]) == 1
+    assert (
+        db.fetch_one("SELECT id FROM auth_devices WHERE id = ?", (device_id,)) is None
+    )
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))[
+                "revoked"
+            ]
+        )
+        == 1
+    )
 
 
 # ---------------------------------------------------------------------------
 # untrust_device
 # ---------------------------------------------------------------------------
+
 
 def test_untrust_session_failure_rolls_back_trust(db, auth_manager, monkeypatch):
     fp = f"atomic_untrust_{uuid.uuid4().hex[:8]}"
@@ -136,7 +157,14 @@ def test_untrust_session_failure_rolls_back_trust(db, auth_manager, monkeypatch)
     # Trust is still in place and the 2FA-skip session is still live. The old
     # autocommit code cleared the flag while the session write never committed.
     assert auth_manager.is_trusted_device(user.id, fp) is True
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))["revoked"]) == 0
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))[
+                "revoked"
+            ]
+        )
+        == 0
+    )
 
 
 def test_untrust_success_commits_trust_and_sessions(db, auth_manager):
@@ -147,4 +175,11 @@ def test_untrust_success_commits_trust_and_sessions(db, auth_manager):
 
     assert auth_manager.untrust_device(user.id, fp) is True
     assert auth_manager.is_trusted_device(user.id, fp) is False
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))["revoked"]) == 1
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))[
+                "revoked"
+            ]
+        )
+        == 1
+    )

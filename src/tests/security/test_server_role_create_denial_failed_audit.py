@@ -57,21 +57,45 @@ class _Stub(RoleCrudMixin):
 def _sink():
     seen = []
 
-    def _log(db, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
-        seen.append((db, admin_id, action, status, target_type, target_id,
-                     details, ip_address, user_agent))
+    def _log(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
+        seen.append(
+            (
+                db,
+                admin_id,
+                action,
+                status,
+                target_type,
+                target_id,
+                details,
+                ip_address,
+                user_agent,
+            )
+        )
+
     return seen, _log
 
 
 def _assert_failed_row(seen):
     assert len(seen) == 1, (
-        "a refused role creation must emit exactly one failed audit row, "
-        f"got {seen!r}"
+        f"a refused role creation must emit exactly one failed audit row, got {seen!r}"
     )
     db, admin_id, action, status, target_type, target_id, details, ip, ua = seen[0]
     assert (admin_id, action, status, target_type, target_id) == (
-        ACTOR_ID, ACTION, "failed", "server_role", SERVER_ID,
+        ACTOR_ID,
+        ACTION,
+        "failed",
+        "server_role",
+        SERVER_ID,
     )
     assert details == {"reason": REASON}
     assert ip is None and ua is None
@@ -86,7 +110,9 @@ def test_unheld_permission_grant_emits_failed_audit():
     with patch("src.core.admin.permissions.log_admin_action", sink):
         with pytest.raises(PermissionDeniedError):
             stub.create_role(
-                ACTOR_ID, SERVER_ID, ROLE_NAME,
+                ACTOR_ID,
+                SERVER_ID,
+                ROLE_NAME,
                 permissions={SECRET_PERMISSION: True},
             )
     _assert_failed_row(seen)

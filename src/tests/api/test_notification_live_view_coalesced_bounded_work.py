@@ -51,7 +51,9 @@ class _CountingServers:
 
 def _rows(n, *, channel=_CHANNEL, server=_SERVER):
     return [
-        SimpleNamespace(id=i, server_id=server, channel_id=channel, content_preview=f"p{i}")
+        SimpleNamespace(
+            id=i, server_id=server, channel_id=channel, content_preview=f"p{i}"
+        )
         for i in range(n)
     ]
 

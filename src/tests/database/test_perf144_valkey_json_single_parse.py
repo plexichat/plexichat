@@ -74,10 +74,12 @@ async def test_aget_json_parses_blob_once(monkeypatch):
 
 
 def test_mget_json_parses_each_blob_once(monkeypatch):
-    client = _client({
-        _PREFIX + "a": '{"id": 1}',
-        _PREFIX + "b": '{"id": 2}',
-    })
+    client = _client(
+        {
+            _PREFIX + "a": '{"id": 1}',
+            _PREFIX + "b": '{"id": 2}',
+        }
+    )
     calls = _count_loads(monkeypatch)
     assert client.mget_json(["a", "b", "missing"]) == {
         "a": {"id": 1},

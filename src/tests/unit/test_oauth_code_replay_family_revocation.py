@@ -36,16 +36,12 @@ def _setup(app_manager, test_user):
         (secret_hash, app.id),
     )
     flow = OAuth2Flow(app_manager._db, CONFIG)
-    code = flow.create_authorization_code(
-        app.id, test_user.id, REDIRECT, ["identify"]
-    )
+    code = flow.create_authorization_code(app.id, test_user.id, REDIRECT, ["identify"])
     return app, secret, code, flow
 
 
 def _revoked(db, token_id):
-    row = db.fetch_one(
-        "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (token_id,)
-    )
+    row = db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (token_id,))
     return bool(row["revoked"])
 
 

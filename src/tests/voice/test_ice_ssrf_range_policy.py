@@ -80,8 +80,7 @@ def test_unavailable_policy_fails_closed(monkeypatch):
 def test_range_policy_is_delegated_not_reimplemented():
     source = inspect.getsource(ICECandidateValidator._validate_address)
     code = "\n".join(
-        line for line in source.splitlines()
-        if not line.lstrip().startswith("#")
+        line for line in source.splitlines() if not line.lstrip().startswith("#")
     )
     for predicate in (
         "is_loopback",

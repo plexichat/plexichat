@@ -649,11 +649,7 @@ class OAuthStateManager:
         # affected. Neither proves a single-winner claim -- treating either as
         # a win lets a second callback replay the state (login CSRF / code
         # interception). ``bool`` is an ``int`` subclass but is never a rowcount.
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount < 0
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 0:
             logger.warning(
                 f"OAuth state could not be atomically consumed for state {row['id']}"
             )

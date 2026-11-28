@@ -70,7 +70,10 @@ def _call(call, exc):
 
 _HANDLERS = [
     ("get", lambda: item_detail.get_item(ITEM_ID, USER)),
-    ("update", lambda: item_detail.update_item(ITEM_ID, StashItemUpdateRequest(), USER)),
+    (
+        "update",
+        lambda: item_detail.update_item(ITEM_ID, StashItemUpdateRequest(), USER),
+    ),
     ("pin", lambda: item_detail.pin_item(ITEM_ID, StashPinRequest(pinned=True), USER)),
     ("delete", lambda: item_detail.delete_item(ITEM_ID, USER)),
     ("restore", lambda: item_detail.restore_item(ITEM_ID, USER)),
@@ -89,5 +92,7 @@ def test_foreign_item_and_missing_item_are_one_404(label, call):
 
 def test_other_error_families_still_map_through_shared_helper():
     """The fix must not turn every by-id failure into a blanket 404."""
-    err = _call(lambda: item_detail.get_item(ITEM_ID, USER), StashValidationError("bad"))
+    err = _call(
+        lambda: item_detail.get_item(ITEM_ID, USER), StashValidationError("bad")
+    )
     assert err.status_code == 400

@@ -19,12 +19,12 @@ from src.static_client.config import GitLabConfig, get_static_client_config
 pytestmark = [pytest.mark.unit, pytest.mark.security]
 
 UNSAFE_API_URLS = [
-    "file:///etc/passwd",                                  # non-http scheme
-    "javascript:alert(1)",                                 # non-http scheme
-    "https://user:pass@gitlab.example.com/api/v4",         # embedded credentials
+    "file:///etc/passwd",  # non-http scheme
+    "javascript:alert(1)",  # non-http scheme
+    "https://user:pass@gitlab.example.com/api/v4",  # embedded credentials
     "https://169.254.169.254\\@gitlab.example.com/api/v4",  # backslash authority
-    "https://gitlab.example.com/api/v4\nX: 1",             # control characters
-    "not-a-url",                                           # not absolute
+    "https://gitlab.example.com/api/v4\nX: 1",  # control characters
+    "not-a-url",  # not absolute
 ]
 
 

@@ -131,7 +131,9 @@ def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
         raise _deny()
 
 
-def _audit_access_token_scope_denial(request: Request, action: str, reason: str) -> None:
+def _audit_access_token_scope_denial(
+    request: Request, action: str, reason: str
+) -> None:
     """Record a refused API-token scope mutation in the forced DB audit sink.
 
     A caller without ``admin.security.tokens`` used to receive a uniform
@@ -465,7 +467,8 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
         reason = str(exc).lower()
         status_code = (
             409
-            if "already exists" in reason or "too many active api access tokens" in reason
+            if "already exists" in reason
+            or "too many active api access tokens" in reason
             else 400
         )
         raise HTTPException(
@@ -526,8 +529,7 @@ async def get_access_token_detail(
         access_token=_serialize_access_token(detail["token"]),
         scopes=[_serialize_access_token_scope(scope) for scope in detail["scopes"]],
         recent_events=[
-            _serialize_access_token_event(event)
-            for event in detail["recent_events"]
+            _serialize_access_token_event(event) for event in detail["recent_events"]
         ],
         top_ips=[AccessTokenUsageIPResponse(**item) for item in detail["top_ips"]],
         top_paths=[
@@ -781,7 +783,9 @@ async def remove_access_token_scope(
     except HTTPException as exc:
         if exc.status_code in (401, 403):
             _audit_access_token_scope_denial(
-                request, "security.token.scope.remove", "access_token_scope_remove_denied"
+                request,
+                "security.token.scope.remove",
+                "access_token_scope_remove_denied",
             )
         raise
     from src.core import auth
@@ -1445,9 +1449,7 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
         from src.core import admin
 
         admin.unlock_user(uid)
-        log_admin_mutation(
-            request, admin_id, "user.unlock", "user", uid, None
-        )
+        log_admin_mutation(request, admin_id, "user.unlock", "user", uid, None)
         log_admin_mutation(
             request,
             admin_id,

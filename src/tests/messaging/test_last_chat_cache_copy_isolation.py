@@ -115,9 +115,7 @@ def test_caller_mutation_of_result_does_not_poison_the_l1(service, memo):
     assert "injected" not in again
 
 
-def test_denied_cached_state_deletes_key_without_rewriting_memo(
-    service, memo, deleted
-):
+def test_denied_cached_state_deletes_key_without_rewriting_memo(service, memo, deleted):
     original = dict(memo)
     service._participant_svc = _Participants(allow=False)
 

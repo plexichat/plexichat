@@ -220,7 +220,7 @@ def test_fix_marker_check_is_non_vacuous():
     """A pre-fix blob (no Cf stripping) must be flagged."""
     old_source = (
         "def _is_sensitive_key(key: Any) -> bool:\n"
-        "    name = unicodedata.normalize(\"NFKC\", name)\n"
+        '    name = unicodedata.normalize("NFKC", name)\n'
         "    name = name.translate(_CONFUSABLE_TRANSLATION)\n"
     )
     for marker in _FIX_MARKERS:

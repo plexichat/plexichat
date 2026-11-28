@@ -52,22 +52,46 @@ class _Stub(RoleAssignmentMixin):
 def _sink():
     seen = []
 
-    def _log(db, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
-        seen.append((db, admin_id, action, status, target_type, target_id,
-                     details, ip_address, user_agent))
+    def _log(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
+        seen.append(
+            (
+                db,
+                admin_id,
+                action,
+                status,
+                target_type,
+                target_id,
+                details,
+                ip_address,
+                user_agent,
+            )
+        )
+
     return seen, _log
 
 
 def _assert_failed_row(seen):
     assert len(seen) == 1, (
-        "a refused role removal must emit exactly one failed audit row, "
-        f"got {seen!r}"
+        f"a refused role removal must emit exactly one failed audit row, got {seen!r}"
     )
     db, admin_id, action, status, target_type, target_id, details, ip, ua = seen[0]
     assert db is not None
     assert (admin_id, action, status, target_type, target_id) == (
-        ACTOR_ID, ACTION, "failed", "member", MEMBER_ID,
+        ACTOR_ID,
+        ACTION,
+        "failed",
+        "member",
+        MEMBER_ID,
     )
     assert details == {"reason": REASON}
     assert ip is None and ua is None

@@ -178,8 +178,11 @@ class TestRefreshRouteOwnerState:
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args], cwd=_REPO_ROOT, capture_output=True,
-        encoding="utf-8", errors="replace",
+        ["git", *args],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 
@@ -201,7 +204,10 @@ def commit_sha() -> str:
 def _function(source: str, name: str) -> str | None:
     tree = ast.parse(source)
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        ):
             return ast.unparse(node)
     return None
 

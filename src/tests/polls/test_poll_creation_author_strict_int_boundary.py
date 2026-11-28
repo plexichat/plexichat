@@ -60,9 +60,7 @@ def _service(author_id):
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
     """Keep the test on the authorship decision alone."""
-    monkeypatch.setattr(
-        creation_mod, "require_poll_post_access", lambda *a, **k: None
-    )
+    monkeypatch.setattr(creation_mod, "require_poll_post_access", lambda *a, **k: None)
 
 
 @pytest.mark.parametrize(
@@ -90,15 +88,11 @@ def test_genuine_non_author_int_row_still_denied():
     """Control: a real, different integer author id still denies creation."""
     svc = _service(8)
     with pytest.raises(PermissionDeniedError):
-        svc.create_poll(
-            user_id=7, message_id=99, question="Q?", options=["A", "B"]
-        )
+        svc.create_poll(user_id=7, message_id=99, question="Q?", options=["A", "B"])
 
 
 def test_genuine_author_int_row_still_allowed():
     """Control: a genuine integer author id keeps full creation access."""
     svc = _service(7)
-    poll = svc.create_poll(
-        user_id=7, message_id=99, question="Q?", options=["A", "B"]
-    )
+    poll = svc.create_poll(user_id=7, message_id=99, question="Q?", options=["A", "B"])
     assert poll.id == 1000

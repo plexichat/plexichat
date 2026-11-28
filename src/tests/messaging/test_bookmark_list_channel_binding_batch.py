@@ -41,7 +41,9 @@ def _fake_api(monkeypatch):
 
 
 class _DB:
-    def __init__(self, page_rows, channel_rows=None, bulk_fails=False, reverse_raises=False):
+    def __init__(
+        self, page_rows, channel_rows=None, bulk_fails=False, reverse_raises=False
+    ):
         self.page_rows = page_rows
         self.channel_rows = channel_rows or []
         self.bulk_fails = bulk_fails

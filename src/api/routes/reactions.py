@@ -23,6 +23,7 @@ from src.core.database import cached, invalidate_pattern
 from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.reactions.exceptions import InvalidEmojiError, MessageNotFoundError
 import utils.logger as logger
+
 # Bulk reaction removals are privileged/moderator-style state changes. Record
 # them in the shared audit sink with the token-authenticated actor so the actor
 # and target remain recoverable instead of living only in a transient log.
@@ -330,9 +331,7 @@ async def _dispatch_reaction_event(
         # fails closed (empty list) when the audience cannot be verified.
         from src.core.events.gateway_emit import resolve_channel_event_recipients
 
-        recipient_ids = resolve_channel_event_recipients(
-            channel_id, actor_id=user_id
-        )
+        recipient_ids = resolve_channel_event_recipients(channel_id, actor_id=user_id)
         if not recipient_ids:
             return
 

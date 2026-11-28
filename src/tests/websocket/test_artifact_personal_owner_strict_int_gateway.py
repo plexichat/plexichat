@@ -27,9 +27,7 @@ ART_ID = 42
 @pytest.fixture(autouse=True)
 def _capability_open(monkeypatch):
     """Isolate the ownership decision from the license/capability gate."""
-    monkeypatch.setattr(
-        handler_mod, "capability_allows_artifact", lambda *a, **k: True
-    )
+    monkeypatch.setattr(handler_mod, "capability_allows_artifact", lambda *a, **k: True)
 
 
 def _artifact(author_id):
@@ -57,10 +55,10 @@ def _connection(user_id):
 @pytest.mark.parametrize(
     "row_author_id, caller_id",
     [
-        (float(OWNER), OWNER),   # 999.0 == 999
-        (1.0, 1),                # 1.0 == 1
-        (True, 1),               # bool subclasses int
-        (str(OWNER), OWNER),     # string coercion guard
+        (float(OWNER), OWNER),  # 999.0 == 999
+        (1.0, 1),  # 1.0 == 1
+        (True, 1),  # bool subclasses int
+        (str(OWNER), OWNER),  # string coercion guard
     ],
 )
 @pytest.mark.parametrize("permission", ["artifact.view", "artifact.edit"])
@@ -114,9 +112,7 @@ async def test_gateway_subscribe_denies_coercible_author_row(monkeypatch):
 async def test_gateway_op_denies_coercible_author_row(monkeypatch):
     """A stranger's op against a personal artifact is neither relayed nor acked."""
     monkeypatch.setattr(handler_mod.api, "get_db", lambda: object())
-    monkeypatch.setattr(
-        handler_mod, "get_artifact", lambda db, aid: _artifact(True)
-    )
+    monkeypatch.setattr(handler_mod, "get_artifact", lambda db, aid: _artifact(True))
     monkeypatch.setattr(handler_mod.api, "get_servers", lambda: None)
     monkeypatch.setattr(handler_mod.api, "get_messaging", lambda: None)
     relay = AsyncMock(return_value=0)

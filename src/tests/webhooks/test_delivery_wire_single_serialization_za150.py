@@ -94,8 +94,7 @@ def test_delivery_derives_payload_once_for_gate_and_wire(monkeypatch):
     assert deliverer.deliver(record) == 200
 
     assert len(calls) == 1, (
-        "webhook delivery serialized the payload %d times (expected 1)"
-        % len(calls)
+        "webhook delivery serialized the payload %d times (expected 1)" % len(calls)
     )
     assert client.bodies == [canonical.encode("utf-8")]
 

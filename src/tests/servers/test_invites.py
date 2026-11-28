@@ -142,8 +142,8 @@ class TestGetInvites:
         invites = servers.get_invites(owner.id, server.id)
 
         codes = [i.code for i in invites]
-        assert hashlib.sha256(invite1.code.encode('utf-8')).hexdigest() in codes
-        assert hashlib.sha256(invite2.code.encode('utf-8')).hexdigest() in codes
+        assert hashlib.sha256(invite1.code.encode("utf-8")).hexdigest() in codes
+        assert hashlib.sha256(invite2.code.encode("utf-8")).hexdigest() in codes
         # Non-vacuity: the bearer codes themselves are not stored/listed.
         assert invite1.code not in codes and invite2.code not in codes
 

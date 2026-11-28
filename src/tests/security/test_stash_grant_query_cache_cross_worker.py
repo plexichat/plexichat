@@ -111,7 +111,9 @@ def test_sibling_revocation_is_not_masked_by_warm_query_cache(db):
     assert _committed_revoked_at(db) is not None, "revoke must really be committed"
 
     fresh = db.fetch_one(_GRANT_SQL, (_ITEM_ID, _SUBJECT_ID))
-    assert fresh is None, "stale cached revoked_at IS NULL grant survived a remote revoke"
+    assert fresh is None, (
+        "stale cached revoked_at IS NULL grant survived a remote revoke"
+    )
 
 
 def test_revoked_grant_denies_access_despite_warm_cache(db):

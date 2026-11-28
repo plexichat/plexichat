@@ -808,7 +808,9 @@ class OAuth2Flow:
             )
             consumed = _single_winner_consumed(cursor)
             if consumed is None:
-                raise InvalidGrantError("Refresh token could not be atomically consumed")
+                raise InvalidGrantError(
+                    "Refresh token could not be atomically consumed"
+                )
             if consumed is False:
                 raise InvalidGrantError("Refresh token already used")
 

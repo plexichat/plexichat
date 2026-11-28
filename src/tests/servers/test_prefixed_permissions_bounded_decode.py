@@ -124,7 +124,9 @@ def test_reader_refuses_oversized_shared_snapshot(monkeypatch):
 
 def test_reader_refuses_non_bool_grants(monkeypatch):
     client = _patch_shared(monkeypatch, '{"administrator": 1, "server.manage": "true"}')
-    assert perm_mod._read_prefixed_shared_permissions("srv_permission:perms:1:2:0") is None
+    assert (
+        perm_mod._read_prefixed_shared_permissions("srv_permission:perms:1:2:0") is None
+    )
     assert len(client.keys) == 1
 
 
@@ -144,9 +146,7 @@ def test_reader_falls_back_to_memory_tier_when_shared_absent(monkeypatch):
 
     monkeypatch.setattr(db_mod, "valkey_available", lambda: True)
     monkeypatch.setattr(db_mod, "get_valkey_client", lambda: _NoClient())
-    monkeypatch.setattr(
-        db_mod, "cache_get", lambda key: {"messages.send": True}
-    )
+    monkeypatch.setattr(db_mod, "cache_get", lambda key: {"messages.send": True})
     key = "srv_permission:perms:1:2:0"
     assert perm_mod._read_prefixed_shared_permissions(key) == {"messages.send": True}
     assert calls == [key]

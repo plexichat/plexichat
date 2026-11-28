@@ -64,7 +64,8 @@ def test_malformed_owner_row_cannot_grant_owner_rank_bypass(owner_id, actor_id):
     # can_manage_role() returns True despite the actor's position 1 being far
     # below the offered role's position 50 -> no exception (fail open).
     with pytest.raises(OnboardingError):
-        OnboardingManager._validate_step_options(mgr, 
+        OnboardingManager._validate_step_options(
+            mgr,
             actor_id,
             SERVER_ID,
             OnboardingStepType.SELECT_ROLES,
@@ -75,8 +76,8 @@ def test_malformed_owner_row_cannot_grant_owner_rank_bypass(owner_id, actor_id):
 def test_genuine_owner_still_allowed():
     """Control: a genuine int owner id proving ownership still passes the gate."""
     mgr = _manager(5)
-    OnboardingManager._validate_step_options(mgr, 
-        5, SERVER_ID, OnboardingStepType.SELECT_ROLES, _whitelist_options()
+    OnboardingManager._validate_step_options(
+        mgr, 5, SERVER_ID, OnboardingStepType.SELECT_ROLES, _whitelist_options()
     )
 
 
@@ -84,6 +85,6 @@ def test_genuine_non_owner_still_blocked():
     """Control: a genuine int owner id belonging to another user still blocks."""
     mgr = _manager(999)
     with pytest.raises(OnboardingError):
-        OnboardingManager._validate_step_options(mgr, 
-            5, SERVER_ID, OnboardingStepType.SELECT_ROLES, _whitelist_options()
+        OnboardingManager._validate_step_options(
+            mgr, 5, SERVER_ID, OnboardingStepType.SELECT_ROLES, _whitelist_options()
         )

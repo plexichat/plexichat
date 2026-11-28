@@ -54,9 +54,7 @@ def _export(fmt):
     for c in ctx:
         c.start()
     try:
-        response = TestClient(app).get(
-            f"/api/v1/admin/audit/logs/export?format={fmt}"
-        )
+        response = TestClient(app).get(f"/api/v1/admin/audit/logs/export?format={fmt}")
         assert response.status_code == 200, response.text
         return response.text
     finally:

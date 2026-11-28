@@ -104,9 +104,7 @@ def test_gate_and_body_share_one_resolution(monkeypatch):
 
     with request_cache_scope():
         routes._require_channel_view(reactions, USER, MESSAGE, "react to")
-        resolved = routes._resolve_reaction_conversation_id(
-            reactions, USER, MESSAGE
-        )
+        resolved = routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE)
 
     assert resolved == CONV
     assert reactions.calls == [(MESSAGE,)]
@@ -128,9 +126,7 @@ async def test_post_write_event_reuses_the_gate_resolution(monkeypatch):
         # Gate side of the request.
         routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE)
         # Post-write event side of the same request.
-        await routes._dispatch_reaction_event(
-            "add", USER, MESSAGE, CHANNEL, "👍"
-        )
+        await routes._dispatch_reaction_event("add", USER, MESSAGE, CHANNEL, "👍")
 
     assert reactions.calls == [(MESSAGE,)]
     assert len(recorder.dispatched) == 1
@@ -194,12 +190,10 @@ def test_miss_is_memoised_not_recomputed():
     reactions = _Reactions(conv=None)
     with request_cache_scope():
         assert (
-            routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE)
-            is None
+            routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE) is None
         )
         assert (
-            routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE)
-            is None
+            routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE) is None
         )
     assert reactions.calls == [(MESSAGE,)]
 

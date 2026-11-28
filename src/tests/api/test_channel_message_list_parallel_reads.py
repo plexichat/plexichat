@@ -75,8 +75,9 @@ async def _run(monkeypatch, *, fail_authors=False, parties=3):
             assert tuple(int(i) for i in ids) == (777,)
             if fail_authors:
                 raise RuntimeError("profile store unavailable")
-            return {777: {"username": "author", "avatar_url": "avatar",
-                          "badges": ["b"]}}
+            return {
+                777: {"username": "author", "avatar_url": "avatar", "badges": ["b"]}
+            }
 
     def _attachments(rows, media_mod=None):
         calls["attachments"] += 1
@@ -94,15 +95,17 @@ async def _run(monkeypatch, *, fail_authors=False, parties=3):
         return set()
 
     def _serialize(msg, author_username=None, author_avatar_url=None, **kwargs):
-        serialized.append({
-            "id": msg.id,
-            "author_username": author_username,
-            "author_avatar_url": author_avatar_url,
-            "author_badges": kwargs.get("author_badges"),
-            "attachment_file_ids": getattr(msg, "attachment_file_ids", None),
-            "poll_results_data": kwargs.get("poll_results_data"),
-            "viewer_user_id": kwargs.get("viewer_user_id"),
-        })
+        serialized.append(
+            {
+                "id": msg.id,
+                "author_username": author_username,
+                "author_avatar_url": author_avatar_url,
+                "author_badges": kwargs.get("author_badges"),
+                "attachment_file_ids": getattr(msg, "attachment_file_ids", None),
+                "poll_results_data": kwargs.get("poll_results_data"),
+                "viewer_user_id": kwargs.get("viewer_user_id"),
+            }
+        )
         return {"id": msg.id}
 
     class _RenderCache:
@@ -126,7 +129,10 @@ async def _run(monkeypatch, *, fail_authors=False, parties=3):
     monkeypatch.setattr(route, "_message_to_response", _serialize)
 
     result = await route.get_channel_messages.__wrapped__(
-        channel_id=str(CHANNEL_ID), limit=25, before=None, after=None,
+        channel_id=str(CHANNEL_ID),
+        limit=25,
+        before=None,
+        after=None,
         current_user=_viewer(),
     )
     return result, serialized, calls

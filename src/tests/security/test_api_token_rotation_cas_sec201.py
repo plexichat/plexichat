@@ -93,9 +93,10 @@ def test_rotation_losing_race_is_denied_without_orphan_successor(
         "SELECT id FROM auth_api_access_tokens WHERE name = ?",
         ("sec201-peer-successor",),
     ), "the winning peer's successor must exist (non-vacuity)"
-    assert mgr_db.fetch_all(
-        "SELECT id FROM auth_api_access_tokens WHERE created_by = 2"
-    ) == [], "the losing rotation minted a successor credential"
+    assert (
+        mgr_db.fetch_all("SELECT id FROM auth_api_access_tokens WHERE created_by = 2")
+        == []
+    ), "the losing rotation minted a successor credential"
 
 
 @pytest.mark.parametrize("reported", [None, True])
@@ -110,9 +111,10 @@ def test_unknown_or_bool_rowcount_denies_rotation(
 
     assert seen["n"] == 1
     assert rotated is None, f"rowcount={reported!r} must not count as a claim"
-    assert mgr_db.fetch_all(
-        "SELECT id FROM auth_api_access_tokens WHERE created_by = 2"
-    ) == [], "no successor may be minted on an untrustworthy row count"
+    assert (
+        mgr_db.fetch_all("SELECT id FROM auth_api_access_tokens WHERE created_by = 2")
+        == []
+    ), "no successor may be minted on an untrustworthy row count"
 
 
 def test_uncontested_rotation_still_mints_one_successor(auth_manager, db):

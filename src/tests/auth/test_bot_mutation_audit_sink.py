@@ -35,15 +35,11 @@ def _new_types(db, user_id, before):
 def test_bot_mutations_emit_audit_events(db, auth_manager, test_user):
     """Every bot state write produces exactly one audit row of its own type."""
     before = set(_event_types(db, test_user.id))
-    bot = auth_manager.create_bot(
-        test_user.id, _bot_name("create"), "Audit Bot"
-    )
+    bot = auth_manager.create_bot(test_user.id, _bot_name("create"), "Audit Bot")
     assert "bot_created" in _new_types(db, test_user.id, before)
 
     before = set(_event_types(db, test_user.id))
-    auth_manager.update_bot_permissions(
-        test_user.id, bot.id, {"messages.send": True}
-    )
+    auth_manager.update_bot_permissions(test_user.id, bot.id, {"messages.send": True})
     assert "permissions_changed" in _new_types(db, test_user.id, before)
 
     before = set(_event_types(db, test_user.id))

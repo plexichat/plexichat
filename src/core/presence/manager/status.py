@@ -39,6 +39,7 @@ MAX_ONLINE_REVALIDATION_MEMBERS = 256
 #: even if the inspection cap above is raised for a larger deployment.
 _ONLINE_REVALIDATION_SREM_CHUNK = 100
 
+
 class StatusMixin(PresenceManagerBase):
     """Mixin providing online status operations."""
 

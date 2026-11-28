@@ -78,7 +78,8 @@ class _RotationManager(ApiTokenMixin):
     # Stub the helper writes so each is exercised through the DB double.
     def create_api_access_token(self, **kwargs):
         self._db.execute(
-            "INSERT INTO auth_api_access_tokens (id, name) VALUES (?, ?)", (99, "rotated")
+            "INSERT INTO auth_api_access_tokens (id, name) VALUES (?, ?)",
+            (99, "rotated"),
         )
         return SimpleNamespace(id=99)
 

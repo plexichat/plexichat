@@ -111,11 +111,7 @@ def _make_lifecycle_reader(commit: str, repo_root: Path = _REPO_ROOT):
 
 def _forwarded_allow_lines(blob: str) -> list[str]:
     """Only the lines that decide which peers may set forwarded headers."""
-    return [
-        line
-        for line in blob.splitlines()
-        if "forwarded_allow_ips" in line
-    ]
+    return [line for line in blob.splitlines() if "forwarded_allow_ips" in line]
 
 
 def _evaluate(blob: str) -> tuple[bool, str]:
@@ -134,7 +130,9 @@ def _evaluate(blob: str) -> tuple[bool, str]:
         if missing:
             reasons.append("missing markers: " + ", ".join(missing))
         if permissive:
-            reasons.append("permissive forwarded-allow token(s): " + ", ".join(permissive))
+            reasons.append(
+                "permissive forwarded-allow token(s): " + ", ".join(permissive)
+            )
         return False, (
             f"COMMITTED SECURITY FIX MARKER MISSING: {_PIN_KEY!r} -- "
             + "; ".join(reasons)
@@ -156,7 +154,8 @@ def test_committed_lifecycle_pins_proxy_header_hardening(commit_sha: str) -> Non
             f"{name} marker must appear exactly once in the committed blob"
         )
     assert not [
-        token for token in _PERMISSIVE_TOKENS
+        token
+        for token in _PERMISSIVE_TOKENS
         for line in _forwarded_allow_lines(blob)
         if token in line
     ]

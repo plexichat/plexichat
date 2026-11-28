@@ -104,9 +104,10 @@ def _is_administrator(row) -> bool:
 def test_srv_roles_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_ROLES_SQL) is True
     # Scoping control: an unrelated SELECT stays cacheable.
-    assert _query_reads_auth_state(
-        "SELECT id FROM telemetry_response_times WHERE id = ?"
-    ) is False
+    assert (
+        _query_reads_auth_state("SELECT id FROM telemetry_response_times WHERE id = ?")
+        is False
+    )
 
 
 def test_sibling_role_deletion_is_not_masked_by_warm_query_cache(db):

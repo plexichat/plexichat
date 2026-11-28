@@ -12,9 +12,7 @@ import pytest
 
 
 def _member_with_invite_permission(server_with_channels):
-    server, owner, _, member_user, _, general, _, _, _, servers = (
-        server_with_channels
-    )
+    server, owner, _, member_user, _, general, _, _, _, servers = server_with_channels
     roles = servers.get_roles(owner.id, server.id)
     default_role = [r for r in roles if r.is_default][0]
     servers.update_role(
@@ -34,9 +32,7 @@ def test_timed_out_member_cannot_create_invite(server_with_channels):
     server, owner, member_user, general, servers = _member_with_invite_permission(
         server_with_channels
     )
-    assert (
-        servers.has_permission(member_user.id, server.id, "invites.create") is True
-    )
+    assert servers.has_permission(member_user.id, server.id, "invites.create") is True
 
     servers.update_member(
         owner.id,

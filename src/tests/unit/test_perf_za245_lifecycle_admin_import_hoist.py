@@ -22,7 +22,9 @@ pytestmark = pytest.mark.unit
 def test_admin_module_import_is_hoisted_once_at_module_scope():
     # Scalar assertion: exactly one binding, and it sits at module scope.
     source = inspect.getsource(lifecycle)
-    hits = [ln for ln in source.splitlines() if ln.strip() == "from src.core import admin"]
+    hits = [
+        ln for ln in source.splitlines() if ln.strip() == "from src.core import admin"
+    ]
     assert len(hits) == 1
     assert hits[0] == "from src.core import admin"  # column 0 -> module scope
 
@@ -31,7 +33,8 @@ def test_no_lifecycle_method_reimports_admin_module():
     # Structural scalar check: zero in-method ``from src.core import admin``.
     tree = ast.parse(inspect.getsource(lifecycle))
     cls = next(
-        n for n in ast.walk(tree)
+        n
+        for n in ast.walk(tree)
         if isinstance(n, ast.ClassDef) and n.name == "LifecycleMixin"
     )
     found = 0

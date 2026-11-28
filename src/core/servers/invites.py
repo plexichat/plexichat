@@ -44,9 +44,7 @@ def get_invites(
     offset: int = 0,
 ) -> List[Invite]:
     """Return one bounded page of a server's invites."""
-    return _get_manager().get_invites(
-        user_id, server_id, limit=limit, offset=offset
-    )
+    return _get_manager().get_invites(user_id, server_id, limit=limit, offset=offset)
 
 
 def use_invite(user_id: SnowflakeID, code: str) -> Member:

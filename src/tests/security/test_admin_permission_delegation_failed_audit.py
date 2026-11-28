@@ -76,7 +76,9 @@ def test_rejected_permission_delegation_reaches_forced_audit_sink():
         patch.object(role_routes, "check_host_restriction", lambda r: None),
         patch.object(role_routes, "require_admin_permission", return_value=7),
         patch("src.api.get_db", return_value=object()),
-        patch("src.core.admin.permissions.can_delegate_permissions", return_value=False),
+        patch(
+            "src.core.admin.permissions.can_delegate_permissions", return_value=False
+        ),
         patch("src.core.admin.permissions.log_admin_action", _fake_sink),
     ):
         with pytest.raises(HTTPException) as exc:
@@ -118,7 +120,9 @@ def test_rejected_delegation_forces_db_row_when_db_audit_disabled():
         patch.object(role_routes, "check_host_restriction", lambda r: None),
         patch.object(role_routes, "require_admin_permission", return_value=7),
         patch("src.api.get_db", return_value=object()),
-        patch("src.core.admin.permissions.can_delegate_permissions", return_value=False),
+        patch(
+            "src.core.admin.permissions.can_delegate_permissions", return_value=False
+        ),
         patch("utils.config.get", lambda key, default=None: cfg.get(key, default)),
         patch("src.core.admin.logging.get_admin_logger", return_value=_Logger()),
     ):

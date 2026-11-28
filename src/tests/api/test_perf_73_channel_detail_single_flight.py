@@ -133,20 +133,27 @@ async def test_gate_failure_propagates_and_is_not_memoised(monkeypatch):
 
 
 def test_memo_keys_partition_by_channel_and_viewer():
-    assert channel_crud._channel_detail_channel_key(CID, USER) != \
-        channel_crud._channel_detail_channel_key(OTHER_CID, USER)
-    assert channel_crud._channel_detail_channel_key(CID, USER) != \
-        channel_crud._channel_detail_channel_key(CID, OTHER_USER)
-    assert channel_crud._channel_detail_exists_key(CID) != \
-        channel_crud._channel_detail_exists_key(OTHER_CID)
+    assert channel_crud._channel_detail_channel_key(
+        CID, USER
+    ) != channel_crud._channel_detail_channel_key(OTHER_CID, USER)
+    assert channel_crud._channel_detail_channel_key(
+        CID, USER
+    ) != channel_crud._channel_detail_channel_key(CID, OTHER_USER)
+    assert channel_crud._channel_detail_exists_key(
+        CID
+    ) != channel_crud._channel_detail_exists_key(OTHER_CID)
 
 
 def test_no_cross_request_leak():
     servers = _Servers(channel=_Channel(CID))
     with request_cache_scope():
-        assert channel_crud._resolve_channel_detail_channel(servers, CID, USER) is not None
+        assert (
+            channel_crud._resolve_channel_detail_channel(servers, CID, USER) is not None
+        )
     with request_cache_scope():
-        assert channel_crud._resolve_channel_detail_channel(servers, CID, USER) is not None
+        assert (
+            channel_crud._resolve_channel_detail_channel(servers, CID, USER) is not None
+        )
     assert servers.get_channel_calls == [(CID, USER), (CID, USER)]
 
 

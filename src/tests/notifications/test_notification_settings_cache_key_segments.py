@@ -37,9 +37,7 @@ def test_glob_metacharacters_and_controls_are_encoded():
 
 def test_numeric_ids_keep_legacy_key_shape():
     assert _notification_settings_cache_key(42, 7) == "notif_settings:42:7"
-    assert (
-        _notification_settings_cache_key(42, None) == "notif_settings:42:global"
-    )
+    assert _notification_settings_cache_key(42, None) == "notif_settings:42:global"
     assert _cache_key_segment(123456789) == "123456789"
 
 

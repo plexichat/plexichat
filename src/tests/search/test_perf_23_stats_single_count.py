@@ -30,9 +30,7 @@ def _make(indexer_cls):
     [(SQLiteFTS5Indexer, "sqlite_fts5"), (PostgresIndexer, "postgres")],
     ids=["sqlite", "postgres"],
 )
-def test_summary_stats_are_one_aggregate_read_with_same_values(
-    indexer_cls, backend
-):
+def test_summary_stats_are_one_aggregate_read_with_same_values(indexer_cls, backend):
     db, indexer = _make(indexer_cls)
 
     stats = indexer.get_stats()
@@ -52,7 +50,9 @@ def test_summary_stats_are_one_aggregate_read_with_same_values(
 
 def test_summary_stats_still_report_zeroes_when_no_row_is_returned():
     db, indexer = _make(SQLiteFTS5Indexer)
-    db.fetch_one = lambda query, params=None: (db.statements.append(str(query)), None)[1]
+    db.fetch_one = lambda query, params=None: (db.statements.append(str(query)), None)[
+        1
+    ]
 
     stats = indexer.get_stats()
 

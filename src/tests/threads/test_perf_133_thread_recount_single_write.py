@@ -66,9 +66,7 @@ class _RecordingDB:
 
 
 def test_remove_message_writes_both_counters_in_one_update():
-    db = _RecordingDB([
-        {"id": 7, "thread_id": 100, "user_id": 1, "message_id": 55}
-    ])
+    db = _RecordingDB([{"id": 7, "thread_id": 100, "user_id": 1, "message_id": 55}])
     mgr = ThreadManager(db)
 
     assert mgr.remove_message(1, 100, 55) is True

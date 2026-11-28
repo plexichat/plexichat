@@ -44,9 +44,7 @@ def _connect(sm, user_id):
         heartbeat_interval_ms=45000,
     )
     sm.add_connection(conn)
-    sm.create_session(
-        conn, user_id=user_id, intents=int(GatewayIntent.all_intents())
-    )
+    sm.create_session(conn, user_id=user_id, intents=int(GatewayIntent.all_intents()))
     return conn
 
 

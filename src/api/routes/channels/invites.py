@@ -308,9 +308,7 @@ def _invite_issuer_authority_is_live(servers_mod, invite_code: str) -> bool:
     if inviter_id <= 0 or server_id <= 0 or channel_id <= 0:
         return False
     try:
-        return bool(
-            perm_check(inviter_id, server_id, "invites.create", channel_id)
-        )
+        return bool(perm_check(inviter_id, server_id, "invites.create", channel_id))
     except Exception as exc:
         logger.debug(f"invite issuer permission recheck failed: {exc}")
         return False
@@ -985,9 +983,9 @@ class ChannelInvitesMixin(ChannelBase):
                 # stub servers modules accepting only (user_id, code) working.
                 delete_invite = servers_mod.delete_invite
                 try:
-                    takes_invite = "invite" in inspect.signature(
-                        delete_invite
-                    ).parameters
+                    takes_invite = (
+                        "invite" in inspect.signature(delete_invite).parameters
+                    )
                 except (TypeError, ValueError):
                     takes_invite = False
                 if takes_invite:

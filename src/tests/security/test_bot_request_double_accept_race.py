@@ -24,8 +24,7 @@ from src.core.applications.exceptions import BotRequestError
 pytestmark = pytest.mark.unit
 
 _SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/applications/manager/bot_management.py"
+    Path(__file__).resolve().parents[2] / "core/applications/manager/bot_management.py"
 )
 _PENDING_SELECT = "SELECT * FROM app_bot_requests WHERE id = ?"
 
@@ -120,7 +119,7 @@ def test_concurrent_reviews_consume_single_use_request_once(
 def test_review_uses_conditional_single_writer_transition():
     """Ratchet: the pending->reviewed transition must be a guarded UPDATE."""
     source = _SOURCE.read_text(encoding="utf-8")
-    marker = "updated_at = ? WHERE id = ? AND status = 'pending'\"\"\""
+    marker = 'updated_at = ? WHERE id = ? AND status = \'pending\'"""'
     assert marker in source, (
         "review_bot_request reverted to an unguarded status transition"
     )

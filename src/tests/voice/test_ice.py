@@ -46,7 +46,9 @@ class TestICECandidateParser:
 
     def test_parse_relay_candidate(self):
         """Test parsing a relay (TURN) candidate."""
-        candidate = "candidate:3 1 udp 100 9.9.9.10 3478 typ relay raddr 1.0.0.1 rport 12345"
+        candidate = (
+            "candidate:3 1 udp 100 9.9.9.10 3478 typ relay raddr 1.0.0.1 rport 12345"
+        )
 
         parser = ICECandidateParser()
         parsed = parser.parse(candidate)
@@ -57,9 +59,7 @@ class TestICECandidateParser:
 
     def test_parse_tcp_candidate(self):
         """Test parsing a TCP candidate."""
-        candidate = (
-            "candidate:4 1 tcp 1518280447 8.8.8.8 9 typ host tcptype active"
-        )
+        candidate = "candidate:4 1 tcp 1518280447 8.8.8.8 9 typ host tcptype active"
 
         parser = ICECandidateParser()
         parsed = parser.parse(candidate)
@@ -78,9 +78,7 @@ class TestICECandidateParser:
 
     def test_parse_candidate_with_generation(self):
         """Test parsing candidate with generation."""
-        candidate = (
-            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host generation 0"
-        )
+        candidate = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host generation 0"
 
         parser = ICECandidateParser()
         parsed = parser.parse(candidate)
@@ -89,9 +87,7 @@ class TestICECandidateParser:
 
     def test_parse_candidate_with_ufrag(self):
         """Test parsing candidate with ufrag."""
-        candidate = (
-            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host ufrag abc123"
-        )
+        candidate = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host ufrag abc123"
 
         parser = ICECandidateParser()
         parsed = parser.parse(candidate)

@@ -74,9 +74,10 @@ def test_poll_view_gate_denies_from_reused_row(monkeypatch):
     servers = _Servers(visible=False)
     monkeypatch.setattr(route, "_get_servers_module", lambda: servers)
 
-    assert route._can_view_poll_message_obj(
-        None, {"conversation_id": CONV_ID}, USER_ID
-    ) is False
+    assert (
+        route._can_view_poll_message_obj(None, {"conversation_id": CONV_ID}, USER_ID)
+        is False
+    )
     assert servers.get_channel_calls == [], servers.get_channel_calls
     assert servers.row_gate_calls == [(ROW, USER_ID)]
 

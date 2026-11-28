@@ -68,9 +68,7 @@ def test_ws_presence_update_is_published_to_sibling_workers(monkeypatch):
         monkeypatch.setattr(ws_pkg, "is_setup", lambda: True)
         monkeypatch.setattr(ws_pkg, "get_dispatcher", lambda: local_dispatcher)
 
-        asyncio.run(
-            PresenceHandler()._dispatch_presence_to_friends(1001, "online")
-        )
+        asyncio.run(PresenceHandler()._dispatch_presence_to_friends(1001, "online"))
 
         # Exactly one local delivery, carrying the full resolved audience.
         assert len(received) == 1

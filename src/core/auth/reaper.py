@@ -181,7 +181,9 @@ class AccountReaper:
                         if supports_txn:
                             try:
                                 self._db.rollback()
-                            except Exception as rb_exc:  # pragma: no cover - driver failure
+                            except (
+                                Exception
+                            ) as rb_exc:  # pragma: no cover - driver failure
                                 logger.critical(
                                     "reaper re-freeze rollback failed for user %s: %s",
                                     user_id,
@@ -715,9 +717,7 @@ class AccountReaper:
                 "row for user %s; refusing erasure",
                 user_id,
             )
-            raise RuntimeError(
-                "Deletion audit log unavailable; purge refused"
-            )
+            raise RuntimeError("Deletion audit log unavailable; purge refused")
 
         try:
             # 1. Anonymize Messages (author_id has NOT NULL constraint, keep it)
@@ -849,9 +849,7 @@ class AccountReaper:
                 "DELETE FROM message_reports WHERE reporter_id = ? OR reported_user_id = ?",
                 (user_id, user_id),
             )
-            audit_has_target_col = getattr(
-                self, "_batch_audit_has_target_col", None
-            )
+            audit_has_target_col = getattr(self, "_batch_audit_has_target_col", None)
             if audit_has_target_col is None:
                 # Direct caller outside a harvest batch: preserve the
                 # legacy per-account probe inside the purge try/except.

@@ -256,7 +256,8 @@ class ItemListingMixin(StashManagerProtocol):
                 "SELECT item_id, permissions_json FROM stash_grants "
                 "WHERE subject_type = 'user' AND subject_id = ? AND revoked_at IS NULL "
                 "AND (expires_at IS NULL OR expires_at > ?) AND item_id > ? "
-                "AND " + GRANT_ISSUER_ACTIVE_SQL + " " "AND " + GRANT_SUBJECT_ACTIVE_SQL + " "
+                "AND " + GRANT_ISSUER_ACTIVE_SQL + " "
+                "AND " + GRANT_SUBJECT_ACTIVE_SQL + " "
                 "ORDER BY item_id LIMIT 500",
                 (str(user_id), now, grant_cursor),
             )

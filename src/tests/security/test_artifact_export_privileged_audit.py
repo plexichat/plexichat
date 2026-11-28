@@ -71,11 +71,11 @@ def test_successful_export_is_audited_with_actor_and_artifact(monkeypatch):
     assert isinstance(response, StreamingResponse)
     assert len(seen) == 1, "a successful export must reach the audit sink"
     args, kwargs = seen[0]
-    assert args[0] is None                  # request passed through
-    assert args[1] == 100                   # server-authenticated actor (int)
+    assert args[0] is None  # request passed through
+    assert args[1] == 100  # server-authenticated actor (int)
     assert args[2] == "artifact.export"
     assert args[3] == "artifact"
-    assert args[4] == 123                   # exported artifact id
+    assert args[4] == 123  # exported artifact id
     assert kwargs["details"]["format"] == "txt"
 
 

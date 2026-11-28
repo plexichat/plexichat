@@ -15,7 +15,12 @@ import pytest
 # Load the module by path so the test does not import the whole ``src.api``
 # package (whose import chain is unrelated to this config boundary).
 _MODULE_PATH = (
-    Path(__file__).resolve().parents[3] / "src" / "api" / "routes" / "docs" / "config.py"
+    Path(__file__).resolve().parents[3]
+    / "src"
+    / "api"
+    / "routes"
+    / "docs"
+    / "config.py"
 )
 
 
@@ -91,14 +96,17 @@ def test_empty_config_keeps_canonical_defaults():
 
 def test_shared_gate_is_invoked_on_configured_base_url():
     bad = "https://user:pass@evil.example/api/v1"
-    with patch(
-        "utils.config.get",
-        side_effect=lambda key, default=None: {"base_url": bad}
-        if key == "docs"
-        else default,
-    ), patch.object(
-        docs_config, "require_http_url", wraps=docs_config.require_http_url
-    ) as spy:
+    with (
+        patch(
+            "utils.config.get",
+            side_effect=lambda key, default=None: (
+                {"base_url": bad} if key == "docs" else default
+            ),
+        ),
+        patch.object(
+            docs_config, "require_http_url", wraps=docs_config.require_http_url
+        ) as spy,
+    ):
         conf = docs_config._load_docs_config()
     spy.assert_called_once_with(bad, "Docs base URL")
     assert conf.base_url == DEFAULT_BASE

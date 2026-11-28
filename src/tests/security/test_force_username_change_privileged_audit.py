@@ -97,7 +97,9 @@ def test_force_username_change_route_emits_privileged_action(monkeypatch):
 
     result = asyncio.run(
         route.admin_force_username_change(
-            _Request(), "7", SimpleNamespace(ban_current=False, reason="policy violation")
+            _Request(),
+            "7",
+            SimpleNamespace(ban_current=False, reason="policy violation"),
         )
     )
 
@@ -119,9 +121,7 @@ def test_force_username_change_forces_db_audit_and_invalidates_caches():
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

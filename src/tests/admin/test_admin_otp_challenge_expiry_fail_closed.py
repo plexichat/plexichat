@@ -48,12 +48,10 @@ def _cached_challenge(monkeypatch, expires_at, admin_id=7, is_setup=False):
     "corrupt_expiry",
     [
         MAX_EXPIRY_MS + 1,  # out-of-range future -> raw `<` says "not expired"
-        "not-a-number",     # corrupt/non-numeric -> raw `<` raises TypeError
+        "not-a-number",  # corrupt/non-numeric -> raw `<` raises TypeError
     ],
 )
-def test_corrupt_admin_otp_challenge_expiry_fails_closed(
-    monkeypatch, corrupt_expiry
-):
+def test_corrupt_admin_otp_challenge_expiry_fails_closed(monkeypatch, corrupt_expiry):
     _cached_challenge(monkeypatch, corrupt_expiry)
 
     assert h._validate_otp_challenge("challenge-token", 7, is_setup=False) is False

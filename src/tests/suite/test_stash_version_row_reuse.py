@@ -57,7 +57,9 @@ def test_create_version_does_not_refetch_item_row(
     assert all("WHERE id = ? AND deleted = 0" in s for s in item_reads), item_reads
 
 
-def test_direct_get_version_still_authoritative(db, two_users, server_manager, media_manager):
+def test_direct_get_version_still_authoritative(
+    db, two_users, server_manager, media_manager
+):
     """Non-vacuous: direct callers without a row must still load + gate it."""
     owner, _ = two_users
     manager = _manager(db, server_manager, media_manager)

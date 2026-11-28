@@ -26,9 +26,7 @@ def _install_spies(monkeypatch, db):
     updates = []
 
     def execute(sql, params=()):
-        if " ".join(str(sql).upper().split()).startswith(
-            "UPDATE NOTIF_SETTINGS SET"
-        ):
+        if " ".join(str(sql).upper().split()).startswith("UPDATE NOTIF_SETTINGS SET"):
             updates.append(tuple(params))
         return original_execute(sql, params)
 
@@ -72,8 +70,7 @@ def test_unchanged_notification_preferences_save_is_noop(
     assert first.level == NotificationLevel.ONLY_MENTIONS
 
     before = db.fetch_one(
-        f"SELECT {_COLS} FROM notif_settings "
-        "WHERE user_id = ? AND server_id IS NULL",
+        f"SELECT {_COLS} FROM notif_settings WHERE user_id = ? AND server_id IS NULL",
         (uid,),
     )
     assert before is not None
@@ -86,8 +83,7 @@ def test_unchanged_notification_preferences_save_is_noop(
     assert deletes == [], "unchanged preferences must not evict the cache"
     assert sets == [], "unchanged preferences must not rebuild the cache"
     after = db.fetch_one(
-        f"SELECT {_COLS} FROM notif_settings "
-        "WHERE user_id = ? AND server_id IS NULL",
+        f"SELECT {_COLS} FROM notif_settings WHERE user_id = ? AND server_id IS NULL",
         (uid,),
     )
     assert after is not None
@@ -107,8 +103,7 @@ def test_changed_notification_preferences_still_persist_and_evict(
     )
 
     before = db.fetch_one(
-        f"SELECT {_COLS} FROM notif_settings "
-        "WHERE user_id = ? AND server_id IS NULL",
+        f"SELECT {_COLS} FROM notif_settings WHERE user_id = ? AND server_id IS NULL",
         (uid,),
     )
     assert before is not None
@@ -125,8 +120,7 @@ def test_changed_notification_preferences_still_persist_and_evict(
     assert result.level == NotificationLevel.NOTHING
     assert result.suppress_everyone is True
     after = db.fetch_one(
-        f"SELECT {_COLS} FROM notif_settings "
-        "WHERE user_id = ? AND server_id IS NULL",
+        f"SELECT {_COLS} FROM notif_settings WHERE user_id = ? AND server_id IS NULL",
         (uid,),
     )
     assert after is not None

@@ -325,9 +325,7 @@ def _load_retention_overrides(server_ids, config=None, db=None) -> dict:
                 tuple(chunk),
             )
         except Exception as e:
-            logger.warning(
-                f"_load_retention_overrides: bulk override read failed: {e}"
-            )
+            logger.warning(f"_load_retention_overrides: bulk override read failed: {e}")
             continue
         seen = set()
         for row in rows or []:

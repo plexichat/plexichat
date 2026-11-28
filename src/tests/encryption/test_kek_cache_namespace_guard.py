@@ -107,8 +107,7 @@ def test_crafted_prefix_cannot_widen_or_mint_keys(monkeypatch):
 
 def test_decryption_failure_path_has_no_full_keyspace_sweep():
     source = (
-        Path(__file__).resolve().parents[3]
-        / "src/utils/encryption/core/keyring.py"
+        Path(__file__).resolve().parents[3] / "src/utils/encryption/core/keyring.py"
     ).read_text()
     assert 'invalidate_pattern("*")' not in source
     assert 'invalidate_pattern("*", _allow_full_keyspace=True)' not in source

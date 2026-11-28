@@ -48,8 +48,10 @@ class _GapDB:
         normalized = " ".join(sql.split())
         params = tuple(params)
         self.executed.append((normalized, params, self.in_txn))
-        if self.fail_in_txn_delete and self.in_txn and normalized.startswith(
-            "DELETE FROM admin_sessions"
+        if (
+            self.fail_in_txn_delete
+            and self.in_txn
+            and normalized.startswith("DELETE FROM admin_sessions")
         ):
             raise RuntimeError("session store unavailable")
         if not self.in_txn:

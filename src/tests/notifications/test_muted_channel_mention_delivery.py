@@ -123,9 +123,7 @@ class TestMutedChannelMentionGate:
     def test_expired_channel_mute_still_allows(self, notification_manager, test_user):
         settings = notification_manager.get_notification_settings(test_user.id)
         expired = notification_manager._get_timestamp() - 3_600_000
-        override = _override(
-            test_user.id, NotificationLevel.MUTED, muted_until=expired
-        )
+        override = _override(test_user.id, NotificationLevel.MUTED, muted_until=expired)
         assert (
             _gate(
                 notification_manager,
@@ -162,7 +160,9 @@ def test_muted_channel_mention_creates_notification_and_bumps_badge(
     owner = _user(modules, "muteowner")
     muted = _user(modules, "mutemember")
     control = _user(modules, "mutecontrol")
-    server = modules.servers.create_server(owner.id, f"Mute Server {uuid.uuid4().hex[:6]}")
+    server = modules.servers.create_server(
+        owner.id, f"Mute Server {uuid.uuid4().hex[:6]}"
+    )
     channel = modules.servers.create_channel(
         user_id=owner.id,
         server_id=server.id,

@@ -52,7 +52,7 @@ _THREAD_AUTHORITY_GUARD_SQL = (
     "WHERE cm.server_id = thread_threads.server_id "
     "AND cm.user_id = ? AND mr.role_id = co.target_id))) "
     "AND (co.allow LIKE '%\"threads.manage\":true%' "
-    "OR co.allow LIKE '%\"threads.manage\": true%')))" 
+    "OR co.allow LIKE '%\"threads.manage\": true%')))"
 )
 
 
@@ -62,9 +62,7 @@ def _thread_authority_params(user_id: int):
 
 
 class ThreadStateMixin(ThreadProtocol):
-    def _assert_thread_authority_at_write(
-        self, user_id: int, thread_id: int
-    ) -> None:
+    def _assert_thread_authority_at_write(self, user_id: int, thread_id: int) -> None:
         """Deny with no side effect if the actor lost authority since the gate.
 
         A no-op ``UPDATE`` is the atomic authority check: every driver in this
@@ -79,17 +77,12 @@ class ThreadStateMixin(ThreadProtocol):
             (int(thread_id), *_thread_authority_params(user_id)),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount <= 0
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount <= 0:
             raise PermissionDeniedError(
                 "Thread ownership or role grant changed concurrently; "
                 "refusing to archive",
                 "threads.manage",
             )
-
 
     def _unarchive_thread_internal(self, thread_id: int) -> None:
         # Bump last_message_at to NOW in the same UPDATE that clears the

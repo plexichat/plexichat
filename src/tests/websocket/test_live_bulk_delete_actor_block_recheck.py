@@ -55,9 +55,7 @@ def _bulk_payload(monkeypatch):
             event_type=event_type, data=data, kwargs=kwargs
         ),
     )
-    gateway_emit.emit_message_delete_bulk(
-        CHANNEL, [99], guild_id=GUILD, actor_id=ACTOR
-    )
+    gateway_emit.emit_message_delete_bulk(CHANNEL, [99], guild_id=GUILD, actor_id=ACTOR)
     return captured["data"]
 
 

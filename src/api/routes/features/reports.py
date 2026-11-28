@@ -22,6 +22,7 @@ from src.core.telemetry.scrubbing import redact_secrets
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.routes.users.helpers import require_user_token
 from ..admin.utils import check_host_restriction
+
 # Local import of the leaf audit helper only: it has no module-level
 # dependency on the features router, so this does not create a cycle.
 from src.api.routes.admin._audit import log_admin_mutation
@@ -875,7 +876,9 @@ async def update_report_status(
                     {"status": body.status},
                 )
             except Exception:  # audit must never fail a successful write
-                logger.error("Failed to record report status audit entry", exc_info=True)
+                logger.error(
+                    "Failed to record report status audit entry", exc_info=True
+                )
         return {"success": True, "report_id": str(rid), "status": body.status}
     except Exception:
         logger.error("Failed to update report status", exc_info=True)
@@ -914,9 +917,7 @@ async def get_report_details(
         data = row
     else:
         data = dict(zip(row_columns, row))
-    is_reporter = _is_genuine_reporter(
-        data.get("reporter_id"), current_user.user_id
-    )
+    is_reporter = _is_genuine_reporter(data.get("reporter_id"), current_user.user_id)
     # Bare membership in admin_users is not sufficient for full report
     # visibility. Admin accounts are scoped by role, and every sibling admin
     # report listing requires reports.read: without that scope an admin whose

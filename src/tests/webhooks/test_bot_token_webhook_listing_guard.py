@@ -51,7 +51,9 @@ _OWNER = _token(100)
 
 
 def _server_handler():
-    return importlib.import_module("src.api.routes.servers.webhooks").get_server_webhooks
+    return importlib.import_module(
+        "src.api.routes.servers.webhooks"
+    ).get_server_webhooks
 
 
 def _channel_handler():
@@ -100,11 +102,13 @@ def test_guard_is_present_in_both_listing_handlers():
     for func, name in pairs:
         tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
         node = next(
-            n for n in ast.walk(tree)
+            n
+            for n in ast.walk(tree)
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
         )
         first = next(
-            n for n in node.body
+            n
+            for n in node.body
             if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
         )
         assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)

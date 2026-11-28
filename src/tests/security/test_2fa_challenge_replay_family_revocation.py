@@ -42,8 +42,7 @@ def _login_challenge(auth_manager, username):
 
 def _live_sessions(db, user_id):
     row = db.fetch_one(
-        "SELECT COUNT(*) AS c FROM auth_sessions "
-        "WHERE user_id = ? AND revoked = 0",
+        "SELECT COUNT(*) AS c FROM auth_sessions WHERE user_id = ? AND revoked = 0",
         (user_id,),
     )
     return row["c"]

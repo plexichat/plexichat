@@ -31,7 +31,9 @@ def test_reindex_conversation_stringifies_conversation_id(monkeypatch):
     monkeypatch.setattr(
         reindex_routes, "require_admin_permission", lambda request, perm: 1
     )
-    monkeypatch.setattr(reindex_routes, "require_approved_request", lambda *a, **k: None)
+    monkeypatch.setattr(
+        reindex_routes, "require_approved_request", lambda *a, **k: None
+    )
     monkeypatch.setattr(
         reindex_routes, "require_destructive_confirmation", lambda *a, **k: None
     )

@@ -113,7 +113,9 @@ def test_logout_all_users_publishes_bounded_revocation_events(monkeypatch):
     assert all(e["d"]["action"] == "session_revoked" for e in bus.envelopes)
     assert all(e["d"]["detail"]["revoke"] is True for e in bus.envelopes)
     sizes = [len(e["d"]["detail"]["session_ids"]) for e in bus.envelopes]
-    assert sizes and max(sizes) <= lifecycle_mod._MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+    assert (
+        sizes and max(sizes) <= lifecycle_mod._MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+    )
     # Audience and authoritative subject agree per event; no bystander widened.
     for e in bus.envelopes:
         assert e["u"] == [int(e["d"]["user_id"])]
@@ -128,7 +130,9 @@ def test_logout_all_users_publishes_bounded_revocation_events(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_logout_all_users_closes_sibling_worker_sockets(session_manager, monkeypatch):
+async def test_logout_all_users_closes_sibling_worker_sockets(
+    session_manager, monkeypatch
+):
     """Node A's purge closes node B's revoked sockets, and only those."""
     bus = RecordingBus()
     node_a = _node_a(monkeypatch, bus, {42: [101, 202], 43: [303]})

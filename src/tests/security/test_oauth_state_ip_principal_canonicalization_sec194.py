@@ -111,12 +111,18 @@ def test_ipv6_case_and_zero_compression_share_one_budget() -> None:
 
     db = _DB()
     manager = _manager(db, cap=1)
-    assert manager.create_state(
-        "google", "https://example.com/cb", ip_address=spellings[0]
-    ) is not None
-    assert manager.create_state(
-        "google", "https://example.com/cb", ip_address=spellings[1]
-    ) is None
+    assert (
+        manager.create_state(
+            "google", "https://example.com/cb", ip_address=spellings[0]
+        )
+        is not None
+    )
+    assert (
+        manager.create_state(
+            "google", "https://example.com/cb", ip_address=spellings[1]
+        )
+        is None
+    )
     assert db.count_for("2001:db8::1") == 1
 
 
@@ -141,8 +147,9 @@ def test_distinct_hosts_keep_independent_budgets() -> None:
     db = _DB()
     manager = _manager(db, cap=1)
     for host in hosts:
-        assert manager.create_state(
-            "google", "https://example.com/cb", ip_address=host
-        ) is not None
+        assert (
+            manager.create_state("google", "https://example.com/cb", ip_address=host)
+            is not None
+        )
     for host in hosts:
         assert db.count_for(canonical_rate_limit_ip(host)) == 1

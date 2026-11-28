@@ -48,6 +48,7 @@ from src.core.media.exceptions import (
 
 router = APIRouter(prefix="/media", tags=["Media"])
 
+
 def _proxy_log_url(url: str) -> str:
     """Log-safe proxy URL: scheme://host/path, no userinfo/query/fragment.
 
@@ -804,13 +805,17 @@ async def get_proxied_content(
     except HTTPException:
         raise
     except (ProxyFetchError,) as e:
-        logger.warning(f"Proxy fetch failed for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}")
+        logger.warning(
+            f"Proxy fetch failed for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}"
+        )
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except (ProxyError, MediaError) as e:
-        logger.warning(f"Proxy error for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}")
+        logger.warning(
+            f"Proxy error for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}"
+        )
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},

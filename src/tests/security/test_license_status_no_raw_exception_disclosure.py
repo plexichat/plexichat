@@ -57,7 +57,10 @@ def _call(monkeypatch, validation=_UNSET):
         ("is_valid", lambda: False),
         ("is_free_tier", lambda: False),
         ("get_expiry_timestamp", lambda: None),
-        ("get_validation_result", _validation if validation is _UNSET else lambda: validation),
+        (
+            "get_validation_result",
+            _validation if validation is _UNSET else lambda: validation,
+        ),
         ("is_provisional", lambda: False),
         ("get_license_type", lambda: "enterprise"),
         ("get_allowed_hosts", lambda: []),

@@ -109,7 +109,9 @@ def test_audit_helper_reaches_the_shared_admin_logger():
 def test_audit_helper_forwards_actor_target_and_caller_ip(monkeypatch):
     seen = {}
 
-    def fake_log_admin_action(db, admin_id, action, target_type, target_id, details, ip):
+    def fake_log_admin_action(
+        db, admin_id, action, target_type, target_id, details, ip
+    ):
         seen.update(
             db=db,
             admin_id=admin_id,

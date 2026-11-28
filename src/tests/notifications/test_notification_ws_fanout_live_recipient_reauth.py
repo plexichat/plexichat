@@ -84,7 +84,9 @@ def _frame(uid, *, server=SERVER, channel=CHANNEL):
     }
 
 
-def _dispatch(monkeypatch, servers, uid, data, event_type=EventType.NOTIFICATION_CREATE):
+def _dispatch(
+    monkeypatch, servers, uid, data, event_type=EventType.NOTIFICATION_CREATE
+):
     recorder = _Dispatcher()
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)
     monkeypatch.setattr(ws_module, "get_dispatcher", lambda: recorder)
@@ -95,9 +97,7 @@ def _dispatch(monkeypatch, servers, uid, data, event_type=EventType.NOTIFICATION
 
 def test_ws_notification_drops_recipient_who_lost_channel_view(monkeypatch):
     """A revoked viewer must not get the private body over their live socket."""
-    recorder = _dispatch(
-        monkeypatch, _Servers({ALLOWED}), DENIED, _frame(DENIED)
-    )
+    recorder = _dispatch(monkeypatch, _Servers({ALLOWED}), DENIED, _frame(DENIED))
     assert recorder.dispatched == [], (
         "a NOTIFICATION_CREATE carrying the private channel body was handed "
         "to the gateway for a recipient whose channels.view was revoked after "
@@ -113,9 +113,7 @@ def test_ws_notification_fails_closed_without_permission_authority(monkeypatch):
 
 def test_ws_notification_fails_closed_on_raising_permission_store(monkeypatch):
     """A raising permission store withholds the preview, never grants it."""
-    recorder = _dispatch(
-        monkeypatch, _RaisingServers(), DENIED, _frame(DENIED)
-    )
+    recorder = _dispatch(monkeypatch, _RaisingServers(), DENIED, _frame(DENIED))
     assert recorder.dispatched == []
 
 

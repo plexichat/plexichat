@@ -109,9 +109,7 @@ def test_export_create_does_not_echo_raw_db_exception(wired):
 
 
 def test_export_status_does_not_echo_raw_db_exception(wired):
-    resp = asyncio.run(
-        export_route.get_export_status("99", "export_test", _token())
-    )
+    resp = asyncio.run(export_route.get_export_status("99", "export_test", _token()))
     assert resp.status == "failed"
     assert resp.error == SAFE
     assert CANARY not in str(resp.model_dump())

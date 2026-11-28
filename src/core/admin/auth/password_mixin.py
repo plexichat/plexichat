@@ -53,9 +53,7 @@ def _conditional_update_consumed(cursor: Any) -> bool:
     """
     rowcount = getattr(cursor, "rowcount", None)
     return (
-        isinstance(rowcount, int)
-        and not isinstance(rowcount, bool)
-        and rowcount >= 1
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
     )
 
 
@@ -291,9 +289,7 @@ class PasswordMixin:
         # sibling worker rotating the credential between the read and this
         # write used to be silently overwritten by the stale decision. Zero
         # matched rows means the snapshot went stale, so deny.
-        verified_hash = (
-            _row.get("password_hash") if isinstance(_row, dict) else _row[2]
-        )
+        verified_hash = _row.get("password_hash") if isinstance(_row, dict) else _row[2]
         if not self._rotate_admin_password_and_revoke_sessions(
             admin_id, new_hash, now, expected_hash=verified_hash
         ):

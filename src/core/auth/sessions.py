@@ -104,8 +104,10 @@ def get_sessions(
     callers such as revoke-all; the listing route supplies capped
     values.
     """
-    return _get_auth_manager().get_instance().get_sessions(
-        user_id, limit=limit, offset=offset
+    return (
+        _get_auth_manager()
+        .get_instance()
+        .get_sessions(user_id, limit=limit, offset=offset)
     )
 
 

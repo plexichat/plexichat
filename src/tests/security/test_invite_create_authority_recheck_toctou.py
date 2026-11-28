@@ -74,9 +74,7 @@ def _revoke_in_gap(server_manager, owner, role, remaining):
     return real_require, calls
 
 
-def test_invite_create_denied_when_permission_revoked_in_gap(
-    server_manager, two_users
-):
+def test_invite_create_denied_when_permission_revoked_in_gap(server_manager, two_users):
     server, owner, actor, role, channel = _setup(server_manager, two_users)
     assert server_manager.has_permission(actor.id, server.id, "invites.create") is True
 

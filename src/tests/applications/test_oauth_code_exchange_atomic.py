@@ -104,21 +104,15 @@ def test_new_token_failure_rolls_back_code_consume(app_manager, test_user):
 
     with patch.object(db, "execute", execute):
         with pytest.raises(_InjectedWriteFailure):
-            flow.exchange_code(
-                app.id, client_secret, cast(Any, code.code), REDIRECT
-            )
+            flow.exchange_code(app.id, client_secret, cast(Any, code.code), REDIRECT)
 
     state["armed"] = False
     assert state["fired"], "the new-token write was never reached"
 
     # The code consume must have rolled back: the code is still redeemable.
-    row = db.fetch_one(
-        "SELECT used FROM app_oauth_codes WHERE id = ?", (code.id,)
-    )
+    row = db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (code.id,))
     assert row["used"] == 0, "code consume survived a failed new-token write"
 
     # ...and it can still be exchanged into a grant.
-    grant = flow.exchange_code(
-        app.id, client_secret, cast(Any, code.code), REDIRECT
-    )
+    grant = flow.exchange_code(app.id, client_secret, cast(Any, code.code), REDIRECT)
     assert grant.id

@@ -150,8 +150,10 @@ def test_legacy_repo_keeps_viewer_scoped_probes_and_order():
 
 @pytest.mark.messaging
 def test_bulk_settings_query_is_one_bounded_grouped_lookup():
-    db_rows = [{"id": c, "read_receipts_enabled": 0 if c in DISABLED else 1}
-               for c in (701, 702, 703)]
+    db_rows = [
+        {"id": c, "read_receipts_enabled": 0 if c in DISABLED else 1}
+        for c in (701, 702, 703)
+    ]
     calls = []
 
     class _DB:

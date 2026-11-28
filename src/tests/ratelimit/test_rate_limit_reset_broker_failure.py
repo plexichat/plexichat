@@ -39,9 +39,7 @@ class _StubBroker:
     def delete(self, *keys):
         self.delete_calls.append(tuple(keys))
         # Local ownership must still be held when the broker teardown runs.
-        self.local_at_delete.append(
-            [k for k in rl._mem_rate_limits if k in keys]
-        )
+        self.local_at_delete.append([k for k in rl._mem_rate_limits if k in keys])
         if not self.ok:
             raise ValkeyOperationError("broker unavailable")
         removed = 0

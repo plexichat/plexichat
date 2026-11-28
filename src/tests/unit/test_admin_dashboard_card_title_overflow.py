@@ -63,9 +63,9 @@ def test_card_title_holds_unbounded_dynamic_text():
     assert 'class="card-title" id="access-token-detail-title"' in html, (
         "expected a card-title element for the access-token detail panel"
     )
-    assert "setText('access-token-detail-title'" in sec and "token.name||token.id" in sec, (
-        "the token card title is set from an unbounded token name / id"
-    )
+    assert (
+        "setText('access-token-detail-title'" in sec and "token.name||token.id" in sec
+    ), "the token card title is set from an unbounded token name / id"
     assert '<span class="card-title">${esc(c.name||c.instance_url)}</span>' in acct, (
         "PlexiJoin card titles are set from an unbounded instance URL"
     )

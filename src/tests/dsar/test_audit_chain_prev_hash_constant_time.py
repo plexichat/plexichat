@@ -76,9 +76,7 @@ def _short_circuit_prev_hash_comparisons(fn):
             continue
         if not any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops):
             continue
-        sides = [ast.unparse(node.left)] + [
-            ast.unparse(c) for c in node.comparators
-        ]
+        sides = [ast.unparse(node.left)] + [ast.unparse(c) for c in node.comparators]
         if "stored_prev_hash" in sides and "expected_prev_hash" in sides:
             offenders.append(f"line {node.lineno}: {' '.join(sides)}")
     return offenders
@@ -191,9 +189,7 @@ def test_tampered_non_genesis_prev_hash_still_rejected(tmp_path):
     rows = _rows(path)
     assert rows[1]["prev_hash"] == rows[0]["checksum"]
     rows[1]["prev_hash"] = "0" * 64
-    path.write_text(
-        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
-    )
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     valid, _count, error = log.verify_chain()
     assert valid is False
     assert "prev_hash mismatch" in error

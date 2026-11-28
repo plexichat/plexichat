@@ -45,9 +45,7 @@ async def _list():
     return await bookmarks_mod.list_bookmarks(
         conversation_id=None,
         limit=50,
-        current_user=cast(
-            TokenInfo, SimpleNamespace(user_id=7, token_type="user")
-        ),
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=7, token_type="user")),
     )
 
 

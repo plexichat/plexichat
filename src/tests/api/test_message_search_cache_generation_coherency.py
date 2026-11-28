@@ -67,10 +67,16 @@ def _wire_cold_path(monkeypatch):
     monkeypatch.setattr(search_routes.api, "get_embeds", lambda: None)
     monkeypatch.setattr(search_routes.api, "get_polls", lambda: None)
     monkeypatch.setattr(search_routes.api, "get_db", lambda: None)
-    monkeypatch.setattr(search_routes, "batch_attachment_file_ids", lambda msgs, **kw: msgs)
-    monkeypatch.setattr(search_routes, "batch_embed_suppressed_ids", lambda ids, **kw: set())
+    monkeypatch.setattr(
+        search_routes, "batch_attachment_file_ids", lambda msgs, **kw: msgs
+    )
+    monkeypatch.setattr(
+        search_routes, "batch_embed_suppressed_ids", lambda ids, **kw: set()
+    )
     monkeypatch.setattr(search_routes, "batch_poll_results", lambda msgs, uid, **kw: {})
-    monkeypatch.setattr(search_routes, "_message_to_response", lambda msg, **kw: msg.content)
+    monkeypatch.setattr(
+        search_routes, "_message_to_response", lambda msg, **kw: msg.content
+    )
     return fake
 
 

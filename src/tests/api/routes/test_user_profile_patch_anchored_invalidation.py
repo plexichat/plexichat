@@ -105,7 +105,9 @@ def test_patch_profile_invalidation_anchors_the_id(monkeypatch):
 def test_avatar_url_write_invalidation_anchors_the_id(monkeypatch):
     patterns = _record_patterns(monkeypatch)
     monkeypatch.setattr(
-        api, "get_avatars", lambda: SimpleNamespace(get_user_avatar=lambda uid: object())
+        api,
+        "get_avatars",
+        lambda: SimpleNamespace(get_user_avatar=lambda uid: object()),
     )
     monkeypatch.setattr(
         api, "get_db", lambda: SimpleNamespace(execute=lambda *a, **k: None)

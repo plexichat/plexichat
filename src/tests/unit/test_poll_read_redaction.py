@@ -29,9 +29,7 @@ _CANARY_O = f"option note token={_SECRET}"
 
 
 def _option(oid, text):
-    return SimpleNamespace(
-        id=oid, poll_id=100, text=text, position=oid, vote_count=0
-    )
+    return SimpleNamespace(id=oid, poll_id=100, text=text, position=oid, vote_count=0)
 
 
 def _poll():

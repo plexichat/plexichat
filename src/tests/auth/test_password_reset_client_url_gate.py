@@ -20,11 +20,11 @@ pytestmark = pytest.mark.unit
 
 SAFE = "https://client.example"
 BAD = (
-    "https://user:pass@client.example",             # credential-bearing config
-    "javascript:alert(1)",                          # non-http scheme
-    "data:text/html,x",                             # non-http scheme
-    r"https://client.example\@169.254.169.254/",    # parser differential
-    "https://client.example/\nInjected: 1",         # control character
+    "https://user:pass@client.example",  # credential-bearing config
+    "javascript:alert(1)",  # non-http scheme
+    "data:text/html,x",  # non-http scheme
+    r"https://client.example\@169.254.169.254/",  # parser differential
+    "https://client.example/\nInjected: 1",  # control character
 )
 
 

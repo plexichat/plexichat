@@ -45,9 +45,7 @@ def _emit_device_revocation(user_id: int, session_ids: List[int]) -> None:
                 "session_revoked",
                 detail={
                     "revoke": True,
-                    "session_ids": ids[
-                        start : start + _MAX_DEVICE_REVOCATION_SESSIONS
-                    ],
+                    "session_ids": ids[start : start + _MAX_DEVICE_REVOCATION_SESSIONS],
                 },
             )
     except Exception as exc:
@@ -149,7 +147,10 @@ class DeviceMixin(AuthManagerProtocol):
         borrowed from somebody else's listing can never widen this result.
         """
         safe_limit = bounded_int(
-            limit, "limit", minimum=1, maximum=MAX_DEVICES_PAGE,
+            limit,
+            "limit",
+            minimum=1,
+            maximum=MAX_DEVICES_PAGE,
             default=MAX_DEVICES_PAGE,
         )
         safe_offset = bounded_int(

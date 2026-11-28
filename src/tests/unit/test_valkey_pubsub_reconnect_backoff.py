@@ -98,8 +98,10 @@ def _swap_in_replacement(monkeypatch, pubsub, replacement, async_=False):
         return True
 
     if async_:
+
         async def _fake_async(self):
             return _fake(self)
+
         monkeypatch.setattr(ValkeyClientBase, base_method, _fake_async)
     else:
         monkeypatch.setattr(ValkeyClientBase, base_method, _fake)

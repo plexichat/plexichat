@@ -21,9 +21,7 @@ from src.core.database.core.execution import _query_reads_auth_session_state
 
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
-_SESSION_SQL = (
-    "SELECT id, user_id, revoked, token_hash FROM auth_sessions WHERE id = ?"
-)
+_SESSION_SQL = "SELECT id, user_id, revoked, token_hash FROM auth_sessions WHERE id = ?"
 _SESSION_ID = 981_002
 
 
@@ -100,9 +98,11 @@ def test_warm_revoked_zero_row_cannot_mask_sibling_revoke(db, test_user):
         "UPDATE auth_sessions SET revoked = 1 WHERE id = ?",
         (_SESSION_ID,),
     )
-    committed = sqlite3.connect(db.config["path"]).execute(
-        "SELECT revoked FROM auth_sessions WHERE id = ?", (_SESSION_ID,)
-    ).fetchone()[0]
+    committed = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT revoked FROM auth_sessions WHERE id = ?", (_SESSION_ID,))
+        .fetchone()[0]
+    )
     assert committed == 1, "the sibling revoke must really be committed"
 
     fresh = db.fetch_one(_SESSION_SQL, (_SESSION_ID,))

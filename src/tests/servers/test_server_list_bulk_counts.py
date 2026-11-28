@@ -50,9 +50,7 @@ class _BulkDB:
             cc, rc = c.get("channel_count", 0), c.get("role_count", 0)
             # A GROUP BY emits no row for an id with no channels and no roles.
             if cc or rc:
-                rows.append(
-                    {"server_id": sid, "channel_count": cc, "role_count": rc}
-                )
+                rows.append({"server_id": sid, "channel_count": cc, "role_count": rc})
         return rows
 
     def fetch_one(self, query, params=None):
@@ -91,8 +89,7 @@ class _SQLSpy:
 class TestBulkCountHydration:
     def test_one_statement_per_bounded_chunk_with_dedup(self):
         counts = {
-            i: {"channel_count": i % 4, "role_count": i % 3}
-            for i in range(1, 1201)
+            i: {"channel_count": i % 4, "role_count": i % 3} for i in range(1, 1201)
         }
         db = _BulkDB(counts)
 
@@ -143,9 +140,7 @@ class TestServerListSurface:
 
         for idx, s in enumerate(targets):
             for _ in range(idx + 1):
-                server_manager.create_channel(
-                    owner.id, s.id, _unique("bulk-ch")
-                )
+                server_manager.create_channel(owner.id, s.id, _unique("bulk-ch"))
                 role = server_manager.create_role(
                     user_id=owner.id,
                     server_id=s.id,

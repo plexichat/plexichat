@@ -37,7 +37,11 @@ class _DedupDB:
         norm = " ".join(str(sql).split()).lower()
         if "count(*) as count from media_hash_reports" in norm:
             self.count_keys.append(tuple(params))
-            n = sum(1 for h, status in self.reports if h == params[0] and status == "pending")
+            n = sum(
+                1
+                for h, status in self.reports
+                if h == params[0] and status == "pending"
+            )
             return {"count": n}
         if "select reason from media_blocked_hashes" in norm:
             self.lookup_keys.append(tuple(params))

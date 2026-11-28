@@ -53,8 +53,7 @@ def test_audit_head_temp_symlink_cannot_redirect_write(tmp_path):
 
     # The planted symlink must never be written through.
     assert victim.read_text() == sentinel, (
-        "audit head write followed a planted symlink and clobbered an "
-        "arbitrary file"
+        "audit head write followed a planted symlink and clobbered an arbitrary file"
     )
     assert head_path.is_file() and not head_path.is_symlink()
     assert json.loads(head_path.read_text())["count"] == 1

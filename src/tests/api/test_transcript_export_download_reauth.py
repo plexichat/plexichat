@@ -78,8 +78,7 @@ def export_env(db, messaging_manager, server_manager, two_users, monkeypatch, tm
         "message_count": 1,
         "file_path": str(path),
         "file_url": (
-            f"/channels/{channel.conversation_id}/messages/export/"
-            f"{EXPORT_ID}/download"
+            f"/channels/{channel.conversation_id}/messages/export/{EXPORT_ID}/download"
         ),
         "expires_at": int(_time.time()) + 3600,
         "created_at": _time.time(),
@@ -105,9 +104,7 @@ async def _download(uid, name, conv_id):
 @pytest.mark.asyncio
 async def test_still_authorized_owner_can_download(export_env):
     env = export_env
-    response = await _download(
-        env["member"].id, "m", env["channel"].conversation_id
-    )
+    response = await _download(env["member"].id, "m", env["channel"].conversation_id)
     assert response.status_code == 200
 
 

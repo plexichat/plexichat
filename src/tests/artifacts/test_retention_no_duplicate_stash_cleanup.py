@@ -42,9 +42,7 @@ def test_retention_job_does_not_duplicate_stash_cleanup(db, monkeypatch):
     monkeypatch.setattr(retention, "purge_expired", _purge)
     monkeypatch.setattr(stash_module, "StashManager", GuardStashManager)
 
-    job = retention.RetentionCleanupJob(
-        db, {"retention": {"purge_expired": True}}
-    )
+    job = retention.RetentionCleanupJob(db, {"retention": {"purge_expired": True}})
     result = job.run_once()
 
     # The core artifact cycle still runs exactly once.

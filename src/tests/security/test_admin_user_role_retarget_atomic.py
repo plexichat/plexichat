@@ -155,9 +155,7 @@ def _update(db):
             patch.object(api, "get_db", return_value=db),
             patch.object(perm_core, "log_admin_action"),
             patch.object(au, "invalidate_privilege_caches"),
-            patch.object(
-                perm_core, "get_admin_granted_permissions", return_value=HELD
-            ),
+            patch.object(perm_core, "get_admin_granted_permissions", return_value=HELD),
         ):
             stack.enter_context(patcher)
         return asyncio.run(

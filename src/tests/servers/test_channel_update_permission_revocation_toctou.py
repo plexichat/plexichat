@@ -63,7 +63,9 @@ def _revoke_in_gap(server_manager, owner, role):
     return real_require, calls
 
 
-def test_update_channel_denied_when_permission_revoked_in_gap(server_manager, two_users):
+def test_update_channel_denied_when_permission_revoked_in_gap(
+    server_manager, two_users
+):
     server, owner, actor, role, channel = _setup(server_manager, two_users)
     assert server_manager.has_permission(actor.id, server.id, "channels.manage") is True
 
@@ -83,7 +85,9 @@ def test_update_channel_denied_when_permission_revoked_in_gap(server_manager, tw
 
 def test_update_channel_allowed_when_permission_unchanged(server_manager, two_users):
     server, _owner, actor, _role, channel = _setup(server_manager, two_users)
-    updated = server_manager.update_channel(actor.id, channel.id, name="renamed-by-actor")
+    updated = server_manager.update_channel(
+        actor.id, channel.id, name="renamed-by-actor"
+    )
     assert updated.name == "renamed-by-actor"
     row = server_manager._db.fetch_one(
         "SELECT name FROM srv_channels WHERE id = ?", (channel.id,)

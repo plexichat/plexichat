@@ -102,7 +102,10 @@ def _committed_status(db) -> str:
 def test_connection_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_CONN_SQL) is True
     # Scoping control: an unrelated SELECT stays cacheable.
-    assert _query_reads_auth_state("SELECT id FROM telemetry_response_times WHERE id = ?") is False
+    assert (
+        _query_reads_auth_state("SELECT id FROM telemetry_response_times WHERE id = ?")
+        is False
+    )
 
 
 def test_sibling_deactivation_is_not_masked_by_warm_query_cache(db):
@@ -116,7 +119,9 @@ def test_sibling_deactivation_is_not_masked_by_warm_query_cache(db):
 
     db._cache_put(_CACHE_KEY, dict(warm), db._query_cache_ttl)
     with db._query_cache_lock:
-        assert _CACHE_KEY in db._query_cache, "non-vacuity: stale active row must be cached"
+        assert _CACHE_KEY in db._query_cache, (
+            "non-vacuity: stale active row must be cached"
+        )
 
     _set_status_remotely(db, "broken")
     assert _committed_status(db) == "broken", "deactivation must really be committed"
@@ -171,9 +176,7 @@ def test_send_message_gate_is_fresh_after_peer_deactivation(db):
     _set_status_remotely(db, "broken")
     assert _committed_status(db) == "broken"
 
-    result = asyncio.run(
-        mgr.send_message(_CONN_ID, "ping", {"nonce": "n1"})
-    )
+    result = asyncio.run(mgr.send_message(_CONN_ID, "ping", {"nonce": "n1"}))
     assert posted == [], (
         "stale active status let send_message sign/send to a deactivated link"
     )

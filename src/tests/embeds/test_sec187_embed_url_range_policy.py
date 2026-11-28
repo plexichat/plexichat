@@ -19,11 +19,11 @@ from src.core.embeds.validator.url_validation import validate_url
 
 
 BYPASS_RANGES = [
-    "https://100.64.0.1/x",             # RFC 6598 CGNAT (low end)
-    "https://100.127.255.254/x",        # RFC 6598 CGNAT (high end)
-    "https://[::ffff:100.64.0.1]/x",    # IPv4-mapped CGNAT
+    "https://100.64.0.1/x",  # RFC 6598 CGNAT (low end)
+    "https://100.127.255.254/x",  # RFC 6598 CGNAT (high end)
+    "https://[::ffff:100.64.0.1]/x",  # IPv4-mapped CGNAT
     "https://[64:ff9b::100.64.0.1]/x",  # NAT64 embedding a CGNAT address
-    "https://[fec0::1]/x",              # deprecated IPv6 site-local
+    "https://[fec0::1]/x",  # deprecated IPv6 site-local
 ]
 
 

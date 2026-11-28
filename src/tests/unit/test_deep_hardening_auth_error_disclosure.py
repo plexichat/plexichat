@@ -127,6 +127,7 @@ def test_rate_limited_retry_after_rejects_invalid_and_negative_values():
         RATE_LIMIT_RETRY_AFTER_SECONDS
     )
 
+
 def test_oauth_hash_fields_not_in_repr_or_str():
     """Every credential-bearing field on the OAuth records must stay hidden.
 
@@ -204,4 +205,6 @@ def test_oauth_hash_fields_not_in_repr_or_str():
     for obj in (token, code):
         for f in fields(obj):
             if f.name in hidden:
-                assert f.repr is False, f"{type(obj).__name__}.{f.name} has repr enabled"
+                assert f.repr is False, (
+                    f"{type(obj).__name__}.{f.name} has repr enabled"
+                )

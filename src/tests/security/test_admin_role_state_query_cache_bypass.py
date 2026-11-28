@@ -129,17 +129,13 @@ def test_admin_role_state_reads_are_classified():
     assert _query_reads_admin_role_assignment_state(_ROLE_SQL) is True
     assert _query_reads_admin_role_state(_PERM_SQL) is True
     assert (
-        _query_reads_admin_role_state(
-            "SELECT position FROM admin_roles WHERE id = ?"
-        )
+        _query_reads_admin_role_state("SELECT position FROM admin_roles WHERE id = ?")
         is True
     )
     # Scoping controls: near-miss names and unrelated authz tables stay
     # cacheable -- table-boundary precise, word-boundary matching.
     assert (
-        _query_reads_admin_role_state(
-            "SELECT id FROM admin_roles_audit WHERE id = ?"
-        )
+        _query_reads_admin_role_state("SELECT id FROM admin_roles_audit WHERE id = ?")
         is False
     )
     assert (
@@ -196,7 +192,9 @@ def test_warm_admin_role_payload_cannot_mask_sibling_permission_narrowing(db):
 
     _force_stale_one(db, params, warm)
 
-    _remote_write(db, "UPDATE admin_roles SET permissions = ? WHERE id = ?", ("{}", _ROLE_ID))
+    _remote_write(
+        db, "UPDATE admin_roles SET permissions = ? WHERE id = ?", ("{}", _ROLE_ID)
+    )
     conn = sqlite3.connect(db.config["path"])
     try:
         committed = conn.execute(

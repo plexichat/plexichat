@@ -22,8 +22,7 @@ def _mint_method():
     return next(
         n
         for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef)
-        and n.name == "create_ws_ticket_for_session"
+        if isinstance(n, ast.FunctionDef) and n.name == "create_ws_ticket_for_session"
     )
 
 

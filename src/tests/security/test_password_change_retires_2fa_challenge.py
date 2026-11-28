@@ -63,13 +63,17 @@ def _isolated_replay_cache(monkeypatch):
     )
 
 
-def test_change_password_retires_outstanding_2fa_challenge(db, auth_manager, monkeypatch):
+def test_change_password_retires_outstanding_2fa_challenge(
+    db, auth_manager, monkeypatch
+):
     _isolated_replay_cache(monkeypatch)
     user, secret = _seed_2fa_user(auth_manager, "sec_z4_change_pw")
     challenge = _new_challenge(auth_manager, user.id)
     assert _used(db, challenge.id) == 0  # non-vacuous: live before the rotation
 
-    assert auth_manager.change_password(user.id, "TestPass123!", "NewSecure456!") is True
+    assert (
+        auth_manager.change_password(user.id, "TestPass123!", "NewSecure456!") is True
+    )
 
     assert _used(db, challenge.id) == 1, (
         "password change must retire the outstanding 2FA challenge"
@@ -82,11 +86,15 @@ def test_change_password_retires_outstanding_2fa_challenge(db, auth_manager, mon
     # unrelated breakage of this account's 2FA setup.
     fresh = _new_challenge(auth_manager, user.id)
     assert _used(db, fresh.id) == 0
-    result = auth_manager.complete_2fa(fresh.token, _fresh_code(secret, seconds_ahead=35))
+    result = auth_manager.complete_2fa(
+        fresh.token, _fresh_code(secret, seconds_ahead=35)
+    )
     assert result.status.value == "success"
 
 
-def test_reset_password_retires_outstanding_2fa_challenge(db, auth_manager, monkeypatch):
+def test_reset_password_retires_outstanding_2fa_challenge(
+    db, auth_manager, monkeypatch
+):
     _isolated_replay_cache(monkeypatch)
     user, secret = _seed_2fa_user(auth_manager, "sec_z4_reset_pw")
     challenge = _new_challenge(auth_manager, user.id)
@@ -111,5 +119,7 @@ def test_reset_password_retires_outstanding_2fa_challenge(db, auth_manager, monk
 
     fresh = _new_challenge(auth_manager, user.id)
     assert _used(db, fresh.id) == 0
-    result = auth_manager.complete_2fa(fresh.token, _fresh_code(secret, seconds_ahead=35))
+    result = auth_manager.complete_2fa(
+        fresh.token, _fresh_code(secret, seconds_ahead=35)
+    )
     assert result.status.value == "success"

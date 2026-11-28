@@ -26,9 +26,7 @@ from src.core.security.hardening import (
 from ..exceptions import StorageError
 
 
-def validate_media_base_url(
-    value: Any, default: str, field: str, backend: str
-) -> str:
+def validate_media_base_url(value: Any, default: str, field: str, backend: str) -> str:
     """Return a configured media base URL that passed the shared shape gate.
 
     ``default`` (the documented same-origin path) and other single-slash

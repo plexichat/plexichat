@@ -105,6 +105,4 @@ def test_native_s3_presign_expiry_is_capped():
     before = _now_ms()
     signed = _Signer().sign_url(1, expires_in=10 * 365 * 24 * 3600)
     assert seen["expires_in"] == MAX_SIGNED_URL_EXPIRY_SECONDS
-    assert (
-        (signed.expires_at - before) / 1000.0 <= MAX_SIGNED_URL_EXPIRY_SECONDS + 2
-    )
+    assert (signed.expires_at - before) / 1000.0 <= MAX_SIGNED_URL_EXPIRY_SECONDS + 2

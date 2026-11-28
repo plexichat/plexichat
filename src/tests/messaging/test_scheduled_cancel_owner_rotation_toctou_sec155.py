@@ -89,9 +89,7 @@ def _row(conn):
 @pytest.mark.messaging
 def test_author_rotation_between_read_and_write_denies_cancel():
     conn = _make_db()
-    db = _RotateOnWriteDB(
-        conn, "UPDATE msg_scheduled SET author_id = 2 WHERE id = 5"
-    )
+    db = _RotateOnWriteDB(conn, "UPDATE msg_scheduled SET author_id = 2 WHERE id = 5")
     service = _service(db)
 
     with pytest.raises(PermissionError):
@@ -105,8 +103,7 @@ def test_dispatch_rotation_between_read_and_write_denies_cancel():
     conn = _make_db()
     db = _RotateOnWriteDB(
         conn,
-        "UPDATE msg_scheduled SET status = 'dispatching', message_id = 99 "
-        "WHERE id = 5",
+        "UPDATE msg_scheduled SET status = 'dispatching', message_id = 99 WHERE id = 5",
     )
     service = _service(db)
 

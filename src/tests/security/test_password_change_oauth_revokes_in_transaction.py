@@ -88,20 +88,30 @@ def _add_live_oauth_credentials(db, uid):
         "INSERT INTO app_oauth_codes "
         "(id, application_id, user_id, code_hash, redirect_uri, scopes, expires_at, created_at, used) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-        (cid, aid, uid, "sec6-oauth-code-hash", "https://client.test/cb", "[]",
-         now + 3_600_000, now),
+        (
+            cid,
+            aid,
+            uid,
+            "sec6-oauth-code-hash",
+            "https://client.test/cb",
+            "[]",
+            now + 3_600_000,
+            now,
+        ),
     )
     return tid, cid
 
 
 def _hash(db, uid):
-    return db.fetch_one(
-        "SELECT password_hash FROM auth_users WHERE id = ?", (uid,)
-    )["password_hash"]
+    return db.fetch_one("SELECT password_hash FROM auth_users WHERE id = ?", (uid,))[
+        "password_hash"
+    ]
 
 
 @pytest.mark.parametrize("needle", _POST_OAUTH_REVOKES)
-def test_later_revoke_failure_rolls_back_oauth_too(db, auth_manager, monkeypatch, needle):
+def test_later_revoke_failure_rolls_back_oauth_too(
+    db, auth_manager, monkeypatch, needle
+):
     user = _register(db, auth_manager)
     uid = user.id
     _add_live_session(db, uid)
@@ -126,15 +136,21 @@ def test_later_revoke_failure_rolls_back_oauth_too(db, auth_manager, monkeypatch
     assert _hash(db, uid) == before_hash, "password hash survived a failed revoke"
     assert auth_manager.verify_user_password(uid, OLD) is True
     assert auth_manager.verify_user_password(uid, NEW) is False
-    session = db.fetch_one("SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,))
+    session = db.fetch_one(
+        "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
+    )
     assert session["revoked"] == 0, "earlier session revoke was not rolled back"
     token = db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,))
     assert token["revoked"] == 0, "OAuth grant was revoked outside the rolled-back txn"
     code = db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (cid,))
-    assert code["used"] == 0, "authorization code was consumed outside the rolled-back txn"
+    assert code["used"] == 0, (
+        "authorization code was consumed outside the rolled-back txn"
+    )
 
 
-def test_oauth_revoke_failure_aborts_without_partial_state(db, auth_manager, monkeypatch):
+def test_oauth_revoke_failure_aborts_without_partial_state(
+    db, auth_manager, monkeypatch
+):
     """A failed OAuth revoke itself must still abort the whole change."""
     user = _register(db, auth_manager)
     uid = user.id
@@ -159,13 +175,22 @@ def test_oauth_revoke_failure_aborts_without_partial_state(db, auth_manager, mon
 
     assert _hash(db, uid) == before_hash
     assert auth_manager.verify_user_password(uid, NEW) is False
-    assert db.fetch_one(
-        "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
-    )["revoked"] == 0
-    assert db.fetch_one(
-        "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,)
-    )["revoked"] == 0
-    assert db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (cid,))["used"] == 0
+    assert (
+        db.fetch_one("SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,))[
+            "revoked"
+        ]
+        == 0
+    )
+    assert (
+        db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,))[
+            "revoked"
+        ]
+        == 0
+    )
+    assert (
+        db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (cid,))["used"]
+        == 0
+    )
 
 
 def test_success_still_revokes_oauth_and_password(db, auth_manager):
@@ -181,10 +206,19 @@ def test_success_still_revokes_oauth_and_password(db, auth_manager):
     assert _hash(db, uid) != before_hash
     assert auth_manager.verify_user_password(uid, OLD) is False
     assert auth_manager.verify_user_password(uid, NEW) is True
-    assert db.fetch_one(
-        "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
-    )["revoked"] == 1
-    assert db.fetch_one(
-        "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,)
-    )["revoked"] == 1
-    assert db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (cid,))["used"] == 1
+    assert (
+        db.fetch_one("SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,))[
+            "revoked"
+        ]
+        == 1
+    )
+    assert (
+        db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,))[
+            "revoked"
+        ]
+        == 1
+    )
+    assert (
+        db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (cid,))["used"]
+        == 1
+    )

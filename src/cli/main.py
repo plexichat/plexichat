@@ -536,7 +536,10 @@ def _cmd_create_config(args: argparse.Namespace) -> None:
     directory are never write targets. If a config file already exists at the
     chosen location, the command is a no-op and reports the existing path.
     """
-    candidates = [(str(directory), "user config directory") for directory in writable_config_dirs()]
+    candidates = [
+        (str(directory), "user config directory")
+        for directory in writable_config_dirs()
+    ]
 
     target_dir: Optional[str] = None
     target_source: Optional[str] = None

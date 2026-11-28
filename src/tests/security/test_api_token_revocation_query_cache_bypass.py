@@ -60,8 +60,7 @@ def test_auth_token_state_reads_bypass_query_cache():
     assert _query_reads_auth_token_state(_LOOKUP_SQL) is True
     # Scoping controls: other credential state is classified separately.
     assert (
-        _query_reads_auth_token_state("SELECT id FROM auth_users WHERE id = ?")
-        is False
+        _query_reads_auth_token_state("SELECT id FROM auth_users WHERE id = ?") is False
     )
     assert (
         _query_reads_auth_token_state("SELECT * FROM webhook_webhooks WHERE id = ?")
@@ -79,9 +78,9 @@ def test_warm_revoked_row_cannot_mask_sibling_revoke(db, auth_manager):
     _remote_write(
         db, "UPDATE auth_api_access_tokens SET revoked = 1 WHERE id = ?", (tid,)
     )
-    stored = sqlite3.connect(db.config["path"]).execute(
-        _RECHECK_SQL, (tid,)
-    ).fetchone()[0]
+    stored = (
+        sqlite3.connect(db.config["path"]).execute(_RECHECK_SQL, (tid,)).fetchone()[0]
+    )
     assert stored == 1, "the sibling revoke must really be committed"
 
     assert db.fetch_one(_RECHECK_SQL, (tid,)) == {"revoked": 1}
@@ -94,17 +93,17 @@ def test_sibling_revoke_denies_warm_verify_verdict(db, auth_manager):
     tid = int(token.id)
 
     assert (
-        mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)
-        is True
+        mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA) is True
     )
 
     _force_stale(db, _RECHECK_SQL, (tid,), {"revoked": 0})
     _remote_write(
         db, "UPDATE auth_api_access_tokens SET revoked = 1 WHERE id = ?", (tid,)
     )
-    assert sqlite3.connect(db.config["path"]).execute(
-        _RECHECK_SQL, (tid,)
-    ).fetchone()[0] == 1
+    assert (
+        sqlite3.connect(db.config["path"]).execute(_RECHECK_SQL, (tid,)).fetchone()[0]
+        == 1
+    )
 
     assert (
         mgr.verify_api_access_token(token.token, ip_address=_IP, user_agent=_UA)

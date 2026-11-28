@@ -61,8 +61,7 @@ def db(tmp_path):
         "created_at INTEGER, updated_at INTEGER)"
     )
     instance.execute(
-        "INSERT INTO sum_workbooks (id, owner_id, title, deleted) "
-        "VALUES (?, ?, ?, 0)",
+        "INSERT INTO sum_workbooks (id, owner_id, title, deleted) VALUES (?, ?, ?, 0)",
         (_WORKBOOK_ID, 1, "soft-delete-target"),
     )
     with instance._query_cache_lock:

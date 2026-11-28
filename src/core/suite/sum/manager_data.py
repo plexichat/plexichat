@@ -92,7 +92,10 @@ class SumManagerData(SumManagerProtocol):
                 guard_cells.append({"row": overlap_start, "column": column_start})
         if guard_cells:
             self._check_range_permissions(
-                int(workbook_id), int(sheet_id), guard_cells, user_id,
+                int(workbook_id),
+                int(sheet_id),
+                guard_cells,
+                user_id,
                 workbook=workbook,
             )
 

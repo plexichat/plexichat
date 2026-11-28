@@ -76,13 +76,21 @@ def _evaluate(source: str) -> tuple[bool, str]:
     except SyntaxError as exc:
         return False, f"source does not parse: {exc}"
     cls = next(
-        (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AuditChain"),
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "AuditChain"
+        ),
         None,
     )
     if cls is None:
         return False, "AuditChain class missing"
     fn = next(
-        (n for n in cls.body if isinstance(n, _FUNC_TYPES) and n.name == "verify_chain"),
+        (
+            n
+            for n in cls.body
+            if isinstance(n, _FUNC_TYPES) and n.name == "verify_chain"
+        ),
         None,
     )
     if fn is None:

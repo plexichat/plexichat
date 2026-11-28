@@ -56,9 +56,7 @@ def test_simple_counter_key_is_outside_bucket_glob(monkeypatch) -> None:
 
     assert allowed is True
     assert remaining == 4
-    assert client.keys_seen == [
-        "counter:invites:redeem-guess:ip:203.0.113.7:user:42"
-    ]
+    assert client.keys_seen == ["counter:invites:redeem-guess:ip:203.0.113.7:user:42"]
     assert fnmatch.fnmatch(client.keys_seen[0], BUCKET_GLOB) is False
 
 

@@ -73,14 +73,14 @@ def test_empty_public_url_stays_disabled():
 @pytest.mark.parametrize(
     "public_url",
     [
-        "https://user:pass@cdn.example.com",          # embedded credentials
+        "https://user:pass@cdn.example.com",  # embedded credentials
         "https://169.254.169.254\\@cdn.example.com",  # backslash authority
-        "https://cdn.example.com/\nX: 1",             # control characters
-        "javascript:alert(1)",                        # non-http scheme
-        "data:text/html,<script>alert(1)</script>",   # non-http scheme
-        "file:///etc/passwd",                         # non-http scheme
-        "not-a-url",                                  # not absolute
-        "https://[::1",                               # malformed IPv6 literal
+        "https://cdn.example.com/\nX: 1",  # control characters
+        "javascript:alert(1)",  # non-http scheme
+        "data:text/html,<script>alert(1)</script>",  # non-http scheme
+        "file:///etc/passwd",  # non-http scheme
+        "not-a-url",  # not absolute
+        "https://[::1",  # malformed IPv6 literal
     ],
 )
 def test_unsafe_public_url_rejected(public_url):

@@ -97,27 +97,26 @@ def _manager(reported):
         (-1, False),
         (0, False),
         (False, False),
-        (True, False),   # bool is an int subclass: the actual bypass
+        (True, False),  # bool is an int subclass: the actual bypass
         (1, True),
     ],
     ids=["none", "negative", "zero", "false", "true", "one"],
 )
 def test_authentication_consume_rowcount_bool_matrix(reported, allowed):
     mgr, db = _manager(reported)
-    with patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True), patch(
-        "src.core.auth.passkeys.verify_authentication_response",
-        return_value=SimpleNamespace(new_sign_count=1),
+    with (
+        patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True),
+        patch(
+            "src.core.auth.passkeys.verify_authentication_response",
+            return_value=SimpleNamespace(new_sign_count=1),
+        ),
     ):
         if allowed:
-            result = mgr.verify_authentication(
-                "challenge-1", {"id": "credential-1"}
-            )
+            result = mgr.verify_authentication("challenge-1", {"id": "credential-1"})
             assert result["user_id"] == 1
         else:
             with pytest.raises(ValueError, match="already used"):
-                mgr.verify_authentication(
-                    "challenge-1", {"id": "credential-1"}
-                )
+                mgr.verify_authentication("challenge-1", {"id": "credential-1"})
             # A denied claim must not reach post-success bookkeeping.
             assert db.post_success_writes == []
 
@@ -128,7 +127,7 @@ def test_authentication_consume_rowcount_bool_matrix(reported, allowed):
 
 def test_authentication_guard_excludes_bool_in_committed_source():
     source = inspect.getsource(PasskeyManager.verify_authentication)
-    segment = source[source.index("consume_rowcount"):]
+    segment = source[source.index("consume_rowcount") :]
     assert "not isinstance(consume_rowcount, int)" in segment
     assert "isinstance(consume_rowcount, bool)" in segment
     assert "consume_rowcount < 1" in segment

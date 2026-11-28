@@ -83,7 +83,9 @@ def _register_and_login(auth_manager):
     return user, result.token
 
 
-def _signed_response(attachment_media_dir, test_client, db, media_manager, auth_manager):
+def _signed_response(
+    attachment_media_dir, test_client, db, media_manager, auth_manager
+):
     user, _token = _register_and_login(auth_manager)
     result = media_manager.upload_file(
         user_id=user.id,
@@ -119,8 +121,7 @@ def test_signed_media_body_is_never_cacheable(
     )
     value = str(resp.headers.get("cache-control", "")).lower()
     assert not _is_reusable(value), (
-        "a body behind a signed bearer URL must not be cacheable, "
-        f"got {value!r}"
+        f"a body behind a signed bearer URL must not be cacheable, got {value!r}"
     )
     assert "no-store" in value, f"expected no-store, got {value!r}"
 

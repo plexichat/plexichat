@@ -509,9 +509,7 @@ class AuditChain:
                 + ',"entry":'
                 + content
                 + ","
-                + _canonical(
-                    {"key_id": record["key_id"], "prev": record["prev"]}
-                )[1:]
+                + _canonical({"key_id": record["key_id"], "prev": record["prev"]})[1:]
             )
 
             # Append-only: the audit file is never opened in "w"/"r+" mode and

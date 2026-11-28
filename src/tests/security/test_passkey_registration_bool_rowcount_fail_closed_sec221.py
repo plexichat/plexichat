@@ -95,27 +95,26 @@ def _reg_verification():
         (-1, False),
         (0, False),
         (False, False),
-        (True, False),   # bool is an int subclass: the actual bypass
+        (True, False),  # bool is an int subclass: the actual bypass
         (1, True),
     ],
     ids=["none", "negative", "zero", "false", "true", "one"],
 )
 def test_registration_consume_rowcount_bool_matrix(reported, allowed):
     mgr, db = _manager(reported)
-    with patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True), patch(
-        "src.core.auth.passkeys.verify_registration_response",
-        return_value=_reg_verification(),
+    with (
+        patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True),
+        patch(
+            "src.core.auth.passkeys.verify_registration_response",
+            return_value=_reg_verification(),
+        ),
     ):
         if allowed:
-            result = mgr.verify_registration(
-                1, "challenge-1", {"id": "credential-1"}
-            )
+            result = mgr.verify_registration(1, "challenge-1", {"id": "credential-1"})
             assert result.user_id == 1
         else:
             with pytest.raises(ValueError, match="already used"):
-                mgr.verify_registration(
-                    1, "challenge-1", {"id": "credential-1"}
-                )
+                mgr.verify_registration(1, "challenge-1", {"id": "credential-1"})
             # A denied claim must not reach post-success bookkeeping.
             assert db.post_success_writes == []
 
@@ -126,7 +125,7 @@ def test_registration_consume_rowcount_bool_matrix(reported, allowed):
 
 def test_registration_guard_excludes_bool_in_committed_source():
     source = inspect.getsource(PasskeyManager.verify_registration)
-    segment = source[source.index("consume_rowcount"):]
+    segment = source[source.index("consume_rowcount") :]
     assert "not isinstance(consume_rowcount, int)" in segment
     assert "isinstance(consume_rowcount, bool)" in segment
     assert "consume_rowcount < 1" in segment

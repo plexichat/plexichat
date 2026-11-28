@@ -56,6 +56,8 @@ def channel_by_conversation_key(conversation_id: Any) -> str:
     core gate so the same reverse lookup is paid at most once per request.
     """
     return f"channel_by_conversation:{int(conversation_id)}"
+
+
 _FALLBACK_STORE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "plexichat_cache_request_lookups", default=None
 )

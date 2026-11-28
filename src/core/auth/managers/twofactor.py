@@ -221,9 +221,7 @@ def _conditional_update_consumed(cursor: Any) -> bool:
     """
     rowcount = getattr(cursor, "rowcount", None)
     return (
-        isinstance(rowcount, int)
-        and not isinstance(rowcount, bool)
-        and rowcount >= 1
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
     )
 
 

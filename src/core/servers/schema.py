@@ -404,9 +404,7 @@ def hash_legacy_invite_codes(db) -> None:
     ):
         return
     try:
-        rows = db.fetch_all(
-            "SELECT id, code FROM srv_invites WHERE length(code) <> 64"
-        )
+        rows = db.fetch_all("SELECT id, code FROM srv_invites WHERE length(code) <> 64")
     except Exception as exc:
         logger.debug(f"srv_invites.code hash migration skipped: {exc}")
         return

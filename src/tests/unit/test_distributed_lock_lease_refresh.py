@@ -72,8 +72,7 @@ class _Client:
 
 def _lease(store, clock, ttl=15_000, **kwargs):
     return RenewingLease(
-        _Client(store), KEY, OWNER, ttl,
-        clock=clock, heartbeat=False, **kwargs
+        _Client(store), KEY, OWNER, ttl, clock=clock, heartbeat=False, **kwargs
     )
 
 

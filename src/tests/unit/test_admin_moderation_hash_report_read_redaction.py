@@ -93,6 +93,4 @@ def test_hash_reports_read_routes_through_redacting_serializer():
     assert "redact_secrets" in serializer
     assert "_MESSAGE_REPORT_TEXT_FIELDS" in serializer
     assert set(moderation._MESSAGE_REPORT_TEXT_FIELDS) >= set(_TEXT_FIELDS)
-    assert "_hash_report_to_response" in inspect.getsource(
-        moderation.get_hash_reports
-    )
+    assert "_hash_report_to_response" in inspect.getsource(moderation.get_hash_reports)

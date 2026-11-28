@@ -108,7 +108,9 @@ def test_blocked_users_redact_reason_and_username_at_read_time(monkeypatch):
 
 def test_blocklist_handlers_route_free_text_through_redact_secrets():
     """Structural ratchet: the handlers must keep scrubbing these fields."""
-    assert "redact_secrets(h.reason)" in inspect.getsource(moderation.get_blocked_hashes)
+    assert "redact_secrets(h.reason)" in inspect.getsource(
+        moderation.get_blocked_hashes
+    )
     src_users = inspect.getsource(moderation.get_blocked_users)
     assert "redact_secrets(u.reason)" in src_users
     assert "redact_secrets(u.username)" in src_users

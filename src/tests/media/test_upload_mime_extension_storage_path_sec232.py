@@ -38,7 +38,9 @@ def test_storage_path_extension_falls_back_to_media_type(media_manager):
     assert ".jsp" not in path and ".exe" not in path
 
 
-def test_missing_content_type_is_sniffed_not_guessed_from_filename(media_manager, test_user):
+def test_missing_content_type_is_sniffed_not_guessed_from_filename(
+    media_manager, test_user
+):
     # A filename that would be guessed as text/html must NOT decide the type.
     result = media_manager.upload_file(
         test_user.id, b"plain bytes, no container", "page.html", None
@@ -47,10 +49,10 @@ def test_missing_content_type_is_sniffed_not_guessed_from_filename(media_manager
     assert result.url.rsplit("/", 1)[-1].endswith(".bin")
 
 
-def test_real_image_without_declared_type_still_resolves_to_png(media_manager, test_user):
+def test_real_image_without_declared_type_still_resolves_to_png(
+    media_manager, test_user
+):
     # Non-vacuous control: server-side sniffing keeps honest uploads working.
-    result = media_manager.upload_file(
-        test_user.id, _tiny_png(), "picture.html", None
-    )
+    result = media_manager.upload_file(test_user.id, _tiny_png(), "picture.html", None)
     assert result.content_type == "image/png"
     assert result.url.rsplit("/", 1)[-1].endswith(".png")

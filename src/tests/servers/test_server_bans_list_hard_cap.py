@@ -55,7 +55,9 @@ class _Mgr(MemberBanMixin):
 
 
 def _bans(mgr, **kwargs):
-    with patch("src.core.servers.handlers.members.bans._row_to_ban", side_effect=lambda r: r):
+    with patch(
+        "src.core.servers.handlers.members.bans._row_to_ban", side_effect=lambda r: r
+    ):
         return mgr.get_bans(100, SERVER, **kwargs)
 
 
@@ -94,13 +96,16 @@ def test_route_forwards_bounded_params():
 
         def get_bans(self, actor, sid, limit=None, offset=0):
             self.calls.append((actor, sid, limit, offset))
-            return [SimpleNamespace(
-                user_id=BANNED, reason="spam", banned_by=100, created_at=1
-            )]
+            return [
+                SimpleNamespace(
+                    user_id=BANNED, reason="spam", banned_by=100, created_at=1
+                )
+            ]
 
     servers = _Servers()
-    with patch("src.api.get_servers", return_value=servers), patch(
-        "src.api.get_auth", return_value=None
+    with (
+        patch("src.api.get_servers", return_value=servers),
+        patch("src.api.get_auth", return_value=None),
     ):
         result = _call(
             routes.get_server_bans,

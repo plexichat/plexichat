@@ -550,9 +550,7 @@ class PresenceHandler:
                     # fall back to the cached lookup for the broadcast fields.
                     pres = status_presence
                     if pres is None:
-                        pres = await run_in_threadpool(
-                            self._presence.get_presence, uid
-                        )
+                        pres = await run_in_threadpool(self._presence.get_presence, uid)
                     if pres and pres.custom_status:
                         cs_text = pres.custom_status.text
                         cs_emoji = pres.custom_status.emoji

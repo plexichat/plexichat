@@ -38,12 +38,12 @@ def test_typical_future_expiry_is_accepted():
 @pytest.mark.parametrize(
     "abuse",
     [
-        0,                                  # zero sweeps the minimum bound
-        -1,                                 # negative sweeps the minimum bound
-        -86_400_000,                        # large negative
-        TOKEN_EXPIRY_MAX_MS + 1,            # one past the maximum
-        TOKEN_EXPIRY_MAX_MS + 86_400_000,   # far-future day past the maximum
-        10**18,                             # absurd far-future value
+        0,  # zero sweeps the minimum bound
+        -1,  # negative sweeps the minimum bound
+        -86_400_000,  # large negative
+        TOKEN_EXPIRY_MAX_MS + 1,  # one past the maximum
+        TOKEN_EXPIRY_MAX_MS + 86_400_000,  # far-future day past the maximum
+        10**18,  # absurd far-future value
     ],
 )
 def test_out_of_range_expiry_is_rejected_with_400(abuse):

@@ -41,7 +41,9 @@ def test_remove_role_denies_when_actor_loses_ownership_in_gap(
     )
     assert owner_max < target_role.position
     servers.assign_role(owner.id, server.id, member.id, target_role.id)
-    assert target_role.id in [r.id for r in servers.get_member_roles(server.id, member.id)]
+    assert target_role.id in [
+        r.id for r in servers.get_member_roles(server.id, member.id)
+    ]
 
     real_fetch_one = servers._db.fetch_one
     state = {"race": False, "owner_overrides": 0}
@@ -78,4 +80,6 @@ def test_remove_role_denies_when_actor_loses_ownership_in_gap(
     # observed, and the role was NOT stripped from the member.
     assert state["race"] is True
     assert state["owner_overrides"] >= 1
-    assert target_role.id in [r.id for r in servers.get_member_roles(server.id, member.id)]
+    assert target_role.id in [
+        r.id for r in servers.get_member_roles(server.id, member.id)
+    ]

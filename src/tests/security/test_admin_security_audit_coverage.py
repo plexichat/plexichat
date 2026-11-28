@@ -85,7 +85,9 @@ def test_every_security_mutation_reaches_shared_sink():
     assert "from ._audit import log_admin_mutation" in _SECURITY_SRC
     handlers = _mutating_handlers(ast.parse(_SECURITY_SRC))
     assert len(handlers) == 15, [h.name for h in handlers]
-    missing = [h.name for h in handlers if "log_admin_mutation" not in _own_call_names(h)]
+    missing = [
+        h.name for h in handlers if "log_admin_mutation" not in _own_call_names(h)
+    ]
     assert not missing, f"security mutations without admin audit: {missing}"
 
 

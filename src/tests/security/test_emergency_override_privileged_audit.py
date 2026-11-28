@@ -65,7 +65,9 @@ def test_emergency_override_emits_audit_after_credential_mint(monkeypatch):
         )
         return True
 
-    monkeypatch.setattr(migrations_route, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        migrations_route, "check_host_restriction", lambda request: None
+    )
     monkeypatch.setattr(
         migrations_route, "require_admin_permission", lambda request, scope: ADMIN_ID
     )
@@ -98,7 +100,9 @@ def test_gate_denial_mints_nothing_and_emits_no_audit(monkeypatch):
         raise HTTPException(status_code=403, detail="approval required")
 
     seen: list[object] = []
-    monkeypatch.setattr(migrations_route, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        migrations_route, "check_host_restriction", lambda request: None
+    )
     monkeypatch.setattr(
         migrations_route, "require_admin_permission", lambda request, scope: ADMIN_ID
     )
@@ -124,9 +128,7 @@ def test_action_forces_db_audit_and_invalidates_caches():
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

@@ -102,6 +102,6 @@ def test_reused_code_still_fails_closed(mixin, method):
     assert not any("otp_last_used_code" in sql for sql in mixin._db.executed), (
         "reuse guard must reject before claiming"
     )
-    assert any(
-        "DELETE FROM admin_sessions" in sql for sql in mixin._db.executed
-    ), "authenticated replay must revoke the derived admin session family"
+    assert any("DELETE FROM admin_sessions" in sql for sql in mixin._db.executed), (
+        "authenticated replay must revoke the derived admin session family"
+    )

@@ -91,7 +91,9 @@ def test_2fa_challenge_state_reads_are_classified():
     # Scoping controls: other classified tables and near-miss names stay
     # cacheable (word-boundary matching, fail closed on over-match only).
     assert (
-        _query_reads_2fa_challenge_state("SELECT used FROM auth_email_tokens WHERE id = ?")
+        _query_reads_2fa_challenge_state(
+            "SELECT used FROM auth_email_tokens WHERE id = ?"
+        )
         is False
     )
     assert (

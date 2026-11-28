@@ -301,9 +301,7 @@ class DeletionMixin(AuthManagerProtocol):
                 user_id,
                 admin_id,
             )
-            raise RuntimeError(
-                "Deletion audit log unavailable; force purge refused"
-            )
+            raise RuntimeError("Deletion audit log unavailable; force purge refused")
 
         from src.core.auth.reaper import AccountReaper
 
@@ -330,17 +328,17 @@ class DeletionMixin(AuthManagerProtocol):
                 {"admin_id": admin_id, "reason": str(purge_exc)},
             )
             logger.error(
-                "Force purge: reaper refused/failed to erase user %s "
-                "(admin %s): %s",
+                "Force purge: reaper refused/failed to erase user %s (admin %s): %s",
                 user_id,
                 admin_id,
                 purge_exc,
             )
             raise
 
-        if self._db.fetch_one(
-            "SELECT id FROM auth_users WHERE id = ?", (user_id,)
-        ) is not None:
+        if (
+            self._db.fetch_one("SELECT id FROM auth_users WHERE id = ?", (user_id,))
+            is not None
+        ):
             self.deletion_log.log_event(
                 user_id,
                 "PURGE_FAILED",

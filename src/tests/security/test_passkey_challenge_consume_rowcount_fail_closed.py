@@ -95,9 +95,12 @@ def _reg_verification():
 @pytest.mark.parametrize("reported_rowcount", [None, -1, 0])
 def test_authentication_consume_denies_unknown_rowcount(reported_rowcount):
     mgr, db = _manager(reported_rowcount)
-    with patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True), patch(
-        "src.core.auth.passkeys.verify_authentication_response",
-        return_value=_auth_verification(),
+    with (
+        patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True),
+        patch(
+            "src.core.auth.passkeys.verify_authentication_response",
+            return_value=_auth_verification(),
+        ),
     ):
         with pytest.raises(ValueError, match="already used"):
             mgr.verify_authentication("challenge-1", {"id": "credential-1"})
@@ -108,9 +111,12 @@ def test_authentication_consume_denies_unknown_rowcount(reported_rowcount):
 @pytest.mark.parametrize("reported_rowcount", [None, -1, 0])
 def test_registration_consume_denies_unknown_rowcount(reported_rowcount):
     mgr, db = _manager(reported_rowcount)
-    with patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True), patch(
-        "src.core.auth.passkeys.verify_registration_response",
-        return_value=_reg_verification(),
+    with (
+        patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True),
+        patch(
+            "src.core.auth.passkeys.verify_registration_response",
+            return_value=_reg_verification(),
+        ),
     ):
         with pytest.raises(ValueError, match="already used"):
             mgr.verify_registration(1, "challenge-1", {"id": "credential-1"})
@@ -119,9 +125,12 @@ def test_registration_consume_denies_unknown_rowcount(reported_rowcount):
 
 def test_authentication_consume_affirmative_rowcount_still_accepted():
     mgr, _ = _manager(1)
-    with patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True), patch(
-        "src.core.auth.passkeys.verify_authentication_response",
-        return_value=_auth_verification(),
+    with (
+        patch("src.core.auth.passkeys.WEBAUTHN_AVAILABLE", True),
+        patch(
+            "src.core.auth.passkeys.verify_authentication_response",
+            return_value=_auth_verification(),
+        ),
     ):
         result = mgr.verify_authentication("challenge-1", {"id": "credential-1"})
     assert result["user_id"] == 1

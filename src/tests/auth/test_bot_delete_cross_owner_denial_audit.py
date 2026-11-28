@@ -52,9 +52,7 @@ def test_cross_owner_delete_emits_failed_audit_row(
     with pytest.raises(PermissionDeniedError):
         auth_manager.delete_bot(attacker.id, bot.id)
 
-    new_rows = [
-        row for row in _audit_rows(db, attacker.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, attacker.id) if row["id"] not in before]
     denied = [
         row
         for row in new_rows
@@ -71,10 +69,7 @@ def test_cross_owner_delete_emits_failed_audit_row(
     assert "permissions" not in serialised
 
     # The refusal fails closed: the victim's bot still exists.
-    assert (
-        db.fetch_one("SELECT 1 FROM auth_bots WHERE id = ?", (bot.id,))
-        is not None
-    )
+    assert db.fetch_one("SELECT 1 FROM auth_bots WHERE id = ?", (bot.id,)) is not None
 
 
 def test_owner_delete_still_emits_success_audit(db, auth_manager, test_user):
@@ -82,10 +77,7 @@ def test_owner_delete_still_emits_success_audit(db, auth_manager, test_user):
     bot = auth_manager.create_bot(test_user.id, _bot_name("owner"), "Owner Bot")
     before = {row["id"] for row in _audit_rows(db, test_user.id)}
     assert auth_manager.delete_bot(test_user.id, bot.id) is True
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     assert any(
-        row["event_type"] == "bot_deleted" and row["success"] == 1
-        for row in new_rows
+        row["event_type"] == "bot_deleted" and row["success"] == 1 for row in new_rows
     )

@@ -90,9 +90,7 @@ def test_ticket_note_create_echo_redacts_secrets(monkeypatch):
     monkeypatch.setattr(admin_core, "add_internal_note", lambda *args: echo)
 
     result = asyncio.run(
-        routes.add_ticket_note(
-            1, SimpleNamespace(content=SECRET), SimpleNamespace()
-        )
+        routes.add_ticket_note(1, SimpleNamespace(content=SECRET), SimpleNamespace())
     )
 
     _assert_scrubbed(echo.content, result.content)

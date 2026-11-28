@@ -130,7 +130,6 @@ class AdminMixin(ApplicationManagerProtocol):
         )
         present = {table: self._db.table_exists(table) for table in tables}
 
-
         def _count_via_derived_tables() -> Dict[str, int]:
             """DEV batched fallback: one derived-table join per counter."""
             week_ago = self._get_timestamp() - 7 * 24 * 60 * 60 * 1000
@@ -166,7 +165,9 @@ class AdminMixin(ApplicationManagerProtocol):
             add_count("total_applications", "app_applications")
             add_count("total_bots", "app_applications", "bot_id IS NOT NULL")
             add_count("total_approved", "app_approved_bots", "status = 'approved'")
-            add_count("total_pending_requests", "app_bot_requests", "status = 'pending'")
+            add_count(
+                "total_pending_requests", "app_bot_requests", "status = 'pending'"
+            )
             add_count("total_installations", "app_installations")
             add_count(
                 "servers_with_bots",
@@ -435,13 +436,16 @@ class AdminMixin(ApplicationManagerProtocol):
             }
         cutoff = int(self._get_timestamp() - 86400000)
         active_cutoff = cutoff
-        row = self._db.fetch_one(
-            "SELECT COUNT(*) AS total_users, "
-            "COALESCE(SUM(CASE WHEN last_login_at > ? THEN 1 ELSE 0 END), 0) AS active_users, "
-            "COALESCE(SUM(CASE WHEN deletion_status = 'frozen' THEN 1 ELSE 0 END), 0) AS scheduled_deletions "
-            "FROM auth_users",
-            (active_cutoff,),
-        ) or {}
+        row = (
+            self._db.fetch_one(
+                "SELECT COUNT(*) AS total_users, "
+                "COALESCE(SUM(CASE WHEN last_login_at > ? THEN 1 ELSE 0 END), 0) AS active_users, "
+                "COALESCE(SUM(CASE WHEN deletion_status = 'frozen' THEN 1 ELSE 0 END), 0) AS scheduled_deletions "
+                "FROM auth_users",
+                (active_cutoff,),
+            )
+            or {}
+        )
         return {
             "total_users": int(row.get("total_users") or 0),
             "active_users": int(row.get("active_users") or 0),

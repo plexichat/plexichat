@@ -57,7 +57,9 @@ def _envelope(**overrides):
 
 
 def _deliver(receiver, **overrides):
-    asyncio.run(ws_init._handle_cross_worker_message(json.dumps(_envelope(**overrides))))
+    asyncio.run(
+        ws_init._handle_cross_worker_message(json.dumps(_envelope(**overrides)))
+    )
     return receiver.dispatch_remote_event.await_count
 
 

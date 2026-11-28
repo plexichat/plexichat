@@ -37,10 +37,31 @@ class _Request:
 def _sink():
     seen = []
 
-    def _log(db, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
-        seen.append((db, admin_id, action, status, target_type, target_id,
-                     details, ip_address, user_agent))
+    def _log(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
+        seen.append(
+            (
+                db,
+                admin_id,
+                action,
+                status,
+                target_type,
+                target_id,
+                details,
+                ip_address,
+                user_agent,
+            )
+        )
+
     return seen, _log
 
 
@@ -53,7 +74,9 @@ def test_connect_denial_emits_failed_audit():
     with (
         patch.object(plexijoin_route, "check_host_restriction", lambda request: None),
         patch.object(plexijoin_route, "require_admin_permission", _deny),
-        patch("src.api.routes.admin.utils.get_admin_from_token", lambda request: ADMIN_ID),
+        patch(
+            "src.api.routes.admin.utils.get_admin_from_token", lambda request: ADMIN_ID
+        ),
         patch("src.core.admin.permissions.log_admin_action", sink),
     ):
         with pytest.raises(HTTPException) as ei:
@@ -65,7 +88,11 @@ def test_connect_denial_emits_failed_audit():
     )
     db, admin_id, act, status, target_type, target_id, details, ip, ua = seen[0]
     assert (admin_id, act, status, target_type, target_id) == (
-        ADMIN_ID, ACTION, "failed", "connection", None,
+        ADMIN_ID,
+        ACTION,
+        "failed",
+        "connection",
+        None,
     )
     assert details == {"reason": REASON}
     assert ip is None and ua is None

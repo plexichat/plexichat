@@ -66,9 +66,7 @@ class SharedConfigEpoch:
         ttl_seconds: float = _MIRROR_TTL_SECONDS,
         clock: Optional[Any] = None,
     ) -> None:
-        self._backend = (
-            backend if backend is not None else _ValkeyConfigEpochBackend()
-        )
+        self._backend = backend if backend is not None else _ValkeyConfigEpochBackend()
         self._ttl = float(ttl_seconds)
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
@@ -111,10 +109,7 @@ class SharedConfigEpoch:
         """Current version (shared counter plus local increments)."""
         now = self._clock()
         with self._lock:
-            if (
-                self._checked_at is not None
-                and (now - self._checked_at) < self._ttl
-            ):
+            if self._checked_at is not None and (now - self._checked_at) < self._ttl:
                 return self._shared + self._local
         try:
             value = self._backend.read()

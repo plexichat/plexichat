@@ -27,7 +27,9 @@ _MODULE_PATH = (
 
 
 def _module():
-    spec = importlib.util.spec_from_file_location("perf_za257_docs_config", _MODULE_PATH)
+    spec = importlib.util.spec_from_file_location(
+        "perf_za257_docs_config", _MODULE_PATH
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

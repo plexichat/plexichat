@@ -20,9 +20,7 @@ from src.core.database.core.execution import _query_reads_passkey_credential_sta
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 # Exact projection used by PasskeyManager.complete_authentication().
-_PASSKEY_SQL = (
-    "SELECT * FROM auth_passkeys WHERE credential_id = ? AND revoked = 0"
-)
+_PASSKEY_SQL = "SELECT * FROM auth_passkeys WHERE credential_id = ? AND revoked = 0"
 _USER_ID = 985_014
 _PASSKEY_ID = 985_014
 _CREDENTIAL_ID = "passkey-cache-cred-985014"
@@ -111,9 +109,14 @@ def test_warm_passkey_row_cannot_mask_sibling_revoke(db):
         "UPDATE auth_passkeys SET revoked = 1 WHERE credential_id = ?",
         (_CREDENTIAL_ID,),
     )
-    committed = sqlite3.connect(db.config["path"]).execute(
-        "SELECT revoked FROM auth_passkeys WHERE credential_id = ?", (_CREDENTIAL_ID,)
-    ).fetchone()[0]
+    committed = (
+        sqlite3.connect(db.config["path"])
+        .execute(
+            "SELECT revoked FROM auth_passkeys WHERE credential_id = ?",
+            (_CREDENTIAL_ID,),
+        )
+        .fetchone()[0]
+    )
     assert committed == 1, "the sibling revoke must really be committed"
 
     fresh = db.fetch_one(_PASSKEY_SQL, (_CREDENTIAL_ID,))

@@ -71,9 +71,7 @@ def test_put_with_captured_version_cannot_revive_stale_decision(cache):
     captured = cache.version(SERVER, USER)
     assert cache.get(SERVER, USER, CHANNEL, PERMISSION) is None
     cache.bump(SERVER, USER)
-    cache.put(
-        SERVER, USER, CHANNEL, PERMISSION, True, version=captured
-    )
+    cache.put(SERVER, USER, CHANNEL, PERMISSION, True, version=captured)
     assert cache.get(SERVER, USER, CHANNEL, PERMISSION) is None
 
 

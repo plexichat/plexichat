@@ -219,9 +219,8 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Hierarchy on creation: a non-owner cannot create a role at or above
         # their own highest role, so clamp the new role below it.
         server_row = self.manager.get_server(server_id, user_id)
-        is_owner = (
-            _is_genuine_owner(server_row, user_id)
-            and _is_genuine_server_owner(server_row, user_id)
+        is_owner = _is_genuine_owner(server_row, user_id) and _is_genuine_server_owner(
+            server_row, user_id
         )
         if not is_owner:
             user_roles = self.manager._get_member_role_rows(server_id, user_id)
@@ -352,9 +351,8 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Check hierarchy
         user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
         server = self.manager.get_server(role.server_id, user_id)
-        is_owner = (
-            _is_genuine_owner(server, user_id)
-            and _is_genuine_server_owner(server, user_id)
+        is_owner = _is_genuine_owner(server, user_id) and _is_genuine_server_owner(
+            server, user_id
         )
 
         # Every member holds the default (@everyone) role, so rewriting its
@@ -518,9 +516,7 @@ class RoleCrudMixin(RoleHandlerProtocol):
                 # authority. Re-derive the whole verdict under the held lock,
                 # immediately before the privileged permissions UPDATE, so a
                 # revocation that landed in the gap is observed and fails closed.
-                self.manager.require_permission(
-                    user_id, role.server_id, "roles.manage"
-                )
+                self.manager.require_permission(user_id, role.server_id, "roles.manage")
                 fresh_editor_perms = self.get_permissions(user_id, role.server_id)
                 if permissions is not None:
                     check_permissions_grantable(fresh_editor_perms, permissions)
@@ -577,18 +573,13 @@ class RoleCrudMixin(RoleHandlerProtocol):
                 raise DefaultRoleError("Cannot delete the default role")
 
             # Check hierarchy
-            user_roles = self.manager._get_member_role_rows(
-                role.server_id, user_id
-            )
+            user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
             server = self.manager.get_server(role.server_id, user_id)
-            is_owner = (
-                _is_genuine_owner(server, user_id)
-                and _is_genuine_server_owner(server, user_id)
+            is_owner = _is_genuine_owner(server, user_id) and _is_genuine_server_owner(
+                server, user_id
             )
 
-            if not can_manage_role(
-                user_roles, {"position": role.position}, is_owner
-            ):
+            if not can_manage_role(user_roles, {"position": role.position}, is_owner):
                 raise RoleHierarchyError(
                     "Cannot delete a role at or above your highest role"
                 )
@@ -669,9 +660,8 @@ class RoleCrudMixin(RoleHandlerProtocol):
         # Check hierarchy
         user_roles = self.manager._get_member_role_rows(role.server_id, user_id)
         server = self.manager.get_server(role.server_id, user_id)
-        is_owner = (
-            _is_genuine_owner(server, user_id)
-            and _is_genuine_server_owner(server, user_id)
+        is_owner = _is_genuine_owner(server, user_id) and _is_genuine_server_owner(
+            server, user_id
         )
 
         if not can_manage_role(user_roles, {"position": role.position}, is_owner):

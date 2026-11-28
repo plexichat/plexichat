@@ -77,6 +77,7 @@ import utils.logger as logger
 import utils.config as config
 
 from src.core.security.hardening import SNOWFLAKE_MAX, bounded_int
+
 # Fail closed on a corrupt/zero/units-mismatched grant expiry: the
 # documented 'permanent' sentinel is NULL only. is_expired() denies
 # falsy, malformed and out-of-range values instead of treating them
@@ -635,7 +636,9 @@ def get_user_features(user_id: int) -> Optional[UserFeatures]:
                         (user_id,),
                     )
                 except Exception as exc:  # pragma: no cover - defensive
-                    logger.debug(f"features: authoritative expiry recheck failed: {exc}")
+                    logger.debug(
+                        f"features: authoritative expiry recheck failed: {exc}"
+                    )
                     exp_row = None
                 if not exp_row:
                     _features_cache.pop(cache_key, None)

@@ -71,12 +71,12 @@ class _Token:
 def _wire(monkeypatch, *, is_admin: bool) -> None:
     monkeypatch.setattr(reports_route, "require_user_token", lambda u: None)
     monkeypatch.setattr(reports_route.api, "get_db", lambda: _DB(_ROW))
-    monkeypatch.setattr(reports_route, "_is_genuine_reporter", lambda *a, **k: not is_admin)
+    monkeypatch.setattr(
+        reports_route, "_is_genuine_reporter", lambda *a, **k: not is_admin
+    )
     from src.core.admin import permissions
 
-    monkeypatch.setattr(
-        permissions, "check_admin_permission", lambda *a, **k: is_admin
-    )
+    monkeypatch.setattr(permissions, "check_admin_permission", lambda *a, **k: is_admin)
 
 
 _ROW: dict = {}

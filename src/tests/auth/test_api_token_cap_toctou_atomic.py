@@ -28,10 +28,7 @@ from src.core.auth.managers.api_token import (
 
 pytestmark = [pytest.mark.security, pytest.mark.auth]
 
-_SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/auth/managers/api_token.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "core/auth/managers/api_token.py"
 _ADVISORY_COUNT_SQL = "SELECT COUNT(*) AS active_count FROM auth_api_access_tokens"
 
 
@@ -79,9 +76,7 @@ def test_parallel_creates_at_cap_exactly_cap_succeed(db, auth_manager, monkeypat
 
     def worker(i):
         try:
-            auth_manager.create_api_access_token(
-                f"parallel-{i}", created_by=owner
-            )
+            auth_manager.create_api_access_token(f"parallel-{i}", created_by=owner)
         except ValueError as exc:
             with outcomes_lock:
                 outcomes.append(("fail", str(exc)))
@@ -137,8 +132,7 @@ def test_guarded_insert_source_invariant():
     atomic = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name)
-            and target.id == "_ATOMIC_API_TOKEN_INSERT_SQL"
+            isinstance(target, ast.Name) and target.id == "_ATOMIC_API_TOKEN_INSERT_SQL"
             for target in node.targets
         ):
             atomic = node.value
@@ -155,8 +149,7 @@ def test_guarded_insert_source_invariant():
         for cls in tree.body
         if isinstance(cls, ast.ClassDef)
         for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "create_api_access_token"
+        if isinstance(node, ast.FunctionDef) and node.name == "create_api_access_token"
     )
     rendered = ast.dump(create_fn)
     assert "_ATOMIC_API_TOKEN_INSERT_SQL" in rendered, "guarded INSERT not used"

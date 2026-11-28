@@ -58,12 +58,28 @@ class _LeakingIndexer:
             created_at=1,
         )
 
-    def search_messages_page(self, query, conversation_ids=None, server_ids=None,
-                             channel_ids=None, author_ids=None, limit=25, cursor=None):
+    def search_messages_page(
+        self,
+        query,
+        conversation_ids=None,
+        server_ids=None,
+        channel_ids=None,
+        author_ids=None,
+        limit=25,
+        cursor=None,
+    ):
         return [self._hit()], None
 
-    def search_messages(self, query, conversation_ids=None, server_ids=None,
-                        channel_ids=None, author_ids=None, limit=25, offset=0):
+    def search_messages(
+        self,
+        query,
+        conversation_ids=None,
+        server_ids=None,
+        channel_ids=None,
+        author_ids=None,
+        limit=25,
+        offset=0,
+    ):
         return [self._hit()]
 
 
@@ -90,10 +106,18 @@ class _DB:
             ]
         if "FROM srv_channels" in s and "conversation_id IN" in s:
             return [
-                {"id": PRIVATE_CHAN, "server_id": SERVER,
-                 "conversation_id": PRIVATE_CONV, "deleted": 0},
-                {"id": PUBLIC_CHAN, "server_id": SERVER,
-                 "conversation_id": PUBLIC_CONV, "deleted": 0},
+                {
+                    "id": PRIVATE_CHAN,
+                    "server_id": SERVER,
+                    "conversation_id": PRIVATE_CONV,
+                    "deleted": 0,
+                },
+                {
+                    "id": PUBLIC_CHAN,
+                    "server_id": SERVER,
+                    "conversation_id": PUBLIC_CONV,
+                    "deleted": 0,
+                },
             ]
         if "FROM srv_channels" in s and "JOIN srv_members" in s:
             return [

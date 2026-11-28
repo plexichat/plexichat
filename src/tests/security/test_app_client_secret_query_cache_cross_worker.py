@@ -40,9 +40,7 @@ _CONFIG = {
 
 # Exact SQL projection (and whitespace) used by OAuth2Flow.exchange_code /
 # refresh_token for the client credential.
-_CLIENT_SECRET_SQL = (
-    "SELECT id, client_secret_hash FROM app_applications WHERE id = ?"
-)
+_CLIENT_SECRET_SQL = "SELECT id, client_secret_hash FROM app_applications WHERE id = ?"
 
 
 def _app_with_secret(app_manager, owner_id, name):
@@ -88,9 +86,7 @@ def test_client_secret_read_is_classified_as_auth_state():
     )
 
 
-def test_sibling_rotation_is_not_masked_by_warm_query_cache(
-    db, app_manager, test_user
-):
+def test_sibling_rotation_is_not_masked_by_warm_query_cache(db, app_manager, test_user):
     app, _ = _app_with_secret(app_manager, test_user.id, "cache-rotate")
     aid = int(app.id)
     with db._query_cache_lock:
@@ -110,7 +106,9 @@ def test_sibling_rotation_is_not_masked_by_warm_query_cache(
     _, new_hash = generate_client_secret()
     assert old_hash != new_hash
     _rotate_secret_remotely(db, aid, new_hash)
-    assert _read_committed_hash(db, aid) == new_hash, "rotation must really be committed"
+    assert _read_committed_hash(db, aid) == new_hash, (
+        "rotation must really be committed"
+    )
 
     fresh = db.fetch_one(_CLIENT_SECRET_SQL, (aid,))
     assert fresh["client_secret_hash"] == new_hash, (
@@ -138,7 +136,9 @@ def test_exchange_with_rotated_secret_is_denied_despite_warm_cache(
 
     _, new_hash = generate_client_secret()
     _rotate_secret_remotely(db, aid, new_hash)
-    assert _read_committed_hash(db, aid) == new_hash, "rotation must really be committed"
+    assert _read_committed_hash(db, aid) == new_hash, (
+        "rotation must really be committed"
+    )
 
     with pytest.raises(InvalidClientError):
         flow.exchange_code(app.id, old_secret, code.code, REDIRECT)

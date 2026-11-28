@@ -44,9 +44,7 @@ def _is_genuine_bot_owner(owner_id: Any, user_id: Any) -> bool:
 
 
 class BotMixin(AuthManagerProtocol):
-    def _close_revoked_bot_gateway_connections(
-        self, bot_id: int, reason: str
-    ) -> None:
+    def _close_revoked_bot_gateway_connections(self, bot_id: int, reason: str) -> None:
         """Drop the revoked bot's already-authenticated gateway sockets.
 
         The gateway authenticates a WebSocket only at IDENTIFY/RESUME and binds
@@ -317,16 +315,16 @@ class BotMixin(AuthManagerProtocol):
                     self._db.rollback()
                 except Exception as rb_exc:  # pragma: no cover - driver failure
                     logger.critical(
-                        "bot token rotation rollback failed for bot %s: %s", bot_id, rb_exc
+                        "bot token rotation rollback failed for bot %s: %s",
+                        bot_id,
+                        rb_exc,
                     )
             raise
         # The rotated-away token stays usable while its old ``TokenInfo``
         # lingers in the verify cache. Drop it AFTER the commit so a concurrent
         # verification cannot re-cache the pre-rotation bot row.
         invalidate_pattern("token_verify:*")
-        self._close_revoked_bot_gateway_connections(
-            bot_id, "Bot token revoked"
-        )
+        self._close_revoked_bot_gateway_connections(bot_id, "Bot token revoked")
         self._log_audit(AuditEventType.BOT_TOKEN_REGENERATED, owner_id, True)
         return token
 
@@ -543,7 +541,8 @@ class BotMixin(AuthManagerProtocol):
                 except (KeyError, TypeError, ValueError, IndexError):
                     continue
             cursor = self._db.execute(
-                "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?", (bot_id, owner_id)
+                "DELETE FROM auth_bots WHERE id = ? AND owner_id = ?",
+                (bot_id, owner_id),
             )
             if getattr(cursor, "rowcount", 0) == 0:
                 raise PermissionDeniedError("Bot not found or not owned by you")

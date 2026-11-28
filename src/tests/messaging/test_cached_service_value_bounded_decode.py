@@ -74,7 +74,9 @@ def test_decoder_rejects_oversized_deep_and_nonfinite():
     oversized = "x" * (MAX_CACHED_SERVICE_VALUE_BYTES + 1)
     assert decode_cached_service_value(oversized) is None
     assert decode_cached_service_value(oversized.encode("utf-8")) is None
-    assert decode_cached_service_value(_deep(MAX_CACHED_SERVICE_VALUE_DEPTH + 4)) is None
+    assert (
+        decode_cached_service_value(_deep(MAX_CACHED_SERVICE_VALUE_DEPTH + 4)) is None
+    )
     assert decode_cached_service_value({"bad": float("nan")}) is None
     assert decode_cached_service_value(object()) is None
 

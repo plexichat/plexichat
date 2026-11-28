@@ -158,6 +158,7 @@ def test_delete_sticker_success_removes_row_and_stamps_pack():
     mgr = _mgr(db, pack=pack, sticker=sticker)
     assert StickerManager.delete_sticker(mgr, 7, 10) is True
     assert db.count("sticker_stickers", "id = 10") == 0
-    assert db.fetch_one("SELECT updated_at FROM sticker_packs WHERE id = 1")[
-        "updated_at"
-    ] == 999
+    assert (
+        db.fetch_one("SELECT updated_at FROM sticker_packs WHERE id = 1")["updated_at"]
+        == 999
+    )

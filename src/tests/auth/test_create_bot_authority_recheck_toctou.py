@@ -64,9 +64,7 @@ def _revoke_in_gap(monkeypatch, db, owner, remaining):
     return calls
 
 
-def test_create_bot_denied_when_authority_revoked_in_gap(
-    db, auth_manager, monkeypatch
-):
+def test_create_bot_denied_when_authority_revoked_in_gap(db, auth_manager, monkeypatch):
     owner = _make_owner(db, auth_manager, "gap", _GRANTED)
     username = f"gapbot_{uuid.uuid4().hex[:8]}"
 

@@ -65,15 +65,15 @@ def _mixin():
 
 
 def _tokens(count):
-    return [
-        {"token": f"tok{i}", "platform": "android"} for i in range(count)
-    ]
+    return [{"token": f"tok{i}", "platform": "android"} for i in range(count)]
 
 
 def test_fanout_derives_scope_key_once_and_indexes_unchanged(monkeypatch):
     # Value parity: what the real (unpatched) blind_index produces per token.
-    expected = [_mixin().blind_index(rec["token"], PUSH_TOKEN_BLIND_INDEX_SCOPE)
-                for rec in _tokens(5)]
+    expected = [
+        _mixin().blind_index(rec["token"], PUSH_TOKEN_BLIND_INDEX_SCOPE)
+        for rec in _tokens(5)
+    ]
     assert len(expected) == 5
 
     monkeypatch.setattr(enc, "_get_manager", _mixin)

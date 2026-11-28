@@ -69,8 +69,11 @@ def _resolve(cache, servers, content=CONTENT):
 
 def test_one_batch_call_preserves_key_order_and_values():
     cache = _CacheStub(
-        {"automod_invite:code00": True, "automod_invite:code01": False,
-         "automod_invite:code03": True}
+        {
+            "automod_invite:code00": True,
+            "automod_invite:code01": False,
+            "automod_invite:code03": True,
+        }
     )
     servers = _ServersStub({"code02", "code03"})
 

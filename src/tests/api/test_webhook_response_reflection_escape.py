@@ -1,4 +1,5 @@
 """Stored webhook fields must not be reflected as raw markup by responses."""
+
 from __future__ import annotations
 
 import inspect

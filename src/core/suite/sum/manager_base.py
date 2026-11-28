@@ -133,7 +133,7 @@ class SumManagerBase(SumManagerProtocol):
             rows = self._db.fetch_all(
                 "SELECT subject_id FROM sum_grants WHERE workbook_id = ? "
                 "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-                 "AND " + GRANT_ISSUER_ACTIVE_SQL,
+                "AND " + GRANT_ISSUER_ACTIVE_SQL,
                 (int(workbook["id"]), int(time.time() * 1000)),
             )
             for row in rows:
@@ -377,7 +377,7 @@ class SumManagerBase(SumManagerProtocol):
         now = int(time.time() * 1000)
         rows = self._db.fetch_all(
             "SELECT permissions FROM sum_grants WHERE workbook_id = ? AND subject_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-             "AND " + GRANT_ISSUER_ACTIVE_SQL,
+            "AND " + GRANT_ISSUER_ACTIVE_SQL,
             (int(workbook_id), int(user_id), now),
         )
         permissions: set = set()
@@ -410,7 +410,7 @@ class SumManagerBase(SumManagerProtocol):
             "SELECT workbook_id, permissions FROM sum_grants "
             "WHERE subject_id = ? AND revoked_at IS NULL "
             "AND (expires_at IS NULL OR expires_at > ?) "
-             "AND " + GRANT_ISSUER_ACTIVE_SQL + " "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL + " "
             f"AND workbook_id IN ({placeholders})",
             (int(user_id), int(now), *ids),
         )

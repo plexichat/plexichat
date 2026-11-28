@@ -83,7 +83,9 @@ def test_validated_actor_rejects_coercible_values(bad):
 
 
 @pytest.mark.parametrize("bad", [True, False, 7.0, 7.9, -1, 0, 2**63])
-def test_check_approval_required_rejects_forged_actor_before_any_check(bad, monkeypatch):
+def test_check_approval_required_rejects_forged_actor_before_any_check(
+    bad, monkeypatch
+):
     db = _FakeDB()
     checked = []
 
@@ -116,9 +118,7 @@ def test_core_approval_flow_stores_genuine_actor(monkeypatch):
     )
     monkeypatch.setattr(encryption, "generate_snowflake_id", lambda: 9001)
 
-    result = perm.check_approval_required(
-        SnowflakeID("7"), "users.delete", db, CONFIG
-    )
+    result = perm.check_approval_required(SnowflakeID("7"), "users.delete", db, CONFIG)
     assert result.requires_approval is True
     assert len(db.inserts) == 1
     # admin_approvals INSERT binds (id, requested_by, action_type, ...).

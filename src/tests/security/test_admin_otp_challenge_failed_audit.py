@@ -67,10 +67,14 @@ def test_rejected_admin_otp_challenge_reaches_forced_audit_sink():
             (admin_id, action, status, target_type, target_id, details, ip_address)
         )
 
-    with patch.object(auth_routes, "check_host_restriction", lambda r: None), \
-         patch("src.core.admin.verify_otp", side_effect=lambda *a, **k: _failed_result()), \
-         patch.object(auth_routes.api, "get_db", return_value=object()), \
-         patch("src.core.admin.permissions.log_admin_action", _fake_sink):
+    with (
+        patch.object(auth_routes, "check_host_restriction", lambda r: None),
+        patch(
+            "src.core.admin.verify_otp", side_effect=lambda *a, **k: _failed_result()
+        ),
+        patch.object(auth_routes.api, "get_db", return_value=object()),
+        patch("src.core.admin.permissions.log_admin_action", _fake_sink),
+    ):
         with pytest.raises(HTTPException) as exc:
             _call()
 
@@ -95,20 +99,35 @@ def test_rejected_admin_otp_challenge_reaches_forced_audit_sink():
 def test_throttled_admin_otp_challenge_is_audited_with_fixed_reason():
     seen = []
 
-    def _fake_sink(db, admin_id, action, target_type, target_id, details,
-                   ip_address=None, user_agent=None, status="success"):
+    def _fake_sink(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
         seen.append((action, status, details, ip_address))
 
-    with patch.object(auth_routes, "check_host_restriction", lambda r: None), \
-         patch("src.core.admin.verify_otp",
-               side_effect=lambda *a, **k: _failed_result("Too many OTP attempts")), \
-         patch.object(auth_routes.api, "get_db", return_value=object()), \
-         patch("src.core.admin.permissions.log_admin_action", _fake_sink):
+    with (
+        patch.object(auth_routes, "check_host_restriction", lambda r: None),
+        patch(
+            "src.core.admin.verify_otp",
+            side_effect=lambda *a, **k: _failed_result("Too many OTP attempts"),
+        ),
+        patch.object(auth_routes.api, "get_db", return_value=object()),
+        patch("src.core.admin.permissions.log_admin_action", _fake_sink),
+    ):
         with pytest.raises(HTTPException) as exc:
             _call()
 
     assert exc.value.status_code == 429
-    assert seen == [("otp_verify", "failed", {"reason": "otp_challenge_rejected"}, None)]
+    assert seen == [
+        ("otp_verify", "failed", {"reason": "otp_challenge_rejected"}, None)
+    ]
 
 
 def test_otp_verify_is_forced_db_action():
@@ -125,11 +144,15 @@ def test_rejected_otp_forces_db_row_when_db_audit_disabled():
 
     cfg = {"admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}}
 
-    with patch.object(auth_routes, "check_host_restriction", lambda r: None), \
-         patch("src.core.admin.verify_otp", side_effect=lambda *a, **k: _failed_result()), \
-         patch.object(auth_routes.api, "get_db", return_value=object()), \
-         patch("utils.config.get", lambda key, default=None: cfg.get(key, default)), \
-         patch("src.core.admin.logging.get_admin_logger", return_value=_Logger()):
+    with (
+        patch.object(auth_routes, "check_host_restriction", lambda r: None),
+        patch(
+            "src.core.admin.verify_otp", side_effect=lambda *a, **k: _failed_result()
+        ),
+        patch.object(auth_routes.api, "get_db", return_value=object()),
+        patch("utils.config.get", lambda key, default=None: cfg.get(key, default)),
+        patch("src.core.admin.logging.get_admin_logger", return_value=_Logger()),
+    ):
         with pytest.raises(HTTPException):
             _call()
 

@@ -93,8 +93,7 @@ class TestChannelMixinIdBounds:
         # cache hits) and is the authoritative channel-ID guard for this
         # route. Pin the delegation and the guard at that helper.
         assert (
-            "_require_channel_access"
-            in ChannelCRUDMixin._get_channel.__code__.co_names
+            "_require_channel_access" in ChannelCRUDMixin._get_channel.__code__.co_names
         )
         assert "require_channel_snowflake" in _require_channel_access.__code__.co_names
 

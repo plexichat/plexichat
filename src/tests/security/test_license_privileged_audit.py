@@ -44,9 +44,7 @@ def _patch_license_state(monkeypatch):
     monkeypatch.setattr(module, "get_instance_id", lambda: "inst-7")
     monkeypatch.setattr(module, "is_valid", lambda: True)
     monkeypatch.setattr(module, "is_free_tier", lambda: False)
-    monkeypatch.setattr(
-        module, "to_dict", lambda: {"features": {}, "limits": {}}
-    )
+    monkeypatch.setattr(module, "to_dict", lambda: {"features": {}, "limits": {}})
     monkeypatch.setattr(module, "get_expiry_timestamp", lambda: None)
 
 

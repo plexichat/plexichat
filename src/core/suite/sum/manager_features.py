@@ -105,9 +105,12 @@ class SumManagerFeatures(SumManagerProtocol):
         # Keep the CanonicalJSONDict the size gate returns: coercing it to a
         # plain dict drops the exact compact JSON already derived, forcing
         # _json to serialize the bounded criteria a second time.
-        criteria = bound_workspace_json(
-            criteria, field="validation criteria", error_cls=SumValidationError
-        ) or {}
+        criteria = (
+            bound_workspace_json(
+                criteria, field="validation criteria", error_cls=SumValidationError
+            )
+            or {}
+        )
         if message:
             message = bound_workspace_text(
                 message, "validation message", error_cls=SumValidationError
@@ -384,16 +387,22 @@ class SumManagerFeatures(SumManagerProtocol):
         # Preserve the CanonicalJSONDict from each size gate: coercing to a
         # plain dict discards the serialized bytes and makes _json re-encode
         # both bounded objects a second time in this write request.
-        criteria = bound_workspace_json(
-            criteria,
-            field="conditional format criteria",
-            error_cls=SumValidationError,
-        ) or {}
-        style = bound_workspace_json(
-            style,
-            field="conditional format style",
-            error_cls=SumValidationError,
-        ) or {}
+        criteria = (
+            bound_workspace_json(
+                criteria,
+                field="conditional format criteria",
+                error_cls=SumValidationError,
+            )
+            or {}
+        )
+        style = (
+            bound_workspace_json(
+                style,
+                field="conditional format style",
+                error_cls=SumValidationError,
+            )
+            or {}
+        )
         rule_id = self._generate_id()
         now = int(time.time() * 1000)
 

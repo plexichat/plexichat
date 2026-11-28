@@ -36,6 +36,7 @@ from src.api.schemas.common import (
     SnowflakeIDParam,
 )
 from src.core import applications
+
 # Read-time scrub: bot profile description/short_description and profile
 # URLs are developer-supplied free text stored verbatim in
 # app_bot_profiles. Write-time validation only protects new rows; a
@@ -946,7 +947,9 @@ async def list_authorized_apps(
     require_user_token(current_user)
     try:
         apps = applications.get_user_authorized_apps(
-            current_user.user_id, limit=limit, offset=offset,
+            current_user.user_id,
+            limit=limit,
+            offset=offset,
         )
         return [
             AuthorizedAppResponse(

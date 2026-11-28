@@ -128,8 +128,7 @@ def test_dispatch_helper_uses_shared_resolver_not_raw_participants():
     fn = next(
         n
         for n in tree.body
-        if isinstance(n, ast.AsyncFunctionDef)
-        and n.name == "_dispatch_reaction_event"
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_dispatch_reaction_event"
     )
     called = []
     for node in ast.walk(fn):

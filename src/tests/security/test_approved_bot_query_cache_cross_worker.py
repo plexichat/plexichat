@@ -90,7 +90,9 @@ def test_approved_bot_read_is_classified_as_auth_state():
         is True
     )
     # Scope control: an ordinary read stays cacheable.
-    assert _query_reads_auth_state("SELECT id FROM authz_roles WHERE user_id = ?") is False
+    assert (
+        _query_reads_auth_state("SELECT id FROM authz_roles WHERE user_id = ?") is False
+    )
 
 
 def test_sibling_revocation_is_not_masked_by_warm_query_cache(db):

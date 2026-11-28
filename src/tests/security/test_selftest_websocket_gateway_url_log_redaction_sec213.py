@@ -46,7 +46,9 @@ def _rendered(mock):
 
 def test_ws_gateway_log_redacts_operator_userinfo():
     with (
-        patch.object(ws_mod.websocket, "create_connection", side_effect=RuntimeError("boom")),
+        patch.object(
+            ws_mod.websocket, "create_connection", side_effect=RuntimeError("boom")
+        ),
         patch.object(ws_mod.api, "get_internal_secret", return_value=None),
         patch.object(ws_mod.logger, "info") as log_info,
     ):

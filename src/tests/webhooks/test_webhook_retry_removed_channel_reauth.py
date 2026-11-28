@@ -56,6 +56,6 @@ def test_queued_delivery_fails_closed_on_lookup_error(webhook_with_token):
         def fetch_one(self, *args, **kwargs):
             raise RuntimeError("channel authority unavailable")
 
-    assert filter_authorized_deliveries(
-        _RaisingDB(), [_record(setup["webhook"].id)]
-    ) == []
+    assert (
+        filter_authorized_deliveries(_RaisingDB(), [_record(setup["webhook"].id)]) == []
+    )

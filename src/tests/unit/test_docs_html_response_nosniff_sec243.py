@@ -26,7 +26,10 @@ for _name, _path in (
     ("src.api", _ROOT / "src" / "api"),
     ("src.api.routes", _ROOT / "src" / "api" / "routes"),
     ("src.api.routes.docs", _ROOT / "src" / "api" / "routes" / "docs"),
-    ("src.api.routes.docs.router", _ROOT / "src" / "api" / "routes" / "docs" / "router"),
+    (
+        "src.api.routes.docs.router",
+        _ROOT / "src" / "api" / "routes" / "docs" / "router",
+    ),
 ):
     if _name not in sys.modules:
         _mod = types.ModuleType(_name)
@@ -62,6 +65,7 @@ def test_canary_response_pins_exact_content_type_and_nosniff():
     assert response.headers["x-content-type-options"] == "nosniff"
     # Non-vacuity: a bare HTMLResponse really lacks the header.
     from starlette.responses import HTMLResponse
+
     assert "x-content-type-options" not in HTMLResponse(_CANARY).headers
 
 

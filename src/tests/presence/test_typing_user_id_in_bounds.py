@@ -98,7 +98,9 @@ def test_typing_user_in_clauses_are_bounded(monkeypatch):
     assert {uid for _, params in calls for uid in params[1:]} == set(ids)
     assert len(indicators) == N_USERS
     assert {ind.user_id for ind in indicators} == set(ids)
-    assert all(ind.started_at == STARTED and ind.expires_at == EXPIRES for ind in indicators)
+    assert all(
+        ind.started_at == STARTED and ind.expires_at == EXPIRES for ind in indicators
+    )
 
 
 def test_typing_user_hit_in_last_chunk_is_returned(monkeypatch):

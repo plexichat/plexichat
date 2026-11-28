@@ -81,9 +81,7 @@ def test_emoji_wipe_is_audited_with_authenticated_actor(audit_calls):
     mgr = _manager(rows=2)
 
     assert (
-        ReactionOpsMixin.remove_all_reactions_for_emoji(
-            mgr, USER_ID, MESSAGE_ID, EMOJI
-        )
+        ReactionOpsMixin.remove_all_reactions_for_emoji(mgr, USER_ID, MESSAGE_ID, EMOJI)
         == 2
     )
 

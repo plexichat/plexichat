@@ -37,12 +37,8 @@ def test_delimiter_in_id_cannot_forge_another_tuple_key():
     token = TokenInfo(7)
     # Pre-fix both prefixes were ``...:sid:1:eid:2:eid:3`` -- two different
     # (server, emoji) tuples collapsed onto one invalidation namespace.
-    a = _emoji_detail_cache_key(
-        server_id="1", emoji_id="2:eid:3", current_user=token
-    )
-    b = _emoji_detail_cache_key(
-        server_id="1:eid:2", emoji_id="3", current_user=token
-    )
+    a = _emoji_detail_cache_key(server_id="1", emoji_id="2:eid:3", current_user=token)
+    b = _emoji_detail_cache_key(server_id="1:eid:2", emoji_id="3", current_user=token)
     assert a != b
     assert _prefix(a) != _prefix(b)
     assert ":sid:1:eid:2%3Aeid%3A3:" in a

@@ -49,19 +49,17 @@ class _DB:
 
 
 def _readers(owner_value, uid):
-    return _bulk_channel_read_user_ids(
-        _DB(owner_value), [uid], SERVER_ID, CHANNEL_ID
-    )
+    return _bulk_channel_read_user_ids(_DB(owner_value), [uid], SERVER_ID, CHANNEL_ID)
 
 
 # (coercible value in srv_servers.owner_id, non-owner id it coerces to)
 _MALFORMED = [
-    (100.0, 100),   # REAL-affinity float
-    (True, 1),      # bool is an int subclass
-    ("100", 100),   # TEXT-affinity numeric string
-    (" 100 ", 100), # padded numeric string
-    (5.9, 5),       # truncating float
-    ("05", 5),      # leading-zero string
+    (100.0, 100),  # REAL-affinity float
+    (True, 1),  # bool is an int subclass
+    ("100", 100),  # TEXT-affinity numeric string
+    (" 100 ", 100),  # padded numeric string
+    (5.9, 5),  # truncating float
+    ("05", 5),  # leading-zero string
 ]
 
 

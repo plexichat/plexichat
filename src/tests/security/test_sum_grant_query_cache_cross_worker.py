@@ -71,7 +71,7 @@ def db(tmp_path):
         "INSERT INTO sum_grants "
         "(id, workbook_id, subject_id, permissions, expires_at, revoked_at, "
         "created_by, created_at) "
-        "VALUES (?, ?, ?, '[\"view\", \"edit\"]', NULL, NULL, 1, 0)",
+        'VALUES (?, ?, ?, \'["view", "edit"]\', NULL, NULL, 1, 0)',
         (_GRANT_ID, _WORKBOOK_ID, _SUBJECT_ID),
     )
     with instance._query_cache_lock:
@@ -95,8 +95,7 @@ def _revoke_remotely(db):
     sibling = sqlite3.connect(db.config["path"])
     try:
         sibling.execute(
-            "UPDATE sum_grants SET revoked_at = ? "
-            "WHERE id = ? AND revoked_at IS NULL",
+            "UPDATE sum_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             (999_999, _GRANT_ID),
         )
         sibling.commit()
@@ -146,7 +145,9 @@ def test_sibling_revoke_is_not_masked_by_warm_query_cache(db):
     assert _committed_revoked_at(db) is not None, "revoke must really be committed"
 
     fresh = db.fetch_all(_GRANT_SQL, _GRANT_PARAMS)
-    assert fresh == [], "stale revoked_at IS NULL workbook grant survived a remote revoke"
+    assert fresh == [], (
+        "stale revoked_at IS NULL workbook grant survived a remote revoke"
+    )
 
 
 def test_revoked_grant_denies_workbook_access_despite_warm_cache(db, clock):

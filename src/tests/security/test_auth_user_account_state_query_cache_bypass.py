@@ -27,9 +27,7 @@ from src.core.webhooks.manager.crud import verify_webhook_owner_active
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 _OWNER_SQL = "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?"
-_BULK_SQL = (
-    "SELECT account_locked, deletion_status, id FROM auth_users WHERE id IN (?)"
-)
+_BULK_SQL = "SELECT account_locked, deletion_status, id FROM auth_users WHERE id IN (?)"
 _OWNER_ID = 987_014
 _USERNAME = f"auth-user-state-cache-owner-{_OWNER_ID}"
 

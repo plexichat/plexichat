@@ -135,9 +135,7 @@ _BEARER_RE = re.compile(r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE
 # only the password span; scheme, username, host and path stay readable. The
 # character classes are bounded and contain no nested quantifier, so the scan
 # stays linear-time.
-_URL_USERINFO_RE = re.compile(
-    r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s:/@]+):([^\s/@]+)@"
-)
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s:/@]+):([^\s/@]+)@")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
 _NAMED_PREFIX_RE = re.compile(
     r"\b(?:sk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b|"
@@ -182,6 +180,7 @@ _CONFUSABLE_MAP = {
     0x03C7: "x",  # χ
 }
 _CONFUSABLE_TRANSLATION = str.maketrans(_CONFUSABLE_MAP)
+
 
 # Unicode format characters (category Cf) -- above all the zero-width joiner
 # (U+200D) -- are invisible, NFKC-stable and absent from the confusable letter
@@ -340,9 +339,7 @@ def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
     # URL userinfo carries a password in the authority where the inline
     # ``key=value`` pass has no credential word to anchor on. Do this before
     # the header-style pass so the rewritten authority is what gets scanned.
-    text = _URL_USERINFO_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", text
-    )
+    text = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}:{REDACTED}@", text)
 
     # Header-style tokens first: the inline ``key=value`` pass would otherwise
     # consume just the word "Bearer" and leave the credential itself behind.

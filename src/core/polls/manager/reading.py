@@ -58,6 +58,7 @@ def _get_servers_module():
 
     return api.get_servers()
 
+
 #: Keep the bound IN-list (two bind sets: channel ids and conversation ids)
 #: under SQLite's variable ceiling even when a caller supplies a page larger
 #: than the poll listing's own cap.
@@ -82,9 +83,9 @@ def _bulk_conversation_channel_bindings(servers, conversation_ids):
         return None
     if getattr(servers, "_setup_complete", True) is False:
         return None
-    if not callable(getattr(servers, "get_channel_by_conversation", None)) or not callable(
-        getattr(servers, "channel_exists", None)
-    ):
+    if not callable(
+        getattr(servers, "get_channel_by_conversation", None)
+    ) or not callable(getattr(servers, "channel_exists", None)):
         return None
     manager = None
     try:
@@ -668,7 +669,11 @@ class ReadingMixin(PollManagerBase):
                             conv_key = parse_id(conversation_id, "conversation_id")
                         except (HardeningViolation, TypeError, ValueError):
                             conv_key = None
-                    if bindings is not None and conv_key is not None and conv_key in bindings:
+                    if (
+                        bindings is not None
+                        and conv_key is not None
+                        and conv_key in bindings
+                    ):
                         gate_cache[conversation_id] = _bulk_channel_view_verdict(
                             servers, user_id, bindings[conv_key]
                         )

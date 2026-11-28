@@ -130,15 +130,18 @@ def test_passkey_revoke_closes_live_gateway_socket(db, auth_manager, monkeypatch
     def _fake_emit(user_id, action, detail=None):
         alerts.append((user_id, action, detail))
 
-    monkeypatch.setattr(
-        "src.core.events.gateway_emit.emit_security_alert", _fake_emit
-    )
+    monkeypatch.setattr("src.core.events.gateway_emit.emit_security_alert", _fake_emit)
 
     # Non-vacuity: sockets are open and the session is live before removal.
     assert not user_conn.websocket.closed
-    assert int(
-        db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))["revoked"]
-    ) == 0
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sid,))[
+                "revoked"
+            ]
+        )
+        == 0
+    )
 
     assert _drive_sync(lambda: auth_manager.revoke_passkey(uid, pid)) is True
 
@@ -153,9 +156,9 @@ def test_passkey_revoke_closes_live_gateway_socket(db, auth_manager, monkeypatch
     assert not bystander_conn.websocket.closed, "bystander socket must stay open"
 
     # Cross-worker revocation must be published with the exact revoked session.
-    assert any(
-        a[0] == int(uid) and a[1] == "session_revoked" for a in alerts
-    ), "passkey revoke must publish a cross-worker session_revoked alert"
+    assert any(a[0] == int(uid) and a[1] == "session_revoked" for a in alerts), (
+        "passkey revoke must publish a cross-worker session_revoked alert"
+    )
     rev = [a for a in alerts if a[1] == "session_revoked"][0]
     assert rev[2] and rev[2].get("revoke") is True
     assert int(sid) in [int(x) for x in rev[2].get("session_ids", [])]

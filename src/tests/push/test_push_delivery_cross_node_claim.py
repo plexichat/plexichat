@@ -158,7 +158,6 @@ def test_claim_key_is_user_and_notification_scoped():
     assert push_delivery_key(7, None) is None
 
 
-
 def test_claim_key_escapes_delimiter_and_glob_without_changing_numeric_ids():
     """A forged value must not collide with a different argument tuple."""
     # Numeric ids and ordinary ASCII keep the legacy claim-key shape.

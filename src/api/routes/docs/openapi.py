@@ -66,6 +66,7 @@ def _redoc_base_html(openapi_url: str, title: str) -> str:
     )
     return _decode_html_body(response.body)
 
+
 # Swagger UI and ReDoc fetch the spec after the page has rendered. Keep these
 # fragments as plain strings (not f-strings) so CSS/JS braces stay literal.
 _SPEC_STATUS_STYLE = """

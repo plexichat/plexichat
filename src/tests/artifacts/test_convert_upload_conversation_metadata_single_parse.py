@@ -73,7 +73,9 @@ def test_conversation_metadata_parsed_once_per_convert_upload(monkeypatch):
     db = _FakeDB()
     monkeypatch.setattr(upload_routes.api, "get_db", lambda: db)
     monkeypatch.setattr(upload_routes, "_is_conversation_member", lambda *a, **k: True)
-    monkeypatch.setattr(upload_routes, "_require_server_permission", lambda *a, **k: True)
+    monkeypatch.setattr(
+        upload_routes, "_require_server_permission", lambda *a, **k: True
+    )
     monkeypatch.setattr(helpers, "_require_server_permission", lambda *a, **k: True)
 
     real_validate = upload_routes._validate_artifact_scope

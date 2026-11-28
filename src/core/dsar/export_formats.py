@@ -104,9 +104,7 @@ class ExportFormatGenerator:
                     os.environ["PLEXICHAT_MEDIA_KEY"] = base64.b64encode(
                         derived_key
                     ).decode()
-                    logger.info(
-                        "DSAR: derived media encryption key from signing key"
-                    )
+                    logger.info("DSAR: derived media encryption key from signing key")
                 storage = wrap_storage_with_encryption(storage, enabled=True)
                 logger.info("DSAR: file encryption at rest enabled for exports")
 

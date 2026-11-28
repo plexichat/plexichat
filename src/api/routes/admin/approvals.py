@@ -868,8 +868,7 @@ async def cancel_approval(request: Request, approval_id: SnowflakeIDParam):
     cursor = db.execute(
         "UPDATE admin_approvals "
         "SET status = 'cancelled', updated_at = ? "
-        "WHERE id = ? AND status = 'pending'"
-        + authority_guard_sql,
+        "WHERE id = ? AND status = 'pending'" + authority_guard_sql,
         (now, approval_id, *authority_guard_params),
     )
     if getattr(cursor, "rowcount", 0) <= 0:

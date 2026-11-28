@@ -72,9 +72,7 @@ def test_public_literal_endpoint_still_needs_no_pin():
 
 
 def test_blackhole_pin_is_applied_by_the_transport():
-    session = _NoRedirectSession(
-        pinned_ip=_UNRESOLVED_ENDPOINT_PIN, tls_hostname=HOST
-    )
+    session = _NoRedirectSession(pinned_ip=_UNRESOLVED_ENDPOINT_PIN, tls_hostname=HOST)
     adapter = session._session.get_adapter(ENDPOINT)
     assert adapter._target == _UNRESOLVED_ENDPOINT_PIN
     session.close()
@@ -101,9 +99,7 @@ def test_second_rebound_answer_never_reaches_the_transport(monkeypatch):
             raise socket.gaierror("name resolution failed")
         return _answer("127.0.0.1", port)
 
-    monkeypatch.setattr(
-        "src.core.push.manager.web_push.socket.getaddrinfo", rebinding
-    )
+    monkeypatch.setattr("src.core.push.manager.web_push.socket.getaddrinfo", rebinding)
 
     mgr = object.__new__(PushManager)
     mgr._vapid_available = True

@@ -166,9 +166,7 @@ _JSON_SNOWFLAKE_COLUMNS = ("admin_id", "target_id", "target_user_id")
 # both were previously copied verbatim into the CSV/JSON export. Close those
 # two gaps at the single export boundary.
 _EXPORT_REDACTED = "[REDACTED]"
-_URL_USERINFO_RE = re.compile(
-    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@"
-)
+_URL_USERINFO_RE = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 _IPV4_LITERAL_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _IPV6_LITERAL_RE = re.compile(
     r"\b(?=[0-9A-Fa-f:]{2,}\b)(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b"
@@ -272,7 +270,9 @@ def _iter_audit_csv(rows):
                 _csv_cell(_export_safe_value("id", log["id"])),
                 _csv_cell(_export_safe_value("admin_id", log["admin_id"])),
                 _csv_cell(_export_safe_value("action", log["action"])),
-                _csv_cell(_export_safe_value("target_type", log.get("target_type", ""))),
+                _csv_cell(
+                    _export_safe_value("target_type", log.get("target_type", ""))
+                ),
                 _csv_cell(_export_safe_value("target_id", log.get("target_id", ""))),
                 _csv_cell(_export_safe_value("details", log.get("details", ""))),
                 _csv_cell(_export_safe_value("ip_address", log.get("ip_address", ""))),

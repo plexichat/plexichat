@@ -12,9 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-_MODULE_PATH = (
-    Path(__file__).resolve().parents[3] / "src/api/routes/auth/register.py"
-)
+_MODULE_PATH = Path(__file__).resolve().parents[3] / "src/api/routes/auth/register.py"
 
 
 def _module():

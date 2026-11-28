@@ -120,12 +120,10 @@ class _Harness(TwoFactorMixin):
 def _run_disable(rotate):
     conn = _connection()
     harness = _Harness(_RacingDB(conn, rotate))
-    with patch.object(
-        totp_module, "decrypt_totp_secret", return_value=_OLD_SECRET
-    ), patch.object(
-        totp_module, "verify_totp_code", return_value=True
-    ), patch(
-        "src.core.auth.managers.twofactor.invalidate_pattern"
+    with (
+        patch.object(totp_module, "decrypt_totp_secret", return_value=_OLD_SECRET),
+        patch.object(totp_module, "verify_totp_code", return_value=True),
+        patch("src.core.auth.managers.twofactor.invalidate_pattern"),
     ):
         try:
             result = harness.disable_2fa(_USER_ID, "pw", "123456")

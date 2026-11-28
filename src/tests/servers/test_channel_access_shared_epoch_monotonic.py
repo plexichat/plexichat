@@ -50,10 +50,12 @@ def _store(client, clock):
 
 def test_read_never_regresses_after_stale_replica_value():
     clock = Clock()
-    client = FakeClient(**{
-        "rbac:epoch:s:100": 100,
-        "rbac:epoch:u:100:7": 40,
-    })
+    client = FakeClient(
+        **{
+            "rbac:epoch:s:100": 100,
+            "rbac:epoch:u:100:7": 40,
+        }
+    )
     store = _store(client, clock)
 
     assert store.read(SERVER, USER) == (100, 40)
@@ -68,10 +70,12 @@ def test_read_never_regresses_after_stale_replica_value():
 
 def test_bump_advances_from_high_water_after_backend_rewind():
     clock = Clock()
-    client = FakeClient(**{
-        "rbac:epoch:s:100": 100,
-        "rbac:epoch:u:100:7": 40,
-    })
+    client = FakeClient(
+        **{
+            "rbac:epoch:s:100": 100,
+            "rbac:epoch:u:100:7": 40,
+        }
+    )
     store = _store(client, clock)
 
     assert store.read(SERVER, USER) == (100, 40)

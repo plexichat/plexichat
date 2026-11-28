@@ -33,11 +33,11 @@ class TestAdminDashboardCountsSingleQuery:
         monkeypatch.setattr(app_manager, "_get_timestamp", lambda: NOW)
         _clear_users(db)
 
-        _insert_user(db, 1, NOW, "active")                 # recent + active
-        _insert_user(db, 2, NOW, "frozen")                 # recent + frozen
-        _insert_user(db, 3, CUTOFF - 1, "active")          # stale + active
-        _insert_user(db, 4, CUTOFF - 1, "frozen")          # stale + frozen
-        _insert_user(db, 5, None, "active")                # never logged in
+        _insert_user(db, 1, NOW, "active")  # recent + active
+        _insert_user(db, 2, NOW, "frozen")  # recent + frozen
+        _insert_user(db, 3, CUTOFF - 1, "active")  # stale + active
+        _insert_user(db, 4, CUTOFF - 1, "frozen")  # stale + frozen
+        _insert_user(db, 5, None, "active")  # never logged in
 
         counts = app_manager.get_admin_dashboard_counts()
         assert counts["total_users"] == 5

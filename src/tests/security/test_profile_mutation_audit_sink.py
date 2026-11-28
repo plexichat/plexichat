@@ -55,6 +55,7 @@ def _sink(seen):
     def record(request, actor, action, target_type, target_id=None, details=None):
         seen.append((actor, action, target_type, target_id, details))
         return True
+
     return record
 
 
@@ -74,7 +75,7 @@ def test_profile_email_change_is_audited_with_server_actor(monkeypatch):
 
     assert len(seen) == 1, "successful profile mutation must reach the audit sink"
     actor, action, target_type, target_id, details = seen[0]
-    assert actor == 100                       # server-authenticated actor
+    assert actor == 100  # server-authenticated actor
     assert action == "user.profile.update"
     assert target_type == "user"
     assert target_id == 100
@@ -96,7 +97,7 @@ def test_deletion_schedule_is_audited_with_server_actor(monkeypatch):
     assert result.success is True
     assert len(seen) == 1
     actor, action, target_type, target_id, details = seen[0]
-    assert actor == 100                       # server-authenticated actor
+    assert actor == 100  # server-authenticated actor
     assert action == "account.deletion.schedule"
     assert target_type == "user"
     assert target_id == 100

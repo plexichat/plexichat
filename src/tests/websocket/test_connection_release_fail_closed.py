@@ -48,9 +48,7 @@ class _StubValkey:
         self.delete_calls += 1
         if self.manager is not None:
             # Keep the historical assertion shape: first key + local ownership.
-            self.local_at_delete.append(
-                (keys[0], CONN_ID in self.manager._connections)
-            )
+            self.local_at_delete.append((keys[0], CONN_ID in self.manager._connections))
         if self.fail_delete:
             raise OSError("broker unavailable")
         info_key, counter_key, registry_key = keys

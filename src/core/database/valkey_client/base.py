@@ -257,8 +257,15 @@ class ValkeyClientBase:
         logger.warning("Valkey broker error; dropping stale handle: %s", exc)
 
     _CONNECTION_ERROR_MARKERS = (
-        "connect", "disconnect", "closed", "unavailable", "timeout",
-        "socket", "broken pipe", "connection reset", "failover",
+        "connect",
+        "disconnect",
+        "closed",
+        "unavailable",
+        "timeout",
+        "socket",
+        "broken pipe",
+        "connection reset",
+        "failover",
     )
 
     @classmethod

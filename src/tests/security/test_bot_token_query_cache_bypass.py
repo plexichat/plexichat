@@ -76,9 +76,7 @@ def _force_stale(db, params, row):
 def test_bot_token_state_reads_are_classified():
     assert _query_reads_bot_token_state(_VERIFY_SQL) is True
     assert (
-        _query_reads_bot_token_state(
-            "SELECT token_hash FROM auth_bots WHERE id = ?"
-        )
+        _query_reads_bot_token_state("SELECT token_hash FROM auth_bots WHERE id = ?")
         is True
     )
     # Scoping controls: other classified tables and near-miss names stay
@@ -90,19 +88,14 @@ def test_bot_token_state_reads_are_classified():
         is False
     )
     assert (
-        _query_reads_bot_token_state("SELECT id FROM auth_users WHERE id = ?")
+        _query_reads_bot_token_state("SELECT id FROM auth_users WHERE id = ?") is False
+    )
+    assert (
+        _query_reads_bot_token_state("SELECT id FROM auth_bot_requests WHERE id = ?")
         is False
     )
     assert (
-        _query_reads_bot_token_state(
-            "SELECT id FROM auth_bot_requests WHERE id = ?"
-        )
-        is False
-    )
-    assert (
-        _query_reads_bot_token_state(
-            "SELECT id FROM auth_bots_archive WHERE id = ?"
-        )
+        _query_reads_bot_token_state("SELECT id FROM auth_bots_archive WHERE id = ?")
         is False
     )
 

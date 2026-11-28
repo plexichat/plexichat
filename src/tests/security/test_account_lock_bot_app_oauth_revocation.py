@@ -35,9 +35,7 @@ class _DB:
             CREATE TABLE auth_sessions (id INTEGER PRIMARY KEY, user_id INTEGER, revoked INTEGER DEFAULT 0);
             """
         )
-        self.conn.executemany(
-            "INSERT INTO auth_users (id) VALUES (?)", [(1,), (2,)]
-        )
+        self.conn.executemany("INSERT INTO auth_users (id) VALUES (?)", [(1,), (2,)])
         # Owner 1 owns bot 10, which backs application 20.
         self.conn.execute(
             "INSERT INTO auth_bots (id, owner_id, disabled) VALUES (10, 1, 0)"

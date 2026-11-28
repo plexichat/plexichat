@@ -59,9 +59,8 @@ _CONNECTION_REGISTRY_SREM_CHUNK = 100
 _CONNECTION_REGISTRY_SCAN_PAGE = 64
 _CONNECTION_REGISTRY_SCAN_CAP = MAX_GLOBAL_CONNECTIONS_PER_USER
 _CONNECTION_REGISTRY_SCAN_PAGES = (
-    (_CONNECTION_REGISTRY_SCAN_CAP + _CONNECTION_REGISTRY_SCAN_PAGE - 1)
-    // _CONNECTION_REGISTRY_SCAN_PAGE
-)
+    _CONNECTION_REGISTRY_SCAN_CAP + _CONNECTION_REGISTRY_SCAN_PAGE - 1
+) // _CONNECTION_REGISTRY_SCAN_PAGE
 
 #: Atomic cross-worker connection teardown. Releasing a socket mutates three
 #: related shared keys: the authoritative ``conn:<id>:info`` hash, the global
@@ -140,6 +139,7 @@ def _bounded_registry_members(client: Any, key: str) -> tuple:
         pages += 1
         if pages >= _CONNECTION_REGISTRY_SCAN_PAGES:
             return members, False
+
 
 def _now_ms() -> int:
     """Wall-clock milliseconds, used only for connection lease deadlines."""
@@ -1036,9 +1036,7 @@ class SessionManager:
             if isinstance(raw_version, bool) or not isinstance(raw_version, int):
                 return None
             local = self._sessions.get(session_id)
-            if local is not None and raw_version < getattr(
-                local, "shared_version", -1
-            ):
+            if local is not None and raw_version < getattr(local, "shared_version", -1):
                 return None
             # A persisted creation time is untrusted. Reject sessions with no
             # valid creation timestamp or ones past the absolute lifetime,

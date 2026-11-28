@@ -31,16 +31,12 @@ class _DB:
         if "FROM app_approved_bots" in query:
             ids = set(params[1:])
             return [
-                dict(row)
-                for row in self.approved
-                if int(row["application_id"]) in ids
+                dict(row) for row in self.approved if int(row["application_id"]) in ids
             ]
         if "FROM app_bot_requests" in query:
             ids = set(params[1:])
             return [
-                dict(row)
-                for row in self.pending
-                if int(row["application_id"]) in ids
+                dict(row) for row in self.pending if int(row["application_id"]) in ids
             ]
         raise AssertionError("unexpected query: " + query)
 

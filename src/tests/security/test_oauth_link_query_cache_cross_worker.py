@@ -44,7 +44,9 @@ def _register(auth_manager, label):
 def test_oauth_link_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_LINK_SQL) is True
     # Control: the fix is scoped, not a global cache shutdown.
-    assert _query_reads_auth_state("SELECT id FROM authz_roles WHERE user_id = ?") is False
+    assert (
+        _query_reads_auth_state("SELECT id FROM authz_roles WHERE user_id = ?") is False
+    )
 
 
 def test_remote_unlink_is_not_masked_by_warm_query_cache(db, auth_manager):
@@ -67,7 +69,9 @@ def test_remote_unlink_is_not_masked_by_warm_query_cache(db, auth_manager):
     # still be present from before the fix; it must never be served.
     db._cache_put(cache_key, dict(warm), db._query_cache_ttl)
     with db._query_cache_lock:
-        assert cache_key in db._query_cache, "non-vacuity: stale link row must be cached"
+        assert cache_key in db._query_cache, (
+            "non-vacuity: stale link row must be cached"
+        )
 
     # Sibling worker commits the credential-transition DELETE via its own handle.
     sibling = sqlite3.connect(db.config["path"])
@@ -82,10 +86,13 @@ def test_remote_unlink_is_not_masked_by_warm_query_cache(db, auth_manager):
 
     conn = sqlite3.connect(db.config["path"])
     try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM auth_external_accounts WHERE external_id = ?",
-            (external_id,),
-        ).fetchone()[0] == 0, "unlink must really be committed"
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM auth_external_accounts WHERE external_id = ?",
+                (external_id,),
+            ).fetchone()[0]
+            == 0
+        ), "unlink must really be committed"
     finally:
         conn.close()
 
@@ -113,7 +120,9 @@ def test_oauth_login_after_remote_unlink_does_not_resurrect_victim(db, auth_mana
     cache_key = f"one:{_LINK_SQL}:{params}"
     db._cache_put(cache_key, dict(link_row), db._query_cache_ttl)
     with db._query_cache_lock:
-        assert cache_key in db._query_cache, "non-vacuity: stale link row must be cached"
+        assert cache_key in db._query_cache, (
+            "non-vacuity: stale link row must be cached"
+        )
 
     # Remote credential transition retires the link through a sibling handle.
     sibling = sqlite3.connect(db.config["path"])

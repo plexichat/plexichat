@@ -131,9 +131,11 @@ def test_warm_authenticated_row_cannot_mask_sibling_logout(db):
 
     # Sibling worker logs the token out through an independent sqlite handle.
     _remote_write(db, "DELETE FROM admin_sessions WHERE token = ?", (_TOKEN_HASH,))
-    remaining = sqlite3.connect(db.config["path"]).execute(
-        "SELECT COUNT(*) FROM admin_sessions WHERE token = ?", (_TOKEN_HASH,)
-    ).fetchone()[0]
+    remaining = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT COUNT(*) FROM admin_sessions WHERE token = ?", (_TOKEN_HASH,))
+        .fetchone()[0]
+    )
     assert remaining == 0, "the sibling logout must really be committed"
 
     fresh = db.fetch_all(_ADMIN_SESSION_SQL, params)

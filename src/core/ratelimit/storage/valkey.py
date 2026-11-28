@@ -130,8 +130,6 @@ async def _abucket_state(client: Any, full_key: str) -> Optional[Dict[str, Any]]
     return decode_bucket_state(candidate) if candidate is not None else None
 
 
-
-
 # The token-bucket evaluation is one Lua script shared by the blocking and the
 # awaitable path, so the two can never drift apart.
 #
@@ -484,9 +482,7 @@ class ValkeyStorage(RateLimitStorage):
             # Chunk the eviction: a single DEL carrying every victim grows with
             # the deployment and can blow the broker's argument-size limit.
             for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
-                client.delete(
-                    *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
-                )
+                client.delete(*victims[start : start + self._CAP_PRUNE_DELETE_CHUNK])
         except Exception as prune_error:
             import utils.logger as logger
 

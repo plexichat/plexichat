@@ -83,7 +83,9 @@ def _inject_unused_code(db, app_id, user_id):
     return full_code
 
 
-def test_disabled_app_cannot_mint_authorization_code(app_manager, auth_manager, test_user):
+def test_disabled_app_cannot_mint_authorization_code(
+    app_manager, auth_manager, test_user
+):
     app, secret, bot, flow = _setup(app_manager, auth_manager, test_user, "mint")
     assert auth_manager.disable_bot(test_user.id, bot.id) is True
 

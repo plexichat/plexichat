@@ -30,9 +30,7 @@ OLD_PASSWORD = "TestPass123!"
 
 def _seed_2fa_with_known_codes(auth_manager, username):
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
-        user = auth_manager.register(
-            username, f"{username}@example.com", OLD_PASSWORD
-        )
+        user = auth_manager.register(username, f"{username}@example.com", OLD_PASSWORD)
     setup = auth_manager.setup_2fa(user.id)
     with frozen_totp_time():
         assert auth_manager.confirm_2fa(user.id, pyotp.TOTP(setup.secret).now()) is True
@@ -67,9 +65,7 @@ def test_change_password_invalidates_2fa_backup_codes(auth_manager):
     )
     assert json.loads(row["backup_codes_hash"])  # non-vacuous precondition
 
-    assert (
-        auth_manager.change_password(user.id, OLD_PASSWORD, "NewSecure456!") is True
-    )
+    assert auth_manager.change_password(user.id, OLD_PASSWORD, "NewSecure456!") is True
     _assert_codes_invalidated(auth_manager, db, user.id)
 
 

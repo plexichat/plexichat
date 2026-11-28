@@ -39,6 +39,7 @@ from .services.report import ReportGenerator
 from .services.memory import RamMonitor
 from .config_guard import sanitize_selftest_config
 
+
 def _log_selftest_target(base_url: object) -> None:
     """Log the self-test target URL without its userinfo/query/fragment.
 

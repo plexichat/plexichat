@@ -54,11 +54,14 @@ def _assert_denied(db, user, token_id, token, auth_manager, current_hash):
         ]
         == current_hash
     )
-    assert int(
-        db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))[
-            "used"
-        ]
-    ) == 0
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
+            )["used"]
+        )
+        == 0
+    )
 
 
 def test_locked_issuer_denies_password_reset(db, auth_manager):
@@ -87,8 +90,11 @@ def test_active_issuer_still_resets_password(db, auth_manager):
         db, auth_manager, "resetactive"
     )
     assert auth_manager.reset_password(token, "BrandNewPass123!") is True
-    assert int(
-        db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))[
-            "used"
-        ]
-    ) == 1
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
+            )["used"]
+        )
+        == 1
+    )

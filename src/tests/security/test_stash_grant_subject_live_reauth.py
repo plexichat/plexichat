@@ -53,9 +53,7 @@ def _collection_grant(db, two_users, server_manager, media_manager):
     return manager, owner, viewer, int(item["id"])
 
 
-def test_locked_grantee_denies_item_view(
-    db, two_users, server_manager, media_manager
-):
+def test_locked_grantee_denies_item_view(db, two_users, server_manager, media_manager):
     manager, _owner, viewer, item_id = _item_grant(
         db, two_users, server_manager, media_manager
     )
@@ -64,9 +62,7 @@ def test_locked_grantee_denies_item_view(
         manager.get_item(viewer.id, item_id)
 
 
-def test_frozen_grantee_denies_listing(
-    db, two_users, server_manager, media_manager
-):
+def test_frozen_grantee_denies_listing(db, two_users, server_manager, media_manager):
     manager, _owner, viewer, item_id = _item_grant(
         db, two_users, server_manager, media_manager
     )
@@ -89,9 +85,7 @@ def test_locked_collection_grantee_denies_item_view(
         manager.get_item(viewer.id, item_id)
 
 
-def test_active_grantee_keeps_item_access(
-    db, two_users, server_manager, media_manager
-):
+def test_active_grantee_keeps_item_access(db, two_users, server_manager, media_manager):
     manager, _owner, viewer, item_id = _item_grant(
         db, two_users, server_manager, media_manager
     )

@@ -278,7 +278,9 @@ def test_pin_is_falsifiable(commit_sha: str) -> None:
     reverted_password = password.replace(
         "        self._revoke_oauth_codes(user_id)\n", "", 1
     )
-    assert reverted_password != password, "password revoke revert fixture no longer matches"
+    assert reverted_password != password, (
+        "password revoke revert fixture no longer matches"
+    )
     ok, _ = _evaluate_sources(flows, reverted_password, users)
     assert not ok, "removing the password revoke call was not caught"
 
@@ -287,6 +289,8 @@ def test_pin_is_falsifiable(commit_sha: str) -> None:
         "",
         1,
     )
-    assert reverted_users != users, "lock revoke revert fixture no longer matches source"
+    assert reverted_users != users, (
+        "lock revoke revert fixture no longer matches source"
+    )
     ok, _ = _evaluate_sources(flows, password, reverted_users)
     assert not ok, "removing lock_user's code revoke was not caught"

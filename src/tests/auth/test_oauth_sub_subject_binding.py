@@ -119,10 +119,13 @@ def test_valid_id_token_subject_is_checked_by_claim_gate():
     """Sanity: the harness ID token passes all claim/signature checks."""
     token = _signed_id_token("victim-sub")
     header, claims = _decode_id_token(token)
-    with _pinned_jwks(), patch.object(
-        oauth_mod.config_util,
-        "get",
-        return_value={"google": {"client_id": "client-id"}},
+    with (
+        _pinned_jwks(),
+        patch.object(
+            oauth_mod.config_util,
+            "get",
+            return_value={"google": {"client_id": "client-id"}},
+        ),
     ):
         _validate_id_token_claims(header, claims, "google", "client-id", token)
     assert claims["sub"] == "victim-sub"

@@ -43,9 +43,7 @@ def test_denied_escalation_emits_failed_audit_row(db, auth_manager, test_user):
             {"messages.send": True, "moderation.ban": True},
         )
 
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     denied = [
         row
         for row in new_rows
@@ -65,9 +63,9 @@ def test_denied_escalation_emits_failed_audit_row(db, auth_manager, test_user):
 
     # The denial must still fail closed: the bot's stored permissions are
     # unchanged by the refused escalation.
-    stored = db.fetch_one(
-        "SELECT permissions FROM auth_bots WHERE id = ?", (bot.id,)
-    )["permissions"]
+    stored = db.fetch_one("SELECT permissions FROM auth_bots WHERE id = ?", (bot.id,))[
+        "permissions"
+    ]
     assert "moderation.ban" not in stored
 
 
@@ -77,12 +75,8 @@ def test_successful_permission_update_still_emits_success_audit(
     """Control: the success path keeps its existing success=True audit row."""
     bot = auth_manager.create_bot(test_user.id, _bot_name("ok"), "Control Bot")
     before = {row["id"] for row in _audit_rows(db, test_user.id)}
-    auth_manager.update_bot_permissions(
-        test_user.id, bot.id, {"messages.send": True}
-    )
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    auth_manager.update_bot_permissions(test_user.id, bot.id, {"messages.send": True})
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     assert any(
         row["event_type"] == "permissions_changed" and row["success"] == 1
         for row in new_rows

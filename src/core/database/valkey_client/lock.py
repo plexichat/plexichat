@@ -109,9 +109,18 @@ class RenewingLease:
     injected clock and no threads or sleeps.
     """
 
-    def __init__(self, client, key, token, lock_timeout, *,
-                 renew_interval_ms=None, clock=None,
-                 max_renewals=_MAX_LEASE_RENEWALS, heartbeat=True):
+    def __init__(
+        self,
+        client,
+        key,
+        token,
+        lock_timeout,
+        *,
+        renew_interval_ms=None,
+        clock=None,
+        max_renewals=_MAX_LEASE_RENEWALS,
+        heartbeat=True,
+    ):
         self.client = client
         self.key = key
         self.token = token
@@ -175,8 +184,7 @@ class RenewingLease:
         """Fail-closed hook: raise once the lease can no longer be trusted."""
         if self._lost:
             raise LeaseLostError(
-                f"distributed lease for {self.key!r} was lost or could not "
-                "be refreshed"
+                f"distributed lease for {self.key!r} was lost or could not be refreshed"
             )
 
     def start(self):

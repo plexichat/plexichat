@@ -79,9 +79,7 @@ def test_large_mget_is_split_into_bounded_chunks():
 
 def test_partial_chunk_failure_falls_back_to_every_key():
     ids = list(range(1100))
-    handle = _ChunkingFake(
-        {f"pc:k:{i}": str(i).encode() for i in ids}, fail_on_call=2
-    )
+    handle = _ChunkingFake({f"pc:k:{i}": str(i).encode() for i in ids}, fail_on_call=2)
     client = _sync_client(handle)
 
     values = client.mget([f"k:{i}" for i in ids])

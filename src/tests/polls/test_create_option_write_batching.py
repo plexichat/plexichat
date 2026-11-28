@@ -112,10 +112,10 @@ def test_create_poll_batches_per_option_writes():
 
     # Row shape and values are preserved by the batching.
     for row, text, position in zip(rows, OPTIONS, range(len(OPTIONS))):
-        assert row[1] == poll.id          # poll_id
-        assert row[2] == text             # plaintext (encryption disabled)
-        assert row[3] is None             # no ciphertext
-        assert row[4] == position         # position preserved
+        assert row[1] == poll.id  # poll_id
+        assert row[2] == text  # plaintext (encryption disabled)
+        assert row[3] is None  # no ciphertext
+        assert row[4] == position  # position preserved
     assert len({row[0] for row in rows}) == len(OPTIONS), "ids must stay unique"
 
     # No per-option execute() remains for poll_options.

@@ -70,8 +70,7 @@ class _LeaseDB:
                 r
                 for r in self.rows.values()
                 if (
-                    r["status"] in ("pending", "retrying")
-                    and r["next_retry_at"] <= due
+                    r["status"] in ("pending", "retrying") and r["next_retry_at"] <= due
                 )
                 or (
                     r["status"] == "delivering"

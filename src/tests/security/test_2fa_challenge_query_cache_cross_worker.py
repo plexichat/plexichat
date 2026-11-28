@@ -80,9 +80,7 @@ def _authoritative(path: str) -> int:
 def test_2fa_challenge_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_CHALLENGE_SQL) is True
     # Control: the fix is scoped, not a global cache shutdown.
-    assert (
-        _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
-    )
+    assert _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
 
 
 def test_remote_challenge_consumption_is_not_masked_by_warm_query_cache(db):

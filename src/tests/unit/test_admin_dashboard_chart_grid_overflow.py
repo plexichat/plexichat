@@ -19,7 +19,7 @@ HTML = ROOT / "api" / "templates" / "admin" / "dashboard.html"
 
 CHART_GRID_MARKER = (
     '<div class="grid-2" style="display:grid;gap:16px;'
-    'grid-template-columns:repeat(auto-fit,minmax('
+    "grid-template-columns:repeat(auto-fit,minmax("
 )
 
 

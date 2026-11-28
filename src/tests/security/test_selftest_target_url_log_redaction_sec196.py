@@ -29,9 +29,7 @@ SAFE_URL = "https://sec196host/secure"
 
 def _logged_text(mock):
     return " ".join(
-        str(part)
-        for call in mock.call_args_list
-        for part in (call.args, call.kwargs)
+        str(part) for call in mock.call_args_list for part in (call.args, call.kwargs)
     )
 
 

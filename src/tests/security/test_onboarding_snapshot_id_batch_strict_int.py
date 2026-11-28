@@ -196,9 +196,7 @@ def test_hostile_role_id_in_selected_batch_rejected_before_grant(
     """A malformed entry in the caller-selected role-id list fails closed."""
     roles = {5: ROLE_5, 6: ROLE_6, 1: ROLE_1}
     handler = _handler(roles)
-    snapshots = {
-        rid: role["permissions_raw"] for rid, role in roles.items()
-    }
+    snapshots = {rid: role["permissions_raw"] for rid, role in roles.items()}
     with pytest.raises(PermissionDeniedError):
         handler.assign_roles_from_whitelist(
             _ACTOR,
@@ -252,7 +250,9 @@ def test_detector_is_not_vacuous():
             }
         """
     )
-    binding = _snapshot_binding(_function_node(ast.parse(old), "assign_roles_from_whitelist"))
+    binding = _snapshot_binding(
+        _function_node(ast.parse(old), "assign_roles_from_whitelist")
+    )
     assert binding and "int(" in binding
 
 

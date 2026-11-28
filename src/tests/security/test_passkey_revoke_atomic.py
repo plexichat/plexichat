@@ -44,7 +44,9 @@ def _setup(db: Any, auth_manager: Any, monkeypatch: Any, label: str) -> Dict[str
     mgr = _get_auth_manager().get_instance()
     username = f"{label}_{uuid.uuid4().hex[:8]}"
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
-        user = auth_manager.register(username, f"{username}@example.com", "TestPass123!")
+        user = auth_manager.register(
+            username, f"{username}@example.com", "TestPass123!"
+        )
     session = auth_manager.create_session_for_user(user.id).session
     assert session is not None
 
@@ -64,9 +66,30 @@ def _setup(db: Any, auth_manager: Any, monkeypatch: Any, label: str) -> Dict[str
     db.execute("UPDATE auth_users SET passkey_enabled = 1 WHERE id = ?", (user.id,))
 
     # Non-vacuity: the credential and the session are both live before removal.
-    assert int(db.fetch_one("SELECT revoked FROM auth_passkeys WHERE id = ?", (pid,))["revoked"]) == 0
-    assert int(db.fetch_one("SELECT passkey_enabled FROM auth_users WHERE id = ?", (user.id,))["passkey_enabled"]) == 1
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (session.id,))["revoked"]) == 0
+    assert (
+        int(
+            db.fetch_one("SELECT revoked FROM auth_passkeys WHERE id = ?", (pid,))[
+                "revoked"
+            ]
+        )
+        == 0
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT passkey_enabled FROM auth_users WHERE id = ?", (user.id,)
+            )["passkey_enabled"]
+        )
+        == 1
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_sessions WHERE id = ?", (session.id,)
+            )["revoked"]
+        )
+        == 0
+    )
     return {"uid": user.id, "pid": pid, "sid": session.id}
 
 
@@ -92,17 +115,61 @@ def test_session_revoke_failure_rolls_back_passkey_state(db, auth_manager, monke
     # Everything rolled back: the key is still live, passkey_enabled is still 1,
     # and the session the attacker holds is still live. The old autocommit code
     # left the key revoked while the session write never committed.
-    assert int(db.fetch_one("SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],))["revoked"]) == 0
-    assert int(db.fetch_one("SELECT passkey_enabled FROM auth_users WHERE id = ?", (ctx["uid"],))["passkey_enabled"]) == 1
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],))["revoked"]) == 0
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],)
+            )["revoked"]
+        )
+        == 0
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT passkey_enabled FROM auth_users WHERE id = ?", (ctx["uid"],)
+            )["passkey_enabled"]
+        )
+        == 1
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],)
+            )["revoked"]
+        )
+        == 0
+    )
 
 
-def test_successful_revoke_commits_passkey_state_and_sessions(db, auth_manager, monkeypatch):
+def test_successful_revoke_commits_passkey_state_and_sessions(
+    db, auth_manager, monkeypatch
+):
     ctx = _setup(db, auth_manager, monkeypatch, "pk_atomic_ok")
     assert auth_manager.revoke_passkey(ctx["uid"], ctx["pid"]) is True
-    assert int(db.fetch_one("SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],))["revoked"]) == 1
-    assert int(db.fetch_one("SELECT passkey_enabled FROM auth_users WHERE id = ?", (ctx["uid"],))["passkey_enabled"]) == 0
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],))["revoked"]) == 1
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],)
+            )["revoked"]
+        )
+        == 1
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT passkey_enabled FROM auth_users WHERE id = ?", (ctx["uid"],)
+            )["passkey_enabled"]
+        )
+        == 0
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],)
+            )["revoked"]
+        )
+        == 1
+    )
 
 
 def test_refused_backend_leaves_state_untouched(db, auth_manager, monkeypatch):
@@ -111,5 +178,19 @@ def test_refused_backend_leaves_state_untouched(db, auth_manager, monkeypatch):
     ctx = _setup(db, auth_manager, monkeypatch, "pk_atomic_refused")
     monkeypatch.setattr(_get_auth_manager().get_instance(), "passkeys", _FakePasskeys())
     assert auth_manager.revoke_passkey(ctx["uid"], ctx["pid"]) is False
-    assert int(db.fetch_one("SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],))["revoked"]) == 0
-    assert int(db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],))["revoked"]) == 0
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_passkeys WHERE id = ?", (ctx["pid"],)
+            )["revoked"]
+        )
+        == 0
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT revoked FROM auth_sessions WHERE id = ?", (ctx["sid"],)
+            )["revoked"]
+        )
+        == 0
+    )

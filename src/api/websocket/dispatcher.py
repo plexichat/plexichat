@@ -361,7 +361,9 @@ def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bo
     try:
         return bool(check(recipient_id, actor_id))
     except Exception as e:
-        logger.debug(f"Live dispatch DM block re-check failed for user {recipient_id}: {e}")
+        logger.debug(
+            f"Live dispatch DM block re-check failed for user {recipient_id}: {e}"
+        )
         return False
 
 
@@ -468,9 +470,7 @@ def _live_private_thread_members(channel_id: Optional[int]) -> Optional[set]:
     if not _private_thread_type(thread_type):
         return None
     try:
-        return {
-            uid for uid in (get_members(channel_id) or []) if type(uid) is int
-        }
+        return {uid for uid in (get_members(channel_id) or []) if type(uid) is int}
     except Exception as e:
         logger.debug(f"Live thread member re-auth failed for {channel_id}: {e}")
         return set()
@@ -1448,9 +1448,7 @@ class GatewayDispatcher:
                             invite_channel = _coerce_envelope_scope_id(
                                 invite.get("channel_id")
                             )
-                    if not _live_invite_authorized(
-                        user_id, server_id, invite_channel
-                    ):
+                    if not _live_invite_authorized(user_id, server_id, invite_channel):
                         return False
             return True
         if not isinstance(user_id, int) or isinstance(user_id, bool):

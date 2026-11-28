@@ -94,14 +94,12 @@ def _wire_db(monkeypatch):
 
 
 def _call(db, body):
-    return asyncio.run(
-        update_report_status(
-            REPORT_ID, body, _admin(), _Request()
-        )
-    )
+    return asyncio.run(update_report_status(REPORT_ID, body, _admin(), _Request()))
 
 
-def test_status_change_emits_audit_with_actor_target_and_no_secrets(monkeypatch, _wire_db):
+def test_status_change_emits_audit_with_actor_target_and_no_secrets(
+    monkeypatch, _wire_db
+):
     """A successful status write reaches the sink with actor/target only."""
     db = _ScopeDB(
         admin_ids=[ADMIN_ID],

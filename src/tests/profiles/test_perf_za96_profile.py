@@ -82,9 +82,7 @@ def test_changed_profile_patch_still_writes_and_invalidates(db, monkeypatch):
     mgr = ProfileManager(db)
     invalidations = _no_invalidations(monkeypatch)
 
-    captured = capture_executed_sql(
-        db, lambda: mgr.update_profile(UID, bio="new bio")
-    )
+    captured = capture_executed_sql(db, lambda: mgr.update_profile(UID, bio="new bio"))
     assert len(update_statements(captured)) == 1, "a real change must still persist"
     assert invalidations == [UID], "a real change must still evict cached profiles"
     assert mgr.get_profile(UID)["bio"] == "new bio"

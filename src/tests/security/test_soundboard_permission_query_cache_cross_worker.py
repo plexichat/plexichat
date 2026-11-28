@@ -119,15 +119,16 @@ def _authoritative_can_use(path: str) -> int:
 
 def _verdict_denies(rows) -> bool:
     """Mirror of SoundboardManager._compute_can_use_sound's allow-list logic."""
-    return any(
-        not row["can_use"] and int(row["role_id"]) == _ROLE_ID for row in rows
-    )
+    return any(not row["can_use"] and int(row["role_id"]) == _ROLE_ID for row in rows)
 
 
 def test_soundboard_permission_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(PERM_SQL) is True
     # Scoping control: an unrelated soundboard SELECT stays cacheable.
-    assert _query_reads_auth_state("SELECT id FROM soundboard_sounds WHERE id = ?") is False
+    assert (
+        _query_reads_auth_state("SELECT id FROM soundboard_sounds WHERE id = ?")
+        is False
+    )
 
 
 def test_peer_revoke_is_not_masked_by_warm_query_cache(db):

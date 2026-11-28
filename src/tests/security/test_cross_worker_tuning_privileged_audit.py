@@ -88,9 +88,7 @@ def test_cross_worker_tuning_update_forces_db_audit_and_invalidates_caches():
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

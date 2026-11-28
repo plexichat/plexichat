@@ -40,9 +40,7 @@ def _service():
     svc._fetch_with_redirects = Mock(
         return_value=(b"<html></html>", SAFE_URL, "text/html")
     )
-    svc._parse_metadata = Mock(
-        return_value=PreviewMetadata(url=SAFE_URL, title="t")
-    )
+    svc._parse_metadata = Mock(return_value=PreviewMetadata(url=SAFE_URL, title="t"))
     svc._config["proxy_images"] = False
     svc._get_cached_preview = Mock(return_value=None)
     svc._cache_preview = Mock()

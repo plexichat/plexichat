@@ -33,9 +33,7 @@ def _service(owner_id, deleted):
     )
     svc.get_conversation = lambda cid, uid: conv  # caller is a participant
     svc._get_timestamp = lambda: 0
-    svc._repo = SimpleNamespace(
-        soft_delete=lambda cid, now: deleted.append((cid, now))
-    )
+    svc._repo = SimpleNamespace(soft_delete=lambda cid, now: deleted.append((cid, now)))
     return svc
 
 

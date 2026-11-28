@@ -107,7 +107,9 @@ async def test_live_dm_frame_kept_when_not_blocked(session_manager, mock_websock
 
 
 @pytest.mark.asyncio
-async def test_live_dm_block_fallback_when_authority_unavailable(session_manager, mock_websocket):
+async def test_live_dm_block_fallback_when_authority_unavailable(
+    session_manager, mock_websocket
+):
     """No relationship source wired -> the LIVE gate's documented fallback."""
     viewer = _connect(session_manager, mock_websocket, VIEWER)
     dispatcher = GatewayDispatcher(session_manager=session_manager)

@@ -123,7 +123,9 @@ class _Mixin(MemberInviteMixin):
 def _row(**overrides: Any) -> dict:
     row: dict = dict(
         id=1,
-        code=hashlib.sha256(b"EXPIRE1").hexdigest(),  # stored digest, not the bearer code
+        code=hashlib.sha256(
+            b"EXPIRE1"
+        ).hexdigest(),  # stored digest, not the bearer code
         server_id=500,
         channel_id=700,
         inviter_id=900,

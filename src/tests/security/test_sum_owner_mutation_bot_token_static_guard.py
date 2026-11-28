@@ -93,7 +93,9 @@ def _gate_calls(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Call]:
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == _GATE
-        and any(isinstance(arg, ast.Name) and arg.id == "current_user" for arg in node.args)
+        and any(
+            isinstance(arg, ast.Name) and arg.id == "current_user" for arg in node.args
+        )
     ]
 
 
@@ -133,7 +135,9 @@ def test_owner_mutation_rejects_bot_tokens(module, handler):
         f"current_user.user_id; add require_user_token(current_user)"
     )
     # The gate must be a statement in the handler itself, not only in a helper.
-    assert any(g.lineno >= fn.lineno and g.end_lineno <= (fn.end_lineno or 0) for g in gates)
+    assert any(
+        g.lineno >= fn.lineno and g.end_lineno <= (fn.end_lineno or 0) for g in gates
+    )
 
 
 def test_checker_detects_a_removed_gate():
@@ -148,4 +152,6 @@ def test_checker_detects_a_removed_gate():
         for lineno in range(gate.lineno, (gate.end_lineno or gate.lineno) + 1):
             lines[lineno - 1] = ""
     stripped = ast.parse("".join(lines))
-    assert not _gate_calls(_handlers(stripped)[handler]), "gate removal was not detected"
+    assert not _gate_calls(_handlers(stripped)[handler]), (
+        "gate removal was not detected"
+    )

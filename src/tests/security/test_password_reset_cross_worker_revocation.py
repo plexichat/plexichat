@@ -44,7 +44,9 @@ def _make_live_session(db, user_id):
     return sid
 
 
-def test_password_reset_publishes_cross_worker_revocation(db, auth_manager, monkeypatch):
+def test_password_reset_publishes_cross_worker_revocation(
+    db, auth_manager, monkeypatch
+):
     alerts = []
 
     def _capture(user_id, action, detail=None):

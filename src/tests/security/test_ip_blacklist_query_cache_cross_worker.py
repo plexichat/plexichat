@@ -147,11 +147,15 @@ def test_renewed_ip_ban_is_enforced_despite_warm_cache(db):
 
     # A sibling worker renews the temporary IP ban with a fresh future deadline.
     _renew_ban_sibling(db.config["path"])
-    assert _live_expiry(db.config["path"]) == _FUTURE, "renewal must really be committed"
+    assert _live_expiry(db.config["path"]) == _FUTURE, (
+        "renewal must really be committed"
+    )
 
     # This worker re-checks. Before the fix it replays the cached expired row,
     # lifts the ban and DELETEs the freshly renewed row (fail-open).
-    assert _is_blocked(probe, IP) is True, "renewed temporary IP ban must still be enforced"
+    assert _is_blocked(probe, IP) is True, (
+        "renewed temporary IP ban must still be enforced"
+    )
     row_expiry = _live_expiry(db.config["path"])
     assert row_expiry == _FUTURE, "the renewed IP-ban row must not be deleted"
 

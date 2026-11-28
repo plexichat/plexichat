@@ -109,8 +109,7 @@ async def test_delete_invite_reads_srv_invites_once():
     assert result == {"success": True}
     # Pre-fix: get_invite + delete_invite each issued the same point read.
     assert len(db.invite_reads) == 1, (
-        "invite delete re-read the srv_invites row: "
-        f"{len(db.invite_reads)} point reads"
+        f"invite delete re-read the srv_invites row: {len(db.invite_reads)} point reads"
     )
     assert db.invite_reads[0][0] == _CODE
 

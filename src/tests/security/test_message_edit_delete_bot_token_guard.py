@@ -60,7 +60,11 @@ def _handlers():
     from src.api.routes.messages.messages_crud.edit import EditMixin
 
     return [
-        (EditMixin, "edit_message", {"channel_id": "1", "message_id": "2", "body": None}),
+        (
+            EditMixin,
+            "edit_message",
+            {"channel_id": "1", "message_id": "2", "body": None},
+        ),
         (DeleteMixin, "delete_message", {"channel_id": "1", "message_id": "2"}),
         (DeleteMixin, "bulk_delete_messages", {"channel_id": "1", "body": None}),
     ]
@@ -78,7 +82,13 @@ def test_bot_token_rejected_on_message_edit_delete(cls, handler, kwargs):
 # ---------------------------------------------------------------------------
 # Completeness: no owner-scoped edit/delete handler may silently omit the guard.
 # ---------------------------------------------------------------------------
-_ROUTES_DIR = Path(__file__).resolve().parents[2] / "api" / "routes" / "messages" / "messages_crud"
+_ROUTES_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "api"
+    / "routes"
+    / "messages"
+    / "messages_crud"
+)
 _SCAN_FILES = ("edit.py", "delete.py")
 
 
@@ -106,7 +116,9 @@ def _has_user_token_dependency(node):
     return any(
         isinstance(default, ast.Call)
         and getattr(default.func, "id", None) in ("Depends", "Security")
-        and any(isinstance(a, ast.Name) and a.id == "get_current_user" for a in default.args)
+        and any(
+            isinstance(a, ast.Name) and a.id == "get_current_user" for a in default.args
+        )
         for default in node.args.defaults
     )
 

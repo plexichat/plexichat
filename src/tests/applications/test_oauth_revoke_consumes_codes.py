@@ -51,16 +51,18 @@ def _setup(app_manager, user):
 def test_user_revoke_consumes_outstanding_authorization_codes(app_manager, test_user):
     app, client_secret, flow = _setup(app_manager, test_user)
     code1 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
-    token1 = flow.exchange_code(
-        app.id, client_secret, cast(Any, code1.code), REDIRECT
-    )
+    token1 = flow.exchange_code(app.id, client_secret, cast(Any, code1.code), REDIRECT)
     # Issued before the revoke: a bearer credential for a brand-new grant.
     code2 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
 
     assert app_manager.revoke_authorized_app(token1.id, test_user.id) is True
@@ -86,15 +88,17 @@ def test_non_owner_revoke_cannot_consume_codes_or_token(
     other = _make_user(auth_manager, pii_gen, "other")
     app, client_secret, flow = _setup(app_manager, test_user)
     code1 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
-    token1 = flow.exchange_code(
-        app.id, client_secret, cast(Any, code1.code), REDIRECT
-    )
+    token1 = flow.exchange_code(app.id, client_secret, cast(Any, code1.code), REDIRECT)
     code2 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
 
     with pytest.raises(ApplicationNotFoundError):
@@ -105,21 +109,19 @@ def test_non_owner_revoke_cannot_consume_codes_or_token(
     )
     assert row1["revoked"] == 0
     # The non-owner's failed revoke must not consume the owner's codes.
-    token2 = flow.exchange_code(
-        app.id, client_secret, cast(Any, code2.code), REDIRECT
-    )
+    token2 = flow.exchange_code(app.id, client_secret, cast(Any, code2.code), REDIRECT)
     assert token2.id != token1.id
 
 
 def test_user_revoke_invalidates_refresh_token(app_manager, test_user):
     app, client_secret, flow = _setup(app_manager, test_user)
     code = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
-    token = flow.exchange_code(
-        app.id, client_secret, cast(Any, code.code), REDIRECT
-    )
+    token = flow.exchange_code(app.id, client_secret, cast(Any, code.code), REDIRECT)
     assert token.refresh_token is not None
 
     assert app_manager.revoke_authorized_app(token.id, test_user.id) is True

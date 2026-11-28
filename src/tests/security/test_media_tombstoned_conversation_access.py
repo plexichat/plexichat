@@ -124,7 +124,5 @@ def test_live_dm_still_grants_attachment(monkeypatch):
 
 
 def test_failed_liveness_probe_fails_closed(monkeypatch):
-    manager = _wire(
-        monkeypatch, _manager(conv_exists_raises=True, conversation=None)
-    )
+    manager = _wire(monkeypatch, _manager(conv_exists_raises=True, conversation=None))
     assert manager.check_file_access(FILENAME, VIEWER_ID) is False

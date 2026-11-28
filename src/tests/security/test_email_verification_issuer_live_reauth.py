@@ -48,16 +48,22 @@ def _fresh_verify_link(db, user_id):
 
 def _assert_denied(db, user_id, token_id, token, auth_manager):
     assert auth_manager.verify_email(token) is False
-    assert int(
-        db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (user_id,))[
-            "email_verified"
-        ]
-    ) == 0
-    assert int(
-        db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))[
-            "used"
-        ]
-    ) == 0
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT email_verified FROM auth_users WHERE id = ?", (user_id,)
+            )["email_verified"]
+        )
+        == 0
+    )
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
+            )["used"]
+        )
+        == 0
+    )
 
 
 def test_locked_issuer_denies_email_verification(db, auth_manager):
@@ -83,8 +89,11 @@ def test_active_issuer_still_verifies_email(db, auth_manager):
     user = _unverified_user(db, auth_manager, "vactive")
     token_id, token = _fresh_verify_link(db, user.id)
     assert auth_manager.verify_email(token) is True
-    assert int(
-        db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))[
-            "used"
-        ]
-    ) == 1
+    assert (
+        int(
+            db.fetch_one(
+                "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
+            )["used"]
+        )
+        == 1
+    )

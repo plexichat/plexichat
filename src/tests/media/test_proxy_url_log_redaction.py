@@ -23,7 +23,9 @@ def _register_and_login(auth_manager, label="user"):
     username = f"{label}_{unique}"
     email = f"{label}_{unique}@example.com"
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
-        user = auth_manager.register(username=username, email=email, password="TestPass123!")
+        user = auth_manager.register(
+            username=username, email=email, password="TestPass123!"
+        )
     with patch.object(encryption, "verify_password", return_value=True):
         result = auth_manager.login(username, "TestPass123!")
     return result.token, user
@@ -52,7 +54,9 @@ def test_proxy_failure_log_redacts_signed_url_secrets(
                 headers={"Authorization": f"Bearer {token}"},
             )
 
-    rendered = "\n".join(str(call) for mock in (warn, err) for call in mock.call_args_list)
+    rendered = "\n".join(
+        str(call) for mock in (warn, err) for call in mock.call_args_list
+    )
     assert resp.status_code in (400, 500)
     lines = [line for line in rendered.splitlines() if expected_log in line]
     assert lines, f"expected a '{expected_log}' log line; captured: {rendered!r}"

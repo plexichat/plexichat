@@ -242,14 +242,10 @@ def _leaf_pin_digest(cert: Any) -> str:
     """DER SHA-256 fingerprint of ``cert`` -- the value certificate pins bind to."""
     from cryptography.hazmat.primitives import serialization
 
-    return hashlib.sha256(
-        cert.public_bytes(serialization.Encoding.DER)
-    ).hexdigest()
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
 
 
-def verify_pin(
-    cert: Any, pin: Any, *, leaf_digest: Optional[str] = None
-) -> None:
+def verify_pin(cert: Any, pin: Any, *, leaf_digest: Optional[str] = None) -> None:
     """Verify the leaf's DER SHA-256 fingerprint against a configured pin.
 
     A bundle may carry several pins, all binding to the same leaf. Callers
@@ -261,9 +257,7 @@ def verify_pin(
         expected = validate_fingerprint(pin, field="tls pin")
     except TLSConfigValidationError as exc:
         raise TLSChainError("certificate pin is malformed") from exc
-    digest = (
-        leaf_digest if leaf_digest is not None else _leaf_pin_digest(cert)
-    )
+    digest = leaf_digest if leaf_digest is not None else _leaf_pin_digest(cert)
     if not constant_time_compare(digest, expected):
         raise TLSChainError("certificate pin does not match the leaf")
 

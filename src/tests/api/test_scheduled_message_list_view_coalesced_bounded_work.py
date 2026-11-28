@@ -63,8 +63,7 @@ class _CountingServers:
 
 def _rows(n, conv):
     return [
-        {"id": i, "conversation_id": conv, "content": f"body-{i}"}
-        for i in range(n)
+        {"id": i, "conversation_id": conv, "content": f"body-{i}"} for i in range(n)
     ]
 
 

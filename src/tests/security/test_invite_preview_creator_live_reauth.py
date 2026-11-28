@@ -74,8 +74,9 @@ def _clean_invite_cache():
 async def _info():
     # No request -> no guess-budget charging; this is a manager-level probe of
     # the preview's authorization, not an external guessing surface.
-    with patch.object(api, "get_servers", return_value=_Servers()), patch.object(
-        api, "get_db", return_value=object()
+    with (
+        patch.object(api, "get_servers", return_value=_Servers()),
+        patch.object(api, "get_db", return_value=object()),
     ):
         return await ChannelInvitesMixin()._get_invite_info(CODE, _user())
 

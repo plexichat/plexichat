@@ -111,8 +111,7 @@ def _seed(db, msg_id, content, attachments=()):
             "INSERT INTO msg_attachments "
             "(id, message_id, filename, content_type, size, url, deleted) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (att_id, msg_id, filename, "text/plain", 10,
-             "/media/" + filename, deleted),
+            (att_id, msg_id, filename, "text/plain", 10, "/media/" + filename, deleted),
         )
 
 
@@ -155,8 +154,7 @@ def test_scan_infected_broadcast_payload_parity(monkeypatch):
     db = _CountingDB()
     scanner = _Scanner(db)
 
-    _seed(db, 1, "first", [(101, "a.txt", 0), (102, "gone.txt", 1),
-                           (103, "b.txt", 0)])
+    _seed(db, 1, "first", [(101, "a.txt", 0), (102, "gone.txt", 1), (103, "b.txt", 0)])
     _seed(db, 2, "second")
     _seed(db, 3, "third", [(104, "c.txt", 0)])
     # 999 has no msg_messages row -> skipped, like the old fetch_one+continue.

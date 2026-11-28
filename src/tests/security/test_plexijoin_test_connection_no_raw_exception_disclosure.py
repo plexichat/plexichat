@@ -41,9 +41,7 @@ class _FakeManager:
 
 def _call(monkeypatch, result):
     monkeypatch.setattr(plexijoin, "check_host_restriction", lambda request: None)
-    monkeypatch.setattr(
-        plexijoin, "require_admin_permission", lambda request, perm: 7
-    )
+    monkeypatch.setattr(plexijoin, "require_admin_permission", lambda request, perm: 7)
     monkeypatch.setattr(
         plexijoin,
         "_get_plexijoin_manager",

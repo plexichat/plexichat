@@ -76,9 +76,7 @@ def _verify(auth_manager, mirror, ticket, parsed):
 
 
 @pytest.mark.parametrize("mirror", ["active", "lifecycle"])
-def test_ticket_from_session_past_cap_is_rejected(
-    capped_auth, test_user, db, mirror
-):
+def test_ticket_from_session_past_cap_is_rejected(capped_auth, test_user, db, mirror):
     result, ticket, parsed = _mint(capped_auth, test_user)
     _age_created_at_only(db, result.session.id)
 
@@ -97,8 +95,10 @@ def test_cap_rejection_does_not_burn_ticket(capped_auth, test_user, db, mirror):
 
     # Rejection must precede single-use consumption: once the parent session
     # is back under the ceiling, the SAME ticket is still exchangeable.
-    db.execute("UPDATE auth_sessions SET created_at = ? WHERE id = ?",
-               (int(time.time() * 1000), sid))
+    db.execute(
+        "UPDATE auth_sessions SET created_at = ? WHERE id = ?",
+        (int(time.time() * 1000), sid),
+    )
     info = _verify(capped_auth, mirror, ticket, parsed)
     assert info.valid is True
     assert info.session_id == sid

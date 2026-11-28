@@ -104,14 +104,20 @@ class ThreadListingMixin(ThreadProtocol):
         # unbounded read for internal callers working as before.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
-                maximum=MAX_ACTIVE_THREAD_PAGE, default=MAX_ACTIVE_THREAD_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_ACTIVE_THREAD_PAGE,
+                default=MAX_ACTIVE_THREAD_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0,
-            maximum=MAX_ACTIVE_THREAD_OFFSET, default=0,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_ACTIVE_THREAD_OFFSET,
+            default=0,
         )
 
         listing_sql = """SELECT t.*, m.user_id AS membership_user_id
@@ -291,13 +297,19 @@ class ThreadListingMixin(ThreadProtocol):
         # raw values. ``None`` preserves the historical unbounded read.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1, maximum=MAX_USER_THREAD_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_USER_THREAD_PAGE,
                 default=MAX_USER_THREAD_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0, maximum=MAX_USER_THREAD_OFFSET,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_USER_THREAD_OFFSET,
             default=0,
         )
 

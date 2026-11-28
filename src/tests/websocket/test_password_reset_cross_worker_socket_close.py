@@ -64,9 +64,11 @@ def _node_a(monkeypatch, bus, owned_ids):
         "close_user_gateway_connections",
         lambda uid, reason="": local_closes.append(uid),
     )
-    monkeypatch.setattr(password_mod, "parse_token", lambda t: {
-        "token_type": "email", "id": 1, "secret": "secret"
-    })
+    monkeypatch.setattr(
+        password_mod,
+        "parse_token",
+        lambda t: {"token_type": "email", "id": 1, "secret": "secret"},
+    )
     monkeypatch.setattr(password_mod, "verify_token_hash", lambda s, h: True)
     monkeypatch.setattr(password_mod, "is_expired", lambda exp, now: False)
     monkeypatch.setattr(
@@ -135,9 +137,7 @@ def test_password_reset_publishes_bounded_revocation_event(monkeypatch):
     assert all(e["d"]["detail"]["revoke"] is True for e in bus.envelopes)
     sizes = [len(e["d"]["detail"]["session_ids"]) for e in bus.envelopes]
     assert sizes and max(sizes) <= password_mod._MAX_PASSWORD_RESET_REVOCATION_SESSIONS
-    covered = [
-        sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]
-    ]
+    covered = [sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]]
     assert sorted(covered) == list(range(1, 301))
 
 
@@ -167,9 +167,7 @@ async def test_password_reset_closes_sibling_worker_socket(
         str(s) for s in envelope["d"]["detail"]["session_ids"]
     ]
 
-    await dispatcher.dispatch_remote_event(
-        envelope["t"], envelope["d"], envelope["u"]
-    )
+    await dispatcher.dispatch_remote_event(envelope["t"], envelope["d"], envelope["u"])
 
     for ws in (revoked_ws, revoked_ws_2):
         ws.close.assert_awaited_once()

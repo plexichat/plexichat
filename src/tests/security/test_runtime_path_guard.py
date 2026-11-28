@@ -35,9 +35,10 @@ def test_relative_media_path_anchors_to_data_dir(monkeypatch, tmp_path):
 def test_relative_tls_path_anchors_to_config_dir(monkeypatch, tmp_path):
     _isolated(monkeypatch, tmp_path)
     monkeypatch.setenv("PLEXICHAT_CONFIG_DIR", str(tmp_path / "cfg"))
-    assert rp.resolve_config_path("tls.cert_path", "cert.pem") == (
-        tmp_path / "cfg" / "cert.pem"
-    ).resolve()
+    assert (
+        rp.resolve_config_path("tls.cert_path", "cert.pem")
+        == (tmp_path / "cfg" / "cert.pem").resolve()
+    )
 
 
 def test_source_tree_and_git_worktree_are_rejected(monkeypatch, tmp_path):

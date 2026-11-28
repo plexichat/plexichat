@@ -51,9 +51,9 @@ def _make_reset_token(db, auth_manager, label="resetatomic"):
 
 
 def _hash(db, uid):
-    return db.fetch_one(
-        "SELECT password_hash FROM auth_users WHERE id = ?", (uid,)
-    )["password_hash"]
+    return db.fetch_one("SELECT password_hash FROM auth_users WHERE id = ?", (uid,))[
+        "password_hash"
+    ]
 
 
 def _add_live_session(db, uid):
@@ -108,9 +108,7 @@ def test_revoke_failure_rolls_back_password_reset(db, auth_manager, needle):
         "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
     )
     assert session["revoked"] == 0, "an earlier session revoke was not rolled back"
-    tok = db.fetch_one(
-        "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
-    )
+    tok = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))
     assert tok["used"] == 0, "single-use token was burned by a failed reset"
 
 
@@ -129,9 +127,7 @@ def test_control_successful_reset_commits_hash_and_revokes(db, auth_manager):
         "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
     )
     assert session["revoked"] == 1
-    tok = db.fetch_one(
-        "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
-    )
+    tok = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))
     assert tok["used"] == 1
     with pytest.raises(TokenInvalidError):
         auth_manager.reset_password(token, "AnotherPass789!")

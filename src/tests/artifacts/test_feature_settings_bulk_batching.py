@@ -52,7 +52,9 @@ def test_bulk_write_is_one_upsert_plus_one_delete(db):
     assert sql.startswith("INSERT INTO server_artifact_feature_settings")
     assert "ON CONFLICT (server_id, feature, setting_key) DO UPDATE" in sql
     assert len(rows) == 2
-    assert all(len(row) == 6 and row[0] == server_id and row[1] == feature for row in rows)
+    assert all(
+        len(row) == 6 and row[0] == server_id and row[1] == feature for row in rows
+    )
     assert {row[2] for row in rows} == {"theme", "max_users"}
 
     deletes = [s for verb, s, _ in counted.executes if verb == "DELETE"]
@@ -93,12 +95,8 @@ def test_bulk_write_stays_scoped_to_server_and_feature(db):
     )
 
     assert result == {"theme": "new"}
-    assert repository.get_feature_settings(db, 7799, "whiteboard") == {
-        "theme": "other"
-    }
-    assert repository.get_feature_settings(db, 7703, "whiteboard") == {
-        "theme": "new"
-    }
+    assert repository.get_feature_settings(db, 7799, "whiteboard") == {"theme": "other"}
+    assert repository.get_feature_settings(db, 7703, "whiteboard") == {"theme": "new"}
 
 
 def test_bulk_write_with_no_non_null_values_issues_no_upsert(db):

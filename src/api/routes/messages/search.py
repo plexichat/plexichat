@@ -194,9 +194,7 @@ async def _search_messages_cached(
 
         media_mod = api.get_media()
         message_ids = [
-            mid
-            for mid in (getattr(m, "id", None) for m in messages)
-            if mid is not None
+            mid for mid in (getattr(m, "id", None) for m in messages) if mid is not None
         ]
 
         # These enrichment reads are independent: each is keyed only by the
@@ -207,9 +205,7 @@ async def _search_messages_cached(
         # ones. Every per-field fallback lives inside the helper and is kept.
         author_cache, _, suppressed_ids, poll_results_map = await asyncio.gather(
             _resolve_authors(),
-            run_in_threadpool(
-                batch_attachment_file_ids, messages, media_mod=media_mod
-            ),
+            run_in_threadpool(batch_attachment_file_ids, messages, media_mod=media_mod),
             run_in_threadpool(
                 batch_embed_suppressed_ids, message_ids, embeds_mod=api.get_embeds()
             ),
@@ -288,9 +284,7 @@ async def search_messages(
         # Resolve channel_id to conversation_id for server channels.
         channel = None
         if servers_mod:
-            channel = _search_get_channel(
-                servers_mod, cid, current_user.user_id
-            )
+            channel = _search_get_channel(servers_mod, cid, current_user.user_id)
 
         # Message routes also accept a server channel's linked conversation id
         # as the URL id. get_channel/channel_exists only know channel ids, so

@@ -287,9 +287,7 @@ class ChannelHandler:
             if not is_postgres:
                 self.db.begin_transaction()
 
-            self.manager.require_permission(
-                user_id, server_id, "channels.manage"
-            )
+            self.manager.require_permission(user_id, server_id, "channels.manage")
             self.db.execute(
                 """INSERT INTO srv_categories (id, server_id, name, position, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)""",

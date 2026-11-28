@@ -94,7 +94,11 @@ def test_active_page_query_is_hard_capped():
     query, params = db.calls[0]
     assert "LIMIT ? OFFSET ?" in query
     assert params == (
-        VIEWER, CHANNEL, ThreadState.ACTIVE.value, MAX_ACTIVE_THREAD_PAGE, 7,
+        VIEWER,
+        CHANNEL,
+        ThreadState.ACTIVE.value,
+        MAX_ACTIVE_THREAD_PAGE,
+        7,
     )
 
 

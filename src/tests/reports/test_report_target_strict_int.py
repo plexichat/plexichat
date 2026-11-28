@@ -60,14 +60,14 @@ def test_validated_target_id_accepts_genuine_snowflake_ints():
 @pytest.mark.parametrize(
     "bad",
     [
-        True,               # bool is an int subclass -> would persist as 1
-        False,              # -> 0
-        "7",                # INTEGER affinity -> 7
-        " 7 ",              # int() would accept and promote
-        7.0,                # integral float -> 7
-        7.9,                # fractional float -> 7 (different real id)
-        -1,                 # not a snowflake
-        0,                  # sentinel is only produced internally
+        True,  # bool is an int subclass -> would persist as 1
+        False,  # -> 0
+        "7",  # INTEGER affinity -> 7
+        " 7 ",  # int() would accept and promote
+        7.0,  # integral float -> 7
+        7.9,  # fractional float -> 7 (different real id)
+        -1,  # not a snowflake
+        0,  # sentinel is only produced internally
         MAX_SNOWFLAKE_ID + 1,
         None,
         b"7",
@@ -79,7 +79,9 @@ def test_validated_target_id_rejects_coercible_values(bad):
         _validated_target_id(bad, "target")
 
 
-@pytest.mark.parametrize("bad", [True, False, "7", 7.0, 7.9, -1, 0, MAX_SNOWFLAKE_ID + 1])
+@pytest.mark.parametrize(
+    "bad", [True, False, "7", 7.0, 7.9, -1, 0, MAX_SNOWFLAKE_ID + 1]
+)
 def test_report_user_rejects_coerced_target_before_insert(core_reports, bad):
     reports, db = core_reports
     with pytest.raises(ValueError):

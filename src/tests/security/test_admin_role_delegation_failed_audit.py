@@ -110,8 +110,12 @@ def _sink():
 
 
 def _enter_common(stack, sink):
-    stack.enter_context(patch.object(role_routes, "check_host_restriction", lambda r: None))
-    stack.enter_context(patch.object(role_routes, "require_admin_permission", return_value=7))
+    stack.enter_context(
+        patch.object(role_routes, "check_host_restriction", lambda r: None)
+    )
+    stack.enter_context(
+        patch.object(role_routes, "require_admin_permission", return_value=7)
+    )
     stack.enter_context(patch("src.api.get_db", return_value=object()))
     stack.enter_context(
         patch("src.core.admin.permissions.can_delegate_permissions", return_value=False)
@@ -135,7 +139,9 @@ def test_rejected_role_update_delegation_reaches_forced_audit_sink():
     with ExitStack() as stack:
         _enter_common(stack, sink)
         stack.enter_context(
-            patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy_update())
+            patch.object(
+                role_routes, "_load_hierarchy", return_value=_hierarchy_update()
+            )
         )
         stack.enter_context(
             patch(
@@ -147,10 +153,10 @@ def test_rejected_role_update_delegation_reaches_forced_audit_sink():
             _call_update()
 
     assert exc.value.status_code == 403
-    assert len(seen) == 1, "a rejected role-update delegation must emit exactly one failed row"
-    _assert_fixed_reason(
-        seen, (7, "role.update", "failed", "admin_role", 11, None)
+    assert len(seen) == 1, (
+        "a rejected role-update delegation must emit exactly one failed row"
     )
+    _assert_fixed_reason(seen, (7, "role.update", "failed", "admin_role", 11, None))
 
 
 def test_rejected_role_assignment_delegation_reaches_forced_audit_sink():
@@ -158,16 +164,18 @@ def test_rejected_role_assignment_delegation_reaches_forced_audit_sink():
     with ExitStack() as stack:
         _enter_common(stack, sink)
         stack.enter_context(
-            patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy_assign())
+            patch.object(
+                role_routes, "_load_hierarchy", return_value=_hierarchy_assign()
+            )
         )
         with pytest.raises(HTTPException) as exc:
             _call_assign()
 
     assert exc.value.status_code == 403
-    assert len(seen) == 1, "a rejected role-assignment delegation must emit exactly one failed row"
-    _assert_fixed_reason(
-        seen, (7, "role.assign", "failed", "admin_user", 42, None)
+    assert len(seen) == 1, (
+        "a rejected role-assignment delegation must emit exactly one failed row"
     )
+    _assert_fixed_reason(seen, (7, "role.assign", "failed", "admin_user", 42, None))
 
 
 def test_role_update_and_assign_are_forced_db_actions():
@@ -199,14 +207,21 @@ def test_rejected_delegation_forces_db_row_when_db_audit_disabled(
 
     cfg = {"admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}}
     with ExitStack() as stack:
-        stack.enter_context(patch.object(role_routes, "check_host_restriction", lambda r: None))
-        stack.enter_context(patch.object(role_routes, "require_admin_permission", return_value=7))
+        stack.enter_context(
+            patch.object(role_routes, "check_host_restriction", lambda r: None)
+        )
+        stack.enter_context(
+            patch.object(role_routes, "require_admin_permission", return_value=7)
+        )
         stack.enter_context(patch("src.api.get_db", return_value=object()))
         stack.enter_context(
             patch.object(role_routes, "_load_hierarchy", return_value=hierarchy)
         )
         stack.enter_context(
-            patch("src.core.admin.permissions.can_delegate_permissions", return_value=False)
+            patch(
+                "src.core.admin.permissions.can_delegate_permissions",
+                return_value=False,
+            )
         )
         stack.enter_context(
             patch("utils.config.get", lambda key, default=None: cfg.get(key, default))

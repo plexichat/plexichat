@@ -104,8 +104,7 @@ def _refusal(extra):
 
 def _assert_failed_row(seen):
     assert len(seen) == 1, (
-        "a refused force purge must emit exactly one failed audit row, "
-        f"got {seen!r}"
+        f"a refused force purge must emit exactly one failed audit row, got {seen!r}"
     )
     admin_id, action, status, target_type, target_id, details, ip_address = seen[0]
     assert (admin_id, action, status, target_type, target_id, ip_address) == (

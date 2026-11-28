@@ -33,16 +33,21 @@ def _spy_moves(db, manager):
         invalidations.append(int(server_id))
         return original_invalidate(server_id)
 
-    return position_updates, invalidations, execute, invalidate, original_execute, original_invalidate
+    return (
+        position_updates,
+        invalidations,
+        execute,
+        invalidate,
+        original_execute,
+        original_invalidate,
+    )
 
 
 def test_unchanged_position_move_skips_write_and_cache_invalidation(
     fresh_server, monkeypatch
 ):
     server, owner, servers = fresh_server
-    role = servers.create_role(
-        user_id=owner.id, server_id=server.id, name="ZA105-noop"
-    )
+    role = servers.create_role(user_id=owner.id, server_id=server.id, name="ZA105-noop")
 
     handler = servers.role_handler
     db = handler.db
@@ -51,9 +56,7 @@ def test_unchanged_position_move_skips_write_and_cache_invalidation(
         _spy_moves(db, manager)
     )
     monkeypatch.setattr(db, "execute", execute)
-    monkeypatch.setattr(
-        manager, "_invalidate_server_permission_caches", invalidate
-    )
+    monkeypatch.setattr(manager, "_invalidate_server_permission_caches", invalidate)
 
     before = db.fetch_one(
         "SELECT position, updated_at FROM srv_roles WHERE id = ?", (role.id,)
@@ -66,7 +69,9 @@ def test_unchanged_position_move_skips_write_and_cache_invalidation(
 
     assert int(result.position) == original_position
     assert updates == [], "unchanged position must not rewrite the role row"
-    assert invalidations == [], "unchanged position must not invalidate permission caches"
+    assert invalidations == [], (
+        "unchanged position must not invalidate permission caches"
+    )
     after = db.fetch_one(
         "SELECT position, updated_at FROM srv_roles WHERE id = ?", (role.id,)
     )
@@ -75,9 +80,7 @@ def test_unchanged_position_move_skips_write_and_cache_invalidation(
     assert after["updated_at"] == original_updated_at
 
 
-def test_changed_position_move_still_writes_and_invalidates(
-    fresh_server, monkeypatch
-):
+def test_changed_position_move_still_writes_and_invalidates(fresh_server, monkeypatch):
     server, owner, servers = fresh_server
     role = servers.create_role(
         user_id=owner.id, server_id=server.id, name="ZA105-change"
@@ -90,9 +93,7 @@ def test_changed_position_move_still_writes_and_invalidates(
         _spy_moves(db, manager)
     )
     monkeypatch.setattr(db, "execute", execute)
-    monkeypatch.setattr(
-        manager, "_invalidate_server_permission_caches", invalidate
-    )
+    monkeypatch.setattr(manager, "_invalidate_server_permission_caches", invalidate)
 
     before = db.fetch_one(
         "SELECT position, updated_at FROM srv_roles WHERE id = ?", (role.id,)
@@ -108,9 +109,7 @@ def test_changed_position_move_still_writes_and_invalidates(
 
 
 def test_unchanged_position_move_still_requires_permission(server_with_members):
-    server, owner, admin, member, outsider, admin_role, servers = (
-        server_with_members
-    )
+    server, owner, admin, member, outsider, admin_role, servers = server_with_members
     role = servers.create_role(
         user_id=owner.id, server_id=server.id, name="ZA105-authz"
     )

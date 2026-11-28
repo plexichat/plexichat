@@ -36,8 +36,9 @@ def test_sidebar_consumes_hoisted_table(monkeypatch):
 def test_related_links_consumes_hoisted_table(monkeypatch):
     sentinel = {"/here": [("There", "/there")]}
     monkeypatch.setattr(navigation, "_RELATED_LINKS", sentinel)
-    assert '<a href="/there" class="related-link">There</a>' in build_related_links_html(
-        "/here"
+    assert (
+        '<a href="/there" class="related-link">There</a>'
+        in build_related_links_html("/here")
     )
     assert build_related_links_html("/elsewhere") == ""
 

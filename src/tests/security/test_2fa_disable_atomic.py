@@ -95,8 +95,7 @@ def _setup(db: Any, auth_manager: Any, app_manager: Any, label: str) -> Any:
 
 def _revoked_grants(db: Any, uid: int) -> int:
     row = db.fetch_one(
-        "SELECT COUNT(*) AS n FROM app_oauth_tokens "
-        "WHERE user_id = ? AND revoked = 1",
+        "SELECT COUNT(*) AS n FROM app_oauth_tokens WHERE user_id = ? AND revoked = 1",
         (uid,),
     )
     return int(row["n"])

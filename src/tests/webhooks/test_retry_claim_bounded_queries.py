@@ -32,7 +32,11 @@ class _CountingDB:
         return self._db.execute(sql, params)
 
     def fetch_all(self, sql, params=None):
-        if " ".join(sql.split()).upper().startswith("SELECT ID FROM WEBHOOK_RETRY_QUEUE"):
+        if (
+            " ".join(sql.split())
+            .upper()
+            .startswith("SELECT ID FROM WEBHOOK_RETRY_QUEUE")
+        ):
             self.due_selects += 1
         return self._db.fetch_all(sql, params)
 

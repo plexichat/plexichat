@@ -27,9 +27,7 @@ from src.core.media.deduplication.blocking import BlockingMixin
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 USER_ID = 4242
-_LOOKUP_SQL = (
-    "SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?"
-)
+_LOOKUP_SQL = "SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?"
 _PARAMS = (USER_ID,)
 _CACHE_KEY = f"one:{_LOOKUP_SQL}:{_PARAMS}"
 _PAST = 1_000_000

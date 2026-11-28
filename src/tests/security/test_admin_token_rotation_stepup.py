@@ -72,7 +72,9 @@ def _call_rotate(confirm_password):
     body = AccessTokenRotateRequest(token=None, confirm_password=confirm_password)
     with (
         patch.object(security_routes, "check_host_restriction"),
-        patch.object(security_routes, "require_admin_permission", return_value=ADMIN_ID),
+        patch.object(
+            security_routes, "require_admin_permission", return_value=ADMIN_ID
+        ),
         patch.object(security_routes, "log_admin_mutation"),
         patch("src.utils.system_alerts.record_system_alert"),
         patch(
@@ -94,13 +96,17 @@ def _call_rotate(confirm_password):
 def _gate(password_result=(True, {"username": "admin"}, ""), budget_ok=True, db=None):
     """Stub only the primitives the gate reuses; keep the gate itself real."""
     db_value = None if db is False else (object() if db is None else db)
-    with patch("src.api.get_db", return_value=db_value) as db_mock, patch(
-        "src.core.admin.auth.helpers._check_admin_password_budget",
-        return_value=budget_ok,
-    ) as budget, patch(
-        "src.core.admin.auth.helpers._verify_admin_password",
-        return_value=password_result,
-    ) as verify:
+    with (
+        patch("src.api.get_db", return_value=db_value) as db_mock,
+        patch(
+            "src.core.admin.auth.helpers._check_admin_password_budget",
+            return_value=budget_ok,
+        ) as budget,
+        patch(
+            "src.core.admin.auth.helpers._verify_admin_password",
+            return_value=password_result,
+        ) as verify,
+    ):
         yield db_mock, budget, verify
 
 
@@ -144,11 +150,15 @@ class TestTokenRotationStepUp:
 
     def test_store_error_fails_closed_without_leaking_secret(self):
         boom = RuntimeError("verify failed for " + SECRET)
-        with patch("src.api.get_db", return_value=object()), patch(
-            "src.core.admin.auth.helpers._check_admin_password_budget",
-            return_value=True,
-        ), patch(
-            "src.core.admin.auth.helpers._verify_admin_password", side_effect=boom
+        with (
+            patch("src.api.get_db", return_value=object()),
+            patch(
+                "src.core.admin.auth.helpers._check_admin_password_budget",
+                return_value=True,
+            ),
+            patch(
+                "src.core.admin.auth.helpers._verify_admin_password", side_effect=boom
+            ),
         ):
             _resp, exc, rotate = _call_rotate(SECRET)
         assert exc is not None and exc.status_code == 401
@@ -198,7 +208,9 @@ def _call_create(confirm_password):
     )
     with (
         patch.object(security_routes, "check_host_restriction"),
-        patch.object(security_routes, "require_admin_permission", return_value=ADMIN_ID),
+        patch.object(
+            security_routes, "require_admin_permission", return_value=ADMIN_ID
+        ),
         patch.object(security_routes, "log_admin_mutation"),
         patch(
             "src.core.auth.create_api_access_token", return_value=_fake_token()

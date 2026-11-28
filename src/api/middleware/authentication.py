@@ -43,9 +43,7 @@ _CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # present the effective method may have been rewritten to a safe read, so the
 # request must still satisfy the CSRF gate. Read from the raw ASGI scope:
 # ``request.headers`` would hide duplicates and is not needed here.
-_METHOD_OVERRIDE_HEADERS = frozenset(
-    {b"x-http-method-override", b"x-method-override"}
-)
+_METHOD_OVERRIDE_HEADERS = frozenset({b"x-http-method-override", b"x-method-override"})
 
 # ``re.fullmatch(pattern_string, ...)`` rebuilds the cache key and routes
 # through the module-level wrapper on every call. Keep the compiled pattern

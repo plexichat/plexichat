@@ -35,9 +35,7 @@ def _grant_manage(servers, owner, member, server):
         permissions={"server.manage": True},
     )
     servers.assign_role(owner.id, server.id, member.id, role.id)
-    assert (
-        servers.get_permissions(member.id, server.id).get("server.manage") is True
-    )
+    assert servers.get_permissions(member.id, server.id).get("server.manage") is True
     return role
 
 
@@ -58,9 +56,7 @@ def _revoke_in_gap(reactions, servers, owner, member, server, role):
                     permissions={},
                 )
                 assert (
-                    servers.get_permissions(member.id, server.id).get(
-                        "server.manage"
-                    )
+                    servers.get_permissions(member.id, server.id).get("server.manage")
                     is not True
                 ), "revocation must take effect before the write"
                 return None
@@ -75,9 +71,7 @@ def test_emoji_create_denied_when_manage_revoked_in_gap(users_with_server):
     reactions._servers = servers
     role = _grant_manage(servers, owner, member, server)
 
-    real, calls = _revoke_in_gap(
-        reactions, servers, owner, member, server, role
-    )
+    real, calls = _revoke_in_gap(reactions, servers, owner, member, server, role)
     try:
         with pytest.raises(PermissionDeniedError) as exc:
             reactions.create_custom_emoji(

@@ -82,9 +82,7 @@ class EventMixin(NotificationProtocol):
     ):
         # SECURITY: do not hand a private content preview to a snapshot
         # recipient who has since lost live access to its channel. Fail closed.
-        if not self._notification_recipient_live_authorized(
-            user_id, event_type, data
-        ):
+        if not self._notification_recipient_live_authorized(user_id, event_type, data):
             return
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup

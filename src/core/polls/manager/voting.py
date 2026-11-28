@@ -363,7 +363,7 @@ class VotingMixin(PollManagerBase):
         prefetched = None
         if poll is not None:
             try:
-                if int(getattr(poll, 'id', None)) == int(poll_id):
+                if int(getattr(poll, "id", None)) == int(poll_id):
                     prefetched = poll
             except (TypeError, ValueError):
                 prefetched = None

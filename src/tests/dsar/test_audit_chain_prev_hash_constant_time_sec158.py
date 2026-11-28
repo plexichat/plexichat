@@ -24,7 +24,10 @@ pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 def _fn(tree, name):
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        ):
             return node
     return None
 
@@ -114,4 +117,6 @@ def test_detectors_distinguish_pre_fix_from_hardened_shape():
         """
     )
     fn = _fn(ast.parse(dead), "_verify_chain_impl")
-    assert not _compare_digest_calls(fn), "a dead nested helper is not a live comparison"
+    assert not _compare_digest_calls(fn), (
+        "a dead nested helper is not a live comparison"
+    )

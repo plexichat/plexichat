@@ -79,9 +79,7 @@ def _dm_notif(nid, body):
 def _call_route(rows, servers):
     fake_mod = SimpleNamespace(
         get_notifications=lambda uid, **kw: list(rows),
-        get_unread_totals=lambda uid: SimpleNamespace(
-            mention_count=0, unread_count=0
-        ),
+        get_unread_totals=lambda uid: SimpleNamespace(mention_count=0, unread_count=0),
     )
     orig_notif = notif_route.api.get_notifications
     orig_servers = notif_route.api.get_servers

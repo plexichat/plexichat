@@ -1081,11 +1081,7 @@ class ChunkedUploadManager:
         # winner, letting two callers redeem the same assembled upload.
         # ``bool`` is an ``int`` subclass but is never an affected-row count.
         rowcount = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount < 1
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
             logger.warning(
                 f"Refusing duplicate redemption of upload session {session_id} "
                 f"for user {user_id}"

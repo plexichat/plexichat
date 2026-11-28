@@ -273,14 +273,10 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
         dir_stat = os.stat(migrations_dir)
     except OSError:
         logger.error(f"Migrations directory not found: {migrations_dir}")
-        raise NotADirectoryError(
-            f"Migrations directory not found: {migrations_dir}"
-        )
+        raise NotADirectoryError(f"Migrations directory not found: {migrations_dir}")
     if not stat.S_ISDIR(dir_stat.st_mode):
         logger.error(f"Migrations directory not found: {migrations_dir}")
-        raise NotADirectoryError(
-            f"Migrations directory not found: {migrations_dir}"
-        )
+        raise NotADirectoryError(f"Migrations directory not found: {migrations_dir}")
     stamp = dir_stat.st_mtime_ns
     with _FILES_CACHE_LOCK:
         cached = _FILES_CACHE.get(migrations_dir)

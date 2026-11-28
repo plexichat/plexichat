@@ -49,7 +49,7 @@ def _prepare(monkeypatch, verify):
     monkeypatch.setattr(
         mixin.config,
         "get",
-        lambda key, default=None: (_ADMIN_CONFIG if key == "admin_ui" else default),
+        lambda key, default=None: _ADMIN_CONFIG if key == "admin_ui" else default,
     )
     monkeypatch.setattr(encryption, "verify_password", verify)
     monkeypatch.setattr(database, "reset_rate_limit", lambda *a, **k: None)

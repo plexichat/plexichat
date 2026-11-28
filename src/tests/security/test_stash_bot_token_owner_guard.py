@@ -70,7 +70,10 @@ def test_bot_token_rejected_on_owner_scoped_stash_routes(module, handler, kwargs
     assert exc.value.detail["error"]["code"] == 403
     # Distinguish the owner-token guard from an unrelated 403 (e.g. the
     # capability gate). Only require_user_token emits this exact message.
-    assert exc.value.detail["error"]["message"] == "A user token is required for this endpoint"
+    assert (
+        exc.value.detail["error"]["message"]
+        == "A user token is required for this endpoint"
+    )
 
 
 def test_guard_allows_a_real_user_token():

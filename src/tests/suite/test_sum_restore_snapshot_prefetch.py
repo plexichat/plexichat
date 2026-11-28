@@ -17,20 +17,17 @@ def _make_manager(db, server_manager):
     return SumManager(db, servers_module=server_manager)
 
 
-def test_restore_snapshot_does_not_reload_or_re_gate(
-    db, two_users, server_manager
-):
+def test_restore_snapshot_does_not_reload_or_re_gate(db, two_users, server_manager):
     owner, _ = two_users
     manager = _make_manager(db, server_manager)
     before = manager.create_workbook(owner.id, "Restore prefetch")
     wb_id = int(before["id"])
     snapshot = manager.create_snapshot(owner.id, wb_id)
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads, patch.object(
-        manager, "_authorize", wraps=manager._authorize
-    ) as authorize:
+    with (
+        patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads,
+        patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+    ):
         restored = manager.restore_snapshot(owner.id, wb_id, int(snapshot["id"]))
 
     # The write resolved and authorized the row once; hydration must not issue
@@ -70,9 +67,7 @@ def test_prefetched_hydration_matches_fresh_read(db, two_users, server_manager):
     assert restored["my_permissions"] == fresh["my_permissions"]
 
 
-def test_malformed_prefetch_falls_back_to_live_gate(
-    db, two_users, server_manager
-):
+def test_malformed_prefetch_falls_back_to_live_gate(db, two_users, server_manager):
     owner, _ = two_users
     manager = _make_manager(db, server_manager)
     wb_id = int(manager.create_workbook(owner.id, "Live")["id"])
@@ -80,11 +75,12 @@ def test_malformed_prefetch_falls_back_to_live_gate(
     # int() laundering and bool must never attest identity; each is discarded
     # and the original live-gated read still runs.
     for bad_id in ("05", True, 5.9):
-        with patch.object(
-            manager, "_workbook", wraps=manager._workbook
-        ) as workbook_reads, patch.object(
-            manager, "_authorize", wraps=manager._authorize
-        ) as authorize:
+        with (
+            patch.object(
+                manager, "_workbook", wraps=manager._workbook
+            ) as workbook_reads,
+            patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+        ):
             out = manager.get_workbook(
                 owner.id, wb_id, workbook={"id": bad_id, "title": "spoofed"}
             )
@@ -113,9 +109,7 @@ def test_restore_snapshot_still_denies_non_owner(db, two_users, server_manager):
     wb_id = int(manager.create_workbook(owner.id, "Owned")["id"])
     snapshot = manager.create_snapshot(owner.id, wb_id)
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads:
+    with patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads:
         with pytest.raises(SumPermissionError):
             manager.restore_snapshot(other.id, wb_id, int(snapshot["id"]))
     assert workbook_reads.call_count == 1

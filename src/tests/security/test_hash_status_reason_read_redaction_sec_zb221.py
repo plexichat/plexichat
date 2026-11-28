@@ -30,9 +30,9 @@ def _status(**overrides):
 def test_hash_status_reason_redacts_stored_secret_at_read_time():
     resp = _status()
     assert _SECRET in _CANARY  # non-vacuity
-    assert (
-        "[REDACTED]" in (resp.reason or "")
-    ), "stored credential leaked via hash-status block reason"
+    assert "[REDACTED]" in (resp.reason or ""), (
+        "stored credential leaked via hash-status block reason"
+    )
     assert _SECRET not in (resp.reason or "")
     assert "Blocked for review" in (resp.reason or "")
 

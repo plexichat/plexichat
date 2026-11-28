@@ -90,10 +90,16 @@ def test_can_send_reads_thread_row_once_public():
     )
     assert servers.has_permission.call_count == 2
     assert servers.has_permission.call_args_list[0].args == (
-        _VIEWER_ID, 5, "channels.view", 1,
+        _VIEWER_ID,
+        5,
+        "channels.view",
+        1,
     )
     assert servers.has_permission.call_args_list[1].args == (
-        _VIEWER_ID, 5, "messages.send", 1,
+        _VIEWER_ID,
+        5,
+        "messages.send",
+        1,
     )
 
 
@@ -105,7 +111,10 @@ def test_can_send_reads_thread_row_once_private_member():
     assert mgr.can_send_in_thread(_VIEWER_ID, 200) is True
     assert len(db.thread_reads) == 1
     assert servers.has_permission.call_args.args == (
-        _VIEWER_ID, 5, "messages.send", 1,
+        _VIEWER_ID,
+        5,
+        "messages.send",
+        1,
     )
 
 

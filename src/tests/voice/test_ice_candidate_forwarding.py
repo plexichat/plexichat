@@ -34,8 +34,7 @@ except ImportError:
 
 HOST_CANDIDATE = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host"
 SRFLX_CANDIDATE = (
-    "candidate:2 1 udp 1694498815 1.0.0.1 12345 typ srflx "
-    "raddr 8.8.8.8 rport 54321"
+    "candidate:2 1 udp 1694498815 1.0.0.1 12345 typ srflx raddr 8.8.8.8 rport 54321"
 )
 
 

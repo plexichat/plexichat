@@ -584,9 +584,7 @@ class ConnectionHandler:
             try:
                 pres = fresh_presence
                 if pres is None:
-                    pres = await run_in_threadpool(
-                        self._presence.get_presence, user_id
-                    )
+                    pres = await run_in_threadpool(self._presence.get_presence, user_id)
                 if pres and pres.custom_status:
                     custom_text = pres.custom_status.text
                     custom_emoji = pres.custom_status.emoji

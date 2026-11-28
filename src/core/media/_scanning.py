@@ -273,9 +273,9 @@ class _ScanningMixin:
                             f"WHERE message_id IN ({placeholders}) AND deleted = 0",
                             tuple(chunk),
                         ):
-                            atts_by_message.setdefault(
-                                att["message_id"], []
-                            ).append(att)
+                            atts_by_message.setdefault(att["message_id"], []).append(
+                                att
+                            )
                     except Exception as e:
                         logger.warning(f"Failed to prefetch scan-infected rows: {e}")
 

@@ -92,6 +92,8 @@ def test_bare_glob_would_wipe_shared_state(monkeypatch):
 
 
 def test_decryption_failure_path_uses_bounded_helper():
-    source = (Path(__file__).resolve().parents[3] / "src/utils/encryption/core/keyring.py").read_text()
+    source = (
+        Path(__file__).resolve().parents[3] / "src/utils/encryption/core/keyring.py"
+    ).read_text()
     assert 'invalidate_pattern("*")' not in source
     assert "count = _invalidate_kek_bound_cache()" in source

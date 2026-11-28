@@ -32,15 +32,11 @@ def test_untrust_device_publishes_cross_worker_revocation(
     alerts = []
     monkeypatch.setattr(
         "src.core.events.gateway_emit.emit_security_alert",
-        lambda uid_, action, detail=None: alerts.append(
-            (int(uid_), action, detail)
-        ),
+        lambda uid_, action, detail=None: alerts.append((int(uid_), action, detail)),
     )
 
     assert mgr.untrust_device(uid, "fp-cross-worker") is True
-    row = mgr._db.fetch_one(
-        "SELECT revoked FROM auth_sessions WHERE id = ?", (sx.id,)
-    )
+    row = mgr._db.fetch_one("SELECT revoked FROM auth_sessions WHERE id = ?", (sx.id,))
     assert row and row["revoked"], "untrust must revoke the device's sessions"
     assert any(
         u == uid

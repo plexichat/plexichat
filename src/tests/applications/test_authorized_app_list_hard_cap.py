@@ -61,7 +61,10 @@ def _call(method, **kwargs):
 def test_authorized_app_page_query_is_hard_capped():
     db = _CountingDB()
     result = BotManagementMixin.get_user_authorized_apps(
-        _mgr(db), VIEWER, limit=MAX_AUTHORIZED_APP_PAGE, offset=7,
+        _mgr(db),
+        VIEWER,
+        limit=MAX_AUTHORIZED_APP_PAGE,
+        offset=7,
     )
     assert [a.id for a in result] == [101]
     query, params = db.calls[0]
@@ -102,8 +105,10 @@ def test_route_forwards_bounded_params():
             return []
 
     apps = _Applications()
-    with patch("src.api.routes.bots.require_user_token"), \
-         patch("src.api.routes.bots.applications", apps):
+    with (
+        patch("src.api.routes.bots.require_user_token"),
+        patch("src.api.routes.bots.applications", apps),
+    ):
         result = _call(
             routes.list_authorized_apps,
             limit=25,

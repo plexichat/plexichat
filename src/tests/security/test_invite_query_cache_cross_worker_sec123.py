@@ -86,10 +86,7 @@ def test_invite_reads_are_classified():
         )
         is False
     )
-    assert (
-        _query_reads_invite_state("SELECT id FROM srv_roles WHERE id = ?")
-        is False
-    )
+    assert _query_reads_invite_state("SELECT id FROM srv_roles WHERE id = ?") is False
     assert _query_reads_invite_state("SELECT 1 AS x") is False
 
 

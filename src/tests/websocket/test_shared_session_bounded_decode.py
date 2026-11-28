@@ -10,6 +10,7 @@ miss and the session is not resumed.
 
 Scalar/attribute assertions only; no real Valkey and no sleeps.
 """
+
 import json
 import time
 
@@ -87,9 +88,12 @@ def test_decode_refuses_deep_and_wide_shapes():
         node["x"] = {}
         node = node["x"]
     assert decode_shared_session(nested) is None
-    assert decode_shared_session(
-        _payload(replay_events=["x"] * (MAX_SHARED_SESSION_NODES + 1))
-    ) is None
+    assert (
+        decode_shared_session(
+            _payload(replay_events=["x"] * (MAX_SHARED_SESSION_NODES + 1))
+        )
+        is None
+    )
 
 
 def test_decode_refuses_malformed_and_non_json_values():

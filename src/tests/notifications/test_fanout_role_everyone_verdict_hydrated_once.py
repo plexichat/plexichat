@@ -108,9 +108,7 @@ def _install_counting_stubs(monkeypatch, roles, covered):
         "get_role_members_bulk",
         lambda db, ids: {int(rid): list(MEMBERS) for rid in ids},
     )
-    monkeypatch.setattr(
-        creator_mod, "get_blocked_user_ids", lambda *a, **k: set()
-    )
+    monkeypatch.setattr(creator_mod, "get_blocked_user_ids", lambda *a, **k: set())
     monkeypatch.setattr(
         creator_mod, "truncate_content", lambda content, config: content
     )
@@ -120,9 +118,7 @@ def _install_counting_stubs(monkeypatch, roles, covered):
 @pytest.mark.notifications
 def test_repeated_role_verdict_hydrated_once(monkeypatch):
     """Three mentions of one non-default role cost one row read and one scan."""
-    roles = {
-        42: {"id": 42, "server_id": SERVER_ID, "is_default": 0, "mentionable": 1}
-    }
+    roles = {42: {"id": 42, "server_id": SERVER_ID, "is_default": 0, "mentionable": 1}}
     role_calls, covers_calls = _install_counting_stubs(monkeypatch, roles, True)
 
     harness = _Harness(_role_mentions(42, 42, 42))
@@ -173,9 +169,7 @@ def test_distinct_roles_keep_distinct_verdicts(monkeypatch):
 @pytest.mark.notifications
 def test_default_role_skips_roster_scan(monkeypatch):
     """A default (@everyone) role still short-circuits to True after one read."""
-    roles = {
-        42: {"id": 42, "server_id": SERVER_ID, "is_default": 1, "mentionable": 1}
-    }
+    roles = {42: {"id": 42, "server_id": SERVER_ID, "is_default": 1, "mentionable": 1}}
     role_calls, covers_calls = _install_counting_stubs(monkeypatch, roles, True)
 
     harness = _Harness(_role_mentions(42, 42))

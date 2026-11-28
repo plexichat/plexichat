@@ -193,9 +193,7 @@ def _resolve_recipients(
 
             if bulk_allowed is not None:
                 user_ids.extend(
-                    member_id
-                    for member_id in members
-                    if member_id in bulk_allowed
+                    member_id for member_id in members if member_id in bulk_allowed
                 )
             else:
                 for member_id in members:

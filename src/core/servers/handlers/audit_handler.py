@@ -52,6 +52,7 @@ def _server_authoritative_actor(fallback: Any) -> Any:
         return fallback
     return actor if actor > 0 else fallback
 
+
 _INSERT_AUDIT_SQL = """INSERT INTO srv_audit_log
                (id, server_id, user_id, action, target_type, target_id, changes, changes_encrypted, reason, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""

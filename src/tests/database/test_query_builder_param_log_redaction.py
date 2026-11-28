@@ -25,9 +25,9 @@ CANARY = "sk_live_ZB40Canary9f3a2b7c4d1e5"
 def _make_update():
     conn = MagicMock()
     conn.cursor.return_value.lastrowid = 7
-    query = UpdateQuery(
-        conn, "users", {"api_key": CANARY}, db_type="sqlite"
-    ).where("id", "=", 1)
+    query = UpdateQuery(conn, "users", {"api_key": CANARY}, db_type="sqlite").where(
+        "id", "=", 1
+    )
     return conn, query
 
 

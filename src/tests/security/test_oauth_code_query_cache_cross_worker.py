@@ -73,9 +73,9 @@ def db(tmp_path):
 def _authoritative(path: str) -> int:
     conn = sqlite3.connect(path)
     try:
-        return conn.execute(
-            "SELECT used FROM app_oauth_codes WHERE id = 1"
-        ).fetchone()[0]
+        return conn.execute("SELECT used FROM app_oauth_codes WHERE id = 1").fetchone()[
+            0
+        ]
     finally:
         conn.close()
 
@@ -104,9 +104,7 @@ def test_sibling_code_consumption_is_not_masked_by_warm_query_cache(db):
     # A sibling worker consumes the single-use code through its OWN handle.
     sibling = sqlite3.connect(db.config["path"])
     try:
-        sibling.execute(
-            "UPDATE app_oauth_codes SET used = 1 WHERE id = 1 AND used = 0"
-        )
+        sibling.execute("UPDATE app_oauth_codes SET used = 1 WHERE id = 1 AND used = 0")
         sibling.commit()
     finally:
         sibling.close()

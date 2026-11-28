@@ -63,7 +63,9 @@ def _patch(
         upload_routes.config,
         "get",
         lambda section, default=None: (
-            {"max_artifact_size_mb": _CAP_MB} if section == "artifacts" else default or {}
+            {"max_artifact_size_mb": _CAP_MB}
+            if section == "artifacts"
+            else default or {}
         ),
     )
     capture = _CaptureLogger()
@@ -82,7 +84,9 @@ def _patch(
                     "metadata": json.dumps(metadata) if metadata is not None else None,
                 }
             if "media_files" in sql:
-                return {"id": 900, "size": media_size} if media_size is not None else None
+                return (
+                    {"id": 900, "size": media_size} if media_size is not None else None
+                )
             if "msg_messages" in sql:
                 return {"conversation_id": 100, "author_id": 7}
             if "msg_conversations" in sql:
@@ -98,6 +102,7 @@ def _patch(
         lambda conv, chan, srv, cache: (conv, chan, srv),
     )
     if capability_exc is not None:
+
         def _cap(*a, **k):
             raise capability_exc
 
@@ -145,7 +150,10 @@ def test_declared_quota_rejection_is_audited_without_raw_input(monkeypatch):
 
 def test_authoritative_quota_rejection_is_audited(monkeypatch):
     capture = _patch(
-        monkeypatch, declared_size=1, media_size=50 * 1024 * 1024, metadata={"file_id": 900}
+        monkeypatch,
+        declared_size=1,
+        media_size=50 * 1024 * 1024,
+        metadata={"file_id": 900},
     )
     with pytest.raises(HTTPException) as exc:
         _call()

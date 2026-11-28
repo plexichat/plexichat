@@ -79,6 +79,7 @@ def export_expired(expires_at: Any, now_s: Optional[int] = None) -> bool:
         return True
     return is_expired(exp_s * 1000, now_s * 1000)
 
+
 # GET /users/@me/data-export used to SELECT every dsar_requests row the
 # caller had ever created with no LIMIT. The HTTP route supplies capped
 # limit/offset; ``limit=None`` keeps the full list read for internal
@@ -340,20 +341,24 @@ class DSARManager:
         # raw values. ``None`` keeps the internal unbounded read.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1, maximum=MAX_USER_PAGE_SIZE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_USER_PAGE_SIZE,
                 default=MAX_USER_PAGE_SIZE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0, maximum=MAX_USER_OFFSET,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_USER_OFFSET,
             default=0,
         )
 
         query = (
-            "SELECT * FROM dsar_requests "
-            "WHERE user_id = ? "
-            "ORDER BY requested_at DESC"
+            "SELECT * FROM dsar_requests WHERE user_id = ? ORDER BY requested_at DESC"
         )
         params: tuple = (user_id,)
         if safe_limit is not None:
@@ -388,13 +393,13 @@ class DSARManager:
         if not storage_path:
             return False
         storage_path = str(storage_path)
-        default_local = str(
-            Path.home() / ".plexichat" / "data" / "exports" / "dsar"
-        )
+        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = Path(
-                config.get("dsar", {}).get("local_path", default_local)
-            ).expanduser().resolve()
+            export_root = (
+                Path(config.get("dsar", {}).get("local_path", default_local))
+                .expanduser()
+                .resolve()
+            )
             # realpath/resolve comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             safe_join(str(export_root), storage_path)
@@ -649,7 +654,9 @@ class DSARManager:
             else:
                 # Hand the writer the bytes already serialized for the quota gate.
                 generator._dsar_envelope_bytes = envelope_bytes
-                storage_path, checksum, file_size = generator.generate_json(data, request_id, user_id)
+                storage_path, checksum, file_size = generator.generate_json(
+                    data, request_id, user_id
+                )
 
             # SECURITY (M3): conditional completion update. If the user
             # cancelled while generation ran (rowcount == 0) delete the

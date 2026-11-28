@@ -124,7 +124,9 @@ def test_handler_does_not_hand_out_cors(monkeypatch, handler, path):
 
 def test_all_four_serve_branches_fail_closed_in_source():
     """Static guard covering the uploaded and generated-default branches."""
-    source = (Path(__file__).resolve().parents[3] / "src/api/routes/avatars/routes.py").read_text(encoding="utf-8")
+    source = (
+        Path(__file__).resolve().parents[3] / "src/api/routes/avatars/routes.py"
+    ).read_text(encoding="utf-8")
     assert "public, max-age" not in source, "no serve branch may be publicly cacheable"
     assert "Access-Control-Allow-Origin" not in source, (
         "handlers must not build CORS grants; the middleware owns them"

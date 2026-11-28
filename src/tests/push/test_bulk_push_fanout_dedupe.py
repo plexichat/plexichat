@@ -244,8 +244,7 @@ class _GroupedLookupManager(DeliveryMixin):
 
 def _platform_tokens(user_id, platforms):
     return [
-        {"token": f"u{user_id}-{p}", "platform": p, "owner": user_id}
-        for p in platforms
+        {"token": f"u{user_id}-{p}", "platform": p, "owner": user_id} for p in platforms
     ]
 
 

@@ -24,10 +24,7 @@ from src.core.applications.exceptions import CommandLimitError
 
 pytestmark = pytest.mark.unit
 
-_SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/applications/commands/registry.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "core/applications/commands/registry.py"
 # Only the early advisory COUNT uses this `as count` spelling; the final
 # real-count assertion below uses `AS c` so it reads the post-call state.
 _ADVISORY_COUNT_SQL = "COUNT(*) as count FROM app_commands"

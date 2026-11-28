@@ -297,9 +297,7 @@ async def admin_purge_expired(request: Request) -> RetentionPurgeResponse:
         # acting admin instead of the anonymous ``system`` identity. The
         # core sink binds it to the server-authenticated request identity
         # whenever one is available.
-        purged = purge_expired(
-            db, config.get("artifacts", {}) or {}, actor_id=admin_id
-        )
+        purged = purge_expired(db, config.get("artifacts", {}) or {}, actor_id=admin_id)
         return RetentionPurgeResponse(purged=purged)
     except HTTPException:
         raise

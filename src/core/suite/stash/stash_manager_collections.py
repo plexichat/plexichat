@@ -406,9 +406,7 @@ class StashManagerCollections(StashManagerProtocol):
         # ``<=`` would keep a temporary bearer credential live forever (or
         # raise ValueError on a non-numeric value). The bounded is_expired
         # parse gate denies both, while a genuinely live link still resolves.
-        if link.get("expires_at") is not None and is_expired(
-            link["expires_at"], now
-        ):
+        if link.get("expires_at") is not None and is_expired(link["expires_at"], now):
             raise StashPermissionError("Invalid or expired share link")
         if link.get("password_hash"):
             if not password or not encryption.verify_password(

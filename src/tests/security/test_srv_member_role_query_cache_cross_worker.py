@@ -73,9 +73,7 @@ def _peer_revoke_role(path: str) -> None:
     """A sibling worker revokes the role assignment via an independent handle."""
     conn = sqlite3.connect(path)
     try:
-        conn.execute(
-            "DELETE FROM srv_member_roles WHERE member_id = ?", (_MEMBER_ID,)
-        )
+        conn.execute("DELETE FROM srv_member_roles WHERE member_id = ?", (_MEMBER_ID,))
         conn.commit()
     finally:
         conn.close()

@@ -362,8 +362,7 @@ def report_message(
     # (rather than swallow) a failed attachment write so it rolls everything
     # back. DB doubles without transaction control keep the legacy path.
     supports_txn = all(
-        hasattr(db, method)
-        for method in ("begin_transaction", "commit", "rollback")
+        hasattr(db, method) for method in ("begin_transaction", "commit", "rollback")
     )
     if supports_txn:
         db.begin_transaction()
@@ -434,7 +433,10 @@ def report_message(
     # message and pastes personal details; keep it out of the application log.
     # IDs and the closed category enum retain the moderation signal.
     logger.info(
-        "Message %s reported by user %s (category=%s)", message_id, reporter_id, category
+        "Message %s reported by user %s (category=%s)",
+        message_id,
+        reporter_id,
+        category,
     )
 
     return MessageReport(

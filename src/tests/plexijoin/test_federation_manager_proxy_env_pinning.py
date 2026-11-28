@@ -92,8 +92,12 @@ def plexijoin(db):
 
 def _set_proxy_env(monkeypatch: Any, proxy_port: int) -> None:
     for name in (
-        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
-        "NO_PROXY", "no_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
@@ -119,8 +123,10 @@ def test_health_probe_bypasses_proxy_environment(plexijoin, monkeypatch):
         )
         result = asyncio.run(plexijoin.test_connection(conn["id"]))
     finally:
-        origin.shutdown(); proxy.shutdown()
-        origin.server_close(); proxy.server_close()
+        origin.shutdown()
+        proxy.shutdown()
+        origin.server_close()
+        proxy.server_close()
 
     assert result["success"] is True
     assert _ProxyHandler.seen == [], "HTTP_PROXY rerouted the pinned health probe"
@@ -148,8 +154,10 @@ def test_signed_post_bypasses_proxy_environment(plexijoin, monkeypatch):
             )
         )
     finally:
-        origin.shutdown(); proxy.shutdown()
-        origin.server_close(); proxy.server_close()
+        origin.shutdown()
+        proxy.shutdown()
+        origin.server_close()
+        proxy.server_close()
 
     assert result["success"] is True
     assert _ProxyHandler.seen == [], "HTTP_PROXY rerouted the pinned signed POST"
@@ -183,9 +191,7 @@ def test_both_outbound_clients_disable_trust_env(plexijoin, monkeypatch):
         admin_id=1,
     )
     asyncio.run(plexijoin.test_connection(conn["id"]))
-    asyncio.run(
-        plexijoin._post_signed("https://remote.example", "sekret", "/x", {})
-    )
+    asyncio.run(plexijoin._post_signed("https://remote.example", "sekret", "/x", {}))
 
     assert len(seen) == 2, "expected one client for each outbound path"
     assert all(kw.get("trust_env") is False for kw in seen), seen

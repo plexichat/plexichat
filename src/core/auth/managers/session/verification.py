@@ -93,7 +93,9 @@ class VerificationMixin(AuthManagerProtocol):
             # malformed sources onto the shared invalid bucket. Both merge
             # sides canonicalize the rate-limit principal; apply both
             # normalizers so neither side's fix is lost.
-            principal = canonical_rate_limit_ip(ip_address)  # SECURITY: canonical IP principal
+            principal = canonical_rate_limit_ip(
+                ip_address
+            )  # SECURITY: canonical IP principal
             principal = normalise_ip_address(principal) or INVALID_IP_PRINCIPAL
             allowed, _ = check_rate_limit(
                 key=f"token_verify:{principal}",

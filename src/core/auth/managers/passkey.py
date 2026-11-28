@@ -333,9 +333,7 @@ class PasskeyMixin(AuthManagerProtocol):
                     detail={"revoke": True, "session_ids": revoked_ids},
                 )
             except Exception as exc:  # pragma: no cover - best effort
-                logger.debug(
-                    f"passkey-revoke session_revoked alert not emitted: {exc}"
-                )
+                logger.debug(f"passkey-revoke session_revoked alert not emitted: {exc}")
             close_user_gateway_connections(user_id, "Passkey revoked")
 
         return result

@@ -81,9 +81,7 @@ def _patch_reader(monkeypatch, value):
 
 
 def test_reader_refuses_poisoned_shared_snapshot(monkeypatch):
-    client = _patch_reader(
-        monkeypatch, '{"administrator": 1, "server.manage": "true"}'
-    )
+    client = _patch_reader(monkeypatch, '{"administrator": 1, "server.manage": "true"}')
     # The int/string "grants" are not genuine booleans -> fail closed.
     assert perm_mod._read_shared_permissions("perms:1:2:0") is None
     assert client.keys == ["perms:1:2:0"]
@@ -91,6 +89,4 @@ def test_reader_refuses_poisoned_shared_snapshot(monkeypatch):
 
 def test_reader_accepts_valid_bounded_snapshot(monkeypatch):
     _patch_reader(monkeypatch, '{"messages.send": true}')
-    assert perm_mod._read_shared_permissions("perms:1:2:0") == {
-        "messages.send": True
-    }
+    assert perm_mod._read_shared_permissions("perms:1:2:0") == {"messages.send": True}

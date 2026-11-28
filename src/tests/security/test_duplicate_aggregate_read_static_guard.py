@@ -378,9 +378,7 @@ def _in_mutually_exclusive_if_arms(fn: ast.AST, sql_a: str, sql_b: str) -> bool:
             continue
         body = _own_string_values(node.body)
         orelse = _own_string_values(node.orelse)
-        if (sql_a in body and sql_b in orelse) or (
-            sql_b in body and sql_a in orelse
-        ):
+        if (sql_a in body and sql_b in orelse) or (sql_b in body and sql_a in orelse):
             return True
     return False
 
@@ -622,14 +620,11 @@ def test_classified_count_sites_are_real_and_rest():
 
 def test_alternate_branch_classification_is_narrow_and_non_vacuous():
     """The alternate-template entry cannot mask a real same-path duplicate."""
-    assert _DOCUMENTED_ALTERNATE_BRANCH_READS, (
-        "alternate-branch registry is empty"
-    )
+    assert _DOCUMENTED_ALTERNATE_BRANCH_READS, "alternate-branch registry is empty"
     for (rel, owner, key), reason in _DOCUMENTED_ALTERNATE_BRANCH_READS.items():
         assert reason.strip(), f"empty justification: {rel}:{owner}"
         assert any(
-            dup.first.key == key
-            for dup in scan_source(_source(rel)).get(owner, [])
+            dup.first.key == key for dup in scan_source(_source(rel)).get(owner, [])
         ), f"stale classification: {rel}:{owner} no longer has {key}"
 
     rel = "core/notifications/manager/helpers.py"

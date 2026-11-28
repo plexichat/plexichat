@@ -148,8 +148,7 @@ def test_age_gate_oauth_refusal_emits_unattributed_failed_audit(db, auth_manager
         assert result.status == AuthStatus.FAILED
         rows = _new_rows(db, before)
         assert len(rows) == 1, (
-            "an age-gate refusal must emit exactly one failed audit row, "
-            f"got {rows!r}"
+            f"an age-gate refusal must emit exactly one failed audit row, got {rows!r}"
         )
         row = rows[0]
         # No account exists yet, so this refusal cannot be attributed.

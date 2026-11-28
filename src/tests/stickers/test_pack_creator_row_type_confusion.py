@@ -86,7 +86,7 @@ def _pack(creator_id):
 # (malformed row value, stranger's genuine integer id): the row coerces equal
 # to the stranger while the real creator is a different user.
 _MALFORMED = [
-    (7.0, 7),   # REAL-affinity column: 7.0 == 7
+    (7.0, 7),  # REAL-affinity column: 7.0 == 7
     (True, 1),  # bool is an int subclass: True == 1
 ]
 

@@ -12,7 +12,9 @@ class _Capture:
     def __init__(self):
         self.admin_id = None
 
-    def __call__(self, db, admin_id, action, target_type, target_id, details, ip, *a, **k):
+    def __call__(
+        self, db, admin_id, action, target_type, target_id, details, ip, *a, **k
+    ):
         self.admin_id = admin_id
         return True
 

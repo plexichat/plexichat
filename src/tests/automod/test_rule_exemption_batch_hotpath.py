@@ -58,7 +58,9 @@ class _MatchingRule:
 class _BatchDB:
     """DB double that counts per-rule probes vs the batched query."""
 
-    def __init__(self, exempt_rule_ids=(), roles=(100,), global_channel=False, owner_id=None):
+    def __init__(
+        self, exempt_rule_ids=(), roles=(100,), global_channel=False, owner_id=None
+    ):
         self.exempt_rule_ids = set(exempt_rule_ids)
         self.roles = list(roles)
         self.global_channel = global_channel

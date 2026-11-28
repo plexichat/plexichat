@@ -67,9 +67,7 @@ def test_failed_ban_insert_does_not_remove_member(
     )
 
 
-def test_ban_commits_member_removal_and_ban_row(
-    server_manager, auth_manager
-):
+def test_ban_commits_member_removal_and_ban_row(server_manager, auth_manager):
     owner = _fresh_user(auth_manager, "banown")
     member = _fresh_user(auth_manager, "banmem")
     server = server_manager.create_server(

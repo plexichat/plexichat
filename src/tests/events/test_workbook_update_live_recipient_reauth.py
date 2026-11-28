@@ -32,7 +32,9 @@ def captured(monkeypatch):
 
     seen = []
     monkeypatch.setattr(events, "is_setup", lambda: True)
-    monkeypatch.setattr(events, "dispatch", lambda event, **kw: seen.append((event, kw)))
+    monkeypatch.setattr(
+        events, "dispatch", lambda event, **kw: seen.append((event, kw))
+    )
     return seen
 
 

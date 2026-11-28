@@ -74,8 +74,7 @@ async def test_pin_enrichment_reads_run_once_in_parallel_unchanged(monkeypatch):
             calls["authors"] += 1
             barrier.wait()
             assert tuple(sorted(int(i) for i in ids)) == (99,)
-            return {99: {"username": "author", "avatar_url": "avatar",
-                         "badges": ["b"]}}
+            return {99: {"username": "author", "avatar_url": "avatar", "badges": ["b"]}}
 
     def _attachment_read(rows, media_mod=None):
         calls["attachments"] += 1
@@ -95,8 +94,12 @@ async def test_pin_enrichment_reads_run_once_in_parallel_unchanged(monkeypatch):
 
     def _serialize(message, author_username=None, author_avatar_url=None, **kwargs):
         serialized.append(
-            {"id": message.id, "author_username": author_username,
-             "author_avatar_url": author_avatar_url, **kwargs}
+            {
+                "id": message.id,
+                "author_username": author_username,
+                "author_avatar_url": author_avatar_url,
+                **kwargs,
+            }
         )
         return {"id": message.id}
 

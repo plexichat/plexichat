@@ -119,7 +119,9 @@ async def test_socket_typing_denied_in_channel_without_view(monkeypatch):
         _Connection(), {"channel_id": str(CHANNEL)}
     )
 
-    assert dispatcher.events == [], "typing emitted via the DM fallback for a channel the sender cannot view"
+    assert dispatcher.events == [], (
+        "typing emitted via the DM fallback for a channel the sender cannot view"
+    )
     assert presence.typing == [], "typing recorded for a channel the sender cannot view"
 
 

@@ -75,7 +75,6 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     # the handler-name run is bounded to 64 chars (longer than any real DOM
     # event handler) so the scan stays linear in the input length.
     re.compile(r"<[^>]*on\w{1,64}\s*=", re.IGNORECASE),
-
     # Defence-in-depth: active-content sinks the client HTML renderer may
     # honour that legitimate embed prose never needs as markup. ``<svg>`` can
     # carry script via ``onload``/``<animate>``; ``srcdoc``/``formaction``
@@ -85,7 +84,6 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     re.compile(r"\bsrcdoc\s*=", re.IGNORECASE),
     re.compile(r"\bformaction\s*=", re.IGNORECASE),
     re.compile(r"\bxlink:href\s*=", re.IGNORECASE),
-
     # CSS active-content sinks. A raw ``<style>`` element or ``style=``
     # attribute in embed prose reaches the client HTML renderer and lets
     # an attacker load an external stylesheet (``@import``/``url()``)

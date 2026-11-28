@@ -46,37 +46,61 @@ class _Reports:
 
 def _message_row():
     return SimpleNamespace(
-        id=1, message_id=2, channel_id=3, server_id=None,
-        reporter_id=4, reported_user_id=5,
-        reason=f"please review password={_SECRET}", category="spam",
+        id=1,
+        message_id=2,
+        channel_id=3,
+        server_id=None,
+        reporter_id=4,
+        reported_user_id=5,
+        reason=f"please review password={_SECRET}",
+        category="spam",
         details=f"context token={_SECRET}",
         message_content=f"body api_key={_SECRET}",
-        status="pending", reported_at=_CREATED, reviewed_at=None,
-        reviewed_by=None, admin_notes=f"note secret={_SECRET}",
+        status="pending",
+        reported_at=_CREATED,
+        reviewed_at=None,
+        reviewed_by=None,
+        admin_notes=f"note secret={_SECRET}",
         action_taken=None,
     )
 
 
 def _user_row():
     return SimpleNamespace(
-        id=1, reported_user_id=5, reporter_id=4,
-        reason=f"please review password={_SECRET}", category="spam",
-        details=f"context token={_SECRET}", evidence_message_ids=[6],
-        status="pending", reported_at=_CREATED, reviewed_at=None,
-        reviewed_by=None, admin_notes=f"note secret={_SECRET}",
+        id=1,
+        reported_user_id=5,
+        reporter_id=4,
+        reason=f"please review password={_SECRET}",
+        category="spam",
+        details=f"context token={_SECRET}",
+        evidence_message_ids=[6],
+        status="pending",
+        reported_at=_CREATED,
+        reviewed_at=None,
+        reviewed_by=None,
+        admin_notes=f"note secret={_SECRET}",
         action_taken=None,
     )
 
 
 def _hash_row():
     return SimpleNamespace(
-        id=1, hash_value="a" * 64, phash_value=None, reporter_id=4,
+        id=1,
+        hash_value="a" * 64,
+        phash_value=None,
+        reporter_id=4,
         reporter_username=None,
         reason=f"please review password={_SECRET}",
-        details=f"context token={_SECRET}", status="pending",
-        reported_at=_CREATED, reviewed_at=None, reviewed_by=None,
-        admin_notes=f"note secret={_SECRET}", uploader_id=None,
-        message_id=None, attachment_url=None, block_uploader=False,
+        details=f"context token={_SECRET}",
+        status="pending",
+        reported_at=_CREATED,
+        reviewed_at=None,
+        reviewed_by=None,
+        admin_notes=f"note secret={_SECRET}",
+        uploader_id=None,
+        message_id=None,
+        attachment_url=None,
+        block_uploader=False,
     )
 
 

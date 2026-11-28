@@ -92,7 +92,6 @@ def decode_bounded_json(raw: Any) -> Optional[Any]:
     return value
 
 
-
 def encode_bounded_json(
     value: Any,
     *,

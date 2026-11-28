@@ -68,9 +68,7 @@ def test_comment_mention_in_clauses_are_bounded():
     body = " ".join("@" + name for name in names)
     assert len(body) <= 5000  # a body the HTTP schema really accepts
 
-    result = _Service(db)._notify_comment_mentions(
-        {"body": body, "author_id": 999}, {}
-    )
+    result = _Service(db)._notify_comment_mentions({"body": body, "author_id": 999}, {})
 
     assert len(db.calls) == 3
     assert all(len(params) <= 500 for _, params in db.calls)
@@ -82,9 +80,7 @@ def test_comment_mention_in_clauses_are_bounded():
 def test_duplicate_mentions_do_not_inflate_binds():
     db = _DB({"ab": 4242})
     body = " ".join(["@ab"] * 1200)
-    result = _Service(db)._notify_comment_mentions(
-        {"body": body, "author_id": 999}, {}
-    )
+    result = _Service(db)._notify_comment_mentions({"body": body, "author_id": 999}, {})
     assert len(db.calls) == 1
     assert len(db.calls[0][1]) == 1
     assert result == [4242]

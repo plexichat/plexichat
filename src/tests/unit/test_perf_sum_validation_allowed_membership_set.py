@@ -171,7 +171,9 @@ def test_bounded_work_string_conversions_are_per_rule_not_per_cell():
     stub = SimpleNamespace(_decode=lambda _value, _default: {"allowed": allowed})
     conn = _FakeConnection(_rule())
 
-    SumManagerFeatures._validate_cells(stub, conn, "1", _cells([f"v{i:04d}" for i in range(size)]))
+    SumManagerFeatures._validate_cells(
+        stub, conn, "1", _cells([f"v{i:04d}" for i in range(size)])
+    )
 
     # Pre-fix: size * size (one full `[str(a) for a in allowed]` per cell).
     # Post-fix: `size` (one set built per rule).
@@ -191,9 +193,7 @@ def test_validation_matching_semantics_unchanged():
         stub, _FakeConnection(_rule()), "1", _cells(["alpha", "7"])
     )
     # Cross-type Python equality (1 == True) is preserved by the value set.
-    SumManagerFeatures._validate_cells(
-        stub, _FakeConnection(_rule()), "1", _cells([1])
-    )
+    SumManagerFeatures._validate_cells(stub, _FakeConnection(_rule()), "1", _cells([1]))
     # A genuinely absent value still raises.
     with pytest.raises(SumValidationError):
         SumManagerFeatures._validate_cells(

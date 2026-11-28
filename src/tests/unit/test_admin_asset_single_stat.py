@@ -31,7 +31,9 @@ def _request():
     )
 
 
-def _assert_one_stat(tmp_path, monkeypatch, route, asset_name, cache_name, cache_content):
+def _assert_one_stat(
+    tmp_path, monkeypatch, route, asset_name, cache_name, cache_content
+):
     asset = tmp_path / asset_name
     asset.write_bytes(b"asset-v1")
     monkeypatch.setattr(ui_routes, "check_host_restriction", lambda request: None)
@@ -74,22 +76,32 @@ def _assert_one_stat(tmp_path, monkeypatch, route, asset_name, cache_name, cache
 
 def test_favicon_stats_asset_once(tmp_path, monkeypatch):
     _assert_one_stat(
-        tmp_path, monkeypatch, ui_routes.admin_favicon, "favicon.svg",
-        "_ADMIN_FAVICON_CACHE", b"",
+        tmp_path,
+        monkeypatch,
+        ui_routes.admin_favicon,
+        "favicon.svg",
+        "_ADMIN_FAVICON_CACHE",
+        b"",
     )
 
 
 def test_chart_js_stats_asset_once(tmp_path, monkeypatch):
     _assert_one_stat(
-        tmp_path, monkeypatch, ui_routes.admin_chart_js, "chart.umd.min.js",
-        "_ADMIN_CHART_JS_CACHE", b"",
+        tmp_path,
+        monkeypatch,
+        ui_routes.admin_chart_js,
+        "chart.umd.min.js",
+        "_ADMIN_CHART_JS_CACHE",
+        b"",
     )
 
 
 def test_dashboard_css_stats_asset_once(tmp_path, monkeypatch):
     _assert_one_stat(
-        tmp_path, monkeypatch, ui_routes.admin_dashboard_css, "dashboard.css",
-        "_ADMIN_DASHBOARD_CSS_CACHE", "",
+        tmp_path,
+        monkeypatch,
+        ui_routes.admin_dashboard_css,
+        "dashboard.css",
+        "_ADMIN_DASHBOARD_CSS_CACHE",
+        "",
     )
-
-

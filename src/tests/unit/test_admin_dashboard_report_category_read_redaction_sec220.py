@@ -82,18 +82,20 @@ def test_dashboard_route_redacts_canary_in_report_category():
         response = dashboard._build_dashboard_response()
 
     categories = response.feature_stats["report_categories"]
-    assert called["n"] == 1       # the canary row really reached the response
-    assert len(categories) == 2   # no branch silently dropped it
+    assert called["n"] == 1  # the canary row really reached the response
+    assert len(categories) == 2  # no branch silently dropped it
     assert SECRET not in repr(categories), repr(categories)
     assert "[REDACTED]" in categories[0]["category"]
-    assert "spam" in categories[0]["category"]   # reviewer context survives
-    assert categories[1]["category"] == "spam"   # ordinary label untouched
+    assert "spam" in categories[0]["category"]  # reviewer context survives
+    assert categories[1]["category"] == "spam"  # ordinary label untouched
     assert categories[0]["count"] == 2
 
 
 def test_feature_stats_producer_redacts_canary():
     assert SECRET in CANARY
-    stats = _manager([{"category": CANARY, "count": 4}]).get_admin_dashboard_feature_stats()
+    stats = _manager(
+        [{"category": CANARY, "count": 4}]
+    ).get_admin_dashboard_feature_stats()
     items = stats["report_categories"]
     assert len(items) == 1
     assert SECRET not in repr(items), repr(items)

@@ -81,6 +81,7 @@ def test_create_connection_rejects_embedded_credentials():
     the call reached the DB builder and failed with AttributeError, not
     RemoteURLBlockedError.
     """
+
     class _StubEnc:
         def encrypt(self, s):
             return "enc:" + s

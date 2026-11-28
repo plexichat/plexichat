@@ -18,9 +18,7 @@ COLUMNS = (
     ("next_retry_at", "INTEGER"),
 )
 
-INDEXES = (
-    ("idx_msg_sched_due", "msg_scheduled", ("status", "scheduled_at", "id")),
-)
+INDEXES = (("idx_msg_sched_due", "msg_scheduled", ("status", "scheduled_at", "id")),)
 
 
 def _is_duplicate_column_error(exc: Exception) -> bool:
@@ -37,9 +35,7 @@ def up(db):
         if column_exists is not None and column_exists("msg_scheduled", name):
             continue
         try:
-            db.execute(
-                f"ALTER TABLE msg_scheduled ADD COLUMN {ident} {definition}"
-            )
+            db.execute(f"ALTER TABLE msg_scheduled ADD COLUMN {ident} {definition}")
         except Exception as e:  # pragma: no cover - concurrent migration
             if not _is_duplicate_column_error(e):
                 raise

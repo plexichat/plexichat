@@ -117,9 +117,7 @@ class _ParticipantSvc:
     def add_participant(self, conv_id, user_id, role):
         self.calls += 1
         if self.fail_on_second and self.calls == 2:
-            raise sqlite3.OperationalError(
-                "simulated participant INSERT failure"
-            )
+            raise sqlite3.OperationalError("simulated participant INSERT failure")
         r = role.value if hasattr(role, "value") else role
         self.db.execute(
             "INSERT INTO msg_participants "

@@ -82,8 +82,9 @@ class _Harness(ItemMutationMixin, ItemCreationMixin):
         self.authorize_calls = []
         self._servers = None
 
-    def _authorize(self, item, user_id, permission, *, mutation=False,
-                   request_cache=None):
+    def _authorize(
+        self, item, user_id, permission, *, mutation=False, request_cache=None
+    ):
         self.authorize_calls.append((item["id"], user_id, permission, mutation))
         owner = type(item["owner_id"]) is int and item["owner_id"] == int(user_id)
         if owner:
@@ -189,9 +190,11 @@ def test_discarded_prefetch_cannot_widen_access():
 def test_genuine_matching_prefetch_is_accepted():
     db, h = _make()
     restored = _restore(h)
-    trusted = dict(db.fetch_one(
-        "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (ITEM_ID,)
-    ))
+    trusted = dict(
+        db.fetch_one(
+            "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (ITEM_ID,)
+        )
+    )
     db.item_reads.clear()
     h.authorize_calls.clear()
     out = h.get_item(OWNER, ITEM_ID, item=trusted)

@@ -959,9 +959,7 @@ def emit_guild_ban_remove(server_id: int, user_id: int) -> None:
 # --------------------------------------------------------------------------
 # Invites
 # --------------------------------------------------------------------------
-def _invite_event_recipients(
-    server_id: int, invite: Dict[str, Any]
-) -> List[int]:
+def _invite_event_recipients(server_id: int, invite: Dict[str, Any]) -> List[int]:
     """Audience for INVITE_CREATE: the inviter and invite-authorized members.
 
     An invite code is a bearer credential -- anyone holding it can join the
@@ -1009,9 +1007,7 @@ def _invite_event_recipients(
             allowed = False
         if not allowed:
             try:
-                allowed = bool(
-                    has_permission(uid, sid, "invites.create", channel_id)
-                )
+                allowed = bool(has_permission(uid, sid, "invites.create", channel_id))
             except Exception:
                 allowed = False
         if allowed:

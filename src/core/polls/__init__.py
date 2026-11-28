@@ -193,9 +193,7 @@ def get_voters(
     ``limit=None`` preserves the historical unbounded read for internal
     callers; the API listing route supplies capped limit/offset values.
     """
-    return _get_manager().get_voters(
-        poll_id, user_id, limit=limit, offset=offset
-    )
+    return _get_manager().get_voters(poll_id, user_id, limit=limit, offset=offset)
 
 
 def check_expired_polls() -> int:

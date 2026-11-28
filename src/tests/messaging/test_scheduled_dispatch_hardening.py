@@ -145,7 +145,10 @@ class TestScheduledDispatchHardening:
         assert "< ?" in inserts[0]
 
     def test_results_accumulation_is_bounded(self):
-        rows = [_row(i) for i in range(1, ScheduledMessageService.MAX_DISPATCH_PER_TICK + 60)]
+        rows = [
+            _row(i)
+            for i in range(1, ScheduledMessageService.MAX_DISPATCH_PER_TICK + 60)
+        ]
         db = _DB(rows=rows)
         svc = ScheduledMessageService(db)
         results = svc.dispatch_due_messages(_Messaging())

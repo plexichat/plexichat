@@ -86,8 +86,7 @@ async def _run(monkeypatch, *, fail_batch=False, fail_suppression=False):
             calls["authors"] += 1
             barrier.wait()
             assert tuple(sorted(int(i) for i in ids)) == (99,)
-            return {99: {"username": "author", "avatar_url": "avatar",
-                         "badges": ["b"]}}
+            return {99: {"username": "author", "avatar_url": "avatar", "badges": ["b"]}}
 
     def _attachments(rows, media_mod=None):
         calls["attachments"] += 1
@@ -111,16 +110,20 @@ async def _run(monkeypatch, *, fail_batch=False, fail_suppression=False):
 
     def _serialize(message, *args, **kwargs):
         viewer = kwargs.get("viewer_user_id")
-        recorded.append({
-            "id": int(message.id),
-            "author_username": args[0] if args else kwargs.get("author_username"),
-            "author_avatar_url": args[1] if len(args) > 1 else kwargs.get("author_avatar_url"),
-            "author_badges": kwargs.get("author_badges"),
-            "attachment_file_ids": getattr(message, "attachment_file_ids", None),
-            "viewer_user_id": int(viewer) if viewer is not None else None,
-            "suppress_embeds": kwargs.get("suppress_embeds"),
-            "poll_results_data": kwargs.get("poll_results_data"),
-        })
+        recorded.append(
+            {
+                "id": int(message.id),
+                "author_username": args[0] if args else kwargs.get("author_username"),
+                "author_avatar_url": args[1]
+                if len(args) > 1
+                else kwargs.get("author_avatar_url"),
+                "author_badges": kwargs.get("author_badges"),
+                "attachment_file_ids": getattr(message, "attachment_file_ids", None),
+                "viewer_user_id": int(viewer) if viewer is not None else None,
+                "suppress_embeds": kwargs.get("suppress_embeds"),
+                "poll_results_data": kwargs.get("poll_results_data"),
+            }
+        )
         return {"id": message.id}
 
     monkeypatch.setattr(route.api, "get_db", lambda: None)

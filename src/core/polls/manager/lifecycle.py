@@ -123,9 +123,7 @@ class LifecycleMixin(PollManagerBase):
         try:
             self._db.execute("DELETE FROM poll_votes WHERE poll_id = ?", (poll_id,))
             self._db.execute("DELETE FROM poll_voters WHERE poll_id = ?", (poll_id,))
-            self._db.execute(
-                "DELETE FROM poll_options WHERE poll_id = ?", (poll_id,)
-            )
+            self._db.execute("DELETE FROM poll_options WHERE poll_id = ?", (poll_id,))
             self._db.execute("DELETE FROM poll_polls WHERE id = ?", (poll_id,))
             if supports_txn:
                 self._db.commit()

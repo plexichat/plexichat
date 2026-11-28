@@ -422,7 +422,7 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "WHERE g.workbook_id = sum_workbooks.id AND g.subject_id = ? "
             "AND g.revoked_at IS NULL "
             "AND (g.expires_at IS NULL OR g.expires_at > ?) "
-             "AND " + GRANT_ISSUER_ACTIVE_SQL + "))"
+            "AND " + GRANT_ISSUER_ACTIVE_SQL + "))"
         )
         params: list = [1 if template else 0, user_id, user_id, user_id, now]
         if scope is not None:

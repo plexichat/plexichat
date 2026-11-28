@@ -102,9 +102,7 @@ def test_email_change_closes_live_gateway_socket(monkeypatch, db, auth_manager):
     assert len(conn.websocket.closed) == 1
 
 
-def test_username_only_change_keeps_live_gateway_socket(
-    monkeypatch, db, auth_manager
-):
+def test_username_only_change_keeps_live_gateway_socket(monkeypatch, db, auth_manager):
     # Control: a non-credential profile edit must not drop the user's socket.
     user = _register(auth_manager, "user_sock")
     uid = int(user.id)

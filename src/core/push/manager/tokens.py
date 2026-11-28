@@ -105,9 +105,7 @@ def _decrypt_token_row(row):
         if record.get("auth"):
             record["auth"] = decrypt_push_token(record["auth"])
     except Exception as e:
-        logger.warning(
-            f"Failed to decrypt push token row {record.get('id')}: {e}"
-        )
+        logger.warning(f"Failed to decrypt push token row {record.get('id')}: {e}")
         return None
     return record
 

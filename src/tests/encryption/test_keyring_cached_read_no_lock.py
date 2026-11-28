@@ -11,7 +11,9 @@ KEY = bytes(range(32))
 
 
 def test_cached_key_reads_skip_lock_and_keep_per_row_aad(tmp_path):
-    real = Keyring(tmp_path / "message_keyring.json", kek_env_var="PLEXICHAT_MESSAGE_KEY")
+    real = Keyring(
+        tmp_path / "message_keyring.json", kek_env_var="PLEXICHAT_MESSAGE_KEY"
+    )
     real.keys = {1: KEY}
     real.current_version = 1
 

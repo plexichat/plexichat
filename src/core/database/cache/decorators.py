@@ -39,6 +39,7 @@ from .base import (
     default_cache_ttl,
 )
 from .serialization import generate_cache_key, ensure_serializable, reconstruct_object
+
 try:
     from .bounded import decode_cached_value as _shared_decode_cached_value
 except ImportError:  # deployment without the shared helper: use local decoder
@@ -622,7 +623,9 @@ def cached(
         ) -> Any:
             acq, rel = _claim_ops(async_mode=True)
             if acq is None:
-                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+                return await _plain_compute_async(
+                    cache_key, gen, call_args, call_kwargs
+                )
             claim_ttl, wait_timeout = _cross_worker_windows()
             claim_key = _cross_worker_claim_key(cache_key)
             try:
@@ -641,14 +644,18 @@ def cached(
                 reused = _reuse_if_published(cache_key)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
-                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+                return await _plain_compute_async(
+                    cache_key, gen, call_args, call_kwargs
+                )
             try:
                 # A leader that finished while we waited may have published
                 # already; reuse it instead of recomputing.
                 reused = _reuse_if_published(cache_key)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
-                return await _plain_compute_async(cache_key, gen, call_args, call_kwargs)
+                return await _plain_compute_async(
+                    cache_key, gen, call_args, call_kwargs
+                )
             finally:
                 # Release on success, compute error, store error, cancellation.
                 # The backend's token guard stops a stale holder from freeing a
@@ -656,7 +663,9 @@ def cached(
                 try:
                     await rel(claim_key, token)
                 except Exception as e:
-                    logger.debug(f"Cross-worker claim release failed for {cache_key}: {e}")
+                    logger.debug(
+                        f"Cross-worker claim release failed for {cache_key}: {e}"
+                    )
 
         def _cross_worker_compute_sync(
             cache_key: str, gen: int, call_args: tuple, call_kwargs: dict
@@ -689,7 +698,9 @@ def cached(
                 try:
                     rel(claim_key, token)
                 except Exception as e:
-                    logger.debug(f"Cross-worker claim release failed for {cache_key}: {e}")
+                    logger.debug(
+                        f"Cross-worker claim release failed for {cache_key}: {e}"
+                    )
 
         # --- async paths ---------------------------------------------------
 

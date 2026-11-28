@@ -56,9 +56,7 @@ def test_cached_swagger_base_matches_fastapi_template_bytes():
         ).body
     )
 
-    assert (
-        _swagger_ui_base_html("/openapi.json", "Plexichat - API", None) == expected
-    )
+    assert _swagger_ui_base_html("/openapi.json", "Plexichat - API", None) == expected
 
 
 def test_swagger_parameters_mapping_is_reused(monkeypatch):

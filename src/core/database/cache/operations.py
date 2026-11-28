@@ -65,13 +65,13 @@ def _validate_invalidate_pattern(pattern: str) -> None:
     if not isinstance(pattern, str):
         raise UnsafeCachePatternError("invalidation pattern must be a string")
     if len(pattern) < _MIN_INVALIDATE_PATTERN_LEN:
-        raise UnsafeCachePatternError(
-            f"invalidation pattern too short: {pattern!r}"
-        )
+        raise UnsafeCachePatternError(f"invalidation pattern too short: {pattern!r}")
     if not any(c not in "*?:" for c in pattern):
         raise UnsafeCachePatternError(
             f"invalidation pattern has no namespace: {pattern!r}"
         )
+
+
 def cache_get(key: str) -> Optional[Any]:
     """Get a value from cache, falling back to in-memory cache.
 
@@ -101,8 +101,7 @@ def cache_get(key: str) -> Optional[Any]:
                 # error and fall through to the local tier (fail closed).
                 stats["errors"] += 1
                 logger.warning(
-                    "Rejected oversized/malformed shared cache value "
-                    f"for {key}"
+                    f"Rejected oversized/malformed shared cache value for {key}"
                 )
             else:
                 stats["misses"] += 1
@@ -114,6 +113,8 @@ def cache_get(key: str) -> Optional[Any]:
             stats["errors"] += 1
             logger.warning(f"Cache GET failed for {key}: {e}")
     return mem_cache_get(key)
+
+
 def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
     """Set a value in cache, falling back to in-memory cache."""
     client = get_client()
@@ -205,6 +206,7 @@ def cache_set_many(items, ttl: Optional[int] = None) -> bool:
         logger.warning(f"Cache SET MANY failed for {len(pairs)} keys: {e}")
         return False
 
+
 def cache_delete(key: str) -> bool:
     """Delete a value from the shared cache, then drop local state.
 
@@ -240,9 +242,13 @@ def cache_delete(key: str) -> bool:
 
     mem_cache_delete(key)
     return True
+
+
 def invalidate_cached(key: str) -> bool:
     """Invalidate a cached value (alias for cache_delete)."""
     return cache_delete(key)
+
+
 def cache_get_many(keys):
     """Bulk-fetch many cache keys in bounded round-trips when possible.
 
@@ -277,8 +283,7 @@ def cache_get_many(keys):
                         stats = get_cache_stats()
                         stats["errors"] += 1
                         logger.warning(
-                            "Rejected oversized/malformed shared cache value "
-                            f"for {k}"
+                            f"Rejected oversized/malformed shared cache value for {k}"
                         )
                         continue
                     out[k] = reconstruct_object(bounded)
@@ -297,6 +302,8 @@ def cache_get_many(keys):
         if v is not None:
             out[k] = v
     return out
+
+
 def _invalidate_pattern_unchecked(pattern: str) -> int:
     """Perform KEYS-based invalidation without pattern validation.
 
@@ -336,6 +343,8 @@ def _invalidate_pattern_unchecked(pattern: str) -> int:
         f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
     )
     return count + mem_count
+
+
 def invalidate_pattern(pattern: str, *, _allow_full_keyspace: bool = False) -> int:
     """Invalidate all cache keys matching a namespaced pattern.
 

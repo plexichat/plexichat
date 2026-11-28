@@ -48,9 +48,7 @@ def test_denied_bot_creation_emits_failed_audit_row(db, auth_manager, test_user)
     with pytest.raises(PermissionDeniedError):
         auth_manager.create_bot(test_user.id, username, "Denied Bot")
 
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     denied = [
         row
         for row in new_rows
@@ -70,8 +68,7 @@ def test_denied_bot_creation_emits_failed_audit_row(db, auth_manager, test_user)
 
     # The denial must fail closed: no bot account was minted.
     assert (
-        db.fetch_one("SELECT 1 FROM auth_bots WHERE username = ?", (username,))
-        is None
+        db.fetch_one("SELECT 1 FROM auth_bots WHERE username = ?", (username,)) is None
     )
 
 
@@ -79,11 +76,8 @@ def test_authorized_bot_creation_still_emits_success_audit(db, auth_manager, tes
     """Control: the legitimate create path keeps its success=True audit row."""
     before = {row["id"] for row in _audit_rows(db, test_user.id)}
     bot = auth_manager.create_bot(test_user.id, _bot_name("ok"), "Control Bot")
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     assert any(
-        row["event_type"] == "bot_created" and row["success"] == 1
-        for row in new_rows
+        row["event_type"] == "bot_created" and row["success"] == 1 for row in new_rows
     ), "the success path must keep emitting a successful audit row"
     assert bot.token

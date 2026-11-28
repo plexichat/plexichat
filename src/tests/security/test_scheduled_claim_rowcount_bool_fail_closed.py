@@ -51,7 +51,7 @@ class _ClaimDB:
         (-1, False),
         (0, False),
         (False, False),
-        (True, False),   # bool is an int subclass: the actual bypass
+        (True, False),  # bool is an int subclass: the actual bypass
         (1, True),
     ],
     ids=["none", "negative", "zero", "false", "true", "one"],

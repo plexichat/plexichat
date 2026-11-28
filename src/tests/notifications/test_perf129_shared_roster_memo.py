@@ -113,10 +113,10 @@ def test_roster_read_once_across_all_roster_mention_kinds(_roster_spy):
 def test_per_recipient_filtering_preserved_with_shared_memo(monkeypatch, _roster_spy):
     # Author is excluded by the fan-out; a blocked member is excluded too; an
     # explicit suppress_everyone opt-out is honoured for the mass-ping audience.
-    monkeypatch.setattr(
-        creator_mod, "get_blocked_user_ids", lambda *a, **k: {701}
-    )
-    settings = {700: types.SimpleNamespace(suppress_everyone=True, suppress_roles=False)}
+    monkeypatch.setattr(creator_mod, "get_blocked_user_ids", lambda *a, **k: {701})
+    settings = {
+        700: types.SimpleNamespace(suppress_everyone=True, suppress_roles=False)
+    }
     validated = [
         _mention(MentionType.CHANNEL, CHANNEL),
         _mention(MentionType.EVERYONE, None),

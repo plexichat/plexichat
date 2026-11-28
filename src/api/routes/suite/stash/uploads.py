@@ -71,9 +71,7 @@ async def upload_file(
     # before the encoded-size ceiling below could be checked. Read the body
     # incrementally instead and fail the instant the ceiling is crossed.
     max_encoded, max_decoded = _limits()
-    raw_body = await read_body_capped(
-        request, max_encoded + _STASH_BODY_JSON_OVERHEAD
-    )
+    raw_body = await read_body_capped(request, max_encoded + _STASH_BODY_JSON_OVERHEAD)
     try:
         body = StashFileUploadRequest.model_validate_json(raw_body)
     except ValidationError as exc:

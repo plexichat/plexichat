@@ -469,7 +469,15 @@ class WebhookRetryQueue:
                    attempt_count = ?, next_retry_at = ?, updated_at = ?,
                    claimed_by = NULL, lease_expires_at = NULL
                WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
-            (response_status, error, new_attempt, next_attempt_at, now, retry_id, self._owner_id),
+            (
+                response_status,
+                error,
+                new_attempt,
+                next_attempt_at,
+                now,
+                retry_id,
+                self._owner_id,
+            ),
         )
 
         logger.debug(

@@ -15,9 +15,7 @@ from src.api.routes.users.helpers import authenticated_cache_key
 
 
 def _bot(account_id=500, user_id=7):
-    return SimpleNamespace(
-        token_type="bot", account_id=account_id, user_id=user_id
-    )
+    return SimpleNamespace(token_type="bot", account_id=account_id, user_id=user_id)
 
 
 def test_delimiter_in_value_cannot_forge_a_second_key_segment():

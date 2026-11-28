@@ -99,9 +99,7 @@ def test_distinct_valid_ips_keep_separate_budgets():
 
 
 def test_valid_spellings_of_one_host_share_one_budget():
-    assert hs._peer_key(_WS("198.51.100.7")) == hs._peer_key(
-        _WS("::ffff:198.51.100.7")
-    )
+    assert hs._peer_key(_WS("198.51.100.7")) == hs._peer_key(_WS("::ffff:198.51.100.7"))
     validate_handshake(_WS("198.51.100.7"))
     validate_handshake(_WS("::ffff:198.51.100.7"))
     with pytest.raises(HandshakeRejected):

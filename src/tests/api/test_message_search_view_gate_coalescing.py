@@ -22,7 +22,7 @@ from src.core.database.cache.request_local import (
 pytestmark = [pytest.mark.unit]
 
 USER = 501
-ALIAS = 90210      # a server channel's linked conversation id (URL alias)
+ALIAS = 90210  # a server channel's linked conversation id (URL alias)
 REAL_CHANNEL = 777
 
 
@@ -84,14 +84,17 @@ async def test_alias_fallback_and_cached_body_share_one_reverse_lookup(monkeypat
     servers = _Servers()
     monkeypatch.setattr(search_route.api, "get_servers", lambda: servers)
     monkeypatch.setattr(search_route.api, "get_messaging", lambda: _Messaging(servers))
-    monkeypatch.setattr(search_route, "_search_messages_cached",
-                        _cached_body_emulating_core_gate)
+    monkeypatch.setattr(
+        search_route, "_search_messages_cached", _cached_body_emulating_core_gate
+    )
     monkeypatch.setattr(retrieval, "_get_servers_module", lambda: servers)
 
     with request_cache_scope():
         clear_request_cache()
         await search_route.search_messages(
-            channel_id=str(ALIAS), content="needle", limit=5,
+            channel_id=str(ALIAS),
+            content="needle",
+            limit=5,
             current_user=SimpleNamespace(user_id=USER),
         )
 
@@ -117,7 +120,9 @@ async def test_denial_is_still_denied_and_does_not_leak_across_requests(monkeypa
         clear_request_cache()
         with pytest.raises(HTTPException) as exc:
             await search_route.search_messages(
-                channel_id=str(REAL_CHANNEL), content="needle", limit=5,
+                channel_id=str(REAL_CHANNEL),
+                content="needle",
+                limit=5,
                 current_user=SimpleNamespace(user_id=USER),
             )
     assert exc.value.status_code == 404
@@ -130,13 +135,16 @@ async def test_denial_is_still_denied_and_does_not_leak_across_requests(monkeypa
     allowed = _Servers(grant=True, allow=True)
     monkeypatch.setattr(search_route.api, "get_servers", lambda: allowed)
     monkeypatch.setattr(search_route.api, "get_messaging", lambda: _Messaging(allowed))
-    monkeypatch.setattr(search_route, "_search_messages_cached",
-                        _cached_body_emulating_core_gate)
+    monkeypatch.setattr(
+        search_route, "_search_messages_cached", _cached_body_emulating_core_gate
+    )
     monkeypatch.setattr(retrieval, "_get_servers_module", lambda: allowed)
     with request_cache_scope():
         clear_request_cache()
         rows = await search_route.search_messages(
-            channel_id=str(ALIAS), content="needle", limit=5,
+            channel_id=str(ALIAS),
+            content="needle",
+            limit=5,
             current_user=SimpleNamespace(user_id=USER),
         )
     assert rows == []

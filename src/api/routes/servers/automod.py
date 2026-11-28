@@ -39,7 +39,6 @@ def _safe_violation_metadata(metadata: object) -> dict:
     return safe
 
 
-
 # A violation's ``matched_content`` (and content-bearing ``metadata`` such as
 # regex/repeated examples) quotes the offending message body.  ``server.automod``
 # alone is not authority to read it: a moderator can hold that server-wide bit
@@ -184,7 +183,9 @@ def _violation_response(violation, *, viewer_id, servers_mod, server_id):
             a.value if hasattr(a, "value") else str(a) for a in violation.actions_taken
         ],
         created_at=violation.created_at,
-        metadata=redact_secrets(_safe_violation_metadata(violation.metadata)) if can_read else {},
+        metadata=redact_secrets(_safe_violation_metadata(violation.metadata))
+        if can_read
+        else {},
     )
 
 

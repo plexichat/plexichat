@@ -45,7 +45,9 @@ def test_sensitive_suffix_and_key_names_are_redacted(key, canary):
 
     clean = redact_secrets(payload)
 
-    assert canary not in repr(clean), f"{key} value survived the shared scrubber: {clean}"
+    assert canary not in repr(clean), (
+        f"{key} value survived the shared scrubber: {clean}"
+    )
     assert clean[key] == REDACTED
     assert clean["user"] == "alice"
     assert clean["note"] == "ordinary text"
@@ -93,9 +95,7 @@ def test_benign_text_is_preserved(value):
 def test_existing_value_patterns_still_redacted():
     bearer = redact_secrets("Authorization: Bearer BEARERCANARY1234567890")
     assert "BEARERCANARY1234567890" not in bearer
-    jwt = redact_secrets(
-        "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.JWTCANARY1234567890"
-    )
+    jwt = redact_secrets("jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.JWTCANARY1234567890")
     assert "JWTCANARY1234567890" not in jwt
     query = redact_secrets("https://app.test/cb?token=QUERYCANARY1234567890&x=1")
     assert "QUERYCANARY1234567890" not in query
@@ -131,7 +131,7 @@ def test_fix_markers_present_in_committed_tree():
 def test_fix_marker_check_is_non_vacuous():
     """A blob without the new rules must be flagged by the pin above."""
     before = (
-        '_SENSITIVE_TOKENS = frozenset(\n'
+        "_SENSITIVE_TOKENS = frozenset(\n"
         '_KEY_TOKENS = re.compile(r"[^a-z0-9]+")\n'
         '_BEARER_RE = re.compile(r"\\b(bearer|basic)\\s+")\n'
     )

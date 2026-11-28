@@ -115,7 +115,9 @@ def _run():
 
 
 def _writes(db, prefix):
-    return [(norm, in_txn) for norm, in_txn, _p in db.executed if norm.startswith(prefix)]
+    return [
+        (norm, in_txn) for norm, in_txn, _p in db.executed if norm.startswith(prefix)
+    ]
 
 
 def test_state_write_and_session_revoke_share_one_transaction(monkeypatch):

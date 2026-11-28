@@ -38,9 +38,7 @@ def test_set_override_rolls_back_when_audit_insert_fails(
         owner.id, server.id, "audit-override", channel_type=servers.ChannelType.TEXT
     )
 
-    monkeypatch.setattr(
-        test_db, "execute", _fail_on_audit_insert(test_db.execute)
-    )
+    monkeypatch.setattr(test_db, "execute", _fail_on_audit_insert(test_db.execute))
 
     with pytest.raises(_AuditInsertFailure):
         servers.set_channel_override(
@@ -76,9 +74,7 @@ def test_delete_override_rolls_back_when_audit_insert_fails(
         is not None
     )
 
-    monkeypatch.setattr(
-        test_db, "execute", _fail_on_audit_insert(test_db.execute)
-    )
+    monkeypatch.setattr(test_db, "execute", _fail_on_audit_insert(test_db.execute))
 
     with pytest.raises(_AuditInsertFailure):
         servers.delete_channel_override(owner.id, channel.id, "member", owner.id)

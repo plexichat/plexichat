@@ -105,9 +105,7 @@ def db():
 def test_admin_storage_override_note_redacted_on_get(db):
     manager = _manager(db)
     manager._ensure_schema()
-    manager.set_override(
-        42, limit_bytes=2 * MIB, note=CANARY_NOTE, updated_by=11
-    )
+    manager.set_override(42, limit_bytes=2 * MIB, note=CANARY_NOTE, updated_by=11)
 
     body = _call(db)
 
@@ -119,9 +117,7 @@ def test_admin_storage_override_note_redacted_on_get(db):
 def test_admin_storage_override_benign_note_preserved(db):
     manager = _manager(db)
     manager._ensure_schema()
-    manager.set_override(
-        42, limit_bytes=2 * MIB, note="support credit", updated_by=11
-    )
+    manager.set_override(42, limit_bytes=2 * MIB, note="support credit", updated_by=11)
 
     body = _call(db)
     assert body["override"]["note"] == "support credit"

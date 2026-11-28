@@ -69,10 +69,14 @@ def test_delete_server_icon_uses_anchored_row_keys(monkeypatch):
     )
 
     keys = (
-        "server:7", "servers:7",
-        "server:17", "servers:17",
-        "server:70", "servers:70",
-        "server:700", "server:71",
+        "server:7",
+        "servers:7",
+        "server:17",
+        "servers:17",
+        "server:70",
+        "servers:70",
+        "server:700",
+        "server:71",
     )
     for key in keys:
         mem_cache_set(key, ["v"], 60)

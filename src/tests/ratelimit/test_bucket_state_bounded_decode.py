@@ -154,7 +154,9 @@ def test_decode_bucket_state_rejects_bad_shapes():
 
 
 def test_get_bucket_rejects_oversized_raw_without_parsing(make_storage):
-    storage, client = make_storage({"ratelimit:u:1": "x" * (MAX_BUCKET_STATE_BYTES + 1)})
+    storage, client = make_storage(
+        {"ratelimit:u:1": "x" * (MAX_BUCKET_STATE_BYTES + 1)}
+    )
     assert storage.get_bucket("u:1") is None
     # Byte ceiling runs before json.loads, so the fake decoder is never called.
     assert client.loads_calls == 0

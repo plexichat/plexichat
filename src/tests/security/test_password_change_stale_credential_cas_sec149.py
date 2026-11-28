@@ -119,20 +119,18 @@ class _Harness(PasswordMixin):
 def _run_change(rotate):
     conn = _connection()
     harness = _Harness(_RacingDB(conn, rotate))
-    with patch.object(
-        password_module, "validate_pwd",
-        return_value=SimpleNamespace(valid=True, issues=[]),
-    ), patch.object(
-        password_module, "invalidate_pattern"
-    ), patch.object(
-        password_module, "close_user_gateway_connections"
-    ), patch(
-        "src.core.events.gateway_emit.emit_security_alert"
+    with (
+        patch.object(
+            password_module,
+            "validate_pwd",
+            return_value=SimpleNamespace(valid=True, issues=[]),
+        ),
+        patch.object(password_module, "invalidate_pattern"),
+        patch.object(password_module, "close_user_gateway_connections"),
+        patch("src.core.events.gateway_emit.emit_security_alert"),
     ):
         try:
-            result = harness.change_password(
-                _USER_ID, "OldPass123!", "NewSecure456!"
-            )
+            result = harness.change_password(_USER_ID, "OldPass123!", "NewSecure456!")
             error = None
         except InvalidCredentialsError as exc:
             result = None

@@ -85,16 +85,16 @@ def test_revoke_failure_rolls_back_password_change(
     assert _hash(db, uid) == before_hash, "password hash survived a failed revoke"
     assert auth_manager.verify_user_password(uid, OLD) is True
     assert auth_manager.verify_user_password(uid, NEW) is False
-    row = db.fetch_one(
-        "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
-    )
+    row = db.fetch_one("SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,))
     assert row["revoked"] == 0, "an earlier revoke was not rolled back"
 
 
 def test_control_successful_change_commits_hash_and_revokes(db, auth_manager):
     """The success path still rotates the hash and revokes every session."""
     user = auth_manager.register(
-        username="atomic_pwchange_ok", email="atomic_pwchange_ok@example.com", password=OLD
+        username="atomic_pwchange_ok",
+        email="atomic_pwchange_ok@example.com",
+        password=OLD,
     )
     uid = user.id
     _add_live_session(db, uid)
@@ -105,7 +105,5 @@ def test_control_successful_change_commits_hash_and_revokes(db, auth_manager):
     assert _hash(db, uid) != before_hash
     assert auth_manager.verify_user_password(uid, OLD) is False
     assert auth_manager.verify_user_password(uid, NEW) is True
-    row = db.fetch_one(
-        "SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,)
-    )
+    row = db.fetch_one("SELECT revoked FROM auth_sessions WHERE user_id = ?", (uid,))
     assert row["revoked"] == 1

@@ -23,9 +23,7 @@ class _InputSnapshot(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.inputs_by_id: dict[str, list[dict[str, str | None]]] = {}
 
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag != "input":
             return
         attrs_by_name = dict(attrs)

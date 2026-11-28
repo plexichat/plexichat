@@ -75,9 +75,7 @@ def test_plexijoin_actions_declared_privileged():
 def test_plexijoin_approve_request_emits_privileged_action(monkeypatch):
     """Approving an inbound request persists state and emits the privileged action."""
     seen: dict = {}
-    monkeypatch.setattr(
-        plexijoin_route, "check_host_restriction", lambda request: None
-    )
+    monkeypatch.setattr(plexijoin_route, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(
         plexijoin_route,
         "require_admin_permission",
@@ -88,9 +86,7 @@ def test_plexijoin_approve_request_emits_privileged_action(monkeypatch):
         "_get_plexijoin_manager",
         lambda request, require_encryption=True: _Manager(),
     )
-    monkeypatch.setattr(
-        plexijoin_route, "log_admin_mutation", _fake_sink_factory(seen)
-    )
+    monkeypatch.setattr(plexijoin_route, "log_admin_mutation", _fake_sink_factory(seen))
 
     result = asyncio.run(plexijoin_route.approve_request(_Request(), 99))
 
@@ -112,9 +108,7 @@ def test_plexijoin_action_forces_db_audit_and_invalidates_caches(action):
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

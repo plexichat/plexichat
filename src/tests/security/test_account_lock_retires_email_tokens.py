@@ -54,19 +54,25 @@ def test_lock_retires_outstanding_reset_and_verify_email_tokens(db, auth_manager
     for tid in (reset_id, verify_id):
         row = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (tid,))
         assert row is not None and int(row["used"]) == 0
-    assert int(
-        db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (uid,))[
-            "email_verified"
-        ]
-    ) == 0
+    assert (
+        int(
+            db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (uid,))[
+                "email_verified"
+            ]
+        )
+        == 0
+    )
 
     # The ban is a credential revocation and must actually disable the account.
     assert lock_user(db, uid, 3600, auth_manager) is True
-    assert int(
-        db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (uid,))[
-            "account_locked"
-        ]
-    ) == 1
+    assert (
+        int(
+            db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (uid,))[
+                "account_locked"
+            ]
+        )
+        == 1
+    )
 
     # Both single-use token types are consumed by the disable.
     for tid in (reset_id, verify_id):
@@ -79,8 +85,11 @@ def test_lock_retires_outstanding_reset_and_verify_email_tokens(db, auth_manager
     with pytest.raises(TokenInvalidError):
         auth_manager.reset_password(reset_token, "An0ther!Pass2026")
     assert auth_manager.verify_email(verify_token) is False
-    assert int(
-        db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (uid,))[
-            "email_verified"
-        ]
-    ) == 0, "the stale verify link must not flip email_verified after the ban"
+    assert (
+        int(
+            db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (uid,))[
+                "email_verified"
+            ]
+        )
+        == 0
+    ), "the stale verify link must not flip email_verified after the ban"

@@ -197,8 +197,7 @@ def test_detector_distinguishes_vetted_and_raw_url_calls():
         "pinned_urlopen('https://example.com/x')\n"
     )
     raw_urlopen = (
-        "from urllib.request import urlopen\n"
-        "urlopen('https://example.com/x')\n"
+        "from urllib.request import urlopen\nurlopen('https://example.com/x')\n"
     )
     unscoped = "import requests\nrequests.get(ENDPOINT)\n"
 

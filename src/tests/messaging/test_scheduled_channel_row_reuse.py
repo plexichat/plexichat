@@ -44,6 +44,7 @@ class _CountingDB:
     def execute(self, query, params=(), auto_commit=True):
         class _Cursor:
             rowcount = 1
+
         return _Cursor()
 
 
@@ -62,10 +63,7 @@ def _servers(db, *, view=True, send=True, timed_out=False, with_row_gate=True):
         calls["row_gate"] += 1
         if not view:
             return False
-        return (
-            channel_row["id"] == CHANNEL_ID
-            and channel_row["server_id"] == SERVER_ID
-        )
+        return channel_row["id"] == CHANNEL_ID and channel_row["server_id"] == SERVER_ID
 
     mod = SimpleNamespace(
         get_channel=get_channel,

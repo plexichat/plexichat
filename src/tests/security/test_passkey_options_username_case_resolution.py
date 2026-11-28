@@ -94,9 +94,7 @@ def _register(db, auth_manager, username):
         )
 
 
-def test_passkey_options_resolve_case_folded_username(
-    db, auth_manager, webauthn_stub
-):
+def test_passkey_options_resolve_case_folded_username(db, auth_manager, webauthn_stub):
     """A case variant of a registered principal must find its real passkeys."""
     username = f"PasskeyCase_{uuid.uuid4().hex[:10]}"
     user = _register(db, auth_manager, username)

@@ -86,7 +86,9 @@ def _run(monkeypatch, error_value):
     monkeypatch.setattr(automod_routes, "_parse_id", lambda value, label: int(value))
     from src.core import automod
 
-    monkeypatch.setattr(automod, "get_violation", lambda *a, **kw: _violation(error_value))
+    monkeypatch.setattr(
+        automod, "get_violation", lambda *a, **kw: _violation(error_value)
+    )
     return _call(
         automod_routes.get_server_automod_violation,
         server_id=str(SERVER),

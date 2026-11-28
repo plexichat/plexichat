@@ -309,6 +309,7 @@ def _audit_license_action(
         audit_details["new_license"] = new_state
     log_admin_mutation(request, admin_id, action, "license", None, audit_details)
 
+
 @router.get(
     "/status",
     responses={

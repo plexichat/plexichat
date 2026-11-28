@@ -545,9 +545,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
         """
         conv_row = self._dm_lookup(
             "dm_conv_row",
-            lambda: conv_row
-            if conv_row is not None
-            else self._conversation_repo.get_by_id(conversation_id),
+            lambda: (
+                conv_row
+                if conv_row is not None
+                else self._conversation_repo.get_by_id(conversation_id)
+            ),
             dm_ctx,
         )
         if not conv_row or conv_row.get("deleted"):
@@ -649,9 +651,11 @@ class SendMixin(BaseService, MessageServiceProtocol):
         """
         conv_row = self._dm_lookup(
             "dm_conv_row",
-            lambda: conv_row
-            if conv_row is not None
-            else self._conversation_repo.get_by_id(conversation_id),
+            lambda: (
+                conv_row
+                if conv_row is not None
+                else self._conversation_repo.get_by_id(conversation_id)
+            ),
             dm_ctx,
         )
         if not conv_row or conv_row.get("deleted"):

@@ -32,9 +32,7 @@ from .._audit import log_admin_mutation
 import utils.logger as logger
 
 
-def _audit_force_purge_denial(
-    db, admin_id: int, target_id: int, reason: str
-) -> None:
+def _audit_force_purge_denial(db, admin_id: int, target_id: int, reason: str) -> None:
     """Record a refused force-purge in the forced DB audit sink.
 
     A successful purge records a ``FORCE_PURGED`` deletion-log entry, but
@@ -214,7 +212,10 @@ class LifecycleMixin(AdminUsersRouterProtocol):
             try:
                 hierarchy = _load_admin_hierarchy(db, int(admin_id), uid)
                 if hierarchy["target_exists"] and not _can_manage_admin_at(
-                    int(admin_id), uid, hierarchy["current_pos"], hierarchy["target_pos"]
+                    int(admin_id),
+                    uid,
+                    hierarchy["current_pos"],
+                    hierarchy["target_pos"],
                 ):
                     raise HTTPException(
                         status_code=403,
@@ -246,9 +247,7 @@ class LifecycleMixin(AdminUsersRouterProtocol):
                     "users.force_purge", target_context=(uid, int(admin_id))
                 )
             except Exception:
-                _audit_force_purge_denial(
-                    db, int(admin_id), uid, "force_purge_denied"
-                )
+                _audit_force_purge_denial(db, int(admin_id), uid, "force_purge_denied")
                 raise
 
             auth.force_purge_account(uid, admin_id=int(admin_id))

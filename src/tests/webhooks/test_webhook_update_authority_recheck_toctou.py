@@ -33,9 +33,7 @@ def _grant_management(base_server_setup):
         permissions={"webhooks.manage": True},
     )
     servers.assign_role(owner.id, server.id, member.id, role.id)
-    assert (
-        servers.get_permissions(member.id, server.id).get("webhooks.manage") is True
-    )
+    assert servers.get_permissions(member.id, server.id).get("webhooks.manage") is True
     return setup, role
 
 
@@ -61,9 +59,7 @@ def _revoke_in_gap(setup, role):
                     permissions={},
                 )
                 assert (
-                    servers.get_permissions(member.id, server.id).get(
-                        "webhooks.manage"
-                    )
+                    servers.get_permissions(member.id, server.id).get("webhooks.manage")
                     is not True
                 ), "revocation must take effect before the write"
                 return result
@@ -94,9 +90,7 @@ def test_webhook_update_denied_when_manage_revoked_in_gap(base_server_setup):
                 require_signed_deliveries=True,
             )
         assert exc.value.permission == "webhooks.manage"
-        assert calls["n"] >= 2, (
-            "webhooks.manage was never re-checked before the write"
-        )
+        assert calls["n"] >= 2, "webhooks.manage was never re-checked before the write"
     finally:
         mgr._check_manage_webhooks_permission = real_check
 

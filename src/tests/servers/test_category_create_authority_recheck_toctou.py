@@ -86,9 +86,9 @@ def test_create_category_denied_when_manage_revoked_in_gap(server_manager, two_u
     finally:
         server_manager._generate_id = real_generate
 
-    assert (
-        _category_row(server_manager, server.id, "Escalated category") is None
-    ), "category minted with revoked channels.manage"
+    assert _category_row(server_manager, server.id, "Escalated category") is None, (
+        "category minted with revoked channels.manage"
+    )
 
 
 def test_create_category_allowed_when_manage_unchanged(server_manager, two_users):

@@ -27,8 +27,9 @@ SERVER = 7
 class _Gate(ReactionPermissionsMixin):
     """Minimal mixin host; only the collaborators the gate consults are stubbed."""
 
-    def __init__(self, *, participant=True, can_read=False, channel=True,
-                 lookup_raises=False):
+    def __init__(
+        self, *, participant=True, can_read=False, channel=True, lookup_raises=False
+    ):
         self.participant = participant
         self.can_read = can_read
         self.channel = channel

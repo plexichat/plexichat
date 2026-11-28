@@ -58,9 +58,16 @@ class _Stub(RoleCrudMixin):
     def __init__(self, manager=None, role=None):
         self.manager = manager or _Manager()
         self.db = object()
-        self._role = role if role is not None else SimpleNamespace(
-            id=ROLE_ID, server_id=SERVER_ID, name=SECRET_ROLE_NAME,
-            is_default=False, position=1,
+        self._role = (
+            role
+            if role is not None
+            else SimpleNamespace(
+                id=ROLE_ID,
+                server_id=SERVER_ID,
+                name=SECRET_ROLE_NAME,
+                is_default=False,
+                position=1,
+            )
         )
 
     def get_role(self, role_id, user_id):
@@ -70,21 +77,45 @@ class _Stub(RoleCrudMixin):
 def _sink():
     seen = []
 
-    def _log(db, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
-        seen.append((db, admin_id, action, status, target_type, target_id,
-                     details, ip_address, user_agent))
+    def _log(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
+        seen.append(
+            (
+                db,
+                admin_id,
+                action,
+                status,
+                target_type,
+                target_id,
+                details,
+                ip_address,
+                user_agent,
+            )
+        )
+
     return seen, _log
 
 
 def _assert_failed_row(seen):
     assert len(seen) == 1, (
-        "a refused role deletion must emit exactly one failed audit row, "
-        f"got {seen!r}"
+        f"a refused role deletion must emit exactly one failed audit row, got {seen!r}"
     )
     db, admin_id, action, status, target_type, target_id, details, ip, ua = seen[0]
     assert (admin_id, action, status, target_type, target_id) == (
-        ACTOR_ID, ACTION, "failed", "server_role", SERVER_ID,
+        ACTOR_ID,
+        ACTION,
+        "failed",
+        "server_role",
+        SERVER_ID,
     )
     assert details == {"reason": REASON}
     assert ip is None and ua is None
@@ -104,8 +135,11 @@ def test_missing_manage_permission_emits_failed_audit():
 def test_default_role_delete_emits_failed_audit():
     seen, sink = _sink()
     role = SimpleNamespace(
-        id=ROLE_ID, server_id=SERVER_ID, name=SECRET_ROLE_NAME,
-        is_default=True, position=1,
+        id=ROLE_ID,
+        server_id=SERVER_ID,
+        name=SECRET_ROLE_NAME,
+        is_default=True,
+        position=1,
     )
     stub = _Stub(role=role)
     with patch("src.core.admin.permissions.log_admin_action", sink):

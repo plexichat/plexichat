@@ -73,8 +73,12 @@ def _service(monkeypatch, repo):
     svc._repo = repo
     svc._participant_svc = _Participants()
     monkeypatch.setattr(edit_delete_mod, "_get_servers_module", lambda: _Servers())
-    monkeypatch.setattr(edit_delete_mod, "_invalidate_unread_after_delete", lambda: None)
-    monkeypatch.setattr(edit_delete_mod, "search_remove_from_index", lambda *a, **k: None)
+    monkeypatch.setattr(
+        edit_delete_mod, "_invalidate_unread_after_delete", lambda: None
+    )
+    monkeypatch.setattr(
+        edit_delete_mod, "search_remove_from_index", lambda *a, **k: None
+    )
     monkeypatch.setattr(edit_delete_mod, "cache_delete", lambda *a, **k: None)
     monkeypatch.setattr(
         "src.core.database.get_valkey_client", lambda: None, raising=False

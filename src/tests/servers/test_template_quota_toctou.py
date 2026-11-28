@@ -26,9 +26,7 @@ from src.core.servers.manager.template_ops import TemplateManager
 
 pytestmark = pytest.mark.servers
 
-_SOURCE = (
-    Path(__file__).resolve().parents[2] / "core/servers/manager/template_ops.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "core/servers/manager/template_ops.py"
 _CAP = 2
 _LOCK_NAMESPACE = 170
 
@@ -148,9 +146,7 @@ def test_below_cap_still_creates_template():
 @pytest.mark.servers
 def test_postgres_serializes_per_creator_before_guarded_insert():
     """PostgreSQL takes a fresh, creator-keyed advisory lock before the write."""
-    db = _StaleCountDB(
-        real_rows=[object()] * _CAP, stale_count=0, db_type="postgres"
-    )
+    db = _StaleCountDB(real_rows=[object()] * _CAP, stale_count=0, db_type="postgres")
     mgr = _manager(db)
 
     with pytest.raises(TemplateError, match=r"Maximum templates \(2\) reached"):
@@ -182,8 +178,7 @@ def test_create_template_keeps_atomic_guarded_insert_source_invariant():
     atomic = None
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name)
-            and target.id == "_ATOMIC_TEMPLATE_INSERT_SQL"
+            isinstance(target, ast.Name) and target.id == "_ATOMIC_TEMPLATE_INSERT_SQL"
             for target in node.targets
         ):
             atomic = node.value

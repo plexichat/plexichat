@@ -31,9 +31,7 @@ class _FakeDB:
         raise AssertionError("unexpected fetch: " + str(sql))
 
     def execute(self, sql, params=()):
-        self.executed.append(
-            (" ".join(str(sql).lower().split()), tuple(params or ()))
-        )
+        self.executed.append((" ".join(str(sql).lower().split()), tuple(params or ())))
         return type("Cursor", (), {"rowcount": 1})()
 
 
@@ -97,9 +95,7 @@ def _run(monkeypatch, owner, raise_on_read=False):
         (None, True),
     ],
 )
-def test_inactive_subject_approval_is_not_harvested(
-    monkeypatch, owner, raise_on_read
-):
+def test_inactive_subject_approval_is_not_harvested(monkeypatch, owner, raise_on_read):
     db, collected = _run(monkeypatch, owner, raise_on_read)
     assert collected == [], "an inactive subject's approved export was collected"
     assert all("generating" not in sql for sql, _ in db.executed), (

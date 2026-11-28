@@ -102,6 +102,7 @@ def set_cross_worker_dedupe(dedupe: CrossWorkerDedupe) -> None:
     global _cross_worker_dedupe
     _cross_worker_dedupe = dedupe
 
+
 # Tunable constants for the cross-worker poll loop (exposed at module
 # level so chaos tests can shrink them without patching function locals).
 _POLL_INTERVAL_SEC: float = 0.1
@@ -341,9 +342,7 @@ _CROSS_WORKER_ORDER_ID_FIELDS = (
 # revocation is harmless (it closes only the sockets named by its session ids)
 # while dropping one would leave a revoked principal's socket open. Ordering
 # never gates fail-closed authorization events.
-_CROSS_WORKER_ORDER_EXEMPT_TYPES = frozenset(
-    {"SECURITY_LOGOUT", "SECURITY_ALERT"}
-)
+_CROSS_WORKER_ORDER_EXEMPT_TYPES = frozenset({"SECURITY_LOGOUT", "SECURITY_ALERT"})
 
 
 def _cross_worker_order_key(event_type: str, event_data: object) -> Optional[str]:

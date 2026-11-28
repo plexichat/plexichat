@@ -31,10 +31,10 @@ def test_forged_delimiter_cannot_collide_two_argument_tuples():
 
 def test_forged_value_cannot_replay_another_users_claim(monkeypatch):
     # Force the process-local tier so the claim is observable deterministically.
-    monkeypatch.setattr(TOTPReplayCache, "_shared_cache_claim",
-                        staticmethod(lambda *a, **k: None))
-    monkeypatch.setattr(TOTPReplayCache, "_db_cache_claim",
-                        lambda self, *a, **k: None)
+    monkeypatch.setattr(
+        TOTPReplayCache, "_shared_cache_claim", staticmethod(lambda *a, **k: None)
+    )
+    monkeypatch.setattr(TOTPReplayCache, "_db_cache_claim", lambda self, *a, **k: None)
     cache = TOTPReplayCache(ttl_seconds=90)
     assert cache.check_and_mark("1:2", "3", purpose="login") is True
     # A different (user, code) tuple must not see the first tuple's claim.

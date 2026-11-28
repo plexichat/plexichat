@@ -81,9 +81,9 @@ def test_convert_upload_enforces_hoisted_cap_scalar(monkeypatch):
     monkeypatch.setattr(
         upload_routes.config,
         "get",
-        lambda key, default=None: {
-            "artifacts": {"max_artifact_size_mb": 512}
-        }.get(key, default),
+        lambda key, default=None: {"artifacts": {"max_artifact_size_mb": 512}}.get(
+            key, default
+        ),
     )
 
     body = SimpleNamespace(

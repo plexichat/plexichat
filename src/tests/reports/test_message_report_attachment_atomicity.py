@@ -99,7 +99,10 @@ def test_attachment_write_failure_rolls_back_primary_report(patched_reports):
     db = _TxnDB(fail_table="MEDIA_HASH_REPORTS")
     reports = patched_reports(
         db,
-        [_Attachment("a" * 32, "https://cdn.example/a"), _Attachment("b" * 32, "https://cdn.example/b")],
+        [
+            _Attachment("a" * 32, "https://cdn.example/a"),
+            _Attachment("b" * 32, "https://cdn.example/b"),
+        ],
     )
 
     with pytest.raises(RuntimeError, match="simulated write failure"):
@@ -115,7 +118,10 @@ def test_related_report_writes_commit_together(patched_reports):
     db = _TxnDB(fail_table=None)
     reports = patched_reports(
         db,
-        [_Attachment("a" * 32, "https://cdn.example/a"), _Attachment("b" * 32, "https://cdn.example/b")],
+        [
+            _Attachment("a" * 32, "https://cdn.example/a"),
+            _Attachment("b" * 32, "https://cdn.example/b"),
+        ],
     )
 
     report = reports.report_message(1, 2, 3, "spam")

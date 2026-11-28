@@ -38,9 +38,9 @@ def member_webhook(base_server_setup):
         setup["owner"].id, setup["server"].id, setup["member"].id, role.id
     )
     assert (
-        setup["servers"].get_permissions(setup["member"].id, setup["server"].id).get(
-            "webhooks.manage"
-        )
+        setup["servers"]
+        .get_permissions(setup["member"].id, setup["server"].id)
+        .get("webhooks.manage")
         is True
     )
     setup["webhook"] = setup["webhooks"].create_webhook(

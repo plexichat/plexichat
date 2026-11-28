@@ -77,9 +77,7 @@ def test_throttled_resend_emits_failed_audit_row(db, auth_manager, email_sender)
     assert row["event_type"] == AuditEventType.EMAIL_VERIFICATION_REQUEST.value
 
     details = json.loads(
-        mgr.crypto.decrypt_data(
-            row["details_encrypted"], context=str(row["id"])
-        )
+        mgr.crypto.decrypt_data(row["details_encrypted"], context=str(row["id"]))
     )
     assert details == {"reason": "per_email_resend_throttle"}
     serialised = repr(new_rows) + repr(details)

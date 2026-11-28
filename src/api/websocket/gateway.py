@@ -250,9 +250,7 @@ async def _dispatch_offline_presence(
         # every recipient LIVE before sending this scope-less frame.
         from src.api.routes.presence import _presence_recipients_live_authorized
 
-        target_user_ids = _presence_recipients_live_authorized(
-            user_id, target_user_ids
-        )
+        target_user_ids = _presence_recipients_live_authorized(user_id, target_user_ids)
         if not target_user_ids:
             return
 

@@ -90,9 +90,13 @@ def _service(monkeypatch, repo, participants):
     svc._participant_svc = participants
     monkeypatch.setattr(edit_delete_mod, "_get_servers_module", lambda: _Servers())
     monkeypatch.setattr(edit_delete_mod, "get_client", lambda: None)
-    monkeypatch.setattr(edit_delete_mod, "search_remove_from_index", lambda *a, **k: None)
+    monkeypatch.setattr(
+        edit_delete_mod, "search_remove_from_index", lambda *a, **k: None
+    )
     monkeypatch.setattr(edit_delete_mod, "cache_delete", lambda *a, **k: None)
-    monkeypatch.setattr(edit_delete_mod, "_invalidate_unread_after_delete", lambda: None)
+    monkeypatch.setattr(
+        edit_delete_mod, "_invalidate_unread_after_delete", lambda: None
+    )
     monkeypatch.setattr(svc, "_cleanup_thread_links", lambda *a, **k: None)
     monkeypatch.setattr(retrieve_mod, "_require_channel_view", lambda *a, **k: None)
     return svc

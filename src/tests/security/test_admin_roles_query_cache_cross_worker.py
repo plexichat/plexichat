@@ -91,9 +91,7 @@ def test_admin_role_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_ROLE_SQL) is True
     assert _query_reads_auth_state(_JOIN_SQL) is True
     # Control: the fix is scoped, not a global cache shutdown.
-    assert (
-        _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
-    )
+    assert _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
 
 
 def test_remote_role_downgrade_is_not_masked_by_warm_query_cache(db):

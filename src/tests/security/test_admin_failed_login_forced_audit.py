@@ -55,10 +55,12 @@ def test_failed_login_reaches_forced_audit_sink():
     ):
         seen.append((admin_id, action, status, target_type, target_id))
 
-    with patch.object(auth_routes, "check_host_restriction", lambda r: None), \
-         patch("src.core.admin.login", side_effect=lambda u, p, ip: _failed_result()), \
-         patch.object(auth_routes.api, "get_db", return_value=object()), \
-         patch("src.core.admin.permissions.log_admin_action", _fake_sink):
+    with (
+        patch.object(auth_routes, "check_host_restriction", lambda r: None),
+        patch("src.core.admin.login", side_effect=lambda u, p, ip: _failed_result()),
+        patch.object(auth_routes.api, "get_db", return_value=object()),
+        patch("src.core.admin.permissions.log_admin_action", _fake_sink),
+    ):
         with pytest.raises(HTTPException) as exc:
             _call_login()
 
@@ -76,11 +78,13 @@ def test_failed_login_forces_db_row_when_db_audit_disabled():
 
     cfg = {"admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}}
 
-    with patch.object(auth_routes, "check_host_restriction", lambda r: None), \
-         patch("src.core.admin.login", side_effect=lambda u, p, ip: _failed_result()), \
-         patch.object(auth_routes.api, "get_db", return_value=object()), \
-         patch("utils.config.get", lambda key, default=None: cfg.get(key, default)), \
-         patch("src.core.admin.logging.get_admin_logger", return_value=_Logger()):
+    with (
+        patch.object(auth_routes, "check_host_restriction", lambda r: None),
+        patch("src.core.admin.login", side_effect=lambda u, p, ip: _failed_result()),
+        patch.object(auth_routes.api, "get_db", return_value=object()),
+        patch("utils.config.get", lambda key, default=None: cfg.get(key, default)),
+        patch("src.core.admin.logging.get_admin_logger", return_value=_Logger()),
+    ):
         with pytest.raises(HTTPException):
             _call_login()
 

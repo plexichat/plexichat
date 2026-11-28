@@ -101,7 +101,9 @@ def test_small_payload_is_published_unchanged(fake_bus):
     em.set_worker_id("worker-a")
     data = {"k": "v", "nested": {"ids": [7, 8]}}
 
-    em._publish_cross_worker(Event(event_type=EventType.PRESENCE_UPDATE, data=data), [1])
+    em._publish_cross_worker(
+        Event(event_type=EventType.PRESENCE_UPDATE, data=data), [1]
+    )
 
     body = json.loads(fake_bus.published[0][1])
     assert body["d"] == data

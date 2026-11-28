@@ -401,9 +401,7 @@ def _user_report_to_response(report) -> UserReportResponse:
         # a credential or a bidi/control character to a reviewer.
         "category": _safe_label(redact_secrets(report.category)),
         "details": redact_secrets(report.details),
-        "evidence_message_ids": [
-            str(i) for i in (report.evidence_message_ids or [])
-        ],
+        "evidence_message_ids": [str(i) for i in (report.evidence_message_ids or [])],
         "status": report.status.value
         if hasattr(report.status, "value")
         else str(report.status),
@@ -1164,9 +1162,7 @@ async def unblock_user(user_id: SnowflakeIDParam, request: Request):
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to unblock user"}},
         )
-    log_admin_mutation(
-        request, admin_id, "user.unban", "user", target_id, None
-    )
+    log_admin_mutation(request, admin_id, "user.unban", "user", target_id, None)
     return SuccessResponse(success=True, message=None)
 
 

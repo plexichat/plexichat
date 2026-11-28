@@ -383,9 +383,7 @@ class ConversationService(BaseService):
             # Add participants
             for uid in participants:
                 role = (
-                    ParticipantRole.OWNER
-                    if uid == owner_id
-                    else ParticipantRole.MEMBER
+                    ParticipantRole.OWNER if uid == owner_id else ParticipantRole.MEMBER
                 )
                 self._participant_svc.add_participant(conv_id, uid, role)
             if supports_txn:
@@ -633,8 +631,7 @@ class ConversationService(BaseService):
             changed = self._repo.soft_delete_if_owner(conversation_id, now, user_id)
             if changed == 0:
                 raise ConversationAccessDeniedError(
-                    "Conversation ownership changed concurrently; "
-                    "refusing to delete"
+                    "Conversation ownership changed concurrently; refusing to delete"
                 )
         else:
             self._repo.soft_delete(conversation_id, now)

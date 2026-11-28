@@ -72,9 +72,7 @@ def _mint_token(flow, app, secret, user_id):
 def test_oauth_token_verification_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_VERIFY_SQL) is True
     # Control: the classification stays scoped to credential/revocation state.
-    assert (
-        _query_reads_auth_state("SELECT id FROM app_commands WHERE id = ?") is False
-    )
+    assert _query_reads_auth_state("SELECT id FROM app_commands WHERE id = ?") is False
 
 
 def test_sibling_revoke_is_not_masked_by_warm_query_cache(
@@ -96,23 +94,26 @@ def test_sibling_revoke_is_not_masked_by_warm_query_cache(
     cache_key = f"one:{_VERIFY_SQL}:{(tid,)}"
     db._cache_put(cache_key, dict(row), db._query_cache_ttl)
     with db._query_cache_lock:
-        assert cache_key in db._query_cache, "non-vacuity: stale token row must be cached"
+        assert cache_key in db._query_cache, (
+            "non-vacuity: stale token row must be cached"
+        )
 
     # Sibling worker commits the credential revoke through its own connection.
     sibling = sqlite3.connect(db.config["path"])
     try:
-        sibling.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ?", (tid,)
-        )
+        sibling.execute("UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ?", (tid,))
         sibling.commit()
     finally:
         sibling.close()
 
     conn = sqlite3.connect(db.config["path"])
     try:
-        assert conn.execute(
-            "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,)
-        ).fetchone()[0] == 1, "revoke must really be committed"
+        assert (
+            conn.execute(
+                "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (tid,)
+            ).fetchone()[0]
+            == 1
+        ), "revoke must really be committed"
     finally:
         conn.close()
 

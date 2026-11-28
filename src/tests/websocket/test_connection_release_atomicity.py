@@ -37,9 +37,7 @@ class _AtomicValkey:
 
     def __init__(self):
         self.members = {MEMBER}
-        self.info = {
-            INFO_KEY: {"worker": WORKER, "expires_at": "9999999999999"}
-        }
+        self.info = {INFO_KEY: {"worker": WORKER, "expires_at": "9999999999999"}}
         self.counters = {COUNTER_KEY: 1}
         self.fail_script = False
         self.eval_calls = 0

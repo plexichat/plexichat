@@ -100,9 +100,7 @@ def test_grant_delegation_reuses_identical_auth_lookups(
     item_id = int(item["id"])
 
     delegated = ["view_metadata", "preview", "download"]
-    _grant_permissions_to(
-        manager, db, owner, delegate, item_id, ["share"] + delegated
-    )
+    _grant_permissions_to(manager, db, owner, delegate, item_id, ["share"] + delegated)
 
     # Count only the grantor's authorization work during THIS grant request.
     servers.get_member_calls.clear()

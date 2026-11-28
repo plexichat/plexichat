@@ -97,11 +97,14 @@ def test_genuine_sound_config_save_still_writes_and_evicts(monkeypatch):
 
     mgr.update_sound(7, 1, name="renamed")
 
-    assert sum(
-        1
-        for c in db.calls
-        if c[0] == "execute" and "UPDATE soundboard_sounds" in c[2]
-    ) == 1
+    assert (
+        sum(
+            1
+            for c in db.calls
+            if c[0] == "execute" and "UPDATE soundboard_sounds" in c[2]
+        )
+        == 1
+    )
     assert invalidations == ["server_sounds_api:*"]
 
 

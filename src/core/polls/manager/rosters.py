@@ -46,14 +46,20 @@ class RosterMixin(PollManagerBase):
         # used by internal callers working as before.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
-                maximum=MAX_POLL_VOTERS_PAGE, default=MAX_POLL_VOTERS_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_POLL_VOTERS_PAGE,
+                default=MAX_POLL_VOTERS_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0,
-            maximum=MAX_POLL_VOTERS_OFFSET, default=0,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_POLL_VOTERS_OFFSET,
+            default=0,
         )
 
         # The roster decision needs only the poll's own metadata (creator,

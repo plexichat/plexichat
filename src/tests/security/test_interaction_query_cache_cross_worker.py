@@ -89,9 +89,7 @@ def _authoritative(path: str) -> int:
 def _consume_remotely(path: str) -> None:
     sibling = sqlite3.connect(path)
     try:
-        sibling.execute(
-            "UPDATE app_interactions SET responded = 1 WHERE id = 1"
-        )
+        sibling.execute("UPDATE app_interactions SET responded = 1 WHERE id = 1")
         sibling.commit()
     finally:
         sibling.close()
@@ -160,7 +158,11 @@ def test_handler_responded_gate_is_fresh_after_peer_consumption(db):
     assert warm is not None
     assert warm.responded is False
 
-    db._cache_put(_CACHE_KEY, dict(db.fetch_one("SELECT * FROM app_interactions WHERE id = 1")), db._query_cache_ttl)
+    db._cache_put(
+        _CACHE_KEY,
+        dict(db.fetch_one("SELECT * FROM app_interactions WHERE id = 1")),
+        db._query_cache_ttl,
+    )
     with db._query_cache_lock:
         assert _CACHE_KEY in db._query_cache, (
             "non-vacuity: stale interaction row must be cached"

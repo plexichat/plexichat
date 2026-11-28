@@ -109,8 +109,17 @@ def _audit_sink(db):
     route must inspect the return value rather than relying on an exception.
     """
 
-    def sink(d, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
+    def sink(
+        d,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
         try:
             d.execute(
                 "INSERT INTO admin_audit_log "
@@ -137,12 +146,8 @@ def _call_update(db):
             patch.object(role_routes, "_load_hierarchy", return_value=_hierarchy())
         )
         stack.enter_context(patch("src.api.get_db", return_value=db))
-        stack.enter_context(
-            patch.object(role_routes, "invalidate_privilege_caches")
-        )
-        stack.enter_context(
-            patch.object(role_routes, "invalidate_admin_read_caches")
-        )
+        stack.enter_context(patch.object(role_routes, "invalidate_privilege_caches"))
+        stack.enter_context(patch.object(role_routes, "invalidate_admin_read_caches"))
         stack.enter_context(
             patch(
                 "src.core.admin.permissions.validate_delegable_permissions",

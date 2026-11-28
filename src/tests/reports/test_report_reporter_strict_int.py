@@ -83,19 +83,19 @@ def test_validated_actor_id_accepts_genuine_ids():
 @pytest.mark.parametrize(
     "bad",
     [
-        True,               # bool is an int subclass -> persists as 1
-        False,              # -> 0
-        7.0,                # integral float -> 7
-        7.9,                # fractional float -> 7 (a different real id)
-        -1,                 # not a snowflake
-        0,                  # not a valid actor id
+        True,  # bool is an int subclass -> persists as 1
+        False,  # -> 0
+        7.0,  # integral float -> 7
+        7.9,  # fractional float -> 7 (a different real id)
+        -1,  # not a snowflake
+        0,  # not a valid actor id
         MAX_SNOWFLAKE_ID + 1,
         None,
         b"7",
         [7],
-        " 7 ",              # whitespace would be coerced by int()
-        "7.0",              # float-shaped string
-        "1,2",              # injected id list
+        " 7 ",  # whitespace would be coerced by int()
+        "7.0",  # float-shaped string
+        "1,2",  # injected id list
         "",
     ],
 )
@@ -141,7 +141,9 @@ def test_report_message_stores_genuine_actor_even_for_hash_reports(
     report = reports.report_message(SnowflakeID("7"), 500, 3, "reason")
     assert report.reporter_id == 7
     assert type(report.reporter_id) is int
-    tables = [sql.upper().split("INTO ", 1)[1].split(" ", 1)[0] for sql, _ in db.inserts]
+    tables = [
+        sql.upper().split("INTO ", 1)[1].split(" ", 1)[0] for sql, _ in db.inserts
+    ]
     assert tables == ["MESSAGE_REPORTS", "MEDIA_HASH_REPORTS"]
     # message_reports: (id, message_id, channel_id, server_id, reporter_id, ...)
     assert db.inserts[0][1][4] == 7

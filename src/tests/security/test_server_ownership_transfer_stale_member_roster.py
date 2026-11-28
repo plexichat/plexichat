@@ -24,10 +24,7 @@ from src.core.servers.manager.server_ops import ServerOpsMixin
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
-_SOURCE = (
-    Path(__file__).resolve().parents[2]
-    / "core/servers/manager/server_ops.py"
-)
+_SOURCE = Path(__file__).resolve().parents[2] / "core/servers/manager/server_ops.py"
 
 
 def _handler():

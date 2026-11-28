@@ -229,9 +229,7 @@ class OAuthMixin(AuthManagerProtocol):
             )
 
         if user_obj.account_locked:
-            self._audit_failed_oauth_login(
-                user_id, ip_address, "oauth_account_locked"
-            )
+            self._audit_failed_oauth_login(user_id, ip_address, "oauth_account_locked")
             return AuthResult(status=AuthStatus.FAILED, message="Account locked")
 
         # Mirror password login / passkey auth / complete_2fa: an OAuth login

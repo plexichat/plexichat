@@ -656,9 +656,7 @@ class MessagesCRUDBase:
         # a partially completed batch (fail closed).
         known = set()
         misses: List[str] = []
-        code_keys = [
-            (code, f"automod_invite:{code.lower()}") for code in candidates
-        ]
+        code_keys = [(code, f"automod_invite:{code.lower()}") for code in candidates]
         cache_keys = [key for _code, key in code_keys]
         try:
             cached = cache_get_many(cache_keys) or {}

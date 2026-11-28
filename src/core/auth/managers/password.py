@@ -132,9 +132,7 @@ def _conditional_update_consumed(cursor: Any) -> bool:
     """
     rowcount = getattr(cursor, "rowcount", None)
     return (
-        isinstance(rowcount, int)
-        and not isinstance(rowcount, bool)
-        and rowcount >= 1
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
     )
 
 
@@ -173,8 +171,7 @@ class PasswordMixin(AuthManagerProtocol):
         needlessly, which is safe.
         """
         self._db.execute(
-            "UPDATE app_oauth_tokens SET revoked = 1 "
-            "WHERE user_id = ? AND revoked = 0",
+            "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
             (user_id,),
         )
 
@@ -577,7 +574,8 @@ class PasswordMixin(AuthManagerProtocol):
             ]
             # Revoke all existing sessions so a compromised/reset credential cannot persist.
             self._db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
+                (rec["user_id"],),
             )
             # SECURITY: an admin-privileged account can also reset its password
             # through this user-facing route. Its admin-panel sessions live in

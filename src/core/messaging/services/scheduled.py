@@ -165,9 +165,7 @@ class ScheduledMessageService:
             row_gate = getattr(servers, "channel_row_visible", None)
             if callable(row_gate):
                 try:
-                    takes_row = "channel_row" in inspect.signature(
-                        row_gate
-                    ).parameters
+                    takes_row = "channel_row" in inspect.signature(row_gate).parameters
                 except (TypeError, ValueError):
                     takes_row = False
                 if takes_row:
@@ -417,11 +415,7 @@ class ScheduledMessageService:
             (now, scheduled_id, user_id),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount < 1
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
             raise PermissionError(
                 "Scheduled message ownership or state changed concurrently; "
                 "refusing to cancel"
@@ -661,9 +655,7 @@ class ScheduledMessageService:
                 )
 
             except Exception as e:
-                self.mark_failed(
-                    scheduled_id, str(e), scheduled.get("attempts") or 0
-                )
+                self.mark_failed(scheduled_id, str(e), scheduled.get("attempts") or 0)
                 results.append(
                     {
                         "scheduled_id": scheduled_id,
@@ -712,6 +704,7 @@ class ScheduledMessageService:
             (next_attempts, next_retry_at, now, scheduled_id),
         )
         logger.error(f"Scheduled message {scheduled_id} failed: {error}")
+
 
 class ScheduledMessageDispatcher:
     """Idempotent in-process scheduler for due scheduled messages.

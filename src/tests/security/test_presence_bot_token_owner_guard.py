@@ -67,7 +67,9 @@ def _install(monkeypatch):
     fake = _FakePresence()
     monkeypatch.setattr(api, "get_presence", lambda: fake)
     monkeypatch.setattr(presence_routes, "_get_presence_targets", lambda uid: [])
-    monkeypatch.setattr(presence_routes, "_invalidate_presence_read_cache", lambda: None)
+    monkeypatch.setattr(
+        presence_routes, "_invalidate_presence_read_cache", lambda: None
+    )
     return fake
 
 

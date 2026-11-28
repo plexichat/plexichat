@@ -117,14 +117,11 @@ class _Harness(TwoFactorMixin):
 
 def _run_confirm(db):
     harness = _Harness(db)
-    with patch.object(
-        totp_module, "decrypt_totp_secret", return_value=_OLD_SECRET
-    ), patch.object(
-        totp_module, "verify_totp_code", return_value=True
-    ), patch(
-        "src.core.auth.managers.twofactor.invalidate_pattern"
-    ), patch(
-        "src.core.auth.managers.twofactor.close_user_gateway_connections"
+    with (
+        patch.object(totp_module, "decrypt_totp_secret", return_value=_OLD_SECRET),
+        patch.object(totp_module, "verify_totp_code", return_value=True),
+        patch("src.core.auth.managers.twofactor.invalidate_pattern"),
+        patch("src.core.auth.managers.twofactor.close_user_gateway_connections"),
     ):
         try:
             result = harness.confirm_2fa(_USER_ID, "123456")

@@ -26,17 +26,31 @@ pytestmark = pytest.mark.unit
 
 def _token(uid=1):
     return TokenInfo(
-        valid=True, token_type="user", account_id=uid, user_id=uid,
-        session_id=None, permissions={}, rate_limit_tier="default",
-        expires_at=None, username=f"user{uid}", account_type=AccountType.USER,
+        valid=True,
+        token_type="user",
+        account_id=uid,
+        user_id=uid,
+        session_id=None,
+        permissions={},
+        rate_limit_tier="default",
+        expires_at=None,
+        username=f"user{uid}",
+        account_type=AccountType.USER,
     )
 
 
 def _channel():
     return SimpleNamespace(
-        id=100, server_id=7, name="private-notes", topic="secret roadmap",
-        channel_type="text", position=0, category_id=None, nsfw=False,
-        slowmode_seconds=0, read_receipts_enabled=True,
+        id=100,
+        server_id=7,
+        name="private-notes",
+        topic="secret roadmap",
+        channel_type="text",
+        position=0,
+        category_id=None,
+        nsfw=False,
+        slowmode_seconds=0,
+        read_receipts_enabled=True,
         created_at=1_700_000_000_000,
     )
 
@@ -52,8 +66,11 @@ class _Recorder:
 async def _drain():
     for _ in range(5):
         await asyncio.sleep(0)
-    pending = [t for t in asyncio.all_tasks()
-               if t is not asyncio.current_task() and not t.done()]
+    pending = [
+        t
+        for t in asyncio.all_tasks()
+        if t is not asyncio.current_task() and not t.done()
+    ]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
@@ -71,15 +88,21 @@ async def test_channel_create_carries_channel_scope_for_live_delivery_gate(monke
     monkeypatch.setattr(api_module, "get_db", lambda: None)
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)
     monkeypatch.setattr(ws_module, "get_dispatcher", lambda: recorder)
-    monkeypatch.setattr(servers_channels, "invalidate_server_channels", lambda sid: None)
-    monkeypatch.setattr(servers_channels, "_invalidate_channel_listing_cache", lambda: None)
     monkeypatch.setattr(
-        gateway_emit, "resolve_channel_event_recipients",
+        servers_channels, "invalidate_server_channels", lambda sid: None
+    )
+    monkeypatch.setattr(
+        servers_channels, "_invalidate_channel_listing_cache", lambda: None
+    )
+    monkeypatch.setattr(
+        gateway_emit,
+        "resolve_channel_event_recipients",
         lambda cid, **kwargs: [2],
     )
 
     await servers_channels.create_server_channel(
-        "7", ChannelCreateRequest(name="private-notes", topic="secret roadmap"),
+        "7",
+        ChannelCreateRequest(name="private-notes", topic="secret roadmap"),
         current_user=_token(),
     )
     await _drain()

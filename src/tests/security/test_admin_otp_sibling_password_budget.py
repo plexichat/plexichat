@@ -110,8 +110,8 @@ def test_regenerate_backup_codes_spends_shared_password_budget(
     assert len(verified) == ADMIN_PASSWORD_MAX_ATTEMPTS
     assert any("admin_login_account:42" in key for key in fake_limits.counters)
 
-    denied_ok, denied_codes, denied_message = (
-        osm.OTPSetupMixin.regenerate_backup_codes(mixin, 42, "guess-after-budget")
+    denied_ok, denied_codes, denied_message = osm.OTPSetupMixin.regenerate_backup_codes(
+        mixin, 42, "guess-after-budget"
     )
     assert denied_ok is False and denied_codes == []
     assert denied_message == "Incorrect current password"

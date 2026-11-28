@@ -29,8 +29,7 @@ TOKEN_HASH = "b" * 64
 
 # Exact SQL projection/whitespace used by MigrationTracker._peek_emergency_override.
 _PEEK_SQL = (
-    "SELECT token, used_at, expires_at "
-    "FROM emergency_override_tokens WHERE token = ?"
+    "SELECT token, used_at, expires_at FROM emergency_override_tokens WHERE token = ?"
 )
 _PARAMS = (TOKEN_HASH,)
 _CACHE_KEY = f"one:{_PEEK_SQL}:{_PARAMS}"

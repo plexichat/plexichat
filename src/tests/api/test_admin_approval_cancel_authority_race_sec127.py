@@ -114,8 +114,7 @@ class _DB:
 
     def demote(self, admin_id):
         self.conn.execute(
-            "DELETE FROM admin_role_assignments "
-            "WHERE admin_id = ? AND role_id = ?",
+            "DELETE FROM admin_role_assignments WHERE admin_id = ? AND role_id = ?",
             (admin_id, SUPER_ROLE),
         )
 
@@ -137,7 +136,9 @@ def _run_cancel(db, monkeypatch, demote_in_gate, actor_id=ACTOR_ID):
             db.demote(admin_id)
         return SimpleNamespace(has_permission=granted)
 
-    monkeypatch.setattr(approvals_routes, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        approvals_routes, "check_host_restriction", lambda request: None
+    )
     monkeypatch.setattr(
         approvals_routes, "require_admin_permission", lambda request, scope: actor_id
     )
@@ -169,10 +170,12 @@ def test_demoted_super_admin_cannot_cancel_on_stale_grant(monkeypatch):
     assert calls["audit"] == 0
     assert calls["cache"] == 0
     # The write actually re-asserted the authority in its WHERE.
-    cancels = [sql for sql, _ in db.executed if sql.startswith("UPDATE admin_approvals")]
+    cancels = [
+        sql for sql, _ in db.executed if sql.startswith("UPDATE admin_approvals")
+    ]
     assert len(cancels) == 1
     assert "admin_role_assignments" in cancels[0]
-    assert 'car.permissions LIKE' in cancels[0]
+    assert "car.permissions LIKE" in cancels[0]
 
 
 def test_live_super_admin_can_still_cancel(monkeypatch):
@@ -189,9 +192,7 @@ def test_live_super_admin_can_still_cancel(monkeypatch):
 
 def test_requester_can_cancel_without_super_admin(monkeypatch):
     db = _DB()
-    calls = _run_cancel(
-        db, monkeypatch, demote_in_gate=False, actor_id=REQUESTER_ID
-    )
+    calls = _run_cancel(db, monkeypatch, demote_in_gate=False, actor_id=REQUESTER_ID)
 
     asyncio.run(approvals_routes.cancel_approval(_request(), APPROVAL_ID))
 

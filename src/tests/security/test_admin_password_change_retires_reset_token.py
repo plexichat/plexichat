@@ -65,9 +65,9 @@ def test_admin_set_password_retires_outstanding_reset_token(db, auth_manager):
     mixin._db = db
     ok, message = mixin.set_password(uid, "Str0ng!Passw0rd2026!XyZ")
     assert ok is True, message
-    rotated = db.fetch_one(
-        "SELECT password_hash FROM auth_users WHERE id = ?", (uid,)
-    )["password_hash"]
+    rotated = db.fetch_one("SELECT password_hash FROM auth_users WHERE id = ?", (uid,))[
+        "password_hash"
+    ]
     assert rotated != original, "the admin rotation must actually write a new hash"
 
     row = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))

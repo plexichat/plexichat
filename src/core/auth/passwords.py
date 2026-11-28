@@ -223,9 +223,7 @@ def validate_password(password: str) -> PasswordValidation:
     # Clamp from below as well as above: neither a misconfigured nor a
     # deliberately weakened operator policy may admit a trivially short
     # credential. A stricter configured minimum still wins.
-    min_length = max(
-        pwd_config.get("min_length", 12), _ABSOLUTE_MIN_PASSWORD_LENGTH
-    )
+    min_length = max(pwd_config.get("min_length", 12), _ABSOLUTE_MIN_PASSWORD_LENGTH)
     max_length = min(pwd_config.get("max_length", 128), _ABSOLUTE_MAX_PASSWORD_LENGTH)
 
     if len(password) < min_length:

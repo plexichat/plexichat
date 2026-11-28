@@ -59,8 +59,8 @@ class _DB:
 # (malformed stored author value, stranger whose id loosely equals it)
 _MALFORMED = [
     (100.0, 100),  # 100.0 == 100
-    (1.0, 1),      # 1.0 == 1
-    (True, 1),     # True == 1 (bool is an int subclass)
+    (1.0, 1),  # 1.0 == 1
+    (True, 1),  # True == 1 (bool is an int subclass)
 ]
 
 

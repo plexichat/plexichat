@@ -84,7 +84,11 @@ def test_any_chunk_failure_retries_the_full_key_set():
 
     assert count == n
     assert [len(call) for call in handle.delete_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 100
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        100,
     ]
     retried = [key for call in handle.delete_calls[2:] for key in call]
     assert retried == [f"pc:k:{i}" for i in range(n)]
@@ -111,7 +115,11 @@ async def test_async_delete_bounds_chunks_and_retries_in_full():
 
     assert count == n
     assert [len(call) for call in handle.delete_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 1
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        1,
     ]
     retried = [key for call in handle.delete_calls[2:] for key in call]
     assert retried == [f"pc:k:{i}" for i in range(n)]

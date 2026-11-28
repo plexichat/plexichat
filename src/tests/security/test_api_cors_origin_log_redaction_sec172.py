@@ -30,16 +30,15 @@ SAFE_ORIGIN = "https://sec172host"
 
 def _rendered(mock):
     return " ".join(
-        str(part)
-        for call in mock.call_args_list
-        for part in (call.args, call.kwargs)
+        str(part) for call in mock.call_args_list for part in (call.args, call.kwargs)
     )
 
 
 def _capture(cfg_get):
-    with patch.object(api_config_mod.config, "get", side_effect=cfg_get), patch.object(
-        logger_mod, "debug"
-    ) as dbg:
+    with (
+        patch.object(api_config_mod.config, "get", side_effect=cfg_get),
+        patch.object(logger_mod, "debug") as dbg,
+    ):
         api_config_mod.clear_api_config_cache()
         api_config_mod._build_api_config()
     return _rendered(dbg)
@@ -54,7 +53,9 @@ def test_api_config_cors_origin_log_redacts_userinfo():
     rendered = _capture(cfg_get)
     assert "Raw api_conf" in rendered, rendered
     assert "cors_origins from conf" in rendered, rendered
-    assert CANARY not in rendered, "raw operator CORS credential leaked into log: " + rendered
+    assert CANARY not in rendered, (
+        "raw operator CORS credential leaked into log: " + rendered
+    )
     assert SAFE_ORIGIN in rendered, rendered
     assert "svc:" not in rendered, "userinfo survived redaction: " + rendered
     # Non-vacuous: the generic sink alone does NOT mask this canary.

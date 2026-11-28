@@ -76,9 +76,7 @@ def _roster_spy(monkeypatch):
         return list(MEMBERS)
 
     monkeypatch.setattr(creator_mod, "get_server_members", _get_server_members)
-    monkeypatch.setattr(
-        creator_mod, "get_blocked_user_ids", lambda *a, **k: set()
-    )
+    monkeypatch.setattr(creator_mod, "get_blocked_user_ids", lambda *a, **k: set())
     monkeypatch.setattr(creator_mod, "truncate_content", lambda content, cfg: content)
     return calls
 
@@ -104,7 +102,10 @@ def test_roster_resolved_once_for_channel_plus_everyone(_roster_spy):
     assert result == ["sentinel"]
     assert len(creator.bulk_calls) == 1
     assert sorted(creator.bulk_calls[0]["user_ids"]) == sorted(MEMBERS)
-    assert all(t == MentionType.CHANNEL for t in creator.bulk_calls[0]["mention_types"].values())
+    assert all(
+        t == MentionType.CHANNEL
+        for t in creator.bulk_calls[0]["mention_types"].values()
+    )
 
 
 @pytest.mark.notifications

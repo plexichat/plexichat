@@ -52,11 +52,7 @@ class _SharedDB:
             return due
         if "claim_token" in query and "SELECT id" in query:
             token = params[0]
-            return [
-                {"id": rid}
-                for rid, tok in self.claims.items()
-                if tok == token
-            ]
+            return [{"id": rid} for rid, tok in self.claims.items() if tok == token]
         return []
 
     def execute(self, query, params=(), auto_commit=True):
@@ -134,9 +130,14 @@ class TestDSARExpirySingleWinner:
         node_b = DSARHarvester(db)
 
         # Both nodes see the same due row (check phase).
-        assert len(db.fetch_all(
-            "SELECT * FROM dsar_requests WHERE status = 'ready'", (NOW,)
-        )) == 1
+        assert (
+            len(
+                db.fetch_all(
+                    "SELECT * FROM dsar_requests WHERE status = 'ready'", (NOW,)
+                )
+            )
+            == 1
+        )
 
         token_a, won_a = node_a._claim_expired_rows([REQUEST_ID], NOW)
         token_b, won_b = node_b._claim_expired_rows([REQUEST_ID], NOW)

@@ -154,14 +154,10 @@ def _require_channel_access(cid: int, user_id: int) -> None:
                 # A live channel view is not enough: the parent server may have
                 # been deleted while the channel row and its caches stayed
                 # live. Fail closed when the server is tombstoned.
-                if _server_is_tombstoned(
-                    servers_mod, _channel_server_id(channel)
-                ):
+                if _server_is_tombstoned(servers_mod, _channel_server_id(channel)):
                     raise HTTPException(
                         status_code=404,
-                        detail={
-                            "error": {"code": 404, "message": "Channel not found"}
-                        },
+                        detail={"error": {"code": 404, "message": "Channel not found"}},
                     )
                 return
             # The channel row exists but the live membership/view probe denied.
@@ -187,9 +183,7 @@ def _require_channel_access(cid: int, user_id: int) -> None:
                 ):
                     raise HTTPException(
                         status_code=404,
-                        detail={
-                            "error": {"code": 404, "message": "Channel not found"}
-                        },
+                        detail={"error": {"code": 404, "message": "Channel not found"}},
                     )
                 return
 
@@ -211,6 +205,7 @@ def _require_channel_access(cid: int, user_id: int) -> None:
                 }
             },
         ) from exc
+
 
 def _resolve_db() -> Any:
     try:

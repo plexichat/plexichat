@@ -108,16 +108,12 @@ def test_device_revoke_publishes_bounded_revocation_event(monkeypatch):
     assert all(e["d"]["detail"]["revoke"] is True for e in bus.envelopes)
     sizes = [len(e["d"]["detail"]["session_ids"]) for e in bus.envelopes]
     assert sizes and max(sizes) <= device_mod._MAX_DEVICE_REVOCATION_SESSIONS
-    covered = [
-        sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]
-    ]
+    covered = [sid for e in bus.envelopes for sid in e["d"]["detail"]["session_ids"]]
     assert sorted(covered) == list(range(1, 301))
 
 
 @pytest.mark.asyncio
-async def test_device_revoke_closes_sibling_worker_socket(
-    session_manager, monkeypatch
-):
+async def test_device_revoke_closes_sibling_worker_socket(session_manager, monkeypatch):
     """Node A's revoke closes node B's already-open revoked sockets only."""
     bus = RecordingBus()
     node_a = _node_a(monkeypatch, bus, [101, 202])
@@ -139,9 +135,7 @@ async def test_device_revoke_closes_sibling_worker_socket(
         str(s) for s in envelope["d"]["detail"]["session_ids"]
     ]
 
-    await dispatcher.dispatch_remote_event(
-        envelope["t"], envelope["d"], envelope["u"]
-    )
+    await dispatcher.dispatch_remote_event(envelope["t"], envelope["d"], envelope["u"])
 
     for ws in (revoked_ws, revoked_ws_2):
         ws.close.assert_awaited_once()

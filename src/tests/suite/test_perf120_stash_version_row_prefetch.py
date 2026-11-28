@@ -153,7 +153,14 @@ def test_prefetched_result_matches_fresh_live_gated_read():
     assert len(db.item_reads) == 2, db.item_reads  # one from create, one direct
     assert len(h.authorize_calls) == 2, h.authorize_calls
     assert h.authorize_calls[-1][2] == "view_metadata"
-    for key in ("id", "item_id", "created_by", "content_type", "size_bytes", "checksum"):
+    for key in (
+        "id",
+        "item_id",
+        "created_by",
+        "content_type",
+        "size_bytes",
+        "checksum",
+    ):
         assert created[key] == fresh[key], key
 
 
@@ -180,9 +187,7 @@ def test_mismatched_genuine_id_falls_back_to_live_gate():
     version = _create(h)
     db.item_reads.clear()
     h.authorize_calls.clear()
-    out = h.get_version(
-        OWNER, ITEM_ID, version["id"], item={"id": ITEM_ID + 1}
-    )
+    out = h.get_version(OWNER, ITEM_ID, version["id"], item={"id": ITEM_ID + 1})
     assert len(db.item_reads) == 1
     assert len(h.authorize_calls) == 1
     assert out["id"] == version["id"]
@@ -207,9 +212,11 @@ def test_genuine_matching_prefetch_is_accepted():
     h.authorize_calls.clear()
     # A genuine integer id from an authoritative row is accepted on a
     # keyword-only prefetch; no second SELECT or gate is required.
-    trusted = dict(db.fetch_one(
-        "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (ITEM_ID,)
-    ))
+    trusted = dict(
+        db.fetch_one(
+            "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (ITEM_ID,)
+        )
+    )
     db.item_reads.clear()
     out = h.get_version(OWNER, ITEM_ID, version["id"], item=trusted)
     assert db.item_reads == []

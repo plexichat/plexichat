@@ -102,8 +102,7 @@ class _CountingProfilesDB:
         if stripped.startswith("UPDATE USER_PROFILES SET"):
             assignments = sql.split("SET", 1)[1].split("WHERE", 1)[0]
             columns = [
-                part.strip().split("=", 1)[0].strip()
-                for part in assignments.split(",")
+                part.strip().split("=", 1)[0].strip() for part in assignments.split(",")
             ]
             for column, value in zip(columns, tuple(params)):
                 self.profile[column] = value

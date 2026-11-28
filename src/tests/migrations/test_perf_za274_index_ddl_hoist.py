@@ -33,7 +33,9 @@ class _RecordingDb:
 def test_index_ddl_is_derived_once_and_reused():
     migration = _load_migration()
     name, table, columns = migration.INDEXES[0]
-    expected_create = f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({', '.join(columns)})"
+    expected_create = (
+        f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({', '.join(columns)})"
+    )
     expected_drop = f"DROP INDEX IF EXISTS {name}"
 
     # Same bytes as the pre-hoist f-strings produced.

@@ -150,12 +150,16 @@ def test_admin_password_change_denies_stale_snapshot(monkeypatch):
     ok, message = mixin.change_password(_ADMIN_ID, _CORRECT, "New!Pass2026")
 
     assert db.rotated, "the concurrent rotation must land in the Race window"
-    assert ok is False, f"stale verification overwrote the rotated credential: {message}"
+    assert ok is False, (
+        f"stale verification overwrote the rotated credential: {message}"
+    )
     assert "concurrent" in message.lower()
     assert _stored_hash(conn) == _ROTATED_HASH, "rotated hash must survive"
     # No side effects may follow a failed CAS.
     assert not any("DELETE FROM admin_sessions" in sql for sql, _ in db.statements)
-    assert not any("UPDATE auth_users SET password_hash" in sql for sql, _ in db.statements)
+    assert not any(
+        "UPDATE auth_users SET password_hash" in sql for sql, _ in db.statements
+    )
     # Non-vacuous: the CAS really re-stated the verified hash as a parameter.
     cas = [
         (sql, params)

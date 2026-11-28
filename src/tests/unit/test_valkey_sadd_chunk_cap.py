@@ -86,7 +86,11 @@ def test_any_chunk_failure_retries_the_full_member_list():
 
     assert count == n
     assert [len(call) for call in handle.sadd_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 100
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        100,
     ]
     retried = [m for call in handle.sadd_calls[2:] for m in call]
     assert retried == [f"m:{i}".encode() for i in range(n)]
@@ -113,7 +117,11 @@ async def test_async_sadd_bounds_chunks_and_retries_in_full():
 
     assert count == n
     assert [len(call) for call in handle.sadd_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 1
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        1,
     ]
     retried = [m for call in handle.sadd_calls[2:] for m in call]
     assert retried == [f"m:{i}".encode() for i in range(n)]

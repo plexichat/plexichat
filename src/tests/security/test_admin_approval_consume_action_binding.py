@@ -44,6 +44,7 @@ class _Cursor:
 
 # --- DEV (ours): action binding through the single-argument gate -------------
 
+
 class _ApprovalDB:
     """Model the gate's two SQL statements; optionally mutate the row between them."""
 
@@ -115,7 +116,9 @@ def test_approval_for_action_a_cannot_be_spent_after_row_switches_to_b(monkeypat
     assert row["status"] == "approved", "the wrong-action ticket was consumed"
 
 
-def test_consume_restates_action_binding_and_legitimate_action_still_consumes(monkeypatch):
+def test_consume_restates_action_binding_and_legitimate_action_still_consumes(
+    monkeypatch,
+):
     row = _row()
     db = _ApprovalDB([row])
     approval_id, exc = _call_gate(monkeypatch, db, "migrations.run")
@@ -127,6 +130,7 @@ def test_consume_restates_action_binding_and_legitimate_action_still_consumes(mo
 
 
 # --- FIX (theirs): action-swap TOCTOU through the two-argument gate ----------
+
 
 class _ActionSwapDB:
     """Approval selected as ``users.delete`` but changed to another action.

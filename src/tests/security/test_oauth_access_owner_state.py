@@ -81,7 +81,9 @@ class TestAccessOwnerState:
             sibling = _flow(sibling_db)
             # Non-vacuity: verification succeeds while the owner is live, on
             # both the issuing worker and the sibling worker.
-            assert flow.verify_access_token(token.access_token)["user_id"] == test_user.id
+            assert (
+                flow.verify_access_token(token.access_token)["user_id"] == test_user.id
+            )
             assert (
                 sibling.verify_access_token(token.access_token)["user_id"]
                 == test_user.id
@@ -136,8 +138,11 @@ class TestAccessOwnerState:
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args], cwd=_REPO_ROOT, capture_output=True,
-        encoding="utf-8", errors="replace",
+        ["git", *args],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 
@@ -195,9 +200,18 @@ def test_committed_tree_access_owner_guard_present(commit_sha: str) -> None:
 
 def _function_node(source: str, name: str):
     tree = ast.parse(source)
-    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OAuth2Flow"), None)
+    cls = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "OAuth2Flow"
+        ),
+        None,
+    )
     assert cls is not None, "OAuth2Flow missing from committed blob"
-    fn = next((n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    fn = next(
+        (n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name), None
+    )
     assert fn is not None, f"{name} missing from committed blob"
     return fn
 
@@ -215,7 +229,9 @@ def test_pin_is_falsifiable(commit_sha: str) -> None:
     assert segment and "_require_code_owner_active" in segment
     call = '        _require_code_owner_active(self._db, token_record["user_id"])\n'
     reverted_segment = segment.replace(call, "", 1)
-    assert reverted_segment != segment, "owner-gate call missing from the method segment"
+    assert reverted_segment != segment, (
+        "owner-gate call missing from the method segment"
+    )
     reverted = flows.replace(segment, reverted_segment, 1)
     assert reverted != flows, "method segment could not be replaced in committed source"
     ok, _ = _evaluate_sources(reverted)

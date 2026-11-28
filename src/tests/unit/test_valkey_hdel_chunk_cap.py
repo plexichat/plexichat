@@ -86,7 +86,11 @@ def test_any_chunk_failure_retries_the_full_field_list():
 
     assert count == n
     assert [len(call) for call in handle.hdel_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 100
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        100,
     ]
     retried = [field for call in handle.hdel_calls[2:] for field in call]
     assert retried == [f"f:{i}" for i in range(n)]
@@ -113,7 +117,11 @@ async def test_async_hdel_bounds_chunks_and_retries_in_full():
 
     assert count == n
     assert [len(call) for call in handle.hdel_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 1
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        1,
     ]
     retried = [field for call in handle.hdel_calls[2:] for field in call]
     assert retried == [f"f:{i}" for i in range(n)]

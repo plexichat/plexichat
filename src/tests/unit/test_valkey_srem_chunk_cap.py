@@ -86,7 +86,11 @@ def test_any_chunk_failure_retries_the_full_member_list():
 
     assert count == n
     assert [len(call) for call in handle.srem_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 100
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        100,
     ]
     retried = [m for call in handle.srem_calls[2:] for m in call]
     assert retried == [f"m:{i}".encode() for i in range(n)]
@@ -106,16 +110,18 @@ def test_second_failure_never_returns_a_partial_count():
 @pytest.mark.asyncio
 async def test_async_srem_bounds_chunks_and_retries_in_full():
     n = 1001
-    handle = _AsyncSremFake(
-        [f"m:{i}".encode() for i in range(n)], fail_on_calls={2}
-    )
+    handle = _AsyncSremFake([f"m:{i}".encode() for i in range(n)], fail_on_calls={2})
     client = _async_client(handle)
 
     count = await client.asrem("s", *[f"m:{i}" for i in range(n)])
 
     assert count == n
     assert [len(call) for call in handle.srem_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 1
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        1,
     ]
     retried = [m for call in handle.srem_calls[2:] for m in call]
     assert retried == [f"m:{i}".encode() for i in range(n)]

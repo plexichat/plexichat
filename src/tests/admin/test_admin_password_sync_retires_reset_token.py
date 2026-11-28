@@ -34,10 +34,7 @@ class _CapturingSender:
 
     def tokens(self):
         return [
-            m.group(1)
-            for body in self.bodies
-            for m in [_TOKEN_RE.search(body)]
-            if m
+            m.group(1) for body in self.bodies for m in [_TOKEN_RE.search(body)] if m
         ]
 
 
@@ -54,9 +51,7 @@ def test_admin_password_sync_retires_outstanding_reset_token(
     assert auth_manager.request_password_reset(email) is True
     (token,) = sender.tokens()
     token_id = int(token.split(".")[1])
-    row = db.fetch_one(
-        "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
-    )
+    row = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))
     assert row is not None and int(row["used"]) == 0  # live before the change
 
     # This helper is the shared tail of admin change_password/set_password/
@@ -64,9 +59,7 @@ def test_admin_password_sync_retires_outstanding_reset_token(
     monkeypatch.setattr("src.core.database.invalidate_pattern", lambda _p: None)
     helpers._sync_password_to_auth_users(db, name, "new_admin_hash")
 
-    row = db.fetch_one(
-        "SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,)
-    )
+    row = db.fetch_one("SELECT used FROM auth_email_tokens WHERE id = ?", (token_id,))
     assert row is not None and int(row["used"]) == 1  # retired at the change
     with pytest.raises(TokenInvalidError):
         auth_manager.reset_password(token, "Another!Pass2026")

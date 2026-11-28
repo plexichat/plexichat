@@ -41,17 +41,17 @@ def test_bump_ignores_backwards_shared_epoch():
     worker, _sibling = _instances(counter)
 
     for _ in range(5):
-        worker.bump()                       # shared high-water advances to 5
-    high_water = worker.version()           # 5 shared + 5 local == 10
+        worker.bump()  # shared high-water advances to 5
+    high_water = worker.version()  # 5 shared + 5 local == 10
 
     # Simulate the shared counter being reset to an older epoch while this
     # instance still remembers the higher water mark.
     counter.value = 0
-    bumped = worker.bump()                  # backend now returns 1
+    bumped = worker.bump()  # backend now returns 1
 
-    assert bumped > high_water              # no regression in the version
+    assert bumped > high_water  # no regression in the version
     assert worker.version() >= high_water
-    assert worker._shared == 5              # guard retained the higher mark
+    assert worker._shared == 5  # guard retained the higher mark
 
 
 def test_two_instances_never_regress_on_stale_backend():
@@ -60,14 +60,14 @@ def test_two_instances_never_regress_on_stale_backend():
 
     for _ in range(5):
         writer.bump()
-    reader.version()                        # reader mirrors shared high-water 5
-    before = reader.version()               # 5
+    reader.version()  # reader mirrors shared high-water 5
+    before = reader.version()  # 5
 
     # A config write on the reader, but the shared counter was reset in the
     # meantime so bump() sees an epoch older than the one reader already holds.
     counter.value = 0
-    bumped = reader.bump()                  # backend returns 1
+    bumped = reader.bump()  # backend returns 1
 
-    assert bumped > before                  # without the guard this is 1+1 == 2
+    assert bumped > before  # without the guard this is 1+1 == 2
     assert reader.version() >= before
     assert reader._shared == 5

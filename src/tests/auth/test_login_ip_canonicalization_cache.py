@@ -41,9 +41,7 @@ def test_repeated_derivation_reuses_the_hoisted_value():
 
 def test_cache_keeps_distinct_hosts_distinct():
     _canonical_source_ip.cache_clear()
-    assert _canonical_source_ip("198.51.100.7") != _canonical_source_ip(
-        "198.51.100.8"
-    )
+    assert _canonical_source_ip("198.51.100.7") != _canonical_source_ip("198.51.100.8")
     assert _canonical_source_ip.cache_info().currsize == 2
 
 
@@ -70,9 +68,7 @@ def test_rotated_malformed_sources_share_one_failure_bucket():
         "garbage\x01",
         "x" * 5000,
     )
-    assert {_canonical_source_ip(ip) for ip in junk_sources} == {
-        UNKNOWN_IP_PRINCIPAL
-    }
+    assert {_canonical_source_ip(ip) for ip in junk_sources} == {UNKNOWN_IP_PRINCIPAL}
     assert {_failure_ip_index(ip) for ip in junk_sources} == {
         f"ip_address:{UNKNOWN_IP_PRINCIPAL}"
     }
@@ -80,8 +76,6 @@ def test_rotated_malformed_sources_share_one_failure_bucket():
 
 def test_distinct_valid_sources_keep_separate_failure_buckets():
     valid_sources = ("198.51.100.7", "198.51.100.8", "2001:db8::1")
-    assert len({_canonical_source_ip(ip) for ip in valid_sources}) == len(
-        valid_sources
-    )
+    assert len({_canonical_source_ip(ip) for ip in valid_sources}) == len(valid_sources)
     assert len({_failure_ip_index(ip) for ip in valid_sources}) == len(valid_sources)
     assert _failure_ip_index("198.51.100.7") != f"ip_address:{UNKNOWN_IP_PRINCIPAL}"

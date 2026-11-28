@@ -637,9 +637,7 @@ class LastChatService:
         if getattr(servers, "_setup_complete", True) is False:
             return True
         if channel_map is None:
-            gate = self._resolve_conversation_channel(
-                user_id, conversation_id, servers
-            )
+            gate = self._resolve_conversation_channel(user_id, conversation_id, servers)
         else:
             info = channel_map.get(int(conversation_id))
             if not isinstance(info, dict):

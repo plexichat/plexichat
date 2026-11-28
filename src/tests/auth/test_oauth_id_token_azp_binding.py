@@ -64,9 +64,7 @@ def _validate(claims):
 def _validate_with_empty_config(claims):
     """Direct path: oauth_config={} -> audience falls back to client_id and the
     built-in google issuer allow-list applies; no live config is read."""
-    _validate_id_token_claims(
-        _header(), claims, PROVIDER, CLIENT_ID, {}
-    )
+    _validate_id_token_claims(_header(), claims, PROVIDER, CLIENT_ID, {})
 
 
 @pytest.mark.auth

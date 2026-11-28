@@ -38,9 +38,7 @@ def _bundle():
                 x509.BasicConstraints(ca=ca, path_length=None), critical=True
             )
             .add_extension(
-                x509.KeyUsage(
-                    True, False, True, False, False, ca, ca, False, False
-                ),
+                x509.KeyUsage(True, False, True, False, False, ca, ca, False, False),
                 critical=True,
             )
             .sign(signing_key, hashes.SHA256())

@@ -50,14 +50,17 @@ def test_deep_and_wide_structures_refused():
         node["x"] = {}
         node = node["x"]
     assert decode_cached_profile(nested) is None
-    assert decode_cached_profile(
-        _profile(badges=["x"] * (MAX_CACHED_PROFILE_NODES + 1))
-    ) is None
+    assert (
+        decode_cached_profile(_profile(badges=["x"] * (MAX_CACHED_PROFILE_NODES + 1)))
+        is None
+    )
 
 
 def test_oversized_string_and_key_refused():
     assert (
-        decode_cached_profile(_profile(username="x" * (MAX_CACHED_PROFILE_STRING_CHARS + 1)))
+        decode_cached_profile(
+            _profile(username="x" * (MAX_CACHED_PROFILE_STRING_CHARS + 1))
+        )
         is None
     )
     assert decode_cached_profile({"created_at": 1, "k" * 257: 1}) is None

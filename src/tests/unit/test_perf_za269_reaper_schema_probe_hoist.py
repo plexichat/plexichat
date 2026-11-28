@@ -103,9 +103,7 @@ def _make_reaper(db, monkeypatch):
 def _method(name):
     tree = ast.parse(inspect.getsource(AccountReaper))
     return next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == name
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name
     )
 
 

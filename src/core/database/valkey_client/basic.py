@@ -312,7 +312,9 @@ class BasicMixin(ValkeyClientBase):
         aclient = self._ensure_aconnected()
         try:
             count = await aclient.delete(full_keys)
-            logger.debug(f"GLIDE DELETE (async): {len(full_keys)} keys, {count} deleted")
+            logger.debug(
+                f"GLIDE DELETE (async): {len(full_keys)} keys, {count} deleted"
+            )
             return int(count)
         except Exception as e:
             logger.error(f"GLIDE DELETE (async) failed: {e}")

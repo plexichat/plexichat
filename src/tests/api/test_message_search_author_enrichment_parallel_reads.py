@@ -95,7 +95,10 @@ async def _run(monkeypatch, *, fail_authors=False, parties=4):
 
     def _serialize(message, **kwargs):
         serialized.append(
-            dict(kwargs, attachment_file_ids=getattr(message, "attachment_file_ids", None))
+            dict(
+                kwargs,
+                attachment_file_ids=getattr(message, "attachment_file_ids", None),
+            )
         )
         return {"id": message.id}
 

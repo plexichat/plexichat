@@ -78,6 +78,6 @@ def test_join_request_failure_log_redacts_remote_url(monkeypatch, raw_url, redac
     rec = _run(monkeypatch, raw_url)
     joined = "\n".join(rec.warnings)
     assert SECRET not in joined, "remote URL secret leaked into the failure log"
-    assert any(
-        "delivery to" in m and redacted in m for m in rec.warnings
-    ), "expected a redacted remote URL in the failure log"
+    assert any("delivery to" in m and redacted in m for m in rec.warnings), (
+        "expected a redacted remote URL in the failure log"
+    )

@@ -35,6 +35,7 @@ def _clear_cached_cors_allowlist():
     """The CORS allowlist is version-cached; each test's patched getter must be seen."""
     policy_cache.clear_static_policy_cache()
 
+
 _ALLOWED_ORIGIN = "https://app.plexichat.com"
 
 

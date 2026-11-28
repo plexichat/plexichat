@@ -105,9 +105,7 @@ def test_delete_server_enumerates_members_and_sweeps_caches(monkeypatch):
     monkeypatch.setattr(server_ops, "invalidate_pattern", record_pattern)
     monkeypatch.setattr(server_ops, "valkey_available", lambda: False)
     monkeypatch.setattr(mcc, "invalidate_member_count_cache", lambda: None)
-    monkeypatch.setattr(
-        server_ops, "invalidate_member_count_cache", lambda: None
-    )
+    monkeypatch.setattr(server_ops, "invalidate_member_count_cache", lambda: None)
 
     funnel_calls = []
     monkeypatch.setattr(

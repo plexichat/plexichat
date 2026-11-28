@@ -103,6 +103,7 @@ def _served_content_type(payload: bytes) -> str:
             return mime
     return "application/octet-stream"
 
+
 # Per-user budget for expensive avatar/icon image transforms. Each accepted
 # upload re-decodes and resizes the image inside the manager and rewrites the
 # stored row plus its Valkey caches; the global request limiter's per-user

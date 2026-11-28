@@ -69,7 +69,9 @@ def _stop(patchers):
 def test_helper_matches_dashboard_sibling_semantics():
     assert telemetry_routes._safe_label(_POISON_ENDPOINT) == _CLEAN_ENDPOINT
     assert telemetry_routes._safe_label(_POISON_METHOD) == _CLEAN_METHOD
-    assert telemetry_routes._safe_label(_POISON_ENDPOINT) == dashboard_routes._safe_label(_POISON_ENDPOINT)
+    assert telemetry_routes._safe_label(
+        _POISON_ENDPOINT
+    ) == dashboard_routes._safe_label(_POISON_ENDPOINT)
     assert telemetry_routes._safe_label(None) is None
 
 

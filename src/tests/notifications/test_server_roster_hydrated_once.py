@@ -96,12 +96,8 @@ def test_server_roster_hydrated_once_per_message(monkeypatch):
         calls.append(server_id)
         return list(MEMBERS)
 
-    monkeypatch.setattr(
-        creator_mod, "get_server_members", counting_get_server_members
-    )
-    monkeypatch.setattr(
-        creator_mod, "get_blocked_user_ids", lambda *a, **k: set()
-    )
+    monkeypatch.setattr(creator_mod, "get_server_members", counting_get_server_members)
+    monkeypatch.setattr(creator_mod, "get_blocked_user_ids", lambda *a, **k: set())
     monkeypatch.setattr(
         creator_mod, "truncate_content", lambda content, config: content
     )

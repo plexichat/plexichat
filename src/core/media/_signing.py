@@ -127,9 +127,7 @@ class _SigningMixin:
                 # years. Only clamp downwards so a negative value still
                 # produces an already-expired URL.
                 requested_expiry = expires_in or 3600
-                presign_expiry = min(
-                    requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS
-                )
+                presign_expiry = min(requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
                 url = storage.generate_presigned_url(
                     file.storage_path, presign_expiry, params=params
                 )

@@ -49,9 +49,7 @@ def _declared_actions() -> set[str]:
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
-        targets = [
-            t.id for t in node.targets if isinstance(t, ast.Name)
-        ]
+        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
         if "PRIVILEGE_MUTATING_ACTIONS" not in targets:
             continue
         value = node.value
@@ -106,9 +104,7 @@ def test_bulk_destructive_audit_forces_db_and_invalidates_caches(action):
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

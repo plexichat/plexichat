@@ -27,8 +27,7 @@ def test_backfill_helper_is_one_module_scope_callable():
     defs = [
         n.name
         for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef)
-        and n.name == "backfill_automod_default_rules"
+        if isinstance(n, ast.FunctionDef) and n.name == "backfill_automod_default_rules"
     ]
     assert defs == ["backfill_automod_default_rules"]
     assert callable(initializer.backfill_automod_default_rules)

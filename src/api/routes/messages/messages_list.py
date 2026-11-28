@@ -93,7 +93,9 @@ def _messages_reverse_key(channel_id: SnowflakeID) -> str:
     return f"channel_messages:reverse:{int(channel_id)}"
 
 
-def _resolve_messages_channel(servers_mod: Any, channel_id: SnowflakeID, user_id: SnowflakeID) -> Any:
+def _resolve_messages_channel(
+    servers_mod: Any, channel_id: SnowflakeID, user_id: SnowflakeID
+) -> Any:
     """Resolve ``get_channel`` at most once per request for message lists.
 
     The live view gate is a FastAPI dependency, so it runs before the cached
@@ -126,7 +128,9 @@ def _messages_channel_exists(servers_mod: Any, channel_id: SnowflakeID) -> Any:
     )
 
 
-def _resolve_messages_channel_by_conversation(servers_mod: Any, channel_id: SnowflakeID) -> Any:
+def _resolve_messages_channel_by_conversation(
+    servers_mod: Any, channel_id: SnowflakeID
+) -> Any:
     """Resolve ``get_channel_by_conversation`` once per request (alias probe)."""
     reverse = getattr(servers_mod, "get_channel_by_conversation", None)
     if not callable(reverse):
@@ -200,7 +204,10 @@ def _require_channel_messages_view(
             if channel_id is None or not callable(get_channel):
                 raise _channel_messages_not_found()
             try:
-                if _resolve_messages_channel(servers_mod, int(channel_id), user_id) is None:
+                if (
+                    _resolve_messages_channel(servers_mod, int(channel_id), user_id)
+                    is None
+                ):
                     raise _channel_messages_not_found()
             except HTTPException:
                 raise
@@ -405,6 +412,7 @@ async def get_channel_messages(
             }
         )
         author_cache = {}  # {str(user_id): {"username": str, "avatar_url": str, "badges": list}}
+
         # These three enrichment reads are independent: each is keyed only by
         # the message rows the already-authorized channel lookup returned (plus
         # the verified viewer id for the poll map), and each fills a disjoint
@@ -417,9 +425,7 @@ async def get_channel_messages(
             if not auth or not author_ids:
                 return cache
             try:
-                users = await run_in_threadpool(
-                    auth.get_user_profiles_bulk, author_ids
-                )
+                users = await run_in_threadpool(auth.get_user_profiles_bulk, author_ids)
                 # Ensure all keys are strings for consistent lookup
                 cache = {
                     str(uid): {

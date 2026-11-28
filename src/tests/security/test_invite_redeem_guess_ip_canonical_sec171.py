@@ -75,9 +75,7 @@ def test_equivalent_spellings_share_one_guess_bucket():
 
 def test_missing_and_unparseable_sources_share_one_sentinel_bucket():
     keys = {_key(ip) for ip in _UNTRUSTABLE}
-    assert keys == {
-        f"invites:redeem-guess:ip:{UNKNOWN_IP_PRINCIPAL}:user:111"
-    }
+    assert keys == {f"invites:redeem-guess:ip:{UNKNOWN_IP_PRINCIPAL}:user:111"}
     sentinel_key = next(iter(keys))
     for ip in _UNTRUSTABLE:
         if isinstance(ip, str) and ip.strip():

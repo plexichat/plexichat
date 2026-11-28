@@ -59,7 +59,9 @@ def test_purge_audit_uses_server_authenticated_actor(db, audit_calls, monkeypatc
     assert audit_calls[0]["actor_id"] != CALLER_ID
 
 
-def test_purge_audit_uses_server_actor_without_explicit_id(db, audit_calls, monkeypatch):
+def test_purge_audit_uses_server_actor_without_explicit_id(
+    db, audit_calls, monkeypatch
+):
     _expired_artifact(db, 9_370_062)
     monkeypatch.setattr(mod, "_server_authoritative_actor", lambda _f: SERVER_ACTOR)
 

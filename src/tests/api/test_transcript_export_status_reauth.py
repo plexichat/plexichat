@@ -65,7 +65,9 @@ class _NoCloseDB:
 @pytest.fixture
 def status_env(db, messaging_manager, server_manager, two_users, monkeypatch):
     owner, member = two_users
-    server = server_manager.create_server(owner.id, f"xport-status-{id(server_manager)}")
+    server = server_manager.create_server(
+        owner.id, f"xport-status-{id(server_manager)}"
+    )
     channel = server_manager.create_channel(owner.id, server.id, "secret", "text")
     # Joining after the channel exists seeds the member as a participant of
     # the channel conversation, independent of channels.view.

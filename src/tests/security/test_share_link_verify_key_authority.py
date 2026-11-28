@@ -79,9 +79,7 @@ async def test_rotating_share_link_token_cannot_reset_guess_budget(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "handler_name", ["resolve_share_link", "share_link_download"]
-)
+@pytest.mark.parametrize("handler_name", ["resolve_share_link", "share_link_download"])
 async def test_both_verify_routes_accumulate_across_rotated_tokens(
     monkeypatch, handler_name
 ):

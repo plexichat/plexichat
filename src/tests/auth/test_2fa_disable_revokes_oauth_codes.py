@@ -69,23 +69,17 @@ class TestTwoFactorDisableRevokesOAuthCodes:
         stale = flow.create_authorization_code(
             app.id, test_user.id, REDIRECT, ["identify"]
         )
-        row = db.fetch_one(
-            "SELECT used FROM app_oauth_codes WHERE id = ?", (stale.id,)
-        )
+        row = db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (stale.id,))
         assert row and int(row["used"]) == 0
 
         with patch.object(encryption, "verify_password", return_value=True):
             assert (
-                auth_manager.disable_2fa(
-                    test_user.id, "TestPass123!", totp.now()
-                )
+                auth_manager.disable_2fa(test_user.id, "TestPass123!", totp.now())
                 is True
             )
 
         # The credential transition consumed every outstanding code.
-        row = db.fetch_one(
-            "SELECT used FROM app_oauth_codes WHERE id = ?", (stale.id,)
-        )
+        row = db.fetch_one("SELECT used FROM app_oauth_codes WHERE id = ?", (stale.id,))
         assert row and int(row["used"]) == 1, "2FA disable left a live code"
 
         with pytest.raises(InvalidGrantError):

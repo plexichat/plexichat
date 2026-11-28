@@ -84,9 +84,7 @@ def get_channel_view_user_ids(
     to ask ``has_permission`` once per member of a channel audience can
     resolve the identical per-user verdicts with one bounded query.
     """
-    return _get_manager().get_channel_view_user_ids(
-        user_ids, server_id, channel_id
-    )
+    return _get_manager().get_channel_view_user_ids(user_ids, server_id, channel_id)
 
 
 def require_permission(

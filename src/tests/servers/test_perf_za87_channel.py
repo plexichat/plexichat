@@ -68,9 +68,7 @@ def test_changed_channel_setting_still_writes_and_invalidates(
 
     captured = capture_executed_sql(
         servers._db,
-        lambda: servers.update_channel(
-            owner.id, general.id, name="renamed-channel"
-        ),
+        lambda: servers.update_channel(owner.id, general.id, name="renamed-channel"),
     )
 
     assert len(update_statements(captured)) == 1, "a real change must still persist"

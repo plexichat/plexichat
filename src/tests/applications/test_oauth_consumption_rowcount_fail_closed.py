@@ -84,9 +84,7 @@ def _scenario(app_manager, test_user, kind):
 
         return app, EXCHANGE_MARKER, call
 
-    code = real.create_authorization_code(
-        app.id, test_user.id, REDIRECT, ["identify"]
-    )
+    code = real.create_authorization_code(app.id, test_user.id, REDIRECT, ["identify"])
     issued = real.exchange_code(app.id, secret, code.code, REDIRECT)
 
     def call(flow):

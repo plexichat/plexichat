@@ -125,14 +125,17 @@ class _Harness(TwoFactorMixin):
 
 def _regenerate(db):
     harness = _Harness(db)
-    with patch.object(
-        twofactor_module.totp_module,
-        "generate_backup_codes",
-        return_value=["AAAA", "BBBB"],
-    ), patch.object(
-        twofactor_module.totp_module,
-        "hash_backup_codes",
-        return_value=["hashed-A", "hashed-B"],
+    with (
+        patch.object(
+            twofactor_module.totp_module,
+            "generate_backup_codes",
+            return_value=["AAAA", "BBBB"],
+        ),
+        patch.object(
+            twofactor_module.totp_module,
+            "hash_backup_codes",
+            return_value=["hashed-A", "hashed-B"],
+        ),
     ):
         return harness.regenerate_backup_codes(_USER_ID, "OldPass123!")
 

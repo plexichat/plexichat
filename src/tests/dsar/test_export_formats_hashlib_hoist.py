@@ -56,8 +56,6 @@ def test_checksum_return_expression_is_byte_identical():
     ret = next(node for node in ast.walk(fn) if isinstance(node, ast.Return))
     expr = ast.fix_missing_locations(ast.Expression(body=ret.value))
     payload = b"dsar export payload \x00\xff"
-    got = eval(
-        compile(expr, str(SRC), "eval"), {"hashlib": hashlib}, {"data": payload}
-    )
+    got = eval(compile(expr, str(SRC), "eval"), {"hashlib": hashlib}, {"data": payload})
     assert got == hashlib.sha256(payload).hexdigest()
     assert len(got) == 64

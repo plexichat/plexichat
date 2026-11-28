@@ -56,9 +56,7 @@ def _wire(monkeypatch, *, recipients=VIEWERS, fail_user=False):
         return list(recipients), SERVER
 
     monkeypatch.setattr(hp, "_get_channel_recipients", _audience)
-    monkeypatch.setattr(
-        api, "get_auth", lambda: _Auth(barrier, calls, fail=fail_user)
-    )
+    monkeypatch.setattr(api, "get_auth", lambda: _Auth(barrier, calls, fail=fail_user))
     monkeypatch.setattr(api, "get_servers", lambda: None)
     monkeypatch.setattr(api, "get_messaging", lambda: None)
 
@@ -67,7 +65,12 @@ def _wire(monkeypatch, *, recipients=VIEWERS, fail_user=False):
     class Dispatcher:
         async def dispatch_event(self, event, user_ids):
             dispatched.append(
-                (event.event_type.value, dict(event.data), event.server_id, list(user_ids))
+                (
+                    event.event_type.value,
+                    dict(event.data),
+                    event.server_id,
+                    list(user_ids),
+                )
             )
             return len(user_ids)
 
@@ -116,9 +119,7 @@ def test_typing_reads_run_once_in_parallel_with_unchanged_fields(monkeypatch):
 def test_username_failure_fails_closed_with_both_reads_once(monkeypatch):
     handler, conn, calls, dispatched, typing_calls = _wire(monkeypatch, fail_user=True)
 
-    asyncio.run(
-        handler.handle_typing_start(conn, {"channel_id": str(CHANNEL)})
-    )
+    asyncio.run(handler.handle_typing_start(conn, {"channel_id": str(CHANNEL)}))
 
     assert calls == {"audience": 1, "user": 1}
     assert typing_calls == [(USER, CHANNEL)]

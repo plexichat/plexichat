@@ -67,9 +67,7 @@ class JSONMixin(ValkeyClientBase):
 
         decoded = decode_cached_value(bounded) if bounded is not None else None
         if bounded is None or decoded is None:
-            logger.warning(
-                f"Rejected oversized/malformed shared JSON value for {key}"
-            )
+            logger.warning(f"Rejected oversized/malformed shared JSON value for {key}")
             logger.error(f"Bounded JSON deserialization refused for {key}")
             raise ValkeyOperationError(f"JSON deserialization failed: {key}")
         return bounded

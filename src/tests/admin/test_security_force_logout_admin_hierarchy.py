@@ -417,7 +417,10 @@ def test_allowlisted_audit_sink_cannot_mask_missing_hierarchy_gate(dropped_gate)
     allowlisted audit sink present, the sweep must still refuse the handler.
     """
     gates = [
-        ("_load_admin_hierarchy", "    hierarchy = _load_admin_hierarchy(db, uid, uid)"),
+        (
+            "_load_admin_hierarchy",
+            "    hierarchy = _load_admin_hierarchy(db, uid, uid)",
+        ),
         (
             "_can_manage_admin_at",
             "    if not _can_manage_admin_at(uid, uid, 0, 0): "

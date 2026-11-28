@@ -6,6 +6,7 @@ import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
 from src.api.routes.users.helpers import require_user_token
+
 # Read-time scrub: ``changes``/``reason`` are moderator free text stored
 # verbatim in srv_audit_log (write-time scrubbing only protects new rows).
 # A pasted credential in an older row must not reach a user with the

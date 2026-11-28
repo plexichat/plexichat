@@ -46,11 +46,10 @@ def test_validate_accepts_namespaced_patterns(good):
 # legitimate pattern.
 @pytest.mark.parametrize("bad", ["", "*", "**", ":*"])
 def test_invalidate_pattern_rejects_broad_before_side_effects(bad):
-    with patch(
-        "src.core.database.cache.operations.clear_local_and_bump"
-    ) as clear, patch(
-        "src.core.database.cache.operations.get_client"
-    ) as get_client:
+    with (
+        patch("src.core.database.cache.operations.clear_local_and_bump") as clear,
+        patch("src.core.database.cache.operations.get_client") as get_client,
+    ):
         with pytest.raises(UnsafeCachePatternError):
             invalidate_pattern(bad)
         clear.assert_not_called()
@@ -68,10 +67,11 @@ def test_invalidate_pattern_rejects_broad_before_side_effects(bad):
     ],
 )
 def test_invalidate_pattern_runs_for_namespaced_patterns(good):
-    with patch(
-        "src.core.database.cache.operations.clear_local_and_bump", return_value=0
-    ) as clear, patch(
-        "src.core.database.cache.operations.get_client", return_value=None
+    with (
+        patch(
+            "src.core.database.cache.operations.clear_local_and_bump", return_value=0
+        ) as clear,
+        patch("src.core.database.cache.operations.get_client", return_value=None),
     ):
         assert invalidate_pattern(good) == 0
         clear.assert_called_once_with(good)
@@ -79,10 +79,11 @@ def test_invalidate_pattern_runs_for_namespaced_patterns(good):
 
 def test_explicit_full_keyspace_optin_preserves_flush_semantics():
     # The break-glass KEK-rotation call site still flushes the whole keyspace.
-    with patch(
-        "src.core.database.cache.operations.clear_local_and_bump", return_value=0
-    ) as clear, patch(
-        "src.core.database.cache.operations.get_client", return_value=None
+    with (
+        patch(
+            "src.core.database.cache.operations.clear_local_and_bump", return_value=0
+        ) as clear,
+        patch("src.core.database.cache.operations.get_client", return_value=None),
     ):
         assert invalidate_pattern("*", _allow_full_keyspace=True) == 0
         clear.assert_called_once_with("*")

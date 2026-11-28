@@ -52,6 +52,7 @@ WHERE (SELECT COUNT(*) FROM app_commands
        WHERE application_id = ? AND server_id = ?) < ?
 """
 
+
 class CommandRegistry:
     """Handles command registration and management."""
 

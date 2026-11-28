@@ -49,7 +49,6 @@ def _decorator_client_ip(request: Request) -> str:
     return ip or "unknown"
 
 
-
 def rate_limit(
     requests: int,
     window_seconds: float,

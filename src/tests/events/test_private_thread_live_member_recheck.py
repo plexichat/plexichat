@@ -103,9 +103,7 @@ def test_private_thread_delete_rechecks_members_at_delivery(
 ):
     from src.core.events.gateway_emit import emit_thread_delete
 
-    emit_thread_delete(
-        PRIVATE_THREAD_ID, guild_id=GUILD_ID, parent_id=CHANNEL_ID
-    )
+    emit_thread_delete(PRIVATE_THREAD_ID, guild_id=GUILD_ID, parent_id=CHANNEL_ID)
 
     assert len(dispatch_spy) == 1
     _event, kwargs = dispatch_spy[0]

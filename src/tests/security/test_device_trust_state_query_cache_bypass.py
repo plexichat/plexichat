@@ -20,9 +20,7 @@ from src.core.database.core.execution import _query_reads_device_trust_state
 
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
-_DEVICE_SQL = (
-    "SELECT trusted FROM auth_devices WHERE user_id = ? AND fingerprint = ?"
-)
+_DEVICE_SQL = "SELECT trusted FROM auth_devices WHERE user_id = ? AND fingerprint = ?"
 _USER_ID = 986_014
 _DEVICE_ID = 986_014
 _FINGERPRINT = "device-trust-cache-fp-986014"
@@ -66,9 +64,7 @@ def _force_stale(db, params, row):
 def test_device_trust_state_reads_are_classified():
     assert _query_reads_device_trust_state(_DEVICE_SQL) is True
     assert (
-        _query_reads_device_trust_state(
-            "SELECT * FROM auth_devices WHERE user_id = ?"
-        )
+        _query_reads_device_trust_state("SELECT * FROM auth_devices WHERE user_id = ?")
         is True
     )
     # Scoping controls: near-miss tables and other credential state stay cacheable.
@@ -104,10 +100,14 @@ def test_warm_trusted_row_cannot_mask_sibling_untrust(db):
         "UPDATE auth_devices SET trusted = 0 WHERE user_id = ? AND fingerprint = ?",
         (_USER_ID, _FINGERPRINT),
     )
-    committed = sqlite3.connect(db.config["path"]).execute(
-        "SELECT trusted FROM auth_devices WHERE user_id = ? AND fingerprint = ?",
-        (_USER_ID, _FINGERPRINT),
-    ).fetchone()[0]
+    committed = (
+        sqlite3.connect(db.config["path"])
+        .execute(
+            "SELECT trusted FROM auth_devices WHERE user_id = ? AND fingerprint = ?",
+            (_USER_ID, _FINGERPRINT),
+        )
+        .fetchone()[0]
+    )
     assert committed == 0, "the sibling untrust must really be committed"
 
     fresh = db.fetch_one(_DEVICE_SQL, (_USER_ID, _FINGERPRINT))

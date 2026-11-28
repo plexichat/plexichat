@@ -32,8 +32,7 @@ class _PushManager:
 
     def get_user_tokens_bulk(self, user_ids):
         return {
-            uid: [{"token": "u%d-d0" % uid, "platform": "android"}]
-            for uid in user_ids
+            uid: [{"token": "u%d-d0" % uid, "platform": "android"}] for uid in user_ids
         }
 
     def send_push(self, **kwargs):
@@ -107,9 +106,7 @@ def _deliver(notifications, servers):
 
 def test_push_delivery_drops_recipient_who_lost_channel_view():
     """A revoked viewer must not get a push carrying the private body."""
-    delivered, sent = _deliver(
-        [_notif(ALLOWED), _notif(DENIED)], _Servers({ALLOWED})
-    )
+    delivered, sent = _deliver([_notif(ALLOWED), _notif(DENIED)], _Servers({ALLOWED}))
     users = [s["user_id"] for s in sent]
     assert DENIED not in users, (
         "a mention push carrying the private channel body was delivered to a "
@@ -136,8 +133,6 @@ def test_push_delivery_keeps_authorized_recipient():
 
 def test_push_delivery_keeps_dm_notifications_without_channel_scope():
     """DM notifications have no channel to re-check; delivery is unchanged."""
-    delivered, sent = _deliver(
-        [_notif(ALLOWED, server=None, channel=None)], None
-    )
+    delivered, sent = _deliver([_notif(ALLOWED, server=None, channel=None)], None)
     assert delivered == 1
     assert [s["user_id"] for s in sent] == [ALLOWED]

@@ -75,7 +75,9 @@ async def test_live_ratchet_frame_withheld_after_participant_removed():
             CONVERSATION, {"reason": "rotation", "new_interval_id": 99}
         )
 
-    assert sent == 1, "removed participant still received the frame: %r" % (_sent(kicked),)
+    assert sent == 1, "removed participant still received the frame: %r" % (
+        _sent(kicked),
+    )
     assert not any("RATCHET_UPDATE" in f for f in _sent(kicked)), _sent(kicked)
     assert any("RATCHET_UPDATE" in f for f in _sent(stayer)), _sent(stayer)
     messaging.is_participant.assert_any_call(CONVERSATION, KICKED)

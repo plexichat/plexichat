@@ -315,7 +315,9 @@ class TemplateManager:
         # authorizes access, so an omitted/unknown user (``None``) must not be
         # treated as a wildcard grant. Previously the truthiness check let
         # every caller that omitted ``user_id`` read any private template.
-        if not row["is_public"] and not _is_template_creator(row["creator_id"], user_id):
+        if not row["is_public"] and not _is_template_creator(
+            row["creator_id"], user_id
+        ):
             logger.debug(
                 f"Template access denied: creator {row['creator_id']} != user {user_id}"
             )
@@ -334,7 +336,9 @@ class TemplateManager:
         if not row:
             return None
 
-        if not row["is_public"] and not _is_template_creator(row["creator_id"], user_id):
+        if not row["is_public"] and not _is_template_creator(
+            row["creator_id"], user_id
+        ):
             return None
 
         return self._row_to_template(row)

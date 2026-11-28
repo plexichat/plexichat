@@ -64,7 +64,7 @@ def _isolate(monkeypatch):
 @pytest.mark.parametrize(
     "owner_id, actor_id",
     [
-        (7.0, 7),   # REAL-affinity row: float 7.0 == int 7
+        (7.0, 7),  # REAL-affinity row: float 7.0 == int 7
         (True, 1),  # bool is an int subclass: True == 1
     ],
 )

@@ -130,9 +130,7 @@ def get_user_requests(
     Returns:
         List of DSAR requests
     """
-    return _get_manager().get_user_requests(
-        user_id, limit=limit, offset=offset
-    )
+    return _get_manager().get_user_requests(user_id, limit=limit, offset=offset)
 
 
 def get_request_status(request_id: int, user_id: int) -> Optional[Dict[str, Any]]:

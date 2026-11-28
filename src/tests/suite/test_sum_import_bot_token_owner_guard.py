@@ -44,9 +44,7 @@ def _csv_request(content=_CSV_CONTENT, base_revision=0):
     """A Starlette request carrying a complete, bounded CSV import body."""
     import json
 
-    payload = json.dumps(
-        {"content": content, "base_revision": base_revision}
-    ).encode()
+    payload = json.dumps({"content": content, "base_revision": base_revision}).encode()
     seen = []
 
     async def receive():

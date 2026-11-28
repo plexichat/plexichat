@@ -48,9 +48,7 @@ async def _dispatch_disconnect(monkeypatch):
         "leave_channel",
         lambda uid: SimpleNamespace(channel_id=CID, self_mute=False, self_deaf=False),
     )
-    monkeypatch.setattr(
-        voice_module.signaling, "disconnect_voice_async", AsyncMock()
-    )
+    monkeypatch.setattr(voice_module.signaling, "disconnect_voice_async", AsyncMock())
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)
     recorder = _Recorder()
     monkeypatch.setattr(ws_module, "get_dispatcher", lambda: recorder)

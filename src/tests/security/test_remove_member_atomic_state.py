@@ -46,9 +46,7 @@ def test_failed_member_delete_keeps_role_grants(
     member_id = member_row["id"]
     # add_member assigns the server's default role: there must be a grant to lose.
     assert (
-        db.fetch_one(
-            "SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,)
-        )
+        db.fetch_one("SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,))
         is not None
     )
 
@@ -74,9 +72,7 @@ def test_failed_member_delete_keeps_role_grants(
         is not None
     )
     assert (
-        db.fetch_one(
-            "SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,)
-        )
+        db.fetch_one("SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,))
         is not None
     )
 
@@ -106,8 +102,6 @@ def test_leave_commits_member_and_role_grant_removal(server_manager, auth_manage
         is None
     )
     assert (
-        db.fetch_one(
-            "SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,)
-        )
+        db.fetch_one("SELECT 1 FROM srv_member_roles WHERE member_id = ?", (member_id,))
         is None
     )

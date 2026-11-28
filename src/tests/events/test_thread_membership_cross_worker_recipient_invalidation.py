@@ -72,9 +72,9 @@ def test_thread_write_bump_reaches_sibling_worker(two_workers):
 
     ThreadMembershipMixin._invalidate_thread_audience_caches(SERVER)
 
-    assert clears == [1]                            # local L1 still evicted
-    assert bus.bump_calls == 1                      # cross-worker bump published
-    assert reader.version(SERVER, 0)[0] > before    # sibling sees the new version
+    assert clears == [1]  # local L1 still evicted
+    assert bus.bump_calls == 1  # cross-worker bump published
+    assert reader.version(SERVER, 0)[0] > before  # sibling sees the new version
 
 
 def test_thread_write_still_clears_locally_on_broadcast_failure(two_workers):
@@ -83,5 +83,5 @@ def test_thread_write_still_clears_locally_on_broadcast_failure(two_workers):
 
     ThreadMembershipMixin._invalidate_thread_audience_caches(SERVER)
 
-    assert clears == [1]                            # fail closed locally
+    assert clears == [1]  # fail closed locally
     assert bus.bump_calls == 1

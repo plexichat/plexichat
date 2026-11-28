@@ -112,7 +112,9 @@ def test_roster_cold_miss_coalesces(offline):
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 
-    threads = [threading.Thread(target=worker, name=f"roster-sf-{i}") for i in range(_N)]
+    threads = [
+        threading.Thread(target=worker, name=f"roster-sf-{i}") for i in range(_N)
+    ]
     for t in threads:
         t.start()
 

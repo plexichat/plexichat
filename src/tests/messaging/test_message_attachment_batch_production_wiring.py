@@ -75,9 +75,7 @@ def test_batch_helper_resolves_bulk_lookup_through_manager_proxy():
     batch_attachment_file_ids(messages, media_mod=media_mod)
 
     assert len(manager.calls) == 1
-    assert set(manager.calls[0]) == {
-        f"stored-{i}.png" for i in range(len(messages))
-    }
+    assert set(manager.calls[0]) == {f"stored-{i}.png" for i in range(len(messages))}
 
 
 @pytest.mark.messaging

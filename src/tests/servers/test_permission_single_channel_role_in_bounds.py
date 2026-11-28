@@ -83,9 +83,7 @@ class _Handler(RolePermissionMixin):
 
 
 def _roles(n):
-    return [
-        {"id": rid, "position": rid, "permissions": {}} for rid in range(1, n + 1)
-    ]
+    return [{"id": rid, "position": rid, "permissions": {}} for rid in range(1, n + 1)]
 
 
 def test_single_channel_role_ids_are_chunked(monkeypatch):

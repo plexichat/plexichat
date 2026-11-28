@@ -76,9 +76,7 @@ def test_registered_dataclass_reconstruction_still_builds_real_object(monkeypatc
     counting = _counting_dict()
     monkeypatch.setattr(s, "dict", counting, raising=False)
 
-    obj = s.reconstruct_object(
-        {"__type__": name, "label": "hi", "color": "red"}
-    )
+    obj = s.reconstruct_object({"__type__": name, "label": "hi", "color": "red"})
 
     assert counting.calls == 0
     assert isinstance(obj, _Thing)

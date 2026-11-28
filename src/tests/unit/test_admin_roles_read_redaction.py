@@ -114,9 +114,7 @@ def test_get_admin_roles_redacts_stored_secrets_at_read_time(monkeypatch):
         assert _SECRET in row[field]
 
     _gate(monkeypatch)
-    response = asyncio.run(
-        roles_routes.get_admin_roles(_req(), 7, limit=50, offset=0)
-    )
+    response = asyncio.run(roles_routes.get_admin_roles(_req(), 7, limit=50, offset=0))
 
     roles = json.loads(response.body)["roles"]
     assert len(roles) == 1  # the row really came back (not vacuous)

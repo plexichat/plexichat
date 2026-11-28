@@ -44,17 +44,11 @@ class ItemVersionMixin(StashManagerProtocol):
             ),
         )
         changed = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(changed, int)
-            or isinstance(changed, bool)
-            or changed != 1
-        ):
+        if not isinstance(changed, int) or isinstance(changed, bool) or changed != 1:
             # No row matched (item deleted/reassigned/changed meanwhile) or
             # the driver did not report a trustworthy rowcount: deny before
             # inserting any version row.
-            raise StashPermissionError(
-                "Stash item changed during version creation"
-            )
+            raise StashPermissionError("Stash item changed during version creation")
         self._db.execute(
             "INSERT INTO stash_versions (id, item_id, created_by, media_object_id, content_type, size_bytes, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (

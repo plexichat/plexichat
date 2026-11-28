@@ -99,9 +99,7 @@ def test_operator_key_preferred_and_local_key_still_verifies(tmp_path):
     path = tmp_path / "dsar.jsonl"
     DSARLog(file_path=str(path)).log_event(1, "EXPORTED", "dsar_request:1")
 
-    keyed = DSARLog(
-        file_path=str(path), chain_key="operator-secret", chain_key_id="op"
-    )
+    keyed = DSARLog(file_path=str(path), chain_key="operator-secret", chain_key_id="op")
     keyed.log_event(2, "DELETED", "dsar_request:2")
     assert keyed.verify_chain() == (True, 2, None)
     assert [row["key_id"] for row in _rows(path)] == ["local", "op"]

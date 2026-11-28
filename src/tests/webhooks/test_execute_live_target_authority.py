@@ -63,9 +63,7 @@ def _make(db, auth_manager, server_manager, with_other_member=False):
     return manager, spy, webhook, owner, server, channel
 
 
-def test_live_execute_delivers_to_active_target(
-    db, auth_manager, server_manager
-):
+def test_live_execute_delivers_to_active_target(db, auth_manager, server_manager):
     """Control: an untouched target still delivers through the webhook."""
     manager, spy, webhook, _owner, _server, _channel = _make(
         db, auth_manager, server_manager
@@ -121,9 +119,7 @@ def test_execute_rejects_removed_server_member(db, auth_manager, server_manager)
     assert member_row is not None
     # srv_member_roles has an FK to srv_members.id; mirror
     # ServerManager.remove_member's cascade cleanup before removing the row.
-    db.execute(
-        "DELETE FROM srv_member_roles WHERE member_id = ?", (member_row["id"],)
-    )
+    db.execute("DELETE FROM srv_member_roles WHERE member_id = ?", (member_row["id"],))
     db.execute(
         "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
         (server.id, owner.id),

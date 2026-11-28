@@ -662,7 +662,9 @@ class WebhookDeliverer:
         return status
 
 
-def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def filter_authorized_deliveries(
+    db: Any, records: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
     """Drop queued deliveries whose webhook owner is no longer authorized.
 
     A retry row captures ``webhook_id``, the endpoint and the signed payload at
@@ -853,7 +855,9 @@ class _LiveAuthority(NamedTuple):
     servers_with_members: set
 
 
-def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -> _LiveAuthority:
+def _batch_delivery_authority(
+    db: Any, rows: List[Any], load_owners: Callable
+) -> _LiveAuthority:
     """Resolve channel/server/owner/member state for a batch of webhook rows.
 
     Every value is read live on this call; nothing is cached between batches.
@@ -871,7 +875,11 @@ def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -
             return value
 
     def _field(row: Any, name: str, index: int) -> Any:
-        return row.get(name) if hasattr(row, "get") else (row[index] if len(row) > index else None)
+        return (
+            row.get(name)
+            if hasattr(row, "get")
+            else (row[index] if len(row) > index else None)
+        )
 
     channel_ids, server_ids, creator_ids, pairs = set(), set(), set(), set()
     for row in rows:
@@ -899,7 +907,8 @@ def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -
             part = ordered[start : start + chunk]
             placeholders = ",".join("?" for _ in part)
             out.extend(
-                db.fetch_all(template.format(placeholders=placeholders), tuple(part)) or []
+                db.fetch_all(template.format(placeholders=placeholders), tuple(part))
+                or []
             )
         return out
 
@@ -936,7 +945,9 @@ def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -
             )
             or []
         ):
-            members.add((_key(_field(r, "server_id", 0)), _key(_field(r, "user_id", 1))))
+            members.add(
+                (_key(_field(r, "server_id", 0)), _key(_field(r, "user_id", 1)))
+            )
 
     # The "any member" fallback is only needed for servers whose creator was
     # NOT found in the pair query, so the common path pays no extra read.
@@ -961,7 +972,9 @@ def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -
     )
 
 
-def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def filter_authorized_deliveries(
+    db: Any, records: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
     """Drop queued deliveries whose webhook owner is no longer authorized.
 
     A retry row captures ``webhook_id``, the endpoint and the signed payload at

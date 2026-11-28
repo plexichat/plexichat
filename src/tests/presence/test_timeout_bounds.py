@@ -52,7 +52,7 @@ def test_too_small_timeout_clamped_to_min(raw):
     assert m._typing_timeout_ms // 1000 >= 1
 
 
-@pytest.mark.parametrize("raw", [_MAX_TIMEOUT_MS + 1, 10 ** 12])
+@pytest.mark.parametrize("raw", [_MAX_TIMEOUT_MS + 1, 10**12])
 def test_huge_timeout_clamped_to_max(raw):
     m = _make({"timeout_ms": raw, "typing_timeout_ms": raw})
     assert m._presence_timeout_ms == _MAX_TIMEOUT_MS

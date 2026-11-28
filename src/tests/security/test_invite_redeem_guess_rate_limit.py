@@ -317,7 +317,9 @@ async def test_malformed_codes_spend_the_same_guess_budget(monkeypatch):
             statuses.append(exc.status_code)
 
     assert statuses == [400, 400, 400, 429, 429, 429]
-    assert len(captured) == len(malformed_codes), "every malformed attempt spends a slot"
+    assert len(captured) == len(malformed_codes), (
+        "every malformed attempt spends a slot"
+    )
     assert fake.attempts == [], "no malformed code may reach the core lookup"
     assert all(c[1] == 3 and c[2] == 60 for c in captured)
 

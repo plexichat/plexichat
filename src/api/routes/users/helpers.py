@@ -32,7 +32,6 @@ def require_user_token(current_user) -> None:
         )
 
 
-
 # Bot-token cache keys are assembled by joining caller-influenced fragments
 # with ``:`` (and are later used to build SCAN-based invalidation globs). A
 # raw value containing the delimiter could forge additional key segments --
@@ -59,6 +58,7 @@ def _cache_key_segment(value: object) -> str:
         encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
     return encoded
 
+
 def authenticated_cache_key(prefix: str):
     """Build a cache key that partitions entries by the *credential* used.
 
@@ -82,9 +82,7 @@ def authenticated_cache_key(prefix: str):
         if getattr(token, "token_type", None) != "bot":
             return generate_cache_key(prefix, *passthrough, **kwargs)
 
-        extras = [
-            _cache_key_segment(a) for a in passthrough if a is not token
-        ]
+        extras = [_cache_key_segment(a) for a in passthrough if a is not token]
         extras.extend(
             f"{_cache_key_segment(k)}={_cache_key_segment(v)}"
             for k, v in sorted(kwargs.items())

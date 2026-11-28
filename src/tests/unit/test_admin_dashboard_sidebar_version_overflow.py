@@ -50,9 +50,10 @@ def test_sidebar_version_is_the_hard_clipping_container():
     assert re.search(r"(?m)^\s*white-space:\s*nowrap\s*;", box), (
         ".sidebar-version keeps a single line, so overflow is a mid-character hard cut"
     )
-    assert re.search(r"(?m)^\s*font-family:\s*monospace\s*;", _rule_body(css, ".sidebar-version-text")), (
-        "the version text must remain the monospace version display"
-    )
+    assert re.search(
+        r"(?m)^\s*font-family:\s*monospace\s*;",
+        _rule_body(css, ".sidebar-version-text"),
+    ), "the version text must remain the monospace version display"
 
 
 def test_sidebar_version_text_holds_unbounded_api_version():
@@ -61,6 +62,7 @@ def test_sidebar_version_text_holds_unbounded_api_version():
     assert '<p class="sidebar-version-text" id="sidebar-version-text">' in html, (
         "expected the sidebar version text paragraph in the admin template"
     )
-    assert "getElementById('sidebar-version-text').textContent = `API ${ver.version.string || ver.version}`;" in js, (
-        "the version text is set from an unbounded API version string"
-    )
+    assert (
+        "getElementById('sidebar-version-text').textContent = `API ${ver.version.string || ver.version}`;"
+        in js
+    ), "the version text is set from an unbounded API version string"

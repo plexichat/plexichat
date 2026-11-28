@@ -46,7 +46,9 @@ def test_case_variant_of_existing_bot_is_rejected_cleanly(db, auth_manager, test
         auth_manager.create_bot(test_user.id, base.upper(), "Case Variant Bot")
 
 
-def test_whitespace_padded_existing_bot_is_rejected_cleanly(db, auth_manager, test_user):
+def test_whitespace_padded_existing_bot_is_rejected_cleanly(
+    db, auth_manager, test_user
+):
     base = _bot_name("space")
     created = auth_manager.create_bot(test_user.id, base, "Original Bot")
     assert created.username == base
@@ -65,4 +67,6 @@ def test_new_bot_is_stored_under_canonical_spelling(db, auth_manager, test_user)
     # The canonical principal is what every other auth path addresses, so a
     # padded submission must not be stored or echoed as a separate name.
     assert created.username == base
-    assert db.fetch_one("SELECT 1 FROM auth_users WHERE username = ?", (padded,)) is None
+    assert (
+        db.fetch_one("SELECT 1 FROM auth_users WHERE username = ?", (padded,)) is None
+    )

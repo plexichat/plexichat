@@ -86,9 +86,7 @@ class TestCandidateSizeBounds:
     def test_candidate_count_per_session_capped(self):
         manager = ICECandidateManager()
         for i in range(MAX_CANDIDATES_PER_SESSION):
-            candidate = (
-                f"candidate:1 1 udp 2130706431 8.8.8.8 {1024 + i} typ host"
-            )
+            candidate = f"candidate:1 1 udp 2130706431 8.8.8.8 {1024 + i} typ host"
             manager.add_candidate("session", candidate)
 
         assert len(manager.get_candidates("session")) == MAX_CANDIDATES_PER_SESSION

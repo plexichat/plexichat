@@ -108,8 +108,8 @@ async def test_async_fleet_wide_miss_computes_once_and_reuses(monkeypatch):
         return {"v": len(calls), "key": key}
 
     tasks = [asyncio.create_task(load("user:42")) for _ in range(8)]
-    await started.wait()   # leader is inside the compute, holding the claim
-    gate.set()             # leader publishes and releases; followers reuse it
+    await started.wait()  # leader is inside the compute, holding the claim
+    gate.set()  # leader publishes and releases; followers reuse it
     results = await asyncio.gather(*tasks)
 
     assert len(calls) == 1

@@ -104,7 +104,6 @@ def _invalidate_kek_bound_cache() -> int:
     return total
 
 
-
 class Keyring:
     """
     Manages multiple versions of encryption keys for rotation support.

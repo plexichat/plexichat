@@ -22,11 +22,10 @@ def test_set_pinned_does_not_reload_or_re_gate(db, two_users, server_manager):
     manager = _make_manager(db, server_manager)
     wb_id = int(manager.create_workbook(owner.id, "Prefetch")["id"])
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads, patch.object(
-        manager, "_authorize", wraps=manager._authorize
-    ) as authorize:
+    with (
+        patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads,
+        patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+    ):
         out = manager.set_pinned(owner.id, wb_id, True)
 
     # The write resolved + authorized the row once; hydration must not issue a
@@ -44,11 +43,10 @@ def test_set_template_prefetch_refreshes_mutated_fields(db, two_users, server_ma
     before = manager.create_workbook(owner.id, "Template")
     wb_id = int(before["id"])
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads, patch.object(
-        manager, "_authorize", wraps=manager._authorize
-    ) as authorize:
+    with (
+        patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads,
+        patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+    ):
         out = manager.set_template(owner.id, wb_id, True)
 
     assert workbook_reads.call_count == 1
@@ -66,9 +64,7 @@ def test_mismatched_prefetch_is_ignored_and_re_gated(db, two_users, server_manag
     other_id = int(other_row["id"])
     foreign_row = manager._workbook(owner.id, other_id)
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads:
+    with patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads:
         out = manager.get_workbook(owner.id, first, workbook=foreign_row)
 
     assert workbook_reads.call_count == 1
@@ -82,11 +78,10 @@ def test_malformed_prefetch_falls_back_to_live_gate(db, two_users, server_manage
     wb_id = int(manager.create_workbook(owner.id, "Live")["id"])
 
     # A string id that int() would launder onto the real id must be discarded.
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads, patch.object(
-        manager, "_authorize", wraps=manager._authorize
-    ) as authorize:
+    with (
+        patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads,
+        patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+    ):
         out = manager.get_workbook(
             owner.id, wb_id, workbook={"id": "05", "title": "spoofed"}
         )

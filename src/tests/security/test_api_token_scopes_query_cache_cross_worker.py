@@ -60,8 +60,7 @@ def db(tmp_path):
         "created_by INTEGER, created_at INTEGER)"
     )
     instance.execute(
-        "INSERT INTO auth_api_access_token_scopes "
-        "VALUES (1, 1, 'ip', ?, NULL, 1)",
+        "INSERT INTO auth_api_access_token_scopes VALUES (1, 1, 'ip', ?, NULL, 1)",
         (_OLD_SCOPE,),
     )
     with instance._query_cache_lock:
@@ -90,13 +89,14 @@ def _authoritative(path: str) -> str:
 
 def test_api_token_scope_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_SCOPES_SQL) is True
-    assert _query_reads_auth_state(
-        "SELECT * FROM auth_api_access_token_scopes WHERE token_id = ?"
-    ) is True
-    # Control: the fix is scoped, not a global cache shutdown.
     assert (
-        _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
+        _query_reads_auth_state(
+            "SELECT * FROM auth_api_access_token_scopes WHERE token_id = ?"
+        )
+        is True
     )
+    # Control: the fix is scoped, not a global cache shutdown.
+    assert _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
 
 
 def test_remote_scope_tightening_is_not_masked_by_warm_query_cache(db):
@@ -127,8 +127,16 @@ def test_remote_scope_tightening_is_not_masked_by_warm_query_cache(db):
     scope_key = f"all:{captured['sql']}:{captured['params']}"
     db._cache_put(
         scope_key,
-        [{"id": 1, "token_id": 1, "scope_type": "ip",
-          "value": _OLD_SCOPE, "created_by": None, "created_at": 1}],
+        [
+            {
+                "id": 1,
+                "token_id": 1,
+                "scope_type": "ip",
+                "value": _OLD_SCOPE,
+                "created_by": None,
+                "created_at": 1,
+            }
+        ],
         db._query_cache_ttl,
     )
     with db._query_cache_lock:

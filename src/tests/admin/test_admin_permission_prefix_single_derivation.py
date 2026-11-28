@@ -48,17 +48,19 @@ def test_grant_semantics_unchanged_by_hoist():
     # super-admin wildcard
     assert perms._payloads_grant(({"*": True},), "users.delete") is True
     # scope wildcard, including on a later payload
-    assert perms._payloads_grant(
-        ({"users.read": True}, {"users.*": True}), "users.delete"
-    ) is True
+    assert (
+        perms._payloads_grant(({"users.read": True}, {"users.*": True}), "users.delete")
+        is True
+    )
     # exact scope
     assert perms._payloads_grant(({"users.read": True},), "users.read") is True
     # non-true values never grant
     assert perms._payloads_grant(({"users.read": 1},), "users.read") is False
     # non-dict payloads are skipped
-    assert perms._payloads_grant(
-        (None, "junk", {"users.read": True}), "users.read"
-    ) is True
+    assert (
+        perms._payloads_grant((None, "junk", {"users.read": True}), "users.read")
+        is True
+    )
     # no grant -> False, including an undotted scope
     assert perms._payloads_grant(({"users.read": True},), "users.delete") is False
     assert perms._payloads_grant(({"maintenance": True},), "maintenance") is True

@@ -44,9 +44,13 @@ def test_committed_tree_disables_uvicorn_access_log() -> None:
     sha = _git("rev-parse", "--verify", _REF)
     assert sha.returncode == 0, f"cannot resolve {_REF}: {sha.stderr.strip()}"
     blob = _git("show", f"{_REF}:{_LIFECYCLE}")
-    assert blob.returncode == 0, f"cannot read committed {_LIFECYCLE}: {blob.stderr.strip()}"
+    assert blob.returncode == 0, (
+        f"cannot read committed {_LIFECYCLE}: {blob.stderr.strip()}"
+    )
     text = blob.stdout
-    assert "uvicorn.Config(" in text, "uvicorn.Config not found in committed lifecycle.py"
+    assert "uvicorn.Config(" in text, (
+        "uvicorn.Config not found in committed lifecycle.py"
+    )
     assert text.count(_MARKER) == 1, (
         "uvicorn's built-in access log is still enabled: uvicorn logs the full "
         "request URL including query-string credentials (signed-URL ?sig=, "

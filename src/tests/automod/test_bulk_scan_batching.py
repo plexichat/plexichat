@@ -204,9 +204,7 @@ def test_scan_messages_bulk_skips_messages_from_other_server():
     }
     result = _Harness(
         _FakeDB(rows), {1: False, 2: False}, _ScopedServers({55})
-    ).scan_messages_bulk(
-        server_id=SERVER_ID, channel_id=CHANNEL_ID, message_ids=[1, 2]
-    )
+    ).scan_messages_bulk(server_id=SERVER_ID, channel_id=CHANNEL_ID, message_ids=[1, 2])
     assert result.messages_flagged == [1]
     assert result.user_violations == {101: 1}
 
@@ -229,4 +227,3 @@ def test_scan_messages_bulk_fails_closed_without_server_binding():
         )
         assert result.messages_flagged == []
         assert result.user_violations == {}
-

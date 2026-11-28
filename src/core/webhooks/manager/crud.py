@@ -391,9 +391,7 @@ class WebhookCRUDMixin(WebhookManagerTrait):
                 "Missing permission to view webhooks", "webhooks.manage"
             )
 
-        query = (
-            "SELECT * FROM webhook_webhooks WHERE server_id = ? ORDER BY created_at"
-        )
+        query = "SELECT * FROM webhook_webhooks WHERE server_id = ? ORDER BY created_at"
         params: List[Any] = [server_id]
         # Validate offset at this boundary even on the internal no-limit path:
         # an abusive value must be rejected, never silently ignored.

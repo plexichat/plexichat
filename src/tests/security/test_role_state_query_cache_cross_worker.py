@@ -133,7 +133,10 @@ def test_role_state_reads_are_classified():
     )
     # Scoping controls: near-miss names and unrelated tables stay cacheable
     # (word-boundary matching, fail closed on over-match only).
-    assert _query_reads_member_role_state("SELECT 1 FROM srv_member_roles_archive") is False
+    assert (
+        _query_reads_member_role_state("SELECT 1 FROM srv_member_roles_archive")
+        is False
+    )
     assert _query_reads_role_state("SELECT 1 FROM srv_roles_audit") is False
     assert _query_reads_role_state("SELECT 1 FROM srv_channel_overrides") is False
     assert _query_reads_member_role_state("SELECT 1 FROM srv_servers") is False

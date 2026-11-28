@@ -177,9 +177,15 @@ def _create(db):
     stack = ExitStack()
     with stack:
         stack.enter_context(patch.object(au, "check_host_restriction"))
-        stack.enter_context(patch.object(au, "require_admin_permission", return_value=1))
+        stack.enter_context(
+            patch.object(au, "require_admin_permission", return_value=1)
+        )
         stack.enter_context(patch.object(api, "get_db", return_value=db))
-        stack.enter_context(patch.object(api, "get_auth", return_value=SimpleNamespace(register=_register(db))))
+        stack.enter_context(
+            patch.object(
+                api, "get_auth", return_value=SimpleNamespace(register=_register(db))
+            )
+        )
         stack.enter_context(patch.object(perm_core, "log_admin_action"))
         stack.enter_context(patch.object(au, "invalidate_privilege_caches"))
         stack.enter_context(

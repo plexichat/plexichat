@@ -83,13 +83,13 @@ class _Service(BotMixin):
 # In every case int(stored) == attacker while the real owner is _REAL_OWNER_ID,
 # so the old loose coercion grants the attacker owner authority.
 _MALFORMED = [
-    (float(100), 100),   # 100.0 -> 100 via int()
-    (100.0, 100),        # explicit float form
-    (True, 1),           # True -> 1 via int() (bool is an int subclass)
-    (1.0, 1),            # 1.0 -> 1
-    ("100", 100),        # numeric text -> 100 via int()
-    (" 100 ", 100),      # whitespace-padded numeric text
-    (5.9, 5),            # float truncates to 5 via int()
+    (float(100), 100),  # 100.0 -> 100 via int()
+    (100.0, 100),  # explicit float form
+    (True, 1),  # True -> 1 via int() (bool is an int subclass)
+    (1.0, 1),  # 1.0 -> 1
+    ("100", 100),  # numeric text -> 100 via int()
+    (" 100 ", 100),  # whitespace-padded numeric text
+    (5.9, 5),  # float truncates to 5 via int()
 ]
 
 

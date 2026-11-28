@@ -30,7 +30,6 @@ from .protocol import RoleHandlerProtocol
 
 
 class RoleAssignmentMixin(RoleHandlerProtocol):
-
     def _audit_role_remove_denial(
         self,
         user_id: SnowflakeID,
@@ -468,7 +467,9 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             fresh_is_owner = fresh_owner_id == int(user_id)
             fresh_user_roles = self.manager._get_member_role_rows(server_id, user_id)
             if not can_manage_role(
-                fresh_user_roles, {"position": fresh_role_row["position"]}, fresh_is_owner
+                fresh_user_roles,
+                {"position": fresh_role_row["position"]},
+                fresh_is_owner,
             ):
                 raise RoleHierarchyError(
                     "Cannot remove a role at or above your highest role"
@@ -480,7 +481,10 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                 server_id, member_user_id
             )
             if not can_manage_member(
-                fresh_user_roles, fresh_target_roles, fresh_is_owner, fresh_target_is_owner
+                fresh_user_roles,
+                fresh_target_roles,
+                fresh_is_owner,
+                fresh_target_is_owner,
             ):
                 raise RoleHierarchyError(
                     "Cannot manage the roles of a member at or above your own rank"

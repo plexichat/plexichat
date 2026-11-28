@@ -166,9 +166,7 @@ def prime_member_role_rows(
     """
     frozen = _freeze_rows(rows)
     try:
-        _member_role_rows_cache.set(
-            _cache_key(server_id, user_id, version), frozen
-        )
+        _member_role_rows_cache.set(_cache_key(server_id, user_id, version), frozen)
     except Exception:  # pragma: no cover - cache is an accelerator only
         pass
     return cast(List[Dict[str, Any]], frozen)

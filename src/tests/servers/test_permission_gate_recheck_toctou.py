@@ -265,9 +265,7 @@ def test_update_member_nickname_denied_when_permission_revoked_in_gap(
     )
     target = _zb222_extra_member(server_manager, auth_manager, pii_gen, server)
     assert (
-        server_manager.has_permission(
-            actor.id, server.id, "members.manage_nicknames"
-        )
+        server_manager.has_permission(actor.id, server.id, "members.manage_nicknames")
         is True
     )
 
@@ -303,6 +301,4 @@ def test_update_member_nickname_allowed_when_permission_unchanged(
         actor.id, server.id, target.id, nickname="Renamed by actor"
     )
     assert updated.nickname == "Renamed by actor"
-    assert (
-        _zb222_nickname_row(server_manager, server, target.id) == "Renamed by actor"
-    )
+    assert _zb222_nickname_row(server_manager, server, target.id) == "Renamed by actor"

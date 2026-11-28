@@ -46,8 +46,7 @@ def test_failed_default_role_write_leaves_no_orphan_server(
         server_manager.create_server(owner.id, server_name)
 
     assert (
-        db.fetch_one("SELECT 1 FROM srv_servers WHERE name = ?", (server_name,))
-        is None
+        db.fetch_one("SELECT 1 FROM srv_servers WHERE name = ?", (server_name,)) is None
     )
 
 
@@ -62,9 +61,7 @@ def test_create_server_commits_all_default_rows(server_manager, auth_manager):
     assert row["default_role_id"] is not None
     assert row["system_channel_id"] is not None
     assert (
-        db.fetch_one(
-            "SELECT 1 FROM srv_roles WHERE id = ?", (row["default_role_id"],)
-        )
+        db.fetch_one("SELECT 1 FROM srv_roles WHERE id = ?", (row["default_role_id"],))
         is not None
     )
     assert (

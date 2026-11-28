@@ -58,9 +58,7 @@ def _mint_grant(flow, app, client_secret, user):
         redirect_uri=REDIRECT,
         scopes=["identify"],
     )
-    return flow.exchange_code(
-        app.id, client_secret, cast(Any, code.code), REDIRECT
-    )
+    return flow.exchange_code(app.id, client_secret, cast(Any, code.code), REDIRECT)
 
 
 def test_refresh_consume_and_new_token_share_one_transaction(app_manager, test_user):
@@ -113,9 +111,7 @@ def test_new_token_failure_rolls_back_refresh_consume(app_manager, test_user):
     assert state["fired"], "the new-token write was never reached"
 
     # The consume must have rolled back: the old refresh token is still live.
-    row = db.fetch_one(
-        "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (grant.id,)
-    )
+    row = db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (grant.id,))
     assert row["revoked"] == 0, "refresh consume survived a failed new-token write"
 
     # ...and it can still be redeemed for a replacement grant.

@@ -302,9 +302,11 @@ class DSARHarvester:
         storage_path = str(storage_path)
         default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
         try:
-            export_root = Path(
-                config.get("dsar", {}).get("local_path", default_local)
-            ).expanduser().resolve()
+            export_root = (
+                Path(config.get("dsar", {}).get("local_path", default_local))
+                .expanduser()
+                .resolve()
+            )
             # resolve() + realpath comparison rejects ".." traversal, symlink
             # escapes and absolute paths pointing outside the export store.
             safe_join(str(export_root), storage_path)
@@ -360,11 +362,7 @@ class DSARHarvester:
             (now, token, *ids),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount < 1
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
             return token, []
         rows = self._db.fetch_all(
             "SELECT id FROM dsar_requests "
@@ -621,7 +619,9 @@ class DSARHarvester:
             else:
                 # Hand the writer the bytes already serialized for the quota gate.
                 generator._dsar_envelope_bytes = envelope_bytes
-                storage_path, checksum, file_size = generator.generate_json(data, request_id, user_id)
+                storage_path, checksum, file_size = generator.generate_json(
+                    data, request_id, user_id
+                )
 
             # SECURITY (M3): the completion update must be conditional on
             # the row still being 'generating'. If the user cancelled

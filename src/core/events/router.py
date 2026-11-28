@@ -403,11 +403,7 @@ class EventRouter:
         # per-socket channel-view gate is unchanged. Downgrade only on
         # positive DM evidence (participants for that channel); an unknown
         # channel keeps the surrounding fallback policy.
-        if (
-            effective_server_id
-            and effective_channel_id is not None
-            and self._servers
-        ):
+        if effective_server_id and effective_channel_id is not None and self._servers:
             channel_exists = getattr(self._servers, "channel_exists", None)
             if callable(channel_exists):
                 try:

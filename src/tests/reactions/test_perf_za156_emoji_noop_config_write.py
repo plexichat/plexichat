@@ -36,8 +36,11 @@ class _CountingDB:
             return dict(row) if row else None
         if "SELECT 1 FROM react_custom_emoji WHERE server_id" in sql:
             for row in self.rows.values():
-                if (row["server_id"] == params[0] and row["name"] == params[1]
-                        and row["id"] != params[2]):
+                if (
+                    row["server_id"] == params[0]
+                    and row["name"] == params[1]
+                    and row["id"] != params[2]
+                ):
                     return {"1": 1}
             return None
         return None
@@ -68,9 +71,17 @@ def _manager(monkeypatch, db):
 
 def _seed(emoji_id=1, server_id=10, name="wave"):
     return {
-        "id": emoji_id, "server_id": server_id, "name": name,
-        "animated": 0, "url": "/e/1.png", "size": 100, "width": 32,
-        "height": 32, "created_by": 7, "available": 1, "created_at": 1,
+        "id": emoji_id,
+        "server_id": server_id,
+        "name": name,
+        "animated": 0,
+        "url": "/e/1.png",
+        "size": 100,
+        "width": 32,
+        "height": 32,
+        "created_by": 7,
+        "available": 1,
+        "created_at": 1,
         "uploader_username": "tester",
     }
 
@@ -112,8 +123,14 @@ def test_genuine_rename_still_writes_and_evicts(monkeypatch):
 
     result = mgr.update_custom_emoji(7, 1, name="renamed")
     assert result.name == "renamed"
-    assert sum(1 for c in db.calls
-               if c[0] == "execute" and "UPDATE react_custom_emoji" in c[2]) == 1
+    assert (
+        sum(
+            1
+            for c in db.calls
+            if c[0] == "execute" and "UPDATE react_custom_emoji" in c[2]
+        )
+        == 1
+    )
 
     # A genuine rename still refreshes the cached payloads from the row.
     assert mgr.get_server_custom_emojis(10)[0].name == "renamed"

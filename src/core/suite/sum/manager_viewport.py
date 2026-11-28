@@ -643,9 +643,7 @@ class SumManagerViewport(SumManagerProtocol):
                 by_row: Dict[int, List[Dict[str, Any]]] = {}
                 for cell in cells:
                     by_row.setdefault(int(cell["row"]), []).append(cell)
-                hidden_rows = self._hidden_rows_for_filters(
-                    by_row, normalized_filters
-                )
+                hidden_rows = self._hidden_rows_for_filters(by_row, normalized_filters)
 
             metadata = self._read_viewport_metadata(
                 connection,

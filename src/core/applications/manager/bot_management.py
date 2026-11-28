@@ -511,11 +511,7 @@ class BotManagementMixin(ApplicationManagerProtocol):
             ),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        if (
-            not isinstance(rowcount, int)
-            or isinstance(rowcount, bool)
-            or rowcount <= 0
-        ):
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount <= 0:
             raise PermissionDeniedError(
                 "Request already reviewed, or bot request ownership or "
                 "server.manage grant changed concurrently; refusing to review",
@@ -581,14 +577,20 @@ class BotManagementMixin(ApplicationManagerProtocol):
         # unbounded read for internal callers working as before.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
-                maximum=MAX_BOT_REQUEST_PAGE, default=MAX_BOT_REQUEST_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_BOT_REQUEST_PAGE,
+                default=MAX_BOT_REQUEST_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0,
-            maximum=MAX_BOT_REQUEST_OFFSET, default=0,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_BOT_REQUEST_OFFSET,
+            default=0,
         )
 
         query = f"""SELECT id, server_id, application_id, requester_id, reason, status,
@@ -784,14 +786,20 @@ class BotManagementMixin(ApplicationManagerProtocol):
         # unbounded read for internal callers working as before.
         if limit is not None:
             safe_limit = bounded_int(
-                limit, "limit", minimum=1,
-                maximum=MAX_AUTHORIZED_APP_PAGE, default=MAX_AUTHORIZED_APP_PAGE,
+                limit,
+                "limit",
+                minimum=1,
+                maximum=MAX_AUTHORIZED_APP_PAGE,
+                default=MAX_AUTHORIZED_APP_PAGE,
             )
         else:
             safe_limit = None
         safe_offset = bounded_int(
-            offset, "offset", minimum=0,
-            maximum=MAX_AUTHORIZED_APP_OFFSET, default=0,
+            offset,
+            "offset",
+            minimum=0,
+            maximum=MAX_AUTHORIZED_APP_OFFSET,
+            default=0,
         )
 
         query = """SELECT t.id, t.application_id, t.scopes, t.created_at, t.expires_at,
@@ -898,7 +906,9 @@ class BotManagementMixin(ApplicationManagerProtocol):
                 (token_id, user_id),
             )
             if owned is not None:
-                app_id = owned["application_id"] if isinstance(owned, dict) else owned[0]
+                app_id = (
+                    owned["application_id"] if isinstance(owned, dict) else owned[0]
+                )
                 self._db.execute(
                     "UPDATE app_oauth_codes SET used = 1 "
                     "WHERE user_id = ? AND application_id = ? AND used = 0",

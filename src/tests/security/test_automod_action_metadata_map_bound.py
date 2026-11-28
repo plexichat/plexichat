@@ -48,23 +48,20 @@ def test_admin_rule_create_rejects_unbounded_action_metadata():
 
 def test_admin_rule_update_rejects_unbounded_action_metadata():
     with pytest.raises(ValidationError):
-        AdminRuleUpdate(
-            actions=[AdminAction(**ADMIN_ACTION, metadata=_oversized())]
-        )
+        AdminRuleUpdate(actions=[AdminAction(**ADMIN_ACTION, metadata=_oversized())])
 
 
 def test_server_rule_create_rejects_unbounded_action_metadata():
     with pytest.raises(ValidationError):
         ServerRuleCreate(
-            **SERVER_BASE, actions=[ServerAction(**SERVER_ACTION, metadata=_oversized())]
+            **SERVER_BASE,
+            actions=[ServerAction(**SERVER_ACTION, metadata=_oversized())],
         )
 
 
 def test_server_rule_update_rejects_unbounded_action_metadata():
     with pytest.raises(ValidationError):
-        ServerRuleUpdate(
-            actions=[ServerAction(**SERVER_ACTION, metadata=_oversized())]
-        )
+        ServerRuleUpdate(actions=[ServerAction(**SERVER_ACTION, metadata=_oversized())])
 
 
 def test_typical_action_metadata_still_accepted():

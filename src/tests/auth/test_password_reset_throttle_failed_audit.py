@@ -48,9 +48,7 @@ def _reset_rows(db):
     ]
 
 
-def test_throttled_reset_request_emits_failed_audit_row(
-    db, auth_manager, email_sender
-):
+def test_throttled_reset_request_emits_failed_audit_row(db, auth_manager, email_sender):
     email = f"reset_audit_{uuid.uuid4().hex[:10]}@test.local"
     mgr, user = _registered_user(db, auth_manager, email)
     mgr.email_sender = email_sender
@@ -78,9 +76,7 @@ def test_throttled_reset_request_emits_failed_audit_row(
     assert row["event_type"] == AuditEventType.PASSWORD_RESET_REQUEST.value
 
     details = json.loads(
-        mgr.crypto.decrypt_data(
-            row["details_encrypted"], context=str(row["id"])
-        )
+        mgr.crypto.decrypt_data(row["details_encrypted"], context=str(row["id"]))
     )
     assert details == {"reason": "per_email_reset_throttle"}
     serialised = repr(new_rows) + repr(details)

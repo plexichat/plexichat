@@ -71,8 +71,7 @@ def test_bot_token_state_reads_are_classified():
         is False
     )
     assert (
-        _query_reads_bot_token_state("SELECT id FROM auth_users WHERE id = ?")
-        is False
+        _query_reads_bot_token_state("SELECT id FROM auth_users WHERE id = ?") is False
     )
     assert (
         _query_reads_bot_token_state("SELECT id FROM auth_bots_log WHERE id = ?")
@@ -89,9 +88,11 @@ def test_warm_bot_row_cannot_mask_sibling_disable(db):
     # Force a stale entry, then disable through an independent sqlite handle.
     _force_stale(db, (_BOT_ID,), warm)
     _remote_write(db, "UPDATE auth_bots SET disabled = 1 WHERE id = ?", (_BOT_ID,))
-    live = sqlite3.connect(db.config["path"]).execute(
-        "SELECT disabled FROM auth_bots WHERE id = ?", (_BOT_ID,)
-    ).fetchone()[0]
+    live = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT disabled FROM auth_bots WHERE id = ?", (_BOT_ID,))
+        .fetchone()[0]
+    )
     assert live == 1, "the sibling disable must really be committed"
 
     assert db.fetch_one(_BOT_SQL, (_BOT_ID,))["disabled"] == 1

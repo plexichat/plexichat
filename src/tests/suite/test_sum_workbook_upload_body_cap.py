@@ -55,9 +55,7 @@ def test_upload_caps_http_body_before_buffering(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
-            files_route.upload_file(
-                request=request, workbook_id="1", current_user=None
-            )
+            files_route.upload_file(request=request, workbook_id="1", current_user=None)
         )
     assert exc.value.status_code == 413
     # Three 64-byte chunks reach the ceiling exactly; the fourth crosses it
@@ -71,9 +69,7 @@ def test_upload_rejects_malformed_json_cleanly():
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
-            files_route.upload_file(
-                request=request, workbook_id="1", current_user=None
-            )
+            files_route.upload_file(request=request, workbook_id="1", current_user=None)
         )
     assert exc.value.status_code == 400
     # One data chunk plus the stream's terminating empty chunk: the body is

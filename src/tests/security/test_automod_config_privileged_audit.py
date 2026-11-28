@@ -50,7 +50,9 @@ def test_automod_config_route_emits_privileged_action(monkeypatch):
         )
         return True
 
-    monkeypatch.setattr(moderation_route, "check_host_restriction", lambda request: None)
+    monkeypatch.setattr(
+        moderation_route, "check_host_restriction", lambda request: None
+    )
     monkeypatch.setattr(
         moderation_route, "require_admin_permission", lambda request, scope: ADMIN_ID
     )
@@ -94,9 +96,7 @@ def test_config_update_forces_db_audit_and_invalidates_caches():
         patch(
             "utils.config.get",
             return_value={
-                "admin_ui": {
-                    "audit": {"log_to_file": False, "log_to_database": False}
-                }
+                "admin_ui": {"audit": {"log_to_file": False, "log_to_database": False}}
             },
         ),
         patch("src.core.admin.logging.get_admin_logger") as get_logger,

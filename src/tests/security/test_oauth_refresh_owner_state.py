@@ -131,8 +131,11 @@ class TestRefreshOwnerState:
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args], cwd=_REPO_ROOT, capture_output=True,
-        encoding="utf-8", errors="replace",
+        ["git", *args],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 

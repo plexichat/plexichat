@@ -53,11 +53,7 @@ class FakeDB:
 
     def fetch_all(self, sql, params=()):
         if "SELECT channel_id FROM pres_typing" in sql:
-            return [
-                {"channel_id": cid}
-                for (uid, cid) in self.rows
-                if uid == params[0]
-            ]
+            return [{"channel_id": cid} for (uid, cid) in self.rows if uid == params[0]]
         return []
 
 

@@ -49,7 +49,9 @@ def _legacy_scrub(value, fields, required, tokens, redacted):
     if isinstance(value, list):
         return [_legacy_scrub(c, fields, required, tokens, redacted) for c in value]
     if isinstance(value, tuple):
-        return tuple(_legacy_scrub(c, fields, required, tokens, redacted) for c in value)
+        return tuple(
+            _legacy_scrub(c, fields, required, tokens, redacted) for c in value
+        )
     if isinstance(value, str):
         for token in tokens:
             if token in value:

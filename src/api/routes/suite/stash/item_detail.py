@@ -28,6 +28,8 @@ def _by_id_error(exc: Exception) -> HTTPException:
         status_code=404,
         detail={"error": {"code": 404, "message": "Not found"}},
     )
+
+
 from .router import router
 from .serializers import (
     _item_response,

@@ -54,6 +54,7 @@ def _is_db_lock_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "locked" in msg or "busy" in msg
 
+
 def _owns_file(file: Any, user_id: int) -> bool:
     """Only a genuine ``int`` uploader id from the authoritative row proves ownership.
 
@@ -67,8 +68,6 @@ def _owns_file(file: Any, user_id: int) -> bool:
     """
     uploaded_by = getattr(file, "uploaded_by", None)
     return type(uploaded_by) is int and uploaded_by == int(user_id)
-
-
 
 
 def _is_local_media_reference(url: Any, filename: str) -> bool:

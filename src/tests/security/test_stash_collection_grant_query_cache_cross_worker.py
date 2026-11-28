@@ -85,7 +85,7 @@ def db(tmp_path):
         "INSERT INTO stash_collection_grants "
         "(id, collection_id, subject_id, permissions_json, expires_at, revoked_at, "
         "created_by, created_at) "
-        "VALUES (?, ?, ?, '[\"edit\", \"share\"]', NULL, NULL, 1, 0)",
+        'VALUES (?, ?, ?, \'["edit", "share"]\', NULL, NULL, 1, 0)',
         (_GRANT_ID, _COLLECTION_ID, _SUBJECT_ID),
     )
     with instance._query_cache_lock:

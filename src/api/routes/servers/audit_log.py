@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import require_user_token
+
 # Read-time scrub: srv_audit_log stores moderator-supplied ``changes`` and
 # ``reason`` verbatim, so a historical row can carry a pasted credential.
 # Admin audit reads scrub the equivalent fields; this user-facing read

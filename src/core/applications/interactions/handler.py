@@ -157,7 +157,6 @@ def _validate_interaction_data(data: Any) -> str:
     return serialized
 
 
-
 def _require_interaction_issuer_active(db: Any, user_id: Any) -> None:
     """Deny a callback whose interaction issuer is missing, locked or deleted.
 
@@ -197,6 +196,7 @@ def _require_interaction_issuer_active(db: Any, user_id: Any) -> None:
         raise InteractionNotFoundError("Invalid interaction issuer")
     if str(status or "active").lower() not in ("active", "none", ""):
         raise InteractionNotFoundError("Invalid interaction issuer")
+
 
 class InteractionHandler:
     """Handles interaction processing and responses."""

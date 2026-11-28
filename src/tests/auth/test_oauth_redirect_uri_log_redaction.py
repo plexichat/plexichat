@@ -24,9 +24,7 @@ SECRET = "CANARY_OAUTH_REDIRECT_SECRET_9f8e7d1234"
 # Login-init takes a plain string query parameter: no schema strips the
 # userinfo or the query. ``jwt`` is not one of the sink sanitizer's masked
 # query keys, so this value used to survive verbatim into the log.
-BAD_REDIRECT = (
-    f"https://alice:{SECRET}@evil.example.test/cb?jwt={SECRET}"
-)
+BAD_REDIRECT = f"https://alice:{SECRET}@evil.example.test/cb?jwt={SECRET}"
 
 
 def _config_patch():
@@ -72,9 +70,10 @@ async def test_oauth_callback_rejection_redacts_redirect_uri():
         state="s",
         redirect_uri=f"https://evil.example.test/cb?jwt={SECRET}",
     )
-    with patch.object(
-        oauth_mod, "_redirect_uri_is_allowed", return_value=False
-    ), patch.object(oauth_mod.logger, "warning") as log_warning:
+    with (
+        patch.object(oauth_mod, "_redirect_uri_is_allowed", return_value=False),
+        patch.object(oauth_mod.logger, "warning") as log_warning,
+    ):
         with pytest.raises(HTTPException) as exc:
             await oauth_mod.oauth_callback(
                 SimpleNamespace(cookies={}), MagicMock(), "google", body

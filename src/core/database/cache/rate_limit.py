@@ -111,6 +111,7 @@ def _require_fail_closed() -> bool:
     """
     return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
 
+
 # ``ratelimit:`` is owned exclusively by the token-bucket store
 # (``src.core.ratelimit.storage.valkey``). That store bulk-SCANs and
 # bulk-DELETEs the whole ``ratelimit:*`` glob for its key cap and reset_all.
@@ -230,7 +231,6 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
         if fail_open:
             return True, limit
         return False, 0
-
 
 
 # Broker deletes are chunked so one reset cannot build a giant DEL command and

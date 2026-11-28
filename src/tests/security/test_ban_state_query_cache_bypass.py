@@ -68,29 +68,26 @@ def _force_stale_none(db, params):
     key = f"one:{_BAN_SQL}:{params}"
     db._cache_put(key, None, db._query_cache_ttl)
     with db._query_cache_lock:
-        assert key in db._query_cache, "non-vacuity: stale no-ban verdict must be cached"
+        assert key in db._query_cache, (
+            "non-vacuity: stale no-ban verdict must be cached"
+        )
 
 
 def test_ban_state_reads_are_classified():
     assert _query_reads_ban_state(_BAN_SQL) is True
-    assert (
-        _query_reads_ban_state("SELECT * FROM srv_bans WHERE server_id = ?")
-        is True
-    )
+    assert _query_reads_ban_state("SELECT * FROM srv_bans WHERE server_id = ?") is True
     # Scoping controls: other classified tables and near-miss names stay
     # cacheable (word-boundary matching, fail closed on over-match only).
     assert (
-        _query_reads_ban_state("SELECT revoked FROM auth_api_access_tokens WHERE id = ?")
+        _query_reads_ban_state(
+            "SELECT revoked FROM auth_api_access_tokens WHERE id = ?"
+        )
         is False
     )
     assert (
-        _query_reads_ban_state("SELECT disabled FROM auth_bots WHERE id = ?")
-        is False
+        _query_reads_ban_state("SELECT disabled FROM auth_bots WHERE id = ?") is False
     )
-    assert (
-        _query_reads_ban_state("SELECT id FROM srv_bans_audit WHERE id = ?")
-        is False
-    )
+    assert _query_reads_ban_state("SELECT id FROM srv_bans_audit WHERE id = ?") is False
 
 
 def test_warm_no_ban_cannot_mask_sibling_ban(db):
@@ -125,4 +122,6 @@ def test_ban_state_read_does_not_populate_query_cache(db):
     db.fetch_one(_BAN_SQL, params)
     key = f"one:{_BAN_SQL}:{params}"
     with db._query_cache_lock:
-        assert key not in db._query_cache, "ban membership-gate read must never be cached"
+        assert key not in db._query_cache, (
+            "ban membership-gate read must never be cached"
+        )

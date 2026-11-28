@@ -182,6 +182,10 @@ def test_write_guard_rechecks_positions_in_sql(monkeypatch):
     db = _RaceDB(promote=False)
     _patch(monkeypatch, db)
     asyncio.run(moderation.block_user(_body(), _req()))
-    guard = [sql for sql, _ in db.executed if sql.startswith("UPDATE admin_users SET id = id")]
+    guard = [
+        sql
+        for sql, _ in db.executed
+        if sql.startswith("UPDATE admin_users SET id = id")
+    ]
     assert guard, "no write-time hierarchy CAS was issued"
     assert "MAX(r.position)" in guard[0]

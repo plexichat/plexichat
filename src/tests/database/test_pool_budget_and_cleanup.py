@@ -121,9 +121,7 @@ class TestPoolLimits:
     def test_max_connection_age_hours_is_bounded(self, raw, expected_hours):
         """The pool_recycle equivalent must not churn or pin stale sockets."""
         cfg = {"connection_pool": {"max_connection_age_hours": raw}}
-        assert (
-            resolve_max_connection_age_seconds(cfg) == expected_hours * 3600
-        )
+        assert resolve_max_connection_age_seconds(cfg) == expected_hours * 3600
 
     def test_database_and_monitor_share_the_bounded_age(self, tmp_path):
         """Both construction sites must clamp, not just the helper."""

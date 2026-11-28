@@ -64,7 +64,9 @@ class _FailoverClient:
         self.data[key] = state
         self.ttls[key] = ttl
         remaining = int(tokens)
-        reset_after = (cost - tokens) / refill_rate if not allowed and refill_rate else 0.0
+        reset_after = (
+            (cost - tokens) / refill_rate if not allowed and refill_rate else 0.0
+        )
         result = ["true" if allowed else "false", str(remaining), str(reset_after)]
         if len(args) >= 8:  # fused spend + secondary script
             result.append("1")
@@ -95,7 +97,9 @@ def _wire(monkeypatch: pytest.MonkeyPatch, client: _FailoverClient) -> None:
 def test_both_production_scripts_keep_the_refill_clock_monotonic() -> None:
     """Structural guard: every Valkey spend must preserve the greatest clock."""
     assert "math.max(now, last_update)" in valkey_module._TOKEN_BUCKET_LUA
-    assert "math.max(now, last_update)" in valkey_module._TOKEN_BUCKET_WITH_SECONDARY_LUA
+    assert (
+        "math.max(now, last_update)" in valkey_module._TOKEN_BUCKET_WITH_SECONDARY_LUA
+    )
 
 
 def test_lagging_worker_does_not_mint_tokens_after_failover(

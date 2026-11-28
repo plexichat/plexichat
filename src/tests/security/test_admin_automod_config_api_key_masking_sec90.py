@@ -51,7 +51,9 @@ def _wire(monkeypatch, *, may_read_secrets, db_available=True) -> None:
             {"enabled": True, "ai": _AI_CONFIG} if key == "automod" else default
         ),
     )
-    monkeypatch.setattr(api, "get_db", (lambda: object()) if db_available else (lambda: None))
+    monkeypatch.setattr(
+        api, "get_db", (lambda: object()) if db_available else (lambda: None)
+    )
     from src.core.admin import permissions
 
     monkeypatch.setattr(

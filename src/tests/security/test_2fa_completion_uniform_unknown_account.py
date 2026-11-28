@@ -47,9 +47,7 @@ async def _refusal(exc):
     stub.complete_2fa.side_effect = exc
     with patch("src.api.routes.auth.two_factor.api.get_auth", return_value=stub):
         with pytest.raises(HTTPException) as caught:
-            await complete_2fa(
-                _Request(client=("1.2.3.4", 1234)), Response(), _body()
-            )
+            await complete_2fa(_Request(client=("1.2.3.4", 1234)), Response(), _body())
     assert stub.complete_2fa.call_count == 1  # non-vacuous: core was reached
     err = caught.value
     return (err.status_code, str(err.detail))

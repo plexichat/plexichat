@@ -61,7 +61,9 @@ def test_webhook_credential_reads_are_classified_as_auth_state():
     )
 
 
-def test_sibling_signing_key_rotation_not_masked_by_warm_cache(webhook_with_token, modules):
+def test_sibling_signing_key_rotation_not_masked_by_warm_cache(
+    webhook_with_token, modules
+):
     setup = webhook_with_token
     db = modules._db
     manager = setup["webhooks"]
@@ -89,19 +91,23 @@ def test_sibling_signing_key_rotation_not_masked_by_warm_cache(webhook_with_toke
         "UPDATE webhook_webhooks SET signing_key_public = ? WHERE id = ?",
         (new_public, wid),
     )
-    fresh = sqlite3.connect(db.config["path"]).execute(
-        "SELECT signing_key_public FROM webhook_webhooks WHERE id = ?", (wid,)
-    ).fetchone()[0]
+    fresh = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT signing_key_public FROM webhook_webhooks WHERE id = ?", (wid,))
+        .fetchone()[0]
+    )
     assert fresh == new_public, "rotation must really be committed"
 
     # The signature made with the retired key must now be denied even though
     # this worker still holds the warm pre-rotation public key in its cache.
-    assert (
-        manager.verify_payload(wid, payload, sig, ts, int(ts)) is False
-    ), "cached pre-rotation signing key kept an old-signature delivery valid"
+    assert manager.verify_payload(wid, payload, sig, ts, int(ts)) is False, (
+        "cached pre-rotation signing key kept an old-signature delivery valid"
+    )
 
 
-def test_sibling_token_regeneration_not_masked_by_warm_cache(webhook_with_token, modules):
+def test_sibling_token_regeneration_not_masked_by_warm_cache(
+    webhook_with_token, modules
+):
     setup = webhook_with_token
     db = modules._db
     manager = setup["webhooks"]
@@ -120,9 +126,11 @@ def test_sibling_token_regeneration_not_masked_by_warm_cache(webhook_with_token,
         "UPDATE webhook_webhooks SET token_hash = ? WHERE id = ?",
         (new_hash, wid),
     )
-    fresh = sqlite3.connect(db.config["path"]).execute(
-        "SELECT token_hash FROM webhook_webhooks WHERE id = ?", (wid,)
-    ).fetchone()[0]
+    fresh = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT token_hash FROM webhook_webhooks WHERE id = ?", (wid,))
+        .fetchone()[0]
+    )
     assert fresh == new_hash, "rotation must really be committed"
 
     with pytest.raises(InvalidWebhookTokenError):

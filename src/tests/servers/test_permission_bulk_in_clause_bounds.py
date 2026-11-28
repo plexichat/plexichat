@@ -40,9 +40,7 @@ class _RecordingDB:
                 for sid in params[1:]
             ]
         if "srv_member_roles mr" in q:
-            return [
-                {"server_id": mid - 10_000, "permissions": "{}"} for mid in params
-            ]
+            return [{"server_id": mid - 10_000, "permissions": "{}"} for mid in params]
         raise AssertionError(f"unexpected query: {q}")
 
 
@@ -64,10 +62,7 @@ def test_bulk_permissions_in_clauses_are_bounded():
         assert sql.count("?") <= _PERMISSION_BULK_CHUNK_SIZE + 1
         assert 0 < len(params) <= _PERMISSION_BULK_CHUNK_SIZE + 1
     base_ids = [
-        sid
-        for sql, params in db.calls
-        if "srv_servers s" in sql
-        for sid in params[1:]
+        sid for sql, params in db.calls if "srv_servers s" in sql for sid in params[1:]
     ]
     assert base_ids == server_ids
     role_ids = [
@@ -89,9 +84,7 @@ def test_bulk_permissions_member_in_is_bounded():
     result = _mgr(db).get_permissions_bulk(U1, server_ids)
 
     role_calls = [
-        (sql, params)
-        for sql, params in db.calls
-        if "srv_member_roles mr" in sql
+        (sql, params) for sql, params in db.calls if "srv_member_roles mr" in sql
     ]
     assert len(role_calls) == 1
     assert len(role_calls[0][1]) == _PERMISSION_BULK_CHUNK_SIZE

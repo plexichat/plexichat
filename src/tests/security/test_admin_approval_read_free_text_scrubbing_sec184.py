@@ -63,10 +63,21 @@ def _row_dict() -> dict:
 
 def _row_tuple(row: dict) -> tuple:
     keys = (
-        "id", "requested_by", "action_type", "target_type", "target_id",
-        "action_details", "status", "required_approvals", "current_approvals",
-        "approved_by", "rejected_by", "rejection_reason", "expires_at",
-        "created_at", "updated_at",
+        "id",
+        "requested_by",
+        "action_type",
+        "target_type",
+        "target_id",
+        "action_details",
+        "status",
+        "required_approvals",
+        "current_approvals",
+        "approved_by",
+        "rejected_by",
+        "rejection_reason",
+        "expires_at",
+        "created_at",
+        "updated_at",
     )
     return tuple(row[k] for k in keys)
 
@@ -102,7 +113,13 @@ def test_serialize_approval_row_scrubs_both_row_shapes(monkeypatch):
     dict_result = approvals._serialize_approval_row(row)
     tuple_result = approvals._serialize_approval_row(_row_tuple(row))
     for value in (dict_result, tuple_result):
-        for field in ("action_type", "target_type", "action_details", "status", "rejection_reason"):
+        for field in (
+            "action_type",
+            "target_type",
+            "action_details",
+            "status",
+            "rejection_reason",
+        ):
             _assert_clean(value[field], field)
         assert value["id"] == "42" and value["requested_by"] == "7"
         assert value["target_id"] == "99" and value["rejected_by"] is None
@@ -124,7 +141,13 @@ def test_list_and_detail_read_endpoints_scrub_controls(monkeypatch):
     payload = json.loads(listed.body)["approvals"][0]
     detail = asyncio.run(approvals.get_approval(_req(), 42))
     for value in (payload, detail):
-        for field in ("action_type", "target_type", "action_details", "status", "rejection_reason"):
+        for field in (
+            "action_type",
+            "target_type",
+            "action_details",
+            "status",
+            "rejection_reason",
+        ):
             _assert_clean(value[field], field)
 
 
@@ -133,7 +156,17 @@ def test_approval_comment_read_endpoint_scrubs_controls(monkeypatch):
     assert ESC in comment and SEP in comment
     monkeypatch.setattr(
         "src.api.get_db",
-        lambda: _DB([{"id": 5, "approval_id": 42, "admin_id": 7, "comment": comment, "created_at": 3}]),
+        lambda: _DB(
+            [
+                {
+                    "id": 5,
+                    "approval_id": 42,
+                    "admin_id": 7,
+                    "comment": comment,
+                    "created_at": 3,
+                }
+            ]
+        ),
     )
     _gate(monkeypatch)
     result = asyncio.run(approvals.get_approval_comments(_req(), 42, 10, 0))

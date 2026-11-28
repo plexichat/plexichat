@@ -339,9 +339,7 @@ def scrub_third_party_pii(
     # ``field in fields and field not in legally_required``, so output is
     # unchanged. Accept any iterable of field names for ``fields`` as before.
     scrub_fields: FrozenSet[str] = frozenset(fields) - required
-    pii_values = (
-        _collect_pii_values(value, scrub_fields) if scrub_inline else set()
-    )
+    pii_values = _collect_pii_values(value, scrub_fields) if scrub_inline else set()
     # Longest first so an overlapping value cannot leave a longer name behind
     # after a shorter prefix has already been replaced.
     tokens: Tuple[str, ...] = tuple(sorted(pii_values, key=len, reverse=True))

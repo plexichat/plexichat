@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
 import src.utils.common_utils.utils.logger as _clog
+
 for _name in ("debug", "info", "warning", "error", "critical"):
     setattr(_clog, _name, lambda *a, **k: None)
 
@@ -26,9 +27,7 @@ from src.core.migrations.manager import MigrationManager
 
 pytestmark = [pytest.mark.unit]
 
-APPLIED_SQL = (
-    "SELECT version FROM migrations_history WHERE status = ? ORDER BY version"
-)
+APPLIED_SQL = "SELECT version FROM migrations_history WHERE status = ? ORDER BY version"
 RECORDS_SQL = "SELECT * FROM migrations_history ORDER BY applied_at ASC"
 
 

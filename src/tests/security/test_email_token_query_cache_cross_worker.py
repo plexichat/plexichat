@@ -79,9 +79,7 @@ def _authoritative(path: str) -> int:
 def test_email_token_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_TOKEN_SQL) is True
     # Control: the fix is scoped, not a global cache shutdown.
-    assert (
-        _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
-    )
+    assert _query_reads_auth_state("SELECT id FROM srv_servers WHERE id = ?") is False
 
 
 def test_remote_token_redemption_is_not_masked_by_warm_query_cache(db):
@@ -110,9 +108,7 @@ def test_remote_token_redemption_is_not_masked_by_warm_query_cache(db):
     finally:
         sibling.close()
 
-    assert _authoritative(db.config["path"]) == 1, (
-        "redemption must really be committed"
-    )
+    assert _authoritative(db.config["path"]) == 1, "redemption must really be committed"
 
     # This worker re-checks the token. Before the fix the stale cached
     # ``used=0`` row is returned and the consumed reset credential is accepted.

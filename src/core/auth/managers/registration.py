@@ -120,9 +120,7 @@ class RegistrationMixin(AuthManagerProtocol):
                         f"{birth_date.day:02d}"
                     )
                     if canonical != dob:
-                        raise AuthError(
-                            "Invalid date format. Use YYYY-MM-DD", "dob"
-                        )
+                        raise AuthError("Invalid date format. Use YYYY-MM-DD", "dob")
                     # UTC date so the age gate answers the same day on every
                     # host regardless of each server's local zone.
                     today = datetime.now(timezone.utc)

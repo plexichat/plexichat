@@ -49,9 +49,7 @@ def test_default_oauth_state_has_256_bit_entropy(db):
 @pytest.mark.unit
 def test_undersized_config_cannot_weaken_oauth_state_or_nonce(db):
     """A short configured byte count must be clamped up, never honoured."""
-    manager = OAuthStateManager(
-        db, {"state_token_bytes": 4, "nonce_token_bytes": 4}
-    )
+    manager = OAuthStateManager(db, {"state_token_bytes": 4, "nonce_token_bytes": 4})
     state = manager.create_state(
         provider=PROVIDER, redirect_uri=REDIRECT, include_nonce=True
     )

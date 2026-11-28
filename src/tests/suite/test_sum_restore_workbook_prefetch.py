@@ -25,11 +25,10 @@ def test_restore_workbook_does_not_reload_or_re_gate(db, two_users, server_manag
     wb_id = int(manager.create_workbook(owner.id, "Restore prefetch")["id"])
     manager.delete_workbook(owner.id, wb_id)
 
-    with patch.object(
-        manager, "_workbook", wraps=manager._workbook
-    ) as workbook_reads, patch.object(
-        manager, "_authorize", wraps=manager._authorize
-    ) as authorize:
+    with (
+        patch.object(manager, "_workbook", wraps=manager._workbook) as workbook_reads,
+        patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+    ):
         out = manager.restore_workbook(owner.id, wb_id)
 
     # restore_workbook resolved + authorized the row itself (raw SELECT +
@@ -41,7 +40,9 @@ def test_restore_workbook_does_not_reload_or_re_gate(db, two_users, server_manag
     assert out["my_permissions"]["can_edit"] is True
 
 
-def test_restore_workbook_refreshes_mutated_fields(db, two_users, server_manager, monkeypatch):
+def test_restore_workbook_refreshes_mutated_fields(
+    db, two_users, server_manager, monkeypatch
+):
     owner, _ = two_users
     manager = _make_manager(db, server_manager)
     wb_id = int(manager.create_workbook(owner.id, "Restore refresh")["id"])
@@ -52,9 +53,7 @@ def test_restore_workbook_refreshes_mutated_fields(db, two_users, server_manager
 
     expected_updated = int(deleted_updated_at) + 5000
     frozen = expected_updated / 1000.0
-    monkeypatch.setattr(
-        manager_workbooks, "time", SimpleNamespace(time=lambda: frozen)
-    )
+    monkeypatch.setattr(manager_workbooks, "time", SimpleNamespace(time=lambda: frozen))
 
     out = manager.restore_workbook(owner.id, wb_id)
     fresh = manager.get_workbook(owner.id, wb_id)
@@ -88,11 +87,12 @@ def test_malformed_prefetch_falls_back_to_live_gate(db, two_users, server_manage
     # that int() would launder ("05", True) or that merely mismatch, then
     # fall back to the live-gated read.
     for spoof in ({"id": "05"}, {"id": True}, {"id": wb_id + 1}):
-        with patch.object(
-            manager, "_workbook", wraps=manager._workbook
-        ) as workbook_reads, patch.object(
-            manager, "_authorize", wraps=manager._authorize
-        ) as authorize:
+        with (
+            patch.object(
+                manager, "_workbook", wraps=manager._workbook
+            ) as workbook_reads,
+            patch.object(manager, "_authorize", wraps=manager._authorize) as authorize,
+        ):
             out = manager.get_workbook(owner.id, wb_id, workbook=spoof)
         assert workbook_reads.call_count == 1
         assert authorize.call_count == 1

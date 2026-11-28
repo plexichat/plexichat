@@ -19,9 +19,7 @@ def _run(manager, body):
         patch.object(migrations_route, "log_admin_mutation"),
     ):
         return asyncio.run(
-            migrations_route.run_migration(
-                MagicMock(), "025", body, manager=manager
-            )
+            migrations_route.run_migration(MagicMock(), "025", body, manager=manager)
         )
 
 

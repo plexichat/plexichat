@@ -33,12 +33,10 @@ def _make_2fa_user(auth_manager, username):
     "corrupt_expiry",
     [
         MAX_EXPIRY_MS + 1,  # out-of-range future epoch-ms -> "not expired"
-        "not-a-number",     # corrupt/non-numeric -> unhandled TypeError
+        "not-a-number",  # corrupt/non-numeric -> unhandled TypeError
     ],
 )
-def test_corrupt_2fa_challenge_expiry_fails_closed(
-    auth_manager, db, corrupt_expiry
-):
+def test_corrupt_2fa_challenge_expiry_fails_closed(auth_manager, db, corrupt_expiry):
     user, totp = _make_2fa_user(auth_manager, "guard_expiry_failclosed")
     manager = auth_manager._get_manager()
     challenge = manager._create_2fa_challenge(user.id, None, None, None)

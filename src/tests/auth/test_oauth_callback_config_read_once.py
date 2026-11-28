@@ -66,14 +66,17 @@ async def test_callback_reads_oauth_config_once_per_request():
         return default
 
     request = SimpleNamespace(cookies={}, headers={}, client=("1.2.3.4", 1))
-    with patch.object(oauth_mod.config_util, "get", side_effect=counting_get), \
-         patch.object(oauth_mod.httpx, "AsyncClient", return_value=_token_context()), \
-         patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()), \
-         patch.object(
-             oauth_mod, "verify_oauth_state",
-             return_value=(True, _state_record(), None),
-         ), \
-         patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"):
+    with (
+        patch.object(oauth_mod.config_util, "get", side_effect=counting_get),
+        patch.object(oauth_mod.httpx, "AsyncClient", return_value=_token_context()),
+        patch.object(oauth_mod.api, "get_auth", return_value=MagicMock()),
+        patch.object(
+            oauth_mod,
+            "verify_oauth_state",
+            return_value=(True, _state_record(), None),
+        ),
+        patch.object(oauth_mod, "_oauth_get_client_ip", return_value="1.2.3.4"),
+    ):
         try:
             await oauth_callback(
                 request,
@@ -95,7 +98,9 @@ def test_claim_gate_uses_passed_snapshot_without_rereading_config(monkeypatch):
     from src.api.routes.auth.oauth import _validate_id_token_claims
 
     def forbidden_get(key, default=None):
-        raise AssertionError("oauth config must not be re-read when a snapshot is passed")
+        raise AssertionError(
+            "oauth config must not be re-read when a snapshot is passed"
+        )
 
     monkeypatch.setattr(oauth_mod.config_util, "get", forbidden_get)
     now = int(time.time())

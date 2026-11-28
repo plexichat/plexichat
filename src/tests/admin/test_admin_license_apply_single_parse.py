@@ -52,15 +52,11 @@ def _license_b64():
 
 def _run_apply(monkeypatch, raw_key):
     """Run one license-apply request, returning the document parse calls."""
-    monkeypatch.setattr(
-        licensing_route, "check_host_restriction", lambda request: None
-    )
+    monkeypatch.setattr(licensing_route, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(
         licensing_route, "require_admin_permission", lambda request, scope: 1
     )
-    monkeypatch.setattr(
-        licensing_route, "_audit_license_action", lambda *a, **k: None
-    )
+    monkeypatch.setattr(licensing_route, "_audit_license_action", lambda *a, **k: None)
     monkeypatch.setattr(
         licensing_route, "_invalidate_license_derived_caches", lambda *a, **k: None
     )

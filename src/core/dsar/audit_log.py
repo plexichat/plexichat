@@ -31,6 +31,7 @@ _LOCAL_KEY_ID = "local"
 _DEFAULT_KEY_ID = "default"
 _MAX_KEY_CHARS = 256
 
+
 class DSARLog:
     """
     Hash-chained append-only audit log for DSAR operations.
@@ -144,9 +145,7 @@ class DSARLog:
                 return "", ""
             key = secrets.token_hex(32)
             try:
-                fd = os.open(
-                    str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-                )
+                fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
                 return self._load_local_key(mint=mint)  # another process won
             with os.fdopen(fd, "w", encoding="ascii") as handle:
@@ -410,7 +409,12 @@ class DSARLog:
                             content = json.dumps(entry, sort_keys=True)
                             checksum = self._chain_checksum(prev_hash, content)
                             entry["checksum"] = checksum
-                            record_line = content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
+                            record_line = (
+                                content[:-1]
+                                + ', "checksum": '
+                                + json.dumps(checksum)
+                                + "}"
+                            )
 
                             f.write(record_line + "\n")
                             f.flush()
@@ -482,7 +486,9 @@ class DSARLog:
                 content = json.dumps(entry, sort_keys=True)
                 checksum = self._chain_checksum(prev_hash, content)
                 entry["checksum"] = checksum
-                record_line = content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
+                record_line = (
+                    content[:-1] + ', "checksum": ' + json.dumps(checksum) + "}"
+                )
 
                 f.write(record_line + "\n")
                 f.flush()

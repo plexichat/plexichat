@@ -89,9 +89,7 @@ def _peer_soft_delete(path: str) -> None:
 def test_conversation_gate_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_CONVERSATION_SQL) is True
     assert (
-        _query_reads_auth_state(
-            "SELECT deleted FROM msg_conversations WHERE id = ?"
-        )
+        _query_reads_auth_state("SELECT deleted FROM msg_conversations WHERE id = ?")
         is True
     )
     # Control: the classification stays scoped to credential/revocation state.
@@ -116,7 +114,9 @@ def test_sibling_soft_delete_is_not_masked_by_warm_query_cache(db):
     # Pre-fix this returns the cached live row, so a deleted conversation keeps
     # authorizing artifact/message/reaction access for the cache TTL.
     fresh = db.fetch_one(_CONVERSATION_SQL, _PARAMS)
-    assert fresh is None, "stale live conversation survived a sibling-worker soft-delete"
+    assert fresh is None, (
+        "stale live conversation survived a sibling-worker soft-delete"
+    )
 
 
 def test_conversation_gate_read_does_not_warm_the_query_cache(db):

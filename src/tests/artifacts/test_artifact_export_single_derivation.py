@@ -63,7 +63,9 @@ def _run_html_export():
         mock.patch.object(exports_mod, "validate_export_format", lambda s: s),
         mock.patch.object(exports_mod, "_get_manager", lambda: manager),
         mock.patch.object(exports_mod, "authorize_artifact_access", lambda **k: None),
-        mock.patch.object(exports_mod, "_require_artifact_capability", lambda *a, **k: None),
+        mock.patch.object(
+            exports_mod, "_require_artifact_capability", lambda *a, **k: None
+        ),
         mock.patch.object(exports_mod, "_authorize_scope", lambda *a, **k: None),
         mock.patch.object(ae.json, "loads", counting_loads),
         request_cache_scope(),

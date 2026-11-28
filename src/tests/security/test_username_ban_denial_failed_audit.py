@@ -51,23 +51,47 @@ class _Body:
 def _sink():
     seen = []
 
-    def _log(db, admin_id, action, target_type, target_id, details,
-             ip_address=None, user_agent=None, status="success"):
-        seen.append((db, admin_id, action, status, target_type, target_id,
-                     details, ip_address, user_agent))
+    def _log(
+        db,
+        admin_id,
+        action,
+        target_type,
+        target_id,
+        details,
+        ip_address=None,
+        user_agent=None,
+        status="success",
+    ):
+        seen.append(
+            (
+                db,
+                admin_id,
+                action,
+                status,
+                target_type,
+                target_id,
+                details,
+                ip_address,
+                user_agent,
+            )
+        )
+
     return seen, _log
 
 
 def _deny(status_code):
     def _deny_impl(request, permission):
         raise HTTPException(status_code=status_code, detail="Insufficient permissions")
+
     return _deny_impl
 
 
 def _patches(sink, status_code=403):
     yield patch.object(security_route, "check_host_restriction", lambda request: None)
     yield patch.object(security_route, "require_admin_permission", _deny(status_code))
-    yield patch("src.api.routes.admin.utils.get_admin_from_token", lambda request: ADMIN_ID)
+    yield patch(
+        "src.api.routes.admin.utils.get_admin_from_token", lambda request: ADMIN_ID
+    )
     yield patch("src.api.get_db", lambda: DB)
     yield patch("src.core.admin.permissions.log_admin_action", sink)
 
@@ -88,7 +112,11 @@ def _assert_failed_row(seen, action, reason):
     db, admin_id, act, status, target_type, target_id, details, ip, ua = seen[0]
     assert db is DB
     assert (admin_id, act, status, target_type, target_id) == (
-        ADMIN_ID, action, "failed", "banned_username", None,
+        ADMIN_ID,
+        action,
+        "failed",
+        "banned_username",
+        None,
     )
     assert details == {"reason": reason}
     assert ip is None and ua is None

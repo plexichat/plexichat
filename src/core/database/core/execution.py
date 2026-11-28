@@ -544,6 +544,7 @@ def _query_reads_auth_session_state(query: str) -> bool:
     """True when a SELECT reads session credential / revocation state."""
     return bool(_AUTH_SESSION_STATE_TABLE_RE.search(query))
 
+
 # Admin-bearer sessions carry the authenticated admin id in ``admin_sessions``.
 # ``AdminAuthMixin.validate_session`` reads that row (with the caller's
 # ``admin_roles`` permission payloads joined in the same statement) through
@@ -583,8 +584,6 @@ _API_TOKEN_SCOPE_STATE_TABLE_RE = re.compile(
 def _query_reads_api_token_scope_state(query: str) -> bool:
     """True when a SELECT reads API-token scope grant / revocation state."""
     return bool(_API_TOKEN_SCOPE_STATE_TABLE_RE.search(query))
-
-
 
 
 # Bot rows carry the bearer-token hash and the ``disabled`` flag that gate
@@ -665,6 +664,7 @@ def _query_reads_passkey_challenge_state(query: str) -> bool:
     """True when a SELECT reads passkey-challenge single-use credential state."""
     return bool(_PASSKEY_CHALLENGE_STATE_TABLE_RE.search(query))
 
+
 # 2FA challenge rows are single-use bearer challenges: ``complete_2fa`` reads
 # ``auth_2fa_challenges`` and treats ``used = 0`` as the verdict that the
 # challenge is still redeemable for a fresh, fully authenticated session. The
@@ -713,7 +713,7 @@ def _query_reads_member_state(query: str) -> bool:
 # Word-boundary matching fails closed: an over-match only disables a
 # short-lived cache; an under-match re-opens the stale-grant window.
 _CHANNEL_OVERRIDE_STATE_TABLE_RE = re.compile(
-    r'\bsrv_channel_overrides\b', re.IGNORECASE
+    r"\bsrv_channel_overrides\b", re.IGNORECASE
 )
 
 
@@ -733,9 +733,7 @@ def _query_reads_channel_override_state(query: str) -> bool:
 # bypass both lookup and fill. Word-boundary matching fails closed: an
 # over-match only disables a short-lived cache; an under-match re-opens
 # the stale-invite window.
-_INVITE_STATE_TABLE_RE = re.compile(
-    r'\bsrv_invites\b', re.IGNORECASE
-)
+_INVITE_STATE_TABLE_RE = re.compile(r"\bsrv_invites\b", re.IGNORECASE)
 
 
 def _query_reads_invite_state(query: str) -> bool:
@@ -885,6 +883,7 @@ def _query_reads_admin_role_assignment_state(query: str) -> bool:
     """True when a SELECT reads admin role-assignment authz state."""
     return bool(_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE.search(query))
 
+
 # Stash share-grant rows carry the authorization state behind every stash item
 # access verdict. ``StashManagerBase._grant_permissions`` reads
 # ``permissions_json`` / ``revoked_at`` from ``stash_grants`` through
@@ -905,10 +904,6 @@ def _query_reads_stash_grant_state(query: str) -> bool:
     return bool(_STASH_GRANT_STATE_TABLE_RE.search(query))
 
 
-
-
-
-
 # Media-upload blocklist rows carry the ``reason``/``expires_at`` verdict read
 # by ``BlockingMixin.is_user_blocked`` through ``Database.fetch_one``
 # (``SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?``).
@@ -924,9 +919,7 @@ def _query_reads_stash_grant_state(query: str) -> bool:
 # an over-match only disables a short-lived cache; an under-match re-opens the
 # stale-blocklist window. Near-miss tables (``media_blocked_users_archive``,
 # ``media_blocked_hashes``) do not share this verdict and stay cacheable.
-_MEDIA_USER_BLOCK_STATE_TABLE_RE = re.compile(
-    r"\bmedia_blocked_users\b", re.IGNORECASE
-)
+_MEDIA_USER_BLOCK_STATE_TABLE_RE = re.compile(r"\bmedia_blocked_users\b", re.IGNORECASE)
 
 
 def _query_reads_media_user_block_state(query: str) -> bool:
@@ -1516,32 +1509,32 @@ class DatabaseExecutionMixin:
         # The consolidated _AUTH_STATE_TABLES matcher and every per-table
         # *_STATE helper below fail closed independently: honour both.
         cacheable = not (
-            _query_reads_auth_state(query) or
-            _query_reads_webhook_credentials(query) or
-            _query_reads_auth_token_state(query) or
-            _query_reads_ws_ticket_state(query) or
-            _query_reads_oauth_token_state(query) or
-            _query_reads_auth_session_state(query) or
-            _query_reads_admin_session_state(query) or
-            _query_reads_bot_token_state(query) or
-            _query_reads_api_token_scope_state(query) or
-            _query_reads_ban_state(query) or
-            _query_reads_passkey_credential_state(query) or
-            _query_reads_passkey_challenge_state(query) or
-            _query_reads_member_state(query) or
-            _query_reads_2fa_challenge_state(query) or
-            _query_reads_channel_override_state(query) or
-            _query_reads_invite_state(query) or
-            _query_reads_member_role_state(query) or
-            _query_reads_role_state(query) or
-            _query_reads_device_trust_state(query) or
-            _query_reads_auth_user_state(query) or
-            _query_reads_feature_state(query) or
-            _query_reads_ip_blocklist_state(query) or
-            _query_reads_admin_role_state(query) or
-            _query_reads_admin_role_assignment_state(query) or
-            _query_reads_media_user_block_state(query) or
-            _query_reads_stash_grant_state(query)
+            _query_reads_auth_state(query)
+            or _query_reads_webhook_credentials(query)
+            or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
+            or _query_reads_bot_token_state(query)
+            or _query_reads_api_token_scope_state(query)
+            or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
+            or _query_reads_member_state(query)
+            or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
+            or _query_reads_device_trust_state(query)
+            or _query_reads_auth_user_state(query)
+            or _query_reads_feature_state(query)
+            or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
+            or _query_reads_stash_grant_state(query)
         )
 
         cache_key = f"one:{query}:{params}"
@@ -1617,32 +1610,32 @@ class DatabaseExecutionMixin:
         # The consolidated _AUTH_STATE_TABLES matcher and every per-table
         # *_STATE helper below fail closed independently: honour both.
         cacheable = not (
-            _query_reads_auth_state(query) or
-            _query_reads_webhook_credentials(query) or
-            _query_reads_auth_token_state(query) or
-            _query_reads_ws_ticket_state(query) or
-            _query_reads_oauth_token_state(query) or
-            _query_reads_auth_session_state(query) or
-            _query_reads_admin_session_state(query) or
-            _query_reads_bot_token_state(query) or
-            _query_reads_api_token_scope_state(query) or
-            _query_reads_ban_state(query) or
-            _query_reads_passkey_credential_state(query) or
-            _query_reads_passkey_challenge_state(query) or
-            _query_reads_member_state(query) or
-            _query_reads_2fa_challenge_state(query) or
-            _query_reads_channel_override_state(query) or
-            _query_reads_invite_state(query) or
-            _query_reads_member_role_state(query) or
-            _query_reads_role_state(query) or
-            _query_reads_device_trust_state(query) or
-            _query_reads_auth_user_state(query) or
-            _query_reads_feature_state(query) or
-            _query_reads_ip_blocklist_state(query) or
-            _query_reads_admin_role_state(query) or
-            _query_reads_admin_role_assignment_state(query) or
-            _query_reads_media_user_block_state(query) or
-            _query_reads_stash_grant_state(query)
+            _query_reads_auth_state(query)
+            or _query_reads_webhook_credentials(query)
+            or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
+            or _query_reads_bot_token_state(query)
+            or _query_reads_api_token_scope_state(query)
+            or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
+            or _query_reads_member_state(query)
+            or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
+            or _query_reads_device_trust_state(query)
+            or _query_reads_auth_user_state(query)
+            or _query_reads_feature_state(query)
+            or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
+            or _query_reads_stash_grant_state(query)
         )
 
         cache_key = f"all:{query}:{params}"

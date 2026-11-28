@@ -75,9 +75,7 @@ def test_adding_scope_on_one_worker_denies_warm_verdict_on_another(
     # An IP inside the new scope is still allowed: the re-check recomputes the
     # real binding, it does not blanket-deny every cached verdict.
     assert (
-        mgr.verify_api_access_token(
-            token.token, ip_address=_ALLOWED_IP, user_agent=_UA
-        )
+        mgr.verify_api_access_token(token.token, ip_address=_ALLOWED_IP, user_agent=_UA)
         is True
     )
 

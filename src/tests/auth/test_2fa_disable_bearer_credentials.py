@@ -68,9 +68,7 @@ class TestTwoFactorDisableRevokesBearerCredentials:
             (secret_hash, app.id),
         )
         flow = _flow(db)
-        code = flow.create_authorization_code(
-            app.id, user.id, REDIRECT, ["identify"]
-        )
+        code = flow.create_authorization_code(app.id, user.id, REDIRECT, ["identify"])
         token = flow.exchange_code(
             app.id, secret, cast(Any, code.code), REDIRECT
         ).access_token

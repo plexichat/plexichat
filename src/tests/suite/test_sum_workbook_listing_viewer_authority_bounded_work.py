@@ -70,9 +70,7 @@ def _project_page(mgr, rows, grants):
         clear_request_cache()
         for row in rows:
             results.append(
-                mgr._viewer_permissions(
-                    _USER, row["id"], workbook=row, grants=grants
-                )
+                mgr._viewer_permissions(_USER, row["id"], workbook=row, grants=grants)
             )
     return results
 
@@ -132,7 +130,9 @@ def test_non_member_page_fails_closed_and_is_reused():
 
     results = _project_page(mgr, rows, frozenset())
 
-    assert all(r["can_view"] is True and r["reason"] == "not_authorized" for r in results)
+    assert all(
+        r["can_view"] is True and r["reason"] == "not_authorized" for r in results
+    )
     assert len(servers.member_calls) == 1, servers.member_calls
     assert servers.manage_calls == [], servers.manage_calls
 

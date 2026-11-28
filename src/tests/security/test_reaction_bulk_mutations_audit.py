@@ -150,8 +150,8 @@ def test_bulk_removal_is_audited_with_authenticated_actor(
     assert fake.calls == [expected_call]
     assert len(seen) == 1, "successful bulk removal must reach the audit sink"
     args, kw = seen[0]
-    assert args[0] is req                  # request passed through unchanged
-    assert args[1] == USER_ID              # server-authenticated actor (int)
+    assert args[0] is req  # request passed through unchanged
+    assert args[1] == USER_ID  # server-authenticated actor (int)
     assert args[2] == action
     assert args[3] == "message"
     assert kw["target_id"] == MESSAGE_ID

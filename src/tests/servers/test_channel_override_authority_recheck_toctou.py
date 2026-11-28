@@ -83,9 +83,7 @@ def test_override_denied_when_manage_revoked_in_gap(server_manager, two_users):
     server, owner, actor, editor_role, channel, target_role = _setup(
         server_manager, two_users
     )
-    assert (
-        server_manager.has_permission(actor.id, server.id, "channels.manage") is True
-    )
+    assert server_manager.has_permission(actor.id, server.id, "channels.manage") is True
 
     # Count the actor's own channels.manage gate (early + re-derived under lock).
     real_require = server_manager.require_permission

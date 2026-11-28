@@ -6,6 +6,7 @@ from typing import List, Literal, Optional, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from ..policy_types import UIText
 from ..common import SnowflakeID, SnowflakeIDParam
+
 # Mirror the server-facing HTTP ceiling: rule actions are persisted as JSON,
 # scanned on every message check and replayed on worker start.
 from ..servers import MAX_AUTOMOD_ACTIONS

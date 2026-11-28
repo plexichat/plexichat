@@ -43,11 +43,7 @@ def _call(monkeypatch, result):
     monkeypatch.setattr(join_route, "_require_manage", lambda request, user: 1)
     monkeypatch.setattr(join_route, "_get_manager", lambda request: _Manager(result))
     with pytest.raises(join_route.JoinApiError) as exc:
-        asyncio.run(
-            join_route.send_join_message(
-                _Request(), "123", SimpleNamespace()
-            )
-        )
+        asyncio.run(join_route.send_join_message(_Request(), "123", SimpleNamespace()))
     return exc.value
 
 

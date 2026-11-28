@@ -86,6 +86,7 @@ def test_scope_without_channel_id_keeps_server_widening():
 
 def test_probe_unavailable_keeps_existing_fallback():
     """An unavailable authoritative probe preserves the prior policy."""
+
     class _NoProbe(_Servers):
         channel_exists = None
 
@@ -101,6 +102,7 @@ def test_probe_unavailable_keeps_existing_fallback():
 
 def test_unknown_channel_keeps_server_widening():
     """No DM participants -> not proven to be a DM; keep the fallback policy."""
+
     class _NoParticipants(_Messaging):
         def get_participant_ids(self, channel_id):
             return []

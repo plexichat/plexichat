@@ -61,9 +61,7 @@ class _FakeManager:
     def rename_sheet(self, user_id, workbook_id, sheet_id, name):
         if int(user_id) != _OWNER_ID:
             raise SumPermissionError("not the workbook owner")
-        self.renamed.append(
-            (int(user_id), int(workbook_id), int(sheet_id), str(name))
-        )
+        self.renamed.append((int(user_id), int(workbook_id), int(sheet_id), str(name)))
         return {"id": str(sheet_id), "name": str(name)}
 
     def delete_sheet(self, user_id, workbook_id, sheet_id):

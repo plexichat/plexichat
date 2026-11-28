@@ -76,9 +76,7 @@ def test_create_pack_denied_when_manage_revoked_in_gap(
     sticker_manager, server_manager, two_users, test_db
 ):
     server, owner, actor, role = _setup(server_manager, two_users)
-    assert (
-        server_manager.has_permission(actor.id, server.id, "server.manage") is True
-    )
+    assert server_manager.has_permission(actor.id, server.id, "server.manage") is True
 
     real_has, calls = _revoke_in_gap(server_manager, owner, actor, role, _REVOKED)
     try:

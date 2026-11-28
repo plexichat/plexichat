@@ -31,5 +31,7 @@ def test_parseable_sources_keep_distinct_canonical_buckets():
     """Folding junk must not merge legitimate, distinct hosts."""
     assert canonical_rate_limit_ip("192.0.2.10") == "192.0.2.10"
     assert canonical_rate_limit_ip("2001:db8::1") == "2001:db8::1"
-    assert canonical_rate_limit_ip("192.0.2.10") != canonical_rate_limit_ip("192.0.2.11")
+    assert canonical_rate_limit_ip("192.0.2.10") != canonical_rate_limit_ip(
+        "192.0.2.11"
+    )
     assert canonical_rate_limit_ip("192.0.2.10") != UNKNOWN_IP_PRINCIPAL

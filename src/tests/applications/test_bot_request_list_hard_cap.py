@@ -58,8 +58,10 @@ def _call(method, **kwargs):
 def test_request_page_query_is_hard_capped():
     db = _CountingDB()
     result = BotManagementMixin.get_bot_requests(
-        SimpleNamespace(_db=db), server_id=SERVER,
-        limit=MAX_BOT_REQUEST_PAGE, offset=7,
+        SimpleNamespace(_db=db),
+        server_id=SERVER,
+        limit=MAX_BOT_REQUEST_PAGE,
+        offset=7,
     )
     assert [r.id for r in result] == [101]
     query, params = db.calls[0]
@@ -102,9 +104,11 @@ def test_route_forwards_bounded_params():
             return []
 
     apps = _Applications()
-    with patch("src.api.routes.bots._require_server_manage"), \
-         patch("src.api.routes.bots.require_user_token"), \
-         patch("src.api.routes.bots.applications", apps):
+    with (
+        patch("src.api.routes.bots._require_server_manage"),
+        patch("src.api.routes.bots.require_user_token"),
+        patch("src.api.routes.bots.applications", apps),
+    ):
         result = _call(
             routes.list_bot_requests,
             server_id=str(SERVER),

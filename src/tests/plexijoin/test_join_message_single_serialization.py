@@ -69,9 +69,7 @@ def test_send_join_message_serializes_envelope_once(monkeypatch):
     monkeypatch.setattr(json, "dumps", counting)
 
     result = asyncio.run(
-        join_route.send_join_message(
-            _Request(body), "123", SimpleNamespace()
-        )
+        join_route.send_join_message(_Request(body), "123", SimpleNamespace())
     )
 
     assert result == {"success": True}

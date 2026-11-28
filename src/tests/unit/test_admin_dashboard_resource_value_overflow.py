@@ -43,10 +43,12 @@ def test_resource_value_has_ellipsis_overflow_guard():
 
 def test_resource_card_value_container_can_shrink():
     css = CSS.read_text(encoding="utf-8")
-    assert re.search(r"(?m)^\s*display:\s*flex\s*;", _rule_body(css, ".resource-card")), (
-        "the resource card must stay a flex row of icon + value container"
-    )
-    assert re.search(r"(?m)^\s*min-width:\s*0\s*;", _rule_body(css, ".resource-card > div")), (
+    assert re.search(
+        r"(?m)^\s*display:\s*flex\s*;", _rule_body(css, ".resource-card")
+    ), "the resource card must stay a flex row of icon + value container"
+    assert re.search(
+        r"(?m)^\s*min-width:\s*0\s*;", _rule_body(css, ".resource-card > div")
+    ), (
         "the inner flex item must allow min-width:0 so the value can shrink and ellipsize"
     )
 
@@ -54,9 +56,15 @@ def test_resource_card_value_container_can_shrink():
 def test_resource_value_holds_dynamic_long_text():
     html = HTML.read_text(encoding="utf-8")
     js = JS.read_text(encoding="utf-8")
-    assert 'class="resource-value"' in html, "expected resource-value elements in the dashboard"
+    assert 'class="resource-value"' in html, (
+        "expected resource-value elements in the dashboard"
+    )
     for element_id in ("dash-memory", "dash-uptime"):
-        assert f'id="{element_id}"' in html, f"expected {element_id} resource value in HTML"
-        assert f"setText('{element_id}'" in js, f"expected {element_id} to be populated dynamically"
+        assert f'id="{element_id}"' in html, (
+            f"expected {element_id} resource value in HTML"
+        )
+        assert f"setText('{element_id}'" in js, (
+            f"expected {element_id} to be populated dynamically"
+        )
     assert "toFixed(1)" in js, "memory value can render a long '<n>.0 GB' string"
     assert "86400" in js, "uptime value can render a long '<n>d <n>h' string"

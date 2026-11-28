@@ -56,6 +56,7 @@ def _call(method, **kwargs):
     result = method(**kwargs)
     if inspect.isawaitable(result):
         import asyncio
+
         return asyncio.run(result)
     return result
 
@@ -63,6 +64,7 @@ def _call(method, **kwargs):
 @pytest.fixture
 def backend_guarded(monkeypatch):
     """Fail loudly if a handler reaches the channel backend after the gate."""
+
     def _unexpected(*args, **kwargs):
         raise _ReachedBackend()
 
@@ -91,7 +93,9 @@ _WRITES = [
 
 
 @pytest.mark.parametrize("factory,kwargs", _WRITES, ids=["create", "update", "delete"])
-def test_bot_token_rejected_before_owner_channel_write(factory, kwargs, backend_guarded):
+def test_bot_token_rejected_before_owner_channel_write(
+    factory, kwargs, backend_guarded
+):
     with pytest.raises(HTTPException) as exc:
         _call(factory(), current_user=_BOT, **kwargs)
     assert exc.value.status_code == 403

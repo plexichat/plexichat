@@ -64,8 +64,12 @@ class _CountingPolls:
             POLL_ID: PollResults(
                 poll=_poll(),
                 options=[
-                    PollOption(id=10, poll_id=POLL_ID, text="a", position=0, vote_count=2),
-                    PollOption(id=11, poll_id=POLL_ID, text="b", position=1, vote_count=0),
+                    PollOption(
+                        id=10, poll_id=POLL_ID, text="a", position=0, vote_count=2
+                    ),
+                    PollOption(
+                        id=11, poll_id=POLL_ID, text="b", position=1, vote_count=0
+                    ),
                 ],
                 total_votes=2,
                 user_voted=True,

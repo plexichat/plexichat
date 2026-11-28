@@ -108,15 +108,25 @@ def test_route_forwards_bounded_params():
 
         def get_invites(self, actor, sid, limit=None, offset=0):
             self.calls.append((actor, sid, limit, offset))
-            return [SimpleNamespace(
-                code="abc123", server_id=SERVER, channel_id=10,
-                inviter_id=INVITER, uses=0, max_uses=0, max_age=86400,
-                temporary=False, created_at=1, expires_at=None,
-            )]
+            return [
+                SimpleNamespace(
+                    code="abc123",
+                    server_id=SERVER,
+                    channel_id=10,
+                    inviter_id=INVITER,
+                    uses=0,
+                    max_uses=0,
+                    max_age=86400,
+                    temporary=False,
+                    created_at=1,
+                    expires_at=None,
+                )
+            ]
 
     servers = _Servers()
-    with patch("src.api.get_servers", return_value=servers), patch(
-        "src.api.get_auth", return_value=None
+    with (
+        patch("src.api.get_servers", return_value=servers),
+        patch("src.api.get_auth", return_value=None),
     ):
         result = _call(
             routes.get_server_invites,

@@ -47,7 +47,9 @@ def _patch(monkeypatch, declared_size, media_size, metadata):
         upload_routes.config,
         "get",
         lambda section, default=None: (
-            {"max_artifact_size_mb": _CAP_MB} if section == "artifacts" else default or {}
+            {"max_artifact_size_mb": _CAP_MB}
+            if section == "artifacts"
+            else default or {}
         ),
     )
 
@@ -64,7 +66,11 @@ def _patch(monkeypatch, declared_size, media_size, metadata):
                     "metadata": json.dumps(metadata),
                 }
             if "media_files" in sql:
-                return {"id": 900, "size": media_size, "deleted": 0} if media_size is not None else None
+                return (
+                    {"id": 900, "size": media_size, "deleted": 0}
+                    if media_size is not None
+                    else None
+                )
             if "msg_messages" in sql:
                 return {"conversation_id": 100, "author_id": 7}
             if "msg_conversations" in sql:

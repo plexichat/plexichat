@@ -19,13 +19,16 @@ class _CountingFileDB:
     def __init__(self, rows_by_filename, fail_on_chunk=None):
         self._rows = rows_by_filename
         self._fail_on_chunk = fail_on_chunk
-        self.bulk_calls = []    # (placeholder_count, params tuple)
+        self.bulk_calls = []  # (placeholder_count, params tuple)
         self.single_calls = []  # filename
 
     def fetch_all(self, query, params=()):
         n = query.count("?")
         self.bulk_calls.append((n, tuple(params)))
-        if self._fail_on_chunk is not None and len(self.bulk_calls) == self._fail_on_chunk:
+        if (
+            self._fail_on_chunk is not None
+            and len(self.bulk_calls) == self._fail_on_chunk
+        ):
             raise RuntimeError("simulated backend parameter limit")
         return [self._rows[name] for name in params if name in self._rows]
 
@@ -36,8 +39,24 @@ class _CountingFileDB:
 
 
 def _row(i, name):
-    return (i, name, name, "image/png", 1, "image", "local", "p/" + name,
-            "sum" + str(i), 7, 1000, "{}", "clean", None, 0, None)
+    return (
+        i,
+        name,
+        name,
+        "image/png",
+        1,
+        "image",
+        "local",
+        "p/" + name,
+        "sum" + str(i),
+        7,
+        1000,
+        "{}",
+        "clean",
+        None,
+        0,
+        None,
+    )
 
 
 class _StubStorage:
@@ -50,6 +69,7 @@ class _StubStorage:
 
 def _make_manager(db):
     from src.core.media.manager import MediaManager
+
     m = MediaManager.__new__(MediaManager)
     m._db = db
     m._messaging = None

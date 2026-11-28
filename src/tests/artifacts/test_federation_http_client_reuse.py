@@ -97,8 +97,7 @@ def test_many_sends_construct_one_client(transport):
     assert len(_Client.posts) == _SENDS
     assert all(url == _ENDPOINT + _PATH for url, _ in _Client.posts)
     assert all(
-        kwargs["headers"].get("x-plexijoin-signature")
-        for _, kwargs in _Client.posts
+        kwargs["headers"].get("x-plexijoin-signature") for _, kwargs in _Client.posts
     )
     # Pool safety flags are unchanged from the old per-call client.
     assert transport._http_client.kwargs["trust_env"] is False

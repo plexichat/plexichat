@@ -57,6 +57,6 @@ def test_audit_table_holds_unbounded_text_without_scroll_wrapper():
     assert "esc(l.details||'')" in js, (
         "the audit details cell is populated from an unbounded API details string"
     )
-    assert '<th>Details</th>' in html, (
+    assert "<th>Details</th>" in html, (
         "expected the unbounded Details column in the audit table"
     )

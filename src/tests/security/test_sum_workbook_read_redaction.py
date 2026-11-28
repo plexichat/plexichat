@@ -82,7 +82,9 @@ async def test_workbook_list_read_redacts_stored_secret(monkeypatch):
 async def test_workbook_detail_read_redacts_stored_secret(monkeypatch):
     _fake_manager(monkeypatch, _CANARY_TITLE)
     result = await workbooks_mod.get_workbook(workbook_id="1", current_user=_user())
-    assert _SECRET not in result.title, "stored credential leaked via workbook title read"
+    assert _SECRET not in result.title, (
+        "stored credential leaked via workbook title read"
+    )
     assert "[REDACTED]" in result.title
 
 

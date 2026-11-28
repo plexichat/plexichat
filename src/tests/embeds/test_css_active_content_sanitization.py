@@ -23,7 +23,7 @@ pytestmark = [pytest.mark.security, pytest.mark.unit]
     [
         '<style>@import "https://attacker.test/x.css";</style>',
         "<STYLE>@IMPORT url(https://attacker.test/x.css);</STYLE>",
-        '<style>body{background:expression(alert(1))}</style>',
+        "<style>body{background:expression(alert(1))}</style>",
         '<div style="background:url(https://attacker.test/beacon)">hi</div>',
         '&#60;style&#62;@import "https://attacker.test/x.css";&#60;/style&#62;',
         'java\u200bscript:/*<style>@import "https://attacker.test/x.css";',

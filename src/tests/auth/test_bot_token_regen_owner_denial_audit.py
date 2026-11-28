@@ -55,9 +55,7 @@ def test_cross_owner_token_regen_emits_failed_audit_row(
     with pytest.raises(PermissionDeniedError):
         auth_manager.regenerate_bot_token(attacker.id, bot.id)
 
-    new_rows = [
-        row for row in _audit_rows(db, attacker.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, attacker.id) if row["id"] not in before]
     denied = [
         row
         for row in new_rows
@@ -85,9 +83,7 @@ def test_owner_token_regen_still_emits_success_audit(db, auth_manager, test_user
     bot = auth_manager.create_bot(test_user.id, _bot_name("owner"), "Owner Bot")
     before = {row["id"] for row in _audit_rows(db, test_user.id)}
     auth_manager.regenerate_bot_token(test_user.id, bot.id)
-    new_rows = [
-        row for row in _audit_rows(db, test_user.id) if row["id"] not in before
-    ]
+    new_rows = [row for row in _audit_rows(db, test_user.id) if row["id"] not in before]
     assert any(
         row["event_type"] == "bot_token_regenerated" and row["success"] == 1
         for row in new_rows

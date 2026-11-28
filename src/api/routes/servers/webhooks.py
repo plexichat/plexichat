@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+
 # Bot credentials carry their human owner's ``user_id`` (the bot account
 # lives in ``account_id``). Listing webhooks authorizes against that owner's
 # server roles, so only a real user credential may act as the owner here --
@@ -11,6 +12,7 @@ from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import WebhookResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse
 from src.core.security.hardening import parse_id
+
 # Non-admin list reads echo the stored webhook ``name`` verbatim; scrub
 # a credential pasted into an older row so it cannot reach a regular user.
 from src.core.telemetry.scrubbing import redact_secrets

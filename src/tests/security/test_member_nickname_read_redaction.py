@@ -59,7 +59,9 @@ def test_member_nickname_read_redacts_stored_secret(monkeypatch):
     result = _run(monkeypatch, _CANARY)
     row = result.items[0]
     assert "Q3 triage" in row.nickname
-    assert _SECRET not in row.nickname, "stored credential leaked via member nickname read"
+    assert _SECRET not in row.nickname, (
+        "stored credential leaked via member nickname read"
+    )
     assert "[REDACTED]" in row.nickname
 
 

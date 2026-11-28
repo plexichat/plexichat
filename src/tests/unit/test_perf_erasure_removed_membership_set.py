@@ -123,9 +123,7 @@ def test_purge_removed_order_and_skip_rules_unchanged(monkeypatch):
         return []
 
     monkeypatch.setattr(erasure, "_rows", fake_rows)
-    monkeypatch.setattr(
-        erasure, "_shared_conversation_ids", lambda db, ids, uid: set()
-    )
+    monkeypatch.setattr(erasure, "_shared_conversation_ids", lambda db, ids, uid: set())
     monkeypatch.setattr(
         erasure, "_live_channel_conversation_ids", lambda db, ids: set()
     )

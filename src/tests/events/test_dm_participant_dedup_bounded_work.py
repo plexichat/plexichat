@@ -92,8 +92,7 @@ def test_dm_audience_dedup_uses_set_membership():
                     linear_scans.append((node.lineno, ast.unparse(node)))
 
     assert not linear_scans, (
-        "O(n^2) linear membership against a growing audience list: "
-        f"{linear_scans}"
+        f"O(n^2) linear membership against a growing audience list: {linear_scans}"
     )
 
 

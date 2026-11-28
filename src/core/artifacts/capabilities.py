@@ -30,8 +30,11 @@ _CLIENT_TRANSCRIPTION_CONFIG_ERROR = "Voice transcription is misconfigured"
 
 def _safe_transcription_config_error(error: object) -> str:
     """Return a client-safe transcription config error, never raw exception text."""
-    return _CLIENT_TRANSCRIPTION_CONFIG_ERROR if error else "Invalid transcription configuration"
-
+    return (
+        _CLIENT_TRANSCRIPTION_CONFIG_ERROR
+        if error
+        else "Invalid transcription configuration"
+    )
 
 
 class CapabilityState(str, Enum):

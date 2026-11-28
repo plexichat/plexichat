@@ -90,7 +90,11 @@ def test_any_chunk_failure_retries_the_full_mapping():
 
     assert client.hmset("h", mapping) is True
     assert [len(call) for call in handle.hset_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 100
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        100,
     ]
     retried = _flatten(handle.hset_calls[2:])
     assert retried == _encoded(mapping)
@@ -116,7 +120,11 @@ async def test_async_hmset_bounds_chunks_and_retries_in_full():
 
     assert await client.ahmset("h", mapping) is True
     assert [len(call) for call in handle.hset_calls] == [
-        _CHUNK, _CHUNK, _CHUNK, _CHUNK, 1
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        _CHUNK,
+        1,
     ]
     assert _flatten(handle.hset_calls[2:]) == _encoded(mapping)
     assert handle.fields == _encoded(mapping)

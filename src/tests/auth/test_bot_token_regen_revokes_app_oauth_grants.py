@@ -132,12 +132,16 @@ class TestBotTokenRotationRetiresAppGrants:
         )
         assert row_a["revoked"] == 1
         assert row_b["revoked"] == 0, "rotation revoked an unrelated bot's grants"
-        assert flow_b.verify_access_token(token_b.access_token)["user_id"] == test_user.id
+        assert (
+            flow_b.verify_access_token(token_b.access_token)["user_id"] == test_user.id
+        )
 
     def test_code_revoke_failure_rolls_back_rotation(
         self, app_manager, auth_manager, test_user, monkeypatch
     ):
-        app, secret, bot, flow = _setup(app_manager, auth_manager, test_user, "rollback")
+        app, secret, bot, flow = _setup(
+            app_manager, auth_manager, test_user, "rollback"
+        )
         code = flow.create_authorization_code(
             app.id, test_user.id, REDIRECT, ["identify"]
         )

@@ -40,9 +40,7 @@ _VERDICT_SQL = (
     "SELECT expires_at FROM auth_ip_blacklist "
     "WHERE ip_index = ? OR (ip_index = ? AND ? != '')"
 )
-_LIST_SQL = (
-    "SELECT * FROM auth_ip_blacklist ORDER BY blocked_at DESC LIMIT ? OFFSET ?"
-)
+_LIST_SQL = "SELECT * FROM auth_ip_blacklist ORDER BY blocked_at DESC LIMIT ? OFFSET ?"
 _IP_INDEX = "sec190-ip-index"
 _LEGACY_INDEX = ""
 _PARAMS = (_IP_INDEX, _LEGACY_INDEX, _LEGACY_INDEX)
@@ -109,8 +107,7 @@ def test_ip_blocklist_state_reads_are_classified():
         is False
     )
     assert (
-        _query_reads_ip_blocklist_state("SELECT id FROM srv_bans WHERE id = ?")
-        is False
+        _query_reads_ip_blocklist_state("SELECT id FROM srv_bans WHERE id = ?") is False
     )
     assert _query_reads_ip_blocklist_state("SELECT 1 AS x") is False
 
@@ -163,9 +160,7 @@ def test_warm_blocked_verdict_cannot_mask_sibling_unblock(clean_ip):
 
     _force_stale(db, _PARAMS, warm)
 
-    _remote_write(
-        db, "DELETE FROM auth_ip_blacklist WHERE ip_index = ?", (_IP_INDEX,)
-    )
+    _remote_write(db, "DELETE FROM auth_ip_blacklist WHERE ip_index = ?", (_IP_INDEX,))
     assert _committed_expires(db) is None
     conn = sqlite3.connect(db.config["path"])
     try:

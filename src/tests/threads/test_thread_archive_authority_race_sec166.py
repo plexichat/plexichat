@@ -195,8 +195,7 @@ def test_demoted_moderator_cannot_archive_on_stale_grant(monkeypatch):
     assert "threads.manage" in guards[0]
     # No status-changing UPDATE ran after the lost race.
     assert not any(
-        sql.startswith("UPDATE thread_threads SET state")
-        for sql, _ in db.executed
+        sql.startswith("UPDATE thread_threads SET state") for sql, _ in db.executed
     )
 
 

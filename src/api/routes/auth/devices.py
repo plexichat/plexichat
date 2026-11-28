@@ -10,6 +10,7 @@ from src.core.security.hardening import HardeningViolation
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.policy_types import UIText
 from src.api.routes.users.helpers import require_user_token
+
 # User self-service device-trust mutations are security-state changes:
 # record them in the shared audit sink with the token-authenticated actor
 # and the device (fingerprint) the operator changed.

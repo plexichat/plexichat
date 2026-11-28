@@ -28,9 +28,7 @@ def _freeze(auth_manager, label):
 
 
 def _entries(path):
-    return [
-        json.loads(line) for line in path.read_text().splitlines() if line.strip()
-    ]
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def test_one_failing_account_does_not_abort_batch_and_is_audited(

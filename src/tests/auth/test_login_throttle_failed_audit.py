@@ -30,10 +30,7 @@ from src.core.auth.models import AuditEventType
 def _rows(db, user_id=None):
     if user_id is None:
         return [
-            dict(r)
-            for r in db.fetch_all(
-                "SELECT * FROM auth_audit_log ORDER BY id"
-            )
+            dict(r) for r in db.fetch_all("SELECT * FROM auth_audit_log ORDER BY id")
         ]
     return [
         dict(r)
@@ -56,8 +53,7 @@ def _throttle_row(new_rows):
         and r["details_encrypted"]
     ]
     assert len(failed) == 1, (
-        "a throttled login must emit exactly one failed audit row, "
-        f"got {new_rows!r}"
+        f"a throttled login must emit exactly one failed audit row, got {new_rows!r}"
     )
     return failed[0]
 
@@ -88,9 +84,7 @@ def test_global_ip_throttle_emits_failed_audit_row(db, auth_manager, monkeypatch
     assert row["user_id"] is None
 
     details = json.loads(
-        mgr.crypto.decrypt_data(
-            row["details_encrypted"], context=str(row["id"])
-        )
+        mgr.crypto.decrypt_data(row["details_encrypted"], context=str(row["id"]))
     )
     assert details == {"reason": "source_ip_credential_stuffing_throttle"}
     serialised = repr(new_rows) + repr(details)
@@ -127,9 +121,7 @@ def test_per_user_ip_throttle_emits_failed_audit_row(
     assert row["user_id"] == test_user.id
 
     details = json.loads(
-        mgr.crypto.decrypt_data(
-            row["details_encrypted"], context=str(row["id"])
-        )
+        mgr.crypto.decrypt_data(row["details_encrypted"], context=str(row["id"]))
     )
     assert details == {"reason": "per_user_ip_throttle"}
     serialised = repr(new_rows) + repr(details)

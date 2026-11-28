@@ -46,8 +46,7 @@ BASELINE_INDEX_DDL = (
 # BookmarkService.list_bookmarks: equality filters, newest-first with a limit.
 # Concrete params drive both EXPLAIN and the parity checks.
 USER_LIST_QUERY = (
-    "SELECT * FROM user_bookmarks WHERE user_id = ? "
-    "ORDER BY created_at DESC LIMIT ?"
+    "SELECT * FROM user_bookmarks WHERE user_id = ? ORDER BY created_at DESC LIMIT ?"
 )
 USER_LIST_PARAMS = (3, 50)
 CONV_LIST_QUERY = (
@@ -60,9 +59,7 @@ CONV_LIST_PARAMS = (3, 4, 50)
 # must not steal them.
 COUNT_QUERY = "SELECT COUNT(*) FROM user_bookmarks WHERE user_id = ?"
 COUNT_PARAMS = (3,)
-EXISTS_QUERY = (
-    "SELECT 1 FROM user_bookmarks WHERE user_id = ? AND message_id = ?"
-)
+EXISTS_QUERY = "SELECT 1 FROM user_bookmarks WHERE user_id = ? AND message_id = ?"
 EXISTS_PARAMS = (3, 10)
 
 
@@ -159,9 +156,7 @@ class TestBookmarkListIndexes:
             definition = f"{table}({', '.join(columns)})"
             assert f"CREATE INDEX IF NOT EXISTS {name}\n    ON {definition}" in (
                 SCHEMA_SQLITE
-            ) or f"CREATE INDEX IF NOT EXISTS {name} ON {definition}" in (
-                SCHEMA_SQLITE
-            )
+            ) or f"CREATE INDEX IF NOT EXISTS {name} ON {definition}" in (SCHEMA_SQLITE)
 
     def test_up_is_idempotent(self, indexed_db):
         # CREATE INDEX IF NOT EXISTS must let a re-run (or a fresh install that
@@ -170,9 +165,9 @@ class TestBookmarkListIndexes:
 
     def test_down_drops_only_migration_indexes(self, indexed_db):
         _load_migration().down(_Db(indexed_db))
-        remaining = {row[1] for row in indexed_db.execute(
-            "PRAGMA index_list('user_bookmarks')"
-        )}
+        remaining = {
+            row[1] for row in indexed_db.execute("PRAGMA index_list('user_bookmarks')")
+        }
         assert not set(INDEX_NAMES) & remaining
         assert "idx_bookmark_user" in remaining
         assert "sqlite_autoindex_user_bookmarks_1" in remaining

@@ -51,7 +51,9 @@ class TestLeaveConversationRemainingCount:
         assert all("conversation_id" in q.lower() for q, _ in count_queries)
         assert messaging_manager.get_conversation(group.id, owner.id) is not None
 
-    def test_count_by_conversation_returns_scalar(self, db, messaging_manager, two_users):
+    def test_count_by_conversation_returns_scalar(
+        self, db, messaging_manager, two_users
+    ):
         user1, user2 = two_users
         dm = messaging_manager.create_dm(user1.id, user2.id)
         repo = messaging_manager._conversation_svc._participant_svc._repo

@@ -29,12 +29,12 @@ class _FakeDB:
 
 
 UNSAFE_BASE_URLS = [
-    "https://user:pass@cdn.example.com",          # embedded credentials
+    "https://user:pass@cdn.example.com",  # embedded credentials
     "https://169.254.169.254\\@cdn.example.com",  # backslash authority
-    "https://cdn.example.com/\nX: 1",             # control characters
-    "javascript:alert(1)",                        # non-http scheme
-    "//cdn.example.com/assets",                   # protocol-relative authority
-    "not-a-url",                                  # not absolute, not a path
+    "https://cdn.example.com/\nX: 1",  # control characters
+    "javascript:alert(1)",  # non-http scheme
+    "//cdn.example.com/assets",  # protocol-relative authority
+    "not-a-url",  # not absolute, not a path
 ]
 
 
@@ -73,6 +73,4 @@ def test_shared_gate_is_used():
 
     from src.core.media.storage import _base_url
 
-    assert "require_http_url" in inspect.getsource(
-        _base_url.validate_media_base_url
-    )
+    assert "require_http_url" in inspect.getsource(_base_url.validate_media_base_url)

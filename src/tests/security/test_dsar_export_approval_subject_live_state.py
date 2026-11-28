@@ -34,9 +34,7 @@ class _FakeDB:
         raise AssertionError("unexpected fetch: " + str(sql))
 
     def execute(self, sql, params=()):
-        self.executed.append(
-            (" ".join(str(sql).lower().split()), tuple(params or ()))
-        )
+        self.executed.append((" ".join(str(sql).lower().split()), tuple(params or ())))
         return type("Cursor", (), {"rowcount": 1})()
 
 
@@ -88,7 +86,9 @@ def _run_harvester(monkeypatch, user_row, raise_on_read=False):
     db = _FakeDB(user_row, raise_on_read)
     monkeypatch.setattr(harvester_mod, "DataCollector", _SpyCollector)
     monkeypatch.setattr(harvester_mod, "ExportFormatGenerator", _FakeGenerator)
-    monkeypatch.setattr(harvester_mod, "build_json_envelope_bytes", lambda *a, **k: b"{}")
+    monkeypatch.setattr(
+        harvester_mod, "build_json_envelope_bytes", lambda *a, **k: b"{}"
+    )
     monkeypatch.setattr(harvester_mod, "assert_export_ready", lambda *a, **k: None)
     monkeypatch.setattr(audit_log_mod, "DSARLog", _FakeLog)
     harvester = DSARHarvester(db, {"harvester": {}})

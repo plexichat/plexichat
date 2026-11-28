@@ -94,9 +94,7 @@ async def test_missing_server_scope_live_dispatch_uses_channel_view_gate(
         patch("src.api.get_servers", return_value=servers),
         patch("src.api.get_messaging", return_value=messaging),
     ):
-        sent = await dispatcher.dispatch_event(
-            _poll_event(), [VIEWER, OTHER]
-        )
+        sent = await dispatcher.dispatch_event(_poll_event(), [VIEWER, OTHER])
 
     assert sent == 1, sent
     assert not any("poll-secret" in str(f) for f in _sent(revoked)), _sent(revoked)
@@ -149,9 +147,7 @@ async def test_missing_server_scope_replay_uses_channel_view_gate(session_manage
         patch("src.api.get_servers", return_value=servers),
         patch("src.api.get_messaging", return_value=messaging),
     ):
-        authorized = dispatcher._replay_scope_authorized(
-            VIEWER, (None, SERVER_CHANNEL)
-        )
+        authorized = dispatcher._replay_scope_authorized(VIEWER, (None, SERVER_CHANNEL))
     assert authorized is False, "revoked viewer still authorized for replay"
     messaging.is_participant.assert_not_called()
 
@@ -160,6 +156,6 @@ async def test_missing_server_scope_replay_uses_channel_view_gate(session_manage
         patch("src.api.get_servers", return_value=servers),
         patch("src.api.get_messaging", return_value=messaging),
     ):
-        assert dispatcher._replay_scope_authorized(
-            VIEWER, (None, SERVER_CHANNEL)
-        ) is True
+        assert (
+            dispatcher._replay_scope_authorized(VIEWER, (None, SERVER_CHANNEL)) is True
+        )

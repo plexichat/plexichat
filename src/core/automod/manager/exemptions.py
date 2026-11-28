@@ -19,9 +19,9 @@ from .protocol import AutoModProtocol
 # sizes. Chunking preserves results: every id is still queried and a hit in any
 # chunk yields the same exemption verdict.
 _MAX_BIND_PARAMS = 500
-_ROLE_PERMISSION_CHUNK = _MAX_BIND_PARAMS            # srv_roles: id IN (...) only
-_GLOBAL_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 1          # + server_id
-_RULE_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 2            # + server_id + rule_id
+_ROLE_PERMISSION_CHUNK = _MAX_BIND_PARAMS  # srv_roles: id IN (...) only
+_GLOBAL_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 1  # + server_id
+_RULE_EXEMPT_CHUNK = _MAX_BIND_PARAMS - 2  # + server_id + rule_id
 
 
 def _iter_chunks(items, size: int):
@@ -168,9 +168,7 @@ class ExemptionMixin(AutoModProtocol):
         clauses = ["(target_type = 'channel' AND target_id = ?)"]
         if user_role_ids:
             placeholders = ",".join("?" * len(user_role_ids))
-            clauses.append(
-                f"(target_type = 'role' AND target_id IN ({placeholders}))"
-            )
+            clauses.append(f"(target_type = 'role' AND target_id IN ({placeholders}))")
             params.extend(user_role_ids)
         sql = (
             "SELECT rule_id FROM automod_exemptions "

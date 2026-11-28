@@ -9,6 +9,7 @@ fails closed instead of undercounting.
 
 Assertions are scalar/attribute based; no real Valkey and no sleeps.
 """
+
 from __future__ import annotations
 
 import pytest

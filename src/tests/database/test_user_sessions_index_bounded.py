@@ -27,15 +27,21 @@ class _FakeGlide:
     def _b(value):
         return value if isinstance(value, bytes) else str(value).encode()
 
-    def set(self, key, value, conditional_set=None, expiry=None, return_old_value=False):
+    def set(
+        self, key, value, conditional_set=None, expiry=None, return_old_value=False
+    ):
         import glide_sync
 
         k = self._k(key)
-        if (conditional_set is glide_sync.ConditionalChange.ONLY_IF_DOES_NOT_EXIST
-                and k in self.data):
+        if (
+            conditional_set is glide_sync.ConditionalChange.ONLY_IF_DOES_NOT_EXIST
+            and k in self.data
+        ):
             return None
-        if (conditional_set is glide_sync.ConditionalChange.ONLY_IF_EXISTS
-                and k not in self.data):
+        if (
+            conditional_set is glide_sync.ConditionalChange.ONLY_IF_EXISTS
+            and k not in self.data
+        ):
             return None
         self.data[k] = self._b(value)
         if expiry is not None:

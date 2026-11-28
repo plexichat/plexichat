@@ -66,8 +66,7 @@ def test_admin_template_stats_template_once():
     # Pre-fix: is_file() + stat() = 2 real stats on this one template path.
     assert len(counted) == 1, (
         "load_admin_template stat'd its template %d times in one render; "
-        "reuse one stat for the gate, size cap and cache signature"
-        % len(counted)
+        "reuse one stat for the gate, size cap and cache signature" % len(counted)
     )
 
 

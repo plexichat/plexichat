@@ -339,9 +339,7 @@ class RoleCreate(BaseModel):
 
     name: UIText = Field(..., min_length=1, max_length=50)
     description: UIText500 = Field(..., max_length=500)
-    permissions: Dict[str, bool] = Field(
-        ..., max_length=MAX_ROLE_PERMISSION_ENTRIES
-    )
+    permissions: Dict[str, bool] = Field(..., max_length=MAX_ROLE_PERMISSION_ENTRIES)
     position: Optional[int] = Field(None, ge=0, le=99)
 
 

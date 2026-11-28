@@ -87,9 +87,7 @@ def test_subscribe_after_handle_replacement_restores_tracked_channels():
     # The refresh path re-applied a/b before adding c -- one refresh plus one
     # ordinary subscribe, never a silent half-subscribed listener.
     assert replacement.subscribe_calls == 2
-    assert replacement.subscriptions == {
-        _prefix("a"), _prefix("b"), _prefix("c")
-    }
+    assert replacement.subscriptions == {_prefix("a"), _prefix("b"), _prefix("c")}
     metrics = pubsub.get_subscription_metrics()
     assert metrics["subscriptions"] == 3
     assert metrics["drops"] == 0

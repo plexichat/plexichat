@@ -129,6 +129,7 @@ def test_proven_single_consume_still_succeeds(db):
     assert record is not None
     assert error is None
 
+
 def test_negative_rowcount_denies_verification(db):
     """A driver returning ``rowcount = -1`` must not count as a won claim.
 
@@ -138,9 +139,7 @@ def test_negative_rowcount_denies_verification(db):
     """
     manager, state = _make_manager_and_state(db)
 
-    valid, record, error = _verify_with(
-        manager, state, SimpleNamespace(rowcount=-1)
-    )
+    valid, record, error = _verify_with(manager, state, SimpleNamespace(rowcount=-1))
 
     assert valid is False
     assert record is None
@@ -159,4 +158,3 @@ def test_bool_rowcount_denies_verification(db, rowcount):
     assert valid is False
     assert record is None
     assert error == "OAuth state could not be atomically consumed"
-

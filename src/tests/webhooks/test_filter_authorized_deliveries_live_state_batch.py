@@ -31,13 +31,23 @@ class _BatchDB:
         params = tuple(params or ())
         if "FROM webhook_webhooks" in sql:
             self._bump("webhook_webhooks")
-            return [dict(self.webhook_rows[i]) for i in params if i in self.webhook_rows]
+            return [
+                dict(self.webhook_rows[i]) for i in params if i in self.webhook_rows
+            ]
         if "FROM srv_channels" in sql:
             self._bump("srv_channels")
-            return [{"id": i, "deleted": self.channels[i]} for i in params if i in self.channels]
+            return [
+                {"id": i, "deleted": self.channels[i]}
+                for i in params
+                if i in self.channels
+            ]
         if "FROM srv_servers" in sql:
             self._bump("srv_servers")
-            return [{"id": i, "deleted": self.servers[i]} for i in params if i in self.servers]
+            return [
+                {"id": i, "deleted": self.servers[i]}
+                for i in params
+                if i in self.servers
+            ]
         if "FROM auth_users" in sql:
             self._bump("auth_users")
             rows = []
@@ -94,8 +104,16 @@ class _LegacyDB(_BatchDB):
             return {"account_locked": state[0], "deletion_status": state[1]}
         if "FROM srv_members" in sql:
             if "user_id" in sql:
-                return {"id": 1} if (int(params[0]), int(params[1])) in self.members else None
-            return {"present": 1} if int(params[0]) in {s for s, _ in self.members} else None
+                return (
+                    {"id": 1}
+                    if (int(params[0]), int(params[1])) in self.members
+                    else None
+                )
+            return (
+                {"present": 1}
+                if int(params[0]) in {s for s, _ in self.members}
+                else None
+            )
         raise AssertionError("unexpected fetch_one: %s" % sql)
 
 

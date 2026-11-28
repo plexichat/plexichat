@@ -64,9 +64,7 @@ class ItemMutationMixin(StashManagerProtocol):
             self._resolve_media_object(media_object_id, user_id)
             updates["media_object_id"] = media_object_id
         if "metadata" in fields:
-            bounded_metadata, metadata_json = self._bound_metadata(
-                fields["metadata"]
-            )
+            bounded_metadata, metadata_json = self._bound_metadata(fields["metadata"])
             self._validate_link_metadata(row["item_type"], bounded_metadata)
             updates["metadata_json"] = metadata_json
         if "tags" in fields:
@@ -123,7 +121,9 @@ class ItemMutationMixin(StashManagerProtocol):
                     except Exception as permission_error:
                         import utils.logger as logger
 
-                        logger.debug(f"stash permission check failed: {permission_error}")
+                        logger.debug(
+                            f"stash permission check failed: {permission_error}"
+                        )
         if request_cache is not None:
             request_cache[key] = result
         return result

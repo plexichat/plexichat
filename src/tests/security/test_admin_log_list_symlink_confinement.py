@@ -35,7 +35,9 @@ def test_list_logs_skips_symlink_inside_log_dir(tmp_path, monkeypatch):
 
 def test_list_logs_still_lists_regular_log_files(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_logs, "get_log_dir", lambda: tmp_path)
-    (tmp_path / "app.log").write_text("2026-11-28 00:00:00,000 - INFO - ok\n", encoding="utf-8")
+    (tmp_path / "app.log").write_text(
+        "2026-11-28 00:00:00,000 - INFO - ok\n", encoding="utf-8"
+    )
 
     rows = admin_logs.list_logs()
     assert [row["filename"] for row in rows] == ["app.log"]

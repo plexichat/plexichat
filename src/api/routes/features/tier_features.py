@@ -437,12 +437,12 @@ async def update_user_features(
             log_admin_mutation(
                 request,
                 int(current_user.user_id),
-                'user.tier.update',
-                'user',
+                "user.tier.update",
+                "user",
                 uid,
                 {
-                    'rate_limit_tier': body.rate_limit_tier,
-                    'expires_at': body.expires_at,
+                    "rate_limit_tier": body.rate_limit_tier,
+                    "expires_at": body.expires_at,
                 },
             )
 

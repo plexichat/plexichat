@@ -30,7 +30,9 @@ N_ROLES = 1500
 class _RecordingDB:
     """Records bind counts; answers only for ids actually bound in a query."""
 
-    def __init__(self, admin_roles=(), global_role_exempt=False, rule_role_exempt=False):
+    def __init__(
+        self, admin_roles=(), global_role_exempt=False, rule_role_exempt=False
+    ):
         self.admin_roles = set(admin_roles)
         self.global_role_exempt = global_role_exempt
         self.rule_role_exempt = rule_role_exempt
@@ -101,7 +103,9 @@ def test_admin_role_in_last_chunk_still_exempts():
     db = _RecordingDB(admin_roles={N_ROLES})
     assert _Handler(db)._is_exempt(SERVER, USER, CHANNEL, _role_ids()) is True
     calls = [(s, p) for s, p in db.calls if "srv_roles" in s and "id IN (" in s]
-    assert len(calls) == (N_ROLES + _ROLE_PERMISSION_CHUNK - 1) // _ROLE_PERMISSION_CHUNK
+    assert (
+        len(calls) == (N_ROLES + _ROLE_PERMISSION_CHUNK - 1) // _ROLE_PERMISSION_CHUNK
+    )
     assert all(len(p) <= _MAX_BIND_PARAMS for _, p in calls), [len(p) for _, p in calls]
     assert {rid for _, p in calls for rid in p} == set(_role_ids())
 
@@ -110,7 +114,8 @@ def test_global_role_exemption_in_last_chunk_still_exempts():
     db = _RecordingDB(global_role_exempt=True)
     assert _Handler(db)._is_exempt(SERVER, USER, CHANNEL, _role_ids()) is True
     calls = [
-        (s, p) for s, p in db.calls
+        (s, p)
+        for s, p in db.calls
         if "automod_exemptions" in s
         and "target_type = 'role'" in s
         and "rule_id IS NULL" in s
@@ -125,7 +130,8 @@ def test_rule_role_exemption_in_last_chunk_still_exempts():
     rule = _rule()
     assert _Handler(db)._is_exempt_from_rule(rule, USER, CHANNEL, _role_ids()) is True
     calls = [
-        (s, p) for s, p in db.calls
+        (s, p)
+        for s, p in db.calls
         if "automod_exemptions" in s
         and "target_type = 'role'" in s
         and "rule_id = ?" in s

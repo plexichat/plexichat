@@ -225,9 +225,7 @@ def _bulk_unread_channel_bindings(servers, conversation_ids):
     bindings: Dict[int, Any] = {}
     try:
         for start in range(0, len(conversation_ids), _UNREAD_CHANNEL_BINDING_CHUNK):
-            chunk = conversation_ids[
-                start : start + _UNREAD_CHANNEL_BINDING_CHUNK
-            ]
+            chunk = conversation_ids[start : start + _UNREAD_CHANNEL_BINDING_CHUNK]
             wanted = set(chunk)
             placeholders = ",".join("?" for _ in chunk)
             rows = db.fetch_all(
@@ -292,9 +290,7 @@ def _bulk_unread_channel_bindings(servers, conversation_ids):
     return bindings
 
 
-def _viewer_can_read_channel(
-    user_id: int, channel_id, server_id, servers_mod
-) -> bool:
+def _viewer_can_read_channel(user_id: int, channel_id, server_id, servers_mod) -> bool:
     """Viewer-specific half of the unread gate, given a proven binding.
 
     ``get_channel`` (live ``channels.view``) and ``messages.read`` depend on
@@ -333,7 +329,9 @@ def _viewer_can_read_channel(
         return False
 
 
-def _viewer_can_read_conversation(user_id: int, conversation_id: int, servers_mod) -> bool:
+def _viewer_can_read_conversation(
+    user_id: int, conversation_id: int, servers_mod
+) -> bool:
     """Fail-closed viewer gate for one aggregate unread-count row.
 
     ``messaging.get_unread_count(user)`` is seeded from ``msg_participants``;
@@ -468,7 +466,9 @@ async def get_unread_count(
         conv_id = cid
         if servers_mod:
             try:
-                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(
+                    servers_mod, cid, current_user.user_id
+                )
                 if channel and getattr(channel, "conversation_id", None):
                     conv_id = channel.conversation_id
             except (ServerNotFoundError, ChannelNotFoundError) as channel_error:
@@ -578,7 +578,9 @@ async def acknowledge_messages(
         if servers_mod:
             try:
                 # Use a fast check first
-                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(
+                    servers_mod, cid, current_user.user_id
+                )
                 if channel:
                     is_server_channel = True
                     current_server_id = getattr(channel, "server_id", None)
@@ -1057,9 +1059,7 @@ def get_all_unread_counts(
             except (TypeError, ValueError):
                 continue
         bindings = (
-            _bulk_unread_channel_bindings(servers_mod, parsed_ids)
-            if parsed_ids
-            else {}
+            _bulk_unread_channel_bindings(servers_mod, parsed_ids) if parsed_ids else {}
         )
 
         def _unread_visible(raw_conv):
@@ -1149,7 +1149,9 @@ async def get_last_read(
     conv_id = cid
     if servers_mod:
         try:
-            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(
+                servers_mod, cid, current_user.user_id
+            )
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id
@@ -1226,7 +1228,9 @@ async def mark_unread(
     conv_id = cid
     if servers_mod:
         try:
-            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(
+                servers_mod, cid, current_user.user_id
+            )
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id

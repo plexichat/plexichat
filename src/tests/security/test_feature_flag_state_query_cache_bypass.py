@@ -113,9 +113,7 @@ def test_feature_state_reads_are_classified():
         )
         is False
     )
-    assert (
-        _query_reads_feature_state("SELECT id FROM auth_users WHERE id = ?") is False
-    )
+    assert _query_reads_feature_state("SELECT id FROM auth_users WHERE id = ?") is False
     assert _query_reads_feature_state("SELECT 1 AS x") is False
 
 

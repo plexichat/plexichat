@@ -71,9 +71,7 @@ def test_guarded_insert_enforces_cap_when_advisory_count_is_stale(
     assert _count(svc._db, group.id) == limit
 
 
-def test_guarded_insert_still_allows_below_cap_add(
-    messaging_manager, three_users
-):
+def test_guarded_insert_still_allows_below_cap_add(messaging_manager, three_users):
     """The atomic guard must not reject a genuinely below-cap add."""
     owner, member, newcomer = three_users
     group = messaging_manager.create_group(
@@ -160,9 +158,7 @@ def add(conversation_id, max_count):
             if isinstance(n, ast.Constant) and isinstance(n.value, str)
         ]
         return any(
-            "INSERT" in s.upper()
-            and "WHERE" in s.upper()
-            and "COUNT(" in s.upper()
+            "INSERT" in s.upper() and "WHERE" in s.upper() and "COUNT(" in s.upper()
             for s in strings
         )
 

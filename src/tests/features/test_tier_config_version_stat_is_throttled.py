@@ -25,7 +25,9 @@ def test_tier_config_version_stats_config_file_at_most_once(monkeypatch):
     # Fresh throttle state + frozen clock so the short ceiling cannot elapse
     # mid-test. Pre-fix has no such state; monkeypatch adds it harmlessly.
     monkeypatch.setattr(
-        features, "_tier_file_version_cache", {"at": 0.0, "version": None},
+        features,
+        "_tier_file_version_cache",
+        {"at": 0.0, "version": None},
         raising=False,
     )
     frozen = time.monotonic()

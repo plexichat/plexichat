@@ -27,7 +27,9 @@ PERMISSIONS_POLICY_VALUE = (
     b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 )
 
-CSP_API = b"default-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+CSP_API = (
+    b"default-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+)
 CSP_MEDIA = (
     b"default-src 'none'; object-src 'none'; img-src 'self' data: blob: *; "
     b"media-src 'self' *; frame-ancestors *"

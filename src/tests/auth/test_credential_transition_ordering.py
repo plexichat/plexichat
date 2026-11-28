@@ -202,9 +202,9 @@ def test_email_collision_rolls_back_credential_transition(
         == 0
     ), "a losing caller's token was retired"
     assert (
-        db.fetch_one("SELECT email_verified FROM auth_users WHERE id = ?", (victim.id,))[
-            "email_verified"
-        ]
+        db.fetch_one(
+            "SELECT email_verified FROM auth_users WHERE id = ?", (victim.id,)
+        )["email_verified"]
         == 0
     ), "a losing caller's verification state changed"
     assert auth_manager.verify_token(session_token).valid is True

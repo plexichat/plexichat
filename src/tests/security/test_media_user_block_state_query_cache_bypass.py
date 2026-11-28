@@ -31,9 +31,7 @@ from src.core.database.core.execution import _query_reads_media_user_block_state
 
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
-_VERDICT_SQL = (
-    "SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?"
-)
+_VERDICT_SQL = "SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?"
 _LIST_SQL = (
     "SELECT user_id, reason, blocked_at, blocked_by, expires_at "
     "FROM media_blocked_users ORDER BY blocked_at DESC LIMIT ? OFFSET ?"
@@ -144,15 +142,11 @@ def test_warm_blocked_verdict_cannot_mask_sibling_unblock(clean_block):
     with db._query_cache_lock:
         db._query_cache.clear()
     warm = db.fetch_one(_VERDICT_SQL, _PARAMS)
-    assert warm is not None and warm["reason"] == "sibling block", (
-        "user starts blocked"
-    )
+    assert warm is not None and warm["reason"] == "sibling block", "user starts blocked"
 
     _force_stale(db, warm)
 
-    _remote_write(
-        db, "DELETE FROM media_blocked_users WHERE user_id = ?", (_USER_ID,)
-    )
+    _remote_write(db, "DELETE FROM media_blocked_users WHERE user_id = ?", (_USER_ID,))
     assert _committed_count(db) == 0, "the sibling unblock must really be committed"
 
     fresh = db.fetch_one(_VERDICT_SQL, _PARAMS)

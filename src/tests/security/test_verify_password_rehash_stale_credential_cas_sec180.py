@@ -33,9 +33,7 @@ _NEW_HASH = "hash_rehashed_current"
 def _connection():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.execute(
-        "CREATE TABLE auth_users (id INTEGER PRIMARY KEY, password_hash TEXT)"
-    )
+    conn.execute("CREATE TABLE auth_users (id INTEGER PRIMARY KEY, password_hash TEXT)")
     conn.execute("INSERT INTO auth_users VALUES (?, ?)", (_USER_ID, _OLD_HASH))
     conn.commit()
     return conn

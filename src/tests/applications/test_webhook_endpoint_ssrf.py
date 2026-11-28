@@ -28,9 +28,7 @@ def _fresh_resolution_cache():
 
 def _answer(monkeypatch, ip):
     def fake_getaddrinfo(host, port, *args, **kwargs):
-        return [
-            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))
-        ]
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))]
 
     monkeypatch.setattr("src.utils.security.socket.getaddrinfo", fake_getaddrinfo)
 

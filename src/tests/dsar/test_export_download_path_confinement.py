@@ -98,9 +98,7 @@ def test_download_rejects_traversal_path(export_env):
 
 def test_download_rejects_guessed_cross_subject_id(export_env):
     other = 9400000099
-    assert (
-        _download(_row(9400000004, f"dsar/2026/11/dsar_{other}.json")) is None
-    )
+    assert _download(_row(9400000004, f"dsar/2026/11/dsar_{other}.json")) is None
 
 
 def test_download_still_serves_in_store_export(export_env):

@@ -70,9 +70,7 @@ def _remote_delete(path: str) -> None:
     """Delete the channel through an independent handle (a sibling worker)."""
     conn = sqlite3.connect(path)
     try:
-        conn.execute(
-            "UPDATE srv_channels SET deleted = 1 WHERE id = ?", (_CHANNEL_ID,)
-        )
+        conn.execute("UPDATE srv_channels SET deleted = 1 WHERE id = ?", (_CHANNEL_ID,))
         conn.commit()
     finally:
         conn.close()
@@ -119,9 +117,7 @@ def test_sibling_channel_deletion_is_not_masked_by_warm_query_cache(db):
     # Before the fix this returns the cached deleted=0 row, so a removed channel
     # keeps granting channel-scoped access for the cache TTL.
     fresh = db.fetch_one(_CHANNEL_SQL, _PARAMS)
-    assert fresh is None, (
-        "stale cached live channel survived a sibling-worker deletion"
-    )
+    assert fresh is None, "stale cached live channel survived a sibling-worker deletion"
 
 
 def test_srv_channels_read_does_not_warm_the_query_cache(db):

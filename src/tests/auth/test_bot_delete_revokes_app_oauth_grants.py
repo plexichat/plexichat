@@ -52,17 +52,23 @@ def _setup(app_manager, auth_manager, user):
     return app, secret, bot, OAuth2Flow(app_manager._db, CFG)
 
 
-def test_bot_delete_revokes_oauth_grants_and_codes(app_manager, auth_manager, test_user):
+def test_bot_delete_revokes_oauth_grants_and_codes(
+    app_manager, auth_manager, test_user
+):
     app, secret, bot, flow = _setup(app_manager, auth_manager, test_user)
     code1 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
     token = flow.exchange_code(app.id, secret, cast(Any, code1.code), REDIRECT)
     # Pre-issued before the delete: a bearer credential for a brand-new grant.
     code2 = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
     assert token.refresh_token is not None
 
@@ -91,8 +97,10 @@ def test_non_owner_bot_delete_denied_leaves_grants(
     other = _make_user(auth_manager, pii_gen, "other")
     app, secret, bot, flow = _setup(app_manager, auth_manager, test_user)
     code = flow.create_authorization_code(
-        application_id=app.id, user_id=test_user.id,
-        redirect_uri=REDIRECT, scopes=["identify"],
+        application_id=app.id,
+        user_id=test_user.id,
+        redirect_uri=REDIRECT,
+        scopes=["identify"],
     )
     token = flow.exchange_code(app.id, secret, cast(Any, code.code), REDIRECT)
 

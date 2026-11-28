@@ -52,11 +52,15 @@ def _setup(monkeypatch):
     monkeypatch.setattr(
         admin_core,
         "get_feedback_tickets",
-        lambda status_filter=None, limit=50, offset=0, include_internal_notes=True:
+        lambda status_filter=None, limit=50, offset=0, include_internal_notes=True: (
             core_loader(
-                db, status_filter, limit, offset,
+                db,
+                status_filter,
+                limit,
+                offset,
                 include_internal_notes=include_internal_notes,
-            ),
+            )
+        ),
     )
     monkeypatch.setattr(route_mod, "check_host_restriction", lambda r: None)
     monkeypatch.setattr(route_mod, "require_admin_permission", lambda r, p: 1)

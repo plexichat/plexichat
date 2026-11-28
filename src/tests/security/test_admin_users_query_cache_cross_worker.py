@@ -102,7 +102,9 @@ def test_remote_credential_rotation_is_not_masked_by_warm_query_cache(db):
     # an earlier warm login on this worker. A remote rotation cannot evict it.
     db._cache_put(_CACHE_KEY, dict(warm), db._query_cache_ttl)
     with db._query_cache_lock:
-        assert _CACHE_KEY in db._query_cache, "non-vacuity: stale admin row must be cached"
+        assert _CACHE_KEY in db._query_cache, (
+            "non-vacuity: stale admin row must be cached"
+        )
 
     # A sibling worker commits the credential rotation through its OWN handle.
     sibling = sqlite3.connect(db.config["path"])

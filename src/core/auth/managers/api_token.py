@@ -121,9 +121,7 @@ def _conditional_update_consumed(cursor: Any) -> bool:
     """
     rowcount = getattr(cursor, "rowcount", None)
     return (
-        isinstance(rowcount, int)
-        and not isinstance(rowcount, bool)
-        and rowcount >= 1
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
     )
 
 
@@ -912,7 +910,9 @@ class ApiTokenMixin(AuthManagerProtocol):
                 (token_id,),
             )
         except Exception as exc:
-            logger.debug(f"api token verify: authoritative expiry recheck failed: {exc}")
+            logger.debug(
+                f"api token verify: authoritative expiry recheck failed: {exc}"
+            )
             return False
         if not exp_row:
             return False

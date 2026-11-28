@@ -915,7 +915,10 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                         failed_ids.append(message_id)
                         continue
 
-                    if scope is not None and int(msg_row["conversation_id"]) not in scope:
+                    if (
+                        scope is not None
+                        and int(msg_row["conversation_id"]) not in scope
+                    ):
                         failed_ids.append(message_id)
                         continue
 
@@ -949,8 +952,10 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                             continue
                     if not can_delete:
                         if msg_conv not in role_cache:
-                            role_cache[msg_conv] = self._participant_svc.get_participant(
-                                msg_row["conversation_id"], user_id
+                            role_cache[msg_conv] = (
+                                self._participant_svc.get_participant(
+                                    msg_row["conversation_id"], user_id
+                                )
                             )
                         participant = role_cache[msg_conv]
                         if participant and participant.role in [
@@ -993,9 +998,13 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                     try:
                         client = get_client()
                         if client:
-                            client.delete(f"recent_messages:{msg_row['conversation_id']}")
+                            client.delete(
+                                f"recent_messages:{msg_row['conversation_id']}"
+                            )
                     except Exception as cache_error:
-                        logger.debug(f"recent message cache evict failed: {cache_error}")
+                        logger.debug(
+                            f"recent message cache evict failed: {cache_error}"
+                        )
 
                     self._cleanup_thread_links(message_id)
 

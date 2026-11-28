@@ -134,8 +134,7 @@ def test_ws_ticket_state_read_is_classified():
     )
     # Scoping controls: unrelated tables and near-miss names stay cacheable.
     assert (
-        _query_reads_ws_ticket_state("SELECT id FROM auth_users WHERE id = ?")
-        is False
+        _query_reads_ws_ticket_state("SELECT id FROM auth_users WHERE id = ?") is False
     )
     assert (
         _query_reads_ws_ticket_state(
@@ -182,17 +181,24 @@ def test_warm_used_zero_row_cannot_mask_sibling_consumption(db, test_user):
         db,
         _TICKET_SQL,
         (_TICKET_ID,),
-        {"id": _TICKET_ID, "user_id": 1, "session_id": 2,
-         "ticket_hash": "ticket-hash", "used": 0},
+        {
+            "id": _TICKET_ID,
+            "user_id": 1,
+            "session_id": 2,
+            "ticket_hash": "ticket-hash",
+            "used": 0,
+        },
     )
     _remote_write(
         db,
         "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0",
         (_TICKET_ID,),
     )
-    committed = sqlite3.connect(db.config["path"]).execute(
-        "SELECT used FROM auth_ws_tickets WHERE id = ?", (_TICKET_ID,)
-    ).fetchone()[0]
+    committed = (
+        sqlite3.connect(db.config["path"])
+        .execute("SELECT used FROM auth_ws_tickets WHERE id = ?", (_TICKET_ID,))
+        .fetchone()[0]
+    )
     assert committed == 1, "sibling consumption must really be committed"
 
     fresh = db.fetch_one(_TICKET_SQL, (_TICKET_ID,))

@@ -72,11 +72,15 @@ def test_member_state_reads_are_classified():
     # Scoping controls: junction tables, other authz tables and ordinary reads
     # stay cacheable -- the classification is table-boundary precise.
     assert (
-        _query_reads_member_state("SELECT role_id FROM srv_member_roles WHERE member_id = ?")
+        _query_reads_member_state(
+            "SELECT role_id FROM srv_member_roles WHERE member_id = ?"
+        )
         is False
     )
     assert _query_reads_member_state("SELECT id FROM srv_servers WHERE id = ?") is False
-    assert _query_reads_member_state("SELECT 1 FROM srv_bans WHERE user_id = ?") is False
+    assert (
+        _query_reads_member_state("SELECT 1 FROM srv_bans WHERE user_id = ?") is False
+    )
     assert _query_reads_member_state("SELECT 1 AS x") is False
 
 
@@ -96,10 +100,14 @@ def test_warm_member_row_cannot_mask_sibling_timeout(db):
         "WHERE server_id = ? AND user_id = ?",
         (future, "cross-worker timeout", _SERVER_ID, _USER_ID),
     )
-    committed = sqlite3.connect(db.config["path"]).execute(
-        "SELECT timeout_until FROM srv_members WHERE server_id = ? AND user_id = ?",
-        (_SERVER_ID, _USER_ID),
-    ).fetchone()[0]
+    committed = (
+        sqlite3.connect(db.config["path"])
+        .execute(
+            "SELECT timeout_until FROM srv_members WHERE server_id = ? AND user_id = ?",
+            (_SERVER_ID, _USER_ID),
+        )
+        .fetchone()[0]
+    )
     assert committed == future, "the sibling timeout must really be committed"
 
     fresh = db.fetch_one(_MEMBER_SQL, (_SERVER_ID, _USER_ID))

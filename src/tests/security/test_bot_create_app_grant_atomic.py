@@ -68,8 +68,7 @@ def test_failed_app_link_does_not_leave_orphan_bot_credential(
 
     # A failed link must not leave a live bot credential behind.
     assert (
-        db.fetch_one("SELECT 1 FROM auth_bots WHERE owner_id = ?", (owner.id,))
-        is None
+        db.fetch_one("SELECT 1 FROM auth_bots WHERE owner_id = ?", (owner.id,)) is None
     )
     assert (
         db.fetch_one(

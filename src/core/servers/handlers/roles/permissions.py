@@ -84,6 +84,7 @@ def _read_shared_permissions(cache_key: str) -> Optional[Dict[str, bool]]:
                 return decode_cached_permissions(raw)
     return decode_cached_permissions(cache_get(cache_key))
 
+
 # --- Bounded decode of the PREFIXED shared permission cache ---------------
 # ``srv_permission:perms:*`` is a second, independent peer-writable copy of the
 # SAME permission map held in the bare ``perms:*`` tier bounded above. It is
@@ -393,9 +394,7 @@ class RolePermissionMixin(RoleHandlerProtocol):
         # user id 1. The explicit None check keeps fail-closed semantics
         # for a missing/unusable cached owner id.
         is_owner = (
-            owner_id is not None
-            and type(owner_id) is int
-            and owner_id == int(user_id)
+            owner_id is not None and type(owner_id) is int and owner_id == int(user_id)
         )
 
         # ONE authoritative member read for the whole resolution. It feeds the

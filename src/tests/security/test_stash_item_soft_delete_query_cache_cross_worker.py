@@ -73,9 +73,7 @@ def _peer_soft_delete(path: str) -> None:
     """A sibling worker soft-deletes the item through an independent handle."""
     conn = sqlite3.connect(path)
     try:
-        conn.execute(
-            "UPDATE stash_items SET deleted = 1 WHERE id = ?", (_ITEM_ID,)
-        )
+        conn.execute("UPDATE stash_items SET deleted = 1 WHERE id = ?", (_ITEM_ID,))
         conn.commit()
     finally:
         conn.close()

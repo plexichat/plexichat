@@ -69,7 +69,9 @@ def test_scheduled_delivery_suppresses_deleted_webhook(monkeypatch, db):
     assert stats.get("processed", 0) == 0
 
 
-def test_scheduled_delivery_still_sends_for_active_owner(monkeypatch, webhook_with_token):
+def test_scheduled_delivery_still_sends_for_active_owner(
+    monkeypatch, webhook_with_token
+):
     setup = webhook_with_token
     attempted, stats = _deliveries_for(monkeypatch, setup["db"], setup["webhook"].id)
     assert attempted == [setup["webhook"].id]

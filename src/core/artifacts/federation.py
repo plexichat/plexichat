@@ -299,7 +299,8 @@ class HttpFederationTransport:
         body = json.dumps(payload).encode("utf-8")
         if not shared_key:
             logger.error(
-                "FederationArtifactBridge: refusing unsigned delivery to %s", redact_url(remote_url)
+                "FederationArtifactBridge: refusing unsigned delivery to %s",
+                redact_url(remote_url),
             )
             return
         timestamp = str(int(time.time()))
@@ -485,8 +486,7 @@ class FederationArtifactBridge:
                 batch(connection_ids, "outbound", count)
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(
-                    "FederationArtifactBridge: batched traffic accounting "
-                    "failed: %s",
+                    "FederationArtifactBridge: batched traffic accounting failed: %s",
                     e,
                 )
             return

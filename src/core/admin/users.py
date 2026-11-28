@@ -559,9 +559,10 @@ def lock_user(
         # application authorizing requests. The revoked = 0 / used = 0 guards
         # keep the writes bounded and idempotent.
         if hasattr(db, "fetch_all"):
-            bot_rows = db.fetch_all(
-                "SELECT id FROM auth_bots WHERE owner_id = ?", (user_id,)
-            ) or ()
+            bot_rows = (
+                db.fetch_all("SELECT id FROM auth_bots WHERE owner_id = ?", (user_id,))
+                or ()
+            )
             for bot_row in bot_rows:
                 try:
                     bot_id = int(
@@ -569,9 +570,12 @@ def lock_user(
                     )
                 except (KeyError, TypeError, ValueError, IndexError):
                     continue
-                app_rows = db.fetch_all(
-                    "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
-                ) or ()
+                app_rows = (
+                    db.fetch_all(
+                        "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+                    )
+                    or ()
+                )
                 for app_row in app_rows:
                     try:
                         app_id = int(

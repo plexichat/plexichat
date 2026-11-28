@@ -425,8 +425,10 @@ class AccessControlMixin(SearchManagerBase):
             conversation_ids, access_cache
         )
         for backing_channel in backing.values():
-            if backing_channel is not _UNPROVEN_BACKING_CHANNEL \
-                    and backing_channel is not None:
+            if (
+                backing_channel is not _UNPROVEN_BACKING_CHANNEL
+                and backing_channel is not None
+            ):
                 channel_ids.add(backing_channel)
 
         if access_cache is None:

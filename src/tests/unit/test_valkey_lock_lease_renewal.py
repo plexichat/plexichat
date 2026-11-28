@@ -141,7 +141,9 @@ def test_renewal_ttl_is_bounded_and_invalid_requests_fail_closed():
     token = worker.acquire_lock("job", timeout=1.0, lock_timeout=30_000)
     assert isinstance(token, str)
 
-    assert worker.renew_lock("job", token, lock_timeout=_MAX_LOCK_TTL_MS + 10_000) is True
+    assert (
+        worker.renew_lock("job", token, lock_timeout=_MAX_LOCK_TTL_MS + 10_000) is True
+    )
     assert store.ttl_ms[KEY] == _MAX_LOCK_TTL_MS
     assert len(store.renew_calls) == 1
 

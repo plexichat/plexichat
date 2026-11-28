@@ -40,9 +40,7 @@ class InviteMixin:
         offset: int = 0,
     ) -> List[Invite]:
         """Return one bounded page of a server's invites."""
-        return self._manager.get_invites(
-            user_id, server_id, limit=limit, offset=offset
-        )
+        return self._manager.get_invites(user_id, server_id, limit=limit, offset=offset)
 
     def use_invite(self, user_id: SnowflakeID, code: str) -> Member:
         """Use an invite to join a server."""

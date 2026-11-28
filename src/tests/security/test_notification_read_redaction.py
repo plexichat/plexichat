@@ -49,7 +49,9 @@ def test_notification_read_redacts_stored_secret_at_read_time():
     assert _SECRET in _notif().content_preview  # non-vacuity
     resp = notifications._notif_to_response(_notif())
     assert "hey there" in resp.content
-    assert _SECRET not in resp.content, "stored credential leaked via notification content"
+    assert _SECRET not in resp.content, (
+        "stored credential leaked via notification content"
+    )
     assert "[REDACTED]" in resp.content
     assert _SECRET not in (resp.content_preview or ""), "leaked via content_preview"
     assert resp.content != _CANARY_PREVIEW

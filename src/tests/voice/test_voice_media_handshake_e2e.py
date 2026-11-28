@@ -225,8 +225,7 @@ async def test_trickled_candidate_reaches_the_sfu_media_plane(wired_call):
         # ...and it is still recorded on the signaling connection.
         connection = signaling._get_manager()._connections[owner.id]
         assert any(
-            "8.8.8.8" in candidate.candidate
-            for candidate in connection.ice_candidates
+            "8.8.8.8" in candidate.candidate for candidate in connection.ice_candidates
         )
     finally:
         await client.close()

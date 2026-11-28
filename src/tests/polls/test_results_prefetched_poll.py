@@ -15,11 +15,12 @@ def test_vote_does_not_reload_the_prefetched_poll(poll_manager, user_with_dm):
     poll = poll_manager.create_poll(user.id, msg.id, "Q?", ["A", "B"])
     option_id = poll.options[0].id
 
-    with patch.object(
-        poll_manager, "get_poll", wraps=poll_manager.get_poll
-    ) as get_poll, patch.object(
-        poll_manager, "can_access_poll", wraps=poll_manager.can_access_poll
-    ) as can_access:
+    with (
+        patch.object(poll_manager, "get_poll", wraps=poll_manager.get_poll) as get_poll,
+        patch.object(
+            poll_manager, "can_access_poll", wraps=poll_manager.can_access_poll
+        ) as can_access,
+    ):
         results = poll_manager.vote(user.id, poll.id, [option_id])
 
     # The write loaded and authorized the row once; result hydration

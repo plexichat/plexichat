@@ -456,10 +456,7 @@ def _decode_id_token_for_request(
     A malformed token still raises before anything is cached, leaving the
     nonce, signature and claim gates exactly as strict as before.
     """
-    if (
-        not isinstance(id_token, str)
-        or len(id_token) > MAX_ID_TOKEN_LENGTH
-    ):
+    if not isinstance(id_token, str) or len(id_token) > MAX_ID_TOKEN_LENGTH:
         return _decode_id_token(id_token)
     digest = hashlib.sha256(id_token.encode("utf-8")).hexdigest()
     return coalesced_cache_get(
