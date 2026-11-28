@@ -23,6 +23,7 @@ from ..models import (
 )
 from ..exceptions import SearchIndexError, SearchBackendError
 from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
 from src.utils.outbound import pinned_urlopen
 
 
@@ -63,10 +64,15 @@ class ElasticsearchIndexer(BaseIndexer):
                 import utils.logger as _es_logger
                 from src.core.telemetry.scrubbing import redact_secrets
 
+                # SEC-109: each configured host is an operator-supplied URL
+                # and can carry ``user:password@`` userinfo or a query token.
+                # The shared log filter's keyword/email passes do not redact a
+                # password in front of a single-label host (e.g. ``localhost``),
+                # so redact every host before the list reaches a log line.
                 _es_logger.critical(
                     "Elasticsearch host list %r failed SSRF "
                     "validation; aborting indexer construction: %s",
-                    redact_secrets(candidate_hosts),
+                    redact_secrets([redact_url(h) for h in candidate_hosts]),
                     redact_secrets(str(_es_host_exc)),
                 )
                 raise SearchBackendError(
@@ -113,8 +119,10 @@ class ElasticsearchIndexer(BaseIndexer):
     def _validate_http_url(url: str) -> str:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            # Same class of leak on the exception path: callers log this
+            # message, so strip userinfo/query before embedding the URL.
             raise SearchBackendError(
-                f"Invalid Elasticsearch URL: {url}",
+                f"Invalid Elasticsearch URL: {redact_url(url)}",
                 backend="elasticsearch",
             )
         return url

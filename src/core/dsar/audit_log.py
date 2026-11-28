@@ -3,6 +3,7 @@ import os
 import json
 import hashlib
 import hmac
+import secrets
 import stat
 import time
 from pathlib import Path
@@ -23,6 +24,12 @@ import utils.logger as logger
 
 from src.core.telemetry.scrubbing import redact_secrets
 
+#: HMAC key custody: the key is the chain's trust anchor. An unkeyed
+#: SHA-256 digest is recomputable from public file data by any writer,
+#: so new entries are always authenticated with a strong, private key.
+_LOCAL_KEY_ID = "local"
+_DEFAULT_KEY_ID = "default"
+_MAX_KEY_CHARS = 256
 
 class DSARLog:
     """
@@ -61,41 +68,128 @@ class DSARLog:
         self.lock_path = str(Path(self.file_path).with_suffix(".lock"))
         self.hash_chain_enabled = cfg.get("hash_chain_enabled", True)
 
-        # Optional HMAC keying of the hash chain. With no key configured the
-        # historical unkeyed SHA-256 chain is used verbatim. When a key is
-        # supplied, new entries are HMAC-SHA256(key, prev_hash + content) and
-        # carry the id of the key that signed them. Every key id stays in the
-        # ``chain_keys`` map so entries written before a rotation remain
-        # verifiable - rotation must never invalidate existing evidence.
-        raw_keys = chain_keys if chain_keys is not None else cfg.get("chain_keys", {})
-        self._chain_keys: Dict[str, str] = {}
-        if isinstance(raw_keys, dict):
-            for key_id, key in raw_keys.items():
-                if key_id and key:
-                    self._chain_keys[str(key_id)] = str(key)
+        # SECURITY: the chain key is the trust anchor of the tamper-evident
+        # log. With no key configured the old code fell back to an unkeyed
+        # SHA-256 chain, which any actor with write access to the JSONL file
+        # can recompute from public ``prev_hash`` data. A deployment that
+        # configures no operator key now gets a 256-bit CSPRNG key persisted
+        # in an owner-only (0600) sidecar. Operator-supplied keys still win,
+        # and historical keys stay in ``_chain_keys`` so rotation never
+        # invalidates existing evidence.
+        self._ensure_dir()
+        self._key_error: Optional[str] = None
+        self._chain_keys, self._current_key_id = self._resolve_keys(
+            chain_key, chain_key_id, chain_keys, cfg
+        )
 
-        active_key = chain_key if chain_key is not None else cfg.get("chain_key")
+    def _chain_checksum(self, prev_hash: str, content: str) -> str:
+        """Checksum for a NEW entry -- always HMAC under a private key."""
+        if self._key_error:
+            raise RuntimeError(self._key_error)
+        if not self._current_key_id:
+            raise RuntimeError(
+                "DSAR audit chain has no usable key; refusing an unkeyed entry"
+            )
+        key = self._chain_keys.get(self._current_key_id)
+        if not key:
+            raise RuntimeError("DSAR chain key for the active key id is missing")
+        data = (prev_hash + content).encode("utf-8")
+        return hmac.new(key.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+    # ------------------------------------------------------------------
+    # Chain key custody
+    # ------------------------------------------------------------------
+    def _local_key_path(self) -> Path:
+        """Path of the auto-generated key sidecar (never the log itself)."""
+        return Path(str(self.file_path) + ".key")
+
+    def _chain_has_data(self) -> bool:
+        """Bounded check for existing evidence before minting a fresh key."""
+        try:
+            if not os.path.exists(self.file_path):
+                return False
+            with open(self.file_path, "rb") as handle:
+                return bool(handle.read(8192).strip())
+        except OSError:
+            return True
+
+    def _load_local_key(self, *, mint: bool) -> Tuple[str, str]:
+        """Load the local key sidecar, or first create it with mode 0600."""
+        key_path = self._local_key_path()
+        try:
+            if os.name == "posix":
+                info = os.lstat(key_path)
+                if stat.S_ISLNK(info.st_mode):
+                    raise RuntimeError(
+                        "DSAR audit chain key sidecar must not be a symlink"
+                    )
+                if info.st_mode & 0o077:
+                    raise RuntimeError(
+                        "DSAR audit chain key sidecar has unsafe permissions"
+                    )
+            raw = key_path.read_bytes()
+            text = raw.decode("ascii").strip()
+            if not text or len(text) > _MAX_KEY_CHARS:
+                raise RuntimeError("DSAR audit chain key sidecar is invalid")
+            return _LOCAL_KEY_ID, text
+        except FileNotFoundError:
+            if not mint:
+                return "", ""
+            # Fail closed: a chain that already holds evidence must never
+            # silently mint a new key, which would orphan every existing row.
+            if self._chain_has_data():
+                self._key_error = (
+                    "DSAR audit chain key sidecar is missing for a non-empty chain"
+                )
+                return "", ""
+            key = secrets.token_hex(32)
+            try:
+                fd = os.open(
+                    str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+            except FileExistsError:
+                return self._load_local_key(mint=mint)  # another process won
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(key + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return _LOCAL_KEY_ID, key
+        except (RuntimeError, OSError, UnicodeError) as exc:
+            self._key_error = str(exc)
+            return "", ""
+
+    def _resolve_keys(
+        self,
+        chain_key: Optional[str],
+        chain_key_id: Optional[str],
+        chain_keys: Optional[Dict[str, str]],
+        cfg: Dict[str, Any],
+    ) -> Tuple[Dict[str, str], Optional[str]]:
+        """Resolve HMAC keys and the id to use for new entries."""
+        raw = chain_keys if chain_keys is not None else cfg.get("chain_keys", {})
+        keys: Dict[str, str] = {}
+        if isinstance(raw, dict):
+            for key_id, key in raw.items():
+                if key_id and key:
+                    keys[str(key_id)] = str(key)[:_MAX_KEY_CHARS]
+
+        active = chain_key if chain_key is not None else cfg.get("chain_key")
         active_id = (
             chain_key_id if chain_key_id is not None else cfg.get("chain_key_id")
         )
-        if active_key:
-            active_id = str(active_id) if active_id else "default"
-            self._chain_keys[active_id] = str(active_key)
-            self._current_key_id: Optional[str] = active_id
-        else:
-            self._current_key_id = None
-
-        self._ensure_dir()
-
-    def _chain_checksum(self, prev_hash: str, content: str) -> str:
-        """Checksum for a NEW entry under the currently active chain key."""
-        data = (prev_hash + content).encode("utf-8")
-        if self._current_key_id:
-            key = self._chain_keys.get(self._current_key_id)
-            if not key:
-                raise RuntimeError("DSAR chain key for the active key id is missing")
-            return hmac.new(key.encode("utf-8"), data, hashlib.sha256).hexdigest()
-        return hashlib.sha256(data).hexdigest()
+        # Always load an existing local sidecar so entries written before an
+        # operator key was configured keep verifying. Mint one only when no
+        # operator key is configured, and never for a chain that has data.
+        local_id, local_key = self._load_local_key(mint=not bool(active))
+        if local_id and local_key:
+            keys[local_id] = local_key
+        if active:
+            key_id = str(active_id) if active_id else _DEFAULT_KEY_ID
+            keys[key_id] = str(active)[:_MAX_KEY_CHARS]
+            return keys, key_id
+        if self._key_error:
+            return keys, None
+        return keys, local_id or None
 
     def rotate_chain_key(
         self,
@@ -559,14 +653,12 @@ class DSARLog:
 
                     # SECURITY: compare the chain link in constant time. Every
                     # non-genesis ``expected_prev_hash`` is the preceding
-                    # record's HMAC-SHA256 checksum -- a secret-derived integrity
-                    # value. A plain ``!=`` short-circuits on the first differing
-                    # byte, handing a tamperer who can submit crafted records a
-                    # length/prefix timing oracle for that digest (the sibling
-                    # ``core.auth.deletion_log`` hardens the same link for exactly
-                    # this reason). ``compare_digest`` removes the oracle; the
-                    # isinstance guards keep a missing/non-string link failing
-                    # closed rather than raising out of verify_chain.
+                    # record's HMAC-SHA256 checksum -- a secret-derived
+                    # integrity value. A plain ``!=`` short-circuits and leaks
+                    # a length/prefix oracle to a tamperer who can submit
+                    # crafted lines. ``hmac.compare_digest`` removes it; the
+                    # isinstance guards fail closed on a missing/non-string
+                    # link instead of raising out of verify_chain.
                     if not (
                         isinstance(stored_prev_hash, str)
                         and isinstance(expected_prev_hash, str)
@@ -591,11 +683,18 @@ class DSARLog:
                         # entry be “verified” under the wrong algorithm.
                         key = self._chain_keys.get(str(entry_key_id))
                         if not key:
+                            # SECURITY: a key id is chain-internal metadata. Return
+                            # only a generic status; the identifying detail stays
+                            # server-side in the operator log.
+                            logger.error(
+                                "DSAR chain verification: unknown key id at line %d",
+                                line_num,
+                            )
                             return (
                                 False,
                                 count,
                                 f"Chain broken at line {line_num}: "
-                                f"unknown chain key id {entry_key_id!r}",
+                                f"unknown chain key id",
                             )
                         keyed_seen = True
                         calculated_checksum = hmac.new(
@@ -675,7 +774,15 @@ class DSARLog:
 
             return True, count, None
         except Exception as e:
-            return False, count, str(e)
+            # SECURITY: raw exception text is server-side only. A JSONDecodeError
+            # embeds the offending record (including its hashes) and an OSError
+            # embeds the absolute audit-log path, so neither may be returned to
+            # a caller. Scrub the detail into the log; return a generic status.
+            logger.error(
+                "DSAR audit chain verification error: %s",
+                redact_secrets(str(e)),
+            )
+            return False, count, "Chain verification failed"
 
     def get_requests_by_status(self, status: str) -> List[Dict]:
         """Reads the log to find requests with a specific status."""

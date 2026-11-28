@@ -2,6 +2,8 @@
 Message list routes - Fetching lists of messages (channel messages, pinned messages).
 """
 
+import asyncio
+
 from src.core.security.hardening import parse_id
 
 from typing import List, Any
@@ -76,6 +78,65 @@ def _is_tombstoned_conversation(cid: SnowflakeID, servers_mod: Any) -> bool:
     return bool(row and row.get("deleted"))
 
 
+def _messages_channel_key(channel_id: SnowflakeID, user_id: SnowflakeID) -> str:
+    """Request-local memo key for a viewer's channel resolution."""
+    return f"channel_messages:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _messages_channel_exists_key(channel_id: SnowflakeID) -> str:
+    """Request-local memo key for a membership-agnostic existence probe."""
+    return f"channel_messages:exists:{int(channel_id)}"
+
+
+def _messages_reverse_key(channel_id: SnowflakeID) -> str:
+    """Request-local memo key for a conversation-id -> channel reverse lookup."""
+    return f"channel_messages:reverse:{int(channel_id)}"
+
+
+def _resolve_messages_channel(servers_mod: Any, channel_id: SnowflakeID, user_id: SnowflakeID) -> Any:
+    """Resolve ``get_channel`` at most once per request for message lists.
+
+    The live view gate is a FastAPI dependency, so it runs before the cached
+    message-page body. For a conversation-id URL the body re-runs the same gate
+    on its DM fallback, issuing ``get_channel`` a second time for the same
+    (channel, viewer) identity. Both steps now share a request-local memo, so
+    the second resolution is served from a per-request dict instead of another
+    channel-row GET, membership query and ``channels.view`` walk. ``None`` (a
+    denial or a DM) is memoised too; exceptions are never memoised and still
+    reach the gate's fail-closed mapping. The memo lives only for this request
+    and is keyed by full identity, so no verdict crosses a viewer boundary.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        return None
+    return coalesced_cache_get(
+        _messages_channel_key(channel_id, user_id),
+        loader=lambda: get_channel(channel_id, user_id),
+    )
+
+
+def _messages_channel_exists(servers_mod: Any, channel_id: SnowflakeID) -> Any:
+    """Resolve the membership-agnostic ``channel_exists`` probe once per request."""
+    channel_exists = getattr(servers_mod, "channel_exists", None)
+    if not callable(channel_exists):
+        return None
+    return coalesced_cache_get(
+        _messages_channel_exists_key(channel_id),
+        loader=lambda: bool(channel_exists(channel_id)),
+    )
+
+
+def _resolve_messages_channel_by_conversation(servers_mod: Any, channel_id: SnowflakeID) -> Any:
+    """Resolve ``get_channel_by_conversation`` once per request (alias probe)."""
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(reverse):
+        return None
+    return coalesced_cache_get(
+        _messages_reverse_key(channel_id),
+        loader=lambda: reverse(channel_id),
+    )
+
+
 def _require_channel_messages_view(
     cid: SnowflakeID, user_id: SnowflakeID, servers_mod: Any
 ) -> None:
@@ -88,6 +149,11 @@ def _require_channel_messages_view(
     granted to every server member -- independent of ``channels.view``. The URL
     id may also be the channel's linked *conversation* id, so gate both spellings
     membership-agnostically before any private page can be served.
+
+    The cached page body re-runs this gate on its DM fallback, so the channel
+    resolutions below are coalesced within the request. That removes the repeat
+    lookup without weakening the live decision: the gate still denies on every
+    request, and a failed lookup is never memoised as a grant.
     """
     if not servers_mod:
         # The backing-channel/alias lookup cannot be evaluated without the
@@ -101,16 +167,18 @@ def _require_channel_messages_view(
     channel_exists = getattr(servers_mod, "channel_exists", None)
     reverse = getattr(servers_mod, "get_channel_by_conversation", None)
 
-    # 1) cid used directly as a channel id.
+    # 1) cid used directly as a channel id. The resolution is coalesced with
+    # the cached body's re-check so a DM URL does not pay for the same channel
+    # row / membership / view walk twice in one request.
     if callable(get_channel):
         try:
-            if get_channel(cid, user_id) is not None:
+            if _resolve_messages_channel(servers_mod, cid, user_id) is not None:
                 return  # live view grant on the addressed channel
         except Exception:
             raise _channel_messages_not_found()
     if callable(channel_exists):
         try:
-            if channel_exists(cid):
+            if _messages_channel_exists(servers_mod, cid):
                 raise _channel_messages_not_found()
         except HTTPException:
             raise
@@ -122,7 +190,7 @@ def _require_channel_messages_view(
     # 2) cid used as the linked conversation id (server-channel alias).
     if callable(reverse):
         try:
-            channel_row = reverse(cid)
+            channel_row = _resolve_messages_channel_by_conversation(servers_mod, cid)
         except Exception:
             raise _channel_messages_not_found()
         if channel_row is not None:
@@ -132,7 +200,7 @@ def _require_channel_messages_view(
             if channel_id is None or not callable(get_channel):
                 raise _channel_messages_not_found()
             try:
-                if get_channel(int(channel_id), user_id) is None:
+                if _resolve_messages_channel(servers_mod, int(channel_id), user_id) is None:
                     raise _channel_messages_not_found()
             except HTTPException:
                 raise
@@ -337,11 +405,23 @@ async def get_channel_messages(
             }
         )
         author_cache = {}  # {str(user_id): {"username": str, "avatar_url": str, "badges": list}}
-        if auth and author_ids:
+        # These three enrichment reads are independent: each is keyed only by
+        # the message rows the already-authorized channel lookup returned (plus
+        # the verified viewer id for the poll map), and each fills a disjoint
+        # field. Resolving them together under asyncio.gather removes three
+        # serialized threadpool round trips from the message-list hot path.
+        # Every per-field fallback lives inside its own helper/coroutine and
+        # stays intact, as does the viewer id that scopes poll authz.
+        async def _resolve_authors() -> dict:
+            cache = {}
+            if not auth or not author_ids:
+                return cache
             try:
-                users = await run_in_threadpool(auth.get_user_profiles_bulk, author_ids)
-                # Ensure all keys in author_cache are strings for consistent lookup
-                author_cache = {
+                users = await run_in_threadpool(
+                    auth.get_user_profiles_bulk, author_ids
+                )
+                # Ensure all keys are strings for consistent lookup
+                cache = {
                     str(uid): {
                         "username": u["username"],
                         "avatar_url": u.get("avatar_url"),
@@ -351,15 +431,33 @@ async def get_channel_messages(
                 }
             except Exception as user_error:
                 logger.debug(f"message list author enrichment failed: {user_error}")
+            return cache
 
         # Get media module once (URL signing + attachment hydration below).
         media_mod = api.get_media()
 
-        # Resolve attachment file ids in one batched lookup so serialization
-        # never falls back to a per-attachment get_file_by_filename() query.
-        # Shared with the pins/search routes, which had the same N+1.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=media_mod
+        async def _resolve_attachment_file_ids() -> None:
+            # Resolve attachment file ids in one batched lookup so serialization
+            # never falls back to a per-attachment get_file_by_filename() query.
+            # Shared with the pins/search routes, which had the same N+1.
+            await run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=media_mod
+            )
+
+        async def _resolve_poll_results():
+            # Resolve every poll on the page for this viewer in ONE bounded
+            # batch instead of one get_results() call per poll-bearing message.
+            return await run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            )
+
+        author_cache, _, poll_results_map = await asyncio.gather(
+            _resolve_authors(),
+            _resolve_attachment_file_ids(),
+            _resolve_poll_results(),
         )
 
         # Fetch reactions for all messages in a single batch query (avoids N+1)
@@ -442,15 +540,9 @@ async def get_channel_messages(
             embeds_mod=api.get_embeds(),
         )
 
-        # Resolve every poll on the page for this viewer in ONE bounded batch
-        # instead of one get_results() call (and ~8 SQL round trips) per
-        # poll-bearing message during serialization.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
-        )
+        # Poll results were resolved together with the other page enrichment
+        # reads above (still viewer-scoped and unchanged); see the gather near
+        # the start of the enrichment block.
 
         result = []
         for m in messages:
@@ -753,28 +845,35 @@ async def get_pinned_messages(
         # at most ``limit`` pins regardless of what the storage layer returns.
         messages = messages[:limit]
 
-        # One media lookup for every attachment on the page instead of one
-        # get_file_by_filename() query per attachment in the serializer.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=api.get_media()
-        )
+        # These enrichment reads are independent: each is keyed only by the
+        # message rows the already-authorized pins lookup returned (plus the
+        # verified viewer id for the poll map) and fills a disjoint field.
+        # Gathering them removes three serialized threadpool round trips from
+        # the pins hot path. Every per-field fallback lives inside its helper
+        # and stays intact, as does the viewer id used for poll authz.
+        async def _resolve_attachment_file_ids() -> None:
+            await run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=api.get_media()
+            )
 
-        author_cache = {}
-        author_ids = {m.author_id for m in messages}
-        if auth and author_ids:
+        async def _resolve_authors() -> dict:
+            cache = {}
+            ids = {m.author_id for m in messages}
+            if not auth or not ids:
+                return cache
 
             def _get_users_bulk_sync():
                 import src.api as api_module
 
                 db = api_module.get_db()
                 try:
-                    return auth.get_user_profiles_bulk(list(author_ids))
+                    return auth.get_user_profiles_bulk(list(ids))
                 finally:
                     if db:
                         db.close()
 
             users = await run_in_threadpool(_get_users_bulk_sync)
-            author_cache = {
+            return {
                 int(uid): {
                     "username": u.get("username"),
                     "avatar_url": u.get("avatar_url"),
@@ -782,18 +881,40 @@ async def get_pinned_messages(
                 }
                 for uid, u in users.items()
             }
-        suppressed_ids = batch_embed_suppressed_ids(
-            [m.id for m in messages if getattr(m, "id", None) is not None],
-            embeds_mod=api.get_embeds(),
+
+        async def _resolve_poll_results():
+            return await run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            )
+
+        async def _resolve_suppressed_ids() -> set:
+            # This read is independent of the other page enrichments: it is
+            # keyed only by the message ids the already-authorized pins lookup
+            # returned and fills the disjoint ``suppress_embeds`` field. The
+            # batch helper keeps its own per-id fallback, so a slow embeds
+            # query no longer serializes behind the other reads.
+            return await run_in_threadpool(
+                batch_embed_suppressed_ids,
+                [m.id for m in messages if getattr(m, "id", None) is not None],
+                embeds_mod=api.get_embeds(),
+            )
+
+        results = await asyncio.gather(
+            _resolve_attachment_file_ids(),
+            _resolve_authors(),
+            _resolve_poll_results(),
+            _resolve_suppressed_ids(),
+            return_exceptions=True,
         )
-        # Same flat poll hydration as the channel list: one batched lookup for
-        # the whole pin page, scoped to this viewer.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
-        )
+        _, author_cache, poll_results_map, suppressed_ids = results
+        # Preserve the original failure ordering: a failed suppression read
+        # aborted only after the other three enrichment reads had resolved.
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         result = []
         for m in messages:
             author_id = m.author_id

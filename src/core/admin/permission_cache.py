@@ -28,6 +28,9 @@ Security invariants (a stale *higher* position is a stale grant):
   in-flight registry is keyed by the *same* db-scoped, admin-id key as the
   entries, so one admin/credential's position can never be shared with another.
   A failed load is shared as an error but never cached, so callers fail closed.
+* A load that spans an invalidation is retried against the new state (up to
+  :data:`_MAX_LOAD_ATTEMPTS` times) instead of being written back with a fresh
+  TTL, so a late result cannot resurrect a revoked position.
 """
 
 from __future__ import annotations
@@ -40,6 +43,17 @@ from typing import Any, Callable
 
 _LOCK = threading.Lock()
 _TOKEN_LOCK = threading.Lock()
+
+# Monotonic invalidation barrier. A loader that starts before a privilege
+# mutation can finish after it; without this generation its pre-revocation
+# result would be written back with a fresh TTL and keep granting the revoked
+# position. Bumped under ``_LOCK`` on every invalidation. The lookup both
+# discards a stale write and retries the load when the generation moves.
+_GENERATION = 0
+
+# A loader that keeps losing the race against invalidations is returned
+# uncached after a few attempts rather than retried forever.
+_MAX_LOAD_ATTEMPTS = 3
 
 # A stable, collision-free identity per database object.  Weak keys mean a
 # collected/replaced db cannot keep its token (or cached rows) alive.
@@ -58,7 +72,8 @@ _MAX_ENTRIES = 512
 # is bounded: past ``_MAX_INFLIGHT`` distinct keys a caller loads independently
 # rather than growing waiter state without limit. ``_GENERATION`` is bumped on
 # invalidation so a load that began before a privilege mutation cannot write a
-# now-stale position back into the freshly cleared cache.
+# now-stale position back into the freshly cleared cache, and is retried under
+# the new generation by the leader before that result is shared.
 _MAX_INFLIGHT = 64
 
 
@@ -74,7 +89,6 @@ class _Flight:
 
 
 _INFLIGHT: dict[tuple[Any, ...], _Flight] = {}
-_GENERATION = 0
 
 DEFAULT_TTL_SECONDS = 1.0
 
@@ -113,7 +127,9 @@ def get_cached_max_position(
 
     ``loader`` performs the actual (fail-closed) database read.  The TTL and
     size bound keep the store finite; invalidations are handled separately by
-    :func:`invalidate_position_cache`.
+    :func:`invalidate_position_cache`. A load that spans an invalidation is
+    retried against the new state, so a late write cannot resurrect a revoked
+    position with a fresh TTL.
 
     Concurrent cold callers for the same key are coalesced onto one load: the
     leader runs ``loader`` outside the lock while the rest wait on a shared
@@ -124,11 +140,11 @@ def get_cached_max_position(
     global _GENERATION
 
     key = _make_key(db, admin_id)
-    now = time.monotonic()
     leader = False
     flight: _Flight | None = None
 
     with _LOCK:
+        now = time.monotonic()
         entry = _ENTRIES.get(key)
         if entry is not None and entry[0] > now:
             return entry[1]
@@ -144,7 +160,6 @@ def get_cached_max_position(
             flight = _Flight()
             _INFLIGHT[key] = flight
             leader = True
-        gen = _GENERATION
 
     if not leader:
         # Always released by the leader on success or failure.
@@ -154,8 +169,40 @@ def get_cached_max_position(
             raise flight.error
         return flight.value
 
+    value = 0
     try:
-        value = loader()
+        for _ in range(_MAX_LOAD_ATTEMPTS):
+            now = time.monotonic()
+            with _LOCK:
+                # A concurrent leader may have filled this key while we waited
+                # on the lock or retried: prefer a warm, unexpired result.
+                entry = _ENTRIES.get(key)
+                if entry is not None and entry[0] > now:
+                    value = entry[1]
+                    break
+                # Capture the barrier with the miss, before the (slow) load.
+                gen = _GENERATION
+
+            value = loader()
+
+            with _LOCK:
+                if gen != _GENERATION:
+                    # A privilege mutation committed while the row was being
+                    # read. This value reflects the revoked state; retry the
+                    # lookup under the new generation instead of caching it
+                    # with a fresh TTL.  Do not let a fresh caller join this
+                    # now-stale flight either (invalidation clears _INFLIGHT).
+                    continue
+                if len(_ENTRIES) >= _MAX_ENTRIES:
+                    for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
+                        _ENTRIES.pop(stale, None)
+                    while len(_ENTRIES) >= _MAX_ENTRIES:
+                        oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
+                        _ENTRIES.pop(oldest, None)
+                _ENTRIES[key] = (now + ttl, value)
+                break
+        # Repeated invalidations: return the last fail-closed value, but never
+        # let a verdict resolved across a revocation become a warm cache entry.
     except BaseException as exc:
         if flight is not None:
             with _LOCK:
@@ -164,25 +211,14 @@ def get_cached_max_position(
                     _INFLIGHT.pop(key, None)
             flight.event.set()
         raise
-
-    with _LOCK:
-        # A mutation during the load may have invalidated this key; do not
-        # resurrect a stale position or let a fresh caller join this old flight.
-        if gen == _GENERATION:
-            if len(_ENTRIES) >= _MAX_ENTRIES:
-                for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
-                    _ENTRIES.pop(stale, None)
-                while len(_ENTRIES) >= _MAX_ENTRIES:
-                    oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
-                    _ENTRIES.pop(oldest, None)
-            _ENTRIES[key] = (now + ttl, value)
+    else:
         if flight is not None:
-            flight.value = value
-            if _INFLIGHT.get(key) is flight:
-                _INFLIGHT.pop(key, None)
-    if flight is not None:
-        flight.event.set()
-    return value
+            with _LOCK:
+                flight.value = value
+                if _INFLIGHT.get(key) is flight:
+                    _INFLIGHT.pop(key, None)
+            flight.event.set()
+        return value
 
 
 def invalidate_position_cache() -> None:
@@ -190,11 +226,13 @@ def invalidate_position_cache() -> None:
 
     Also bump the generation and forget in-flight loads so a load that started
     before the mutation can neither be joined by a new caller nor write its
-    now-stale position back afterwards. Leaders and waiters keep their own
-    references and are still released when the load completes.
+    now-stale position back afterwards: the leader retries it under the new
+    generation. Leaders and waiters keep their own references and are still
+    released when the load completes.
     """
     global _GENERATION
     with _LOCK:
+        # Any load captured before this barrier must discard its result.
         _GENERATION += 1
         _ENTRIES.clear()
         _INFLIGHT.clear()

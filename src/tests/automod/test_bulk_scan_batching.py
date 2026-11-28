@@ -50,12 +50,33 @@ class _FakeDB:
         ]
 
 
+class _BoundServers:
+    """Servers double binding every conversation to the scan scope."""
+
+    def get_channel_by_conversation(self, conversation_id):
+        return {"id": CHANNEL_ID, "server_id": SERVER_ID}
+
+
+class _ScopedServers:
+    """Servers double binding only listed conversations to the scan scope."""
+
+    def __init__(self, conversations, server_id=SERVER_ID):
+        self.conversations = set(conversations)
+        self.server_id = server_id
+
+    def get_channel_by_conversation(self, conversation_id):
+        if conversation_id not in self.conversations:
+            return None
+        return {"id": CHANNEL_ID, "server_id": self.server_id}
+
+
 class _Harness(EvaluationMixin):
     """Bare evaluation mixin with a controlled check_message verdict map."""
 
-    def __init__(self, db, verdicts):
+    def __init__(self, db, verdicts, servers=None):
         self._db = db
         self._verdicts = verdicts
+        self._servers = _BoundServers() if servers is None else servers
 
     def _get_timestamp(self):
         return 1_000
@@ -162,3 +183,50 @@ def test_scan_messages_bulk_empty_input_does_no_queries():
     assert result.messages_flagged == []
     assert db.fetch_all_calls == []
     assert db.fetch_one_calls == []
+
+
+def test_scan_messages_bulk_skips_messages_from_other_server():
+    rows = {
+        1: {
+            "id": 1,
+            "conversation_id": 55,
+            "author_id": 101,
+            "content": "spam",
+            "deleted": 0,
+        },
+        2: {
+            "id": 2,
+            "conversation_id": 66,
+            "author_id": 102,
+            "content": "spam",
+            "deleted": 0,
+        },
+    }
+    result = _Harness(
+        _FakeDB(rows), {1: False, 2: False}, _ScopedServers({55})
+    ).scan_messages_bulk(
+        server_id=SERVER_ID, channel_id=CHANNEL_ID, message_ids=[1, 2]
+    )
+    assert result.messages_flagged == [1]
+    assert result.user_violations == {101: 1}
+
+
+def test_scan_messages_bulk_fails_closed_without_server_binding():
+    rows = {
+        1: {
+            "id": 1,
+            "conversation_id": 55,
+            "author_id": 101,
+            "content": "spam",
+            "deleted": 0,
+        },
+    }
+    # No lookup helper, and a helper reporting another server, must both
+    # refuse to evaluate the row under this server's rules.
+    for servers in (object(), _ScopedServers({55}, server_id=SERVER_ID + 1)):
+        result = _Harness(_FakeDB(rows), {1: False}, servers).scan_messages_bulk(
+            server_id=SERVER_ID, channel_id=CHANNEL_ID, message_ids=[1]
+        )
+        assert result.messages_flagged == []
+        assert result.user_violations == {}
+

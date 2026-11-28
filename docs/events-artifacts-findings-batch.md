@@ -1,170 +1,299 @@
 # Events, artifacts, and related hardening — batch findings
 
-This document summarizes a batch of hardening fixes for events, artifacts, reports, automod, avatars, voice, and messaging. Each section lists what failed, how you can observe it, and what changed.
+This is a maintenance record of a batch of correctness and hardening fixes
+across the event bus, WebSocket gateway, artifact transcription pipeline,
+reports, automod, avatars, voice signaling, DM creation, and the HTTP body-size
+middleware. Each entry records the observable failure mode, the change that
+addresses it, and the committed source that is authoritative for the behaviour.
+
+Read this as an index into the code, not as a substitute for it. Where a value
+or a branch matters, the source path and symbol are named so the claim can be
+checked directly.
+
+## How to verify
+
+The regression suite for this batch lives at
+[`src/tests/features/test_events_artifacts_batch.py`](../src/tests/features/test_events_artifacts_batch.py)
+and contains 19 tests. Run it from the repository root:
+
+```bash
+python -m pytest src/tests/features/test_events_artifacts_batch.py -q
+```
+
+Individual areas can be exercised by node id, for example:
+
+```bash
+python -m pytest \
+  src/tests/features/test_events_artifacts_batch.py \
+  -q -k 'events or websocket or artifacts'
+```
 
 ## Events layer
 
-### Idle-TTL eviction and critical subscribers
+### Idle-TTL eviction no longer touches critical subscribers
 
-**Problem:** The subscriber idle-TTL sweep only logged evictions at `DEBUG` and could remove the `_last_used` entry for a critical subscriber while leaving it registered. This caused cap-eviction and merged-pool bookkeeping to drift.
+**Failure mode:** the idle sweep could remove a critical subscriber's
+`_last_used` entry while leaving the callback registered. Cap eviction selects
+by the oldest `_last_used` timestamp, so the two views of the pool drifted and
+later eviction decisions were wrong. Evictions were also logged at `DEBUG`,
+invisible at default log levels.
 
-**Fix:** `_maybe_prune_locked` in `src/core/events/manager.py` now skips critical callbacks entirely, increments an `evicted_subscribers` counter exposed by `get_loss_metrics()`, and logs evictions at `WARNING`.
+**Change:** `_maybe_prune_locked` in `src/core/events/manager.py` now filters
+candidates with `cb not in self._critical_subscribers`, leaving critical
+entries — and their bookkeeping — intact. Evictions increment
+`_evicted_subscribers` and log at `WARNING`. The counter is exposed through
+`get_loss_metrics()` as `evicted_subscribers`, alongside `subscribers` and
+`critical_subscribers`.
 
-### Cross-worker echo protection dropped pre-identity events
+### Cross-worker echo guard ignores pre-identity events
 
-**Problem:** Events published before `set_worker_id` are tagged `sw=unknown`. The consumer dropped any event whose tag matched the local worker ID, so on multi-worker deployments siblings discarded each other's `unknown` events.
+**Failure mode:** events published before a worker calls `set_worker_id` are
+tagged `sw="unknown"`. A consumer that drops any frame whose source tag equals
+its own ID also dropped siblings' `unknown` frames on multi-worker deployments.
 
-**Fix:** The consumer in `src/api/websocket/__init__.py` now only skips a message when the source tag is non-empty, not `"unknown"`, and equals the local worker ID.
+**Change:** the consumer in `src/api/websocket/__init__.py` skips a message
+only when the source tag is non-empty, is not `"unknown"`, and equals the local
+worker ID. Pre-identity frames are therefore delivered rather than discarded.
 
-### Exception handling in the emission path
+### Emission failures are visible
 
-**Problem:** `gateway_emit._emit` (`src/core/events/gateway_emit.py`) logged dispatch failures at `DEBUG`, so serialization or routing errors were invisible at default log levels.
+**Failure mode:** `gateway_emit._emit` in `src/core/events/gateway_emit.py`
+logged dispatch failures at `DEBUG`, so serialization or routing errors were
+silent at normal log levels.
 
-**Fix:** Failures now log at `WARNING` while remaining non-raising.
+**Change:** the failure path now logs at `WARNING` and still returns `None`
+without raising, preserving the non-fatal delivery contract.
 
-### Replay-buffer overflow
+### Replay-buffer overflow is observable
 
-**Problem:** `Session.add_replay_event` (`src/api/websocket/session.py`) evicted the oldest buffered event without any signal.
+**Failure mode:** `Session.add_replay_event` in
+`src/api/websocket/session.py` evicted the oldest frame without any signal, so
+a RESUME could silently return an incomplete event window.
 
-**Fix:** The first overflow per session now logs a `WARNING` that describes the gap.
+**Change:** the first eviction per session sets `_replay_overflow_warned` and
+logs a `WARNING` naming the event-count and byte-budget ceilings. The buffer
+itself is bounded by `max_replay_events` and `MAX_SESSION_REPLAY_BYTES`, and
+restored frames are re-checked against the current intent mask by
+`_replay_event_allowed`. See [the WebSocket gateway](websocket/README.md).
 
-### Connection close and send lock
+### Close handshake is serialized with sends
 
-**Problem:** `Connection.close` (`src/api/websocket/connection.py`) could interleave a final frame after the close handshake when racing `send_json`.
+**Failure mode:** `Connection.close` could interleave a final frame from a
+racing `send_json` after the close handshake.
 
-**Fix:** `close()` now acquires `_send_lock` around the WebSocket close.
+**Change:** `close()` in `src/api/websocket/connection.py` now acquires
+`_send_lock` around the WebSocket close, using the same lock as the send path.
 
-### Compression context after send failure
+### Compressed sends reset on failure
 
-**Problem:** A partially failed compressed send left the shared zlib context mid-stream and corrupted every subsequent binary frame.
+**Failure mode:** a partially failed compressed send left the shared
+`zlib.compressobj()` mid-stream, corrupting every later binary frame on that
+connection.
 
-**Fix:** `send_json` rebuilds the `compressobj` on failure so the next frame starts from a clean boundary (`src/api/websocket/connection.py`).
+**Change:** `send_json` in `src/api/websocket/connection.py` rebuilds the
+context after a failed send so the next frame starts at a clean boundary.
 
-### Dispatcher loop lookup and silent drop
+### Dispatcher loop lookup no longer drops events
 
-**Problem:** The fallback in `src/api/websocket/dispatcher.py` used `asyncio.get_event_loop()` (deprecated in Python 3.12+) and silently dropped events when no loop was available.
+**Failure mode:** the fallback used `asyncio.get_event_loop()` (deprecated and
+error-prone outside a running loop) and silently dropped events when no loop
+was available.
 
-**Fix:** The dispatcher now prefers the running loop, falls back to the captured per-connection loop, and logs a `WARNING` when an event cannot be dispatched.
+**Change:** the dispatcher in `src/api/websocket/dispatcher.py` prefers
+`asyncio.get_running_loop()`, falls back to the captured per-connection loop
+(`self._loop` / `GatewayDispatcher._serving_loop`), and logs a `WARNING` when
+an event cannot be dispatched.
 
-### Voice speaking channel ID type mismatch
+### Voice speaking channel IDs are validated
 
-**Problem:** `handle_voice_speaking` (`src/api/websocket/handlers/voice.py`) compared an authoritative integer `voice_state.channel_id` with the client-supplied string, so speaking updates never dispatched.
+**Failure mode:** `handle_voice_speaking` compared an authoritative integer
+`voice_state.channel_id` with a raw client-supplied string, so valid speaking
+updates never dispatched.
 
-**Fix:** The channel ID is now coerced and validated before comparison.
+**Change:** `src/api/websocket/handlers/voice.py` now parses inbound IDs
+through `_parse_channel_id` / `parse_snowflake` before any comparison, and
+rejects malformed IDs with close code `DECODE_ERROR`. See [the voice API](api/voice.md).
 
-### Health endpoint events metrics
+### Health reports real event metrics
 
-**Problem:** `src/api/routes/health.py` read `events_module.event_manager`, but only `_manager` existed, so advisory fields were always `None`.
+**Failure mode:** `src/api/routes/health.py` read `events_module.event_manager`,
+but the module only defined `_manager`, so advisory fields were always `None`.
 
-**Fix:** `src/core/events/__init__.py` now exposes a PEP 562 `event_manager` alias, so `/health` reports real saturation metrics.
+**Change:** `src/core/events/__init__.py` exposes a PEP 562 `__getattr__`
+alias for `event_manager`, letting `/health` surface genuine loss metrics.
+The health fields remain advisory: `status` and `version` are the contract.
 
-## Artifacts
+## Artifacts and transcription
 
-### Transcription worker queue
+### The fallback queue is bounded and thread-safe
 
-**Problem:** The fallback scheduling queue was an unbounded `asyncio.Queue` created outside a running loop and written from arbitrary threads (`src/core/artifacts/transcription/worker.py`).
+**Failure mode:** the scheduling queue was an unbounded `asyncio.Queue`
+created outside a running loop and written from arbitrary threads.
 
-**Fix:** The queue is now a bounded (512) `queue.Queue` (thread-safe, no loop binding). The async drainer polls it, and a full queue drops the job with a `WARNING`.
+**Change:** `src/core/artifacts/transcription/worker.py` now uses one shared
+`queue.Queue(maxsize=_QUEUE_MAX)` with `_QUEUE_MAX = 512`. The async drainer
+polls it; `queue.Full` drops the job with a `WARNING` instead of growing
+memory. See [artifacts](features/artifacts.md).
 
-### Multi-segment recordings
+### Segmented recordings are transcribed
 
-**Problem:** `_resolve_local_recording_path` rejected `call_<id>_track_<n>.*` files, so consent-interrupted segmented calls were never transcribed.
+**Failure mode:** `_resolve_local_recording_path` rejected
+`call_<id>_track_<n>.*` files, so consent-interrupted calls were never
+transcribed.
 
-**Fix:** Track files are now accepted alongside the single-file `call_<id>.*` form.
+**Change:** the resolver in
+`src/core/artifacts/transcription/worker.py` accepts both the single-file
+`call_<id>.*` form and the per-track form.
 
-### Audio duration cap not enforced
+### The audio duration cap is enforced
 
-**Problem:** `max_audio_minutes` was documented but never enforced.
+**Failure mode:** `max_audio_minutes` was documented but never applied.
 
-**Fix:** The worker now skips transcription with a `WARNING` when the call's recorded duration exceeds the cap.
+**Change:** the worker reads `transcription.max_audio_minutes` and skips a job
+with a `WARNING` when the recorded duration exceeds the configured cap.
 
-### Diarizer discovery retry
+### Diarizer discovery failures are memoized
 
-**Problem:** A failed `_find_diarization_module()` or import was retried on every call (for example, probing `pyannote` with no Hugging Face token) (`src/core/artifacts/transcription/provider.py`).
+**Failure mode:** a failed `_find_diarization_module()` or import was retried
+on every job — for example, probing `pyannote` without a Hugging Face token.
 
-**Fix:** Failures are memoized with `_diarization_failed`, so transcription continues with `unknown` speakers.
+**Change:** `src/core/artifacts/transcription/provider.py` records
+`_diarization_failed` so later jobs continue with `unknown` speakers instead
+of repeating the failing probe.
 
-### Attachment size type
+### Attachment sizes are coerced at the boundary
 
-**Problem:** `convert_upload_to_artifact` (`src/core/artifacts/manager.py`) compared a possibly-string `size` with the byte cap, which raised `TypeError` and surfaced as 500.
+**Failure mode:** `convert_upload_to_artifact` compared a possibly-string
+`size` against the byte cap, raising `TypeError` and surfacing as HTTP 500.
 
-**Fix:** The size is now coerced safely; unparseable values become `0`.
+**Change:** `src/core/artifacts/manager.py` coerces the declared size with
+`int()`; unparseable or negative values raise `ValueError("invalid size")`,
+which the route maps to `400`, and over-cap values raise a size-limit
+`ValueError`. It does not silently treat a bad size as zero.
 
-### Unbounded artifact listing
+### Listing is bounded in the repository
 
-**Problem:** An omitted `limit` returned the entire `artifacts` table; only the HTTP route clamped.
+**Failure mode:** an omitted `limit` returned the entire `artifacts` table;
+only the HTTP route clamped the value.
 
-**Fix:** The repository (`src/core/artifacts/repository.py`) now applies `_DEFAULT_LIST_LIMIT` (200) so internal callers cannot materialize unbounded result sets.
+**Change:** `list_artifacts` in `src/core/artifacts/repository.py` applies
+`_DEFAULT_LIST_LIMIT = 200` so internal callers are bounded too.
 
-### Immutable columns in voice-call updates
+### Voice-call updates cannot rewrite identity columns
 
-**Problem:** `update_voice_call` allowed rewriting `id`, `artifact_id`, `created_at`, and `updated_at`.
+**Failure mode:** `update_voice_call` allowed callers to overwrite `id`,
+`artifact_id`, `created_at`, and `updated_at`.
 
-**Fix:** Those columns are now always ignored by the updater.
+**Change:** `src/core/artifacts/repository.py` skips
+`_VOICE_CALL_IMMUTABLE_COLUMNS` unconditionally; a call with only immutable
+fields is a no-op that returns the existing row. See [artifacts](features/artifacts.md).
 
 ## Reports
 
-### Tuple-row timestamp fallback
+### Missing timestamps default to zero
 
-**Problem:** Short tuple rows in `src/core/reports/__init__.py` fell back to index 11 or 8 (the priority column) for `reported_at`, which produced invalid timestamps.
+**Failure mode:** short tuple rows in `src/core/reports/__init__.py` fell back
+to index 11 or 8 — the priority column — producing invalid `reported_at`
+values.
 
-**Fix:** Missing timestamps are now `0`.
+**Change:** row-to-model conversion now uses `row.get("reported_at", 0)`, so a
+missing timestamp is `0` rather than a neighbouring column's value.
 
-### Reopening kept stale review metadata
+### Reopening clears stale review metadata
 
-**Problem:** Setting a report back to `open` left `resolved_at`, `resolved_by`, `reviewed_at`, and `reviewed_by` from the previous review (`src/api/routes/features/reports.py`).
+**Failure mode:** setting a report back to `open` left `resolved_at`,
+`resolved_by`, `reviewed_at`, and `reviewed_by` from a previous review, so the
+report still displayed as reviewed.
 
-**Fix:** The status-update SQL now clears all lifecycle metadata on reopen.
+**Change:** `src/api/routes/features/reports.py` detects
+`body.status == "open"` and clears those lifecycle fields (and escalation
+metadata) in the status-update path. See [the reports API](api/reports.md).
 
 ## Automod
 
-### Rate-tracking race
+### Rate tracking is an UPDATE-first upsert
 
-**Problem:** `_increment_rate_tracking` (`src/core/automod/manager/tracking.py`) used SELECT-then-UPDATE/INSERT. Concurrent violations collided on the `UNIQUE` constraint, and the fail-open fast check let the violating message through.
+**Failure mode:** `_increment_rate_tracking` in
+`src/core/automod/manager/tracking.py` used SELECT-then-UPDATE/INSERT.
+Concurrent violations collided on the `UNIQUE` constraint, and the fail-open
+fast check let the violating message through.
 
-**Fix:** The counter now uses a conditional `UPDATE`-first upsert with a re-applied `UPDATE` on lost-insert races.
+**Change:** the counter issues a conditional `UPDATE` first, then inserts only
+on a miss and re-applies an `UPDATE` when the insert loses a race. Every
+violation is counted exactly once.
 
 ## Avatars
 
-### Unbounded checksum caches
+### Checksum caches are bounded
 
-**Problem:** `_avatar_checksum_cache` and `_icon_checksum_cache` in `src/api/routes/avatars.py` were plain dicts with no cap.
+**Failure mode:** `_avatar_checksum_cache` and `_icon_checksum_cache` were
+plain dictionaries with no cap.
 
-**Fix:** Both now go through `_cache_set_checksum`, which evicts the oldest entry after 4096 items.
+**Change:** `src/api/routes/avatars/storage.py` uses `_BoundedChecksumCache`
+with `_MAX_CHECKSUM_CACHE_ENTRIES = 4096`; all writes go through
+`_cache_set_checksum`, which evicts the oldest entry at the cap (and handles
+the legacy plain-dict path). The same bound applies to the negative-lookup
+and initials caches.
 
-### Stale checksum after re-upload
+### Uploads invalidate the route-local checksum
 
-**Problem:** `upload_avatar` (`src/api/routes/users/avatar.py`) invalidated Valkey but not the route-local checksum dict, so clients kept receiving `304` for the old avatar.
+**Failure mode:** `upload_avatar` invalidated Valkey but not the route-local
+checksum dict, so clients kept receiving `304` for an old avatar.
 
-**Fix:** The route now calls `_invalidate_user_avatar_cache` after a successful upload.
+**Change:** `src/api/routes/users/avatar.py` calls
+`_invalidate_user_avatar_cache(current_user.user_id)` after a successful
+upload.
 
 ## Voice
 
-### Unvalidated quality metrics
+### Quality hints are validated and channel-bound
 
-**Problem:** `update_quality_hint` (`src/core/voice/signaling/manager/quality_mixin.py`) stored arbitrary floats (negative, huge, `NaN`) verbatim, which poisoned the `BandwidthEstimator`.
+**Failure mode:** `update_quality_hint` accepted arbitrary floats — negative,
+huge, `NaN`, or infinity — and stored them verbatim, poisoning the shared
+`BandwidthEstimator`. It also allowed a member of one channel to write metrics
+for a peer bound to another channel.
 
-**Fix:** Numeric metrics are now clamped to non-negative ranges; `NaN` and infinity are dropped.
+**Change:** `src/core/voice/signaling/manager/quality_mixin.py` now:
+
+- checks the hint's channel against the peer's signaling connection and
+  returns `False` on a mismatch;
+- coerces numeric metrics with `float()` and drops non-finite values;
+- clamps `packet_loss` to `[0, 100]`, `jitter` to `[0, 10000]`, and other
+  metrics to non-negative ranges before storing them.
 
 ## Messaging
 
-### Concurrent DM creation
+### Concurrent DM creation is idempotent
 
-**Problem:** Two users creating the same DM concurrently both missed the lookup. The loser's `create_dm_lookup` INSERT hit `UNIQUE(user1,user2)` and surfaced as 500 (`src/core/messaging/services/conversation.py`).
+**Failure mode:** two users creating the same DM at once both missed the
+lookup; the loser's `create_dm_lookup` insert hit `UNIQUE(user1, user2)` and
+surfaced as HTTP 500.
 
-**Fix:** The service now re-queries on a unique collision and returns the winner's conversation (idempotent).
+**Change:** `src/core/messaging/services/conversation.py` re-queries the
+lookup on insert failure and returns the winner's conversation, caching it
+when Valkey is available; the original error is re-raised only if no existing
+row is found.
 
 ## Middleware
 
-### Malformed Content-Length
+### Malformed Content-Length returns 400
 
-**Problem:** `int(content_length)` on a non-numeric header in `src/api/app.py` raised `ValueError` and surfaced as 500.
+**Failure mode:** `int(content_length)` on a non-numeric header raised
+`ValueError` and surfaced as HTTP 500.
 
-**Fix:** Malformed lengths now return `400`; numeric over-cap lengths still return `413`.
+**Change:** `MaxBodySizeMiddleware` in `src/api/app.py` treats an unparseable
+header as an error and returns `400 Invalid Content-Length`; a numeric length
+above the effective cap still returns `413 Request body too large`. Actual
+bytes consumed are also bounded by the wrapped `receive()` callable, so a
+missing or chunked length cannot bypass the cap. See
+[the performance notes](performance.md) and [security overview](security.md).
 
-## Verification
+## See also
 
-- New regression tests: `src/tests/features/test_events_artifacts_batch.py` (19 tests) covers the items above.
-- Impacted suites: 1643 tests passed (events, WebSocket, artifacts, reports, automod, avatars, voice, DSAR, messaging, features).
-- Full suite: 7261 passed, 37 skipped.
-- Lint and type checks: Ruff, `ruff format`, and Pyright are clean.
+- [Getting started](getting-started.md)
+- [Security overview](security.md)
+- [Performance](performance.md)
+- [WebSocket gateway](websocket/README.md)
+- [Voice API](api/voice.md)
+- [Reports API](api/reports.md)
+- [Artifacts](features/artifacts.md)

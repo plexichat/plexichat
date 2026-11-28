@@ -473,7 +473,8 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
             raise ValueError("Challenge already used")
 
         credential_id = self._base64url_encode(verification.credential_id)
@@ -713,7 +714,15 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        # SEC-215: bool is an int subclass.  Without the explicit bool
+        # exclusion, a wrapper reporting True (rather than an affected-row
+        # count) fails open and authorizes a LOST single-winner claim.
+        if (
+            not isinstance(consume_rowcount, int)
+            or isinstance(consume_rowcount, bool)
+            or consume_rowcount < 1
+        ):
             raise ValueError("Challenge already used")
 
         new_sign_count = verification.new_sign_count

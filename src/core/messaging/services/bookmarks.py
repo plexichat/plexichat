@@ -18,15 +18,36 @@ from src.utils.encryption import generate_snowflake_id
 # advisory-lock holders.
 _BOOKMARK_QUOTA_LOCK_NAMESPACE = 0x424F4B4D  # 'BOKM'
 
+_INT4_MAX = 0x7FFFFFFF
+_INT4_SPAN = 1 << 32
+# Bind lists well below SQLite's 999-variable ceiling; the page cap is 200,
+# but the bulk resolver is also reachable from direct service callers.
+_BOOKMARK_CHANNEL_BINDING_CHUNK = 500
+
+
+def _as_signed_int4(value: int) -> int:
+    """Reinterpret an unsigned 32-bit hash as PostgreSQL's signed ``int4``.
+
+    ``pg_advisory_xact_lock(int4, int4)`` only accepts -2**31..2**31-1, while
+    ``zlib.crc32`` returns 0..2**32-1. Passing the raw value raises ``value
+    "2895358464" is out of range for type integer`` -- a 500 on bookmark
+    creation for roughly half of all user ids, depending only on the hash.
+    Folding the same 32 bits into the signed range is a bijection, so two
+    distinct crc values never start colliding, and it is deterministic across
+    processes and restarts (the lock must be the same key on every worker).
+    """
+    return value - _INT4_SPAN if value > _INT4_MAX else value
+
 
 class BookmarkService:
     """Service for managing per-user message bookmarks."""
 
     MAX_BOOKMARKS_PER_USER = 200
     # Enforce the same ceiling on reads as on writes: a single listing must
-    # never be able to dump more rows than a user is allowed to create. The
-    # message enrichment and channel read-gate fan-outs are bounded per page,
-    # but the serialized response still grows with the row count.
+    # never be able to dump more rows than a user is allowed to create. Each
+    # row triggers a per-message enrichment query and the read-gate fan-outs
+    # are bounded per page, but the serialized response still grows with the
+    # row count.
     MAX_LIST_LIMIT = 200
     MAX_LABEL_LENGTH = 100
     # Ceiling on distinct conversations resolved for one listing. A page is
@@ -49,12 +70,14 @@ class BookmarkService:
         """Two-int PostgreSQL advisory key: (fresh namespace, hashed user id).
 
         The 32-bit CRC keeps the key inside pg_advisory_xact_lock(int4, int4)'s
-        two-argument keyspace. A collision between two user ids would only
-        cause harmless extra serialization, never a quota bypass.
+        two-argument keyspace, reinterpreted as a signed int4 because the
+        two-int signature rejects the unsigned half of the crc32 range. A
+        collision between two user ids would only cause harmless extra
+        serialization, never a quota bypass.
         """
         return (
             _BOOKMARK_QUOTA_LOCK_NAMESPACE,
-            zlib.crc32(str(user_id).encode("utf-8")),
+            _as_signed_int4(zlib.crc32(str(user_id).encode("utf-8"))),
         )
 
     def _insert_within_quota(self, sql: str, params: tuple, user_id: int) -> int:
@@ -304,6 +327,209 @@ class BookmarkService:
             return bool(has_permission(user_id, server_id, "messages.read", channel_id))
         except Exception:
             return False
+
+    @staticmethod
+    def _strict_conversation_key(raw: Any) -> Optional[int]:
+        """Normalize a stored ``conversation_id`` to a snowflake, or ``None``.
+
+        Only a strict integer (or its decimal string form) may be used to look
+        up a read verdict: ``True``/``False`` are ints, and an arbitrary string
+        is not a conversation id. A value that cannot be normalized never
+        reaches the permission store and never wins a verdict.
+        """
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.isdigit():
+                try:
+                    return int(text)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @staticmethod
+    def _bulk_conversation_channel_bindings(servers, conversation_ids):
+        """Resolve the page's viewer-independent ``srv_channels`` bindings in bulk.
+
+        ``_conversation_read_allowed`` used to pay a ``channel_exists`` SELECT
+        plus a ``get_channel_by_conversation`` SELECT for every distinct
+        conversation on the page. Both are plain SQL reads of ``srv_channels``
+        with no viewer state, so one bounded ``IN`` query per chunk proves the
+        same binding for the whole page.
+
+        ``None`` is returned when the bulk read cannot be trusted (unwired or
+        uninitialised store, missing APIs, malformed rows, transient failure),
+        so the caller keeps the original fail-closed per-row resolver. On
+        success the map covers every requested strict-int conversation id with
+        ``None`` (no backing channel: genuine DM/group), ``False`` (a backing
+        row that cannot be proven: fail closed) or ``(channel_id, server_id)``.
+        Ids that are themselves channel ids are deliberately absent: that form
+        is decided by the viewer-scoped ``get_channel`` in the per-row path,
+        which a membership-agnostic bulk read cannot prove. Absent ids always
+        fall back to the per-row gate, so no verdict is widened and row order
+        is untouched.
+        """
+        if servers is None or getattr(servers, "_setup_complete", True) is False:
+            return None
+        if not callable(getattr(servers, "channel_exists", None)) or not callable(
+            getattr(servers, "get_channel_by_conversation", None)
+        ):
+            return None
+        manager = None
+        try:
+            manager = servers._get_manager()
+        except Exception:
+            manager = servers if hasattr(servers, "_db") else None
+        db = getattr(manager, "_db", None)
+        if db is None or not hasattr(db, "fetch_all"):
+            return None
+
+        ids: List[int] = []
+        seen = set()
+        for raw in conversation_ids:
+            key = BookmarkService._strict_conversation_key(raw)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            ids.append(key)
+        if not ids:
+            return {}
+
+        bindings: Dict[int, Any] = {}
+        try:
+            for start in range(0, len(ids), _BOOKMARK_CHANNEL_BINDING_CHUNK):
+                chunk = ids[start : start + _BOOKMARK_CHANNEL_BINDING_CHUNK]
+                wanted = set(chunk)
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.fetch_all(
+                    "SELECT id, server_id, conversation_id, deleted FROM srv_channels "
+                    f"WHERE id IN ({placeholders}) "
+                    f"OR conversation_id IN ({placeholders})",
+                    tuple(chunk) + tuple(chunk),
+                )
+                channel_ids = set()
+                by_conversation = {}
+                deleted_convs = set()
+                for row in rows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        cid = int(row["id"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if cid in wanted:
+                        channel_ids.add(cid)
+                    raw_conv = row.get("conversation_id")
+                    if raw_conv is None:
+                        continue
+                    try:
+                        conv = int(raw_conv)
+                    except (TypeError, ValueError):
+                        continue
+                    if conv not in wanted:
+                        continue
+                    if row.get("deleted"):
+                        # A tombstoned row cannot prove a binding. Leave the
+                        # id out of the map so the fail-closed per-row resolver
+                        # decides it (it applies the same deleted filter).
+                        deleted_convs.add(conv)
+                        continue
+                    by_conversation.setdefault(conv, []).append(row)
+                for conv in chunk:
+                    if conv in channel_ids:
+                        continue
+                    exact = [
+                        row
+                        for row in by_conversation.get(conv) or []
+                        if int(row["conversation_id"]) == conv
+                    ]
+                    if not exact:
+                        if conv in deleted_convs:
+                            continue  # unproven -> per-row fallback
+                        bindings[conv] = None
+                        continue
+                    row = exact[0]
+                    try:
+                        bindings[conv] = (int(row["id"]), int(row["server_id"]))
+                    except (TypeError, ValueError, KeyError):
+                        bindings[conv] = False  # fail closed
+        except Exception as exc:
+            logger.debug(f"bookmark channel binding batch failed: {exc}")
+            return None
+        return bindings
+
+    @staticmethod
+    def _server_channel_read_allowed(servers, user_id, server_id, channel_id) -> bool:
+        """Viewer-specific ``messages.read`` verdict for a proven channel."""
+        if servers is None:
+            return False
+        has_permission = getattr(servers, "has_permission", None)
+        if not callable(has_permission):
+            return False
+        try:
+            return bool(has_permission(user_id, server_id, "messages.read", channel_id))
+        except Exception:
+            return False
+
+    def _read_verdicts(
+        self, user_id: int, conversation_ids: List[Any]
+    ) -> Dict[int, bool]:
+        """Resolve the page's ``messages.read`` verdicts with a bounded read.
+
+        The conversation -> channel binding is viewer-independent and used to
+        be re-read with one ``channel_exists`` plus one
+        ``get_channel_by_conversation`` query per distinct conversation. Those
+        reads are now folded into one bounded ``IN`` query per chunk, while the
+        verdict itself stays viewer-specific: ``has_permission`` is evaluated
+        per proven channel for this ``user_id`` only. A conversation the bulk
+        read could not prove (channel-id form, malformed row, failed/unwired
+        store) keeps the original fail-closed per-row resolver. Every verdict
+        is stored by strict-int conversation id, preserving page order, and an
+        unresolved verdict is ``False`` so the row is dropped rather than
+        trusted.
+        """
+        keys: List[int] = []
+        seen = set()
+        for raw in conversation_ids:
+            key = self._strict_conversation_key(raw)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+        if not keys:
+            return {}
+
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            servers = None
+
+        bindings = self._bulk_conversation_channel_bindings(servers, keys)
+        verdicts: Dict[int, bool] = {}
+        for key in keys:
+            try:
+                if bindings is not None and key in bindings:
+                    gate = bindings[key]
+                    if gate is None:
+                        verdicts[key] = True  # DM/group: no channel read gate
+                    elif gate is False:
+                        verdicts[key] = False  # fail closed
+                    else:
+                        channel_id, server_id = gate
+                        verdicts[key] = self._server_channel_read_allowed(
+                            servers, user_id, server_id, channel_id
+                        )
+                else:
+                    verdicts[key] = bool(self._conversation_read_allowed(user_id, key))
+            except Exception as verdict_error:
+                logger.debug(f"bookmark read verdict failed: {verdict_error}")
+                verdicts[key] = False
+        return verdicts
 
     def _ensure_list_access(self, user_id: int, conversation_id: Optional[int]) -> None:
         """Gate conversation-scoped bookmark listing on participation.
@@ -578,11 +804,15 @@ class BookmarkService:
                 logger.debug(f"bookmark bulk enrichment failed: {enrich_error}")
 
         # Resolve the channel read gate for the whole page at once instead of
-        # once per row. The verdicts are keyed by strict int conversation id and
-        # scoped to this owner; an unresolvable id is denied below (fail closed).
-        read_verdicts = self._bulk_conversation_read_allowed(
-            user_id, [data["conversation_id"] for data in normalized]
-        )
+        # once per row. Both page-wide resolutions are kept and both must agree
+        # (fail closed): _read_verdicts folds the viewer-independent
+        # channel-binding reads into bounded IN queries and evaluates the live
+        # messages.read grant per proven channel for this owner, while
+        # _bulk_conversation_read_allowed applies the fail-closed per-row gate
+        # with strictly-coerced ids and the MAX_BULK_READ_CONVERSATIONS cap.
+        ids = [data["conversation_id"] for data in normalized]
+        read_verdicts = self._read_verdicts(user_id, ids)
+        bulk_read_verdicts = self._bulk_conversation_read_allowed(user_id, ids)
 
         results = []
         for data in normalized:
@@ -606,16 +836,22 @@ class BookmarkService:
                 # The bulk resolver's gate is participation-only; a server
                 # member denied messages.read on the backing channel must not
                 # receive this row's content from an unfiltered listing either.
-                # Use the page-wide verdict map (one check per distinct
-                # conversation) rather than re-resolving it for every row.
+                # Verdicts are looked up, not recomputed: they were resolved once
+                # per distinct conversation above, and an id that cannot be
+                # normalized has no verdict (so it stays denied).
+                conv_key = self._strict_conversation_key(data["conversation_id"])
+                if conv_key is None or not read_verdicts.get(conv_key, False):
+                    continue
+                # Apply the second, strictly int-coerced page-wide verdict map as
+                # well: a row survives only when both resolutions agree.
                 raw_conv = data["conversation_id"]
                 if isinstance(raw_conv, bool):
                     continue
                 try:
-                    conv_key = int(raw_conv)
+                    bulk_key = int(raw_conv)
                 except (TypeError, ValueError):
                     continue
-                if not read_verdicts.get(conv_key, False):
+                if not bulk_read_verdicts.get(bulk_key, False):
                     continue
                 data["content_preview"] = (msg.content or "")[:200]
                 data["author_id"] = msg.author_id

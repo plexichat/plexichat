@@ -297,12 +297,24 @@ async def relay_artifact_op(
     # recipient's current capability/scope before every relay so access changes
     # take effect without waiting for a reconnect.
     import src.api as api
+    import utils.config as config
     from src.core.artifacts.repository import get_artifact
     from src.core.artifacts.capabilities import capability_allows_artifact
 
     db = api.get_db()
     artifact = get_artifact(db, artifact_id) if db is not None else None
-    if artifact is None or not capability_allows_artifact(artifact.artifact_type):
+    if artifact is None:
+        return 0
+    # PERF-38: the capability verdict depends only on the artifact type and
+    # the global config, never on the recipient. It used to be evaluated here
+    # (without config) and again inside ``_has_artifact_access`` for every
+    # distinct viewer. Resolve the config-explicit verdict once for the whole
+    # event, use it as the fail-closed gate, and let each viewer's scope check
+    # reuse it. Membership / ownership is still verified per viewer (L35).
+    capability_verdict = capability_allows_artifact(
+        artifact.artifact_type, config.get("artifacts", {}) or {}
+    )
+    if not capability_verdict:
         return 0
 
     subscribers = registry.get_subscribers(artifact_id)
@@ -345,6 +357,9 @@ async def relay_artifact_op(
     from src.api.websocket.handlers.artifacts import ArtifactHandler
 
     access_checker = ArtifactHandler()
+    # PERF-38: hand the single event-wide verdict to the checker so its
+    # per-viewer scope checks do not re-evaluate it (see note above).
+    access_checker._event_capability_verdict = capability_verdict
     # L35: the artifact row is already fetched once above; the remaining cost
     # was a fresh permission check PER CONNECTION even though access is a
     # property of the USER (one user with three tabs = three module calls per

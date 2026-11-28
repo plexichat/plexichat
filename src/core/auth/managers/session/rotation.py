@@ -16,10 +16,13 @@ session while the old id/token stops authenticating immediately.
 
 from typing import Optional
 
-from ...exceptions import TokenInvalidError
+from ...exceptions import TokenExpiredError, TokenInvalidError
 from ...models import Session
 from src.core.database import invalidate_pattern
 from ..protocol import AuthManagerProtocol
+
+from ...session_lifetime import absolute_session_expired
+from ...tokens import is_expired
 
 
 class RotationMixin(AuthManagerProtocol):
@@ -34,7 +37,11 @@ class RotationMixin(AuthManagerProtocol):
 
         Fails closed with :class:`TokenInvalidError` when the supplied id does
         not name a live session owned by ``user_id`` -- a caller cannot rotate
-        (and thereby keep alive) somebody else's or already-dead session.
+        (and thereby keep alive) somebody else's or already-dead session. An
+        *expired* (but not yet revoked/reaped) row is likewise refused: rotation
+        is a credential-minting write, so it must apply the same expiry gates as
+        :meth:`refresh_session` and the live verifier instead of laundering a
+        dead bearer into a brand-new session with a fresh creation clock.
         """
         row = self._db.fetch_one(
             "SELECT * FROM auth_sessions WHERE id = ? AND user_id = ?",
@@ -42,6 +49,22 @@ class RotationMixin(AuthManagerProtocol):
         )
         if not row or row.get("revoked"):
             raise TokenInvalidError("Session no longer valid")
+
+        now = self._get_timestamp()
+        # Mirror refresh_session's liveness gates before minting. Without them a
+        # stale, unrevoked row whose rolling idle window has lapsed (or whose
+        # absolute ceiling was reached) could be rotated into a new id/secret:
+        # _create_session resets both expires_at AND created_at, so an expired
+        # credential would become usable again and the absolute clock would
+        # start over. is_expired fails closed on malformed/unparseable values.
+        if is_expired(row.get("expires_at"), now):
+            raise TokenExpiredError("Session expired")
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            now,
+        ):
+            raise TokenExpiredError("Session lifetime exceeded")
 
         # Recover the plaintext binding context from the old row. Its encrypted
         # blobs are keyed with the OLD id as the AEAD context, so decrypt using

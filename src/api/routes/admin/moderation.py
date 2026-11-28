@@ -267,11 +267,15 @@ def _can_manage_admin_at(
     return current_pos > target_pos
 
 
-def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
+def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> bool:
     """Platform-wide bans must not bypass the admin hierarchy.
 
     If ``target_user_id`` is an admin account, the acting admin may only
     proceed when they can manage that admin per the role-position hierarchy.
+
+    Returns True when the target is an admin account whose hierarchy was
+    checked, so callers can bind the follow-up write to the same decision at
+    execution time.
     """
     db = api.get_db()
     if db is None:
@@ -283,7 +287,7 @@ def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
         db, admin_id, target_user_id
     )
     if not exists:
-        return
+        return False
     if not _can_manage_admin_at(admin_id, target_user_id, current_pos, target_pos):
         raise HTTPException(
             status_code=403,
@@ -298,6 +302,7 @@ def _ensure_can_target_admin(admin_id: int, target_user_id: int) -> None:
     # the gate itself keeps callers (and test doubles) on a single hook and
     # makes a promotion landing between the read and the ban/unban a 409.
     _assert_admin_target_hierarchy_at_write(db, admin_id, target_user_id)
+    return True
 
 
 # Write-time re-assertion of the decision ``_ensure_can_target_admin`` samples
@@ -360,10 +365,14 @@ def _message_report_to_response(report) -> MessageReportResponse:
         "server_id": str(report.server_id) if report.server_id is not None else None,
         "reporter_id": str(report.reporter_id),
         "reported_user_id": str(report.reported_user_id),
-        "reason": report.reason,
-        "category": report.category,
-        "details": report.details,
-        "message_content": report.message_content,
+        "reason": redact_secrets(report.reason),
+        # SEC-217: the sibling enhanced-report reads normalise and redact
+        # this same stored ``reports`` column on the way out. Keep every
+        # report read branch on the same guard so a legacy row cannot leak
+        # a credential or a bidi/control character to a reviewer.
+        "category": _safe_label(redact_secrets(report.category)),
+        "details": redact_secrets(report.details),
+        "message_content": redact_secrets(report.message_content),
         "status": report.status.value
         if hasattr(report.status, "value")
         else str(report.status),
@@ -372,8 +381,8 @@ def _message_report_to_response(report) -> MessageReportResponse:
         "reviewed_by": str(report.reviewed_by)
         if report.reviewed_by is not None
         else None,
-        "admin_notes": report.admin_notes,
-        "action_taken": report.action_taken,
+        "admin_notes": redact_secrets(report.admin_notes),
+        "action_taken": redact_secrets(report.action_taken),
     }
     for field in _MESSAGE_REPORT_TEXT_FIELDS:
         data[field] = redact_secrets(data[field])
@@ -385,9 +394,13 @@ def _user_report_to_response(report) -> UserReportResponse:
         "id": str(report.id),
         "reported_user_id": str(report.reported_user_id),
         "reporter_id": str(report.reporter_id),
-        "reason": report.reason,
-        "category": report.category,
-        "details": report.details,
+        "reason": redact_secrets(report.reason),
+        # SEC-217: the sibling enhanced-report reads normalise and redact
+        # this same stored ``reports`` column on the way out. Keep every
+        # report read branch on the same guard so a legacy row cannot leak
+        # a credential or a bidi/control character to a reviewer.
+        "category": _safe_label(redact_secrets(report.category)),
+        "details": redact_secrets(report.details),
         "evidence_message_ids": [
             str(i) for i in (report.evidence_message_ids or [])
         ],
@@ -399,8 +412,8 @@ def _user_report_to_response(report) -> UserReportResponse:
         "reviewed_by": str(report.reviewed_by)
         if report.reviewed_by is not None
         else None,
-        "admin_notes": report.admin_notes,
-        "action_taken": report.action_taken,
+        "admin_notes": redact_secrets(report.admin_notes),
+        "action_taken": redact_secrets(report.action_taken),
     }
     # Same read-time guard as the message-report serializer: these legacy rows
     # predate write-time scrubbing, so a credential pasted into any free-text
@@ -419,13 +432,17 @@ def _hash_report_to_response(report) -> HashReportResponse:
         "phash_value": report.phash_value,
         "reporter_id": str(report.reporter_id),
         "reporter_username": report.reporter_username,
-        "reason": report.reason,
-        "details": report.details,
+        # Read-time redaction of legacy free text, mirroring the inline
+        # hash-report response path: reason/details/admin_notes are
+        # admin-supplied and can carry a credential from before write-time
+        # scrubbing landed.
+        "reason": redact_secrets(report.reason),
+        "details": redact_secrets(report.details),
         "status": report.status,
         "reported_at": report.reported_at,
         "reviewed_at": report.reviewed_at,
         "reviewed_by": str(report.reviewed_by) if report.reviewed_by else None,
-        "admin_notes": report.admin_notes,
+        "admin_notes": redact_secrets(report.admin_notes),
         "uploader_id": str(report.uploader_id) if report.uploader_id else None,
         "message_id": str(report.message_id) if report.message_id else None,
         "attachment_url": report.attachment_url,
@@ -1052,7 +1069,25 @@ async def block_user(block_request: BlockUserRequest, request: Request):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request data"}},
         )
-    _ensure_can_target_admin(admin_id, target_id)
+    is_admin_target = _ensure_can_target_admin(admin_id, target_id)
+    if is_admin_target:
+        # SECURITY: the gate above samples the target's role position once.
+        # A promotion of the target (or demotion of the actor) in the
+        # gate->write window left the ban/unban write using a stale,
+        # previously-authorized snapshot. Re-assert the hierarchy as the
+        # write executes: a no-op UPDATE whose WHERE recomputes both max
+        # positions matches zero rows when the actor no longer outranks the
+        # target, and _assert_hierarchy_at_write refuses with 409 before any
+        # ban/unban side effect. Non-admin targets are unaffected.
+        from .users.admin_users import _assert_hierarchy_at_write
+
+        db = api.get_db()
+        if db is None:
+            raise HTTPException(
+                status_code=500,
+                detail={"error": {"code": 500, "message": "Database not available"}},
+            )
+        _assert_hierarchy_at_write(db, admin_id, target_id)
     if not admin.block_user(
         target_id,
         block_request.reason,
@@ -1105,7 +1140,25 @@ async def unblock_user(user_id: SnowflakeIDParam, request: Request):
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request data"}},
         )
-    _ensure_can_target_admin(admin_id, target_id)
+    is_admin_target = _ensure_can_target_admin(admin_id, target_id)
+    if is_admin_target:
+        # SECURITY: the gate above samples the target's role position once.
+        # A promotion of the target (or demotion of the actor) in the
+        # gate->write window left the ban/unban write using a stale,
+        # previously-authorized snapshot. Re-assert the hierarchy as the
+        # write executes: a no-op UPDATE whose WHERE recomputes both max
+        # positions matches zero rows when the actor no longer outranks the
+        # target, and _assert_hierarchy_at_write refuses with 409 before any
+        # ban/unban side effect. Non-admin targets are unaffected.
+        from .users.admin_users import _assert_hierarchy_at_write
+
+        db = api.get_db()
+        if db is None:
+            raise HTTPException(
+                status_code=500,
+                detail={"error": {"code": 500, "message": "Database not available"}},
+            )
+        _assert_hierarchy_at_write(db, admin_id, target_id)
     if not admin.unblock_user(target_id):
         raise HTTPException(
             status_code=500,
@@ -1408,6 +1461,61 @@ async def delete_automod_rule(rule_id: SnowflakeIDParam, request: Request):
         )
 
 
+# The global AutoMod config's ``ai`` section carries live backend credentials
+# (``api_key`` for the custom/openai/perspective adapters).  The config *read*
+# route is gated by ``automod.read``, which any moderator-level role can hold;
+# emitting those values verbatim let such a role lift the configured API key
+# without ever holding the scope that set it.  Mask credential fields unless
+# the caller also holds ``admin.moderation.config`` -- the scope that may write
+# (and therefore already knows) the secret.
+_AUTOMOD_SECRET_MASK = "********"
+_AUTOMOD_SECRET_FIELDS = frozenset(
+    {
+        "apikey",
+        "clientsecret",
+        "secret",
+        "secretkey",
+        "token",
+        "accesstoken",
+        "password",
+        "credential",
+        "credentials",
+        "privatekey",
+    }
+)
+
+
+def _is_automod_secret_field(key: Any) -> bool:
+    normalized = "".join(ch for ch in str(key).lower() if ch.isalnum())
+    return normalized in _AUTOMOD_SECRET_FIELDS
+
+
+def _mask_automod_ai_secrets(value: Any) -> Any:
+    """Return a copy of an AI config with credential values masked."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                _AUTOMOD_SECRET_MASK
+                if _is_automod_secret_field(key)
+                else _mask_automod_ai_secrets(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_mask_automod_ai_secrets(item) for item in value]
+    return value
+
+
+def _may_read_automod_secrets(admin_id: int) -> bool:
+    """True only with the scope that owns the AI credentials."""
+    from src.core.admin.permissions import check_admin_permission
+
+    db = api.get_db()
+    if db is None:
+        return False
+    return bool(check_admin_permission(admin_id, "admin.moderation.config", db))
+
+
 @router.get(
     "/automod/config",
     response_model=AutomodConfigResponse,
@@ -1421,11 +1529,15 @@ async def get_automod_config(request: Request):
     Retrieve the global configuration settings for the AutoMod system.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "automod.read")
+    admin_id = require_admin_permission(request, "automod.read")
     automod_config = config.get("automod", {}) or {}
+    ai = automod_config.get("ai", {}) or {}
     return AutomodConfigResponse(
         enabled=automod_config.get("enabled", True),
-        ai=automod_config.get("ai", {}),
+        # ``automod.read`` alone must not expose live AI backend credentials.
+        # Only a holder of the scope that may write this config (and therefore
+        # already knows the key) receives the unmasked values.
+        ai=ai if _may_read_automod_secrets(admin_id) else _mask_automod_ai_secrets(ai),
     )
 
 
@@ -1452,6 +1564,27 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
         merged = {**(current.get("ai", {}) or {}), **body.ai}
         current["ai"] = merged
     config.set("automod", current)
+    # This write changes security-relevant enforcement state (whether
+    # automated moderation runs and which AI backend receives moderated
+    # content).  It used to discard the token-authenticated admin id and
+    # leave no row in the dual file/DB audit log, so neither the actor nor
+    # the changed fields were recoverable.  ``config.modify`` is one of the
+    # privileged action identifiers that forces the DB audit sink even
+    # when an operator disabled DB logging.  Only server-derived, bounded
+    # values are recorded: caller-supplied URLs and API keys are never
+    # copied into the permanent trail.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "config.modify",
+        "config",
+        None,
+        {
+            "area": "automod",
+            "enabled": bool(current.get("enabled", True)),
+            "ai_configured": bool(current.get("ai")),
+        },
+    )
     log_admin_mutation(
         request,
         admin_id,

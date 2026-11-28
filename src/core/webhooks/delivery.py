@@ -28,7 +28,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import utils.logger as logger
 from src.core.webhooks.url_safety import (
@@ -828,6 +828,322 @@ def _apply_outcome(
         _mark_failed(retry_queue, record, None, "delivery error")
 
 
+class _LiveAuthority(NamedTuple):
+    """Per-page maps resolving the LIVE authority state of a delivery batch."""
+
+    channel_deleted: Dict[Any, Any]
+    server_deleted: Dict[Any, Any]
+    active_owners: set
+    members: set
+    servers_with_members: set
+
+
+def _batch_delivery_authority(db: Any, rows: List[Any], load_owners: Callable) -> _LiveAuthority:
+    """Resolve channel/server/owner/member state for a batch of webhook rows.
+
+    Every value is read live on this call; nothing is cached between batches.
+    The maps mirror the per-row checks in :func:`filter_authorized_deliveries`
+    exactly -- a missing channel/server row stays ambiguous, a tombstone fails
+    closed, an owner must be proven active, and a creator with no membership
+    row is only suppressed when the server has other members. Any DB error
+    propagates so the caller can fall back to the original per-row reads.
+    """
+
+    def _key(value: Any) -> Any:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return value
+
+    def _field(row: Any, name: str, index: int) -> Any:
+        return row.get(name) if hasattr(row, "get") else (row[index] if len(row) > index else None)
+
+    channel_ids, server_ids, creator_ids, pairs = set(), set(), set(), set()
+    for row in rows:
+        if not row:
+            continue
+        channel_id = _field(row, "channel_id", 1)
+        server_id = _field(row, "server_id", 2)
+        creator_id = _field(row, "creator_id", 0)
+        if channel_id is not None:
+            channel_ids.add(_key(channel_id))
+        if server_id is not None:
+            server_ids.add(_key(server_id))
+        if creator_id is not None:
+            creator_ids.add(_key(creator_id))
+            if server_id is not None:
+                pairs.add((_key(server_id), _key(creator_id)))
+
+    def _ordered(values: set) -> List[Any]:
+        return sorted(values, key=lambda v: (type(v).__name__, str(v)))
+
+    def _fetch_in(template: str, values: set, chunk: int = 500) -> List[Any]:
+        out: List[Any] = []
+        ordered = _ordered(values)
+        for start in range(0, len(ordered), chunk):
+            part = ordered[start : start + chunk]
+            placeholders = ",".join("?" for _ in part)
+            out.extend(
+                db.fetch_all(template.format(placeholders=placeholders), tuple(part)) or []
+            )
+        return out
+
+    channel_deleted = {
+        _key(_field(r, "id", 0)): _field(r, "deleted", 1)
+        for r in _fetch_in(
+            "SELECT id, deleted FROM srv_channels WHERE id IN ({placeholders})",
+            channel_ids,
+        )
+    }
+    server_deleted = {
+        _key(_field(r, "id", 0)): _field(r, "deleted", 1)
+        for r in _fetch_in(
+            "SELECT id, deleted FROM srv_servers WHERE id IN ({placeholders})",
+            server_ids,
+        )
+    }
+    active_owners = load_owners(db, _ordered(creator_ids))
+
+    members = set()
+    ordered_pairs = sorted(
+        pairs,
+        key=lambda p: (type(p[0]).__name__, str(p[0]), type(p[1]).__name__, str(p[1])),
+    )
+    for start in range(0, len(ordered_pairs), 400):
+        part = ordered_pairs[start : start + 400]
+        tuples = ",".join("(?, ?)" for _ in part)
+        flat = tuple(v for pair in part for v in pair)
+        for r in (
+            db.fetch_all(
+                "SELECT server_id, user_id FROM srv_members "
+                f"WHERE (server_id, user_id) IN ({tuples})",
+                flat,
+            )
+            or []
+        ):
+            members.add((_key(_field(r, "server_id", 0)), _key(_field(r, "user_id", 1))))
+
+    # The "any member" fallback is only needed for servers whose creator was
+    # NOT found in the pair query, so the common path pays no extra read.
+    needs_fallback = set()
+    for row in rows:
+        if not row:
+            continue
+        sid = _key(_field(row, "server_id", 2))
+        cid = _key(_field(row, "creator_id", 0))
+        if sid is not None and (sid, cid) not in members:
+            needs_fallback.add(sid)
+    servers_with_members = {
+        _key(_field(r, "server_id", 0))
+        for r in _fetch_in(
+            "SELECT DISTINCT server_id FROM srv_members "
+            "WHERE server_id IN ({placeholders})",
+            needs_fallback,
+        )
+    }
+    return _LiveAuthority(
+        channel_deleted, server_deleted, active_owners, members, servers_with_members
+    )
+
+
+def filter_authorized_deliveries(db: Any, records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop queued deliveries whose webhook owner is no longer authorized.
+
+    A retry row captures ``webhook_id``, the endpoint and the signed payload at
+    ENQUEUE time. The scheduled delivery job runs later, so that id is stale
+    authority: the webhook may have been deleted and the creator may have been
+    locked/suspended or deleted in the meantime. The synchronous execution
+    path re-reads the owner's live state on every call via
+    :func:`verify_webhook_owner_active`; the async retry path did not, so a
+    queued payload carrying private event data kept being POSTed after the
+    owner lost entitlement. The webhook's channel and server scopes are stale
+    authority too -- neither deletion cascades to the webhook or retry rows.
+    Re-check owner, channel and server LIVE at execution time and FAIL CLOSED:
+    any missing/inactive owner, removed channel/server, or lookup error
+    suppresses the delivery entirely.
+    """
+    from src.core.webhooks.manager.crud import (
+        load_active_webhook_owner_ids,
+        verify_webhook_owner_active,
+    )
+
+    allowed: List[Dict[str, Any]] = []
+
+    # PERF: a batch of N due deliveries used to issue N identical
+    # ``SELECT ... FROM webhook_webhooks WHERE id = ?`` reads -- the same
+    # authoritative row re-loaded once per event before the live authority
+    # checks below. Resolve them in one bounded ``WHERE id IN (...)`` pass and
+    # give each record its own row. Nothing is cached across passes and no
+    # signing key / rotation state is retained: every row is still read live
+    # from the DB at execution time, so the fail-closed owner/channel/server/
+    # member checks and signature semantics are unchanged. If the batched read
+    # is unavailable (legacy DB seam or a transient error), fall back to the
+    # original per-row reads so error handling stays identical.
+    def _id_key(value: Any) -> Any:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return value
+
+    rows_by_id: Dict[Any, Any] = {}
+    use_batch = False
+    webhook_ids = [
+        _id_key(r.get("webhook_id")) for r in records if r.get("webhook_id") is not None
+    ]
+    if webhook_ids:
+        try:
+            # Chunk below SQLite's bound-parameter ceiling (MAX_BATCH_LIMIT
+            # can be 1000); production Postgres handles these just as well.
+            for start in range(0, len(webhook_ids), 500):
+                chunk = webhook_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                fetched = db.fetch_all(
+                    "SELECT creator_id, channel_id, server_id, id "
+                    "FROM webhook_webhooks "
+                    f"WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for batched_row in fetched or []:
+                    row_id = (
+                        batched_row["id"]
+                        if hasattr(batched_row, "get")
+                        else batched_row[3]
+                    )
+                    rows_by_id[_id_key(row_id)] = batched_row
+            use_batch = True
+        except Exception as exc:  # pragma: no cover - defensive DB seam
+            logger.warning(
+                f"Webhook batch owner lookup failed, using per-row reads: {exc}"
+            )
+
+    # Resolve every record's authoritative row once (batched above, per-row
+    # on fallback), so the live-state batch can be scoped to exactly the
+    # channel/server/owner pairs present in this page. A record with no
+    # webhook id resolves to None and is suppressed in the loop below.
+    resolved_rows = []
+    for record in records:
+        webhook_id = record.get("webhook_id")
+        if webhook_id is None:
+            resolved_rows.append(None)
+            continue
+        if use_batch:
+            resolved_rows.append(rows_by_id.get(_id_key(webhook_id)))
+        else:
+            try:
+                resolved_rows.append(
+                    db.fetch_one(
+                        "SELECT creator_id, channel_id, server_id FROM webhook_webhooks "
+                        "WHERE id = ?",
+                        (webhook_id,),
+                    )
+                )
+            except Exception:
+                resolved_rows.append(None)
+
+    # PERF: the LIVE authority checks used to issue one SELECT per queued
+    # delivery (channel, server, owner, membership, plus the "any member"
+    # fallback), re-reading the same few rows for every event in the batch.
+    # Resolve them in bounded IN passes and keep per-record maps. Fail-closed
+    # semantics and delivery order are unchanged; a legacy/transient bulk
+    # failure falls back to the original per-row reads, and nothing is
+    # cached between calls.
+    try:
+        live = _batch_delivery_authority(
+            db, resolved_rows, load_active_webhook_owner_ids
+        )
+    except Exception as exc:
+        logger.warning(
+            f"Webhook live-state batch lookup failed, using per-row reads: {exc}"
+        )
+        live = None
+
+    allowed: List[Dict[str, Any]] = []
+    for record, row in zip(records, resolved_rows):
+        webhook_id = record.get("webhook_id")
+        try:
+            if webhook_id is None:
+                raise ValueError("queued delivery has no webhook id")
+            if not row:
+                raise ValueError("webhook no longer exists")
+            if hasattr(row, "get"):
+                creator_id = row["creator_id"]
+                channel_id = row["channel_id"]
+                server_id = row["server_id"]
+            else:
+                creator_id = row[0]
+                channel_id = row[1]
+                server_id = row[2]
+            # SECURITY: a queued row's channel target is stale authority. A
+            # verified soft-delete suppresses the delivery; a missing row is
+            # ambiguous and keeps the surrounding owner-reauth fallback.
+            if channel_id is not None:
+                if live is None:
+                    channel_row = db.fetch_one(
+                        "SELECT deleted FROM srv_channels WHERE id = ?",
+                        (channel_id,),
+                    )
+                    if channel_row is not None:
+                        deleted = (
+                            channel_row["deleted"]
+                            if hasattr(channel_row, "get")
+                            else channel_row[0]
+                        )
+                        if deleted:
+                            raise ValueError("webhook delivery channel was removed")
+                elif live.channel_deleted.get(_id_key(channel_id)):
+                    raise ValueError("webhook delivery channel was removed")
+            # SECURITY: a live channel can still sit in a tombstoned server.
+            # Re-read the authoritative server row LIVE and fail closed on a
+            # verified tombstone; a missing row stays ambiguous as before.
+            if live is None:
+                server_row = db.fetch_one(
+                    "SELECT deleted FROM srv_servers WHERE id = ?", (server_id,)
+                )
+                if server_row is not None:
+                    server_deleted = (
+                        server_row["deleted"]
+                        if hasattr(server_row, "get")
+                        else server_row[0]
+                    )
+                    if server_deleted:
+                        raise ValueError("webhook delivery server was removed")
+            elif live.server_deleted.get(_id_key(server_id)):
+                raise ValueError("webhook delivery server was removed")
+            # SECURITY: the creator account must still be active. The batched
+            # map uses the SAME predicate as verify_webhook_owner_active (see
+            # crud.py), so it cannot be more permissive.
+            if live is None:
+                verify_webhook_owner_active(db, creator_id)
+            elif _id_key(creator_id) not in live.active_owners:
+                raise ValueError("webhook owner is no longer active")
+            # SECURITY: kick/leave/ban never cascades to webhook or retry rows.
+            # A verified membership removal suppresses the delivery; a server
+            # with NO membership rows at all stays a legacy fixture.
+            if live is None:
+                member_row = db.fetch_one(
+                    "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+                    (server_id, creator_id),
+                )
+                if not member_row:
+                    any_member = db.fetch_one(
+                        "SELECT 1 FROM srv_members WHERE server_id = ? LIMIT 1",
+                        (server_id,),
+                    )
+                    if any_member:
+                        raise ValueError("webhook creator is no longer a server member")
+            elif (_id_key(server_id), _id_key(creator_id)) not in live.members:
+                if _id_key(server_id) in live.servers_with_members:
+                    raise ValueError("webhook creator is no longer a server member")
+        except Exception as exc:
+            logger.warning(
+                f"Suppressing queued webhook delivery {record.get('id')}: "
+                f"owner re-authorization failed: {exc}"
+            )
+            continue
+        allowed.append(record)
+    return allowed
+
+
 def process_due_retries(
     retry_queue: Any,
     deliverer: Optional[WebhookDeliverer] = None,
@@ -850,6 +1166,9 @@ def process_due_retries(
             always run on the calling thread in ``due`` order, so DB writes
             keep their original order and no queue state is shared. Every
             delivery still executes the full SSRF and signing gates.
+        require_live_owner: When true, re-read every queued delivery's
+            owner/channel/server/member authority from the DB at execution
+            time and fail closed (drop the record) if any is no longer valid.
 
     Returns:
         Summary dict with ``processed``, ``delivered``, ``failed`` and

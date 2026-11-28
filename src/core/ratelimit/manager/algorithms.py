@@ -11,6 +11,21 @@ from typing import Any, Dict, Optional
 from ..models import RateLimitAlgorithm, RateLimitConfig
 
 
+def _quota_clock(state: Dict[str, Any], unix_now: float) -> float:
+    """Clock for shared quota windows, never behind the bucket's high-water mark.
+
+    ``last_update`` is kept monotonic by every storage backend. A worker whose
+    wall clock lags that stamp must not rewrite a quota deadline to its own
+    ``now + window``: that shortens the shared window and lets a later worker
+    reset an exhausted quota early. Use the greatest known clock instead.
+    """
+    try:
+        last_update = float(state.get("last_update", unix_now))
+    except (TypeError, ValueError):
+        return unix_now
+    return max(unix_now, last_update)
+
+
 def fixed_window(
     state: Dict[str, Any],
     config: RateLimitConfig,
@@ -102,10 +117,11 @@ def check_hourly_limit(
     """Check a bucket's hourly limit."""
     if not config.hourly_limit:
         return True, 0, 0.0
-    hourly_reset = state.get("hourly_reset", unix_now + 3600)
+    effective_now = _quota_clock(state, unix_now)
+    hourly_reset = state.get("hourly_reset", effective_now + 3600)
     hourly_count = state.get("hourly_count", 0)
-    if unix_now >= hourly_reset:
-        hourly_reset = unix_now + 3600
+    if effective_now >= hourly_reset:
+        hourly_reset = effective_now + 3600
         hourly_count = 0
     if hourly_count + cost <= config.hourly_limit:
         hourly_count += cost
@@ -115,7 +131,7 @@ def check_hourly_limit(
     state["hourly_reset"] = hourly_reset
     state["hourly_count"] = hourly_count
     remaining = max(0, config.hourly_limit - hourly_count)
-    reset_after = hourly_reset - unix_now
+    reset_after = max(0.0, hourly_reset - unix_now)
     return allowed, remaining, reset_after
 
 
@@ -128,10 +144,11 @@ def check_daily_limit(
     """Check a bucket's daily limit."""
     if not config.daily_limit:
         return True, 0, 0.0
-    daily_reset = state.get("daily_reset", unix_now + 86400)
+    effective_now = _quota_clock(state, unix_now)
+    daily_reset = state.get("daily_reset", effective_now + 86400)
     daily_count = state.get("daily_count", 0)
-    if unix_now >= daily_reset:
-        daily_reset = unix_now + 86400
+    if effective_now >= daily_reset:
+        daily_reset = effective_now + 86400
         daily_count = 0
     if daily_count + cost <= config.daily_limit:
         daily_count += cost
@@ -141,7 +158,7 @@ def check_daily_limit(
     state["daily_reset"] = daily_reset
     state["daily_count"] = daily_count
     remaining = max(0, config.daily_limit - daily_count)
-    reset_after = daily_reset - unix_now
+    reset_after = max(0.0, daily_reset - unix_now)
     return allowed, remaining, reset_after
 
 

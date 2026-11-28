@@ -42,7 +42,7 @@ import heapq
 import threading
 import time
 from collections import OrderedDict
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 #: Distinct (user, channel, permission) triples touched by one request are few;
 #: 2048 entries is ample for a busy process while keeping the LRU tightly bound.
@@ -73,6 +73,156 @@ _MISSING = object()
 _Key = Tuple[int, int, str, Tuple[int, int]]
 
 
+# -- shared cross-node RBAC epochs -----------------------------------------
+#
+# The process-local epochs below are the local half of a decision's identity.
+# On their own they are invisible to sibling workers: a role / membership /
+# override revoked on worker A leaves worker B's warm decisions keyed to the
+# OLD epoch, so B keeps granting access for the rest of the decision TTL.
+# Every cache that folds ``version(server, user)`` into its key (soundboard
+# verdicts, member-role rows, server owner, typing/gateway audiences, ...) has
+# that same stale window.
+#
+# The shared store turns the epoch into a cross-node version: a bump advances
+# two Valkey counters (server-wide and per-member) atomically, and readers
+# fold those counters into the version they key on. A bump on ANY worker
+# therefore retires the same key on every other worker as soon as its
+# short-lived local mirror of the counter is refreshed. The mirror keeps the
+# hot permission-check path free of a Valkey round-trip; its TTL is the only
+# cross-node staleness window (not the full decision TTL). Failures contribute
+# 0 -- the previous local-only behaviour -- never a widened grant.
+_SHARED_EPOCH_MIRROR_TTL_SECONDS = 0.25
+_SHARED_EPOCH_MIRROR_MAX_ENTRIES = 4096
+
+
+class _ValkeySharedEpochStore:
+    """Valkey-backed shared epoch counters with a short, bounded local mirror."""
+
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        ttl_seconds: float = _SHARED_EPOCH_MIRROR_TTL_SECONDS,
+    ) -> None:
+        self._clock = clock or time.monotonic
+        self._ttl = float(ttl_seconds)
+        self._mirror: "OrderedDict[Tuple[int, Optional[int]], Tuple[Tuple[int, int], float]]" = OrderedDict()
+        # Monotonic high-water per scope. A shared counter can move backwards
+        # on a stale replica read or a Valkey restart/FLUSHDB. The only guard
+        # used to live in one consumer's bounded LRU (``_shared_seen``): once
+        # that scope was evicted the regression flowed straight into the
+        # combined decision version, so a worker could treat stale permissions
+        # as fresh. Clamp at the source instead -- never hand out an epoch
+        # below one this worker has already observed.
+        self._high_water: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = OrderedDict()
+        self._lock = threading.RLock()
+
+    def _client(self) -> Any:
+        try:
+            from src.core.database import get_valkey_client, valkey_available
+
+            if not valkey_available():
+                return None
+            return get_valkey_client()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _keys(sid: int, uid: Optional[int]) -> Tuple[str, Optional[str]]:
+        return (
+            f"rbac:epoch:s:{sid}",
+            f"rbac:epoch:u:{sid}:{uid}" if uid is not None else None,
+        )
+
+    def _remember(
+        self, scope: Tuple[int, Optional[int]], value: Tuple[int, int]
+    ) -> None:
+        with self._lock:
+            self._mirror[scope] = (value, self._clock() + self._ttl)
+            self._mirror.move_to_end(scope)
+            while len(self._mirror) > _SHARED_EPOCH_MIRROR_MAX_ENTRIES:
+                self._mirror.popitem(last=False)
+
+    def _observe(
+        self,
+        scope: Tuple[int, Optional[int]],
+        value: Tuple[int, int],
+        *,
+        advance: bool = False,
+    ) -> Tuple[int, int]:
+        """Clamp an observed counter to the per-scope high-water mark.
+
+        Caller holds ``self._lock``. ``advance`` is used on the bump path so a
+        backend that rewound (stale replica / FLUSHDB) still yields a strictly
+        newer epoch instead of freezing the version at the old high-water.
+        """
+        prev = self._high_water.get(scope, (0, 0))
+        s, u = value
+        if advance:
+            s = max(s, prev[0] + 1)
+            if u:
+                u = max(u, prev[1] + 1)
+        else:
+            s = max(s, prev[0])
+            u = max(u, prev[1])
+        clamped = (s, u)
+        self._high_water[scope] = clamped
+        self._high_water.move_to_end(scope)
+        while len(self._high_water) > _SHARED_EPOCH_MIRROR_MAX_ENTRIES:
+            self._high_water.popitem(last=False)
+        return clamped
+
+    def bump(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        """Atomically advance the shared counters and return the new values."""
+        client = self._client()
+        if client is None:
+            return (0, 0)
+        try:
+            scope = (int(sid), None if uid is None else int(uid))
+            server_key, user_key = self._keys(scope[0], scope[1])
+            s = int(client.incr(server_key))
+            u = int(client.incr(user_key)) if user_key is not None else 0
+            with self._lock:
+                s, u = self._observe(scope, (s, u), advance=True)
+            self._remember(scope, (s, u))
+            return (s, u)
+        except Exception:
+            # A shared-store failure must never widen access: contribute 0 and
+            # leave the local epoch (and decision TTL) as the backstop.
+            return (0, 0)
+
+    def read(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        """Return a recent shared epoch for the scope, or ``(0, 0)``."""
+        scope = (int(sid), None if uid is None else int(uid))
+        now = self._clock()
+        with self._lock:
+            hit = self._mirror.get(scope)
+            if hit is not None and hit[1] > now:
+                return hit[0]
+        client = self._client()
+        if client is None:
+            return (0, 0)
+        try:
+            server_key, user_key = self._keys(scope[0], scope[1])
+            s = int(client.get(server_key) or 0)
+            u = int(client.get(user_key) or 0) if user_key is not None else 0
+            with self._lock:
+                s, u = self._observe(scope, (s, u))
+            self._remember(scope, (s, u))
+            return (s, u)
+        except Exception:
+            return (0, 0)
+
+
+class _LocalOnlySharedEpochStore:
+    """Stand-in used when no shared backend is injected (single-process mode)."""
+
+    def bump(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        return (0, 0)
+
+    def read(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        return (0, 0)
+
+
 class ChannelAccessCache:
     """Bounded LRU of channel-scoped permission decisions keyed by identity+version."""
 
@@ -82,12 +232,23 @@ class ChannelAccessCache:
         ttl_seconds: float = DEFAULT_TTL_SECONDS,
         clock: Optional[Callable[[], float]] = None,
         max_epoch_entries: Optional[int] = None,
+        shared_epochs: Optional[Any] = None,
     ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._ttl = float(ttl_seconds)
         if self._ttl <= 0:
             raise ValueError("ttl_seconds must be positive")
         self._clock = clock or time.monotonic
+        # Injected shared epoch backend (tests / single-process mode). By
+        # default use the Valkey-backed counters, which every worker sees.
+        self._shared = (
+            shared_epochs
+            if shared_epochs is not None
+            else _ValkeySharedEpochStore(clock=self._clock)
+        )
+        # Monotone combined-version high-water per scope. Guards against a
+        # shared counter dropping (backend outage) reviving a stale key.
+        self._shared_seen: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = OrderedDict()
         self._entries: "OrderedDict[_Key, bool]" = OrderedDict()
         self._expires: Dict[_Key, float] = {}
         # Min-heap of (expiry, sequence, key) ordering decisions by deadline.
@@ -119,23 +280,56 @@ class ChannelAccessCache:
         self._lock = threading.RLock()
 
     # -- versioning ---------------------------------------------------------
+    def _shared_read(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        try:
+            value = self._shared.read(sid, uid)
+            if isinstance(value, tuple) and len(value) == 2:
+                return (int(value[0]), int(value[1]))
+        except Exception:
+            pass
+        return (0, 0)
+
+    def _shared_bump(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
+        try:
+            value = self._shared.bump(sid, uid)
+            if isinstance(value, tuple) and len(value) == 2:
+                return (int(value[0]), int(value[1]))
+        except Exception:
+            pass
+        return (0, 0)
+
+    def _remember_shared(
+        self, scope: Tuple[int, Optional[int]], s: int, u: int
+    ) -> None:
+        # Caller holds ``self._lock``.
+        self._shared_seen[scope] = (s, u)
+        self._shared_seen.move_to_end(scope)
+        while len(self._shared_seen) > self._max_epoch_entries:
+            self._shared_seen.popitem(last=False)
+
     def version(self, server_id: int, user_id: int) -> Tuple[int, int]:
         """Current ``(server_epoch, user_epoch)`` for this scope.
 
-        Any RBAC/ownership mutation in the server bumps ``server_epoch``;
-        a mutation targeting a single member bumps ``user_epoch`` as well.
+        The version folds the process-local epoch together with the SHARED
+        cross-node epoch for the scope. Either side advancing changes the key,
+        so a decision memoized on one worker becomes unreachable the moment a
+        role/membership/override mutation is committed on another worker. A
+        missing/unreachable shared store contributes ``0`` and degrades to the
+        previous local-only behaviour -- fail closed, never a widened grant.
         """
         sid, uid = int(server_id), int(user_id)
+        scope = (sid, uid)
+        shared_s, shared_u = self._shared_read(sid, uid)
         with self._lock:
-            # A scope with no resident epoch (never bumped, or evicted from a
-            # capped LRU) binds to the current high-water mark instead of 0.
-            # That value is greater than any epoch previously handed out, so a
-            # decision cached under an evicted epoch can never match again.
-            # Reads never insert, so ``version`` cannot grow either registry.
-            return (
-                self._server_epochs.get(sid, self._epoch_seq),
-                self._user_epochs.get((sid, uid), self._epoch_seq),
-            )
+            # A scope with no resident epoch binds to the local high-water
+            # mark; the shared counters are independent of that LRU.
+            local_s = self._server_epochs.get(sid, self._epoch_seq)
+            local_u = self._user_epochs.get(scope, self._epoch_seq)
+            prev = self._shared_seen.get(scope, (0, 0))
+            s = max(local_s + shared_s, prev[0])
+            u = max(local_u + shared_u, prev[1])
+            self._remember_shared(scope, s, u)
+            return (s, u)
 
     def bump(self, server_id: int, user_id: Optional[int] = None) -> None:
         """Invalidate decisions by advancing the relevant epoch.
@@ -144,7 +338,10 @@ class ChannelAccessCache:
         Old-version entries become unreachable immediately; they are pruned
         lazily by TTL/LRU, so this stays O(1) on the hot mutation path. The
         per-scope epoch registries are hard-capped LRUs: one entry per live
-        scope, not one per scope ever mutated.
+        scope, not one per scope ever mutated. A decision computed before this
+        bump but filed afterwards carries the pre-bump version (captured by the
+        caller and passed to ``put``), so it lands under a key this bump has
+        already retired and cannot resurrect a revoked grant.
         """
         sid = int(server_id)
         with self._lock:
@@ -165,6 +362,25 @@ class ChannelAccessCache:
                 while len(self._user_epochs) > self._max_epoch_entries:
                     self._user_epochs.popitem(last=False)
                     self._epoch_evictions += 1
+
+        # Advance the SHARED epoch so sibling workers retire the same decision
+        # keys. The local epoch above already moved first, so an unavailable
+        # shared backend degrades to the old local-only invalidation.
+        uid = None if user_id is None else int(user_id)
+        shared_s, shared_u = self._shared_bump(sid, uid)
+        with self._lock:
+            scope = (sid, uid)
+            prev = self._shared_seen.get(scope, (0, 0))
+            local_s = self._server_epochs.get(sid, self._epoch_seq)
+            local_u = self._user_epochs.get(scope, self._epoch_seq)
+            # Force a strictly new combined version even when the shared
+            # counter lags a high local high-water (e.g. after an outage).
+            self._remember_shared(
+                scope,
+                max(prev[0], local_s + shared_s) + 1,
+                max(prev[1], local_u + shared_u) + 1,
+            )
+
         # Every RBAC mutation funnels through here, so this is the one place
         # that can also evict response caches whose body was computed behind
         # an authorization gate but carries no RBAC version of its own. The
@@ -233,9 +449,25 @@ class ChannelAccessCache:
         channel_id: int,
         permission: str,
         decision: bool,
+        version: Optional[Tuple[int, int]] = None,
     ) -> None:
-        """Store an authoritative boolean decision under the current version."""
-        version = self.version(server_id, user_id)
+        """Store an authoritative boolean decision under a decision version.
+
+        ``version`` must be the one captured when the authoritative resolution
+        began (see ``RolePermissionMixin.has_permission``). When supplied, the
+        entry is filed under THAT version instead of a freshly derived one, so
+        a role-override rewrite, role change or kick that commits while the
+        decision is being computed bumps the epoch and leaves this entry
+        permanently unreachable. Re-deriving the version here would instead
+        file a PRE-revocation ALLOW under the NEW epoch, where it would be
+        replayed for the full decision TTL -- a stale grant that survives the
+        mutation even though the mutation invalidated the namespace. Omitting
+        ``version`` keeps the legacy behaviour for isolated cache callers.
+        """
+        if version is None:
+            version = self.version(server_id, user_id)
+        else:
+            version = (int(version[0]), int(version[1]))
         key = (int(user_id), int(channel_id), str(permission), version)
         stored = bool(decision)
         expiry = self._clock() + self._ttl
@@ -301,6 +533,7 @@ class ChannelAccessCache:
                 "max_epoch_entries": self._max_epoch_entries,
                 "epoch_evictions": self._epoch_evictions,
                 "epoch_high_water": self._epoch_seq,
+                "shared_scope_entries": len(self._shared_seen),
             }
 
 

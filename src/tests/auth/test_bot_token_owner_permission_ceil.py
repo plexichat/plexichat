@@ -125,6 +125,9 @@ def test_live_verifier_enforces_owner_ceiling_in_source():
     # also gate bot credentials on the owner's account state. Pin both the
     # permissions column and the auth_users lookup so a revert to a bot-only
     # SELECT — or one that stops reading the owner's current grants — goes red.
+    # The owner SELECT was widened to also gate bot credentials on the
+    # owner's live account state; pin both halves so a revert to a
+    # bot-only SELECT goes red.
     assert "SELECT permissions," in source
     assert "FROM auth_users WHERE id = ?" in source
     assert "has_permission(owner_perms, perm)" in source

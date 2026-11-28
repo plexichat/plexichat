@@ -53,6 +53,15 @@ _AUTHZ_SCOPE_UNSET = object()
 #: malformed one (both fail closed, but only the latter is logged as tampering).
 _MISSING = object()
 
+#: Sentinel for the live gate's ``channel_exists_verdict``. A genuine
+#: ``False`` verdict ("no such channel") is distinct from "no verdict
+#: supplied", so ``None`` cannot double as the unset marker.
+_CHANNEL_EXISTS_UNSET = object()
+
+#: Sentinel for ``_build_dispatch_payload``'s fan-out-supplied replay scope.
+#: ``None`` is a legitimate (scope-less) verdict, so it cannot double as unset.
+_REPLAY_SCOPE_UNSET = object()
+
 
 # The LIVE fan-out gate re-checks EVERY recipient's current channel access
 # (``_live_dispatch_authorized``). For a server channel that re-check opens with
@@ -635,6 +644,11 @@ class GatewayDispatcher:
                 live_actor_id = _coerce_envelope_scope_id(event.data.get(_actor_key))
                 if live_actor_id is not None:
                     break
+        # The membership-agnostic channel-existence probe is identical for
+        # every recipient. Resolve it once for the whole fan-out instead of
+        # once per connection; the viewer-specific get_channel() re-check
+        # below still runs for every socket.
+        fanout_channel_exists = self._fanout_channel_exists_verdict(live_scope)
 
         for connection in connections:
             if not filter_event_by_intents(event, connection.intents):
@@ -649,6 +663,7 @@ class GatewayDispatcher:
                 live_actor_id,
                 thread_members=live_thread_members,
                 event=event,
+                channel_exists_verdict=fanout_channel_exists,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -677,7 +692,11 @@ class GatewayDispatcher:
             if data_key is None:
                 data_key = freeze_payload(event.data)
             payload = self._build_dispatch_payload(
-                connection, event, data_key=data_key, authz_scope=live_scope
+                connection,
+                event,
+                data_key=data_key,
+                authz_scope=live_scope,
+                replay_scope=live_scope,
             )
             tasks.append(self._send_to_connection(connection, payload))
 
@@ -1224,6 +1243,7 @@ class GatewayDispatcher:
         *,
         thread_members: Any = _THREAD_MEMBERS_UNSET,
         event: Optional[Event] = None,
+        channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1245,6 +1265,11 @@ class GatewayDispatcher:
         time rather than failing every channel-scoped event closed.
         Scope-less events (user alerts, READY, status, ...) skip the
         channel/DM arms; only a verified two-way block withholds them.
+
+        ``channel_exists_verdict`` is an optional ``(audience_source, bool)``
+        pair resolved once by a fan-out. The source identity is checked here
+        so a replaced authority cannot inherit another source's verdict;
+        without a matching pair the gate probes as before.
         """
         # A two-way block can be established after the producer resolved its
         # audience: the router and private-channel emitters filter blocks at
@@ -1380,15 +1405,24 @@ class GatewayDispatcher:
             # viewer lost access". Only the latter is a verified denial.
             channel_exists = getattr(servers, "channel_exists", None)
             if callable(channel_exists):
-                try:
-                    # Recipient-invariant DB probe: memoized across the whole
-                    # fan-out so the burst pays one SELECT 1, not one per socket.
-                    # The per-user get_channel view gate below still runs for
-                    # every recipient; failures are never cached (fall through
-                    # to the original fallback arm below).
-                    if not _live_channel_exists(servers, channel_id):
+                # Prefer the fan-out's pre-resolved verdict when it belongs to
+                # this authority source; it is identical for every recipient.
+                # Otherwise fall back to the memoized recipient-invariant
+                # probe, so a burst of single-target calls also pays one
+                # SELECT 1. The per-user get_channel() view gate below still
+                # runs for every socket; a raising fallback is never cached
+                # and keeps the existing fallback policy.
+                verdict = channel_exists_verdict
+                if not (
+                    isinstance(verdict, tuple)
+                    and len(verdict) == 2
+                    and verdict[0] is servers
+                ):
+                    try:
+                        verdict = (servers, _live_channel_exists(servers, channel_id))
+                    except Exception:
                         return True
-                except Exception:
+                if not verdict[1]:
                     return True
             try:
                 allowed = bool(get_channel(channel_id, user_id))
@@ -1427,6 +1461,41 @@ class GatewayDispatcher:
                 )
         return False if verified else True
 
+    @staticmethod
+    def _fanout_channel_exists_verdict(scope: Optional[tuple]) -> Any:
+        """Resolve the invariant channel-existence probe once per fan-out.
+
+        ``_live_dispatch_authorized`` used to call
+        ``servers.channel_exists(channel_id)`` for EVERY recipient of a
+        server-channel event. That probe is membership-agnostic: a
+        200-socket MESSAGE_CREATE fan-out issued 200 identical queries.
+        Resolve it once here and hand the verdict to the gate. The
+        viewer-specific ``get_channel`` re-check still runs per socket, so
+        a viewer who lost access is still withheld. A missing authority,
+        a missing probe, or a raising probe leaves the sentinel in place so
+        the gate keeps its existing per-recipient fallback policy.
+        """
+        if not isinstance(scope, (list, tuple)) or len(scope) != 2:
+            return _CHANNEL_EXISTS_UNSET
+        server_id = _replay_scope_id(scope[0])
+        channel_id = _replay_scope_id(scope[1])
+        if server_id is None or channel_id is None:
+            return _CHANNEL_EXISTS_UNSET
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            return _CHANNEL_EXISTS_UNSET
+        channel_exists = getattr(servers, "channel_exists", None) if servers else None
+        if not callable(channel_exists):
+            return _CHANNEL_EXISTS_UNSET
+        try:
+            return (servers, bool(channel_exists(channel_id)))
+        except Exception as e:
+            logger.debug(f"Live dispatch channel existence probe failed: {e}")
+            return _CHANNEL_EXISTS_UNSET
+
     def _build_dispatch_payload(
         self,
         connection: Connection,
@@ -1434,6 +1503,7 @@ class GatewayDispatcher:
         *,
         data_key: Optional[Any] = None,
         authz_scope: Any = _AUTHZ_SCOPE_UNSET,
+        replay_scope: Any = _REPLAY_SCOPE_UNSET,
     ) -> Dict[str, Any]:
         """Build a DISPATCH payload from an event.
 
@@ -1444,6 +1514,12 @@ class GatewayDispatcher:
         fan-out. Passing it lets the replay marker be stamped without
         re-deriving the scope for every recipient. Single-target callers leave
         it unset and the scope is derived from the event as before.
+
+        ``replay_scope`` is the equivalent fan-out-supplied replay verdict used
+        by the other hoisting callers; ``None`` is a legitimate scope-less
+        verdict, so it gets its own ``_REPLAY_SCOPE_UNSET`` sentinel. Whichever
+        scope a caller supplies is stamped as-is; otherwise it is derived from
+        the event as before.
         """
         seq = connection.increment_sequence()
         payload = {
@@ -1475,7 +1551,11 @@ class GatewayDispatcher:
                 authz_scope=(
                     _event_replay_scope(event)
                     if authz_scope is _AUTHZ_SCOPE_UNSET
-                    else authz_scope
+                    else (
+                        replay_scope
+                        if replay_scope is not _REPLAY_SCOPE_UNSET
+                        else authz_scope
+                    )
                 ),
             )
 
@@ -1581,6 +1661,9 @@ class GatewayDispatcher:
         # ``dispatch_raw_to_users``; this path was the last identical-payload
         # fan-out still rebuilding the key per recipient.
         data_key = freeze_payload(event.data)
+        # The replay verdict is derived from the event alone (identical for
+        # every member), so resolve it once instead of once per recipient.
+        replay_scope = _event_replay_scope(event)
         for conn in connections:
             if not conn.is_authenticated:
                 continue
@@ -1606,7 +1689,9 @@ class GatewayDispatcher:
                 )
                 continue
 
-            payload = self._build_dispatch_payload(conn, event, data_key=data_key)
+            payload = self._build_dispatch_payload(
+                conn, event, data_key=data_key, replay_scope=replay_scope
+            )
             tasks.append(self._send_to_connection(conn, payload))
 
         if tasks:

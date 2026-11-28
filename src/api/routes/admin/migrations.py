@@ -641,7 +641,7 @@ async def run_migration(
         )
         delay_hours = delay_days * 24
         can_run, can_run_reason = manager.tracker.can_run_irreversible_migration(
-            version, delay_hours
+            version, delay_hours, metadata=metadata
         )
 
         if not can_run:
@@ -652,6 +652,25 @@ async def run_migration(
 
         # Run migration
         result = manager.apply_migration(version, dry_run=body.dry_run)
+
+        # Running a migration is one of the most destructive admin actions.
+        # A logger line is not a durable, queryable audit row: record the
+        # execution in the shared admin audit sink. The actor is the admin
+        # resolved by the permission gate (validated session), never a value
+        # supplied by the caller.
+        log_admin_mutation(
+            request,
+            admin_user,
+            "migrations.run",
+            "migration",
+            int(version),
+            {
+                "version": version,
+                "dry_run": body.dry_run,
+                "success": bool(result.get("success")),
+                "execution_time_ms": result.get("execution_time_ms"),
+            },
+        )
 
         logger.info(
             f"Migration {version} executed by admin {admin_user} (dry_run={body.dry_run})"
@@ -723,6 +742,17 @@ async def rollback_migration(
             )
 
         result = manager.rollback_migration(version)
+
+        # Rollback is equally destructive and must leave the same durable
+        # trail. Bind the actor to the permission-gated admin id.
+        log_admin_mutation(
+            request,
+            admin_user,
+            "migrations.rollback",
+            "migration",
+            int(version),
+            {"version": version},
+        )
 
         logger.info(f"Migration {version} rolled back by admin {admin_user}")
 

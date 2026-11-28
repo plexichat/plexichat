@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.admin.logging import AdminLogEntry
 from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
 
 from .validation import (
     bound_direction,
@@ -805,30 +806,36 @@ class PlexiJoinManager:
     # === Status & Analytics ===
 
     def get_status_summary(self) -> Dict[str, Any]:
-        """Get federation health summary."""
-        active = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_connections WHERE status = 'active'"
-        )["count"]
+        """Get federation health summary.
 
-        broken = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_connections WHERE status = 'broken'"
-        )["count"]
-
-        pending_requests = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_inbound_requests WHERE status = 'pending'"
-        )["count"]
-
+        All four metrics are unconditional aggregates over the same three
+        federation tables. Fetching them as four separate ``SELECT``s made
+        every hit of ``GET /plexijoin/status`` pay four sequential database
+        round trips. Resolve them in one statement with scalar subqueries:
+        each subquery keeps the exact predicate of its former standalone
+        query (including the 24-hour traffic window), so neither the values
+        nor their types change. A scalar-subquery SELECT yields exactly one
+        row even when every table is empty, preserving the old ``COUNT`` /
+        ``COALESCE(SUM(...), 0)`` results on an empty store.
+        """
         today_start = int(time.time() * 1000) - (24 * 60 * 60 * 1000)
-        messages_today = self.db.fetch_one(
-            "SELECT COALESCE(SUM(message_count), 0) as total FROM plexijoin_traffic_log WHERE recorded_at >= ?",
+        row = self.db.fetch_one(
+            """SELECT
+                 (SELECT COUNT(*) FROM plexijoin_connections
+                  WHERE status = 'active') AS active_connections,
+                 (SELECT COUNT(*) FROM plexijoin_connections
+                  WHERE status = 'broken') AS broken_connections,
+                 (SELECT COUNT(*) FROM plexijoin_inbound_requests
+                  WHERE status = 'pending') AS pending_requests,
+                 (SELECT COALESCE(SUM(message_count), 0) FROM plexijoin_traffic_log
+                  WHERE recorded_at >= ?) AS messages_today""",
             (today_start,),
-        )["total"]
-
+        )
         return {
-            "active_connections": active,
-            "broken_connections": broken,
-            "pending_requests": pending_requests,
-            "messages_today": messages_today,
+            "active_connections": row["active_connections"],
+            "broken_connections": row["broken_connections"],
+            "pending_requests": row["pending_requests"],
+            "messages_today": row["messages_today"],
         }
 
     def get_traffic_data(
@@ -1038,7 +1045,7 @@ class PlexiJoinManager:
         if not result.get("success"):
             logger.warning(
                 "plexijoin: join request delivery to %s failed: %s",
-                connection["remote_url"],
+                redact_url(connection["remote_url"]),
                 result.get("error"),
             )
         return result

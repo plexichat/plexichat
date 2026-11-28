@@ -20,10 +20,49 @@ from src.api.schemas.reactions import ReactionResponse, ReactionUserResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core import ratelimit
 from src.core.database import cached, invalidate_pattern
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.reactions.exceptions import InvalidEmojiError, MessageNotFoundError
 import utils.logger as logger
+# Bulk reaction removals are privileged/moderator-style state changes. Record
+# them in the shared audit sink with the token-authenticated actor so the actor
+# and target remain recoverable instead of living only in a transient log.
+from src.api.routes.admin._audit import log_admin_mutation
 
 router = APIRouter(tags=["Reactions"])
+
+
+# --- per-request coalescing of the message -> conversation identity ----------
+#
+# Every reaction mutation runs the live view gate (``_require_channel_view``),
+# which resolves the message's conversation id, and then re-resolves the *same*
+# message identity in the post-write event fan-out (``_dispatch_reaction_event``)
+# to find the recipient audience. Outside a memo that is two identical lookups
+# per request. Both sites now go through a request-local store keyed by the full
+# (user, message) identity, so the second lookup is served from a per-request
+# dict. The store lives only for this ASGI request (see ``request_local``): the
+# live permission gate still runs on every request, so a revocation between
+# requests is never served from a stale verdict. ``None`` is memoised too (a
+# missing conversation stays missing for this request); an authoritative
+# exception is never memoised and still propagates to the gate's fail-closed
+# path.
+def _reaction_conversation_cache_key(user_id, message_id) -> str:
+    """Request-local memo key for a reaction conversation-id resolution."""
+    return f"reaction:conv:{int(user_id)}:{int(message_id)}"
+
+
+def _resolve_reaction_conversation_id(reactions, user_id, message_id):
+    """Resolve a message's conversation id at most once per request.
+
+    The caller's live view gate and the post-write event payload both need the
+    same ``get_conversation_id_from_message(message_id)`` verdict. The memo
+    holds exactly what that authoritative resolver returned, including
+    ``None``; exceptions propagate uncached. No identity or verdict crosses a
+    request or viewer boundary because the backing store is request-local.
+    """
+    return coalesced_cache_get(
+        _reaction_conversation_cache_key(user_id, message_id),
+        loader=lambda: reactions.get_conversation_id_from_message(message_id),
+    )
 
 
 # GET /channels/{id}/messages/{id}/reactions is the hottest read in this
@@ -47,8 +86,8 @@ _REACTION_READ_STALE_TTL = 3
 _REACTION_READ_PREFIX = "reaction_read_api"
 
 
-def _invalidate_reaction_read_cache() -> None:
-    """Drop every cached body that can embed a reaction after a mutation.
+def _invalidate_reaction_read_cache() -> bool:
+    """Drop cached reaction bodies only after the shared copies are deleted.
 
     The single-message reaction body lives in the ``reaction_read_api``
     namespace, but reaction pills (emoji, count and the per-viewer ``me`` flag)
@@ -56,11 +95,36 @@ def _invalidate_reaction_read_cache() -> None:
     memoized in the shared ``messages_api`` body cache and in the in-process
     render LRU. Invalidating only the reaction namespace left a window where a
     page cached before an add/remove kept serving a pill for a reaction that no
-    longer existed -- and a ``me`` flag for the wrong state. Drop all of them
-    so the next read is authoritative (fail closed).
+    longer existed -- and a ``me`` flag for the wrong state.
+
+    The authoritative shared deletes run FIRST (each ``invalidate_pattern``
+    bumps the generation / clears in-flight refreshes before its broker delete).
+    A cached read rehydrates a local render miss from the still-live shared
+    ``messages_api`` body, so clearing the in-process render LRU unconditionally
+    -- even when a broker delete failed -- let the very next message-list read
+    resurrect a stale reaction pill the caller had invalidated. Local eviction
+    is now conditional on both shared deletes succeeding (fail closed); with no
+    shared tier to reconcile it stays unconditional. Returns ``True`` only when
+    the local tier was evicted.
     """
-    invalidate_pattern(f"{_REACTION_READ_PREFIX}:*")
-    invalidate_pattern("*messages_api:*")
+    from src.core.database import valkey_available
+
+    had_broker = valkey_available()
+    try:
+        removed_reactions = invalidate_pattern(f"{_REACTION_READ_PREFIX}:*")
+        removed_pages = invalidate_pattern("*messages_api:*")
+    except Exception as e:
+        logger.debug(f"reaction mutation shared invalidation failed: {e}")
+        # Shared copies are still live: keep the local render L1 so no read can
+        # rehydrate a stale pill from the broker (fail closed).
+        return False
+    if had_broker and (removed_reactions == 0 or removed_pages == 0):
+        # At least one authoritative delete did not complete. Retain local
+        # ownership so a retry can reconcile both tiers (fail closed).
+        logger.debug(
+            "Kept local reaction render cache: shared invalidation did not complete"
+        )
+        return False
     try:
         from src.api.routes.messages.render_cache import get_render_cache
 
@@ -70,6 +134,7 @@ def _invalidate_reaction_read_cache() -> None:
         # body cache above is authoritative. Never let a render-cache failure
         # turn a successful reaction mutation into a 500.
         logger.debug(f"reaction mutation render-cache clear failed: {e}")
+    return True
 
 
 @cached(
@@ -183,7 +248,7 @@ def _require_channel_view(reactions, user_id: int, mid: int, action: str) -> Non
         # for DMs. This is the pre-existing wired control, unchanged.
         return
 
-    conv_id = reactions.get_conversation_id_from_message(mid)
+    conv_id = _resolve_reaction_conversation_id(reactions, user_id, mid)
     try:
         srv_channel = (
             servers_mod.get_channel_by_conversation(conv_id) if conv_id else None
@@ -243,6 +308,18 @@ async def _dispatch_reaction_event(
             return
 
         dispatcher = get_dispatcher()
+        reactions = api.get_reactions()
+
+        if not reactions:
+            return
+
+        # Get the conversation ID from the message (shared with the live
+        # gate through the request-local memo -- one lookup per request).
+        conversation_id = _resolve_reaction_conversation_id(
+            reactions, user_id, message_id
+        )
+        if not conversation_id:
+            return
 
         # The raw ``msg_participants.user_id`` projection is NOT an audience:
         # server channels seed participation for every member, so a member
@@ -594,6 +671,22 @@ async def clear_reactions_for_emoji(
             },
         )
 
+    # Audit the successful moderator wipe. The actor is the identity the
+    # server authenticated for this request, never a caller-supplied value;
+    # the target is the message whose reactions were removed.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "reactions.remove_all_for_emoji",
+        "message",
+        target_id=mid,
+        details={
+            "channel_id": real_cid,
+            "emoji": decoded_emoji,
+            "removed": removed,
+        },
+    )
+
     _invalidate_reaction_read_cache()
 
     # Fire-and-forget WebSocket event dispatch so clients drop stale pills.
@@ -873,6 +966,17 @@ async def clear_reactions(
             status_code=500,
             detail={"error": {"code": 500, "message": "Failed to clear reactions"}},
         )
+
+    # Audit the successful clear-all. The actor is the identity the server
+    # authenticated for this request; the target is the affected message.
+    log_admin_mutation(
+        request,
+        int(current_user.user_id),
+        "reactions.clear_all",
+        "message",
+        target_id=mid,
+        details={"channel_id": real_cid},
+    )
 
     _invalidate_reaction_read_cache()
 

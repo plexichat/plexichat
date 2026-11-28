@@ -2,7 +2,8 @@
 Webhook routes - Webhook management and execution endpoints.
 """
 
-from typing import Optional, Union
+from html import escape as html_escape
+from typing import Any, Optional, Union
 from fastapi import APIRouter, HTTPException, Depends, status, Header
 
 import utils.logger as logger
@@ -27,7 +28,9 @@ from src.api.schemas.webhooks import (
 )
 from src.core.embeds.exceptions import EmbedError
 from src.core.webhooks.exceptions import InvalidWebhookTokenError
-from src.core.security.hardening import HardeningViolation, parse_id
+from src.core.security.hardening import HardeningViolation, parse_id, require_http_url
+from src.core.security.errors import TextRejected
+from src.core.security.policies import RejectUICharacters
 from .exception_mapping import raise_mapped
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
@@ -36,6 +39,39 @@ router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
 #: ids before integer conversion so oversized values cannot reach token
 #: formatting, signature verification or storage lookups.
 MAX_WEBHOOK_ID_LENGTH = 32
+
+
+_WEBHOOK_NAME_POLICY = RejectUICharacters()
+
+
+def _safe_webhook_name(name: Any) -> str:
+    """Return a stored webhook name that is safe to echo into a client UI.
+
+    Names that pass the shared UI-text policy are unchanged. A rejected
+    value is HTML-escaped instead of being reflected verbatim, so markup
+    from a legacy/imported row cannot become stored XSS in a webhook view.
+    """
+    text = "" if name is None else str(name)
+    try:
+        return _WEBHOOK_NAME_POLICY.check(text, "webhook name")
+    except TextRejected:
+        return html_escape(text, quote=True)
+
+
+def _safe_webhook_avatar_url(url: Any) -> Optional[str]:
+    """Drop stored avatar URLs that are not safe to reflect into a client.
+
+    A legacy/imported row can predate the write-time URL policy. Re-check
+    the scheme at the read boundary rather than echoing it into an HTML
+    src attribute verbatim.
+    """
+    if not url:
+        return None
+    text = str(url).strip()
+    try:
+        return require_http_url(text, "webhook avatar URL")
+    except (HardeningViolation, ValueError):
+        return None
 
 
 def _parse_webhook_id(raw, field: str = "webhook_id") -> int:
@@ -75,8 +111,8 @@ def _webhook_to_response(webhook, include_token: bool = False) -> WebhookRespons
             channel_id=SnowflakeID(webhook.channel_id),
             server_id=SnowflakeID(webhook.server_id),
             creator_id=SnowflakeID(getattr(webhook, "creator_id", 0)),
-            name=webhook.name,
-            avatar_url=webhook.avatar_url,
+            name=_safe_webhook_name(webhook.name),
+            avatar_url=_safe_webhook_avatar_url(webhook.avatar_url),
             token=webhook.token if include_token and webhook.token else None,
             url=webhook.url if include_token and webhook.token else None,
             require_signed_deliveries=bool(

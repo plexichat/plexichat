@@ -25,8 +25,10 @@ from .opcodes import GatewayOpcode, GatewayCloseCode
 from .connection import Connection, ConnectionState
 from .session import SessionManager
 from .dispatcher import GatewayDispatcher
-from src.core.events.dedupe import cross_worker_dedupe
+from src.core.events.dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from src.utils.system_alerts import record_system_alert as _record_system_alert
+from .boundaries import decode_cross_worker_envelope, decode_cross_worker_event
+from src.core.security.hardening import HardeningViolation
 
 __all__ = [
     "setup",
@@ -40,6 +42,7 @@ __all__ = [
     "start_cross_worker_listener",
     "stop_cross_worker_listener",
     "cross_worker_listener_status",
+    "set_cross_worker_dedupe",
     "get_poll_tuning",
     "update_poll_tuning",
     "GatewayOpcode",
@@ -85,6 +88,19 @@ _setup_complete = False
 # Cross-worker listener state
 _cross_worker_task: Optional[asyncio.Task] = None
 _cross_worker_stop: threading.Event = threading.Event()
+
+# Dedupe registry used by THIS listener's worker.  A listener bound
+# to one worker must consult that worker's own registry (shared with
+# its publisher) and never a sibling's: one process-wide registry
+# conflated the two and lost peer delivery.  Defaults to the process
+# singleton for the single-worker-per-process production layout.
+_cross_worker_dedupe: CrossWorkerDedupe = cross_worker_dedupe
+
+
+def set_cross_worker_dedupe(dedupe: CrossWorkerDedupe) -> None:
+    """Bind the dedupe registry for this listener's worker instance."""
+    global _cross_worker_dedupe
+    _cross_worker_dedupe = dedupe
 
 # Tunable constants for the cross-worker poll loop (exposed at module
 # level so chaos tests can shrink them without patching function locals).
@@ -142,7 +158,7 @@ def cross_worker_listener_status() -> dict:
             "poll_count": _listener_poll_count,
             "running": _cross_worker_task is not None and not _cross_worker_task.done(),
             "worker_id": _get_worker_id(),
-            "dedupe": cross_worker_dedupe.metrics(),
+            "dedupe": _cross_worker_dedupe.metrics(),
             "tuning": {
                 "poll_interval_sec": _POLL_INTERVAL_SEC,
                 "heartbeat_interval_polls": _HEARTBEAT_INTERVAL_POLLS,
@@ -306,12 +322,58 @@ def _get_worker_id() -> str:
     return "unknown"
 
 
+# Resource ids that identify one piece of state on the bus. The ordering key
+# deliberately omits the event type: a delayed ARTIFACT_DELETE must be compared
+# with a newer ARTIFACT_CREATE for the SAME artifact, not filed under a
+# different key where it would escape the guard and resurrect the deletion.
+_CROSS_WORKER_ORDER_ID_FIELDS = (
+    "artifact_id",
+    "workbook_id",
+    "message_id",
+    "conversation_id",
+    "channel_id",
+    "server_id",
+    "user_id",
+    "id",
+)
+
+# Session revocations must ALWAYS reach the receiving worker: a stale
+# revocation is harmless (it closes only the sockets named by its session ids)
+# while dropping one would leave a revoked principal's socket open. Ordering
+# never gates fail-closed authorization events.
+_CROSS_WORKER_ORDER_EXEMPT_TYPES = frozenset(
+    {"SECURITY_LOGOUT", "SECURITY_ALERT"}
+)
+
+
+def _cross_worker_order_key(event_type: str, event_data: object) -> Optional[str]:
+    """Bounded per-resource key for the monotonic cross-worker guard."""
+    if event_type in _CROSS_WORKER_ORDER_EXEMPT_TYPES or not isinstance(
+        event_data, dict
+    ):
+        return None
+    for field in _CROSS_WORKER_ORDER_ID_FIELDS:
+        value = event_data.get(field)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            text = str(value)[:128]
+            if text:
+                return f"{field}:{text}"
+    return None
+
+
 async def _handle_cross_worker_message(raw_message: str) -> None:
     """Parse a cross-worker event and dispatch it to local connections."""
+    # Peer-published envelopes are untrusted: the publisher-side
+    # _CROSS_WORKER_DATA_BYTE_CEILING only bounds events emitted through
+    # EventManager._publish_cross_worker. A peer publishing directly to the
+    # shared channel could otherwise force unbounded allocation in json.loads
+    # (and recursion in downstream helpers) with an oversized or pathological
+    # envelope. Decode under the gateway's bounded parser and drop fail-closed
+    # on any violation, so a malformed envelope never reaches the intent gate.
     try:
-        payload = json.loads(raw_message)
-    except (json.JSONDecodeError, TypeError):
-        logger.debug("Cross-worker: invalid JSON payload")
+        payload = decode_cross_worker_event(raw_message)
+    except (HardeningViolation, ValueError):
+        logger.debug("Cross-worker: rejected oversized/malformed envelope")
         return
 
     source_worker = payload.get("sw", "")
@@ -330,7 +392,7 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     # first sight; a second sighting is dropped.  Legacy payloads without an
     # id opt out so mixed-version workers keep interoperating.
     event_id = payload.get("id", "")
-    if event_id and cross_worker_dedupe.is_duplicate(event_id):
+    if event_id and _cross_worker_dedupe.is_duplicate(event_id):
         logger.debug("Cross-worker: dropping duplicate event %s", event_id)
         return
 
@@ -339,6 +401,20 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     user_ids: list = payload.get("u", [])
 
     if not event_type or not user_ids:
+        return
+
+    # Monotonic delivery guard. The publisher stamps each envelope with the
+    # event's creation time; a re-delivered/queued older event must not be
+    # fanned out after a newer revision of the same resource was applied on
+    # this node. Security revocations are exempt (see the helper above), and
+    # envelopes without a usable stamp keep legacy mixed-version behaviour.
+    order_key = _cross_worker_order_key(event_type, event_data)
+    if order_key is not None and _cross_worker_dedupe.is_stale(
+        order_key, payload.get("ts")
+    ):
+        logger.debug(
+            "Cross-worker: dropping stale delivery %s for %s", event_id, order_key
+        )
         return
 
     # The publisher carries the authoritative routing scope in its own

@@ -11,7 +11,11 @@ import utils.logger as logger
 from typing import Any
 
 
-from .helpers import _sync_password_to_auth_users, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _sync_password_to_auth_users,
+    _verify_admin_password,
+)
 
 
 # Write-time admin hierarchy guard for the force-password-change UPDATE. The
@@ -38,6 +42,23 @@ _HIERARCHY_WRITE_GUARD = (
 # every change-password request: the list never changes and allocating it in
 # the hot path is avoidable work. The policy *thresholds* remain config-driven
 # (see _validate_password_policy); only this fixed set is cached here.
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report None or -1 when it cannot determine the
+    affected row count. Neither means the row was updated, so a guard built
+    on "rowcount == 0" (or on truthiness) would let a stale password check
+    overwrite a credential rotated between the read and the write. ``bool``
+    is excluded explicitly: it is an int subclass but never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
+
 _COMMON_PASSWORDS = frozenset(
     {
         "password",
@@ -60,9 +81,14 @@ class PasswordMixin:
     _db: Any
 
     """Password policy and change management."""
+
     def _rotate_admin_password_and_revoke_sessions(
-        self, admin_id: int, new_hash: str, now: int
-    ) -> None:
+        self,
+        admin_id: int,
+        new_hash: str,
+        now: int,
+        expected_hash: Optional[str] = None,
+    ) -> bool:
         """Write a new password hash and evict every admin session atomically.
 
         SECURITY: the hash write and the ``admin_sessions`` eviction are ONE
@@ -75,6 +101,18 @@ class PasswordMixin:
         transaction so a failure in either rolls the whole rotation back; fall
         back to autocommit only for DB doubles/drivers without transaction
         control.
+
+        When ``expected_hash`` is supplied the UPDATE is additionally a
+        compare-and-swap against the exact credential snapshot that was
+        verified by the caller. A sibling worker rotating the credential
+        between the read and this write must not be silently overwritten by a
+        stale decision (including its session eviction and auth_users sync).
+        An unknown or boolean rowcount is not proof of a won claim, so the
+        shared ``_conditional_update_consumed`` helper denies it too.
+
+        Returns True when the rotation committed (or autocommitted), False when
+        the conditional UPDATE lost the race. Other failures are re-raised
+        after a best-effort rollback.
         """
         supports_txn = (
             hasattr(self._db, "begin_transaction")
@@ -84,13 +122,31 @@ class PasswordMixin:
         if supports_txn:
             self._db.begin_transaction()
         try:
+            if expected_hash is None:
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
+                    (new_hash, now, admin_id),
+                )
+            else:
+                # CAS the rotation against the verified credential snapshot.
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, "
+                    "last_password_change = ? WHERE id = ? AND password_hash = ?",
+                    (new_hash, now, admin_id, expected_hash),
+                )
+            if expected_hash is not None and not _conditional_update_consumed(cursor):
+                # No row matched: the snapshot went stale. Roll back any
+                # transaction work and report the lost race without evicting
+                # sessions (the winner owns that rotation).
+                if supports_txn:
+                    self._db.rollback()
+                return False
             self._db.execute(
-                "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-                (new_hash, now, admin_id),
+                "DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,)
             )
-            self._db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
             if supports_txn:
                 self._db.commit()
+            return True
         except Exception:
             if supports_txn:
                 try:
@@ -102,7 +158,6 @@ class PasswordMixin:
                         rb_exc,
                     )
             raise
-
 
     def check_password_change_required(self, admin_id: int) -> bool:
         """Check if admin is required to change password."""
@@ -205,6 +260,16 @@ class PasswordMixin:
         self, admin_id: int, current_password: str, new_password: str
     ) -> Tuple[bool, str]:
         """Change admin password with policy validation."""
+        # This self-service route re-verifies the current password from an
+        # already authenticated admin session, bypassing the per-IP login
+        # limiter. Charge the same account-scoped, fail-closed budget as
+        # login / step-up reauth / backup-code regeneration BEFORE any
+        # Argon2 work, or a caller holding a stolen session gets an
+        # unlimited online password oracle. Deny uniformly with a wrong
+        # password so the budget stays unobservable.
+        if not _check_admin_password_budget(admin_id):
+            return False, "Incorrect current password"
+
         valid, _row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -220,9 +285,19 @@ class PasswordMixin:
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
 
-        # Password rotation invalidates every existing admin session; the
-        # hash write and the session eviction commit together (see helper).
-        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
+        # SECURITY: CAS the rotation against the exact credential snapshot
+        # ``_verify_admin_password`` verified above, and commit the hash write
+        # together with the session eviction (see the rotation helper). A
+        # sibling worker rotating the credential between the read and this
+        # write used to be silently overwritten by the stale decision. Zero
+        # matched rows means the snapshot went stale, so deny.
+        verified_hash = (
+            _row.get("password_hash") if isinstance(_row, dict) else _row[2]
+        )
+        if not self._rotate_admin_password_and_revoke_sessions(
+            admin_id, new_hash, now, expected_hash=verified_hash
+        ):
+            return False, "Password changed concurrently; retry"
 
         username = _row["username"] if _row and isinstance(_row, dict) else "admin"
         if username:

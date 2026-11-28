@@ -8,6 +8,7 @@ malware-scan gating and range-aware streaming.
 
 import io
 import json
+import time
 import unicodedata
 from typing import Optional
 
@@ -20,7 +21,6 @@ import utils.logger as logger
 from src.core.media._streaming import is_seekable_stream, iter_bounded_chunks
 from src.core.security.hardening import content_disposition, sanitize_header_filename
 
-from .config import get_api_config
 from .lru_cache import LRUCache
 from .schemas.common import ErrorResponse
 
@@ -44,6 +44,15 @@ _media_response_meta_cache = LRUCache(maxsize=1024)
 # control. Memory is bounded by both the entry cap and the per-file size cap.
 _MEDIA_BODY_MAX_FILE_BYTES = 1024 * 1024
 _media_body_cache = LRUCache(maxsize=32)
+
+# A signed URL is a bearer credential: its ``exp`` is an absolute timestamp
+# covered by the HMAC, so a caller able to sign (or a leaked/legacy signer) can
+# otherwise mint a credential that stays valid for years. The serving boundary
+# refuses any signature whose remaining lifetime exceeds this ceiling even when
+# the HMAC itself is valid. 24h is generous for real attachment traffic (the
+# ticket and message paths mint at most one hour) but bounds a leaked uid-less
+# link to a finite window.
+_MAX_SIGNED_URL_TTL_SECONDS = 24 * 60 * 60
 
 
 def _cors_headers(
@@ -149,6 +158,21 @@ def _signed_uid_from_query(query_string: str) -> Optional[str]:
     return values[0] if values else None
 
 
+def _signed_exp_from_query(query_string: str) -> Optional[str]:
+    """Return the ``exp`` value the verifier actually validated.
+
+    ``UrlSigner.verify_url`` reads the FIRST ``exp`` value via
+    ``parse_qs(query).get("exp", [None])[0]``. Mirror that first-value
+    semantics so the TTL ceiling is applied to the same timestamp the HMAC
+    check used -- a second ``exp`` parameter must not let a caller present a
+    short-lived signed value while the route evaluates a different one.
+    """
+    from urllib.parse import parse_qs
+
+    values = parse_qs(query_string).get("exp", [])
+    return values[0] if values else None
+
+
 def _admin_session_is_authoritative(token: str, admin_mod) -> bool:
     """Validate an admin bearer AND confirm it still carries live privileges.
 
@@ -237,11 +261,10 @@ def _parse_byte_range(range_header: Optional[str], size: int) -> tuple[int, int,
 
 def register_attachment_route(app: FastAPI) -> None:
     """Register the attachment-serving endpoint on ``app``."""
-    config = get_api_config()
-    # The config snapshot is already captured once at registration; freeze the
-    # origin policy too so request handling does no config/list work at all.
-    allowed_origins = frozenset(config.cors_origins)
-    allow_any_origin = "*" in allowed_origins
+    # CORS is deliberately not assembled here. A signed URL is a bearer
+    # credential and the body it unlocks is secret/one-time data; the
+    # configured origin allowlist is applied centrally by CORSMiddleware
+    # and SecurityHeadersMiddleware, so a handler cannot widen it.
 
     @app.api_route(
         "/api/v1/media/attachments/{filename:path}",
@@ -334,6 +357,31 @@ def register_attachment_route(app: FastAPI) -> None:
                 sig_valid, _ = media.verify_signed_url(
                     url_to_verify, current_user_id=current_user_id
                 )
+                if sig_valid:
+                    # A valid HMAC alone is not enough: ``expires_in`` is a
+                    # caller-supplied signing input with no ceiling of its own,
+                    # so refuse a signature whose remaining lifetime is larger
+                    # than the serving window. Without this, anyone able to
+                    # obtain a long-TTL signed URL (notably a uid-less one,
+                    # which this route serves on the signature alone) holds a
+                    # near-permanent credential. Falling through to the normal
+                    # auth/access gates below keeps the request safe.
+                    exp_raw = _signed_exp_from_query(request.url.query)
+                    try:
+                        remaining_seconds = (
+                            int(exp_raw) - int(time.time() * 1000)
+                        ) // 1000
+                    except (TypeError, ValueError):
+                        remaining_seconds = -1
+                    if (
+                        remaining_seconds < 0
+                        or remaining_seconds > _MAX_SIGNED_URL_TTL_SECONDS
+                    ):
+                        logger.warning(
+                            f"Signed URL lifetime exceeds ceiling for {filename}: "
+                            f"{remaining_seconds}s"
+                        )
+                        sig_valid = False
                 if sig_valid:
                     is_signed = True
                     # SECURITY: uid-bound signatures (uid param embedded by
@@ -614,11 +662,6 @@ def register_attachment_route(app: FastAPI) -> None:
                 content_length = end - start + 1
                 status_code = 206 if is_partial else 200
 
-                # Add CORS headers from the policy frozen at registration.
-                cors_headers = _cors_headers(
-                    request.headers.get("Origin"), allowed_origins, allow_any_origin
-                )
-
                 # Only browser-renderable media types are served inline (the
                 # verdict is cached per file); everything else is forced to an
                 # attachment so a mis-declared HTML/SVG payload cannot render
@@ -636,7 +679,9 @@ def register_attachment_route(app: FastAPI) -> None:
                     # our origin. Pin the declared type for every attachment,
                     # including the inline image/video/audio case.
                     "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, max-age=3600",
+                    # Signed attachment URLs are bearer credentials; never let a
+                    # shared or client cache retain the body they unlock.
+                    "Cache-Control": "no-store",
                     "ETag": etag,
                     "Accept-Ranges": "bytes",
                     # Access is decided by the caller's Authorization bearer
@@ -648,7 +693,6 @@ def register_attachment_route(app: FastAPI) -> None:
                     # carriers so neither can cross a cache boundary.
                     "Vary": "Authorization, Cookie, Origin, Range",
                     "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
-                    **cors_headers,
                 }
                 if is_seekable:
                     headers["Content-Length"] = str(content_length)

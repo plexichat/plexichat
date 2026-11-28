@@ -458,6 +458,482 @@ def _query_reads_auth_state(query: str) -> bool:
     return bool(_AUTH_STATE_TABLE_RE.search(query))
 
 
+# Webhook rows carry both the inbound bearer-token hash and the Ed25519
+# signing keypair used to sign/verify deliveries. The per-instance query-result
+# cache has no cross-worker invalidation: a sibling worker's
+# regenerate_token()/rotate_signing_key()/delete_webhook() cannot clear it. A
+# cached pre-rotation row kept the old token valid and let signatures made with
+# a retired key verify until the short TTL expired. Reads that touch this table
+# are therefore never served from (or written into) that cache. Word-boundary
+# matching over the raw SQL fails closed: an over-match only disables a
+# short-lived cache, an under-match would re-open the stale-credential window.
+_WEBHOOK_CREDENTIAL_TABLE_RE = re.compile(r"\bwebhook_webhooks\b", re.IGNORECASE)
+
+
+def _query_reads_webhook_credentials(query: str) -> bool:
+    """True when a SELECT reads webhook credential / revocation state."""
+    return bool(_WEBHOOK_CREDENTIAL_TABLE_RE.search(query))
+
+
+# API access tokens carry the bearer credential and its revocation state. The
+# token manager already knows a process-local verify cache cannot see a peer's
+# revoke, so it re-reads ``revoked`` by primary key on every warm-verdict hit;
+# that re-check ran through this per-instance query cache, whose stale
+# ``revoked = 0`` row a sibling worker cannot invalidate. A revoked/rotated key
+# therefore kept authenticating until the short TTL expired. Reads touching the
+# table are classified as auth state and bypass both lookup and fill. Word-
+# boundary matching fails closed: an over-match only disables a short-lived
+# cache, an under-match would re-open the revoked-key window.
+_AUTH_TOKEN_STATE_TABLE_RE = re.compile(r"\bauth_api_access_tokens\b", re.IGNORECASE)
+
+
+def _query_reads_auth_token_state(query: str) -> bool:
+    """True when a SELECT reads API-token credential / revocation state."""
+    return bool(_AUTH_TOKEN_STATE_TABLE_RE.search(query))
+
+
+# WebSocket gateway tickets are single-use bearer credentials delegated by an
+# auth session: ``_verify_ws_ticket`` (and its LifecycleMixin mirror) reads the
+# ``used`` flag from ``auth_ws_tickets`` and gates the gateway handshake on it.
+# The per-instance query cache has no cross-worker invalidation -- a sibling
+# worker consuming the ticket, or revoking the parent session on logout, cannot
+# clear this instance's cached ``used = 0`` row. A burned ticket, or a ticket
+# minted from a session that has since been logged out, would therefore stay
+# redeemable here until the short cache TTL expired. Reads touching this table
+# bypass both the lookup and the fill, like API-token revocation state.
+_WS_TICKET_STATE_TABLE_RE = re.compile(r"\bauth_ws_tickets\b", re.IGNORECASE)
+
+
+def _query_reads_ws_ticket_state(query: str) -> bool:
+    """True when a SELECT reads gateway-ticket single-use credential state."""
+    return bool(_WS_TICKET_STATE_TABLE_RE.search(query))
+
+
+# OAuth access/refresh tokens carry the bearer credential and its revocation
+# state in ``app_oauth_tokens``. ``OAuth2Flow.verify_access_token`` uses the
+# row's ``revoked`` flag directly as the authentication verdict, while other
+# credential transitions (password change/reset, admin lock, client-secret
+# rotation, ``revoke_token``) commit ``revoked = 1`` from sibling workers. Those
+# writes cannot invalidate this instance's private query-result cache, so a
+# warm ``revoked = 0`` row kept a dead bearer authenticating until the short
+# TTL expired. Reads touching the table are classified as auth state and
+# bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache, an under-match would
+# re-open the revoked-token window.
+_OAUTH_TOKEN_STATE_TABLE_RE = re.compile(r"\bapp_oauth_tokens\b", re.IGNORECASE)
+
+
+def _query_reads_oauth_token_state(query: str) -> bool:
+    """True when a SELECT reads OAuth access/refresh token credential state."""
+    return bool(_OAUTH_TOKEN_STATE_TABLE_RE.search(query))
+
+
+# Session rows carry the ``revoked`` flag that gates every session bearer
+# token. The token verifier invalidates its process-local ``token_verify:*``
+# verdicts on a revoke, but the authoritative re-read then goes through this
+# Database instance's private query-result cache. A sibling worker's logout
+# / device / bulk revoke cannot clear that cache, so a cached ``revoked = 0``
+# row kept the session token authenticating here until the short TTL expired.
+# Reads touching the table are classified as auth state and bypass both the
+# lookup and the fill. Word-boundary matching fails closed: an over-match
+# only disables a short-lived cache; an under-match re-opens the revoke.
+_AUTH_SESSION_STATE_TABLE_RE = re.compile(r"\bauth_sessions\b", re.IGNORECASE)
+
+
+def _query_reads_auth_session_state(query: str) -> bool:
+    """True when a SELECT reads session credential / revocation state."""
+    return bool(_AUTH_SESSION_STATE_TABLE_RE.search(query))
+
+# Admin-bearer sessions carry the authenticated admin id in ``admin_sessions``.
+# ``AdminAuthMixin.validate_session`` reads that row (with the caller's
+# ``admin_roles`` permission payloads joined in the same statement) through
+# ``Database.fetch_all`` and uses the returned admin id as the authentication
+# verdict. A sibling worker's ``logout`` commits
+# ``DELETE FROM admin_sessions WHERE token = ?`` and can only clear its OWN
+# Database instance's private query-result cache: this worker kept observing
+# the cached authenticated row and accepted a logged-out admin bearer until the
+# short TTL expired. Reads touching the table are classified as auth state and
+# bypass both the lookup and the fill. Word-boundary matching fails closed: an
+# over-match only disables a short-lived cache; an under-match re-opens the
+# logged-out-token window.
+_ADMIN_SESSION_STATE_TABLE_RE = re.compile(r"\badmin_sessions\b", re.IGNORECASE)
+
+
+def _query_reads_admin_session_state(query: str) -> bool:
+    """True when a SELECT reads admin-bearer session credential state."""
+    return bool(_ADMIN_SESSION_STATE_TABLE_RE.search(query))
+
+
+# API access-token scopes carry the per-token authorization grants that gate
+# scope-restricted endpoints. ``list_api_access_token_scopes`` loads them
+# through ``Database.fetch_all``, whose result cache is private to one
+# Database instance and has no cross-worker invalidation. A sibling worker's
+# ``remove_api_access_token_scope`` (DELETE) cannot clear this instance's
+# cached scope list, so a revoked scope kept granting access here until the
+# short TTL expired -- the token's own ``revoked`` flag is re-checked on
+# warm verify hits, but the scope verdict was not. Reads touching the table
+# are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the revoked-scope window.
+_API_TOKEN_SCOPE_STATE_TABLE_RE = re.compile(
+    r"\bauth_api_access_token_scopes\b", re.IGNORECASE
+)
+
+
+def _query_reads_api_token_scope_state(query: str) -> bool:
+    """True when a SELECT reads API-token scope grant / revocation state."""
+    return bool(_API_TOKEN_SCOPE_STATE_TABLE_RE.search(query))
+
+
+
+
+# Bot rows carry the bearer-token hash and the ``disabled`` flag that gate
+# every bot-token verification (``VerificationMixin._verify_bot_token`` and
+# its LifecycleMixin mirror). ``disable_bot`` / ``regenerate_bot_token`` /
+# ``delete_bot`` commit from sibling workers and clear only their own
+# process-local ``token_verify:*`` verdicts; this instance's private query
+# cache cannot be invalidated by them. A cached ``disabled = 0`` row with the
+# old ``token_hash`` kept a disabled or rotated-away bot authenticating until
+# the short TTL expired. Reads touching the table are classified as auth
+# state and bypass both lookup and fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-credential window.
+_BOT_TOKEN_STATE_TABLE_RE = re.compile(r"\bauth_bots\b", re.IGNORECASE)
+
+
+def _query_reads_bot_token_state(query: str) -> bool:
+    """True when a SELECT reads bot-token credential / disabled state."""
+    return bool(_BOT_TOKEN_STATE_TABLE_RE.search(query))
+
+
+# Ban records gate server membership: ``add_member`` and the automod ban check
+# call ``fetch_one("SELECT 1 FROM srv_bans WHERE server_id = ? AND user_id = ?")``
+# and treat a returned row as the authorization verdict. ``fetch_one`` serves
+# this from a cache private to one Database instance with no cross-worker
+# invalidation. A sibling worker banning the user (INSERT INTO srv_bans) cannot
+# clear this instance's cached ``None`` ("not banned") row, so a banned user
+# kept being admitted until the short TTL expired. Reads touching this table
+# are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the banned-user admission window.
+_BAN_STATE_TABLE_RE = re.compile(r"\bsrv_bans\b", re.IGNORECASE)
+
+
+def _query_reads_ban_state(query: str) -> bool:
+    """True when a SELECT reads ban-record / membership-gate state."""
+    return bool(_BAN_STATE_TABLE_RE.search(query))
+
+
+# Passkey credential rows carry the public key and the ``revoked`` flag that
+# gate every passkey authentication. ``PasskeyManager.complete_authentication``
+# reads ``auth_passkeys`` with ``revoked = 0`` as a direct authz verdict, while
+# ``revoke_passkey`` commits ``revoked = 1`` from sibling workers. Those writes
+# cannot invalidate this Database instance's private query-result cache, so a
+# cached ``revoked = 0`` credential row kept a revoked passkey authenticating
+# here until the short TTL expired. Reads touching the table are classified as
+# auth state and bypass both the lookup and the fill. Word-boundary matching
+# fails closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-credential window.
+_PASSKEY_CREDENTIAL_STATE_TABLE_RE = re.compile(r"\bauth_passkeys\b", re.IGNORECASE)
+
+
+def _query_reads_passkey_credential_state(query: str) -> bool:
+    """True when a SELECT reads passkey credential / revocation state."""
+    return bool(_PASSKEY_CREDENTIAL_STATE_TABLE_RE.search(query))
+
+
+# Passkey challenge rows are single-use bearer challenges: both
+# ``PasskeyManager.verify_registration`` and ``PasskeyManager.verify_authentication``
+# read ``auth_passkey_challenges`` with ``used = 0`` as the verdict that the
+# challenge may still be redeemed for a credential registration or a fresh,
+# fully authenticated session. The per-instance query-result cache has no
+# cross-worker invalidation, so a sibling worker consuming the challenge
+# (``UPDATE ... SET used = 1``) or the reaper deleting expired challenges cannot
+# clear this instance's cached ``used = 0`` row. A spent/deleted challenge would
+# be treated as redeemable here until the short TTL expired. Reads touching the
+# table are classified as auth state and bypass both the lookup and the fill.
+# Word-boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the single-use replay window. The credential
+# table (``auth_passkeys``) is classified separately and does not cover the
+# challenge table.
+_PASSKEY_CHALLENGE_STATE_TABLE_RE = re.compile(
+    r"\bauth_passkey_challenges\b", re.IGNORECASE
+)
+
+
+def _query_reads_passkey_challenge_state(query: str) -> bool:
+    """True when a SELECT reads passkey-challenge single-use credential state."""
+    return bool(_PASSKEY_CHALLENGE_STATE_TABLE_RE.search(query))
+
+# 2FA challenge rows are single-use bearer challenges: ``complete_2fa`` reads
+# ``auth_2fa_challenges`` and treats ``used = 0`` as the verdict that the
+# challenge is still redeemable for a fresh, fully authenticated session. The
+# per-instance query-result cache has no cross-worker invalidation, so a peer
+# worker consuming the same challenge (``UPDATE ... SET used = 1``) or
+# invalidating it cannot clear this instance's cached ``used = 0`` row. A spent
+# challenge would stay redeemable here until the short TTL expired. Reads that
+# touch the table are classified as auth state and bypass both the lookup and
+# the fill, like gateway-ticket single-use state. Word-boundary matching fails
+# closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the replay window.
+_TWOFA_CHALLENGE_STATE_TABLE_RE = re.compile(r"\bauth_2fa_challenges\b", re.IGNORECASE)
+
+
+def _query_reads_2fa_challenge_state(query: str) -> bool:
+    """True when a SELECT reads 2FA-challenge single-use credential state."""
+    return bool(_TWOFA_CHALLENGE_STATE_TABLE_RE.search(query))
+
+
+# Member rows carry ``srv_members.timeout_until``, the authoritative timeout
+# flag read by ``ServersManager.is_timed_out`` via
+# ``fetch_one("SELECT * FROM srv_members WHERE server_id = ? AND user_id = ?")``.
+# The per-instance query-result cache has no cross-worker invalidation: a
+# sibling worker's timeout UPDATE cannot clear this instance's cached
+# untimed-out (``timeout_until = NULL``) row, so a timed-out member kept
+# interacting here until the short TTL expired. Reads touching the table are
+# classified as auth state and bypass both the lookup and the fill. Word-
+# boundary matching fails closed: an over-match only disables a short-lived
+# cache; an under-match re-opens the stale-member window.
+_MEMBER_STATE_TABLE_RE = re.compile(r"\bsrv_members\b", re.IGNORECASE)
+
+
+def _query_reads_member_state(query: str) -> bool:
+    """True when a SELECT reads member timeout / authorization state."""
+    return bool(_MEMBER_STATE_TABLE_RE.search(query))
+
+
+# Channel-override rows carry channel-access authorization state: the
+# ``allow`` / ``deny`` blobs gate view/send/manage permissions for a member
+# or a role on a channel. ``RolePermissionMixin.get_permissions`` reads them
+# through ``Database.fetch_one`` / ``fetch_all``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's UPDATE/DELETE cannot clear this instance's cached
+# permissive row, so the stale grant kept granting channel access until the
+# short TTL expired. Reads touching the table bypass both lookup and fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the stale-grant window.
+_CHANNEL_OVERRIDE_STATE_TABLE_RE = re.compile(
+    r'\bsrv_channel_overrides\b', re.IGNORECASE
+)
+
+
+def _query_reads_channel_override_state(query: str) -> bool:
+    """True when a SELECT reads channel-override authorization state."""
+    return bool(_CHANNEL_OVERRIDE_STATE_TABLE_RE.search(query))
+
+
+# Invite rows carry the bearer credential and its ``revoked`` flag, which
+# gates invite resolution and server-join (``get_invite`` / ``use_invite``
+# read ``SELECT * FROM srv_invites WHERE code = ? AND revoked = 0``).
+# Those reads go through ``Database.fetch_one``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's ``UPDATE srv_invites SET revoked = 1`` cannot clear this
+# instance's cached ``revoked = 0`` row, so a revoked invite stayed
+# acceptable here until the short TTL expired. Reads touching the table
+# bypass both lookup and fill. Word-boundary matching fails closed: an
+# over-match only disables a short-lived cache; an under-match re-opens
+# the stale-invite window.
+_INVITE_STATE_TABLE_RE = re.compile(
+    r'\bsrv_invites\b', re.IGNORECASE
+)
+
+
+def _query_reads_invite_state(query: str) -> bool:
+    """True when a SELECT reads invite credential / revocation state."""
+    return bool(_INVITE_STATE_TABLE_RE.search(query))
+
+
+# Role-assignment and role-permission rows carry the authorization state
+# behind every server permission verdict. ``get_permissions_bulk`` and
+# ``get_channel_view_user_ids`` read ``srv_member_roles`` joined with
+# ``srv_roles`` through ``Database.fetch_all``, whose result cache is
+# private to one Database instance with no cross-worker invalidation. A
+# sibling worker's role revocation (DELETE from ``srv_member_roles``) or
+# permission change (UPDATE ``srv_roles.permissions``) cannot clear this
+# instance's cached rows, so a stale grant kept authorizing access here
+# until the short TTL expired. Reads touching either table bypass both
+# lookup and fill. Word-boundary matching fails closed: an over-match only
+# disables a short-lived cache; an under-match re-opens the stale grant.
+_MEMBER_ROLE_STATE_TABLE_RE = re.compile(r"\bsrv_member_roles\b", re.IGNORECASE)
+_ROLE_STATE_TABLE_RE = re.compile(r"\bsrv_roles\b", re.IGNORECASE)
+
+
+def _query_reads_member_role_state(query: str) -> bool:
+    """True when a SELECT reads member-role assignment authorization state."""
+    return bool(_MEMBER_ROLE_STATE_TABLE_RE.search(query))
+
+
+def _query_reads_role_state(query: str) -> bool:
+    """True when a SELECT reads role permission-grant authorization state."""
+    return bool(_ROLE_STATE_TABLE_RE.search(query))
+
+
+# Trusted-device rows carry ``auth_devices.trusted``, the persistent
+# second-factor bypass read by ``DeviceMixin.is_trusted_device`` and
+# ``SessionLifecycleMixin._device_is_trusted_by_id`` through
+# ``Database.fetch_one`` (``SELECT trusted FROM auth_devices ...``). A
+# password login from a trusted fingerprint skips the TOTP challenge and
+# mints a fully authenticated session, so this boolean is a direct auth
+# verdict with no atomic re-check. ``untrust_device`` (and password reset,
+# email change and 2FA enable) commit ``trusted = 0`` from sibling workers
+# and cannot invalidate this Database instance's private query cache.
+# A cached ``trusted = 1`` row kept a lost/stolen device trusted here,
+# re-minting 2FA-skip sessions after the trust was revoked. Reads touching
+# the table are classified as auth state and bypass both lookup and fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the 2FA-skip window.
+_DEVICE_TRUST_STATE_TABLE_RE = re.compile(r"\bauth_devices\b", re.IGNORECASE)
+
+
+def _query_reads_device_trust_state(query: str) -> bool:
+    """True when a SELECT reads trusted-device 2FA-bypass state."""
+    return bool(_DEVICE_TRUST_STATE_TABLE_RE.search(query))
+
+
+# User account rows carry the live ``account_locked`` and ``deletion_status``
+# flags that gate bearer credentials minted by the user: webhook execution
+# (``verify_webhook_owner_active`` / ``load_active_webhook_owner_ids``), the bot
+# owner check in session verification, and account-state checks in login. Those
+# call sites deliberately re-read the user row on EVERY request because an admin
+# status-toggle or deletion-freeze commits ``auth_users`` directly from a sibling
+# worker without touching the credential row they already verified. That re-read
+# went through this Database instance's private query-result cache, which no peer
+# can invalidate, so a cached ``account_locked = 0`` / ``deletion_status =
+# 'active'`` row kept a locked or frozen creator's credential authenticating here
+# until the short TTL expired. Reads touching the table are classified as auth
+# state and bypass both the lookup and the fill. Word-boundary matching fails
+# closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-credential window.
+_AUTH_USER_STATE_TABLE_RE = re.compile(r"\bauth_users\b", re.IGNORECASE)
+
+
+def _query_reads_auth_user_state(query: str) -> bool:
+    """True when a SELECT reads user account lock/deletion authz state."""
+    return bool(_AUTH_USER_STATE_TABLE_RE.search(query))
+
+
+# Per-user feature-flag / tier rows carry authorization state: ``has_feature``
+# gates capability flags (e.g. ``can_voice``) and ``get_user_tier`` selects the
+# quota/multiplier tier, both read through ``get_user_features`` ->
+# ``db.fetch_one("SELECT ... FROM user_features WHERE user_id = ?")``. The
+# per-instance query cache has no cross-worker invalidation: an admin tier
+# revoke / feature-flag withdrawal committed by a sibling worker (another
+# process or sqlite handle) cannot clear this instance's cached permissive
+# ``user_features`` row, so the revoked grant kept authorizing here until the
+# short TTL expired. Reads touching this table are classified as auth state
+# and bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-grant window. Near-miss tables (``user_features_audit``,
+# ``user_feature_usage``) do not feed a verdict and stay cacheable.
+_FEATURE_STATE_TABLE_RE = re.compile(r"\buser_features\b", re.IGNORECASE)
+
+
+def _query_reads_feature_state(query: str) -> bool:
+    """True when a SELECT reads per-user feature-flag / tier authz state."""
+    return bool(_FEATURE_STATE_TABLE_RE.search(query))
+
+
+# IP-blacklist rows carry the ``expires_at`` verdict read by
+# ``IpBlacklistMixin.is_ip_blocked`` through ``Database.fetch_one``
+# (``SELECT expires_at FROM auth_ip_blacklist WHERE ip_index = ? ...``). That
+# boolean is the outermost request gate: ``IPBlockingMiddleware`` rejects every
+# HTTP/WS request from a listed IP, and ``get_blocked_ips`` is the admin list.
+# Unlike the token tables, this read has no atomic re-check in the write path.
+# ``block_ip`` (upsert) and ``unblock_ip`` (DELETE) commit from sibling workers
+# and can only clear THEIR OWN Database instance's private query-result cache;
+# this worker kept serving a cached blocked row across a sibling unblock until
+# the short TTL expired. The shared ``ip_blocked:*`` verdict cache invalidated
+# by those writes does not reach the per-instance query-result cache, so the
+# re-read still saw the stale row. Reads touching the table are classified as
+# auth state and bypass both the lookup and the fill. Word-boundary matching
+# fails closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-gate window.
+_IP_BLOCKLIST_STATE_TABLE_RE = re.compile(r"\bauth_ip_blacklist\b", re.IGNORECASE)
+
+
+def _query_reads_ip_blocklist_state(query: str) -> bool:
+    """True when a SELECT reads IP-blacklist authz / request-gate state."""
+    return bool(_IP_BLOCKLIST_STATE_TABLE_RE.search(query))
+
+
+# Admin-role assignment and role-permission rows carry the authorization state
+# behind every admin permission verdict. ``check_permission`` resolves an
+# admin's roles through ``_get_admin_roles`` (``SELECT ... FROM admin_roles r
+# JOIN admin_role_assignments a ...`` via ``Database.fetch_all``), and
+# ``can_grant_existing_role`` / ``_load_admin_max_position`` read
+# ``admin_roles.permissions`` / ``admin_roles.position`` via ``Database.fetch_one``.
+# Both go through the per-instance query-result cache, which has no cross-worker
+# invalidation: a sibling worker's role revocation (DELETE from
+# ``admin_role_assignments``) or permission narrowing (UPDATE
+# ``admin_roles.permissions``) cannot clear this instance's cached permissive
+# rows, so a stale admin grant kept authorizing here until the short TTL expired.
+# Reads touching either table bypass both lookup and fill. Word-boundary
+# matching fails closed: an over-match only disables a short-lived cache; an
+# under-match re-opens the stale admin grant.
+_ADMIN_ROLE_STATE_TABLE_RE = re.compile(r"\badmin_roles\b", re.IGNORECASE)
+_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE = re.compile(
+    r"\badmin_role_assignments\b", re.IGNORECASE
+)
+
+
+def _query_reads_admin_role_state(query: str) -> bool:
+    """True when a SELECT reads admin-role permission-grant authz state."""
+    return bool(_ADMIN_ROLE_STATE_TABLE_RE.search(query))
+
+
+def _query_reads_admin_role_assignment_state(query: str) -> bool:
+    """True when a SELECT reads admin role-assignment authz state."""
+    return bool(_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE.search(query))
+
+# Stash share-grant rows carry the authorization state behind every stash item
+# access verdict. ``StashManagerBase._grant_permissions`` reads
+# ``permissions_json`` / ``revoked_at`` from ``stash_grants`` through
+# ``Database.fetch_one`` and uses the row directly as the view/mutate verdict.
+# The query-result cache is private to one Database instance with no
+# cross-worker invalidation: a sibling worker's ``revoke_grant``
+# (``UPDATE stash_grants SET revoked_at = ?``) cannot clear this instance's
+# cached live-grant row, so the stale grant kept authorizing access here until
+# the short TTL expired. Reads touching the table are classified as auth state
+# and bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-grant window.
+_STASH_GRANT_STATE_TABLE_RE = re.compile(r"\bstash_grants\b", re.IGNORECASE)
+
+
+def _query_reads_stash_grant_state(query: str) -> bool:
+    """True when a SELECT reads stash share-grant authorization state."""
+    return bool(_STASH_GRANT_STATE_TABLE_RE.search(query))
+
+
+
+
+
+
+# Media-upload blocklist rows carry the ``reason``/``expires_at`` verdict read
+# by ``BlockingMixin.is_user_blocked`` through ``Database.fetch_one``
+# (``SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?``).
+# That boolean is a hard gate: both upload paths reject the file before any
+# validation when it is True, and there is NO atomic re-check in the write
+# path -- the cached row (or its absence) IS the verdict. ``block_user``
+# (upsert) and ``unblock_user`` (DELETE) commit from sibling workers and can
+# only clear THEIR OWN Database instance's private query-result cache, so a
+# cached blocked row kept this worker rejecting a legitimately unblocked user
+# (and a cached "not blocked" None kept admitting a newly blocked user) until
+# the short TTL expired. Reads touching the table are classified as auth state
+# and bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-blocklist window. Near-miss tables (``media_blocked_users_archive``,
+# ``media_blocked_hashes``) do not share this verdict and stay cacheable.
+_MEDIA_USER_BLOCK_STATE_TABLE_RE = re.compile(
+    r"\bmedia_blocked_users\b", re.IGNORECASE
+)
+
+
+def _query_reads_media_user_block_state(query: str) -> bool:
+    """True when a SELECT reads media-upload blocklist / gate state."""
+    return bool(_MEDIA_USER_BLOCK_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1029,7 +1505,45 @@ class DatabaseExecutionMixin:
         # worker's revoke/lock cannot invalidate. Re-read them from the source
         # of truth on every call so a stale ``revoked = 0`` verdict can never
         # authenticate a remotely killed session (see _query_reads_auth_state).
-        cacheable = not _query_reads_auth_state(query)
+        # Auth/credential rows live in a per-instance cache that a sibling
+        # worker's revoke/lock cannot invalidate. Re-read them from the source
+        # of truth on every call so a stale ``revoked = 0`` verdict can never
+        # authenticate a remotely killed session (see _query_reads_auth_state).
+        # Webhook credential rows must never be served from (or fill) the
+        # per-instance cache; a peer worker's rotation cannot invalidate it.
+        # API token revocation state has the same cross-worker hazard.
+        # Session revocation and API-token scope state have it too.
+        # The consolidated _AUTH_STATE_TABLES matcher and every per-table
+        # *_STATE helper below fail closed independently: honour both.
+        cacheable = not (
+            _query_reads_auth_state(query) or
+            _query_reads_webhook_credentials(query) or
+            _query_reads_auth_token_state(query) or
+            _query_reads_ws_ticket_state(query) or
+            _query_reads_oauth_token_state(query) or
+            _query_reads_auth_session_state(query) or
+            _query_reads_admin_session_state(query) or
+            _query_reads_bot_token_state(query) or
+            _query_reads_api_token_scope_state(query) or
+            _query_reads_ban_state(query) or
+            _query_reads_passkey_credential_state(query) or
+            _query_reads_passkey_challenge_state(query) or
+            _query_reads_member_state(query) or
+            _query_reads_2fa_challenge_state(query) or
+            _query_reads_channel_override_state(query) or
+            _query_reads_invite_state(query) or
+            _query_reads_member_role_state(query) or
+            _query_reads_role_state(query) or
+            _query_reads_device_trust_state(query) or
+            _query_reads_auth_user_state(query) or
+            _query_reads_feature_state(query) or
+            _query_reads_ip_blocklist_state(query) or
+            _query_reads_admin_role_state(query) or
+            _query_reads_admin_role_assignment_state(query) or
+            _query_reads_media_user_block_state(query) or
+            _query_reads_stash_grant_state(query)
+        )
+
         cache_key = f"one:{query}:{params}"
 
         cached = self._cache_get(cache_key) if cacheable else None
@@ -1096,7 +1610,41 @@ class DatabaseExecutionMixin:
     ) -> List[Dict[str, Any]]:
         # See fetch_one: auth/credential reads are never served from the
         # per-instance query cache, which a peer revoke/lock cannot invalidate.
-        cacheable = not _query_reads_auth_state(query)
+        # See fetch_one: auth/credential reads are never served from the
+        # per-instance query cache, which a peer revoke/lock cannot invalidate.
+        # See fetch_one: webhook, API-token and session revocation reads are
+        # never cached, so a peer worker's revoke/rotation cannot be masked.
+        # The consolidated _AUTH_STATE_TABLES matcher and every per-table
+        # *_STATE helper below fail closed independently: honour both.
+        cacheable = not (
+            _query_reads_auth_state(query) or
+            _query_reads_webhook_credentials(query) or
+            _query_reads_auth_token_state(query) or
+            _query_reads_ws_ticket_state(query) or
+            _query_reads_oauth_token_state(query) or
+            _query_reads_auth_session_state(query) or
+            _query_reads_admin_session_state(query) or
+            _query_reads_bot_token_state(query) or
+            _query_reads_api_token_scope_state(query) or
+            _query_reads_ban_state(query) or
+            _query_reads_passkey_credential_state(query) or
+            _query_reads_passkey_challenge_state(query) or
+            _query_reads_member_state(query) or
+            _query_reads_2fa_challenge_state(query) or
+            _query_reads_channel_override_state(query) or
+            _query_reads_invite_state(query) or
+            _query_reads_member_role_state(query) or
+            _query_reads_role_state(query) or
+            _query_reads_device_trust_state(query) or
+            _query_reads_auth_user_state(query) or
+            _query_reads_feature_state(query) or
+            _query_reads_ip_blocklist_state(query) or
+            _query_reads_admin_role_state(query) or
+            _query_reads_admin_role_assignment_state(query) or
+            _query_reads_media_user_block_state(query) or
+            _query_reads_stash_grant_state(query)
+        )
+
         cache_key = f"all:{query}:{params}"
 
         cached = self._cache_get(cache_key) if cacheable else None

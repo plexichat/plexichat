@@ -1,6 +1,6 @@
 """Poll reads, row hydration, and visibility checks."""
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -9,6 +9,7 @@ from ...base import SnowflakeID
 
 from ..models import Poll, PollOption, PollResults, PollResultsVisibility
 from .base import PollManagerBase
+from .message_identity import resolve_poll_message
 
 #: Bound a single batched hydration so a hostile id list cannot blow up the
 #: IN (...) placeholder count. Lists are chunked, never rejected wholesale.
@@ -56,6 +57,125 @@ def _get_servers_module():
     import src.api as api
 
     return api.get_servers()
+
+#: Keep the bound IN-list (two bind sets: channel ids and conversation ids)
+#: under SQLite's variable ceiling even when a caller supplies a page larger
+#: than the poll listing's own cap.
+_POLL_CHANNEL_BINDING_CHUNK = 400
+
+
+def _bulk_conversation_channel_bindings(servers, conversation_ids):
+    """Resolve the page's viewer-independent channel bindings in bulk.
+
+    ``_can_view_poll_message_obj`` used to pay one
+    ``get_channel_by_conversation`` SELECT plus, on a reverse miss, one
+    ``channel_exists`` SELECT for every distinct conversation in a page. Both
+    are membership-agnostic reads over ``srv_channels`` with no viewer state,
+    so one bounded ``IN`` query per chunk proves the whole page. Anything the
+    bulk read cannot prove is left out of the map so the caller keeps the
+    original fail-closed per-row resolver: channel-id aliases (whose verdict
+    still needs the viewer-scoped ``get_channel`` on the raw id), alternate
+    servers modules without a manager/DB, uninitialised stores, malformed
+    rows and transient failures. No gate is widened and page order is kept.
+    """
+    if servers is None:
+        return None
+    if getattr(servers, "_setup_complete", True) is False:
+        return None
+    if not callable(getattr(servers, "get_channel_by_conversation", None)) or not callable(
+        getattr(servers, "channel_exists", None)
+    ):
+        return None
+    manager = None
+    try:
+        manager = servers._get_manager()
+    except Exception:
+        manager = servers if hasattr(servers, "_db") else None
+    db = getattr(manager, "_db", None)
+    if db is None or not hasattr(db, "fetch_all"):
+        return None
+
+    bindings: Dict[int, Any] = {}
+    try:
+        for start in range(0, len(conversation_ids), _POLL_CHANNEL_BINDING_CHUNK):
+            chunk = conversation_ids[start : start + _POLL_CHANNEL_BINDING_CHUNK]
+            wanted = set(chunk)
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.fetch_all(
+                "SELECT id, server_id, conversation_id, deleted FROM srv_channels "
+                f"WHERE id IN ({placeholders}) "
+                f"OR conversation_id IN ({placeholders})",
+                tuple(chunk) + tuple(chunk),
+            )
+            by_channel_id = set()
+            by_conversation = {}
+            for row in rows or []:
+                # Canonical adapters return dict rows; anything else stays
+                # unresolved so the per-row gate decides.
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    cid = int(row["id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if cid in wanted:
+                    by_channel_id.add(cid)
+                raw_conv = row.get("conversation_id")
+                if raw_conv is None:
+                    continue
+                try:
+                    conv = int(raw_conv)
+                except (TypeError, ValueError):
+                    continue
+                if conv in wanted:
+                    by_conversation.setdefault(conv, []).append(row)
+            for conv in chunk:
+                # The channel-id form reports "exists" even for a deleted row
+                # and needs the viewer-scoped ``get_channel`` on that raw id.
+                # Keep that path verbatim in the per-row resolver.
+                if conv in by_channel_id:
+                    continue
+                exact = []
+                for row in by_conversation.get(conv) or []:
+                    if row.get("deleted"):
+                        continue
+                    try:
+                        match_conv = int(row["conversation_id"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if match_conv == conv:
+                        exact.append(row)
+                if not exact:
+                    bindings[conv] = None  # genuine DM/group: no gate
+                    continue
+                row = exact[0]
+                try:
+                    channel_id = int(row["id"])
+                    server_id = int(row["server_id"])
+                except (TypeError, ValueError, KeyError):
+                    bindings[conv] = False  # fail closed
+                    continue
+                bindings[conv] = (channel_id, server_id)
+    except Exception as exc:
+        logger.debug(f"poll channel binding batch failed: {exc}")
+        return None
+    return bindings
+
+
+def _bulk_channel_view_verdict(servers, user_id, gate):
+    """Viewer-specific ``channels.view`` verdict for a proven binding."""
+    if gate is None:
+        return True  # genuine DM/group: no channel gate applies
+    if gate is False:
+        return False  # unproven binding: fail closed
+    channel_id, _server_id = gate
+    get_channel = getattr(servers, "get_channel", None)
+    if not callable(get_channel):
+        return False
+    try:
+        return get_channel(int(channel_id), user_id) is not None
+    except Exception:
+        return False
 
 
 def _can_view_poll_message_obj(messaging, msg, user_id: SnowflakeID) -> bool:
@@ -164,7 +284,9 @@ def _can_view_poll_message(
     a genuine DM/group and needs no further gate. Fails closed: any lookup that
     cannot be resolved denies the read.
     """
-    msg = messaging.get_message(user_id, message_id)
+    # Same request-local identity as the send gate and the fan-out: the
+    # live view check below still runs on every request.
+    msg = resolve_poll_message(messaging, user_id, message_id)
     if not msg:
         return False
     return _can_view_poll_message_obj(messaging, msg, user_id)
@@ -479,6 +601,40 @@ class ReadingMixin(PollManagerBase):
             for row in vote_rows:
                 votes_by_poll.setdefault(int(row["poll_id"]), []).append(row)
 
+            # The conversation -> channel binding is viewer-independent. The
+            # old path paid one ``get_channel_by_conversation`` (plus a
+            # ``channel_exists`` probe on reverse misses) per distinct
+            # conversation. Fold those reads into ONE bounded IN query per
+            # chunk; the verdict below stays viewer-specific and the original
+            # per-row resolver remains the fail-closed fallback.
+            try:
+                servers = _get_servers_module()
+            except Exception:
+                servers = None
+            binding_ids: List[int] = []
+            seen_bindings = set()
+            for visible in visible_messages.values():
+                raw_conv = (
+                    visible.get("conversation_id")
+                    if isinstance(visible, dict)
+                    else getattr(visible, "conversation_id", None)
+                )
+                if not raw_conv:
+                    continue
+                try:
+                    conv_key = parse_id(raw_conv, "conversation_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    continue
+                if conv_key in seen_bindings:
+                    continue
+                seen_bindings.add(conv_key)
+                binding_ids.append(conv_key)
+            bindings = (
+                _bulk_conversation_channel_bindings(servers, binding_ids)
+                if binding_ids
+                else None
+            )
+
             # Every message on a list page normally shares one conversation;
             # run the channel-view gate once per distinct conversation.
             gate_cache = {}
@@ -497,12 +653,23 @@ class ReadingMixin(PollManagerBase):
                 else:
                     conversation_id = getattr(msg, "conversation_id", None)
                 if conversation_id not in gate_cache:
-                    try:
-                        gate_cache[conversation_id] = _can_view_poll_message_obj(
-                            messaging, msg, user_id
+                    conv_key = None
+                    if conversation_id:
+                        try:
+                            conv_key = parse_id(conversation_id, "conversation_id")
+                        except (HardeningViolation, TypeError, ValueError):
+                            conv_key = None
+                    if bindings is not None and conv_key is not None and conv_key in bindings:
+                        gate_cache[conversation_id] = _bulk_channel_view_verdict(
+                            servers, user_id, bindings[conv_key]
                         )
-                    except Exception:
-                        gate_cache[conversation_id] = False
+                    else:
+                        try:
+                            gate_cache[conversation_id] = _can_view_poll_message_obj(
+                                messaging, msg, user_id
+                            )
+                        except Exception:
+                            gate_cache[conversation_id] = False
                 if not gate_cache[conversation_id]:
                     results[poll_id] = None
                     continue

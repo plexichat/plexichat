@@ -30,6 +30,9 @@ class TestTargetedAggregateInvalidation:
             cast(Any, None), 1, 2, 1
         )
 
+        # Both derived caches are evicted per affected user, and the duplicates
+        # in the argument list collapse: the aggregate graph and the presence
+        # fan-out audience are equally stale after a block/friend change.
         assert deleted == [
             "all_relationships:int:1",
             "presence_targets:int:1",

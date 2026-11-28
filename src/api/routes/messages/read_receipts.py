@@ -25,6 +25,7 @@ from src.api.schemas.messages import (
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core.database import cached
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.servers.exceptions import (
     ServerNotFoundError,
     ChannelNotFoundError,
@@ -46,6 +47,36 @@ MAX_BULK_ACK_BODY = 32 * 1024
 async def _cap_bulk_ack_body(request: Request) -> None:
     """Reject oversized bulk-ACK bodies before Pydantic parses them."""
     await read_body_capped(request, MAX_BULK_ACK_BODY)
+
+
+def _read_receipt_channel_key(channel_id: int, user_id: int) -> str:
+    """Request-local memo key for a read-receipt channel view resolution."""
+    return f"read_receipt:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _resolve_read_receipt_channel(servers_mod, channel_id: int, user_id: int):
+    """Resolve ``get_channel`` at most once per request for read receipts.
+
+    Every read-receipt route runs the live view gate
+    (:func:`_require_read_receipt_channel_view`) and then resolves the same
+    ``get_channel(channel_id, user_id)`` again for the linked
+    ``conversation_id``. Both steps now share a request-local memo so the
+    second is served from a per-request dict instead of another channel-row
+    read, membership query and ``channels.view`` walk.
+
+    The memo lives only for this ASGI request (see ``request_local``), is keyed
+    by the full (channel, user) identity, and holds exactly the value the
+    authoritative resolver returned -- including ``None`` (a miss) -- so it
+    never widens a grant. Exceptions are not memoised: a lookup failure still
+    propagates to the gate's fail-closed path.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        return None
+    return coalesced_cache_get(
+        _read_receipt_channel_key(channel_id, user_id),
+        loader=lambda: get_channel(channel_id, user_id),
+    )
 
 
 def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> None:
@@ -114,7 +145,7 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
         if channel_id == cid:
             return  # addressed-id gate already checked this exact channel
         try:
-            if get_channel(channel_id, user_id) is None:
+            if _resolve_read_receipt_channel(servers_mod, channel_id, user_id) is None:
                 _deny()
         except HTTPException:
             raise
@@ -135,7 +166,7 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
         return
 
     try:
-        if get_channel(cid, user_id) is not None:
+        if _resolve_read_receipt_channel(servers_mod, cid, user_id) is not None:
             return  # live view grant on the addressed id
     except HTTPException:
         raise
@@ -316,7 +347,7 @@ async def get_unread_count(
         conv_id = cid
         if servers_mod:
             try:
-                channel = servers_mod.get_channel(cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
                 if channel and getattr(channel, "conversation_id", None):
                     conv_id = channel.conversation_id
             except (ServerNotFoundError, ChannelNotFoundError) as channel_error:
@@ -400,14 +431,13 @@ async def acknowledge_messages(
                 detail={"error": {"code": 400, "message": "Invalid channel ID"}},
             )
 
-        # ``message_id`` is a client-supplied optional cursor. Range-check it at
-        # the request boundary, BEFORE the channel-view gate below does any DB
-        # lookup (and before the voice-channel resolution). A negative or
-        # oversized snowflake is malformed regardless of whether the addressed
-        # channel exists or the servers module is wired, so it must always get
-        # this route's 400 "Invalid message ID" contract. Validating only after
-        # the gate let a 404 from a missing/unwired channel mask the 400 and turn
-        # the response into an absent-id oracle that depended on DB state.
+        # ``message_id`` is a client-supplied optional cursor. Reuse the shared
+        # range check so negatives and oversized snowflakes get this route's 400
+        # "Invalid message ID" contract. Validate at the request boundary, BEFORE
+        # the channel-view gate and voice-channel resolution do any DB lookup: a
+        # malformed id is caller input, and gating first let a 404 from a
+        # missing/unwired channel mask the 400 and disclose whether the channel
+        # exists -- an absent-id oracle that depended on DB state.
         if message_id:
             up_to_id: Optional[int] = require_snowflake(
                 message_id, "message_id", "Invalid message ID"
@@ -427,7 +457,7 @@ async def acknowledge_messages(
         if servers_mod:
             try:
                 # Use a fast check first
-                channel = servers_mod.get_channel(cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
                 if channel:
                     is_server_channel = True
                     current_server_id = getattr(channel, "server_id", None)
@@ -806,17 +836,26 @@ async def acknowledge_messages_bulk(
             raise
 
         # Clear notifications for every channel that was actually marked in a
-        # single owner-scoped bulk UPDATE. The old loop called
-        # mark_channel_read once per channel, paying a grouped SELECT + UPDATE
-        # + counter-decrement pass per channel (O(N) queries). The broadcast
-        # below stays per channel because each ack targets a different room.
+        # single owner-scoped bulk pass. The old per-channel loop paid a grouped
+        # SELECT + UPDATE + counter-decrement pass per channel (O(N) queries);
+        # the MESSAGE_ACK fan-out below stays per channel because each ack
+        # targets a different room. Both bulk entry-point spellings are
+        # accepted, with the legacy per-channel helper as a last-resort
+        # fallback for deployments that expose neither.
         marked_channels = [cid for cid in parsed_ids if marked_by_channel.get(cid)]
-        try:
-            notif_mod = api.get_notifications()
-            if notif_mod and marked_channels:
-                notif_mod.mark_channels_read(current_user.user_id, marked_channels)
-        except Exception as ne:
-            logger.debug(f"Bulk ACK: failed to mark notifications read: {ne}")
+        notif_mod = api.get_notifications()
+        if marked_channels and notif_mod:
+            try:
+                bulk_notif_read = getattr(notif_mod, "mark_channels_read_bulk", None)
+                if not callable(bulk_notif_read):
+                    bulk_notif_read = getattr(notif_mod, "mark_channels_read", None)
+                if callable(bulk_notif_read):
+                    bulk_notif_read(current_user.user_id, marked_channels)
+                else:
+                    for cid in marked_channels:
+                        notif_mod.mark_channel_read(current_user.user_id, cid)
+            except Exception as ne:
+                logger.debug(f"Bulk ACK: failed to mark notifications read: {ne}")
 
         for cid, mid in parsed_ids.items():
             if not marked_by_channel.get(cid):
@@ -950,7 +989,7 @@ async def get_last_read(
     conv_id = cid
     if servers_mod:
         try:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id
@@ -1027,7 +1066,7 @@ async def mark_unread(
     conv_id = cid
     if servers_mod:
         try:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id

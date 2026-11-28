@@ -631,6 +631,13 @@ class MessageStatusService(BaseService):
         # ``True`` defaults for DMs / missing / undecodable rows, and bounded
         # ``IN`` chunks. Normalising to int at this boundary keeps the bulk API
         # strict while accepting the string snowflakes some backends return.
+        #
+        # A single conversation is not an N+1: its channel-view reader has
+        # already resolved and cached that channel for this caller, so one
+        # cached lookup is cheaper than a fresh DB round trip for one bool.
+        # If the repository lacks the bulk helper (legacy/stub) or the bulk
+        # read fails, fall back to the original viewer-scoped per-channel
+        # probe, deduplicated and fail-open-to-True exactly as before.
         conversation_ids: List[int] = []
         seen_convs = set()
         for raw in dict.fromkeys(msg_conv_map.values()):
@@ -644,32 +651,51 @@ class MessageStatusService(BaseService):
                 continue
             seen_convs.add(cid)
             conversation_ids.append(cid)
+
         receipts_by_conv: Dict[int, bool] = {}
-        if len(conversation_ids) == 1:
-            # A single conversation is not an N+1: the channel-view reader has
-            # already resolved and cached that channel for this caller, so one
-            # cached lookup is cheaper than a fresh DB round trip for one bool.
-            # The bounded bulk path below handles the multi-conversation case
-            # that used to pay one lookup per conversation.
-            cid = conversation_ids[0]
-            servers_mod = self._get_servers_module()
-            if servers_mod:
-                try:
-                    channel = servers_mod.get_channel(cid, user_id)
-                    if channel is not None:
+        bulk_ok = False
+        bulk_flags = getattr(self._repo, "get_read_receipts_enabled", None)
+        if conversation_ids and callable(bulk_flags):
+            if len(conversation_ids) == 1:
+                # Single-conversation fast path: the channel-view reader has
+                # already cached this channel for the caller.
+                cid = conversation_ids[0]
+                servers_mod = self._get_servers_module()
+                if servers_mod:
+                    try:
+                        channel = servers_mod.get_channel(cid, user_id)
                         receipts_by_conv[cid] = bool(
                             getattr(channel, "read_receipts_enabled", True)
                         )
-                except Exception:
-                    receipts_by_conv[cid] = True
-        elif conversation_ids:
-            receipts_by_conv = self._repo.get_read_receipts_enabled(conversation_ids)
+                    except Exception:
+                        receipts_by_conv[cid] = True
+                    bulk_ok = True
+            else:
+                try:
+                    receipts_by_conv = bulk_flags(conversation_ids) or {}
+                    bulk_ok = True
+                except Exception as e:
+                    logger.debug(f"batch read-receipt settings lookup failed: {e}")
+        if conversation_ids and not bulk_ok:
+            # Legacy/stub repository (or a failed bulk read): keep the original
+            # viewer-scoped per-channel probe, deduplicated, with the same
+            # fail-open-to-True default. No verdict is widened on this path.
+            servers_mod = self._get_servers_module()
+            if servers_mod:
+                for conv in conversation_ids:
+                    try:
+                        channel = servers_mod.get_channel(conv, user_id)
+                        receipts_by_conv[conv] = getattr(
+                            channel, "read_receipts_enabled", True
+                        )
+                    except Exception:
+                        receipts_by_conv[conv] = True
 
         result: Dict[SnowflakeID, Dict[str, Any]] = {}
         for mid in message_ids:
             conv_id = msg_conv_map.get(mid)
             receipts_enabled = True
-            if conv_id:
+            if conv_id is not None:
                 try:
                     receipts_enabled = receipts_by_conv.get(int(conv_id), True)
                 except (TypeError, ValueError):

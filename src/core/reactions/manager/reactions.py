@@ -70,6 +70,78 @@ def _is_genuine_conversation_owner(owner_id, user_id) -> bool:
     return owner_id == int(user_id)
 
 
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    ``ReactionOpsMixin`` is also reachable via the module-level
+    ``reactions.remove_all_reactions*`` helpers, so its ``user_id`` argument is
+    caller-controlled. A forged value would attribute a privileged bulk
+    removal to the wrong actor in the permanent, tamper-evident audit trail.
+    Prefer the identity the auth middleware bound to this request; retain the
+    explicit value only for non-request callers (workers, internal calls and
+    test doubles). This mirrors the pin/unpin and artifact-read sinks.
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
+def _audit_reaction_removal(
+    action: str,
+    actor_id: Any,
+    message_id: Any,
+    details: Dict[str, Any],
+) -> None:
+    """Append tamper-evident evidence of a completed bulk reaction removal.
+
+    A privileged clear-all on another user's message, or a moderator emoji
+    wipe, destroys reaction rows across users. The ``logger.debug`` line is
+    transient and can be edited or removed by anyone able to write the process
+    logs, so on its own it is not evidence. Record the completed operation in
+    the shared append-only, HMAC-chained audit store instead, the same helper
+    the artifact-retention purge uses. ``actor_id`` is the server-authenticated
+    caller identity supplied by the route (never a client-controlled field);
+    ``details`` carries only server-computed facts. A failed append is reported
+    as a bounded, secret-safe warning but never turns a completed removal into
+    a failed one.
+    """
+    try:
+        from src.core.telemetry.audit import AuditChain
+
+        AuditChain().append(
+            action=action,
+            actor_id=actor_id if actor_id is not None else "system",
+            target_type="message",
+            target_id=message_id,
+            details=details,
+        )
+    except Exception as exc:
+        from src.core.security.audit import safe_log_line
+
+        logger.warning(safe_log_line("reactions.bulk_removal.audit_failed", exc))
+
+
 class ReactionOpsMixin(ReactionProtocol):
     def add_reaction(
         self, user_id: SnowflakeID, message_id: SnowflakeID, emoji: str
@@ -409,6 +481,20 @@ class ReactionOpsMixin(ReactionProtocol):
             "DELETE FROM react_reactions WHERE message_id = ?", (message_id,)
         )
 
+        # Tamper-evident record of the privileged clear-all. The actor is
+        # the identity the server authenticated for this request, not a value
+        # supplied by the caller.
+        _audit_reaction_removal(
+            "reactions.clear_all",
+            _server_authoritative_actor(user_id),
+            message_id,
+            {
+                "removed": count,
+                "channel_id": channel["id"] if channel else None,
+                "server_id": channel["server_id"] if channel else None,
+            },
+        )
+
         logger.debug(
             f"All reactions ({count}) removed from message {message_id} by user {user_id}"
         )
@@ -466,6 +552,20 @@ class ReactionOpsMixin(ReactionProtocol):
         self._db.execute(
             "DELETE FROM react_reactions WHERE message_id = ? AND emoji = ?",
             (message_id, normalized_emoji),
+        )
+
+        # Tamper-evident record of the privileged emoji wipe, with the
+        # server-authoritative actor and only validated/server-derived facts.
+        _audit_reaction_removal(
+            "reactions.remove_all_for_emoji",
+            _server_authoritative_actor(user_id),
+            message_id,
+            {
+                "removed": count,
+                "emoji": normalized_emoji,
+                "channel_id": channel["id"] if channel else None,
+                "server_id": channel["server_id"] if channel else None,
+            },
         )
 
         logger.debug(

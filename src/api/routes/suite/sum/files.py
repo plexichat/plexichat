@@ -1,12 +1,15 @@
 """Workbook file download/upload and CSV import/export."""
 
 from src.core.security.hardening import parse_id
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
+from pydantic import ValidationError
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import read_body_capped
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
+    MAX_BASE64_UPLOAD_CHARS,
     SumCsvExportResponse,
     SumCsvImportRequest,
     SumCsvImportResponse,
@@ -16,6 +19,21 @@ from src.api.schemas.sum import (
 )
 from .helpers import _error, resolve_manager as _manager
 from .router import router
+
+# Upload payload ceilings, kept in step with the PlexiStash upload route. The
+# encoded (base64) ceiling is checked before decoding; the decoded ceiling is
+# checked afterwards so a valid base64 payload cannot exceed the stored media
+# limits. Leave generous headroom for the small JSON metadata fields around
+# ``content`` so the streaming body cap cannot reject a legitimate upload.
+MAX_UPLOAD_ENCODED_LEN = MAX_BASE64_UPLOAD_CHARS
+MAX_UPLOAD_DECODED_BYTES = 50 * 1024 * 1024
+_SUM_BODY_JSON_OVERHEAD = 64 * 1024
+
+# CSV imports carry a plain-text cell blob up to 2 MB. Keep the ceiling as a
+# public module constant so the streaming-cap regression can lower it without
+# touching the schema, and leave the same JSON metadata headroom as uploads.
+MAX_CSV_IMPORT_CHARS = 2_000_000
+MAX_CSV_BODY_JSON_OVERHEAD = 64 * 1024
 
 
 @router.get(
@@ -55,12 +73,13 @@ async def download_file(
         400: {"model": ErrorResponse, "description": "Invalid request data"},
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
         403: {"model": ErrorResponse, "description": "PlexiSum is unavailable"},
+        413: {"model": ErrorResponse, "description": "File is too large"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def upload_file(
+    request: Request,
     workbook_id: str,
-    body: SumWorkbookUploadRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookUploadResponse:
     """Replace the workbook file with an uploaded ``.plexisum`` file."""
@@ -70,6 +89,23 @@ async def upload_file(
     # check and can replace the owner's private workbook file. PlexiSum is an
     # owner-scoped, human-only feature; match the sibling import/export routes.
     require_user_token(current_user)
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte base64 ``content`` field was fully materialised in memory
+    # before the encoded-size ceiling below could be checked. Read the body
+    # incrementally instead and fail the instant the ceiling is crossed, then
+    # validate the bounded bytes ourselves.
+    raw_body = await read_body_capped(
+        request, MAX_UPLOAD_ENCODED_LEN + _SUM_BODY_JSON_OVERHEAD
+    )
+    try:
+        body = SumWorkbookUploadRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
+
     try:
         import base64 as base64_module
 
@@ -84,7 +120,7 @@ async def upload_file(
             encoded = raw[comma + 1 :]
         else:
             encoded = raw
-        if len(encoded) > 70_000_000:
+        if len(encoded) > MAX_UPLOAD_ENCODED_LEN:
             raise HTTPException(status_code=413, detail="Workbook file is too large")
         try:
             raw = base64_module.b64decode(encoded, validate=True)
@@ -92,7 +128,7 @@ async def upload_file(
             raise HTTPException(
                 status_code=400, detail="Invalid base64 payload"
             ) from exc
-        if len(raw) > 50 * 1024 * 1024:
+        if len(raw) > MAX_UPLOAD_DECODED_BYTES:
             raise HTTPException(status_code=413, detail="Workbook file is too large")
         result = _manager().upload_file(
             current_user.user_id,
@@ -101,6 +137,8 @@ async def upload_file(
             body.base_revision,
         )
         return SumWorkbookUploadResponse.model_validate(result)
+    except HTTPException:
+        raise
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid workbook id") from exc
     except Exception as exc:
@@ -148,13 +186,14 @@ async def export_csv(
         400: {"model": ErrorResponse, "description": "Invalid request data"},
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
         403: {"model": ErrorResponse, "description": "PlexiSum is unavailable"},
+        413: {"model": ErrorResponse, "description": "Import is too large"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def import_csv(
+    request: Request,
     workbook_id: str,
     sheet_id: str,
-    body: SumCsvImportRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumCsvImportResponse:
     # See download_file: the manager authorizes this WRITE on
@@ -162,6 +201,21 @@ async def import_csv(
     # this gate a bot token could overwrite cells in its owner's private
     # workbook. PlexiSum is an owner-scoped, human-only feature.
     require_user_token(current_user)
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte ``content`` field was fully materialised before the 2 MB
+    # ceiling could be checked. Read incrementally and fail the instant the
+    # running byte count crosses the cap, then validate the bounded bytes.
+    raw_body = await read_body_capped(
+        request, MAX_CSV_IMPORT_CHARS + MAX_CSV_BODY_JSON_OVERHEAD
+    )
+    try:
+        body = SumCsvImportRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
     try:
         return SumCsvImportResponse.model_validate(
             _manager().import_csv(

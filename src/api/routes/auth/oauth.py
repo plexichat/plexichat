@@ -182,6 +182,21 @@ def _bounded_oauth_field(value: object, field: str, maximum: int) -> str:
     return text
 
 
+def _log_safe_redirect_uri(value: object) -> str:
+    """Return a caller-supplied redirect_uri safe to interpolate in a log.
+
+    ``redirect_uri`` is a full, caller-supplied URL. On the login-init
+    route it is an unvalidated string and can carry HTTP userinfo
+    (``user:password@host``) plus token-bearing query parameters. Writing
+    it verbatim to the log sink persists live credentials (CWE-532). The
+    shared webhook redactor strips userinfo/query/fragment while keeping
+    scheme, host and path so operators still see which callback failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(value if isinstance(value, str) else str(value or ""))
+
+
 # A token endpoint response is attacker-influenced (a stolen authorization
 # code is POSTed straight to it) and can echo access/id/refresh tokens, PII or
 # internal error detail. Never interpolate the raw body/payload into a log
@@ -584,6 +599,7 @@ def _validate_id_token_claims(
     provider: str,
     client_id: str,
     id_token: str,
+    oauth_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Verify the signature, then reject unsafe/unbound ID token claims.
 
@@ -614,7 +630,11 @@ def _validate_id_token_claims(
             detail={"error": {"code": 401, "message": "Invalid id_token header"}},
         )
 
-    oauth_config = config_util.get("oauth", {}) if config_util else {}
+    # A callback passes the per-request snapshot so this gate does not
+    # re-read the same request-invariant config. Direct callers keep the
+    # original fallback read.
+    if oauth_config is None:
+        oauth_config = config_util.get("oauth", {}) if config_util else {}
     provider_config = (
         (oauth_config.get(provider, {}) or {}) if isinstance(oauth_config, dict) else {}
     )
@@ -839,7 +859,8 @@ async def oauth_login_init(
         )  # local alias to keep import surface small
 
         _oauth_logger.warning(
-            f"OAuth login rejected: redirect_uri={redirect_uri!r} "
+            f"OAuth login rejected: "
+            f"redirect_uri={_log_safe_redirect_uri(redirect_uri)!r} "
             f"not on the allow-list for provider {provider}"
         )
         raise HTTPException(
@@ -1061,9 +1082,17 @@ async def oauth_callback(
             detail={"error": {"code": 400, "message": str(exc)}},
         ) from exc
 
-    if not _redirect_uri_is_allowed(provider, callback_data.redirect_uri):
+    # Read the request-invariant OAuth config once per callback and thread
+    # the snapshot through the allow-list check, PKCE settings, client
+    # credentials and ID-token claim validation below.
+    oauth_config = config_util.get("oauth", {}) if config_util else {}
+    if not isinstance(oauth_config, dict):
+        oauth_config = {}
+
+    if not _redirect_uri_is_allowed(provider, callback_data.redirect_uri, oauth_config):
         logger.warning(
-            f"OAuth callback rejected: redirect_uri={callback_data.redirect_uri!r} "
+            f"OAuth callback rejected: "
+            f"redirect_uri={_log_safe_redirect_uri(callback_data.redirect_uri)!r} "
             f"not on the allow-list for provider {provider}"
         )
         raise HTTPException(
@@ -1131,7 +1160,6 @@ async def oauth_callback(
                     "error": {"code": 400, "message": "PKCE code_verifier required"}
                 },
             )
-        oauth_config = config_util.get("oauth", {}) if config_util else {}
         pkce_config = oauth_config.get("pkce", {})
         if not verify_pkce(
             callback_data.code_verifier, state_record.pkce_challenge, config=pkce_config
@@ -1144,7 +1172,6 @@ async def oauth_callback(
                 detail={"error": {"code": 400, "message": "PKCE verification failed"}},
             )
 
-    oauth_config = config_util.get("oauth", {}) if config_util else {}
     provider_config = oauth_config.get(provider, {})
     client_id = provider_config.get("client_id")
     client_secret = provider_config.get("client_secret")
@@ -1278,7 +1305,9 @@ async def oauth_callback(
         # expired time claims before login.
         if id_token:
             header, claims = _decode_id_token_for_request(id_token)
-            _validate_id_token_claims(header, claims, provider, client_id, id_token)
+            _validate_id_token_claims(
+                header, claims, provider, client_id, id_token, oauth_config
+            )
             # The subject carried by the signed ID token is now trusted; bind
             # the userinfo-derived external id to it below.
             id_token_sub = claims.get("sub")

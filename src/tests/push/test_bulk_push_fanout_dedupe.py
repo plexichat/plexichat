@@ -183,3 +183,135 @@ def test_oversized_payload_still_rejected_before_any_user_work():
             data={f"k{i}": i for i in range(MAX_PUSH_DATA_KEYS + 1)},
         )
     assert mgr.lookups == []
+
+
+# --- perf: one grouped token lookup per bulk fan-out ------------------------
+
+
+class _Settings:
+    def __init__(self, mobile_push=True):
+        self.mobile_push = mobile_push
+
+
+class _Notifications:
+    def __init__(self, opted_out=()):
+        self.opted_out = set(opted_out)
+
+    def get_notification_settings(self, user_id, server_id=None):
+        return _Settings(user_id not in self.opted_out)
+
+
+class _GroupedLookupManager(DeliveryMixin):
+    """Use the real platform router; a per-recipient token query is a failure."""
+
+    def __init__(self, tokens_by_user, notifications=None):
+        self._db = FakeDB()
+        self._notifications = notifications
+        self._tokens = tokens_by_user
+        self.grouped_calls = []
+        self.sent = []
+
+    def get_user_tokens(self, user_id, platform=None):
+        raise AssertionError("per-recipient token lookup used in bulk fan-out")
+
+    def get_users_tokens(self, user_ids):
+        self.grouped_calls.append(list(user_ids))
+        return {uid: list(self._tokens.get(uid, [])) for uid in user_ids}
+
+    def _send_web_push(
+        self, token_record, title, body, data, push_config, priority="high"
+    ):
+        self.sent.append(("web", token_record["token"]))
+        return True
+
+    def _send_fcm(self, token, title, body, data, push_config, priority="high"):
+        self.sent.append(("android", token))
+        return True
+
+    def _send_apns(
+        self, token, title, body, data, badge, sound, push_config, priority="high"
+    ):
+        self.sent.append(("ios", token))
+        return True
+
+    def _get_timestamp(self):
+        return 1234
+
+    @staticmethod
+    def _token_blind_index(token):
+        return "idx:" + token
+
+
+def _platform_tokens(user_id, platforms):
+    return [
+        {"token": f"u{user_id}-{p}", "platform": p, "owner": user_id}
+        for p in platforms
+    ]
+
+
+def test_bulk_push_does_one_grouped_token_lookup_and_keeps_routing_and_optout():
+    tokens = {
+        1: _platform_tokens(1, ["android", "ios", "web"]),
+        2: _platform_tokens(2, ["android"]),
+        3: _platform_tokens(3, ["web"]),
+    }
+    mgr = _GroupedLookupManager(tokens, _Notifications(opted_out={2}))
+
+    total = mgr.send_bulk_push([1, 1, 2, 3], "t", "b")
+
+    assert mgr.grouped_calls == [[1, 2, 3]]
+    assert total == 4
+    assert mgr.sent == [
+        ("android", "u1-android"),
+        ("ios", "u1-ios"),
+        ("web", "u1-web"),
+        ("web", "u3-web"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bulk_push_async_does_one_grouped_token_lookup():
+    tokens = {
+        1: _platform_tokens(1, ["android", "web"]),
+        2: _platform_tokens(2, ["ios"]),
+    }
+    mgr = _GroupedLookupManager(tokens, _Notifications(opted_out={2}))
+
+    total = await mgr.send_bulk_push_async([1, 2, 1], "t", "b")
+
+    assert mgr.grouped_calls == [[1, 2]]
+    assert total == 2
+    assert sorted(mgr.sent) == [("android", "u1-android"), ("web", "u1-web")]
+
+
+def test_get_users_tokens_uses_one_grouped_sql_lookup_with_scoped_values():
+    from src.core.push.manager.tokens import TokenMixin
+
+    class GroupedDB:
+        def __init__(self):
+            self.queries = []
+
+        def fetch_all(self, sql, params=()):
+            self.queries.append((sql, params))
+            return [
+                {"user_id": 1, "token": "u1-a", "platform": "android"},
+                {"user_id": 2, "token": "u2-w", "platform": "web"},
+            ]
+
+        def execute(self, sql, params=()):
+            return None
+
+    class RealTokenManager(TokenMixin):
+        def __init__(self, db):
+            self._db = db
+
+    db = GroupedDB()
+    result = RealTokenManager(db).get_users_tokens([1, 2, 3, 2])
+
+    assert len(db.queries) == 1
+    assert "user_id IN (?,?,?)" in db.queries[0][0]
+    assert db.queries[0][1] == (1, 2, 3)
+    assert sorted(result) == [1, 2, 3]
+    assert [r["token"] for r in result[1]] == ["u1-a"]
+    assert [r["token"] for r in result[2]] == ["u2-w"]
+    assert result[3] == []

@@ -4,6 +4,7 @@ Presence handlers - Handle presence-related opcodes (presence_update, typing).
 
 from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
 from collections import OrderedDict
+import asyncio
 import threading
 import time
 
@@ -13,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from src.api.websocket.boundaries import parse_snowflake, validate_presence_payload
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode
+from src.core.events.recipient_cache import RecipientResolutionCache
 from src.core.presence.typing_audience import TypingAudienceCache
 
 if TYPE_CHECKING:
@@ -36,6 +38,28 @@ _typing_audience_cache = TypingAudienceCache(
 )
 
 
+# A DM conversation's participant list used to be reloaded (a SELECT * over
+# every msg_participants row plus full model hydration) on EVERY typing frame.
+# Like the server-channel audience above it is a per-conversation property, so
+# memoize the user-id projection for a short bounded window. The caller's id is
+# part of the key because ``get_participants`` is actor-gated: a user who is not
+# a participant must never inherit another caller's audience. The messaging
+# object itself is held in the key (not just id()) so its identity cannot be
+# recycled while the entry is warm. The two-way block filter still runs on
+# every read, so a warm list never widens visibility.
+_TYPING_DM_PARTICIPANTS_TTL_S = 1.0
+_MAX_TYPING_DM_PARTICIPANTS = 4096
+_typing_dm_participants_cache = RecipientResolutionCache(
+    max_entries=_MAX_TYPING_DM_PARTICIPANTS,
+    ttl_seconds=_TYPING_DM_PARTICIPANTS_TTL_S,
+)
+
+
+def clear_typing_dm_participant_cache() -> None:
+    """Drop memoized DM participant lists after an audience-changing write."""
+    _typing_dm_participants_cache.clear()
+
+
 def invalidate_typing_audience_cache(
     server_id: Optional[int] = None, channel_id: Optional[int] = None
 ) -> int:
@@ -46,6 +70,8 @@ def invalidate_typing_audience_cache(
     with no arguments clears the whole process-local cache. Returns the number
     of entries removed.
     """
+    # A membership / presence transition can change a DM participant set too.
+    _typing_dm_participants_cache.clear()
     return _typing_audience_cache.invalidate(server_id, channel_id)
 
 
@@ -138,6 +164,92 @@ _typing_username_cache = _TypingUsernameCache()
 def get_typing_username_cache_stats() -> Dict[str, int]:
     """Expose username-memo hit/miss counters for observability and tests."""
     return _typing_username_cache.stats()
+
+
+# A PRESENCE_UPDATE frame used to call ``presence.set_status`` unconditionally.
+# set_status rewrites the status/last_seen row, rehydrates the full presence row
+# (with its custom-status and activity joins) and refreshes the cache -- even
+# when a client merely re-asserts the status it already published (reconnect or
+# periodic sync). Collapse identical frames inside a short, bounded per-user
+# window. The memo is keyed by user id only (never a token/permission decision),
+# is LRU-bounded so a flood of user ids cannot grow it, and stores the persisted
+# status so any change forces the next frame through the real write path. It is
+# process-local, like the heartbeat/typing coalescers: a cross-worker status
+# change is observable on the next write or after this brief window.
+_PRESENCE_STATUS_TTL_S = 1.0
+_MAX_PRESENCE_STATUS_ENTRIES = 4096
+
+
+class _PresenceStatusMemo:
+    """Bounded, short-window memo of the last status persisted for a user."""
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_PRESENCE_STATUS_ENTRIES,
+        ttl_seconds: float = _PRESENCE_STATUS_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # user_id -> (monotonic time of the persisted write, status string)
+        self._entries: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def matches(self, user_id: int, status: str) -> bool:
+        """True when ``user_id`` already persisted ``status`` in this window."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(uid)
+            if entry is not None:
+                if (now - entry[0]) >= self._ttl:
+                    del self._entries[uid]
+                elif entry[1] == str(status):
+                    self._hits += 1
+                    self._entries.move_to_end(uid)
+                    return True
+            self._misses += 1
+            return False
+
+    def put(self, user_id: int, status: str) -> None:
+        """Record a completed status write for ``user_id``."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            self._entries[uid] = (now, str(status))
+            self._entries.move_to_end(uid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
 
 
 def _exclude_blocked_recipients(actor_id: int, recipients: List[int]) -> List[int]:
@@ -285,14 +397,27 @@ def _get_channel_recipients(
     if not user_ids:
         messaging = api.get_messaging()
         if messaging:
-            try:
-                participants = messaging.get_participants(user_id, channel_id)
-                if participants:
-                    user_ids = [p.user_id for p in participants if p.user_id != user_id]
-            except Exception as participant_error:
-                logger.debug(
-                    f"typing conversation participants failed: {participant_error}"
+            # DM participants are a per-conversation property. The old path
+            # reloaded every participant row -- and rehydrated a Participant
+            # model for each -- on every TYPING_START / TYPING_STOP frame.
+            # Memoize the id projection across a keystroke burst; the actor is
+            # in the key so this stays actor-gated, and the block filter below
+            # is still applied at read time.
+            audience_key = (int(user_id), int(channel_id), messaging)
+            participant_ids = _typing_dm_participants_cache.get(audience_key)
+            if participant_ids is None:
+                try:
+                    participants = messaging.get_participants(user_id, channel_id)
+                except Exception as participant_error:
+                    logger.debug(
+                        f"typing conversation participants failed: {participant_error}"
+                    )
+                    participants = None
+                participant_ids = (
+                    [p.user_id for p in participants] if participants else []
                 )
+                _typing_dm_participants_cache.put(audience_key, participant_ids)
+            user_ids = [p for p in participant_ids if p != user_id]
 
     return _exclude_blocked_recipients(user_id, user_ids), server_id
 
@@ -308,6 +433,7 @@ class PresenceHandler:
             presence_module: Presence module for status updates
         """
         self._presence: Optional["PresenceManager"] = presence_module
+        self._status_memo = _PresenceStatusMemo()
 
     async def handle_presence_update(
         self,
@@ -364,7 +490,17 @@ class PresenceHandler:
         try:
             assert connection.user_id is not None
             uid = connection.user_id
-            await run_in_threadpool(self._presence.set_status, uid, status_enum)
+            # A reconnect/periodic re-assert repeats the same status. Skip the
+            # unconditional row rewrite + full presence rehydration for frames
+            # inside the memo window; the event below still goes out on every
+            # frame, and a changed status always takes the real write path.
+            if self._status_memo.matches(uid, status_enum.value):
+                status_presence = None
+            else:
+                status_presence = await run_in_threadpool(
+                    self._presence.set_status, uid, status_enum
+                )
+                self._status_memo.put(uid, status_enum.value)
 
             if activity:
                 activity_name = activity.get("name", "").strip()
@@ -408,7 +544,15 @@ class PresenceHandler:
                     await run_in_threadpool(self._presence.clear_custom_status, uid)
             else:
                 try:
-                    pres = await run_in_threadpool(self._presence.get_presence, uid)
+                    # set_status returned a freshly rehydrated presence; reuse
+                    # it so a presence-update frame does not reload the full
+                    # row twice. Coalesced frames have no fresh object, so they
+                    # fall back to the cached lookup for the broadcast fields.
+                    pres = status_presence
+                    if pres is None:
+                        pres = await run_in_threadpool(
+                            self._presence.get_presence, uid
+                        )
                     if pres and pres.custom_status:
                         cs_text = pres.custom_status.text
                         cs_emoji = pres.custom_status.emoji
@@ -458,14 +602,19 @@ class PresenceHandler:
 
         assert connection.user_id is not None
 
-        # Resolve the channel and its viewers first. This doubles as channel
-        # validation: typing must never be recorded for a channel the user
-        # cannot access (CORRECTNESS FIX).
-        recipients, server_id = await run_in_threadpool(
+        # The channel-audience read and (on a cold username cache) the
+        # sender's user read are independent: both are keyed only by ids
+        # already authorized at the gateway boundary -- the authenticated
+        # connection's user id and the parsed channel id -- they fill disjoint
+        # fields (viewer list/server scope vs display name), and neither
+        # consults the other's result. Resolve them together so a cold-cache
+        # typing frame does not pay two serialized threadpool hops. Each keeps
+        # its own fallback: an empty audience still suppresses the event (the
+        # channel view gate), and a failed user lookup still falls back to the
+        # anonymous "Someone" below.
+        audience_task = run_in_threadpool(
             _get_channel_recipients, connection.user_id, channel_id
         )
-        if not recipients:
-            return None, None, None
 
         # Resolve the sender's username for the typing event. A burst emits one
         # frame per keystroke pause; resolving the name on every frame paid a
@@ -473,19 +622,38 @@ class PresenceHandler:
         # Memoize per user for a short bounded window (see
         # ``_typing_username_cache``) so the burst resolves it once.
         username = _typing_username_cache.get(connection.user_id)
+        username_task = None
         if username is _USERNAME_MISSING:
             username = None
             import src.api as api
 
             auth = api.get_auth()
             if auth:
-                try:
-                    user = await run_in_threadpool(auth.get_user, connection.user_id)
-                    if user and user.username:
-                        username = user.username
-                        _typing_username_cache.put(connection.user_id, username)
-                except Exception as user_error:
-                    logger.debug(f"typing user lookup failed: {user_error}")
+
+                async def _resolve_username() -> Optional[str]:
+                    try:
+                        user = await run_in_threadpool(
+                            auth.get_user, connection.user_id
+                        )
+                        if user and user.username:
+                            name = user.username
+                            _typing_username_cache.put(connection.user_id, name)
+                            return name
+                    except Exception as user_error:
+                        logger.debug(f"typing user lookup failed: {user_error}")
+                    return None
+
+                username_task = _resolve_username()
+
+        if username_task is None:
+            recipients, server_id = await audience_task
+        else:
+            (recipients, server_id), username = await asyncio.gather(
+                audience_task, username_task
+            )
+
+        if not recipients:
+            return None, None, None
 
         # Record typing in presence module
         if self._presence:
@@ -596,7 +764,21 @@ class PresenceHandler:
                         user_id, status, custom_status, custom_emoji
                     ),
                 )
-                await dispatcher.dispatch_event(event, list(target_user_ids))
+                # Cross-node fan-out: EventManager.dispatch() is the ONLY path
+                # that publishes to the cross-worker Valkey channel. The old
+                # direct dispatcher.dispatch_event() call reached just this
+                # process's sockets, so a friend connected to a sibling node
+                # never saw the presence transition. The gateway dispatcher is
+                # registered as a critical subscriber, so routing via the
+                # manager still delivers locally exactly once (no duplicate).
+                from src.core import events as events_module
+
+                if events_module.is_setup():
+                    events_module.dispatch(event, user_ids=list(target_user_ids))
+                else:
+                    # Standalone/test scaffolding without the events manager
+                    # keeps the historical local-only behaviour.
+                    await dispatcher.dispatch_event(event, list(target_user_ids))
                 logger.debug(
                     f"Dispatched presence update for user {user_id} to {len(target_user_ids)} users"
                 )

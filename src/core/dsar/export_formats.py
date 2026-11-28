@@ -145,8 +145,6 @@ class ExportFormatGenerator:
         return returned_path, size
 
     def _checksum(self, data: bytes) -> str:
-        import hashlib
-
         return hashlib.sha256(data).hexdigest()
 
     def generate_json(

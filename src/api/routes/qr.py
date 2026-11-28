@@ -149,7 +149,7 @@ async def generate_qr(
                 # rendered image and serve it to a different user of that
                 # cache, and leaves the secret at rest in cache storage. Fail
                 # closed: never let this response be stored by a shared cache.
-                "Cache-Control": "no-store",
+                "Cache-Control": "no-store",  # caller data may carry TOTP secrets / login links
                 # No hardcoded CORS grant: a QR can encode TOTP secrets,
                 # one-time links or invite codes, so any origin must not be
                 # able to read it. The response-policy middleware applies the

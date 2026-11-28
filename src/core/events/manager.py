@@ -17,8 +17,8 @@ from typing import Any, Optional, List, Callable, Dict, Tuple
 import utils.logger as logger
 from src.core.base import SnowflakeID
 
-from .dedupe import cross_worker_dedupe
-from .models import Event
+from .dedupe import MAX_ORDER_VALUE, CrossWorkerDedupe, cross_worker_dedupe
+from .models import Event, _event_timestamp
 from .router import EventRouter
 
 # Valkey pub/sub channel used to forward events to sibling workers.
@@ -33,7 +33,42 @@ _CROSS_WORKER_CHANNEL = "events:cross_worker"
 # payload happens to contain the same bytes.
 _ENVELOPE_ID_MARKER = "__plexichat_envelope_id_9c2f41ab__"
 _ENVELOPE_ID_JSON = json.dumps(_ENVELOPE_ID_MARKER)
+# Monotonic order stamp. Like the id it is stamped on every publication rather
+# than being part of the template identity, so template reuse can never pin an
+# old timestamp onto a fresh event (or vice versa).
+_ORDER_MARKER = "__plexichat_envelope_order_2f7d19c3__"
+_ORDER_JSON = json.dumps(_ORDER_MARKER)
 _MAX_ENVELOPE_TEMPLATES = 64
+
+# The cross-worker channel is shared: every worker decodes every message, so a
+# single full message/artifact object can saturate it for the whole cluster.
+# Serialized event data above this ceiling is replaced on the wire by a bounded
+# id/summary. Local fan-out happens before publication and is never mutated.
+_CROSS_WORKER_DATA_BYTE_CEILING = 64 * 1024
+
+# Id-shaped keys retained in that summary. They are enough for a sibling worker
+# to route/authorize the event and for a client to identify the object to
+# refresh, without shipping the whole body. Values are hard-truncated too.
+_CROSS_WORKER_SUMMARY_KEYS = (
+    "id",
+    "message_id",
+    "artifact_id",
+    "workbook_id",
+    "channel_id",
+    "server_id",
+    "guild_id",
+    "conversation_id",
+    "call_id",
+    "user_id",
+    "author_id",
+    "action",
+    "type",
+    "status",
+    "artifact_type",
+    "message_type",
+)
+_CROSS_WORKER_SUMMARY_VALUE_CHARS = 128
+_CROSS_WORKER_SUMMARY_SESSION_CAP = 8
 
 
 def _freeze_envelope_value(value: Any) -> Any:
@@ -117,6 +152,80 @@ def clear_envelope_template_cache() -> None:
     _envelope_templates.clear()
 
 
+def _bounded_id_list(values: Any) -> List[str]:
+    """First few scalar ids of a list, truncated to bounded strings."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [
+        str(value)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
+        for value in values[:_CROSS_WORKER_SUMMARY_SESSION_CAP]
+        if isinstance(value, (str, int)) and not isinstance(value, bool)
+    ]
+
+
+def _bounded_cross_worker_data(data: Any) -> Any:
+    """Return the payload that is safe to publish on the shared event bus.
+
+    Called from :meth:`EventManager._publish_cross_worker` AFTER local
+    fan-out, so the only consumer of the returned value is a sibling worker.
+    A full message/artifact object above ``_CROSS_WORKER_DATA_BYTE_CEILING`` is
+    replaced by a bounded id/summary: enough for the receiver to route,
+    authorize and refresh the object without shipping the whole body over a
+    channel every worker must decode. The caller's ``data`` is never mutated.
+    Revocation-critical fields are preserved so truncation cannot weaken a
+    sibling worker's session closure.
+
+    Cheap ``str()`` measurement keeps the common small-payload path free of an
+    extra ``json.dumps`` (the envelope template cache serializes it once).
+    """
+    try:
+        cheap_size = len(str(data).encode("utf-8", "ignore"))
+    except Exception:
+        cheap_size = _CROSS_WORKER_DATA_BYTE_CEILING + 1
+    if cheap_size <= _CROSS_WORKER_DATA_BYTE_CEILING // 2:
+        return data
+    try:
+        encoded = json.dumps(data)
+    except (TypeError, ValueError):
+        # Keep the caller's existing "not serializable" warning path.
+        return data
+    if len(encoded.encode("utf-8", "ignore")) <= _CROSS_WORKER_DATA_BYTE_CEILING:
+        return data
+
+    summary: Dict[str, Any] = {}
+    if isinstance(data, dict):
+        for key in _CROSS_WORKER_SUMMARY_KEYS:
+            value = data.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                summary[key] = str(value)[:_CROSS_WORKER_SUMMARY_VALUE_CHARS]
+        # A cross-worker revocation reads its target (and optional session
+        # bound) out of ``d``; keep those fields authoritative under truncation.
+        sessions = _bounded_id_list(data.get("session_ids"))
+        detail = data.get("detail")
+        if isinstance(detail, dict):
+            kept: Dict[str, Any] = {}
+            for key in ("revoke", "action", "user_id"):
+                value = detail.get(key)
+                if isinstance(value, (str, int, bool)):
+                    kept[key] = value
+            detail_sessions = _bounded_id_list(detail.get("session_ids"))
+            if detail_sessions:
+                kept["session_ids"] = detail_sessions
+            if kept:
+                summary["detail"] = kept
+        if sessions:
+            summary["session_ids"] = sessions
+    summary["_truncated"] = True
+    # Final guarantee: even pathological keys/ids cannot breach the ceiling.
+    while (
+        len(json.dumps(summary).encode("utf-8", "ignore"))
+        > _CROSS_WORKER_DATA_BYTE_CEILING
+        and summary
+    ):
+        summary.popitem()
+    return summary
+
+
 def _envelope_scope_id(value) -> Optional[int]:
     """Normalize an ``Event`` scope id for the cross-worker envelope.
 
@@ -193,6 +302,15 @@ class EventManager:
         # each published event so sibling workers can ignore their
         # own messages (avoids infinite echo loop).
         self._worker_id: str = "unknown"
+        # Dedupe state belongs to this service instance, not to the
+        # process at large.  The publish path records each emitted id
+        # here so THIS worker can recognise its own echo; a sibling
+        # worker must keep a different registry, otherwise the
+        # publisher's echo record would suppress the very same event
+        # in a peer that shares the process.  Default to the process
+        # singleton for the one-worker-per-process production layout
+        # and for backwards compatibility.
+        self._cross_worker_dedupe: CrossWorkerDedupe = cross_worker_dedupe
         # Lazy-loaded Valkey client reference for cross-worker pub/sub.
         # Set via ``set_worker_id`` when the worker identity is known.
         self._cross_worker_drops: int = 0
@@ -216,7 +334,23 @@ class EventManager:
         will still be received by sibling workers (including this
         one — harmless re-delivery, but wasteful).
         """
+        # Rebinding the identity is a restart boundary for dedupe: ids
+        # seen under the previous incarnation must not suppress a new
+        # incarnation's legitimate re-delivery of the same type/id.
+        if worker_id != self._worker_id:
+            self._cross_worker_dedupe.bump_epoch()
         self._worker_id = worker_id
+
+    def set_cross_worker_dedupe(self, dedupe: CrossWorkerDedupe) -> None:
+        """Bind this service instance's cross-worker dedupe registry.
+
+        Publish-time ``remember`` and receive-time ``is_duplicate``
+        must consult the SAME registry for one worker (so its echo is
+        collapsed) and DIFFERENT registries for different workers (so a
+        publisher's record never suppresses a peer delivery).  Call
+        with a fresh registry per in-process worker instance.
+        """
+        self._cross_worker_dedupe = dedupe
 
     # ------------------------------------------------------------------
     # Cross-worker publish helper
@@ -238,6 +372,11 @@ class EventManager:
         :meth:`get_loss_metrics`). A serialization failure is neither —
         it is a deterministic caller bug, so it warns loudly instead of
         blaming the backend.
+
+        Wire data is capped: above ``_CROSS_WORKER_DATA_BYTE_CEILING`` a
+        full message/artifact object is replaced by a bounded id/summary.
+        Local subscribers keep the original event; publication never
+        mutates ``event.data``.
         """
         try:
             from src.core.database import get_valkey_client, valkey_available
@@ -283,12 +422,15 @@ class EventManager:
             # the envelope *except* the unique publication id. Two events that
             # differ in any of these get different templates, so a cached
             # envelope can never be stamped with the wrong audience or scope.
+            # Bound the wire payload before it reaches the shared bus or the
+            # template cache; the full body stays with local subscribers.
+            wire_data = _bounded_cross_worker_data(event.data)
             cache_key = (
                 event.event_type.value,
                 self._worker_id,
                 scope_server,
                 scope_channel,
-                _freeze_envelope_value(event.data),
+                _freeze_envelope_value(wire_data),
                 _freeze_envelope_value(recipients),
             )
             template = _envelope_templates.get(cache_key)
@@ -296,8 +438,9 @@ class EventManager:
                 template = json.dumps(
                     {
                         "id": _ENVELOPE_ID_MARKER,
+                        "ts": _ORDER_MARKER,
                         "t": event.event_type.value,
-                        "d": event.data,
+                        "d": wire_data,
                         # SECURITY: recipients reach here via the router,
                         # which dedupes/caps but does not type-check; callers of
                         # events.dispatch(user_ids=...) may hand raw DB ids.
@@ -314,6 +457,20 @@ class EventManager:
             # in the template; replacing one occurrence swaps only this
             # publication's id and leaves the wire shape byte-identical.
             payload = template.replace(_ENVELOPE_ID_JSON, json.dumps(event_id), 1)
+            # Carry the event's own creation time so a receiving worker can
+            # reject a delayed peer delivery that predates the newest state it
+            # already applied for the same resource. Clamp hostile/faulty
+            # timestamps to the same bound the receiver accepts; a missing or
+            # invalid value falls back to the publish clock.
+            order = getattr(event, "timestamp", None)
+            if (
+                isinstance(order, bool)
+                or not isinstance(order, int)
+                or order < 0
+                or order > MAX_ORDER_VALUE
+            ):
+                order = _event_timestamp()
+            payload = payload.replace(_ORDER_JSON, json.dumps(order), 1)
         except (TypeError, ValueError) as e:
             logger.warning(
                 "Cross-worker publish skipped for %s: payload not serializable (%s)",
@@ -323,7 +480,7 @@ class EventManager:
             return
         # Remember before publishing so a fast local echo cannot race ahead
         # of the record and be mistaken for a fresh remote event.
-        cross_worker_dedupe.remember(event_id)
+        self._cross_worker_dedupe.remember(event_id)
         try:
             client.publish(_CROSS_WORKER_CHANNEL, payload)
         except Exception as e:

@@ -210,6 +210,23 @@ def clear_twofa_attempts() -> None:
         _TWOFA_ATTEMPTS_BYTES = 0
 
 
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot determine the
+    affected-row count. Neither means "the row was updated", so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale 2FA challenge or
+    backup code be replayed. ``bool`` is excluded explicitly because it is an
+    ``int`` subclass but is never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
+
 class TwoFactorMixin(AuthManagerProtocol):
     # Backwards-compatible alias: the process-wide store is the module-level
     # bounded LRU above. ``.clear()`` (used by the test suite) still works.
@@ -266,7 +283,10 @@ class TwoFactorMixin(AuthManagerProtocol):
 
         client = get_client()
         if client and is_available():
-            full_key = f"ratelimit:auth_2fa_attempts:{user_id}"
+            # Distinct counter namespace: the token-bucket store prunes
+            # ``ratelimit:*`` in bulk; a 2FA budget under that glob would
+            # be evicted by unrelated bucket traffic on another node.
+            full_key = f"counter:auth_2fa_attempts:{user_id}"
             try:
                 # Atomic INCR + first-hit EXPIRE: the TTL is installed by the
                 # server in the same operation that creates the counter, so
@@ -370,6 +390,32 @@ class TwoFactorMixin(AuthManagerProtocol):
             token=token,
         )
 
+    def _revoke_sessions_on_challenge_replay(self, user_id: int) -> None:
+        """Revoke the derived session family after an authenticated replay.
+
+        A 2FA challenge redeems into a fresh session. Presenting the same
+        challenge secret again after it was consumed means the credential has
+        leaked, so every live session for the account dies with it. This is
+        only called after the challenge secret has been verified in constant
+        time; a wrong secret is rejected before reaching here and therefore
+        cannot be used as a user-wide logout primitive.
+        """
+        try:
+            self._db.execute(
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+                (user_id,),
+            )
+            invalidate_pattern("token_verify:*")
+            close_user_gateway_connections(user_id, "2FA challenge replay")
+            self._log_audit(AuditEventType.SESSION_REVOKED, user_id, True)
+        except Exception as e:
+            # Fail closed and loud: a revocation failure must not silently
+            # leave the replay-derived session family live.
+            logger.warning(
+                f"Failed to revoke sessions on 2FA challenge replay for user {user_id}: {e}",
+                exc_info=True,
+            )
+
     def complete_2fa(
         self,
         challenge_token: str,
@@ -385,10 +431,19 @@ class TwoFactorMixin(AuthManagerProtocol):
         )
         if not row:
             raise TokenInvalidError("Expired/Used")
-        if row["used"]:
-            raise TokenInvalidError("Expired/Used")
         stored_hash = row.get("challenge_hash") or row.get("token_hash")
+        # SECURITY: verify the challenge secret in constant time BEFORE any
+        # replay/state disclosure. Testing ``used`` first turned a consumed
+        # challenge id into an existence oracle and let a non-holder trigger
+        # the family-wide revocation below with a guessed secret (a DoS).
         if not stored_hash or not verify_token_hash(parsed["secret"], stored_hash):
+            raise TokenInvalidError("Expired/Used")
+        if row["used"]:
+            # Authenticated replay: the secret is correct but the challenge
+            # was already consumed. Treat that as compromise and revoke every
+            # session the first redemption (and any earlier login) derived
+            # for this account before reporting the replay.
+            self._revoke_sessions_on_challenge_replay(int(row["user_id"]))
             raise TokenInvalidError("Expired/Used")
         if is_expired(row["expires_at"], self._get_timestamp()):
             raise TokenExpiredError("Expired")
@@ -527,8 +582,9 @@ class TwoFactorMixin(AuthManagerProtocol):
                     user_row["backup_codes_hash"],
                 ),
             )
-            if getattr(cursor, "rowcount", 0) == 0:
-                # The same code was consumed concurrently; treat as a failure.
+            if not _conditional_update_consumed(cursor):
+                # The same code was consumed concurrently, or the driver could
+                # not report an affected-row count; treat as a failure.
                 self._db.execute(
                     "UPDATE auth_2fa_challenges SET attempts = attempts + 1 WHERE id = ?",
                     (row["id"],),
@@ -541,7 +597,11 @@ class TwoFactorMixin(AuthManagerProtocol):
             "UPDATE auth_2fa_challenges SET used = 1, attempts = 0 WHERE id = ? AND used = 0",
             (row["id"],),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        if not _conditional_update_consumed(cursor):
+            # Another request won the single-use claim with the same verified
+            # challenge secret: an authenticated replay. Revoke the derived
+            # session family just as the explicit ``used`` replay does.
+            self._revoke_sessions_on_challenge_replay(int(row["user_id"]))
             raise TokenInvalidError("Expired/Used")
 
         ip_address = None
@@ -720,9 +780,21 @@ class TwoFactorMixin(AuthManagerProtocol):
             # remembered device. Retire trusted devices as part of the same
             # credential transition (password change/reset already do this).
             self._invalidate_trusted_devices(user_id)
-            self._db.execute(
-                "UPDATE auth_users SET totp_enabled = 1 WHERE id = ?", (user_id,)
+            # SECURITY: CAS the enable against the exact TOTP secret snapshot
+            # read and verified above. Both setup_2fa (re-enrolment) and
+            # disable_2fa rewrite totp_secret_encrypted between that read and
+            # this write; without re-asserting it, a code for the OLD secret
+            # could flip totp_enabled on the account's CURRENT secret (or on
+            # a NULL secret left by a concurrent disable), so the decision
+            # would rest on a stale snapshot. Zero matched rows, an unknown
+            # rowcount, or a boolean rowcount all deny rather than succeed.
+            cursor = self._db.execute(
+                "UPDATE auth_users SET totp_enabled = 1 "
+                "WHERE id = ? AND totp_secret_encrypted = ?",
+                (user_id, user["totp_secret_encrypted"]),
             )
+            if not _conditional_update_consumed(cursor):
+                raise AuthError("2FA secret changed concurrently; retry")
             if supports_txn:
                 self._db.commit()
         except Exception:
@@ -832,10 +904,27 @@ class TwoFactorMixin(AuthManagerProtocol):
             self._revoke_oauth_codes(user_id)
             self._revoke_oauth_tokens(user_id)
             self._invalidate_trusted_devices(user_id)
-            self._db.execute(
-                "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
-                (user_id,),
+            # SECURITY: CAS the disable against the exact credentials that were
+            # verified above. The SELECT and the code check operate on a snapshot
+            # of ``password_hash`` and ``totp_secret_encrypted``; a concurrent
+            # password change or 2FA re-enrolment between that read and this write
+            # would otherwise let a code for the OLD secret (or the OLD password)
+            # disable 2FA on the account's CURRENT credentials. Re-stating both
+            # values in the WHERE makes the authorization decision atomic with the
+            # write: zero matched rows means the snapshot went stale, so deny.
+            cursor = self._db.execute(
+                "UPDATE auth_users "
+                "SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL "
+                "WHERE id = ? AND totp_enabled = 1 "
+                "AND totp_secret_encrypted = ? AND password_hash = ?",
+                (
+                    user_id,
+                    user["totp_secret_encrypted"],
+                    user["password_hash"],
+                ),
             )
+            if not _conditional_update_consumed(cursor):
+                raise AuthError("2FA credentials changed concurrently; retry")
             if supports_txn:
                 self._db.commit()
         except Exception:
@@ -938,10 +1027,26 @@ class TwoFactorMixin(AuthManagerProtocol):
         if not self.crypto.verify_password(password, user["password_hash"]):
             raise InvalidCredentialsError("Invalid password")
         codes = totp_module.generate_backup_codes()
-        self._db.execute(
-            "UPDATE auth_users SET backup_codes_hash = ? WHERE id = ?",
-            (json.dumps(totp_module.hash_backup_codes(codes)), user_id),
+        # SECURITY: CAS the regeneration against the exact credential snapshot
+        # verified above. The SELECT and the password check operate on a
+        # snapshot of ``password_hash`` and ``totp_enabled``; a sibling worker
+        # that rotates the password (or disables 2FA) between that read and this
+        # write would otherwise let a caller holding the OLD password mint a
+        # fresh set of backup codes on the account's CURRENT credentials.
+        # Re-stating both verified values in the WHERE makes the authorization
+        # atomic with the write: zero matched rows (or a driver that cannot
+        # report a row count) means the snapshot went stale, so deny.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET backup_codes_hash = ? "
+            "WHERE id = ? AND totp_enabled = 1 AND password_hash = ?",
+            (
+                json.dumps(totp_module.hash_backup_codes(codes)),
+                user_id,
+                user["password_hash"],
+            ),
         )
+        if not _conditional_update_consumed(cursor):
+            raise AuthError("Credentials changed concurrently; retry")
         return codes
 
     def get_2fa_status(self, user_id: int) -> TwoFactorStatus:

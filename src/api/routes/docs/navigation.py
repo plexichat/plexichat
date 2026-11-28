@@ -10,89 +10,138 @@ from .config import DocsConfig, NavItem
 from .dynamic import get_app_config
 
 
+# Static documentation navigation data. Neither table depends on the
+# request, the DocsConfig, or any runtime state: rebuilding a few dozen
+# identical NavItem objects and link tuples on every docs request was
+# pure overhead. Hoist them to import time; the emitted HTML is unchanged.
+_SIDEBAR_CATEGORIES: dict[str, list[NavItem]] = {
+    "Guide": [
+        NavItem("Home", "/"),
+        NavItem("Getting Started", "/getting-started"),
+        NavItem("Deployment", "/deployment"),
+        NavItem("Security", "/security"),
+        NavItem("Keyrings & KEKs", "/keyrings"),
+        NavItem("Performance", "/performance"),
+        # Configuration is its own section below; listing it here too put
+        # two identical links to the same page in the sidebar.
+    ],
+    "Reference": [
+        NavItem("WebSocket Gateway", "/websocket"),
+        NavItem("CLI Reference", "/cli/overview"),
+        NavItem("Rate Limits", "/rate-limits"),
+        NavItem("Error Codes", "/errors"),
+        NavItem("Data Types", "/data-types"),
+        NavItem("Permissions", "/permissions"),
+    ],
+    # Every ``docs/api/*.md`` page is served at ``/reference/<name>``, but
+    # the sidebar only linked the overview: the per-endpoint reference
+    # existed and no page linked to it, so it was reachable only by
+    # guessing the URL. One entry per page, in the order the API is used.
+    "API Reference": [
+        NavItem("Overview", "/reference"),
+        NavItem("Authentication", "/reference/authentication"),
+        NavItem("Users", "/reference/users"),
+        NavItem("Relationships", "/reference/relationships"),
+        NavItem("Channels", "/reference/channels"),
+        NavItem("Messages", "/reference/messages"),
+        NavItem("Reactions", "/reference/reactions"),
+        NavItem("Polls", "/reference/polls"),
+        NavItem("Servers", "/reference/servers"),
+        NavItem("Settings", "/reference/settings"),
+        NavItem("Presence", "/reference/presence"),
+        NavItem("Notifications", "/reference/notifications"),
+        NavItem("Search", "/reference/search"),
+        NavItem("Media", "/reference/media"),
+        NavItem("Avatars", "/reference/avatars"),
+        NavItem("Emojis", "/reference/emojis"),
+        NavItem("Soundboard", "/reference/soundboard"),
+        NavItem("Webhooks", "/reference/webhooks"),
+        NavItem("Voice", "/reference/voice"),
+        NavItem("Reports", "/reference/reports"),
+        NavItem("Feedback", "/reference/feedback"),
+        NavItem("Telemetry", "/reference/telemetry"),
+        NavItem("System", "/reference/system"),
+        NavItem("Admin", "/reference/admin"),
+    ],
+    "Configuration": [
+        NavItem("Overview", "/configuration"),
+        NavItem("Default Reference", "/default-config"),
+    ],
+    "Admin": [
+        NavItem("Admin Overview", "/admin"),
+        NavItem("Admin Hardening", "/admin-hardening"),
+        NavItem("Getting Started", "/admin/getting-started"),
+        NavItem("RBAC System", "/admin/rbac"),
+        NavItem("Approval Workflows", "/admin/approval-workflows"),
+        NavItem("Audit Logging", "/admin/audit-logging"),
+        NavItem("User Management", "/admin/user-management"),
+        NavItem("Server Management", "/admin/server-management"),
+        NavItem("Operations", "/admin/operations"),
+        NavItem("Security", "/admin/security"),
+        NavItem("Data Export (DSAR)", "/admin/data-export"),
+        NavItem("Purge Residue Check", "/admin/purge-residue-check"),
+        NavItem("Troubleshooting", "/admin/troubleshooting"),
+    ],
+    "Database": [
+        NavItem("Migrations Guide", "/migrations"),
+        NavItem("Migration Reference", "/migration-reference"),
+        NavItem("PostgreSQL Migration", "/deployment/postgres-migration"),
+    ],
+    "Operations": [
+        NavItem("Versioning and Updates", "/deployment/versioning"),
+        NavItem("Hardened Deployment", "/deployment/hardened"),
+        NavItem("Load Testing & Capacity", "/deployment/load-testing"),
+        NavItem("Env Generator", "/deployment/env-generator"),
+    ],
+}
+
+
+_RELATED_LINKS: dict[str, list[tuple[str, str]]] = {
+    "/": [
+        ("Getting Started", "/getting-started"),
+        ("Deployment", "/deployment"),
+        ("API Reference", "/reference"),
+    ],
+    "/getting-started": [
+        ("Home", "/"),
+        ("Deployment", "/deployment"),
+        ("Configuration", "/configuration"),
+        ("API Reference", "/reference"),
+    ],
+    "/deployment": [
+        ("Home", "/"),
+        ("Getting Started", "/getting-started"),
+        ("Configuration", "/configuration"),
+        ("Docker Deployment", "/deployment/docker"),
+        ("Security", "/security"),
+    ],
+    "/configuration": [
+        ("Home", "/"),
+        ("Getting Started", "/getting-started"),
+        ("Deployment", "/deployment"),
+        ("Default Config", "/default-config"),
+    ],
+    "/reference": [
+        ("Home", "/"),
+        ("WebSocket", "/websocket"),
+        ("Getting Started", "/getting-started"),
+    ],
+    "/websocket": [
+        ("Home", "/"),
+        ("API Reference", "/reference"),
+        ("Getting Started", "/getting-started"),
+    ],
+    "/admin": [
+        ("Home", "/"),
+        ("Getting Started", "/getting-started"),
+        ("Deployment", "/deployment"),
+        ("Security", "/security"),
+    ],
+}
+
+
 def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
     """Build multi-category sidebar HTML with collapsible sections."""
-    # Expanded navigation structure with admin section
-    categories = {
-        "Guide": [
-            NavItem("Home", "/"),
-            NavItem("Getting Started", "/getting-started"),
-            NavItem("Deployment", "/deployment"),
-            NavItem("Security", "/security"),
-            NavItem("Keyrings & KEKs", "/keyrings"),
-            NavItem("Performance", "/performance"),
-            # Configuration is its own section below; listing it here too put
-            # two identical links to the same page in the sidebar.
-        ],
-        "Reference": [
-            NavItem("WebSocket Gateway", "/websocket"),
-            NavItem("CLI Reference", "/cli/overview"),
-            NavItem("Rate Limits", "/rate-limits"),
-            NavItem("Error Codes", "/errors"),
-            NavItem("Data Types", "/data-types"),
-            NavItem("Permissions", "/permissions"),
-        ],
-        # Every ``docs/api/*.md`` page is served at ``/reference/<name>``, but
-        # the sidebar only linked the overview: the per-endpoint reference
-        # existed and no page linked to it, so it was reachable only by
-        # guessing the URL. One entry per page, in the order the API is used.
-        "API Reference": [
-            NavItem("Overview", "/reference"),
-            NavItem("Authentication", "/reference/authentication"),
-            NavItem("Users", "/reference/users"),
-            NavItem("Relationships", "/reference/relationships"),
-            NavItem("Channels", "/reference/channels"),
-            NavItem("Messages", "/reference/messages"),
-            NavItem("Reactions", "/reference/reactions"),
-            NavItem("Polls", "/reference/polls"),
-            NavItem("Servers", "/reference/servers"),
-            NavItem("Settings", "/reference/settings"),
-            NavItem("Presence", "/reference/presence"),
-            NavItem("Notifications", "/reference/notifications"),
-            NavItem("Search", "/reference/search"),
-            NavItem("Media", "/reference/media"),
-            NavItem("Avatars", "/reference/avatars"),
-            NavItem("Emojis", "/reference/emojis"),
-            NavItem("Soundboard", "/reference/soundboard"),
-            NavItem("Webhooks", "/reference/webhooks"),
-            NavItem("Voice", "/reference/voice"),
-            NavItem("Reports", "/reference/reports"),
-            NavItem("Feedback", "/reference/feedback"),
-            NavItem("Telemetry", "/reference/telemetry"),
-            NavItem("System", "/reference/system"),
-            NavItem("Admin", "/reference/admin"),
-        ],
-        "Configuration": [
-            NavItem("Overview", "/configuration"),
-            NavItem("Default Reference", "/default-config"),
-        ],
-        "Admin": [
-            NavItem("Admin Overview", "/admin"),
-            NavItem("Admin Hardening", "/admin-hardening"),
-            NavItem("Getting Started", "/admin/getting-started"),
-            NavItem("RBAC System", "/admin/rbac"),
-            NavItem("Approval Workflows", "/admin/approval-workflows"),
-            NavItem("Audit Logging", "/admin/audit-logging"),
-            NavItem("User Management", "/admin/user-management"),
-            NavItem("Server Management", "/admin/server-management"),
-            NavItem("Operations", "/admin/operations"),
-            NavItem("Security", "/admin/security"),
-            NavItem("Data Export (DSAR)", "/admin/data-export"),
-            NavItem("Purge Residue Check", "/admin/purge-residue-check"),
-            NavItem("Troubleshooting", "/admin/troubleshooting"),
-        ],
-        "Database": [
-            NavItem("Migrations Guide", "/migrations"),
-            NavItem("Migration Reference", "/migration-reference"),
-            NavItem("PostgreSQL Migration", "/deployment/postgres-migration"),
-        ],
-        "Operations": [
-            NavItem("Versioning and Updates", "/deployment/versioning"),
-            NavItem("Hardened Deployment", "/deployment/hardened"),
-            NavItem("Load Testing & Capacity", "/deployment/load-testing"),
-            NavItem("Env Generator", "/deployment/env-generator"),
-        ],
-    }
 
     # A labeled <nav> landmark lets assistive tech find the docs navigation;
     # the surface nav below already uses this pattern.
@@ -115,7 +164,7 @@ def build_sidebar_html(conf: DocsConfig, current_path: str = "") -> str:
     html.append(f'<p class="sidebar-description">{conf.description}</p>')
     html.append("</div>")
 
-    for category, items in categories.items():
+    for category, items in _SIDEBAR_CATEGORIES.items():
         html.append(
             f'<div class="nav-category" onclick="toggleNavCategory(this)">{category}</div>'
         )
@@ -268,50 +317,8 @@ def build_footer_html(conf: DocsConfig) -> str:
 
 def build_related_links_html(current_path: str) -> str:
     """Build related links section for better navigation between docs."""
-    related_links = {
-        "/": [
-            ("Getting Started", "/getting-started"),
-            ("Deployment", "/deployment"),
-            ("API Reference", "/reference"),
-        ],
-        "/getting-started": [
-            ("Home", "/"),
-            ("Deployment", "/deployment"),
-            ("Configuration", "/configuration"),
-            ("API Reference", "/reference"),
-        ],
-        "/deployment": [
-            ("Home", "/"),
-            ("Getting Started", "/getting-started"),
-            ("Configuration", "/configuration"),
-            ("Docker Deployment", "/deployment/docker"),
-            ("Security", "/security"),
-        ],
-        "/configuration": [
-            ("Home", "/"),
-            ("Getting Started", "/getting-started"),
-            ("Deployment", "/deployment"),
-            ("Default Config", "/default-config"),
-        ],
-        "/reference": [
-            ("Home", "/"),
-            ("WebSocket", "/websocket"),
-            ("Getting Started", "/getting-started"),
-        ],
-        "/websocket": [
-            ("Home", "/"),
-            ("API Reference", "/reference"),
-            ("Getting Started", "/getting-started"),
-        ],
-        "/admin": [
-            ("Home", "/"),
-            ("Getting Started", "/getting-started"),
-            ("Deployment", "/deployment"),
-            ("Security", "/security"),
-        ],
-    }
 
-    links = related_links.get(current_path, [])
+    links = _RELATED_LINKS.get(current_path, [])
     if not links:
         return ""
 

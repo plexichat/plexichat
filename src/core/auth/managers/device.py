@@ -12,6 +12,49 @@ from ..models import AuditEventType, Device
 from .protocol import AuthManagerProtocol
 
 
+# A single device revocation must never put an unbounded list of session ids
+# on the cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# larger revocations into several bounded events.
+_MAX_DEVICE_REVOCATION_SESSIONS = 256
+
+
+def _emit_device_revocation(user_id: int, session_ids: List[int]) -> None:
+    """Publish a bounded session-revocation event for sibling workers.
+
+    ``revoke_device`` / ``untrust_device`` revoke the rows and close the local
+    worker's sockets, but a dispatcher only knows sockets in its own process.
+    Without this publication an already-open socket on a sibling worker stays
+    authenticated until its own per-socket re-check/expiry. The
+    ``session_revoked`` action is a recognised server-side revocation on every
+    worker (see ``_cross_worker_revocation_target``), so receivers close
+    exactly these sessions' sockets instead of merely pushing a client hint.
+
+    Non-raising: by the time this runs the revocation has committed. Ids are
+    chunked to ``_MAX_DEVICE_REVOCATION_SESSIONS`` so no envelope is unbounded.
+    """
+    if not session_ids:
+        return
+    try:
+        from src.core.events.gateway_emit import emit_security_alert
+
+        ids = [int(sid) for sid in session_ids]
+        for start in range(0, len(ids), _MAX_DEVICE_REVOCATION_SESSIONS):
+            emit_security_alert(
+                user_id,
+                "session_revoked",
+                detail={
+                    "revoke": True,
+                    "session_ids": ids[
+                        start : start + _MAX_DEVICE_REVOCATION_SESSIONS
+                    ],
+                },
+            )
+    except Exception as exc:
+        # The DB revocation already committed; an alert failure is advisory.
+        logger.debug(f"device revocation alert not emitted: {exc}")
+
+
 # ``is_trusted_device`` sits on the login hot path (TOTP enabled + a device
 # fingerprint). Its schema guard used to introspect ``auth_devices`` (PRAGMA
 # table_info / information_schema) on *every* probe, even though the trust
@@ -219,26 +262,13 @@ class DeviceMixin(AuthManagerProtocol):
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
             )
-        # SECURITY: worker-local socket closes do not reach sibling
-        # workers. Publish a cross-worker revocation so every worker
-        # closes sockets bound to the sessions just revoked; without it
-        # a gateway socket on a sibling worker for a revoked device
-        # stays authenticated. Bind the close to the exact revoked
-        # session ids so a replay cannot close a newer session.
-        # Best-effort: the DB transition has already committed.
-        try:
-            from src.core.events.gateway_emit import emit_security_alert
-
-            emit_security_alert(
-                user_id,
-                "session_revoked",
-                detail={
-                    "revoke": True,
-                    "session_ids": [int(r["id"]) for r in owned],
-                },
-            )
-        except Exception as exc:
-            logger.debug(f"device revoke revocation alert failed: {exc}")
+        # Worker-local socket closes do not reach sibling workers. Publish a
+        # bounded cross-worker revocation so every worker closes sockets bound
+        # to the sessions just revoked; without it a gateway socket on a
+        # sibling worker for a revoked device stays authenticated. Bind the
+        # close to the exact revoked session ids so a replay cannot close a
+        # newer session. Best-effort: the DB transition has already committed.
+        _emit_device_revocation(user_id, [int(row["id"]) for row in owned])
         return True
 
     # ------------------------------------------------------------------
@@ -374,16 +404,21 @@ class DeviceMixin(AuthManagerProtocol):
                 return False
             # Sessions on this fingerprint are about to be revoked; record them so
             # only their sockets are closed, not sessions on other devices.
+            # SECURITY: bind both session writes to the device owner as well as
+            # the device/fingerprint. Without the ``s.user_id = ?`` predicate a
+            # mis-bound session row owned by another account that still references
+            # this device would be revoked (and its socket closed) by a caller who
+            # is only untrusting their own device -- a cross-account session write.
             owned = self._db.fetch_all(
                 "SELECT s.id AS id FROM auth_sessions s JOIN auth_devices d "
                 "ON s.device_id = d.id WHERE d.user_id = ? AND d.fingerprint = ? "
-                "AND s.revoked = 0",
-                (user_id, fingerprint),
+                "AND s.user_id = ? AND s.revoked = 0",
+                (user_id, fingerprint, user_id),
             )
             self._db.execute(
-                "UPDATE auth_sessions SET revoked = 1 WHERE device_id IN "
+                "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND device_id IN "
                 "(SELECT id FROM auth_devices WHERE user_id = ? AND fingerprint = ?)",
-                (user_id, fingerprint),
+                (user_id, user_id, fingerprint),
             )
             if supports_txn:
                 self._db.commit()
@@ -404,25 +439,10 @@ class DeviceMixin(AuthManagerProtocol):
             close_session_gateway_connections(
                 user_id, int(row["id"]), "Session revoked"
             )
-        # SECURITY: the socket closes above are worker-local. Publish a
-        # cross-worker revocation so every sibling worker also closes its own
-        # sockets for the sessions just revoked. Without it an already-open
-        # gateway socket on a sibling worker stays authenticated after the
-        # trusted device (and its 2FA-skip sessions) is removed. Bind the
-        # close to the exact revoked session ids so a socket created under a
-        # newer session is not closed by a replayed event. Best-effort: the
-        # DB transition has already committed.
-        try:
-            from src.core.events.gateway_emit import emit_security_alert
-
-            emit_security_alert(
-                user_id,
-                "session_revoked",
-                detail={
-                    "revoke": True,
-                    "session_ids": [int(r["id"]) for r in owned],
-                },
-            )
-        except Exception as exc:
-            logger.debug(f"device untrust revocation alert failed: {exc}")
+        # Worker-local socket closes do not reach sibling workers. Publish a
+        # bounded cross-worker revocation so every worker also closes its own
+        # sockets for the sessions just revoked; bind the close to the exact
+        # revoked session ids so a newer session is not closed by a replay.
+        # Best-effort: the DB transition has already committed.
+        _emit_device_revocation(user_id, [int(row["id"]) for row in owned])
         return True

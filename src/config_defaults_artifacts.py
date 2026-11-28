@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any, Dict
 
 
-def get_artifacts_defaults(home_dir: Path) -> Dict[str, Any]:
-    """Return the default ``artifacts`` configuration block."""
+def get_artifacts_defaults(data_dir: Path) -> Dict[str, Any]:
+    """Return the default ``artifacts`` configuration block.\n
+    ``data_dir`` is the platform data base directory, not a home directory.
+    """
     return {
         "enabled": True,
         "default_retention_days": None,  # None = artifacts never expire by default
@@ -155,7 +157,7 @@ def get_artifacts_defaults(home_dir: Path) -> Dict[str, Any]:
         "voice": {
             "allow_recording": True,
             "recording": {
-                "output_dir": str(home_dir / "data" / "recordings"),
+                "output_dir": str(data_dir / "recordings"),
                 "max_duration_minutes": 120,
                 "format": "webm",
             },

@@ -21,6 +21,7 @@ from .utils import (
 )
 from src.api.schemas.common import ErrorResponse
 from src.core.security.hardening import content_disposition
+from src.core.security.hardening.text import strip_control_characters
 import utils.logger as logger
 
 # Telemetry aggregates contain system-wide endpoint paths, latencies, query
@@ -52,6 +53,21 @@ def _csv_cell(value) -> str:
     if text[0] in _CSV_FORMULA_LEADS or (probe and probe[0] in _CSV_FORMULA_LEADS):
         return "'" + text
     return text
+
+
+def _safe_label(value):
+    """Strip control characters from a free-text telemetry label on read.
+
+    ``endpoint`` and ``method`` in the telemetry store originate from
+    client-supplied request paths and verbs. The dashboard sibling already
+    normalises these same stored columns with ``_safe_label`` before emitting
+    them; the telemetry read/export branches must not be the path that leaks
+    C0/C1, line-separator or bidi characters to an admin or into a CSV cell.
+    ``None`` is preserved so the response shape is unchanged.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
 
 
 router = APIRouter()
@@ -95,8 +111,8 @@ async def get_telemetry_stats(
                     # decoded once at ingest; decoding again corrupts literal
                     # '%' sequences and aliases distinct endpoints. Stats and
                     # export paths now treat stored values identically.
-                    endpoint=s.endpoint,
-                    method=s.method,
+                    endpoint=_safe_label(s.endpoint),
+                    method=_safe_label(s.method),
                     count=s.count,
                     avg_ms=round(s.avg_response_time_ms, 2),
                     min_ms=round(s.min_response_time_ms, 2)
@@ -245,8 +261,8 @@ async def export_telemetry_stats(
                 hours=hours,
                 stats=[
                     TelemetryEndpointStat(
-                        endpoint=s.endpoint,
-                        method=s.method,
+                        endpoint=_safe_label(s.endpoint),
+                        method=_safe_label(s.method),
                         count=s.count,
                         avg_ms=round(s.avg_response_time_ms, 2),
                         min_ms=round(s.min_response_time_ms, 2)
@@ -299,8 +315,8 @@ async def export_telemetry_stats(
             for s in stats:
                 writer.writerow(
                     [
-                        _csv_cell(s.endpoint),
-                        _csv_cell(s.method),
+                        _csv_cell(_safe_label(s.endpoint)),
+                        _csv_cell(_safe_label(s.method)),
                         s.count,
                         round(s.avg_response_time_ms, 2),
                         round(s.p95_response_time_ms, 2),
@@ -330,7 +346,7 @@ async def export_telemetry_stats(
             lines.append("-" * len(header))
             for s in stats:
                 lines.append(
-                    f"{s.endpoint[:50]:<50} {s.method:<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
+                    f"{_safe_label(s.endpoint)[:50]:<50} {_safe_label(s.method):<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
                 )
             return Response(
                 content="\n".join(lines),

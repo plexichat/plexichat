@@ -141,6 +141,6 @@ def test_mem_rate_limit_evicts_least_recently_used():
     rate_limit.check_rate_limit("key-new", limit=5, window_seconds=60)
 
     assert len(rate_limit._mem_rate_limits) == cap
-    assert "ratelimit:key-0" in rate_limit._mem_rate_limits
-    assert "ratelimit:key-1" not in rate_limit._mem_rate_limits
-    assert "ratelimit:key-new" in rate_limit._mem_rate_limits
+    assert "counter:key-0" in rate_limit._mem_rate_limits
+    assert "counter:key-1" not in rate_limit._mem_rate_limits
+    assert "counter:key-new" in rate_limit._mem_rate_limits

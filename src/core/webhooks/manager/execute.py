@@ -2,6 +2,7 @@
 Webhook execution mixin.
 """
 
+import html
 import re
 from typing import Any, Dict, List, Optional
 
@@ -74,6 +75,75 @@ class WebhookExecutionMixin(WebhookManagerTrait):
         # Fail closed on a missing owner row or a DB error.
         verify_webhook_owner_active(self._db, row["creator_id"])
 
+        # SECURITY: the token hash and the owner's account state are not the
+        # whole authorization decision -- the DELIVERY TARGET's authority is
+        # stale too. The async retry path re-checks it at fire time in
+        # ``filter_authorized_deliveries``; the synchronous inbound path must
+        # do the same. Channel/server deletion only tombstones
+        # ``srv_channels``/``srv_servers`` (no cascade to webhook rows), and
+        # kick/leave/ban removes ``srv_members`` without touching the webhook.
+        # Without this re-check a token holder keeps posting into a channel
+        # its creator can no longer access. Fail closed on a VERIFIED removal
+        # or a lookup error; an ambiguous missing row (legacy fixtures) is
+        # left alone, exactly as in the async path.
+        try:
+            channel_state = self._db.fetch_one(
+                "SELECT deleted FROM srv_channels WHERE id = ?",
+                (row["channel_id"],),
+            )
+            if channel_state is not None:
+                channel_deleted = (
+                    channel_state["deleted"]
+                    if hasattr(channel_state, "get")
+                    else channel_state[0]
+                )
+                if channel_deleted:
+                    raise InvalidWebhookContentError(
+                        "Webhook delivery channel is no longer active",
+                        ["invalid_channel"],
+                    )
+
+            server_state = self._db.fetch_one(
+                "SELECT deleted FROM srv_servers WHERE id = ?",
+                (row["server_id"],),
+            )
+            if server_state is not None:
+                server_deleted = (
+                    server_state["deleted"]
+                    if hasattr(server_state, "get")
+                    else server_state[0]
+                )
+                if server_deleted:
+                    raise InvalidWebhookContentError(
+                        "Webhook delivery server is no longer active",
+                        ["invalid_server"],
+                    )
+
+            member_row = self._db.fetch_one(
+                "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (row["server_id"], row["creator_id"]),
+            )
+            if not member_row:
+                any_member = self._db.fetch_one(
+                    "SELECT 1 FROM srv_members WHERE server_id = ? LIMIT 1",
+                    (row["server_id"],),
+                )
+                if any_member:
+                    raise InvalidWebhookContentError(
+                        "Webhook creator is no longer a server member",
+                        ["invalid_owner"],
+                    )
+        except InvalidWebhookContentError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Webhook {webhook_id} target re-authorization failed: {exc}"
+            )
+            raise InvalidWebhookContentError(
+                "Webhook delivery target could not be authorized",
+                ["invalid_target"],
+            )
+
         if not content and not embeds:
             raise InvalidWebhookContentError(
                 "Message must have content or embeds", ["empty_message"]
@@ -138,6 +208,13 @@ class WebhookExecutionMixin(WebhookManagerTrait):
                     ["username_too_long"],
                 )
             username = re.sub(r"<[^>]*>", "", username)
+            # SECURITY: the tag-strip above is a blacklist, not an encoder.
+            # Input with no closing '>' (e.g. '<img src=x onerror=alert(1)')
+            # or a bare attribute breakout ('" onmouseover="alert(1)')
+            # survives it and is reflected verbatim in WebhookMessage.username
+            # and the execute API response. Escape HTML metacharacters so the
+            # override cannot become markup in a client that renders it raw.
+            username = html.escape(username, quote=True)
 
         if avatar_url:
             avatar_url = self._validate_avatar_url(avatar_url)

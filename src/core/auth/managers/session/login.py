@@ -2,7 +2,8 @@
 
 import datetime
 import ipaddress
-from typing import Dict, Optional
+from functools import lru_cache
+from typing import Any, Dict, Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
@@ -15,6 +16,7 @@ from ...exceptions import (
 )
 from ...models import AccountType, AuditEventType, AuthResult, AuthStatus, User
 from ...permissions import permissions_from_json
+from ...rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
 from ..protocol import AuthManagerProtocol
 
 
@@ -30,6 +32,13 @@ _GLOBAL_IP_SENTINEL_USER_ID = -1
 DEFAULT_CREDENTIAL_STUFFING_IP_LIMIT = 50
 
 
+# Canonicalisation is a pure function of the presented address, and one
+# login derives it from the same source IP several times (global budget
+# check, global failure record, per-user throttle and failed-login
+# bookkeeping). Hoist the ipaddress parse out of those repeats with a
+# bounded cache: the key is attacker-controlled X-Forwarded-For text, so
+# it must not be unbounded.
+@lru_cache(maxsize=4096)
 def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     """Return one stable textual form for a source address.
 
@@ -40,10 +49,12 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     failure budgets, and to inflate ``COUNT(DISTINCT ip_index)`` past
     ``lockout_min_distinct_ips`` and lock an arbitrary account from one host.
     Canonicalising here makes every spelling share one budget. Unparseable
-    values fold onto the single shared ``INVALID_IP_PRINCIPAL`` floor instead
-    of being passed through verbatim: a caller-influenced malformed source
-    would otherwise select a fresh failure bucket on every guess, multiplying
-    both the global credential-stuffing budget and the per-(user, IP) budget.
+    values fold onto the single shared invalid/unknown-IP principal floor
+    instead of being passed through verbatim: raw text is not an authoritative
+    source address, and a caller-influenced malformed source would otherwise
+    select a fresh failure bucket on every guess, multiplying both the global
+    credential-stuffing budget and the per-(user, IP) budget and inflating the
+    distinct-IP count used for account lockout.
     """
     if not ip_address:
         return None
@@ -65,12 +76,37 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
         return canonical
     except ValueError:
         # Fail closed: the shared canonicalizer keeps unparseable text for
-        # attribution, but a security key must never inherit it. Reuse the
-        # rate limiter's invalid-ip principal so every malformed source lands
-        # in ONE bucket; rotating garbage cannot mint a fresh guess budget.
+        # attribution, but a security key must never inherit it. A malformed
+        # source is not an authoritative principal: returning raw text let one
+        # caller rotate junk XFF spellings (or control chars) into fresh
+        # failure-budget blind indexes and inflate the distinct-IP count used
+        # for account lockout. Reuse the rate limiter's invalid/unknown-IP
+        # principal so every malformed source lands in ONE bucket; rotating
+        # garbage cannot mint a fresh guess budget.
         from src.core.ratelimit.manager.principals import INVALID_IP_PRINCIPAL
 
-        return INVALID_IP_PRINCIPAL
+        # The auth-layer and rate-limit layer name the same shared bucket.
+        # Prefer the auth-layer principal, falling back to the rate-limit
+        # sentinel if it is unset, so both fixes select one stable key.
+        return INVALID_IP_PRINCIPAL or UNKNOWN_IP_PRINCIPAL
+
+
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot determine the
+    affected-row count. Neither means "the row was updated", so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale login-time rehash
+    overwrite a credential rotated between the verification read and the write.
+    ``bool`` is excluded explicitly because it is an ``int`` subclass but is
+    never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
 
 
 class LoginMixin(AuthManagerProtocol):
@@ -277,10 +313,27 @@ class LoginMixin(AuthManagerProtocol):
         # and Argon2 parameters. Best-effort: never fail a good login.
         try:
             if self.crypto.needs_rehash(row["password_hash"]):
-                self._db.execute(
-                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                    (self.crypto.hash_password(password), user_id),
+                # SECURITY: re-assert the exact hash proven correct above. The
+                # stored hash is only a snapshot read before verification; a
+                # sibling worker rotating the credential between that read and
+                # this write used to have its new hash overwritten with a hash
+                # of the OLD password, silently defeating the rotation. A CAS
+                # that matches no row, or a driver that cannot report an
+                # affirmative non-bool integer row count, denies the upgrade so
+                # no credential is clobbered.
+                cursor = self._db.execute(
+                    "UPDATE auth_users SET password_hash = ? "
+                    "WHERE id = ? AND password_hash = ?",
+                    (
+                        self.crypto.hash_password(password),
+                        user_id,
+                        row["password_hash"],
+                    ),
                 )
+                if not _conditional_update_consumed(cursor):
+                    logger.debug(
+                        "login password rehash denied: credential changed concurrently"
+                    )
         except Exception as exc:
             # Login proceeds with the verified stored hash; the skipped upgrade
             # is logged so a stale pepper does not go unnoticed.

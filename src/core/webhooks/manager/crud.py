@@ -28,6 +28,26 @@ _MAX_SERVER_WEBHOOKS_PAGE = 100
 _MAX_SERVER_WEBHOOKS_OFFSET = 100_000
 
 
+def _owner_row_is_active(owner: Any) -> bool:
+    """Shared predicate for the single-row and bulk owner checks.
+
+    ``owner`` is expected to carry ``(account_locked, deletion_status)`` in its
+    first two positions (or the equivalent dict keys). A missing/unknown row
+    never proves an active account.
+    """
+    if not owner:
+        return False
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        deletion_status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        deletion_status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        return False
+    return str(deletion_status or "active").lower() in ("active", "none", "")
+
+
 def verify_webhook_owner_active(db: Any, creator_id: Any) -> None:
     """Deny a webhook whose creator account is missing, locked or deleted.
 
@@ -51,22 +71,55 @@ def verify_webhook_owner_active(db: Any, creator_id: Any) -> None:
         # A DB error must never turn into "allow": without the owner row we
         # cannot prove the creator is still entitled to use this token.
         logger.warning(f"Webhook owner state lookup failed for {creator_id}: {exc}")
+        raise InvalidWebhookTokenError("Invalid webhook token") from exc
+
+    if not _owner_row_is_active(owner):
         raise InvalidWebhookTokenError("Invalid webhook token")
 
-    if not owner:
-        raise InvalidWebhookTokenError("Invalid webhook token")
 
-    if hasattr(owner, "get"):
-        locked = owner.get("account_locked")
-        deletion_status = owner.get("deletion_status")
-    else:
-        locked = owner[0] if len(owner) > 0 else None
-        deletion_status = owner[1] if len(owner) > 1 else None
+def load_active_webhook_owner_ids(db: Any, creator_ids: Any) -> set:
+    """Bulk counterpart of :func:`verify_webhook_owner_active`.
 
-    if bool(locked):
-        raise InvalidWebhookTokenError("Invalid webhook token")
-    if str(deletion_status or "active").lower() not in ("active", "none", ""):
-        raise InvalidWebhookTokenError("Invalid webhook token")
+    Return the subset of ``creator_ids`` that are proven active right now.
+    The predicate is shared with the single-row check so a batched delivery
+    pass cannot be more permissive: a missing, locked or deleted owner stays
+    excluded, and a DB error propagates so the caller can fall back to the
+    original per-row reads (which fail closed on the same error). No state is
+    cached between calls.
+    """
+    keys = []
+    for value in creator_ids:
+        try:
+            key = int(value)
+        except (TypeError, ValueError):
+            key = value
+        if key not in keys:
+            keys.append(key)
+    active = set()
+    for start in range(0, len(keys), 500):
+        chunk = keys[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = (
+            db.fetch_all(
+                "SELECT account_locked, deletion_status, id FROM auth_users "
+                f"WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            or []
+        )
+        for row in rows:
+            if not _owner_row_is_active(row):
+                continue
+            if hasattr(row, "get"):
+                owner_id = row.get("id")
+            else:
+                owner_id = row[2] if len(row) > 2 else None
+            try:
+                owner_id = int(owner_id)
+            except (TypeError, ValueError):
+                pass
+            active.add(owner_id)
+    return active
 
 
 # One statement re-checks both webhook quotas at the instant of the insert. The

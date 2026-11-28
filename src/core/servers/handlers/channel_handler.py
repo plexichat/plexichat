@@ -602,6 +602,23 @@ class ChannelHandler:
                 raise
 
             invalidate_pattern(f"server_channels:*{channel.server_id}*")
+            # A channel settings write also changes fields embedded in the
+            # per-viewer HTTP snapshots that live outside the manager's narrow
+            # ``server_channels`` tier. ``channel_api:*`` (single-channel GET,
+            # 5s TTL) caches the full channel representation, including the
+            # ``nsfw`` visibility flag, name and topic; ``server_channels_api:*``
+            # (permission-filtered channel list, 30s TTL) caches those same
+            # fields for every viewer. Both are filled behind a membership /
+            # channels.view gate, and the PATCH route does not evict them. Without
+            # an eviction here, a channel flipped to nsfw (or renamed or moved to
+            # a different category) kept serving its pre-change body to every warm
+            # viewer until TTL expiry -- a stale authorization-relevant snapshot.
+            # Drop both namespaces here, at the core write boundary, so core-only
+            # callers (bots, automod, admin paths) get the same fail-closed
+            # eviction as HTTP callers. A miss recomputes from the authoritative
+            # tables, so eviction can never widen access.
+            invalidate_pattern("channel_api:*")
+            invalidate_pattern("server_channels_api:*")
             result = self.manager.get_channel(channel_id, user_id)
             assert result is not None
             return result

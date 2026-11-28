@@ -455,18 +455,18 @@ class AuthenticationMiddleware:
                     if sec_fetch_site == "cross-site":
                         csrf_ok = False
                     else:
-                        # The marker is ALWAYS required, so it cannot be
-                        # overridden by spoofing fetch metadata. ``same-site``
-                        # is not a CSRF boundary (any sibling subdomain), and
-                        # ``none``/unknown/missing values are unproven, so
-                        # those additionally require an exact Origin/Referer
-                        # allowlist match.
+                        # Both fixes apply here: the marker is ALWAYS required,
+                        # because fetch metadata may only DENY (``cross-site``)
+                        # and can never GRANT trust -- ``same-origin`` is a
+                        # client-supplied value a header-injecting proxy can
+                        # forge.  The Origin/Referer allowlist is therefore
+                        # checked even for a claimed ``same-origin`` value;
+                        # it still returns True when neither header is present,
+                        # preserving genuine non-browser same-origin callers.
+                        # ``same-site`` is not a CSRF boundary (a sibling
+                        # subdomain) and ``none``/unknown/missing are unproven.
                         csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
-                        if (
-                            csrf_ok
-                            and sec_fetch_site != "same-origin"
-                            and not self._origin_allowed(request)
-                        ):
+                        if csrf_ok and not self._origin_allowed(request):
                             csrf_ok = False
                 cookie_token = request.cookies.get("plexichat_token")
                 if cookie_token:

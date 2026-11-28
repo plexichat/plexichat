@@ -31,6 +31,11 @@ from .protocol import AuthManagerProtocol
 # "email" passes validation and is blind-indexed, encrypted and persisted.
 MAX_EMAIL_LENGTH = 254
 
+# DEFAULT_USER_PERMISSIONS is a fixed module-level policy table, so every
+# new user is stored with the same permissions JSON. Serialize it once at
+# import instead of re-encoding the same dict on each registration request.
+_DEFAULT_USER_PERMISSIONS_JSON = permissions_to_json(DEFAULT_USER_PERMISSIONS)
+
 
 def _require_email_token_issuer_active(db: Any, user_id: Any) -> bool:
     """Return True only when the email-token issuer is a LIVE account.
@@ -96,13 +101,36 @@ class RegistrationMixin(AuthManagerProtocol):
             if verification_type == "dob":
                 if not dob:
                     raise AuthError("Date of birth is required", "dob")
+                if not isinstance(dob, str):
+                    # A non-string DOB made strptime raise TypeError (a 500)
+                    # instead of a validation error. Every registration entry
+                    # point shares this mixin, so fail closed here.
+                    raise AuthError("Invalid date format. Use YYYY-MM-DD", "dob")
                 try:
                     from datetime import datetime, timezone
 
                     birth_date = datetime.strptime(dob, "%Y-%m-%d")
+                    # strptime accepts non-zero-padded spellings ("2003-5-2").
+                    # Require the canonical YYYY-MM-DD form so the value that
+                    # is age-checked is the same value persisted/returned and
+                    # no malformed-but-accepted string slips through.
+                    canonical = (
+                        f"{birth_date.year:04d}-"
+                        f"{birth_date.month:02d}-"
+                        f"{birth_date.day:02d}"
+                    )
+                    if canonical != dob:
+                        raise AuthError(
+                            "Invalid date format. Use YYYY-MM-DD", "dob"
+                        )
                     # UTC date so the age gate answers the same day on every
                     # host regardless of each server's local zone.
                     today = datetime.now(timezone.utc)
+                    if birth_date.date() > today.date():
+                        # A future birth date can never satisfy a sane
+                        # minimum age; reject it explicitly rather than
+                        # relying on a negative computed age.
+                        raise AuthError("Invalid date of birth", "dob")
                     calc_age = (
                         today.year
                         - birth_date.year
@@ -121,6 +149,14 @@ class RegistrationMixin(AuthManagerProtocol):
                     raise AuthError("Invalid date format. Use YYYY-MM-DD", "dob")
             else:
                 if age is not None:
+                    # ``age`` is caller-supplied at every entry point (REST,
+                    # OAuth, admin/internal helpers). A coercible non-int such
+                    # as float('nan') compares >= minimum_age, so the old code
+                    # set age_verified=1 and let an underage caller through the
+                    # gate; strings/bools raised TypeError or were misread.
+                    # Require a genuine integer and fail closed otherwise.
+                    if isinstance(age, bool) or not isinstance(age, int):
+                        raise AuthError("Invalid age", "age")
                     if age < min_age:
                         raise AuthError(
                             f"Minimum age requirement not met ({min_age})", "age"
@@ -214,7 +250,7 @@ class RegistrationMixin(AuthManagerProtocol):
                     email_index,
                     email_encrypted,
                     password_hash,
-                    permissions_to_json(DEFAULT_USER_PERMISSIONS),
+                    _DEFAULT_USER_PERMISSIONS_JSON,
                     now,
                     now,
                     1 if not require_ver else 0,
@@ -374,6 +410,15 @@ class RegistrationMixin(AuthManagerProtocol):
         # address the token was minted for: any address change that lands
         # before the guarded UPDATE changes email_index and makes it match no
         # row (rowcount 0), which fails closed.
+        # Email-change verification race (SEC-ZB446 / M3b): the token row
+        # carries only a user id, not the address it was mailed to, and
+        # update_user()'s token retirement / email_index change /
+        # email_verified demotion are separate autocommitted statements.
+        # The single transaction + address-bound flip below is the shared
+        # fix from both branches; any address change that landed after the
+        # read below changes email_index, so the flip matches no row and
+        # rolls back instead of verifying an unproven address.
+        #
         # Read the address binding BEFORE opening the transaction. SQLite's
         # deferred BEGIN promotes a reader to a writer at the first write; if
         # another caller committed between our read and that write the promotion

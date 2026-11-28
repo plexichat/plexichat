@@ -119,14 +119,19 @@ class _SigningMixin:
 
         if file.storage_backend == StorageBackend.S3:
             if hasattr(storage, "generate_presigned_url"):
-                # Bound the native presign lifetime too: an unbounded
-                # ``expires_in`` would mint a direct-to-S3 bearer credential
-                # valid for years. Only clamp downwards so a negative value
-                # still produces an already-expired URL.
+                # Native presigned URLs are unbound bearer credentials:
+                # they bypass the proxy route's TTL gate entirely, so the
+                # ceiling has to be applied at mint time as well. Bound the
+                # native presign lifetime too: an unbounded ``expires_in``
+                # would mint a direct-to-S3 bearer credential valid for
+                # years. Only clamp downwards so a negative value still
+                # produces an already-expired URL.
                 requested_expiry = expires_in or 3600
-                expiry_seconds = min(requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
+                presign_expiry = min(
+                    requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS
+                )
                 url = storage.generate_presigned_url(
-                    file.storage_path, expiry_seconds, params=params
+                    file.storage_path, presign_expiry, params=params
                 )
                 if not url:
                     raise RuntimeError(
@@ -134,7 +139,7 @@ class _SigningMixin:
                     )
                 return SignedUrl(
                     url=url,
-                    expires_at=int(time.time() * 1000) + (expiry_seconds * 1000),
+                    expires_at=int(time.time() * 1000) + (presign_expiry * 1000),
                     signature="native",
                     file_id=file_id,
                 )

@@ -1,226 +1,139 @@
 # System requirements
 
-This document lists the system requirements for running Plexichat in different environments.
+This page states what Plexichat needs in order to run, and shows *where each number comes from*. The authoritative inputs are the committed deployment artifacts — `Dockerfile`, `docker-compose.yml`, `requirements.in` / `requirements.txt`, `docker/README.md`, and `src/config_defaults.py` — plus the route modules that serve the monitoring endpoints. Where an older guide disagreed with those files, this page follows the files.
 
-## Minimum requirements
+## Reference stack (what Compose actually pins)
 
-### Operating system
+A default `docker compose up` (no optional profiles) is the reference production stack. Third-party images are pinned to concrete tags **and** digests in `docker-compose.yml`; the two first-party runtime images require you to supply explicit release tags.
 
-- Linux: Ubuntu 20.04+, Debian 11+, CentOS Stream 9+, or equivalent
-- Windows: Server 2019+ or Windows 10+
-- macOS: 10.15+ for development and testing only
-
-### Hardware
-
-- **RAM**: Minimum 5 GB, recommended 8 GB. The full Docker Compose stack with server, PostgreSQL 18, Valkey 9.1.1, RustFS, Nginx, and ClamAV typically uses about 5 GB at idle.
-- **CPU**: Minimum 2 cores, recommended 4+ cores.
-- **Storage**: Minimum 10 GB SSD, recommended 50+ GB SSD.
-- **Network**: 1 Gbps+ recommended.
-
-### Local AI moderation
-
-Plexichat's AI moderation and assistant features run entirely on your hardware. Content never leaves your server. Each AI feature adds RAM on top of the base requirements:
-
-| Feature | Extra RAM (minimum / recommended) | Total (minimum / recommended) |
+| Service | Image pin in `docker-compose.yml` | Role |
 |---|---|---|
-| Base stack (no AI) | — | 5 GB / 8 GB |
-| + Shieldstral local AI moderation | +3 GB / +3 GB | 8 GB / 11 GB |
-| + Gemma assistant (E2B or E4B) | +3 GB / +5 GB | 8 GB / 13 GB |
+| `db` | `postgres:18-alpine@sha256:b6972e11…` | Primary database |
+| `valkey` | `valkey/valkey:9.1.1-alpine@sha256:15568b9c…` | Cache, sessions, rate limits, cross-worker events |
+| `rustfs` | `rustfs/rustfs:1.0.0@sha256:8cc98017…` | S3-compatible object storage for media |
+| `rustfs-init` | `rustfs/rc:v0.1.30@sha256:1296510e…` | One-shot bucket creation |
+| `clamav` | `clamav/clamav:1.5.4@sha256:7054e3f3…` | Malware scanning (`clamd` on TCP 3310) |
+| `clamav-unofficial-sigs` | `ghcr.io/extremeshok/clamav-unofficial-sigs:8.0.0@sha256:7503b665…` | Signature updater |
+| `backend` | `<registry>/backend:${BACKEND_VERSION}` | FastAPI server and WebSocket gateway |
+| `client` | `<registry>/nginx:${CLIENT_VERSION}` | Static client and reverse proxy |
+| `backup` | `<registry>/backup:${BACKEND_VERSION}` | Scheduled `restic` backups |
 
-These numbers include model weights and the inference runtime. The deploy script enables Shieldstral with `--ai-automod` or the interactive prompt and auto-detects a CUDA GPU to offload inference when `nvidia-container-toolkit` is available.
+Optional, profile-gated services:
 
-### Software dependencies
+| Profile | Service | Image pin | Purpose |
+|---|---|---|---|
+| `ai` | `shieldstral` | `ghcr.io/ggml-org/llama.cpp:server-b12464@sha256:5b43086e…` | Local safety classifier via llama.cpp's OpenAI-compatible API |
+| `search-meilisearch` | `meilisearch` | `getmeili/meilisearch:v1.15@sha256:fe500cf9…` | Typo-tolerant search |
+| `search-elastic` | `elasticsearch` | `docker.elastic.co/elasticsearch/elasticsearch:8.19.0@sha256:e1e66bfa…` | Full-text search at scale |
 
-- **Python**: 3.11+ for the server. Python 3.10 is not supported because the codebase uses 3.11+ language features.
-- **Git**: 2.20+ for cloning repositories.
-- **pip**: 21.0+
+Supply-chain rules are documented at the top of `docker-compose.yml` and apply before you start anything:
 
-## Production requirements
+- `BACKEND_VERSION` and `CLIENT_VERSION` are required and must be explicit release tags or digest refs. `latest` and `dev` are refused unless `ALLOW_UNPINNED_IMAGES=1` is set for audited, non-production use.
+- The private registry is the default trust domain. Docker Hub fallback needs `ALLOW_DOCKERHUB_FALLBACK=1`, and fetching the Compose file from the `dev` branch needs `ALLOW_DEV_COMPOSE=1`.
+- Prefer digest-pinned refs and keep `image-digests.lock.json` and the SBOM artifacts current (`scripts/generate_sbom.py`).
 
-### Database
+See [Docker configuration](docker/configuration.md) and [Docker architecture](docker/architecture.md).
 
-- **PostgreSQL**: 18. The Docker Compose file uses `postgres:18-alpine` (`plexichat/docker-compose.yml`). Earlier PostgreSQL versions may work but are not tested.
-- **Connection**: TCP/IP access from the application server.
-- **Extensions**: `pg_trgm` for text search and `uuid-ossp` for UUID generation.
+## Software prerequisites
 
-### Cache (strongly recommended)
+- **Python / base image.** The backend image is `FROM python:3.14.8-slim-trixie` (`Dockerfile`), and the README states Python `3.14.8`. `requirements.in` is compiled with `--python-version 3.14`. Use that interpreter series for a native install; the pinned wheels in `requirements.txt` are built against it.
+- **Compose v2.** `docker-compose.yml` uses the top-level `name:` key and `depends_on` conditions (`service_healthy`, `service_completed_successfully`), which require Compose v2.
+- **System packages in the image.** `Dockerfile` installs `build-essential`, `git`, `ffmpeg`, `libpq-dev`, `libopus-dev`, `libsrtp2-dev`, `libvpx-dev`, `libbrotli1`, and `curl`, then purges the compiler toolchain and `*-dev` headers after installing hashed wheels. The runtime shared libraries `libpq5`, `libopus0`, `libsrtp2-1`, and `libvpx9` are deliberately kept.
+- **Why those packages.** `requirements.in` documents `ffmpeg`/`ffprobe` for video metadata extraction (without `ffprobe`, uploads still work but no metadata is extracted) and `opus`, `srtp`, and `vpx` for the `aiortc` WebRTC codecs.
+- **Optional hardware crypto.** `requirements.in` lists `pkcs11` (preferred) or `PyKCS11` for HSMs and `tpm2-pytss` for TPM 2.0; without them the vault falls back to environment or machine-local keys. `src/config_defaults.py` ships `hsm.enabled: false` (SoftHSM library path) and a `tpm` section, with `PLEXICHAT_HSM_PIN` as the preferred PIN source.
 
-- **Valkey**: 7+. The Docker Compose file uses `valkey/valkey:9.1.1-alpine` (`plexichat/docker-compose.yml`).
-- **Persistence**: Enable AOF or RDB for durability.
+## Hardware sizing
 
-### Storage
+Every `deploy.resources.limits` entry in `docker-compose.yml` is **per replica**, not for the whole fleet. These are the committed ceilings:
 
-- **Primary**: Local filesystem with adequate permissions.
-- **Optional**: S3-compatible service such as AWS S3, RustFS (`rustfs/rustfs:1.0.0` in Docker), or Ceph for media attachments.
-- **Bucket**: Dedicated bucket with proper CORS configuration if you use S3.
+| Component | CPU limit | Memory limit | Profile |
+|---|---|---|---|
+| `db` (PostgreSQL 18) | 2 | 2G | default |
+| `valkey` | 1 | 2G | default |
+| `rustfs` | 2 | 2G | default |
+| `clamav` | 2 | 4G | default |
+| `clamav-unofficial-sigs` | 1 | 1G | default |
+| `backend` | 2 | 2G | default |
+| `client` (nginx) | 1 | 512M | default |
+| `backup` | 1 | 2G | default |
+| `shieldstral` | 4 | 6G | `ai` |
+| `meilisearch` | 1 | 512M | `search-meilisearch` |
+| `elasticsearch` | 2 | 2G | `search-elastic` |
 
-### Reverse proxy (recommended)
+The default profile therefore sums to **12 vCPU and 15.5 GB of memory ceilings**; size the host for those ceilings plus OS headroom, not for an idealized idle figure. ClamAV is the largest single line item: `docker/README.md` records roughly **1.2 GB** of signatures at rest and **2.4 GB** during a reload, which is why its ceiling is 4 GB. Search is cheap by default — `docker/README.md` budgets ~0 extra memory for the embedded SQLite FTS5 / Postgres `tsvector` backend, ~150 MB for Meilisearch, and ~1 GB for Elasticsearch. `src/config_defaults.py` sets `search.backend: sqlite_fts5`, and `docker-compose.yml` sets `SEARCH_BACKEND=${SEARCH_BACKEND:-sqlite_fts5}`.
 
-- **Nginx**: 1.18+ or **Traefik**: 2.0+
-- **SSL/TLS**: Let's Encrypt or corporate certificates.
-- **HTTP/2**: Enabled for better performance.
+**Scaling out.** `docker-compose.yml` documents `docker compose up --scale backend=4`. You must also set `BACKEND_REPLICAS=N`: each backend divides the fleet-wide PostgreSQL connection budget (90 by default) by that value, and leaving it at 1 while running four replicas exhausts Postgres. Above one replica, comment out the backend's host port mappings — 8000/TCP and 30000–30100/UDP can only bind from one container — and let the `client` nginx proxy at :443 load-balance to `backend:8000`. Valkey is **required** with more than one worker: cross-worker event dispatch uses pub/sub on `plexichat:events:cross_worker`, and sessions, rate limits, and Snowflake IDs are also Valkey-backed. Bootstrap a fresh stack once with a single backend before scaling, because the first start persists `config/docker-config.yaml` and generates `media.signing_key`.
 
-### Monitoring and logging
+## Database, cache, and object storage
 
-- **Log storage**: Adequate disk space or a remote logging solution.
-- **Metrics**: Status endpoints at `/api/v1/health`, `/api/v1/ready`, `/api/v1/status`, and `/api/v1/version` for external monitoring. There is no built-in Prometheus endpoint.
-- **Telemetry**: Optional telemetry module for external metrics collection.
-- **Health checks**: Use `GET /api/v1/ready` for readiness probes and `GET /api/v1/health` for detailed health. A root-level `GET /health` alias is also available.
+- **PostgreSQL.** Compose pins `postgres:18-alpine`. For native installs, `src/config_defaults.py` defaults `database.type` to `sqlite`, with PostgreSQL host `${POSTGRES_HOST:-localhost}` and port `5432`. The driver is `pg8000` (`requirements.in`), speaking DB-API 2.0 with `format` paramstyle; pooling is in-tree via `src/core/database/engines/pool.py`, not SQLAlchemy's runtime pool. Compose mounts `postgres_data` at `/var/lib/postgresql` (the parent), because `postgres:18` hard-errors when `/var/lib/postgresql/data` is itself the mount point. See [Database configuration](configuration/config-database.md).
+- **Valkey.** Compose pins `valkey/valkey:9.1.1-alpine` and starts it with `--appendonly yes --requirepass …`, so AOF persistence and authentication are on by default; native defaults are host `${VALKEY_HOST:-localhost}` and port `6379`. Two GLIDE packages ship on purpose — async `valkey-glide` and sync `valkey-glide-sync` — because one handle cannot serve both the event loop and off-loop call sites (`requirements.in`). See [Valkey configuration](configuration/config-valkey.md).
+- **Object storage.** Optional. Compose runs RustFS 1.0.0 (S3 API on 9000, console on 9001, exposed internally rather than published) and a one-shot `rustfs-init` job that creates the bucket. Browser media access goes through the authenticated backend attachment route; `RUSTFS_CORS_ALLOWED_ORIGINS` defaults to empty. See [Media configuration](configuration/config-media.md).
+- **Search.** Default is embedded; optional profiles and their memory costs are listed above. See [Search configuration](configuration/config-search.md).
+
+## Network and ports
+
+| Port | Scope | Listener |
+|---|---|---|
+| 80/TCP, 443/TCP | published by `client` | Static client, TLS, and reverse proxy |
+| 8000/TCP | published by `backend` (single instance) | REST under `/api/v1`, gateway at `/gateway` |
+| 30000–30100/UDP | published by `backend` | WebRTC media; also `EXPOSE`d in `Dockerfile` |
+| 5432/TCP | default in `src/config_defaults.py`, internal in Compose | PostgreSQL |
+| 6379/TCP | default in `src/config_defaults.py`, internal in Compose | Valkey |
+| 3310/TCP | `expose`d by `clamav` | ClamAV scanning |
+| 9000/9001 | `expose`d by `rustfs` | S3 API / console |
+| 8080 | `expose`d by `shieldstral` (`ai` profile) | llama.cpp OpenAI-compatible API |
+| 7700, 9200 | `expose`d by search profiles | Meilisearch / Elasticsearch |
+
+REST routes are mounted at `config.api_prefix` — `/api/v1` by default (`src/api/app.py`, `src/config_defaults.py`). The WebSocket gateway is a separate router mounted at the **root** `/gateway`, without the API prefix (`src/api/app.py`). Reverse proxies must allow WebSocket upgrades. The voice SFU defaults in `src/config_defaults.py` are `mediasoup_url: https://localhost:4443` and `janus_url: http://localhost:8088/janus`; a Janus Compose file is provided at `docker/janus/docker-compose.janus.yml`. See [Voice configuration](configuration/config-voice.md), [WebSocket configuration](configuration/config-websocket.md), and the [gateway connection guide](../websocket/connection.md).
+
+## Monitoring endpoints
+
+All paths below are relative to `config.api_prefix` (`/api/v1` by default). A root-level `/health` alias is also registered in `src/api/app.py`.
+
+| Endpoint | Implemented in | Behaviour |
+|---|---|---|
+| `GET /api/v1/ready` | `src/api/routes/health.py` | Static `{"status":"ready"}`, 200 as soon as the HTTP server is bound. No database, Valkey, or filesystem checks. `Cache-Control: no-store`. Used by the Compose `backend` healthcheck and the `Dockerfile` `HEALTHCHECK`. |
+| `GET /api/v1/health` | `src/api/routes/health.py` | Returns `status: healthy`, `version`, and advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields; 500 on failure. |
+| `GET /api/v1/status` | `src/api/routes/version.py` | Operational state, version, `uptime_seconds`, and maintenance fields. Its docstring recommends polling every 60s normally and 5s when the state is not running. |
+| `GET /api/v1/version` | `src/api/routes/version.py` | Server version, minimum supported client version, and `api_version: "v1"`. |
+| `GET /health` | `src/api/app.py` | Root alias that proxies the detailed health handler. |
+
+Run these against a single-instance stack:
+
+```bash
+docker compose ps
+docker compose logs -f backend
+
+curl -fsS http://localhost:8000/api/v1/ready
+curl -fsS http://localhost:8000/api/v1/health
+curl -fsS http://localhost:8000/api/v1/status
+curl -fsS http://localhost:8000/api/v1/version
+
+# WebSocket gateway (wscat or any WebSocket client)
+wscat -c ws://localhost:8000/gateway
+```
+
+See [Docker health checks](docker/healthchecks.md) and the [system routes reference](../api/system.md).
 
 ## Development requirements
 
-### Database
+- Native development needs no external database: `src/config_defaults.py` defaults `database.type` to `sqlite`. Runtime pins live in `requirements.in` / `requirements.txt`; test and developer tooling is kept separate in `requirements-dev.in` / `requirements-dev.txt` so it never ships in the runtime image (`requirements.in` header). Tests are driven by `pytest.ini` and `conftest.py`.
+- Docker Compose is the primary deployment method; use Compose v2 as noted above. See [Docker quick start](docker/quick-start.md) and the [development workflow](docker/development-workflow.md).
+- Client unit tests and linting are invoked from the root `Makefile` against the sibling `../plexichat-client` checkout (`npm run test:unit`, `npm run lint`). They are not required to run the server.
+- **Runtime paths.** `src/runtime_paths.py` resolves config, data, state, cache, and logs through the XDG directories on Linux (`$XDG_CONFIG_HOME/plexichat`, `$XDG_DATA_HOME/plexichat`), with `PLEXICHAT_CONFIG_DIR` / `PLEXICHAT_DATA_DIR` overrides. An existing `~/.plexichat` is preserved for upgrades but emits a one-time deprecation warning. The container instead uses `/home/plexichat/.plexichat` via the `plexichat_home` volume, owned by UID 10001; it must not live under `/root`, which the unprivileged user cannot traverse.
 
-- **SQLite**: 3.30+ included with the Python standard library.
-- No external database required for development.
+## Security baseline
 
-### Optional tools
+- The backend process runs as a dedicated non-root user (`useradd --uid 10001`, `USER plexichat` in `Dockerfile`) and every Compose service sets `no-new-privileges: true`; the backend additionally uses `cap_drop: ALL`.
+- All services except the perimeter `client` nginx read a shared `.env`. Create it with `umask 077`, keep it `chmod 600`, and never commit it; the `client` container deliberately receives no secrets (`docker-compose.yml` header).
+- Encryption at rest can use `PLEXICHAT_SYSTEM_KEY` or hardware-backed KEK options (HSM/TPM deps in `requirements.in`, `hsm`/`tpm` sections in `src/config_defaults.py`).
+- See the [hardened deployment profile](hardened.md), [security best practices](../security.md), and [admin hardening](../admin-hardening.md).
 
-- **Node.js**: 20+ only for running client end-to-end tests with Playwright.
-- **Docker**: 20.10+ for containerized development (Docker Compose is the primary deployment method).
-- **Git LFS**: 2.0+ if you work with large binary files.
+## See also
 
-## Resource consumption estimates
-
-### Base installation
-
-- **Disk space**: About 2 GB for code, dependencies, and virtual environments.
-- **Memory**: About 500 MB RSS at idle per worker.
-- **CPU**: Less than 5% average at idle.
-
-### Under load (per worker)
-
-- **Memory**: Additional 100–200 MB per 100 concurrent connections.
-- **CPU**: Scales linearly with request rate.
-- **Storage**: Depends on media upload volume and retention policy.
-
-### Database
-
-- **Initial size**: About 50 MB with an empty schema.
-- **Growth**: Depends on message volume, user count, and retention settings.
-- **Recommendation**: Monitor and plan for 20% monthly growth as a baseline.
-
-### Valkey (if used)
-
-- **Memory**: 50–150 MB base plus about 1 KB per active session.
-- **Persistence**: RDB snapshots every 5–15 minutes or AOF logging.
-
-## Network requirements
-
-### Ports
-
-- **HTTP/HTTPS**: 80/443, or custom ports through a reverse proxy.
-- **Application server**: 8000, typically behind a proxy. The `client` Nginx container listens on 80/443 and proxies `/api/v1` and `/gateway` to `backend:8000`.
-- **PostgreSQL**: 5432 (default).
-- **Valkey**: 6379 (default).
-- **WebRTC SFU**: UDP 30000–30100 for media.
-
-### Bandwidth
-
-- **Minimum**: 10 Mbps for basic usage.
-- **Recommended**: 100 Mbps+ for media-heavy usage.
-- **Peak**: Scale with concurrent users and media transfer volume.
-
-## Virtualization and containerization
-
-### Supported platforms
-
-- **Bare metal**: Full performance and direct hardware access.
-- **Virtual machines**: KVM, VMware, Hyper-V, or VirtualBox.
-- **Containers**: Docker Compose (primary deployment method).
-- **Orchestration**: Kubernetes, Docker Swarm, or Nomad.
-
-### Resource allocation guidelines
-
-- **CPU**: Reserve at least 50% headroom for spikes.
-- **Memory**: Never overcommit. Configure swap appropriately.
-- **Storage**: Use SSD for database and application layers.
-- **Network**: VirtIO or SR-IOV for best performance in VMs.
-
-## Security considerations
-
-### System hardening
-
-- **Updates**: Apply OS and package updates regularly.
-- **Firewall**: Restrict access to required ports only.
-- **Users**: Run services under dedicated non-root accounts.
-- **Permissions**: Follow the principle of least privilege for filesystem access.
-
-### Application security
-
-- **Secrets**: Never commit passwords or keys to version control.
-- **Encryption**: Use `PLEXICHAT_SYSTEM_KEY` or a TPM for the system key.
-- **Headers**: Security headers are configured through middleware.
-- **CORS**: Restrict origins to trusted domains.
-
-## Compatibility
-
-### Architecture
-
-- **Primary**: x86_64 (AMD64/Intel64).
-- **Secondary**: ARM64 (Apple Silicon, Raspberry Pi 4+, AWS Graviton). Some dependencies may have limited ARM support.
-
-### Python packages
-
-All required Python packages are available on PyPI for:
-
-- Linux (`manylinux2014` wheels)
-- Windows (`win_amd64` wheels)
-- macOS (`macosx_10_9_x86_64` and `universal2` wheels)
-
-## Scaling guidelines
-
-### Vertical scaling
-
-- Increase RAM for larger connection pools and cache.
-- Increase CPU for higher request processing rates.
-- Use faster storage such as NVMe SSD for database performance.
-
-### Horizontal scaling
-
-- **Stateless API**: Run multiple workers behind a load balancer.
-- **Shared state**: Valkey is required for session sharing and rate limiting. The cross-worker event dispatch layer uses Valkey pub/sub on `plexichat:events:cross_worker`.
-- **Database**: PostgreSQL handles concurrent connections well.
-- **Media storage**: Requires a shared filesystem or S3-compatible service.
-
-### Load balancer configuration
-
-- **Sticky sessions**: Required for WebSocket connections, not required for the REST API.
-- **Health checks**: Use `GET /api/v1/ready` for readiness and `GET /api/v1/health` for liveness.
-- **WebSocket support**: Ensure the proxy supports WebSocket upgrades.
-- **Timeouts**: Configure appropriate read and write timeouts.
-
-## Troubleshooting resources
-
-### Log locations
-
-- **Application**: `~/.plexichat/logs/`, rotated automatically.
-- **System**: `/var/log/` for system services.
-- **Database**: PostgreSQL logs in the `pg_log/` directory.
-- **Valkey**: Valkey logs in the configured log file.
-
-### Diagnostic commands
-
-```bash
-# Check service status
-docker compose ps
-
-# View recent logs
-docker compose logs -f backend
-
-# Test connectivity (canonical endpoints)
-curl -f http://localhost:8000/api/v1/ready
-curl -f http://localhost:8000/api/v1/health
-curl -f http://localhost:8000/api/v1/version
-curl -f http://localhost:8000/api/v1/status
-
-# WebSocket gateway (use wscat or similar)
-wscat -c ws://localhost:8000/gateway
-
-# Check resource usage
-htop
-df -h
-free -h
-```
-
-For configuration details, see the [Configuration overview](../configuration.md) and [Default configuration reference](../default-config.md). For performance guidance, see [Performance tuning](../performance.md).
+- [Deployment overview](overview.md) and [getting started](getting-started.md)
+- [Docker deployment](docker/index.md), [production setup](docker/production-setup.md), and [troubleshooting](docker/troubleshooting.md)
+- [Versioning and updates](versioning.md)
+- [Configuration overview](../configuration.md) and [default configuration reference](../default-config.md)
+- [Performance tuning](../performance.md), [rate limiting configuration](configuration/config-rate-limiting.md), and the [admin panel guide](../admin/index.md)

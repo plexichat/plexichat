@@ -22,6 +22,8 @@ from typing import Any, List, Optional, Tuple
 import utils.config as config
 import utils.logger as logger
 
+from src.runtime_paths import RuntimePathError, config_base_dir, resolve_config_path
+
 from .chain_validation import (
     TLSChainError,
     invalidate_validation_cache,
@@ -51,28 +53,22 @@ class TLSConfigError(RuntimeError):
 
 
 def get_default_cert_dir() -> Path:
-    """Get the default certificate directory."""
-    return Path.home() / ".plexichat" / "certs"
+    """Get the default certificate directory (platform config base)."""
+    return config_base_dir() / "certs"
 
 
-def _normalize_path(path: str) -> str:
+def _normalize_path(path: str, key: str = "tls.path") -> str:
     raw = str(path)
-    expanded = os.path.expanduser(raw)
-    normalized = os.path.abspath(expanded)
-    # A bare relative filename (e.g. "cert.pem") resolves against the
-    # process working directory, which is fragile for a service: systemd and
-    # containers start with a different cwd than an interactive shell, so the
-    # certificate lands somewhere unexpected (Agent 33 F7). This is not a
-    # crash (``abspath`` always yields a non-empty parent), but surfacing the
-    # resolved location lets operators spot a misconfigured path instead of
-    # silently writing key material relative to a moving target.
-    if not os.path.isabs(expanded):
+    if not os.path.isabs(os.path.expanduser(raw)):
         logger.warning(
-            f"Relative TLS path '{raw}' resolved against the process working "
-            f"directory to '{normalized}'; prefer an absolute path or the "
-            f"default cert_dir so certificate locations do not depend on cwd."
+            f"Relative TLS path '{raw}' is resolved against the platform "
+            f"config directory, not the process working directory, so "
+            f"certificate locations stay stable under systemd and containers."
         )
-    return normalized
+    try:
+        return str(resolve_config_path(key, raw, base=config_base_dir()))
+    except RuntimePathError as exc:
+        raise TLSConfigError(str(exc)) from exc
 
 
 def _ensure_parent_dir(path: str) -> None:
@@ -183,12 +179,14 @@ def ensure_certificates(
     cert_path = _normalize_path(
         cert_source
         if isinstance(cert_source, str) and cert_source
-        else str(cert_dir / "server.crt")
+        else str(cert_dir / "server.crt"),
+        key="tls.cert_path",
     )
     key_path = _normalize_path(
         key_source
         if isinstance(key_source, str) and key_source
-        else str(cert_dir / "server.key")
+        else str(cert_dir / "server.key"),
+        key="tls.key_path",
     )
 
     validity_days = _validate_validity_days(tls_config.get("cert_days", validity_days))
@@ -470,8 +468,8 @@ def get_ssl_context(
             validate_config_path_tokens(source, field=field)
         except TLSPathError as exc:
             raise TLSConfigError(str(exc)) from exc
-    cert_path = _normalize_path(cert_path)
-    key_path = _normalize_path(key_path)
+    cert_path = _normalize_path(cert_path, key="tls.cert_path")
+    key_path = _normalize_path(key_path, key="tls.key_path")
     if not os.path.exists(cert_path):
         raise FileNotFoundError(f"Certificate not found: {cert_path}")
     if not os.path.exists(key_path):
@@ -530,8 +528,8 @@ def get_tls_config() -> dict:
             except TLSPathError as exc:
                 raise TLSConfigError(str(exc)) from exc
 
-        cert_path = _normalize_path(cert_path)
-        key_path = _normalize_path(key_path)
+        cert_path = _normalize_path(cert_path, key="tls.cert_path")
+        key_path = _normalize_path(key_path, key="tls.key_path")
 
         if not os.path.isfile(cert_path):
             raise TLSConfigError(f"TLS certificate not found: {cert_path}")

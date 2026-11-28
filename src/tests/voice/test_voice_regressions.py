@@ -318,7 +318,7 @@ class TestIceCandidateStateTransition:
         result = manager.handle_ice_candidate(
             1,
             7,
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
             "audio",
             0,
         )
@@ -334,7 +334,7 @@ class TestIceCandidateStateTransition:
             manager.handle_ice_candidate(
                 1,
                 7,
-                "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+                "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
                 "audio",
                 0,
             )
@@ -353,7 +353,7 @@ class TestIceCandidateStateTransition:
         result = manager.handle_ice_candidate(
             1,
             99,
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
             "audio",
             0,
         )

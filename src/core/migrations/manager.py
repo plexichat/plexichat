@@ -95,6 +95,23 @@ def _migration_status_cache_key(manager: "MigrationManager") -> str:
     return f"migration_status:{scope}:status"
 
 
+# The status cache key is a pure function of the database instance's config,
+# which is fixed for the lifetime of a manager. The @cached key_builder ran on
+# every get_migration_status() call (cache hits included), and the integrity
+# verdict stamp re-derived it again, so a single admin status request parsed
+# the same config and resolved the same sqlite path repeatedly. Memoize the
+# derived string on the manager: the key value is unchanged, so per-database
+# isolation (M8) and the ``migration_status:*`` invalidation prefix still hold.
+def _memoized_status_cache_key(manager: "MigrationManager") -> str:
+    key = getattr(manager, "_status_cache_key", None)
+    if key is None:
+        # A benign race can compute the same key twice; it is a pure function
+        # of immutable config, so no lock is needed for correctness.
+        key = _migration_status_cache_key(manager)
+        manager._status_cache_key = key
+    return key
+
+
 class Migration:
     """Represents a single migration with metadata."""
 
@@ -134,13 +151,18 @@ class MigrationManager:
             db: Database instance from plexichat.src.core.database
         """
         self.db = db
+        # Derived lazily and reused: the DB-scoped status cache key is the
+        # same for every call on this manager (config is immutable per DB).
+        self._status_cache_key: Optional[str] = None
         self.tracker = MigrationTracker(db)
         self.migrations_dir = Path(__file__).parent / "migrations"
 
         # Ensure migrations directory exists
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
 
-    def get_pending_migrations(self) -> List[Migration]:
+    def get_pending_migrations(
+        self, applied: Optional[List[str]] = None
+    ) -> List[Migration]:
         """
         Get list of pending migrations not yet applied.
 
@@ -152,7 +174,11 @@ class MigrationManager:
         """
         self.tracker.ensure_table_exists()
 
-        applied = self.tracker.get_applied_migrations()
+        # Status assembly already read the applied list; reuse it so the
+        # same SELECT is not issued twice for one request. Callers that
+        # do not have it still get a fresh read.
+        if applied is None:
+            applied = self.tracker.get_applied_migrations()
         applied_set = set(applied)
         logger.info(f"Currently applied migrations: {applied_set}")
 
@@ -300,21 +326,6 @@ class MigrationManager:
             ValueError: If migration not found or validation fails
             Exception: If migration execution fails
         """
-        pending = self.get_pending_migrations()
-        migration = None
-
-        for m in pending:
-            if m.version == version:
-                migration = m
-                break
-
-        if migration is None:
-            raise ValueError(f"Migration {version} not found in pending migrations")
-
-        # Validate dependencies
-        applied = self.tracker.get_applied_migrations()
-        self.validate_dependencies(migration, applied)
-
         # Serialize single-migration runs with batch runs (same lock path).
         # Without this, an admin API apply_migration races apply_all_pending.
         if not dry_run:
@@ -324,6 +335,27 @@ class MigrationManager:
                 )
 
         try:
+            # Resolve the pending snapshot while holding the lock. Reading it
+            # before the lock allowed a caller that waited for the lock to
+            # execute a migration another worker had already applied
+            # (double-apply), or to validate dependencies against stale state
+            # (out-of-order). A version that became applied while we waited is
+            # no longer pending here and is refused.
+            applied = self.tracker.get_applied_migrations()
+            pending = self.get_pending_migrations(applied)
+            migration = None
+
+            for m in pending:
+                if m.version == version:
+                    migration = m
+                    break
+
+            if migration is None:
+                raise ValueError(f"Migration {version} not found in pending migrations")
+
+            # Validate dependencies against the same locked snapshot.
+            self.validate_dependencies(migration, applied)
+
             # Check if irreversible migration can be run (skip for dry-run).
             # The gate check only PEEKS at the emergency override so read-only
             # callers never burn it; when the gate passes via override the
@@ -543,7 +575,7 @@ class MigrationManager:
             # Always release the lock we took above.
             self.tracker.release_lock()
 
-    @cached(ttl=15, prefix="migration_status", key_builder=_migration_status_cache_key)
+    @cached(ttl=15, prefix="migration_status", key_builder=_memoized_status_cache_key)
     def get_migration_status(self) -> Dict[str, Any]:
         """
         Get current migration status (cached for 15s to reduce admin dashboard DB load).
@@ -554,7 +586,7 @@ class MigrationManager:
         self.tracker.ensure_table_exists()
 
         applied = self.tracker.get_applied_migrations()
-        pending = self.get_pending_migrations()
+        pending = self.get_pending_migrations(applied)
         records = self.tracker.get_all_migration_records()
 
         failed = [r for r in records if r["status"] == "failed"]
@@ -595,7 +627,7 @@ class MigrationManager:
             return results
 
         stamp = (
-            _migration_status_cache_key(self),
+            _memoized_status_cache_key(self),
             tuple(
                 (record.get("version"), record.get("status"), record.get("checksum"))
                 for record in records

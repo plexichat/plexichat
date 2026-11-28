@@ -260,6 +260,55 @@ class TestStashUploadRoute:
         )
         assert resp.status_code == 413, resp.text
 
+    def test_upload_caps_http_body_before_buffering(self, monkeypatch):
+        """The encoded ceiling must be enforced while streaming the body.
+
+        A Pydantic body parameter used to let FastAPI buffer the whole JSON
+        document (including an arbitrarily large base64 ``content`` field)
+        before the route's ceiling ran. Drive the handler with a streaming
+        request and prove it aborts at the first over-limit chunk instead of
+        draining the payload into memory.
+        """
+        import asyncio
+
+        from fastapi import HTTPException, Request
+
+        import src.api.routes.suite.stash as stash_pkg
+        from src.api.routes.suite.stash import uploads as uploads_mod
+
+        monkeypatch.setattr(stash_pkg, "MAX_UPLOAD_ENCODED_LEN", 128)
+        monkeypatch.setattr(uploads_mod, "_STASH_BODY_JSON_OVERHEAD", 64)
+        # HTTP body ceiling = 128 + 64 = 192 bytes.
+
+        chunks = [b"x" * 64] * 20
+        delivered = []
+
+        async def receive():
+            if len(delivered) >= len(chunks):
+                payload, more = b"", False
+            else:
+                payload, more = chunks[len(delivered)], True
+            delivered.append(payload)
+            return {"type": "http.request", "body": payload, "more_body": more}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/suite/stash/upload",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+            },
+            receive,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(uploads_mod.upload_file(request=request, current_user=None))
+        assert exc.value.status_code == 413
+        # Three 64-byte chunks reach the ceiling exactly; the fourth crosses
+        # it and aborts. The remaining body is never requested at all.
+        assert len(delivered) == 4
+
     def test_upload_rejects_oversized_base64_payload(
         self, stash_media_dir, test_client, stash_enabled, auth_manager, monkeypatch
     ):

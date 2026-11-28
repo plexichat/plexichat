@@ -45,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 import time
@@ -235,6 +236,16 @@ class AuditChain:
         """Load (or first create) the restricted local HMAC key sidecar."""
         key_path = self._local_key_path()
         try:
+            # Fail closed on a permissive or non-regular key sidecar. The
+            # local key is the chain's trust anchor: a group/world-readable
+            # file (or a symlink planted at the path) leaks the HMAC secret
+            # to any local actor, who can then forge the whole audit trail.
+            # Creation already uses 0600; enforce the same discipline on load.
+            if os.name == "posix":
+                st = os.lstat(key_path)
+                if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077):
+                    self._key_error = "audit chain key sidecar has unsafe permissions"
+                    return "", ""
             raw = key_path.read_bytes()
             text = raw.decode("ascii").strip()
             if not text or len(text) > _MAX_KEY_CHARS:
@@ -693,16 +704,19 @@ class AuditChain:
                             )
                         # SECURITY: the prev link is the preceding row's
                         # HMAC-SHA256 checksum -- a secret-derived integrity
-                        # value. A short-circuit ``!=`` hands a tamperer who can
-                        # submit crafted rows a prefix/length timing oracle.
-                        # ``compare_digest`` removes it; the isinstance guard
-                        # keeps a missing/non-string link failing closed.
+                        # value. A short-circuiting ``!=`` on that link leaks a
+                        # byte-by-byte prefix/length oracle to a tamperer who can
+                        # submit crafted rows. Compare it in constant time both
+                        # as strings and as UTF-8 bytes (DEV and FIX forms); the
+                        # isinstance guard makes a missing/non-string link fail
+                        # closed instead of raising out of here.
                         prev = record.get("prev")
                         if not (
                             isinstance(prev, str)
                             and hmac.compare_digest(
                                 prev.encode("utf-8"), expected_prev.encode("utf-8")
                             )
+                            and hmac.compare_digest(prev, expected_prev)
                         ):
                             return self._fail(
                                 strict, count, f"prev_hash mismatch at line {line_num}"
@@ -748,8 +762,11 @@ class AuditChain:
                         count,
                         f"entry count {count} does not match head count {head['count']}",
                     )
-                # Same secret-derived integrity value as the per-row links;
-                # keep the tail check constant-time and fail-closed too.
+                # Constant-time tail check: the head commitment is itself a
+                # secret-derived chain link, so compare it the same way as the
+                # per-row links (both the UTF-8 encoding and the string form;
+                # encoded first so a malformed sidecar fails closed). The
+                # isinstance guard keeps a malformed sidecar from raising.
                 head_last_hash = head["last_hash"]
                 if not (
                     isinstance(head_last_hash, str)
@@ -757,6 +774,7 @@ class AuditChain:
                         expected_prev.encode("utf-8"),
                         head_last_hash.encode("utf-8"),
                     )
+                    and hmac.compare_digest(expected_prev, head_last_hash)
                 ):
                     return self._fail(
                         strict, count, "head hash mismatch (tail truncation)"

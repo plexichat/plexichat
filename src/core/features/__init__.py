@@ -797,6 +797,38 @@ def get_user_badges(user_id: int) -> List[str]:
 # === Admin Functions ===
 
 
+def _validated_feature_id(value: Any, field: str) -> int:
+    """Return a genuine snowflake id for a feature-write actor or target.
+
+    ``set_user_features`` (and the badge helpers) are public core helpers that
+    are also callable directly, with no HTTP validation layer. ``admin_id`` is
+    written verbatim into ``user_features.granted_by`` and ``user_id`` into
+    ``user_features.user_id``; both columns have INTEGER affinity, which
+    promotes coercible values into a *different, real* account id (``True`` ->
+    1, ``"7"`` -> 7, ``7.9`` -> 7). A direct core caller could therefore
+    attribute a privileged tier/feature mutation to an account that never
+    made it.
+
+    Reject bools, floats, junk, negatives and out-of-range values. Canonical
+    decimal strings are normalised to a genuine ``int`` because the HTTP
+    layer's ``SnowflakeID`` is a ``str`` subclass. ``0`` is retained as the
+    internal/system actor used by ``core.admin.update_user_tier``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if type(value) is int:
+        ident = value
+    elif isinstance(value, str):
+        if not value or not all("0" <= ch <= "9" for ch in value):
+            raise ValueError(f"invalid {field}")
+        ident = int(value)
+    else:
+        raise ValueError(f"invalid {field}")
+    if not 0 <= ident <= SNOWFLAKE_MAX:
+        raise ValueError(f"invalid {field}")
+    return ident
+
+
 def set_user_features(
     user_id: int,
     admin_id: int,
@@ -817,6 +849,9 @@ def set_user_features(
     Returns:
         Updated UserFeatures object
     """
+    user_id = _validated_feature_id(user_id, "user_id")
+    admin_id = _validated_feature_id(admin_id, "admin_id")
+
     db = _get_db()
 
     # Validate tier if provided
@@ -927,6 +962,9 @@ def add_badge(user_id: int, admin_id: int, badge: str) -> List[str]:
     Returns:
         Updated list of badges
     """
+    user_id = _validated_feature_id(user_id, "user_id")
+    admin_id = _validated_feature_id(admin_id, "admin_id")
+
     db = _get_db()
 
     badge = validate_feature_key(badge, field="badge")
@@ -981,6 +1019,9 @@ def remove_badge(user_id: int, admin_id: int, badge: str) -> List[str]:
     Returns:
         Updated list of badges
     """
+    user_id = _validated_feature_id(user_id, "user_id")
+    admin_id = _validated_feature_id(admin_id, "admin_id")
+
     db = _get_db()
 
     features = get_user_features(user_id)

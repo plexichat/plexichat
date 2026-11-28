@@ -4,10 +4,43 @@ Event models - Dataclasses for all event types.
 
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
+import threading
 import time
 
 from src.core.base import SnowflakeID
 from .types import EventType
+
+
+class _MonotonicWallClockMs:
+    """Wall-clock milliseconds that never regress inside one process.
+
+    ``Event.timestamp`` doubles as the cross-worker ordering stamp: a receiving
+    worker drops an event whose stamp predates the newest one it applied for the
+    same resource. A wall clock that steps backwards (NTP correction, VM resume)
+    would give a logically newer local event a smaller stamp and have it dropped
+    as stale. Clamp to the high-water mark so publication order is monotonic
+    while staying on the wall-clock scale shared by every worker in the cluster.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last = 0
+
+    def __call__(self) -> int:
+        # Resolve the clock at call time so it stays patchable in tests.
+        now = int(time.time() * 1000)
+        with self._lock:
+            if now > self._last:
+                self._last = now
+            return self._last
+
+
+_event_clock = _MonotonicWallClockMs()
+
+
+def _event_timestamp() -> int:
+    """Monotonic publication stamp in milliseconds (wall-clock scale)."""
+    return _event_clock()
 
 
 @dataclass
@@ -16,7 +49,7 @@ class Event:
 
     event_type: EventType
     data: Dict[str, Any]
-    timestamp: int = field(default_factory=lambda: int(time.time() * 1000))
+    timestamp: int = field(default_factory=_event_timestamp)
     server_id: Optional[SnowflakeID] = None
     channel_id: Optional[SnowflakeID] = None
     user_id: Optional[SnowflakeID] = None

@@ -17,6 +17,14 @@ from .common import SnowflakeID
 #: hasher or verifier before the policy check runs.
 MAX_PASSWORD_INPUT_LENGTH = 1024
 
+#: Structural ceiling for a login identifier. The field accepts either a
+#: username (bounded to 32 at registration) or an email address (254 per
+#: RFC 5321 and ``MAX_EMAIL_LENGTH``); the larger value is used so a valid
+#: email login is not refused. Without a ceiling a multi-megabyte value is
+#: materialized by Pydantic and pushed through the username-blacklist and DB
+#: lookup paths before rate limiting or credential checks can reject it.
+MAX_LOGIN_IDENTIFIER_LENGTH = 254
+
 
 class RegisterRequest(BaseModel):
     username: UIText = Field(..., min_length=3, max_length=32, description="Username")
@@ -41,7 +49,11 @@ class LoginRequest(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    username: UIText = Field(..., description="Username or email")
+    username: UIText = Field(
+        ...,
+        max_length=MAX_LOGIN_IDENTIFIER_LENGTH,
+        description="Username or email",
+    )
     password: str = Field(
         ..., min_length=1, max_length=MAX_PASSWORD_INPUT_LENGTH, description="Password"
     )

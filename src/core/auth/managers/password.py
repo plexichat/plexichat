@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, List
 
 from ..exceptions import (
     UserNotFoundError,
@@ -18,6 +18,13 @@ import utils.logger as logger
 from .protocol import AuthManagerProtocol
 
 from src.core.security.hardening import HardeningViolation, require_http_url
+
+
+# A single credential reset must never put an unbounded list of session ids on
+# the cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# larger revocations into several bounded events.
+_MAX_PASSWORD_RESET_REVOCATION_SESSIONS = 256
 
 
 def _validated_reset_client_url(reset_cfg: dict) -> str:
@@ -75,6 +82,61 @@ def _require_reset_token_issuer_active(db: Any, user_id: Any) -> bool:
     if str(status or "active").lower() not in ("active", "none", ""):
         return False
     return True
+
+
+def _emit_password_reset_revocation(user_id: int, session_ids: List[int]) -> None:
+    """Publish a bounded session-revocation ``SECURITY_ALERT`` for siblings.
+
+    ``reset_password`` revokes the rows and closes the local worker's sockets,
+    but a dispatcher only knows sockets in its own process. Without this
+    publication an already-open socket on a sibling worker stays authenticated
+    until its own per-socket re-check/expiry. ``password_change`` is a
+    recognised server-side revocation action on every worker (see
+    ``_cross_worker_revocation_target``); the explicit ``detail.revoke`` marker
+    and exact ``session_ids`` bound the close to just the revoked sessions, so
+    a replay cannot close a socket established under a newer session id.
+
+    Non-raising: the reset has already committed by the time this runs. Ids are
+    chunked so no envelope is unbounded.
+    """
+    if not session_ids:
+        return
+    try:
+        from src.core.events.gateway_emit import emit_security_alert
+
+        ids = [int(sid) for sid in session_ids]
+        for start in range(0, len(ids), _MAX_PASSWORD_RESET_REVOCATION_SESSIONS):
+            emit_security_alert(
+                user_id,
+                "password_change",
+                detail={
+                    "revoke": True,
+                    "session_ids": ids[
+                        start : start + _MAX_PASSWORD_RESET_REVOCATION_SESSIONS
+                    ],
+                },
+            )
+    except Exception as exc:
+        # The reset already committed; an alert failure is advisory.
+        logger.debug(f"password reset revocation alert not emitted: {exc}")
+
+
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report None or -1 when it cannot determine the
+    affected row count. Neither means the row was updated, so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale password check
+    overwrite a credential rotated between the read and the write. ``bool``
+    is excluded explicitly: it is an int subclass but never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
+
 
 class PasswordMixin(AuthManagerProtocol):
     def _invalidate_trusted_devices(self, user_id: int) -> None:
@@ -154,10 +216,26 @@ class PasswordMixin(AuthManagerProtocol):
         # current pepper/params now that the plaintext is proven correct.
         try:
             if self.crypto.needs_rehash(stored):
-                self._db.execute(
-                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                    (self.crypto.hash_password(password), user_id),
+                # SECURITY: CAS the transparent upgrade against the exact hash
+                # proven correct above. That check reads a snapshot of
+                # ``password_hash``; a sibling worker rotating the credential
+                # between the read and this write used to be overwritten with a
+                # hash of the OLD password, silently defeating the rotation (an
+                # attacker holding the old password could revert a victim's
+                # password change by racing a step-up verification). Re-stating
+                # the verified hash in the WHERE makes the write atomic with the
+                # decision: no matched row, or a driver that cannot report an
+                # affirmative integer row count, denies the upgrade so no
+                # credential is clobbered. ``bool`` is excluded explicitly.
+                cursor = self._db.execute(
+                    "UPDATE auth_users SET password_hash = ? "
+                    "WHERE id = ? AND password_hash = ?",
+                    (self.crypto.hash_password(password), user_id, stored),
                 )
+                if not _conditional_update_consumed(cursor):
+                    logger.debug(
+                        "opportunistic rehash denied: credential changed concurrently"
+                    )
         except Exception as exc:
             # The password was proven correct, so verification still succeeds;
             # the missed upgrade must not disappear silently.
@@ -196,10 +274,29 @@ class PasswordMixin(AuthManagerProtocol):
             # redeemed after the change and mint a fresh grant that escapes
             # the revoke above.
             self._revoke_oauth_codes(user_id)
-            self._db.execute(
-                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                (self.crypto.hash_password(new), user_id),
+            # A password rotation is a credential transition: the 2FA
+            # backup/recovery codes minted under the old credential are
+            # standalone second factors, so a code copied alongside the old
+            # password would keep working after the victim recovered the
+            # account. Retire the stored digests in the same write as the new
+            # hash. 2FA stays enabled; fresh codes can be minted with the new
+            # password.
+            # SECURITY: CAS the rotation against the exact credential that was
+            # verified above. The SELECT and verify operate on a snapshot of
+            # ``password_hash``; a sibling worker that rotates the credential
+            # between that read and this write would otherwise be silently
+            # overwritten by the stale decision (including its backup-code
+            # reset). Re-stating the verified hash in the WHERE makes the
+            # authorization atomic with the write: zero matched rows means the
+            # snapshot went stale, so deny. Inside the transaction a denied CAS
+            # raises below and rolls back every revocation already performed.
+            cursor = self._db.execute(
+                "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL "
+                "WHERE id = ? AND password_hash = ?",
+                (self.crypto.hash_password(new), user_id, user["password_hash"]),
             )
+            if not _conditional_update_consumed(cursor):
+                raise InvalidCredentialsError("Password changed concurrently; retry")
             self._db.execute(
                 "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
             )
@@ -433,9 +530,16 @@ class PasswordMixin(AuthManagerProtocol):
             # single-use claim. Treating it as "not zero" let every replay rotate
             # the credential (OAuth code exchange and poll voting already deny on
             # an unknown rowcount for this reason). Only an affirmative ``>= 1``
-            # may proceed past the guarded UPDATE.
+            # may proceed past the guarded UPDATE. ``bool`` is an ``int``
+            # subclass but is never an affected-row count, so reject it
+            # explicitly: a driver/wrapper reporting ``True`` must not count
+            # as a won single-use claim.
             rowcount = getattr(cursor, "rowcount", None)
-            if not isinstance(rowcount, int) or rowcount < 1:
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
                 raise TokenInvalidError("Invalid token")
             # A successful reset is a credential change: retire every other
             # outstanding reset link for this user. The single-active-token
@@ -454,8 +558,12 @@ class PasswordMixin(AuthManagerProtocol):
             # Same transition must consume unspent authorization codes, or the
             # recovered account immediately gains a fresh grant via a stale code.
             self._revoke_oauth_codes(rec["user_id"])
+            # Same credential-transition rule as an intentional change: the
+            # reset invalidates any 2FA backup/recovery codes issued under the
+            # old password, which are independent second factors and would
+            # otherwise survive the recovery.
             self._db.execute(
-                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL WHERE id = ?",
                 (self.crypto.hash_password(new_password), rec["user_id"]),
             )
             # Capture the sessions about to be revoked so the cross-worker
@@ -524,6 +632,10 @@ class PasswordMixin(AuthManagerProtocol):
             )
         except Exception as exc:
             logger.debug(f"password reset revocation alert failed: {exc}")
+        # The local close above only reaches sockets in this worker. Publish a
+        # bounded revocation so every sibling worker closes its own matching
+        # sockets server-side, exactly as an intentional password change does.
+        _emit_password_reset_revocation(rec["user_id"], revoked_ids)
         invalidate_pattern(f"user_data:{rec['user_id']}*")
         invalidate_pattern(f"user_api:{rec['user_id']}*")
         return True

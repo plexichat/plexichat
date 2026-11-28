@@ -1,0 +1,126 @@
+"""SEC-201: a credential rotation must claim the verified snapshot before it
+mints a successor row.
+
+``rotate_api_access_token`` reads the live token row (the authority snapshot),
+then revokes it and inserts a replacement. When the revoke did not re-assert
+the verified values and did not check its row count, two concurrent rotations
+both minted a successor: the loser's revoke silently matched no row, yet the
+loser still returned a live orphan credential to its caller. These tests drive
+that interleaving on an in-memory SQLite database and pin the fail-closed
+handling of zero/unknown/boolean row counts.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+pytestmark = [pytest.mark.auth, pytest.mark.security]
+
+_CLAIM_SQL = "UPDATE auth_api_access_tokens SET revoked = 1"
+_NO_OVERRIDE = object()
+
+
+class _CursorProxy:
+    """Execute the real SQL but report a hostile ``rowcount``."""
+
+    def __init__(self, inner, rowcount):
+        self._inner = inner
+        self.rowcount = rowcount
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE, peer_wins=False):
+    real_execute = db.execute
+    seen = {"n": 0}
+
+    def execute(sql, params=()):
+        if isinstance(sql, str) and sql.startswith(_CLAIM_SQL) and "token_index" in sql:
+            seen["n"] += 1
+            if peer_wins and seen["n"] == 1:
+                # A peer worker wins: it revokes the exact row and mints its own
+                # successor before our guarded claim lands.
+                real_execute(
+                    "UPDATE auth_api_access_tokens SET revoked = 1 "
+                    "WHERE id = ? AND revoked = 0",
+                    (params[2],),
+                )
+                real_execute(
+                    "INSERT INTO auth_api_access_tokens "
+                    "(id, name, description, token_index, token_encrypted, "
+                    "created_by, created_at, expires_at, scope_mode) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        987654321001,
+                        "sec201-peer-successor",
+                        None,
+                        "sec201-peer-blind-index",
+                        "sec201-peer-secret",
+                        9,
+                        1,
+                        None,
+                        "none",
+                    ),
+                )
+            cursor = real_execute(sql, params)
+            if rowcount is not _NO_OVERRIDE:
+                return _CursorProxy(cursor, rowcount)
+            return cursor
+        return real_execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", execute)
+    return seen
+
+
+def _manager_db(auth_manager):
+    """The DB instance actually held by the AuthManager (not the fixture's)."""
+    return auth_manager._get_manager()._db
+
+
+def test_rotation_losing_race_is_denied_without_orphan_successor(
+    auth_manager, db, monkeypatch
+):
+    token = auth_manager.create_api_access_token("sec201-race", created_by=1)
+    mgr_db = _manager_db(auth_manager)
+    seen = _intercept_claim(monkeypatch, mgr_db, peer_wins=True)
+
+    rotated = auth_manager.rotate_api_access_token(token.id, rotated_by=2)
+
+    assert seen["n"] == 1, "the guarded claim must actually be exercised"
+    assert rotated is None, "the loser must be denied, not handed an orphan"
+    assert mgr_db.fetch_all(
+        "SELECT id FROM auth_api_access_tokens WHERE name = ?",
+        ("sec201-peer-successor",),
+    ), "the winning peer's successor must exist (non-vacuity)"
+    assert mgr_db.fetch_all(
+        "SELECT id FROM auth_api_access_tokens WHERE created_by = 2"
+    ) == [], "the losing rotation minted a successor credential"
+
+
+@pytest.mark.parametrize("reported", [None, True])
+def test_unknown_or_bool_rowcount_denies_rotation(
+    auth_manager, db, monkeypatch, reported
+):
+    token = auth_manager.create_api_access_token("sec201-rowcount", created_by=1)
+    mgr_db = _manager_db(auth_manager)
+    seen = _intercept_claim(monkeypatch, mgr_db, rowcount=reported)
+
+    rotated = auth_manager.rotate_api_access_token(token.id, rotated_by=2)
+
+    assert seen["n"] == 1
+    assert rotated is None, f"rowcount={reported!r} must not count as a claim"
+    assert mgr_db.fetch_all(
+        "SELECT id FROM auth_api_access_tokens WHERE created_by = 2"
+    ) == [], "no successor may be minted on an untrustworthy row count"
+
+
+def test_uncontested_rotation_still_mints_one_successor(auth_manager, db):
+    """Non-vacuity: a normal rotation is unaffected by the new claim."""
+    token = auth_manager.create_api_access_token("sec201-normal", created_by=1)
+    rotated = auth_manager.rotate_api_access_token(token.id, rotated_by=2)
+
+    assert rotated is not None
+    assert rotated.id != token.id
+    old = auth_manager.get_api_access_token(token.id)
+    assert old.revoked is True

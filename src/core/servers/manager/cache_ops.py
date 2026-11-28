@@ -11,6 +11,11 @@ from ..exceptions import (
 from .protocol import ServerProtocol
 
 
+# Sentinel for ``_get_member_role_rows``: "caller did not supply a member row".
+# A supplied ``None`` is an authoritative "no membership row", not a miss.
+_MEMBER_ROWS_UNSET = object()
+
+
 class CacheOpsMixin(ServerProtocol):
     """Mixin for cache and validation operations."""
 
@@ -122,7 +127,10 @@ class CacheOpsMixin(ServerProtocol):
         Role permission changes and role deletion affect every member who held
         the role, so the caches cannot be keyed to a single user. Clears both
         the bare ``perms:`` tier and the prefixed ``srv_permission:`` tier for
-        the whole server, plus the ``has_perm`` decorator tier.
+        the whole server, plus the ``has_perm`` decorator tier. It also drops
+        the cached ``Member`` role-id snapshots (``member_data:*``) and the
+        member-list/roster tiers, which otherwise keep serving a removed role
+        to HTTP readers and gateway member chunks until their TTL expires.
         """
         from src.core.database import invalidate_pattern
 
@@ -132,6 +140,19 @@ class CacheOpsMixin(ServerProtocol):
         invalidate_pattern(f"perms:*:{server_id}:*")
         invalidate_pattern(f"srv_permission:perms:*:{server_id}:*")
         invalidate_pattern("has_perm:*")
+        # A role-wide change also changes every holder's cached *Member*
+        # snapshot. ``MemberHandler.get_member`` memoises the member's role ids
+        # under ``member_data:*`` for 30s, and the roster tiers embed the same
+        # ids; deleting/editing/moving a role therefore kept the removed role
+        # in those payloads (including the gateway GUILD_MEMBERS_CHUNK roles)
+        # until TTL expiry -- a stale permission snapshot carried by live
+        # connections. Evict the member namespace and both roster tiers here,
+        # at the mutation boundary, alongside the RBAC epoch bump. These are
+        # conservative full-namespace clears: role mutations are rare, and a
+        # miss always recomputes from the authoritative tables (fail closed).
+        invalidate_pattern("member_data:*")
+        invalidate_pattern("server_members_api:*")
+        self._invalidate_roster_caches(server_id)
         # A role-wide change invalidates every member's channel-view decision
         # in the server; advancing the server epoch retires them all at once.
         get_channel_access_cache().bump(server_id)
@@ -312,7 +333,10 @@ class CacheOpsMixin(ServerProtocol):
         return name
 
     def _get_member_role_rows(
-        self, server_id: SnowflakeID, user_id: SnowflakeID
+        self,
+        server_id: SnowflakeID,
+        user_id: SnowflakeID,
+        member: Any = _MEMBER_ROWS_UNSET,
     ) -> List[Dict[str, Any]]:
         """Resolve a member's roles, memoized by identity and RBAC epoch.
 
@@ -322,19 +346,42 @@ class CacheOpsMixin(ServerProtocol):
         tables. The key includes server, user and the shared RBAC epoch, so no
         member's roles can be served for another and a revoked role becomes
         unreachable the moment its mutation bumps the epoch.
+
+        ``member`` is the optional authoritative member row already loaded by
+        the caller (see ``RolePermissionMixin.get_permissions``). On an L0 miss
+        it is reused instead of issuing another ``get_member`` for the same
+        pair; a caller that supplies it must have loaded it from this manager
+        for exactly these ids. ``None`` is a valid authoritative answer ("no
+        membership row") and is honoured as such, so the sentinel -- not
+        ``None`` -- distinguishes "not supplied" from "proved absent". Without
+        it the resolver fetches the row itself, preserving the old behaviour
+        for every other caller and the fail-closed empty-roles verdict.
         """
         from .member_role_rows_cache import (
             _MISS as _ROLE_ROWS_MISS,
             get_cached_member_role_rows,
+            member_role_rows_version,
             prime_member_role_rows,
         )
 
         sid, uid = int(server_id), int(user_id)
-        cached = get_cached_member_role_rows(sid, uid)
+        # Capture the decision identity BEFORE the slow, DB-backed resolver
+        # runs. ``prime_member_role_rows`` files under this exact version: if a
+        # role change / kick commits mid-resolution, its epoch bump retires the
+        # captured key so a PRE-revocation role set cannot be replayed under
+        # the NEW epoch for the rest of the TTL. Re-deriving the version at
+        # prime time would file the stale rows in the freshly invalidated
+        # namespace.
+        try:
+            version = member_role_rows_version(sid, uid)
+        except Exception:
+            version = None  # cache unusable: skip filing, never guess a version
+        cached = get_cached_member_role_rows(sid, uid, version)
         if cached is not _ROLE_ROWS_MISS:
             return cached
 
-        member = self.get_member(server_id, user_id)
+        if member is _MEMBER_ROWS_UNSET:
+            member = self.get_member(server_id, user_id)
         if not member:
             rows: List[Dict[str, Any]] = []
         else:
@@ -349,4 +396,4 @@ class CacheOpsMixin(ServerProtocol):
         # Freeze once and return the same immutable snapshot a cache hit
         # returns; role rows carry the permission vocabulary behind every
         # hierarchy decision, so no caller may hold a mutable handle to them.
-        return prime_member_role_rows(sid, uid, rows)
+        return prime_member_role_rows(sid, uid, rows, version)

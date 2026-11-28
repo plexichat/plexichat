@@ -15,14 +15,21 @@ from ...database.cache.request_local import coalesced_cache_get
 from ..models import SignedUrl
 from ..exceptions import SigningError, SignatureExpiredError, SignatureInvalidError
 
-# Hard ceiling on the lifetime of any signed media URL, in seconds (24h).
-# ``expires_in`` is supplied by callers, so an unbounded value could mint a
-# credential valid for years. That is especially dangerous for uid-less
-# (public) assets, which the serving route honours on the signature alone with
-# no per-file access re-check -- a long-lived URL becomes a near-permanent
-# bearer credential. Clamp the effective lifetime to this ceiling; negative
-# values are left untouched so callers can still mint an already-expired URL.
-MAX_SIGNED_URL_EXPIRY_SECONDS = 86400
+
+# A signed URL is a bearer credential. ``expires_in`` is a caller-supplied
+# signing input with no natural ceiling, so bound the effective lifetime
+# at mint time instead of trusting every caller (and every future one) to
+# pick a sane window. An unbounded value could mint a credential valid for
+# years -- especially dangerous for uid-less (public) assets, which the
+# serving route honours on the signature alone with no per-file access
+# re-check: a long-lived URL becomes a near-permanent bearer credential.
+# The attachment-serving route enforces the same ceiling when *accepting*
+# a signature; keeping it here also bounds native S3 presigns, which never
+# pass through that route at all.
+# Hard ceiling on the lifetime of any signed media URL: 24 hours.
+# Negative values are left untouched so callers can still mint an
+# already-expired URL.
+MAX_SIGNED_URL_EXPIRY_SECONDS = 86400  # 24 * 60 * 60
 
 
 class UrlSigner:
@@ -103,7 +110,8 @@ class UrlSigner:
         """Compute a signed URL without the per-request coalescing layer."""
         expiry_seconds = expires_in or self._default_expiry
         # A caller-supplied lifetime must never exceed the hard ceiling. Only
-        # clamp downwards: negative values intentionally produce expired URLs.
+        # clamp downwards: a negative (already-expired) value intentionally
+        # keeps producing an expired URL, never widened.
         if expiry_seconds > MAX_SIGNED_URL_EXPIRY_SECONDS:
             expiry_seconds = MAX_SIGNED_URL_EXPIRY_SECONDS
         now_ms = int(time.time() * 1000)
@@ -189,30 +197,35 @@ class UrlSigner:
 
         extra_data = {"uid": user_id} if user_id else None
 
-        # Check permutations: with and without leading slash
+        # Collect the same candidates in the same order as before, but sign
+        # each DISTINCT canonical data string only once. Canonicalisation in
+        # _build_signature_data strips scheme/netloc and leading slashes, so
+        # the path permutations and the full-URL fallback are almost always
+        # byte-identical; the old loop recomputed the same HMAC up to four
+        # times on every rejected (or legacy absolute) URL. Signing is pure,
+        # so this pass is observationally identical: the first matching
+        # candidate still accepts and no candidate is skipped.
+        candidates: list[str] = []
         for p in [path, path.lstrip("/"), "/" + path.lstrip("/")]:
             check_url = f"{p}{query}"
             expected_data = self._build_signature_data(
                 check_url, file_id, expires_at, extra_data
             )
-            expected_sig = self._generate_signature(expected_data)
-            if hmac.compare_digest(
-                signature.encode("utf-8", "ignore"), expected_sig.encode()
-            ):
-                return True, file_id
-
-        # Fallback to full URL check (for absolute signed URLs)
+            if expected_data not in candidates:
+                candidates.append(expected_data)
         expected_data_full = self._build_signature_data(
             base_url, file_id, expires_at, extra_data
         )
-        expected_sig_full = self._generate_signature(expected_data_full)
+        if expected_data_full not in candidates:
+            candidates.append(expected_data_full)
 
-        if not hmac.compare_digest(
-            signature.encode("utf-8", "ignore"), expected_sig_full.encode()
-        ):
-            raise SignatureInvalidError("Invalid signature")
+        sig_bytes = signature.encode("utf-8", "ignore")
+        for expected_data in candidates:
+            expected_sig = self._generate_signature(expected_data)
+            if hmac.compare_digest(sig_bytes, expected_sig.encode()):
+                return True, file_id
 
-        return True, file_id
+        raise SignatureInvalidError("Invalid signature")
 
     def _build_signature_data(
         self,

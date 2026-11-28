@@ -370,6 +370,17 @@ async def block_ip(request: Request, body: IPBlockRequest):
             "duration_hours": body.duration_hours,
         },
     )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.ip.block",
+        "ip_address",
+        details={
+            "ip_address": body.ip_address,
+            "reason": body.reason,
+            "duration_hours": body.duration_hours,
+        },
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -466,6 +477,14 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
         "access_token",
         int(token.id),
         {"name": body.name, "scope_mode": body.scope_mode},
+    )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.create",
+        "access_token",
+        target_id=token.id,
+        details={"name": body.name, "scope_mode": body.scope_mode},
     )
     return AccessTokenCreateResponse(
         token=token.token or "",
@@ -566,6 +585,20 @@ async def update_access_token(
         int(token_id),
         {"changed_fields": [k for k, v in body.model_dump().items() if v is not None]},
     )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.update",
+        "access_token",
+        target_id=token_id,
+        details={
+            "name": body.name,
+            "description": body.description,
+            "expires_at": body.expires_at,
+            "clear_expiry": body.clear_expiry,
+            "scope_mode": body.scope_mode,
+        },
+    )
     return _serialize_access_token(token)
 
 
@@ -621,6 +654,14 @@ async def rotate_access_token(
             status_code=404,
             detail={"error": {"code": 404, "message": "Access token not found"}},
         )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.rotate",
+        "access_token",
+        target_id=token_id,
+        details={"new_token_id": token.id},
+    )
     try:
         from src.utils.system_alerts import record_system_alert
 
@@ -703,6 +744,18 @@ async def add_access_token_scope(
             "value": body.value,
         },
     )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.scope.add",
+        "access_token_scope",
+        target_id=scope["id"],
+        details={
+            "token_id": token_id,
+            "scope_type": body.scope_type,
+            "value": body.value,
+        },
+    )
     return _serialize_access_token_scope(scope)
 
 
@@ -745,6 +798,14 @@ async def remove_access_token_scope(
         int(token_id),
         {"scope_id": str(scope_id)},
     )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.scope.remove",
+        "access_token_scope",
+        target_id=scope_id,
+        details={"token_id": token_id},
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -772,6 +833,14 @@ async def revoke_access_token(request: Request, token_id: SnowflakeIDParam):
             status_code=404,
             detail={"error": {"code": 404, "message": "Access token not found"}},
         )
+
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.revoke",
+        "access_token",
+        target_id=token_id,
+    )
 
     # Record as a system alert.
     try:
@@ -825,6 +894,14 @@ async def unrevoke_access_token(request: Request, token_id: SnowflakeIDParam):
             },
         )
 
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.unrevoke",
+        "access_token",
+        target_id=token_id,
+    )
+
     # Record as a system alert.
     try:
         from src.utils.system_alerts import record_system_alert
@@ -846,6 +923,13 @@ async def unrevoke_access_token(request: Request, token_id: SnowflakeIDParam):
         "access_token",
         int(token_id),
         None,
+    )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.token.unrevoke",
+        "access_token",
+        target_id=token_id,
     )
     return SuccessResponse(success=True, message=None)
 
@@ -889,6 +973,13 @@ async def unblock_ip(request: Request, ip_address: str):
         "ip_address",
         None,
         {"ip_address": candidate},
+    )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.ip.unblock",
+        "ip_address",
+        details={"ip_address": candidate},
     )
     return SuccessResponse(success=True, message=None)
 
@@ -963,6 +1054,17 @@ async def add_banned_username(request: Request, body: BannedUsernameCreate):
             "is_regex": body.is_regex,
         },
     )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.username.ban",
+        "banned_username",
+        details={
+            "pattern": body.pattern,
+            "reason": body.reason,
+            "is_regex": body.is_regex,
+        },
+    )
     return SuccessResponse(success=True, message=None)
 
 
@@ -998,6 +1100,13 @@ async def remove_banned_username(request: Request, pattern_id: SnowflakeIDParam)
         "banned_username",
         int(pattern_id),
         None,
+    )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.username.unban",
+        "banned_username",
+        target_id=pattern_id,
     )
     return SuccessResponse(success=True, message=None)
 
@@ -1094,6 +1203,13 @@ async def force_logout(request: Request, body: ForceLogoutRequest):
         from src.core import auth
 
         auth.logout_all(uid)
+        log_admin_mutation(
+            request,
+            admin_id,
+            "security.session.force_logout",
+            "user",
+            target_id=uid,
+        )
         # Broadcast via WebSocket
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -1204,6 +1320,14 @@ async def admin_lock_user(request: Request, body: UserLockRequest):
         from src.core import admin
 
         admin.lock_user(uid, body.duration_seconds)
+        log_admin_mutation(
+            request,
+            admin_id,
+            "security.session.lock",
+            "user",
+            target_id=uid,
+            details={"duration_seconds": body.duration_seconds},
+        )
         # Broadcast logout
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -1322,6 +1446,13 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
         log_admin_mutation(
             request, admin_id, "user.unlock", "user", uid, None
         )
+        log_admin_mutation(
+            request,
+            admin_id,
+            "security.session.unlock",
+            "user",
+            target_id=uid,
+        )
         return SuccessResponse(success=True, message=None)
     except ValueError:
         raise HTTPException(
@@ -1349,6 +1480,12 @@ async def logout_all_users(request: Request):
     auth.logout_all_users()
     log_admin_mutation(
         request, admin_id, "security.revoke_sessions", "system", None, {"scope": "all"}
+    )
+    log_admin_mutation(
+        request,
+        admin_id,
+        "security.session.logout_all",
+        "system",
     )
     try:
         from src.api.websocket import get_dispatcher, is_setup as ws_is_setup

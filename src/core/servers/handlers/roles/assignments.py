@@ -158,6 +158,30 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
         )
         return [_row_to_role(row) for row in rows]
 
+    def _invalidate_member_role_change_caches(
+        self, server_id: SnowflakeID, member_user_id: SnowflakeID
+    ) -> None:
+        """Retire every member/roster snapshot after a core role change.
+
+        Assigning or removing a role rewrites ``srv_member_roles`` for one
+        member. The core ``member_data:*`` snapshot and the ``srv_roster`` page
+        were dropped inline, but the HTTP roster response
+        (``server_members_api``, 30s TTL) is a *separate* per-viewer tier filled
+        from ``get_members``. Core-only callers -- onboarding whitelist grants,
+        bots and admin automation -- never traverse the HTTP route's
+        ``_invalidate_member_list_cache``, so a viewer kept the pre-change role
+        ids for the whole TTL. Sibling member writes (``update_member``), the
+        role-wide invalidation funnel, channel overrides and membership
+        revocation all evict this namespace; a role assignment must not be the
+        exception. This is a conservative eviction, never a grant: a miss
+        simply recomputes from the authoritative tables (fail closed).
+        """
+        from src.core.database import invalidate_pattern
+
+        invalidate_pattern("server_members_api:*")
+        invalidate_pattern(f"member_data:*{member_user_id}*")
+        self.manager._invalidate_roster_caches(server_id)
+
     def assign_role(
         self,
         user_id: SnowflakeID,
@@ -329,13 +353,12 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             self.manager._cache_invalidate(self.manager._permission_cache_prefix)
             invalidate_pattern(f"perms:{member_user_id}:{server_id}:*")
             invalidate_pattern("has_perm:*")
-            invalidate_pattern(f"member_data:*{member_user_id}*")
             # Retire the target member's cached channel-view decisions; a newly
             # assigned role can immediately widen (and later revoke) access.
             get_channel_access_cache().bump(server_id, member_user_id)
-            # The cached roster page embeds role ids, so a role change must
-            # evict it for every viewer of this server.
-            self.manager._invalidate_roster_caches(server_id)
+            # Fail-closed eviction of the member/roster snapshots at the
+            # mutation boundary (core callers bypass the HTTP helper).
+            self._invalidate_member_role_change_caches(server_id, member_user_id)
 
             self.manager._log_audit(
                 server_id,
@@ -474,13 +497,12 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
             self.manager._cache_invalidate(self.manager._permission_cache_prefix)
             invalidate_pattern(f"perms:{member_user_id}:{server_id}:*")
             invalidate_pattern("has_perm:*")
-            invalidate_pattern(f"member_data:*{member_user_id}*")
             # Retire the target member's cached channel-view decisions so a
             # removed role's access is revoked on the very next check.
             get_channel_access_cache().bump(server_id, member_user_id)
-            # The cached roster page embeds role ids, so a role change must
-            # evict it for every viewer of this server.
-            self.manager._invalidate_roster_caches(server_id)
+            # Fail-closed eviction of the member/roster snapshots at the
+            # mutation boundary (core callers bypass the HTTP helper).
+            self._invalidate_member_role_change_caches(server_id, member_user_id)
 
             self.manager._log_audit(
                 server_id,
@@ -700,9 +722,10 @@ class RoleAssignmentMixin(RoleHandlerProtocol):
                 self.manager._cache_invalidate(self.manager._permission_cache_prefix)
                 invalidate_pattern(f"perms:{user_id}:{server_id}:*")
                 invalidate_pattern("has_perm:*")
-                invalidate_pattern(f"member_data:*{user_id}*")
+                # Core-only onboarding grants bypass the HTTP role routes, so
+                # evict the member/roster snapshots here at the write boundary.
                 get_channel_access_cache().bump(server_id, user_id)
-                self.manager._invalidate_roster_caches(server_id)
+                self._invalidate_member_role_change_caches(server_id, user_id)
 
             self.db.commit()
         except Exception:

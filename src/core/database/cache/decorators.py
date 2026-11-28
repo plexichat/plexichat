@@ -10,6 +10,7 @@ keeps the legacy Valkey-first behaviour.
 
 import asyncio
 import inspect
+import json
 import math
 import threading
 import time
@@ -53,6 +54,106 @@ _L1_MAX_TTL_SECONDS = 30
 # ``_L1_MAX_TTL_SECONDS + _SWR_MAX_STALE_SECONDS`` after it was computed.
 _SWR_MAX_STALE_SECONDS = 15
 _SWR_DEFAULT_STALE_SECONDS = 5
+
+
+# --- Bounded decode of the cross-worker cache read ------------------------
+# The Valkey tier behind ``@cached`` is written by whichever worker computed
+# the value.  A sibling worker -- or any peer with cache-write access -- can
+# therefore place an arbitrary JSON document under any cache key.  The old
+# reader fed that raw text straight through ``get_json``'s ``json.loads`` and
+# then into ``reconstruct_object`` (recursive, allocation-heavy), and installed
+# it into this worker's process-local L1 *before* either step.  A deeply nested
+# or oversized document could exhaust this worker's stack/memory and poison
+# the L1 for every later read.  Decode under hard byte/shape bounds instead:
+# any violation is a cache MISS, so the caller recomputes from the
+# authoritative source (fail closed).
+MAX_CACHED_VALUE_BYTES = 1024 * 1024
+MAX_CACHED_VALUE_DEPTH = 32
+MAX_CACHED_VALUE_NODES = 16384
+MAX_CACHED_VALUE_STRING_CHARS = 512 * 1024
+MAX_CACHED_VALUE_KEY_CHARS = 512
+MAX_CACHED_VALUE_KEYS = 2048
+MAX_CACHED_VALUE_SEQUENCE = 8192
+
+
+def decode_cached_value(raw: Any) -> Optional[Any]:
+    """Return *raw* when it is within hard shape/size bounds, else ``None``.
+
+    ``None`` is the miss/violation sentinel: callers must recompute.  Accepts
+    raw JSON text/bytes (the byte ceiling is then applied *before*
+    ``json.loads``) as well as an already-decoded value.  The walk is iterative
+    so attacker-controlled nesting depth can never exhaust the Python stack.
+    ``raw`` is never mutated.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            text = (
+                bytes(raw).decode("utf-8")
+                if isinstance(raw, (bytes, bytearray))
+                else raw
+            )
+        except UnicodeDecodeError:
+            return None
+        # Pre-parse ceiling: a peer cannot pin unbounded json.loads work.
+        if len(text.encode("utf-8")) > MAX_CACHED_VALUE_BYTES:
+            return None
+        try:
+            value = json.loads(text)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    else:
+        value = raw
+
+    stack = [(value, 1)]
+    nodes = 0
+    total_bytes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_CACHED_VALUE_NODES or depth > MAX_CACHED_VALUE_DEPTH:
+            return None
+        if node is None or isinstance(node, bool):
+            total_bytes += 5
+        elif isinstance(node, int):
+            total_bytes += 20
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return None
+            total_bytes += 24
+        elif isinstance(node, str):
+            if len(node) > MAX_CACHED_VALUE_STRING_CHARS:
+                return None
+            encoded_len = len(node.encode("utf-8"))
+            if encoded_len > MAX_CACHED_VALUE_STRING_CHARS:
+                return None
+            total_bytes += encoded_len
+        elif isinstance(node, (list, tuple)):
+            if len(node) > MAX_CACHED_VALUE_SEQUENCE:
+                return None
+            total_bytes += 1
+            for item in node:
+                stack.append((item, depth + 1))
+        elif isinstance(node, dict):
+            if len(node) > MAX_CACHED_VALUE_KEYS:
+                return None
+            total_bytes += 1
+            for key, item in node.items():
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or len(key) > MAX_CACHED_VALUE_KEY_CHARS
+                ):
+                    return None
+                total_bytes += len(key.encode("utf-8"))
+                stack.append((item, depth + 1))
+        else:
+            # Unexpected Python object from the shared cache: refuse rather
+            # than let reconstruct_object reflect into it.
+            return None
+        if total_bytes > MAX_CACHED_VALUE_BYTES:
+            return None
+    return value
+
 
 # First-parameter names that mark the decorated callable as a method. The
 # bound instance is part of every call's ``args`` but must not participate in
@@ -138,23 +239,49 @@ def clear_flight_for_key(key: str) -> None:
         _swr_meta.pop(key, None)
 
 
+def _clear_flights_for_pattern_locked(pattern: str) -> None:
+    """Drop in-flight/SWR refresh state for ``pattern``. Caller holds the lock."""
+    import fnmatch
+
+    for key in [k for k in _swr_meta if fnmatch.fnmatch(str(k), pattern)]:
+        _swr_meta.pop(key, None)
+        _async_inflight.pop(key, None)
+        _sync_inflight.pop(key, None)
+
+
+def bump_generation_and_clear_flights(pattern: str) -> None:
+    """Bump the generation and drop matching in-flight refreshes, not L1.
+
+    Callers issuing an authoritative shared delete call this *before* the
+    delete so a refresh captured earlier cannot write stale data back while
+    the delete runs. The local L1 eviction is deliberately separate and must
+    only happen once the shared delete is known to have succeeded: a cached
+    read rehydrates a local miss from the shared copy, so dropping L1 first
+    lets a failed broker delete resurrect a value the caller invalidated.
+    """
+    global _invalidation_generation
+    with _flight_lock:
+        _invalidation_generation += 1
+        _clear_flights_for_pattern_locked(pattern)
+
+
+def clear_local_pattern(pattern: str) -> int:
+    """Drop matching local L1 entries without bumping the generation."""
+    with _flight_lock:
+        return mem_cache_clear_pattern(pattern)
+
+
 def clear_local_and_bump(pattern: str) -> int:
     """Drop matching L1/SWR state and bump the generation atomically.
 
-    Used by ``invalidate_pattern`` so a namespace invalidation (e.g. a reaction
-    mutation) also clears the local stale copies and in-flight refreshes for
-    that namespace, under the same lock the write path uses.
+    Kept for the offline path (no shared tier to reconcile) and callers that
+    want both operations under one lock.
     """
-    import fnmatch
-
     global _invalidation_generation
     with _flight_lock:
         count = mem_cache_clear_pattern(pattern)
         _invalidation_generation += 1
-        for key in [k for k in _swr_meta if fnmatch.fnmatch(str(k), pattern)]:
-            _swr_meta.pop(key, None)
-            _async_inflight.pop(key, None)
-            _sync_inflight.pop(key, None)
+        _clear_flights_for_pattern_locked(pattern)
         return count
 
 
@@ -429,14 +556,28 @@ def cached(
             if valkey_ready:
                 assert client is not None
                 try:
-                    cached_value = client.get_json(cache_key)
-                    if cached_value is not None:
+                    # Prefer the raw GET so the byte ceiling applies BEFORE
+                    # json.loads. Fall back to get_json for clients that only
+                    # expose the higher-level helper.
+                    raw = client.get(cache_key) if hasattr(client, "get") else None
+                    candidate = raw if raw is not None else client.get_json(cache_key)
+                    had_value = candidate is not None
+                    bounded = decode_cached_value(candidate) if had_value else None
+                    if bounded is not None:
                         _cache_stats["hits"] += 1
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
                         # Keep the local L1 warm so lookups still succeed from
-                        # memory if Valkey goes down right after this hit.
-                        _store(cache_key, cached_value, gen)
-                        return reconstruct_object(cached_value)
+                        # memory if Valkey goes down after this hit.
+                        _store(cache_key, bounded, gen)
+                        return reconstruct_object(bounded)
+                    if had_value:
+                        # A value existed but violated the bounds: count it as
+                        # an error and fall through to recompute fail-closed.
+                        _cache_stats["errors"] += 1
+                        logger.warning(
+                            "Rejected oversized/malformed shared cache value "
+                            f"for {cache_key}"
+                        )
                 except ValkeyOperationError:
                     _cache_stats["errors"] += 1
 
@@ -532,12 +673,28 @@ def cached(
             if valkey_ready:
                 assert client is not None
                 try:
-                    cached_value = client.get_json(cache_key)
-                    if cached_value is not None:
+                    # Prefer the raw GET so the byte ceiling applies BEFORE
+                    # json.loads. Fall back to get_json for clients that only
+                    # expose the higher-level helper.
+                    raw = client.get(cache_key) if hasattr(client, "get") else None
+                    candidate = raw if raw is not None else client.get_json(cache_key)
+                    had_value = candidate is not None
+                    bounded = decode_cached_value(candidate) if had_value else None
+                    if bounded is not None:
                         _cache_stats["hits"] += 1
                         logger.debug(f"CACHE HIT (Valkey): {cache_key}")
-                        _store(cache_key, cached_value, gen)
-                        return reconstruct_object(cached_value)
+                        # Keep the local L1 warm so lookups still succeed from
+                        # memory if Valkey goes down after this hit.
+                        _store(cache_key, bounded, gen)
+                        return reconstruct_object(bounded)
+                    if had_value:
+                        # A value existed but violated the bounds: count it as
+                        # an error and fall through to recompute fail-closed.
+                        _cache_stats["errors"] += 1
+                        logger.warning(
+                            "Rejected oversized/malformed shared cache value "
+                            f"for {cache_key}"
+                        )
                 except ValkeyOperationError:
                     _cache_stats["errors"] += 1
 

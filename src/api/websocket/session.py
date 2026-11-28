@@ -5,6 +5,7 @@ Session management - Manages gateway sessions and connections.
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Any
+import json
 import math
 import time
 import secrets
@@ -27,6 +28,68 @@ from .intents import PRIVILEGED_INTENTS, filter_event_by_intents, validate_inten
 #: frame's top level (never inside ``d``), is stripped before any frame is sent
 #: on the wire, and is only ever written by ``SessionManager.record_event``.
 REPLAY_SCOPE_KEY = "__gateway_authz_scope"
+
+#: Bounded lease (milliseconds converted from seconds) for a connection's
+#: entry in the cross-worker Valkey registry. A live socket refreshes this
+#: lease on every gateway HEARTBEAT. A worker that dies without publishing
+#: an offline/disconnect event stops refreshing it, so sibling workers prune
+#: its ghost member after this window instead of treating it as live for the
+#: whole 24h safety TTL (which also keeps getting pushed out by new adds).
+CONNECTION_LEASE_TTL_S = 120
+
+#: Upper bound on how many global connection members one count check may
+#: inspect and prune. Keeps orphan cleanup O(bounded) per call.
+MAX_CONNECTION_ORPHANS_PER_CHECK = 64
+
+
+#: Cross-worker gateway connection registry. This namespace must never begin
+#: with ``user:``: the user-facing cache-eviction globs ``user:*<uid>*`` and
+#: ``user:<uid>*`` are handed to ``invalidate_pattern``, which SCANs and
+#: bulk-DELETEs every matching Valkey key. A registry keyed
+#: ``user:<uid>:connections`` was therefore wiped by an unrelated avatar or
+#: profile update on any node, dropping the global per-user connection count
+#: (and the bounded ghost-lease bookkeeping) until sockets re-registered.
+#: ``gateway:connections:`` cannot match those globs.
+CONNECTION_REGISTRY_PREFIX = "gateway:connections:"
+
+
+def connection_registry_key(user_id: int) -> str:
+    """Key of the cross-worker gateway connection set for ``user_id``."""
+    return f"{CONNECTION_REGISTRY_PREFIX}{user_id}"
+
+
+def _now_ms() -> int:
+    """Wall-clock milliseconds, used only for connection lease deadlines."""
+    return int(time.time() * 1000)
+
+
+def _connection_lease_deadline_ms(client: Any, info_key: str, now: int) -> int:
+    """Derive a shared connection-lease deadline from the stored high-water stamp.
+
+    ``conn:<id>:info.expires_at`` is written by EVERY worker that touches the
+    connection: the owning node at registration, its heartbeat refreshes, and
+    a sibling node when the socket RESUMEs there. It is one shared Valkey
+    field, not per-worker state. A worker whose wall clock lags the stamp left
+    by another worker must not rewrite it with its own ``now + TTL`` -- that
+    shortens the shared window and makes a still-live socket look like a
+    crashed worker's ghost, so siblings SREM it and suppress the online/offline
+    transition. Use the greatest known deadline instead: the lease can only
+    ever be extended, never reset backwards.
+    """
+    candidate = now + CONNECTION_LEASE_TTL_S * 1000
+    try:
+        raw = client.hget(info_key, "expires_at")
+        if raw is not None:
+            existing = int(raw)
+            if existing > candidate:
+                return existing
+    except (TypeError, ValueError):
+        pass
+    except Exception:
+        # An unreadable stamp must not block a lease refresh; keep our own
+        # candidate (the prior fail-open behaviour).
+        pass
+    return candidate
 
 
 def _replay_scope_id(value: Any) -> Optional[int]:
@@ -437,6 +500,108 @@ class Session:
         self.last_activity_epoch = time.time()
 
 
+# --- Bounded decode of the peer-writable shared session snapshot -----------
+# ``gateway:session:<id>`` is written into shared Valkey by whichever worker
+# recorded the session and read back by a sibling worker on RESUME. The old
+# reader called ``get_json``, which feeds the raw text straight into an
+# unbounded ``json.loads`` before the decoded mapping was installed into the
+# process-local ``_sessions`` map (a resume/authz path). A stale, corrupt or
+# peer-poisoned value therefore reached the authz path with no byte/shape bound.
+# Decode under hard limits instead and return None on any violation, so the
+# caller treats the value as a cache miss and does not resume the session.
+MAX_SHARED_SESSION_BYTES = MAX_SESSION_REPLAY_BYTES + 256 * 1024
+MAX_SHARED_SESSION_DEPTH = 16
+MAX_SHARED_SESSION_NODES = 200_000
+MAX_SHARED_SESSION_KEYS = 2_000
+MAX_SHARED_SESSION_ITEMS = 20_000
+MAX_SHARED_SESSION_KEY_CHARS = 256
+MAX_SHARED_SESSION_STRING_CHARS = MAX_REPLAY_EVENT_BYTES
+
+
+def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded session mapping, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from Valkey (the common case), bytes, or an
+    already-decoded mapping (for clients that only expose ``get_json``). The
+    raw byte ceiling is applied BEFORE ``json.loads`` can allocate for the
+    text, and the decoded tree is walked with bounded depth/nodes/key and
+    string widths so a small but hostile shape cannot pin hydration either.
+    Never returns the caller's object: the top-level mapping is a fresh copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if len(encoded) > MAX_SHARED_SESSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_SHARED_SESSION_KEYS:
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_SHARED_SESSION_NODES or depth > MAX_SHARED_SESSION_DEPTH:
+            return None
+        if isinstance(item, dict):
+            if len(item) > MAX_SHARED_SESSION_KEYS:
+                return None
+            for key, child in item.items():
+                if not isinstance(key, str) or len(key) > MAX_SHARED_SESSION_KEY_CHARS:
+                    return None
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_SHARED_SESSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_SHARED_SESSION_ITEMS:
+                return None
+            for child in item:
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_SHARED_SESSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (str, bytes, bytearray)):
+            if len(item) > MAX_SHARED_SESSION_STRING_CHARS:
+                return None
+    return dict(value)
+
+
+def _read_shared_session_payload(client: Any, key: str) -> Optional[Dict[str, Any]]:
+    """Read one shared snapshot through the bounded decoder.
+
+    Prefer the raw GET so the byte ceiling is enforced before any JSON parse;
+    fall back to ``get_json`` for minimal clients, decoding the returned value
+    under the same shape bounds. Any error or violation is a cache miss.
+    """
+    raw_get = getattr(client, "get", None)
+    if callable(raw_get):
+        try:
+            return decode_shared_session(raw_get(key))
+        except Exception:
+            return None
+    get_json = getattr(client, "get_json", None)
+    if not callable(get_json):
+        return None
+    try:
+        return decode_shared_session(get_json(key))
+    except Exception:
+        return None
+
+
 class SessionManager:
     """Manages all gateway sessions and connections."""
 
@@ -529,17 +694,28 @@ class SessionManager:
         except Exception as exc:
             logger.debug(f"Valkey session persistence failed: {exc}")
 
-    def _delete_shared_session(self, session_id: str) -> None:
-        """Drop a session's cross-worker record (best effort, no lock held)."""
+    def _delete_shared_session(self, session_id: str) -> bool:
+        """Drop a session's cross-worker record (no lock held).
+
+        Returns ``True`` only when the shared record is gone (or there was
+        no shared tier to delete from). Callers MUST drop local ``_sessions``
+        ownership only on ``True``. After a broker error the record may still
+        be live in Valkey, where this worker (via ``get_session``) or a sibling
+        worker could rehydrate a session already retired locally -- a
+        local/broker divergence. Failing closed keeps the local entry so the
+        delete can be retried by a later release.
+        """
         if not valkey_available():
-            return
+            return True
         client = get_valkey_client()
         if not client:
-            return
+            return True
         try:
             client.delete(self._session_key(session_id))
         except Exception as exc:
             logger.debug(f"Valkey session removal failed: {exc}")
+            return False
+        return True
 
     def _evict_sessions_if_needed(self) -> None:
         """Keep the local session map under ``_max_local_sessions``.
@@ -570,27 +746,38 @@ class SessionManager:
                     )
                 )
             ]
-            evicted = []
+            # Select targets but do NOT drop local ownership yet: the
+            # authoritative shared record must be deleted first (fail closed).
+            targets = []
             for sid in stale:
-                if len(self._sessions) <= self._max_local_sessions:
+                if len(self._sessions) - len(targets) <= self._max_local_sessions:
                     break
-                self._sessions.pop(sid, None)
-                evicted.append(sid)
+                sess = self._sessions.get(sid)
+                if sess is not None:
+                    targets.append((sid, sess))
             # Still over the cap: shed the coldest sessions regardless of
             # resumability. Bounded memory wins over an unlikely late RESUME.
-            while len(self._sessions) > self._max_local_sessions:
-                victim = min(
-                    self._sessions,
-                    key=lambda sid: self._sessions[sid].last_activity,
-                )
-                self._sessions.pop(victim, None)
-                evicted.append(victim)
-        for sid in evicted:
-            self._delete_shared_session(sid)
+            chosen = {sid for sid, _ in targets}
+            while len(self._sessions) - len(targets) > self._max_local_sessions:
+                cold = [sid for sid in self._sessions if sid not in chosen]
+                if not cold:
+                    break
+                victim = min(cold, key=lambda sid: self._sessions[sid].last_activity)
+                targets.append((victim, self._sessions[victim]))
+                chosen.add(victim)
+        evicted = 0
+        for sid, sess in targets:
+            if not self._delete_shared_session(sid):
+                continue
+            with self._lock:
+                if self._sessions.get(sid) is not sess:
+                    continue
+                self._sessions.pop(sid, None)
+            evicted += 1
         if evicted:
             logger.warning(
                 f"Session map at cap ({self._max_local_sessions}); evicted "
-                f"{len(evicted)} stale/idle sessions"
+                f"{evicted} stale/idle sessions"
             )
 
     def _session_creation_valid(
@@ -625,36 +812,36 @@ class SessionManager:
         if not valkey_available():
             return None
         client = get_valkey_client()
-        if not client or not hasattr(client, "get_json"):
+        if not client:
+            return None
+        payload = _read_shared_session_payload(client, self._session_key(session_id))
+        if payload is None:
             return None
         try:
-            raw = client.get_json(self._session_key(session_id))
-            if not isinstance(raw, dict):
-                return None
             # The payload must belong to the key it was read from. Otherwise a
             # stale/mis-keyed record could be resumed under a different id.
-            stored_id = raw.get("session_id")
+            stored_id = payload.get("session_id")
             if not isinstance(stored_id, str) or stored_id != session_id:
                 return None
-            user_id = int(raw["user_id"])
+            user_id = int(payload["user_id"])
             if user_id <= 0:
                 return None
             # Fail closed on an invalid intent mask instead of applying it to
             # the resumed connection (which would silently blackhole events).
-            raw_intents = raw.get("intents", 0)
+            raw_intents = payload.get("intents", 0)
             intents = int(raw_intents) if validate_intents(raw_intents) else 0
             # A persisted creation time is untrusted. Reject sessions with no
             # valid creation timestamp or ones past the absolute lifetime,
             # even when ``last_activity_epoch`` is still fresh (it is refreshed
             # on every resume/dispatch and cannot bound a session's age).
-            created_epoch = raw.get("created_at_epoch", 0)
+            created_epoch = payload.get("created_at_epoch", 0)
             if not self._session_creation_valid(created_epoch):
                 logger.debug(
                     f"Rejecting shared gateway session {session_id}: "
                     f"invalid or expired creation time"
                 )
                 return None
-            last_epoch = float(raw.get("last_activity_epoch", 0))
+            last_epoch = float(payload.get("last_activity_epoch", 0))
             if time.time() - last_epoch > self._session_timeout_ms / 1000:
                 return None
             # ``Session.__post_init__`` enforces the count, per-event byte and
@@ -663,11 +850,11 @@ class SessionManager:
             session = Session(
                 session_id=stored_id,
                 user_id=user_id,
-                sequence=int(raw.get("sequence", 0)),
+                sequence=int(payload.get("sequence", 0)),
                 intents=intents,
                 created_at_epoch=float(created_epoch),
                 last_activity_epoch=last_epoch,
-                replay_events=raw.get("replay_events") or [],
+                replay_events=payload.get("replay_events") or [],
             )
             # Hydration must not refresh activity: merely probing a session
             # must not extend its resume TTL. Activity is refreshed only after
@@ -696,34 +883,137 @@ class SessionManager:
 
             # 2. Add to user's global connection set
             client.sadd(
-                f"user:{user_id}:connections", f"{self._worker_id}:{connection_id}"
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
             )
-            client.expire(f"user:{user_id}:connections", 86400)  # 24h safety TTL
+            client.expire(connection_registry_key(user_id), 86400)  # 24h safety TTL
 
-            # 3. Register worker location for this connection
-            client.hset(f"conn:{connection_id}:info", "worker", self._worker_id)
-            client.hset(f"conn:{connection_id}:info", "user_id", str(user_id))
-            client.expire(f"conn:{connection_id}:info", 3600)  # 1h safety TTL
+            # 3. Register worker location for this connection plus a bounded
+            #    lease. HEARTBEAT handling refreshes the lease; a crashed
+            #    worker stops doing so and its ghost member is pruned from the
+            #    global set by the next sibling-worker count.
+            info_key = f"conn:{connection_id}:info"
+            client.hset(info_key, "worker", self._worker_id)
+            client.hset(info_key, "user_id", str(user_id))
+            client.hset(
+                info_key,
+                "expires_at",
+                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
+            )
+            client.expire(info_key, 3600)  # 1h safety TTL
         except Exception as e:
             logger.debug(f"Valkey session registration failed: {e}")
 
-    def _valkey_unregister_connection(self, user_id: int, connection_id: str) -> None:
-        """Unregister a connection from Valkey."""
+    def _valkey_unregister_connection(self, user_id: int, connection_id: str) -> bool:
+        """Unregister a connection from Valkey.
+
+        Returns ``True`` only when the authoritative shared records are gone (or
+        there was no shared tier to touch). Callers MUST drop local ``_connections``
+        / ``_user_connections`` ownership only on ``True``. A broker error leaves
+        ``conn:<id>:info`` and the user's global registry member live, where this
+        worker or a sibling could rehydrate/count an already-released socket.
+        Failing closed keeps local ownership so the unregister can be retried.
+        """
         if not valkey_available():
-            return
+            return True
 
         client = get_valkey_client()
         if not client:
-            return
+            return True
 
         try:
+            # Authoritative record first: if it cannot be deleted, leave the
+            # counter/registry untouched too so no partial shared teardown is
+            # mistaken for a successful release.
+            client.delete(f"conn:{connection_id}:info")
             client.decr("stats:total_connections")
             client.srem(
-                f"user:{user_id}:connections", f"{self._worker_id}:{connection_id}"
+                connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
             )
-            client.delete(f"conn:{connection_id}:info")
         except Exception as e:
             logger.debug(f"Valkey session unregistration failed: {e}")
+            return False
+        return True
+
+    def _valkey_refresh_connection_lease(
+        self, user_id: int, connection_id: str
+    ) -> None:
+        """Refresh the bounded lease of a live connection.
+
+        Called from the gateway HEARTBEAT path. Without this a healthy,
+        long-lived socket would look like a crashed worker's ghost and be
+        pruned from the cross-worker registry.
+        """
+        if not valkey_available():
+            return
+        client = get_valkey_client()
+        if not client:
+            return
+        try:
+            info_key = f"conn:{connection_id}:info"
+            client.hset(
+                info_key,
+                "expires_at",
+                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
+            )
+            client.expire(info_key, 3600)
+        except Exception as e:
+            logger.debug(f"Valkey connection lease refresh failed: {e}")
+
+    def _valkey_prune_orphan_connections(
+        self, user_id: int, members: Set[Any]
+    ) -> List[Any]:
+        """Drop global connection members whose bounded lease has expired.
+
+        Each member is ``<worker_id>:<connection_id>`` and carries its lease
+        deadline in ``conn:<connection_id>:info``. A worker that crashes
+        without running clear_all_global_sessions() stops refreshing leases,
+        so sibling workers SREM its ghosts instead of counting them as live
+        connections (which suppresses the offline transition and renders a
+        phantom online user). Inspection is bounded to
+        MAX_CONNECTION_ORPHANS_PER_CHECK members per call; uninspected
+        members are kept untouched.
+        """
+        if not valkey_available():
+            return list(members)
+        client = get_valkey_client()
+        if not client:
+            return list(members)
+
+        now = _now_ms()
+        ordered = list(members)
+        limit = min(len(ordered), MAX_CONNECTION_ORPHANS_PER_CHECK)
+        kept: List[Any] = []
+        for raw in ordered[:limit]:
+            member = str(raw)
+            worker, sep, conn_id = member.partition(":")
+            orphan = True
+            if sep and conn_id:
+                try:
+                    info = client.hgetall(f"conn:{conn_id}:info")
+                    raw_expiry = info.get("expires_at") or info.get(b"expires_at")
+                    raw_owner = info.get("worker") or info.get(b"worker")
+                    if raw_expiry is not None:
+                        expires_at = int(raw_expiry)
+                        # A member must still be owned by the worker named in
+                        # its key; a mismatch is a stale resume/registry entry.
+                        owner_ok = raw_owner is None or str(raw_owner) == worker
+                        if expires_at > now and owner_ok:
+                            orphan = False
+                except (TypeError, ValueError):
+                    orphan = True
+                except Exception as e:
+                    logger.debug(f"Valkey orphan connection check failed: {e}")
+                    # Fail closed: an unreadable lease is not proof of life.
+                    orphan = True
+            if orphan:
+                try:
+                    client.srem(connection_registry_key(user_id), member)
+                except Exception as e:
+                    logger.debug(f"Valkey orphan connection prune failed: {e}")
+            else:
+                kept.append(raw)
+        kept.extend(ordered[limit:])
+        return kept
 
     @property
     def worker_id(self) -> str:
@@ -782,19 +1072,29 @@ class SessionManager:
         Returns:
             Removed connection or None
         """
-        connection = None
-        user_id = None
         with self._lock:
-            connection = self._connections.pop(connection_id, None)
-            if connection and connection.user_id:
-                user_id = connection.user_id
+            connection = self._connections.get(connection_id)
+            user_id = connection.user_id if connection else None
+
+        # The authoritative cross-worker teardown runs BEFORE local ownership
+        # is dropped. ``_valkey_unregister_connection`` returns False on a
+        # broker error; dropping the local maps then would leave Valkey holding
+        # a live conn record/count for a socket this worker reported as gone,
+        # letting a sibling rehydrate it. Keep the local entry on failure so a
+        # later release can retry (fail closed).
+        unregistered = True
+        if user_id and connection:
+            unregistered = self._valkey_unregister_connection(user_id, connection_id)
+        if not unregistered:
+            return None
+
+        with self._lock:
+            self._connections.pop(connection_id, None)
+            if user_id:
                 user_conns = self._user_connections.get(user_id, set())
                 user_conns.discard(connection_id)
                 if not user_conns:
                     self._user_connections.pop(user_id, None)
-        # Valkey I/O outside lock
-        if user_id and connection:
-            self._valkey_unregister_connection(user_id, connection_id)
         return connection
 
     def get_connection(self, connection_id: str) -> Optional[Connection]:
@@ -821,8 +1121,15 @@ class SessionManager:
             if client:
                 try:
                     # smembers returns a set of strings like "worker_id:connection_id"
-                    global_conns = client.smembers(f"user:{user_id}:connections")
-                    return len(global_conns)
+                    global_conns = client.smembers(connection_registry_key(user_id))
+                    # A crashed worker never runs clear_all_global_sessions(),
+                    # so its members would keep the user "connected" on every
+                    # sibling node (and suppress the offline transition). Drop
+                    # expired-lease ghosts before applying the cap check.
+                    live_conns = self._valkey_prune_orphan_connections(
+                        user_id, global_conns
+                    )
+                    return len(live_conns)
                 except Exception as count_error:
                     # Fall back to the in-memory connection count below.
                     logger.debug(f"global connection count failed: {count_error}")
@@ -888,10 +1195,17 @@ class SessionManager:
         return shared
 
     def remove_session(self, session_id: str) -> Optional[Session]:
-        """Remove a local and shared session."""
+        """Remove a local and shared session.
+
+        The authoritative cross-worker record is deleted BEFORE local
+        ownership is dropped. A failed delete leaves the local entry intact,
+        so a still-live Valkey record cannot resurrect a session that this
+        worker just reported as removed.
+        """
+        if not self._delete_shared_session(session_id):
+            return None
         with self._lock:
             session = self._sessions.pop(session_id, None)
-        self._delete_shared_session(session_id)
         return session
 
     def can_resume_session(self, session_id: str, user_id: int) -> bool:
@@ -1049,7 +1363,7 @@ class SessionManager:
             if not owner_worker:
                 owner_worker = self._worker_id
             client.srem(
-                f"user:{user_id}:connections",
+                connection_registry_key(user_id),
                 f"{owner_worker}:{connection_id}",
             )
         except Exception as e:
@@ -1162,15 +1476,18 @@ class SessionManager:
                     if session.connection_id not in self._connections:
                         stale_ids.append(session_id)
 
-            for session_id in stale_ids:
-                self._sessions.pop(session_id, None)
-
-        # Drop the shared copies too, outside the lock, so a sibling worker
-        # cannot rehydrate a session just declared stale here.
+        # Delete the shared copy first, then drop local ownership only on
+        # success. A failed broker delete must not tell callers the session
+        # is gone while Valkey still lets a sibling rehydrate it.
+        removed = 0
         for session_id in stale_ids:
-            self._delete_shared_session(session_id)
+            if not self._delete_shared_session(session_id):
+                continue
+            with self._lock:
+                self._sessions.pop(session_id, None)
+            removed += 1
 
-        return len(stale_ids)
+        return removed
 
     def clear_all_global_sessions(self) -> None:
         """Clear all connections belonging to this worker from Valkey (on shutdown)."""

@@ -90,25 +90,25 @@ def register(
     if age is None and body.age_verified is True:
         # ``age_verified`` is caller-supplied input, not an age attestation.
         # Honouring it while the instance-wide age gate is enabled lets any
-        # anonymous caller self-certify past that gate (and the dotted
-        # minimum_age lookup below always falls back to 13). The global gate is
-        # enforced by auth.register() against the real age/DOB, so leave age
-        # as None here and let the manager fail closed instead.
-        age_gate_enabled = False
-        if config_util:
-            auth_cfg = config_util.get("authentication", {}) or {}
-            if isinstance(auth_cfg, dict):
-                accounts_cfg = auth_cfg.get("accounts", {}) or {}
-                if isinstance(accounts_cfg, dict):
-                    age_gate_enabled = bool(
-                        accounts_cfg.get("age_gate_enabled", False)
-                    )
+        # anonymous caller self-certify past that gate; ``config.get`` is a
+        # flat lookup, so the old dotted minimum_age key always fell back to
+        # 13 and fabricated a passing age. Fail closed: only honour the flag
+        # when the authoritative server config confirms the gate is OFF;
+        # otherwise leave ``age`` unset so auth.register() validates the real
+        # age/DOB and rejects underage callers.
+        auth_cfg = config_util.get("authentication", {}) if config_util else {}
+        accounts_cfg = (
+            auth_cfg.get("accounts", {}) if isinstance(auth_cfg, dict) else {}
+        )
+        if isinstance(accounts_cfg, dict):
+            age_gate_enabled = bool(accounts_cfg.get("age_gate_enabled", True))
+        else:
+            age_gate_enabled = True
         if not age_gate_enabled:
-            age = (
-                config_util.get("authentication.accounts.minimum_age", 13)
-                if config_util
-                else 13
-            )
+            # Gate confirmed off: read the configured minimum age from the
+            # nested accounts config (the old dotted lookup was a flat
+            # lookup that always fell back to 13).
+            age = accounts_cfg.get("minimum_age", 13)
 
     is_internal = getattr(request.state, "is_internal", False)
 

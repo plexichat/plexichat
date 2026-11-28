@@ -50,6 +50,45 @@ import utils.logger as logger
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
+# Replay-claim keys join four caller-influenced values with ``:`` (user,
+# code, purpose, actor). A value carrying the delimiter can forge the key of
+# a different argument tuple: e.g. ("1:2", "3", None, "1") and
+# (1, "2:3", None, None) both produced ``1:2:3:p:default:a:1``. That lets one
+# caller suppress or bypass another caller's single-use claim. Render every
+# value as exactly one bounded, delimiter-free, glob-inert segment. Decimal
+# ids and the ordinary ASCII code/purpose text pass through unchanged, so
+# existing claim keys keep their legacy shape and TTL behaviour.
+_MAX_REPLAY_KEY_SEGMENT_LEN = 128
+
+
+def _replay_key_segment(value: object) -> str:
+    """Encode ``value`` as a single bounded, delimiter-free key segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_REPLAY_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_REPLAY_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
+def _replay_cache_key(user_id, code, purpose, acting_user_id) -> str:
+    """Build one unambiguous replay-claim key from its four components."""
+    actor = acting_user_id if acting_user_id is not None else user_id
+    purpose_text = purpose if purpose else "default"
+    return (
+        f"{_replay_key_segment(user_id)}:{_replay_key_segment(code)}"
+        f":p:{_replay_key_segment(purpose_text)}"
+        f":a:{_replay_key_segment(actor)}"
+    )
+
+
 class TOTPReplayCache:
     """
     Thread-safe cache to prevent TOTP code replay attacks.
@@ -242,9 +281,7 @@ class TOTPReplayCache:
         # shrink a claim below the cache's configured floor.
         ttl = self._ttl if ttl_seconds is None else max(self._ttl, int(ttl_seconds))
 
-        purpose_part = f":p:{purpose or 'default'}"
-        actor_part = f":a:{acting_user_id if acting_user_id is not None else user_id}"
-        key = f"{user_id}:{code}{purpose_part}{actor_part}"
+        key = _replay_cache_key(user_id, code, purpose, acting_user_id)
         now = int(time.time())
 
         # Prefer the shared cache so replay protection holds across workers.

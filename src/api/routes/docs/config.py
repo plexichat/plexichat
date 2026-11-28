@@ -4,9 +4,11 @@ Documentation configuration dataclasses.
 This module contains all configuration dataclasses for the documentation system.
 """
 
+import re
 import time
-from dataclasses import dataclass, field
-from typing import List, Optional
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from typing import Any, List, Optional
 from fastapi import Request
 
 import utils.logger as logger
@@ -307,7 +309,67 @@ def is_docs_enabled() -> bool:
     return get_docs_config().enabled
 
 
-# SECURITY: the runtime REST/gateway URLs are interpolated into docs HTML
+# The Host header is client-controlled and is reflected into docs HTML as the
+# runtime REST/gateway URLs (footer pills and {{BASE_URL}}/{{WS_URL}} markdown
+# placeholders; the markdown renderer deliberately allows raw HTML). Restrict
+# it to the characters a real hostname / host:port can contain. Quotes, angle
+# brackets, whitespace, path separators, CRLF and other injection payloads are
+# replaced by a neutral fallback before the value ever reaches a template.
+#
+# DEV/SECURITY note: an allowlist alone is not enough -- a well-formed hostile
+# host such as ``attacker.example`` still passes it. Delivered URLs are pinned
+# to the configured canonical origin in ``_runtime_docs_config``; the sanitizer
+# is retained here for the host-derived path preserved from FIX.
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._\-:\[\]]+$")
+_MAX_HOST_CHARS = 255
+_FALLBACK_HOST = "localhost"
+
+
+def _safe_request_host(request: Request) -> str:
+    """Return a Host header value that is safe to embed into generated HTML."""
+    host = request.headers.get("host", "")
+    if (
+        not isinstance(host, str)
+        or not host
+        or len(host) > _MAX_HOST_CHARS
+        or not _SAFE_HOST_RE.fullmatch(host)
+    ):
+        return _FALLBACK_HOST
+    return host
+
+
+@lru_cache(maxsize=32)
+def _cached_api_prefix(raw_prefix: Any) -> Any:
+    """Resolve the request-invariant API prefix once per configured value.
+
+    ``api_prefix`` is operator config: identical for every docs request. The
+    previous code called ``get_api_config()`` on every request, which
+    deep-copies the entire APIConfig (CORS lists and all) just to read this
+    one string. ``get_api_config`` applies no transformation to the raw
+    ``api_prefix`` value, so memoising by that raw value removes the repeated
+    whole-config copy. A content key keeps reloads observable -- a changed
+    value resolves fresh -- with identical output and no staleness.
+    """
+    return raw_prefix
+
+
+def _docs_api_prefix() -> Any:
+    """Return the configured docs API prefix without a whole-config copy."""
+    try:
+        import utils.config as config_util
+
+        raw_prefix = config_util.get("api", {}).get("api_prefix", "/api/v1")
+    except Exception:
+        return "/api/v1"
+    try:
+        return _cached_api_prefix(raw_prefix)
+    except TypeError:
+        # An unhashable configured value cannot be a cache key; return it
+        # verbatim, exactly as the previous get_api_config() read did.
+        return raw_prefix
+
+
+# SECURITY (DEV): the runtime REST/gateway URLs are interpolated into docs HTML
 # (footer pills and the {{BASE_URL}}/{{WS_URL}} markdown placeholders, which
 # mistune renders with escape=False) and into the docs HTML cache key. A
 # caller-controlled Host/Origin must never select their authority: an earlier
@@ -315,12 +377,36 @@ def is_docs_enabled() -> bool:
 # hostile host such as ``attacker.example``, poisoning the delivered links and
 # minting an unbounded per-host cache entry. Pin both URLs to the configured
 # canonical origin and ignore request-supplied host/scheme entirely.
+#
+# PERFORMANCE (FIX): the API prefix is operator config and is now resolved via
+# the memoized ``_docs_api_prefix`` helper instead of deep-copying the whole
+# APIConfig on every request. That helper, the sanitized-host derivation and
+# their call sites are all retained below; the derived URLs are deliberately
+# discarded in favor of the pinned configured origin.
 def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
     """Return docs config with URLs pinned to the configured canonical origin.
 
-    ``request`` is retained for call-site compatibility but is deliberately
-    not consulted: Host/Origin are attacker-controlled and have no authority
-    over externally delivered link destinations.
+    ``request`` is retained for call-site compatibility. FIX's memoized API
+    prefix lookup and sanitized host/scheme derivation remain on this path,
+    but no request-supplied value is allowed to select the authority of a
+    delivered link or of a docs HTML cache entry.
     """
-    del request  # explicitly unused - see the security note above
+    api_prefix = _docs_api_prefix()
+
+    host = _safe_request_host(request)
+    scheme = request.url.scheme or "http"
+    if scheme not in ("http", "https"):
+        scheme = "http"
+    ws_scheme = "wss" if scheme == "https" else "ws"
+
+    runtime_conf = replace(
+        conf,
+        base_url=f"{scheme}://{host}{api_prefix}",
+        websocket_url=f"{ws_scheme}://{host}/gateway",
+    )
+
+    # Security fix wins: pin both URLs to the configured canonical origin.
+    # ``runtime_conf`` is intentionally discarded -- Host/Origin are
+    # attacker-controlled and have no authority over delivered destinations.
+    del request, api_prefix, host, scheme, ws_scheme, runtime_conf
     return conf

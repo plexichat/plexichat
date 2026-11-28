@@ -257,7 +257,9 @@ def test_expired_cleanup_query_count_is_batched(db, monkeypatch):
     harvester._cleanup_expired()
     large_count = db.get_request_metrics()["query_count"]
 
-    assert small_count <= 3, f"small expiry batch issued {small_count} queries"
+    # The multi-node claim adds a fixed reclaim/claim/winner/finalize set
+    # of batched statements; it is constant in the number of rows.
+    assert small_count <= 6, f"small expiry batch issued {small_count} queries"
     assert large_count <= small_count, (
         "expiry query count must not grow with the number of rows: "
         f"2 rows -> {small_count}, 20 rows -> {large_count}"

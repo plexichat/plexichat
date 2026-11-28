@@ -437,7 +437,23 @@ class TranscriptExportService(BaseService):
                 return None
             if user_id and str(info.get("user_id", "")) != str(user_id):
                 return None
-            return info.get("file_path")
+            file_path = info.get("file_path")
+            if not file_path:
+                return None
+            # Records are hydrated from JSON written by other workers, so
+            # the artifact path is untrusted. Cleanup confines the same
+            # value with resolve()+relative_to(); apply the identical rule
+            # before the download route opens it via FileResponse. A
+            # tampered record or a planted symlink must never turn a
+            # download into a read of an arbitrary host file.
+            try:
+                storage_root = Path(self._storage_parent()).resolve()
+                artifact = Path(file_path).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if not artifact.is_relative_to(storage_root):
+                return None
+            return str(artifact)
 
     @classmethod
     def _persist_record(cls, info: Dict[str, Any]) -> None:
@@ -536,13 +552,26 @@ class TranscriptExportService(BaseService):
                 if (info.get("expires_at") or 0) < now
             ]
             expired_infos = {eid: self._exports.pop(eid, None) for eid in expired_ids}
+        # Records can be hydrated from JSON written by other workers, so both
+        # the id and the artifact path in a record are untrusted. Confine the
+        # sweep to this service's own store: a tampered record must not turn a
+        # TTL cleanup into deletion of files outside the export directory.
+        storage_root = Path(self._storage_parent()).resolve()
         for eid in expired_ids:
+            # A traversal-shaped id must never reach the record-path build.
+            if not self._is_valid_export_id(eid):
+                continue
             info = expired_infos.get(eid)
             if info and info.get("file_path"):
                 try:
-                    os.remove(info["file_path"])
-                    os.rmdir(os.path.dirname(info["file_path"]))
-                except OSError:
+                    artifact = Path(info["file_path"]).resolve()
+                    # resolve() collapses ".." and follows symlinks, so a
+                    # planted symlink cannot redirect a delete outside the
+                    # private export store.
+                    if artifact.is_relative_to(storage_root):
+                        os.remove(str(artifact))
+                        os.rmdir(str(artifact.parent))
+                except (OSError, ValueError, RuntimeError):
                     pass
             try:
                 (self._records_dir() / f"{eid}.json").unlink(missing_ok=True)

@@ -20,8 +20,11 @@ from .base import (
 )
 from .serialization import ensure_serializable, reconstruct_object
 from .decorators import (
+    bump_generation_and_clear_flights,
     clear_flight_for_key,
     clear_local_and_bump,
+    clear_local_pattern,
+    decode_cached_value,
     get_cache_stats,
 )
 
@@ -33,6 +36,13 @@ from .decorators import (
 # can monopolise the Valkey event loop.
 _INVALIDATE_DELETE_BATCH = 500
 
+# MGET is the read twin of the invalidation DEL above: callers hand this
+# helper id-derived key lists (bulk presence, blocked-id hydration,
+# recent-message enrichment) with no size limit of their own. Slice the
+# read at the same 500-key budget so one large request cannot build an
+# oversized command on the shared broker. Normal pages still pay one
+# round trip; only large fan-outs are split.
+_MGET_BATCH = 500
 # ``invalidate_pattern`` issues ``KEYS <pattern>`` against the shared Valkey,
 # which is O(keyspace).  Every in-tree caller passes a namespaced prefix
 # (``token_verify:*``, ``api_version*``, ``*messages_api:*``, ...); a bare
@@ -60,19 +70,38 @@ def _validate_invalidate_pattern(pattern: str) -> None:
         raise UnsafeCachePatternError(
             f"invalidation pattern has no namespace: {pattern!r}"
         )
-
-
 def cache_get(key: str) -> Optional[Any]:
-    """Get a value from cache, falling back to in-memory cache."""
+    """Get a value from cache, falling back to in-memory cache.
+
+    The shared tier is peer-writable: raw text is decoded through the bounded,
+    fail-closed decoder before ``reconstruct_object`` so an oversized or
+    deeply nested document from another worker is a miss, not unbounded work.
+    """
     stats = get_cache_stats()
     client = get_client()
     if client and is_available():
         try:
-            value = client.get_json(key)
-            if value is not None:
+            # Prefer the raw GET so the byte ceiling is applied BEFORE
+            # json.loads; fall back to get_json for clients exposing only the
+            # higher-level helper. The shared tier is written by any peer, so
+            # nothing from it may reach reconstruct_object or local state
+            # until it passes the bounded, fail-closed decoder.
+            raw = client.get(key) if hasattr(client, "get") else None
+            candidate = raw if raw is not None else client.get_json(key)
+            had_value = candidate is not None
+            bounded = decode_cached_value(candidate) if had_value else None
+            if bounded is not None:
                 stats["hits"] += 1
                 logger.debug(f"Cache GET HIT: {key}")
-                return reconstruct_object(value)
+                return reconstruct_object(bounded)
+            if had_value:
+                # A value existed but violated the bounds: count it as an
+                # error and fall through to the local tier (fail closed).
+                stats["errors"] += 1
+                logger.warning(
+                    "Rejected oversized/malformed shared cache value "
+                    f"for {key}"
+                )
             else:
                 stats["misses"] += 1
                 logger.debug(f"Cache GET MISS: {key}")
@@ -83,8 +112,6 @@ def cache_get(key: str) -> Optional[Any]:
             stats["errors"] += 1
             logger.warning(f"Cache GET failed for {key}: {e}")
     return mem_cache_get(key)
-
-
 def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
     """Set a value in cache, falling back to in-memory cache."""
     client = get_client()
@@ -107,36 +134,46 @@ def cache_set(key: str, value: Any, ttl: Optional[int] = None) -> bool:
         mem_cache_set(key, value, cache_ttl)
         return True
     return stored
-
-
 def cache_delete(key: str) -> bool:
-    """Delete a value from cache, falling back to in-memory cache."""
+    """Delete a value from the shared cache, then drop local state.
+
+    The authoritative shared delete runs BEFORE local L1 entries are dropped.
+    A cached read rehydrates a local miss from Valkey, so dropping L1 first --
+    or unconditionally, even when the broker delete failed -- left the shared
+    copy live with no local owner: the very next read resurrected a value the
+    caller had already asked to invalidate. The generation is bumped up front
+    so a refresh captured before the delete cannot write stale data back while
+    it runs; local eviction happens only once the shared delete succeeds (fail
+    closed). With no shared tier to reconcile it stays unconditional.
+    """
     client = get_client()
-    deleted = False
-    if client and is_available():
-        try:
-            client.delete(key)
-            logger.debug(f"Cache DELETE: {key}")
-            deleted = True
-        except ValkeyOperationError as e:
-            stats = get_cache_stats()
-            stats["errors"] += 1
-            logger.warning(f"Cache DELETE failed for {key}: {e}")
-    if mem_cache_delete(key):
-        deleted = True
-    # Drop coalescing/SWR state and bump the generation so any refresh that
-    # started before this delete discards its stale write.
+    if not client or not is_available():
+        # No shared tier to reconcile: local eviction stays unconditional.
+        clear_flight_for_key(key)
+        return bool(mem_cache_delete(key))
+
+    # Bump the generation and drop coalescing/SWR state before the delete so a
+    # refresh captured earlier cannot write stale data back while it runs.
     clear_flight_for_key(key)
-    return deleted
 
+    try:
+        client.delete(key)
+        logger.debug(f"Cache DELETE: {key}")
+    except ValkeyOperationError as e:
+        stats = get_cache_stats()
+        stats["errors"] += 1
+        logger.warning(f"Cache DELETE failed for {key}: {e}")
+        # The shared copy is still live: keep local L1 so the delete can be
+        # retried and no subsequent read rehydrates an invalidated value.
+        return False
 
+    mem_cache_delete(key)
+    return True
 def invalidate_cached(key: str) -> bool:
     """Invalidate a cached value (alias for cache_delete)."""
     return cache_delete(key)
-
-
 def cache_get_many(keys):
-    """Bulk-fetch many cache keys in a single round-trip when possible.
+    """Bulk-fetch many cache keys in bounded round-trips when possible.
 
     ``N+1 FIX``: callers that previously did ``for k in keys: cache_get(k)``
     can use this to issue a single Valkey MGET (cheap), or fall back to
@@ -149,20 +186,37 @@ def cache_get_many(keys):
     """
     if not keys:
         return {}
+    # A caller may pass a generator; normalise once so the MGET batches
+    # and the fallback loop both see the complete key list.
+    keys = list(keys)
     out = {}
     client = get_client()
     if client and is_available() and hasattr(client, "mget_json"):
         try:
-            bulk = (
-                client.mget_json(list(keys)) or {}
-            )  # mget_json is duck-typed on the underlying client
-            for k in keys:
-                v = bulk.get(k)
-                if v is not None:
-                    out[k] = reconstruct_object(v)
+            for start in range(0, len(keys), _MGET_BATCH):
+                chunk = keys[start : start + _MGET_BATCH]
+                # mget_json is duck-typed on the underlying client.
+                bulk = client.mget_json(chunk) or {}
+                for k in chunk:
+                    v = bulk.get(k)
+                    if v is None:
+                        continue
+                    bounded = decode_cached_value(v)
+                    if bounded is None:
+                        stats = get_cache_stats()
+                        stats["errors"] += 1
+                        logger.warning(
+                            "Rejected oversized/malformed shared cache value "
+                            f"for {k}"
+                        )
+                        continue
+                    out[k] = reconstruct_object(bounded)
             return out
         except ValkeyOperationError as exc:
             logger.warning(f"Cache GET_MANY failed (falling back): {exc}")
+            # A failed batch must not leave a partial result looking
+            # complete: rebuild every key on the fallback path.
+            out = {}
     # Fallback path: loop through cache_get (uses mem tier or
     # individual Valkey GETs).  Acceptable because callers using
     # this helper have already collapsed an N+1 pattern in their
@@ -172,36 +226,45 @@ def cache_get_many(keys):
         if v is not None:
             out[k] = v
     return out
-
-
 def _invalidate_pattern_unchecked(pattern: str) -> int:
-    """Perform KEYS-based invalidation without pattern validation."""
-    mem_count = clear_local_and_bump(pattern)
+    """Perform KEYS-based invalidation without pattern validation.
 
+    The authoritative shared delete runs BEFORE local L1 entries are dropped.
+    A cached read rehydrates a local miss from Valkey, so clearing L1 first
+    left a failed broker delete with a still-live shared copy: the very next
+    read (here or on a sibling worker) resurrected a value the caller had
+    already asked to invalidate. The generation is bumped up front so a
+    refresh captured before the delete cannot write stale data back while it
+    runs; the local eviction happens only once the shared delete succeeds.
+    """
     client = get_client()
     if not client or not is_available():
-        return mem_count
+        # No shared tier to reconcile: local eviction stays unconditional.
+        return clear_local_and_bump(pattern)
+
+    bump_generation_and_clear_flights(pattern)
 
     try:
         keys = client.keys(pattern)
+        count = 0
         if keys:
-            count = 0
             for start in range(0, len(keys), _INVALIDATE_DELETE_BATCH):
                 count += int(
                     client.delete(*keys[start : start + _INVALIDATE_DELETE_BATCH])
                 )
-            logger.debug(
-                f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
-            )
-            return count + mem_count
-        return mem_count
     except ValkeyOperationError as e:
         stats = get_cache_stats()
         stats["errors"] += 1
         logger.warning(f"Cache INVALIDATE pattern failed for {pattern}: {e}")
-        return mem_count
+        # The shared copy is still live: keep local L1 so both tiers agree and
+        # a subsequent miss cannot rehydrate an invalidated value (fail closed).
+        return 0
 
-
+    mem_count = clear_local_pattern(pattern)
+    logger.debug(
+        f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
+    )
+    return count + mem_count
 def invalidate_pattern(pattern: str, *, _allow_full_keyspace: bool = False) -> int:
     """Invalidate all cache keys matching a namespaced pattern.
 

@@ -6,6 +6,7 @@ This module wraps FastAPI's built-in Swagger UI and ReDoc renderers with our bra
 
 import html as _html
 import re
+from functools import lru_cache
 
 from fastapi import Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
@@ -27,6 +28,43 @@ def _decode_html_body(body: bytes | memoryview | str) -> str:
         return body.tobytes().decode("utf-8")
     return body.decode("utf-8")
 
+
+# The Swagger UI configuration is identical for every request; keep one
+# mapping instead of rebuilding and re-serialising it on each page render.
+_SWAGGER_UI_PARAMETERS = {
+    "deepLinking": True,
+    "displayRequestDuration": True,
+    "docExpansion": "none",
+    "defaultModelsExpandDepth": -1,
+    "filter": True,
+    "persistAuthorization": True,
+    "syntaxHighlight": {"theme": "obsidian"},
+}
+
+
+@lru_cache(maxsize=32)
+def _swagger_ui_base_html(
+    openapi_url: str, title: str, oauth2_redirect_url: str | None
+) -> str:
+    """Render the request-invariant Swagger UI template once per argument set."""
+    response = get_swagger_ui_html(
+        openapi_url=openapi_url,
+        title=title,
+        oauth2_redirect_url=oauth2_redirect_url,
+        swagger_ui_parameters=_SWAGGER_UI_PARAMETERS,
+    )
+    return _decode_html_body(response.body)
+
+
+@lru_cache(maxsize=32)
+def _redoc_base_html(openapi_url: str, title: str) -> str:
+    """Render the request-invariant ReDoc template once per argument set."""
+    response = get_redoc_html(
+        openapi_url=openapi_url,
+        title=title,
+        with_google_fonts=False,
+    )
+    return _decode_html_body(response.body)
 
 # Swagger UI and ReDoc fetch the spec after the page has rendered. Keep these
 # fragments as plain strings (not f-strings) so CSS/JS braces stay literal.
@@ -128,6 +166,7 @@ def _ensure_page_language(markup: str) -> str:
     return markup[: match.start()] + new_tag + markup[match.end() :]
 
 
+@lru_cache(maxsize=32)
 def _build_spec_status_html(openapi_url: str) -> str:
     """Accessible loading / failure banner for the async spec fetch.
 
@@ -161,21 +200,11 @@ def render_swagger_ui_page(
     from .config import _runtime_docs_config
 
     conf = _runtime_docs_config(request, get_docs_config())
-    response = get_swagger_ui_html(
-        openapi_url=openapi_url,
-        title=f"{title} - Plexichat API Explorer",
-        oauth2_redirect_url=oauth2_redirect_url,
-        swagger_ui_parameters={
-            "deepLinking": True,
-            "displayRequestDuration": True,
-            "docExpansion": "none",
-            "defaultModelsExpandDepth": -1,
-            "filter": True,
-            "persistAuthorization": True,
-            "syntaxHighlight": {"theme": "obsidian"},
-        },
+    html = _swagger_ui_base_html(
+        openapi_url,
+        f"{title} - Plexichat API Explorer",
+        oauth2_redirect_url,
     )
-    html = _decode_html_body(response.body)
     html = html.replace(
         '<div id="swagger-ui">',
         _build_spec_status_html(openapi_url) + '<div id="swagger-ui">',
@@ -243,12 +272,10 @@ def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLRes
     from .config import _runtime_docs_config
 
     conf = _runtime_docs_config(request, get_docs_config())
-    response = get_redoc_html(
-        openapi_url=openapi_url,
-        title=f"{title} - Plexichat API Reference",
-        with_google_fonts=False,
+    html = _redoc_base_html(
+        openapi_url,
+        f"{title} - Plexichat API Reference",
     )
-    html = _decode_html_body(response.body)
     html = html.replace(
         f'<redoc spec-url="{openapi_url}"></redoc>',
         _build_spec_status_html(openapi_url)

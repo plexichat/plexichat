@@ -15,6 +15,8 @@ the atomic consume cannot be proven, verification is denied.
 
 from types import SimpleNamespace
 
+import pytest
+
 from src.core.auth.oauth import OAuthStateManager
 
 PROVIDER = "google"
@@ -126,3 +128,35 @@ def test_proven_single_consume_still_succeeds(db):
     assert valid is True
     assert record is not None
     assert error is None
+
+def test_negative_rowcount_denies_verification(db):
+    """A driver returning ``rowcount = -1`` must not count as a won claim.
+
+    ``-1`` is truthy, is not ``None`` and is not ``== 0``, so the previous
+    ``is None`` / ``== 0`` check treated it as a successful consume and let a
+    replayed state through.
+    """
+    manager, state = _make_manager_and_state(db)
+
+    valid, record, error = _verify_with(
+        manager, state, SimpleNamespace(rowcount=-1)
+    )
+
+    assert valid is False
+    assert record is None
+    assert error == "OAuth state could not be atomically consumed"
+
+
+@pytest.mark.parametrize("rowcount", [True, False])
+def test_bool_rowcount_denies_verification(db, rowcount):
+    """``bool`` is an ``int`` subclass but is never a rowcount."""
+    manager, state = _make_manager_and_state(db)
+
+    valid, record, error = _verify_with(
+        manager, state, SimpleNamespace(rowcount=rowcount)
+    )
+
+    assert valid is False
+    assert record is None
+    assert error == "OAuth state could not be atomically consumed"
+

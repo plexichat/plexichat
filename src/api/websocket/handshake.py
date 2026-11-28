@@ -30,6 +30,11 @@ from collections import deque
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from src.core.auth.rate_limit_ip_principal import (
+    UNKNOWN_IP_PRINCIPAL,
+    canonical_rate_limit_ip,
+)
+
 
 #: WebSocket close code used to reject a handshake policy violation.
 HANDSHAKE_REJECT_CLOSE_CODE = 1008  # policy violation
@@ -259,21 +264,36 @@ def reset_handshake_state() -> None:
 
 
 def _peer_key(websocket: Any) -> str:
-    """Canonical client IP for flood keying; unknown peers share a bucket.
+    """Canonical client-IP principal for the handshake flood bucket.
 
     A dual-stack peer can surface as ``a.b.c.d`` on one listener and
-    ``::ffff:a.b.c.d`` on another, and an IPv6 peer can carry a zone id. Those
-    spellings name one host and must share a single sliding-window budget:
-    keying on the raw wire form gives one source a fresh flood allowance per
-    spelling and evades the pre-upgrade handshake ceiling.
+    ``::ffff:a.b.c.d`` on another, and an IPv6 peer can carry a zone id,
+    mixed case or zero compression. The peer address may also come from a
+    trusted proxy's X-Forwarded-For, so one caller controls its textual
+    spelling. Those spellings name one host and must share a single sliding-
+    window budget: keying on the raw wire form gives one source a fresh flood
+    allowance per spelling and evades the pre-upgrade handshake ceiling.
+
+    Both normalization fixes are applied: the wire spelling is first made
+    canonical (IPv4-mapped form, zone id, whitespace) and then routed through
+    the shared rate-limit principal. Unparseable, empty or non-string caller-
+    controlled text folds onto UNKNOWN_IP_PRINCIPAL instead of minting a fresh
+    flood budget (or a fresh tracked-peer entry) on every rotation. Distinct
+    valid addresses still get distinct buckets.
     """
     from src.core.auth.ip_canonical import canonicalize_ip_address
 
     client = getattr(websocket, "client", None)
     host = getattr(client, "host", None)
-    if isinstance(host, str) and host:
-        return canonicalize_ip_address(host) or "unknown"
-    return "unknown"
+    if not isinstance(host, str) or not host.strip():
+        return UNKNOWN_IP_PRINCIPAL
+    # Ours: canonicalize the raw wire spelling before using it as a key.
+    normalized = canonicalize_ip_address(host)
+    if not normalized:
+        return UNKNOWN_IP_PRINCIPAL
+    # Theirs: map every spelling onto one shared rate-limit principal so
+    # caller-controlled rotations cannot open fresh per-spelling buckets.
+    return canonical_rate_limit_ip(normalized) or UNKNOWN_IP_PRINCIPAL
 
 
 def validate_handshake(websocket: Any, is_selftest: bool = False) -> None:

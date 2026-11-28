@@ -14,6 +14,8 @@ from typing import Optional, Dict, Any, Tuple
 
 import utils.config as config
 
+from src.runtime_paths import data_base_dir, resolve_config_path
+
 from .models import MediaType, StorageBackend, MediaFile, ScanStatus
 from .storage import (
     LocalStorage,
@@ -104,7 +106,13 @@ class _StorageSetupMixin:
             )
         else:
             storage = LocalStorage(
-                base_path=self._config.get("local_path", "uploads"),
+                base_path=str(
+                    resolve_config_path(
+                        "media.local_path",
+                        self._config.get("local_path") or "uploads",
+                        base=data_base_dir(),
+                    )
+                ),
                 base_url=self._config.get("local_url", "/media"),
             )
 

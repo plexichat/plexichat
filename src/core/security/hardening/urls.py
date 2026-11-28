@@ -63,6 +63,13 @@ def _require_absolute(value: Any, field: str, schemes: tuple[str, ...]) -> str:
     # merely credential-bearing. Refuse the dangerous property itself.
     if _authority_has_backslash(parsed):
         raise HardeningViolation(f"{field} contains a backslash in the URL authority")
+    # Any literal ``@`` in the authority is a userinfo delimiter. ``urlparse``
+    # reports an empty username and password for ``https://@host/cb``, so a
+    # credential-only check accepts a URL whose authority still carries userinfo.
+    # Downstream clients can disagree about such an authority, so refuse the
+    # delimiter itself, not just non-empty credentials.
+    if "@" in (parsed.netloc or ""):
+        raise HardeningViolation(f"{field} must not embed credentials")
     if parsed.username or parsed.password:
         raise HardeningViolation(f"{field} must not embed credentials")
     return url

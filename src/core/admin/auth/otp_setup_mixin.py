@@ -48,6 +48,14 @@ class OTPSetupMixin:
 
     def begin_otp_setup(self, admin_id: int, current_password: str) -> AdminLoginResult:
         """Start a new admin OTP setup flow after password verification."""
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, so it bypasses the per-IP admin-login
+        # limiter. Charge the same account-scoped, fail-closed
+        # ``admin_login_account:`` budget as login / step-up reauth /
+        # password change / backup-code regeneration BEFORE any Argon2 work.
+        # Without it a caller holding a stolen session gets unlimited online
+        # password guesses here. Deny uniformly with a wrong password so the
+        # budget stays unobservable.
         # Admin sessions bypass the shared per-route limiter by default, so the
         # password re-check on this endpoint was the only unbounded online
         # password guess left: a caller holding a stolen session could churn
@@ -101,6 +109,10 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str, code: str
     ) -> Tuple[bool, str]:
         """Disable OTP for the current admin after password and OTP verification."""
+        # Password re-verification here bypasses the per-IP admin-login
+        # limiter too; the OTP budgets below do not bound password guesses.
+        # Charge the shared account-scoped password budget before any Argon2
+        # work and deny uniformly with a wrong password.
         # This endpoint re-verifies the current password from an already
         # authenticated admin session, which bypasses the shared per-route
         # limiter. Charge the same account-scoped, fail-closed password budget
@@ -278,6 +290,13 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str
     ) -> Tuple[bool, List[str], str]:
         """Regenerate admin backup codes after password verification."""
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, bypassing the shared per-route
+        # limiter. Charge the account-scoped, fail-closed
+        # ``admin_login_account:`` budget (a cross-worker counter) BEFORE
+        # any Argon2 work: without it a caller holding a stolen session
+        # could multiply the admin's online password guesses here. Deny
+        # uniformly with a wrong password so the budget stays unobservable.
         # Same password re-check surface as begin_otp_setup/disable_otp: charge
         # the account-scoped fail-closed budget before any Argon2 work so this
         # endpoint cannot be used to multiply the admin password guesses.

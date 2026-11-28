@@ -8,6 +8,7 @@ from ...models import AccountType, TokenInfo
 from ...permissions import permissions_from_json
 from ...tokens import create_ws_ticket, is_expired, verify_token_hash
 from ..protocol import AuthManagerProtocol
+from ...session_lifetime import absolute_session_expired
 
 
 from typing import Dict
@@ -24,6 +25,10 @@ class TicketMixin(AuthManagerProtocol):
     # ------------------------------------------------------------------
 
     WS_TICKET_TTL_MS = 60 * 1000
+    # Request-invariant: the seconds value is derived once from the fixed
+    # TTL above instead of re-deriving the same integer division on every
+    # ticket mint. Kept in lockstep with WS_TICKET_TTL_MS.
+    WS_TICKET_TTL_SECONDS = WS_TICKET_TTL_MS // 1000
 
     # Every gateway (re)connect mints a ticket. Rows used to live forever: the
     # expires_at index existed but nothing ever deleted expired rows, so any
@@ -64,7 +69,7 @@ class TicketMixin(AuthManagerProtocol):
         tid = self._generate_id()
         now = self._get_timestamp()
         self._prune_expired_ws_tickets(now)
-        ttl_seconds = int(self.WS_TICKET_TTL_MS // 1000)
+        ttl_seconds = self.WS_TICKET_TTL_SECONDS
         token, token_hash = create_ws_ticket(tid)
         self._db.execute(
             "INSERT INTO auth_ws_tickets (id, user_id, session_id, ticket_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -124,6 +129,21 @@ class TicketMixin(AuthManagerProtocol):
             or srow.get("deletion_status") == "frozen"
         ):
             raise TokenInvalidError("Ticket session no longer valid")
+
+        # A gateway ticket is a short-lived bearer DERIVED from the auth
+        # session it names. The live session verifier, ``refresh_session`` and
+        # ``rotate_session_id`` all apply the absolute lifetime ceiling from
+        # ``created_at``; without the same gate here a ticket minted just
+        # before the ceiling can be exchanged after it, laundering a dead
+        # credential into a live gateway socket. Keep this check before the
+        # single-use consume below so a rejected parent does not burn the
+        # ticket for its legitimate holder.
+        if absolute_session_expired(
+            srow.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
+            raise TokenInvalidError("Ticket session lifetime exceeded")
 
         # A gateway ticket is a bearer credential DELEGATED by its owner's
         # auth session, so the owner's live account state must gate it, not

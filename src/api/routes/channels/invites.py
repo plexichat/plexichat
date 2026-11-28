@@ -12,6 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from src.core.database import check_rate_limit
 from src.core.auth.ip_canonical import canonicalize_ip_address
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from src.utils.net import get_client_ip
 
 import src.api as api
@@ -114,6 +115,19 @@ def _invite_log_ref(code: object) -> str:
     return f"sha256:{digest}"
 
 
+def _log_safe_invite_code(value: object) -> str:
+    """Return a bearer invite code safe to interpolate into a log line.
+
+    An invite code is a bearer credential: anyone who reads it from the
+    log sink can redeem it and join the server. The invite routes used
+    to interpolate the raw code into the delete fallback WARNING and
+    the unexpected-error diagnostics, persisting a live credential
+    (CWE-532). The whole string is the secret, so no part of it is safe
+    to echo; emit an inert marker while keeping the diagnostic context.
+    """
+    return "<redacted>"
+
+
 # --- Invite-code redemption guess budget ---------------------------------
 # An invite code is a bearer credential. redeeming it is the credential-check
 # half of the invite system, so online guessing must be bounded just like
@@ -163,26 +177,29 @@ def _nonnegative_int(value, default: int) -> int:
 
 
 def _invite_redeem_guess_key(user_id, ip_address: Optional[str]) -> str:
-    """Authoritative per-source guess key: canonical IP first, user second.
+    """Authoritative per-source guess key: canonical IP principal, user second.
 
-    The IP is resolved from the trusted-proxy-aware extractor and canonicalised
-    so every textual spelling of one host (IPv4-mapped IPv6, zone ids,
-    compressed forms) shares ONE bucket. The user id is a secondary component
-    so two accounts from the same host still share the host-level floor. The
-    guessed code is deliberately NOT part of the key: including it would give
-    every candidate its own fresh budget (no protection) and write the secret
-    into the rate-limit store. Unknown/missing IPs fall back to a single shared
-    bucket rather than becoming an unlimited path.
+    The IP is resolved from the trusted-proxy-aware extractor and folded through
+    the shared rate-limit principal, so every textual spelling of one host
+    (IPv4-mapped IPv6, zone ids, case/zero-compression, whitespace) shares ONE
+    bucket. Unparseable caller-controlled text -- which the lower-level
+    canonicalizer would return verbatim -- folds onto UNKNOWN_IP_PRINCIPAL
+    instead of minting a fresh guess budget per spelling. The user id is a
+    secondary component so two accounts from the same host still share the
+    host-level floor. The guessed code is deliberately NOT part of the key:
+    including it would give every candidate its own fresh budget (no
+    protection) and write the secret into the rate-limit store.
     """
-    canonical = canonicalize_ip_address(ip_address)
+    lower_level = canonicalize_ip_address(ip_address)
+    canonical = canonical_rate_limit_ip(lower_level)
     if not canonical:
         canonical = "unknown"
     else:
-        # ``canonicalize_ip_address`` returns unparseable input verbatim (so
-        # other callers can attribute it). The guess key must never inherit
-        # that: a caller-influenced malformed source would otherwise mint its
-        # own fresh per-source budget. Fold every non-IP value into the single
-        # shared "unknown" floor, exactly as the download-ticket key does.
+        # Defence in depth for the lower-level canonicalizer: the guess key
+        # must never inherit an unparseable, caller-influenced source string.
+        # Fold every non-IP value into the single shared "unknown" floor,
+        # exactly as the download-ticket key does. The shared principal above
+        # already maps such text onto that same sentinel.
         try:
             ipaddress.ip_address(canonical)
         except ValueError:
@@ -245,6 +262,58 @@ def _enforce_invite_redeem_guess_limit(user_id, request: Optional[Request]) -> N
                 }
             },
         )
+
+
+def _invite_issuer_authority_is_live(servers_mod, invite_code: str) -> bool:
+    """Re-derive the inviter's ``invites.create`` grant before redemption.
+
+    An invite code is a bearer credential minted under the issuer's LIVE
+    channel-scoped ``invites.create`` grant. The mint path checks that grant,
+    but the redemption path used to trust only the invite row's
+    revoked/expiry/uses state: a code stayed redeemable after the issuer lost
+    the role or permission that authorised creating it (a check/use TOCTOU
+    with no actor binding at accept time). Resolve the issuer from the row and
+    re-check the SAME permission against current permission rows before the
+    credential is consumed.
+
+    A denied grant, malformed ids or a lookup fault fail closed (False). An
+    invite that does NOT resolve returns True and is left to the authoritative
+    core redemption: that keeps the guess budget in front of every unknown
+    code, so this recheck never becomes a code-space scanning shortcut. The
+    production servers module always exposes both helpers; the capability
+    probe exists only so a narrow in-test double that exposes just
+    ``use_invite`` still exercises the core redemption path, exactly like the
+    membership probe in ``_viewer_is_server_member`` defers to ``get_server``
+    when unavailable.
+    """
+    lookup = getattr(servers_mod, "get_invite", None)
+    perm_check = getattr(servers_mod, "has_permission", None)
+    if lookup is None or perm_check is None:
+        return True
+    try:
+        invite = lookup(invite_code)
+    except Exception as exc:
+        logger.debug(f"invite issuer lookup failed: {exc}")
+        return False
+    if not invite:
+        # Let the authoritative core path spend the guess budget first and
+        # return its own uniform 404; never short-circuit unknown codes here.
+        return True
+    try:
+        inviter_id = int(getattr(invite, "inviter_id", None))
+        server_id = int(getattr(invite, "server_id", None))
+        channel_id = int(getattr(invite, "channel_id", None))
+    except (TypeError, ValueError):
+        return False
+    if inviter_id <= 0 or server_id <= 0 or channel_id <= 0:
+        return False
+    try:
+        return bool(
+            perm_check(inviter_id, server_id, "invites.create", channel_id)
+        )
+    except Exception as exc:
+        logger.debug(f"invite issuer permission recheck failed: {exc}")
+        return False
 
 
 def _viewer_is_server_member(servers_mod, server_id, user_id) -> Optional[bool]:
@@ -666,7 +735,8 @@ class ChannelInvitesMixin(ChannelBase):
         except Exception as e:
             logger.error(
                 f"Unexpected error in get_invite_info for "
-                f"invite {_invite_log_ref(invite_code)}: {e}",
+                f"invite {_invite_log_ref(invite_code)} "
+                f"[{_log_safe_invite_code(invite_code)}]: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -705,6 +775,24 @@ class ChannelInvitesMixin(ChannelBase):
                 # caller cannot probe the format boundary for free.
                 _enforce_invite_redeem_guess_limit(current_user.user_id, request)
                 invite_code = require_invite_code(invite_code)
+
+                # Bind this bearer credential to the issuer's live authority.
+                # Without the recheck a code minted while the issuer held
+                # ``invites.create`` stays cashable after that grant (or the
+                # issuer's membership/role) is revoked. Fail closed with the
+                # same static 404 every other unusable invite state uses, so
+                # the recheck adds no code-validity oracle. Unknown codes are
+                # deferred to the core so the budget above still guards them.
+                if not _invite_issuer_authority_is_live(servers_mod, invite_code):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {
+                                "code": 404,
+                                "message": "Invite not found or expired",
+                            }
+                        },
+                    )
                 result = servers_mod.use_invite(current_user.user_id, invite_code)
 
                 sid = getattr(result, "server_id", None) or (
@@ -726,7 +814,8 @@ class ChannelInvitesMixin(ChannelBase):
         except Exception as e:
             logger.error(
                 f"Unexpected error in join_server_via_invite for "
-                f"invite {_invite_log_ref(invite_code)}: {e}",
+                f"invite {_invite_log_ref(invite_code)} "
+                f"[{_log_safe_invite_code(invite_code)}]: {e}",
                 exc_info=True,
             )
             raise HTTPException(
@@ -744,9 +833,9 @@ class ChannelInvitesMixin(ChannelBase):
     ) -> None:
         """Fan out GUILD_CREATE / member-add events for a successful join.
 
-        The four storage reads are independent, so they run in a single
-        ``asyncio.gather`` instead of three concurrent reads followed by a
-        sequential fourth. Each collection is capped exactly once. Kept as a
+        The five storage reads are independent, so they run in a single
+        ``asyncio.gather`` instead of four concurrent reads followed by a
+        sequential fifth. Each collection is capped exactly once. Kept as a
         named coroutine (rather than an inline closure) so the query fan-out
         is directly testable; failure handling and the ``ws_is_setup`` gate
         are unchanged.
@@ -774,14 +863,26 @@ class ChannelInvitesMixin(ChannelBase):
                     fetch, sid, exclude_user_id=current_user.user_id
                 )
 
+            async def _joined_user():
+                # The joiner's own row is needed only for the member-add
+                # payload. It is keyed solely by the already-verified caller
+                # id, so resolve it with the other four reads rather than
+                # paying a fifth serialized threadpool round trip after the
+                # GUILD_CREATE dispatch. A missing auth module yields None,
+                # exactly as before.
+                if not auth:
+                    return None
+                return await run_in_threadpool(auth.get_user, current_user.user_id)
+
             results = await asyncio.gather(
                 _fetch_sync(servers_mod.get_server, sid, current_user.user_id),
                 _fetch_sync(servers_mod.get_channels, current_user.user_id, sid),
                 _fetch_sync(servers_mod.get_roles, current_user.user_id, sid),
                 _member_ids(),
+                _joined_user(),
                 return_exceptions=True,
             )
-            server, channels, roles, member_ids = results
+            server, channels, roles, member_ids, joined_user = results
             if isinstance(server, BaseException):
                 server = None
             if isinstance(roles, BaseException):
@@ -824,15 +925,18 @@ class ChannelInvitesMixin(ChannelBase):
                 )
                 await dispatcher.dispatch_event(event, [current_user.user_id])
 
+            # Preserve the original failure ordering: a failed joiner lookup
+            # aborted the fan-out only after GUILD_CREATE had been dispatched.
+            if isinstance(joined_user, BaseException):
+                raise joined_user
+
             user_data = None
-            if auth:
-                user = await run_in_threadpool(auth.get_user, current_user.user_id)
-                if user:
-                    user_data = {
-                        "id": str(user.id),
-                        "username": user.username,
-                        "avatar_url": user.avatar_url,
-                    }
+            if joined_user:
+                user_data = {
+                    "id": str(joined_user.id),
+                    "username": joined_user.username,
+                    "avatar_url": joined_user.avatar_url,
+                }
 
             member_event = events_mod.create_guild_member_add(
                 server_id=int(sid or 0),
@@ -868,6 +972,7 @@ class ChannelInvitesMixin(ChannelBase):
                 # F5: resolve the real guild id from the invite record;
                 # fall back to 0 (with a warning) only when the invite
                 # truly carries no server id.
+                inv = None
                 try:
                     inv = servers_mod.get_invite(invite_code)
                     server_id = getattr(inv, "server_id", None)
@@ -894,9 +999,9 @@ class ChannelInvitesMixin(ChannelBase):
 
                     if not server_id:
                         logger.warning(
-                            f"INVITE_DELETE for {_invite_log_ref(invite_code)} has "
-                            "no server_id on the invite record; emitting "
-                            "guild_id=0 fallback"
+                            f"INVITE_DELETE for {_invite_log_ref(invite_code)} "
+                            f"[{_log_safe_invite_code(invite_code)}] has no server_id "
+                            "on the invite record; emitting guild_id=0 fallback"
                         )
                         emit_invite_delete(0, invite_code)
                     else:
@@ -916,7 +1021,8 @@ class ChannelInvitesMixin(ChannelBase):
         except Exception as e:
             logger.error(
                 f"Unexpected error in delete_invite for "
-                f"invite {_invite_log_ref(invite_code)}: {e}",
+                f"invite {_invite_log_ref(invite_code)} "
+                f"[{_log_safe_invite_code(invite_code)}]: {e}",
                 exc_info=True,
             )
             raise HTTPException(

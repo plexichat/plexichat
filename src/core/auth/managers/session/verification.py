@@ -19,6 +19,9 @@ from ...tokens import (
 )
 from ..protocol import AuthManagerProtocol
 
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+from ...session_lifetime import absolute_session_expired
+
 # CORRECTNESS FIX: the cached verifier reconstructs its return value from JSON
 # on a hit. Without registering TokenInfo on the reconstruction allowlist, a
 # hit returns a PLAIN DICT and every consumer that touches
@@ -87,8 +90,11 @@ class VerificationMixin(AuthManagerProtocol):
             # rotate equivalent spellings of its address (IPv4-mapped IPv6,
             # expanded/upper-case IPv6, scope ids) into fresh guessing buckets.
             # Fold every spelling onto one canonical principal and collapse
-            # malformed sources onto the shared invalid bucket.
-            principal = normalise_ip_address(ip_address) or INVALID_IP_PRINCIPAL
+            # malformed sources onto the shared invalid bucket. Both merge
+            # sides canonicalize the rate-limit principal; apply both
+            # normalizers so neither side's fix is lost.
+            principal = canonical_rate_limit_ip(ip_address)  # SECURITY: canonical IP principal
+            principal = normalise_ip_address(principal) or INVALID_IP_PRINCIPAL
             allowed, _ = check_rate_limit(
                 key=f"token_verify:{principal}",
                 limit=int(rate_limit),
@@ -182,6 +188,12 @@ class VerificationMixin(AuthManagerProtocol):
         now = self._get_timestamp()
         if is_expired(row["expires_at"], now):
             raise TokenExpiredError("Expired")
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            now,
+        ):
+            raise TokenExpiredError("Session lifetime exceeded")
 
         if self._config.get("security", {}).get("token_binding", False):
             if not ip_address:
@@ -323,14 +335,15 @@ class VerificationMixin(AuthManagerProtocol):
             raise TokenInvalidError("Invalid Bot")
         # A bot token is a bearer credential DELEGATED by its human owner: it
         # carries the owner's user_id and exercises the owner's authority. The
-        # owner's account state must therefore gate the credential itself, not
-        # just interactive login. Without this, banning/suspending an owner
-        # (``account_locked = 1``) or freezing their account for deletion left
+        # owner's live account state must therefore gate the credential itself,
+        # not just interactive login. Without this, banning/suspending an owner
+        # (account_locked = 1) or freezing their account for deletion left
         # every bot token they minted usable on EVERY worker: the bot's own row
-        # stayed enabled and only the bot's stored permission map was checked
-        # against the owner's CURRENT permissions. Enforce the owner state from
-        # the authoritative DB row on every cold verification, so a ban is a
-        # cross-worker revocation and fail-closed on missing/unknown state.
+        # stayed enabled and only its stored permission map was checked against
+        # the owner's CURRENT permissions. Read the grants and the account state
+        # in ONE authoritative SELECT (no check->use TOCTOU), enforce the owner
+        # state from the DB row on every cold verification so a ban is a
+        # cross-worker revocation, and fail closed on missing/unknown state.
         if bool(owner_row.get("account_locked")):
             raise TokenInvalidError("Invalid Bot")
         deletion_status = str(owner_row.get("deletion_status") or "active").lower()

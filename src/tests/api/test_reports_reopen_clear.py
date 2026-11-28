@@ -28,6 +28,22 @@ from src.core.admin.request_roles import clear_session_roles
 ADMIN_ID = 4242
 
 
+@pytest.fixture(autouse=True)
+def _grant_report_action(monkeypatch):
+    """Grant the route's role scope before every status-transition test.
+
+    ``reports.action`` is exercised by the admin-permission suites. These
+    tests pin the status-transition semantics (reopen clears, others keep),
+    so the role lookup is stubbed here as well as being seeded through the
+    real role tables in ``_make_db``. Keeping both mechanisms means the gate
+    stays satisfied regardless of which permission path the route uses.
+    """
+    monkeypatch.setattr(
+        "src.core.admin.permissions.check_admin_permission",
+        lambda *args, **kwargs: True,
+    )
+
+
 class _DB:
     """Minimal sqlite adapter exposing the route's fetch_one/execute surface."""
 

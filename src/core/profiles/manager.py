@@ -118,14 +118,21 @@ def _strip_internal_keys(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _is_internal_address(address: Any) -> bool:
-    """True for an address no public profile link should ever target."""
-    return bool(
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_unspecified
-    )
+    """True for an address no public profile link should ever target.
+
+    The raw ``ipaddress`` predicates are not enough: on current Python releases
+    they miss deprecated IPv6 site-local (fec0::/10), RFC 6598 CGNAT
+    (100.64.0.0/10) and its IPv4-mapped form, all of which the central SSRF
+    gate refuses. Delegate the range policy to that gate so this stored-link
+    guard cannot drift from every outbound boundary. This is a network-free,
+    purely literal check — no DNS resolution happens here.
+    """
+    try:
+        from src.utils.security import URLValidator
+    except Exception:
+        # Fail closed: without the central policy the address cannot be vetted.
+        return True
+    return URLValidator().is_private_ip(str(address))
 
 
 def _host_is_internal(hostname: str) -> bool:

@@ -374,16 +374,27 @@ async def update_server_automod_rule(
         if body.check_all is not None:
             update_kwargs["check_all"] = body.check_all
 
+        # Both mutators resolve, authorize and return the FULL rule row after
+        # their write. Reuse that authoritative row to hydrate the response
+        # instead of issuing a second identical get_rule read. The explicit
+        # lookup stays only for the no-successful-write path (and as a
+        # fail-closed fallback when a mutator yields no row).
+        hydrated_rule = None
         if update_kwargs:
-            automod.update_rule(
+            hydrated_rule = automod.update_rule(
                 user_id=current_user.user_id, rule_id=rid, **update_kwargs
             )
 
         if body.enabled is not None:
-            automod.set_rule_enabled(current_user.user_id, rid, body.enabled)
+            # The enable-state write runs last; its row supersedes the row
+            # returned by a preceding field update.
+            hydrated_rule = automod.set_rule_enabled(
+                current_user.user_id, rid, body.enabled
+            )
 
-        rule = automod.get_rule(rid)
-        return _automod_rule_to_response(rule)
+        if hydrated_rule is None:
+            hydrated_rule = automod.get_rule(rid)
+        return _automod_rule_to_response(hydrated_rule)
     except HTTPException:
         raise
     except Exception as e:

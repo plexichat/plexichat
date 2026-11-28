@@ -27,6 +27,7 @@ from typing import Optional, Dict, Any, Tuple
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 
 from ..tokens import is_expired
 
@@ -113,6 +114,29 @@ def _ip_advisory_lock_pair(ip_address: str) -> Tuple[int, int]:
     digest = hashlib.sha256(ip_address.encode("utf-8")).digest()
     value = int.from_bytes(digest[:8], "big")
     return (value & 0x7FFFFFFF, (value >> 31) & 0x7FFFFFFF)
+
+
+def _state_ip_principal(ip_address: Optional[str]) -> Optional[str]:
+    """Canonical principal that charges the per-IP pending-state cap.
+
+    ``ip_address`` comes from the trusted-proxy resolver, so a caller behind a
+    trusted proxy controls its spelling through ``X-Forwarded-For``. Keying the
+    pending-state cap on the raw string let one host rotate case / IPv6
+    zero-compression / IPv4-mapped aliases / whitespace / junk and mint a fresh
+    set of pending states for every spelling. Route every provided value
+    through :func:`canonical_rate_limit_ip`: parseable spellings of one host
+    collapse to one principal, and unparseable text folds onto the shared
+    ``UNKNOWN_IP_PRINCIPAL`` bucket instead of a per-string bucket. A genuinely
+    absent IP remains unmetered, as before.
+
+    This is composed with :func:`_state_ip_bucket` at every call site: the
+    bucket normalizer (DEV) and the rate-limit principal (FIX) must agree on a
+    single key so the advisory check, the advisory lock, the row write and the
+    guarded COUNT all charge the same pending-state budget.
+    """
+    if not ip_address:
+        return None
+    return canonical_rate_limit_ip(ip_address)
 
 
 @dataclass
@@ -319,23 +343,27 @@ class OAuthStateManager:
         max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
 
         # Canonicalize the count key exactly as create_state canonicalizes the
-        # stored ip_address. Passing the raw resolver spelling here would make
-        # the guard blind to rows stored under any equivalent spelling.
+        # stored ip_address (DEV bucket normalizer), then fold it through the
+        # rate-limit principal (FIX). Passing a raw resolver spelling here would
+        # make the guard blind to rows stored under any equivalent spelling.
         bucket_ip = _state_ip_bucket(ip_address)
-        if max_states <= 0 or bucket_ip is None:
-            return True  # No limit or no IP
+        principal = _state_ip_principal(
+            bucket_ip if bucket_ip is not None else ip_address
+        )
+        if max_states <= 0 or bucket_ip is None or principal is None:
+            return True  # No limit or no usable IP
 
         now = self._current_time()
         row = self._db.fetch_one(
             """SELECT COUNT(*) as count FROM auth_oauth_states 
                WHERE ip_address = ? AND used = 0 AND expires_at > ?""",
-            (bucket_ip, now),
+            (principal, now),
         )
 
         count = row["count"] if row else 0
         if count >= max_states:
             logger.warning(
-                f"OAuth state rate limit exceeded for IP {ip_address}: {count} pending states"
+                f"OAuth state rate limit exceeded for IP {principal}: {count} pending states"
             )
             return False
 
@@ -379,10 +407,17 @@ class OAuthStateManager:
             max_states = int(max_states)
         except (TypeError, ValueError):
             max_states = DEFAULT_MAX_STATES_PER_IP
-        # One canonical bucket key for the advisory check, the advisory lock,
-        # the row write and the guarded count. Canonicalizing only some of
-        # those sides lets rotated XFF spellings bypass the cap.
+        # One canonical key for the advisory check, the advisory lock, the row
+        # write and the guarded count. DEV normalizes through the ratelimit
+        # bucket helper; FIX folds that through canonical_rate_limit_ip so
+        # rotated X-Forwarded-For spellings cannot mint a fresh budget.
+        # Canonicalizing only some of those sides reopens the per-IP cap.
         bucket_ip = _state_ip_bucket(ip_address)
+        principal = _state_ip_principal(
+            bucket_ip if bucket_ip is not None else ip_address
+        )
+        # The advisory check canonicalizes again internally; passing the
+        # already-canonical bucket keeps both call sites consistent.
         if max_states > 0 and not self._check_ip_rate_limit(bucket_ip):
             return None
 
@@ -431,18 +466,18 @@ class OAuthStateManager:
         # so two INSERTs cannot both evaluate the guard against one snapshot;
         # SQLite's single-writer transaction already serialises the statement.
         # Both the stored column and the guard's COUNT predicate use the SAME
-        # canonical bucket key: a canonical query cannot see raw-spelled rows
+        # canonical principal: a canonical query cannot see raw-spelled rows
         # (and vice versa), so canonicalizing only one side would reopen the
         # per-IP cap to rotated X-Forwarded-For spellings.
         is_postgres = getattr(self._db, "type", "") == "postgres"
-        guarded = bucket_ip is not None and max_states > 0
+        guarded = principal is not None and max_states > 0
         if is_postgres and guarded:
             self._db.begin_transaction()
         try:
             if is_postgres and guarded:
                 self._db.execute(
                     "SELECT pg_advisory_xact_lock(?, ?)",
-                    _ip_advisory_lock_pair(bucket_ip),
+                    _ip_advisory_lock_pair(principal),
                 )
             if guarded:
                 cursor = self._db.execute(
@@ -456,10 +491,10 @@ class OAuthStateManager:
                         expires_at,
                         nonce_hash,
                         pkce_challenge,
-                        bucket_ip,
+                        principal,
                         1 if cookie_issued else 0,
                         # Guard params: count still-pending states for this IP.
-                        bucket_ip,
+                        principal,
                         now,
                         max_states,
                     ),
@@ -480,7 +515,7 @@ class OAuthStateManager:
                         expires_at,
                         nonce_hash,
                         pkce_challenge,
-                        bucket_ip,
+                        principal,
                         1 if cookie_issued else 0,
                     ),
                 )
@@ -499,7 +534,7 @@ class OAuthStateManager:
 
         if not inserted:
             logger.warning(
-                f"OAuth state rate limit exceeded for IP {ip_address}: "
+                f"OAuth state rate limit exceeded for IP {principal}: "
                 f"{max_states} pending states"
             )
             return None
@@ -518,7 +553,7 @@ class OAuthStateManager:
             used=False,
             nonce=nonce_hash,
             pkce_challenge=pkce_challenge,
-            ip_address=bucket_ip,
+            ip_address=principal,
             cookie_issued=cookie_issued,
             state_token=state_token,
             nonce_value=nonce_value,
@@ -609,7 +644,16 @@ class OAuthStateManager:
         # mirrors the atomic-consume guards in the applications OAuth code
         # exchange and refresh paths.
         rowcount = getattr(result, "rowcount", None)
-        if rowcount is None:
+        # Strict fail-closed guard: a DB-API driver may report ``None`` or
+        # ``-1`` when it cannot say how many rows the conditional UPDATE
+        # affected. Neither proves a single-winner claim -- treating either as
+        # a win lets a second callback replay the state (login CSRF / code
+        # interception). ``bool`` is an ``int`` subclass but is never a rowcount.
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 0
+        ):
             logger.warning(
                 f"OAuth state could not be atomically consumed for state {row['id']}"
             )

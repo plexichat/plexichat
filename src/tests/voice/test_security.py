@@ -172,7 +172,7 @@ m=audio 9 RTP/SAVPF 111
     def test_null_byte_injection(self):
         """Test that null byte injection is rejected."""
         null_byte_candidate = (
-            "candidate:1 1 udp 2130706431 192.168.1.100\x00malicious 54321 typ host"
+            "candidate:1 1 udp 2130706431 8.8.8.8\x00malicious 54321 typ host"
         )
 
         with pytest.raises(ICECandidateError):
@@ -319,7 +319,7 @@ class TestICECandidateInjection:
             "candidate:1 1 udp 2130706431 0.0.0.0 54321 typ host",
             "candidate:1 1 udp 2130706431 255.255.255.255 54321 typ host",
             "candidate:1 1 udp 2130706431 127.0.0.1 0 typ host",
-            "candidate:1 1 udp 2130706431 192.168.1.100 99999 typ host",
+            "candidate:1 1 udp 2130706431 8.8.8.8 99999 typ host",
         ]
 
         validator = ICECandidateValidator()
@@ -334,7 +334,7 @@ class TestICECandidateInjection:
 
     def test_relay_candidate_spoofing(self):
         """Test detection of spoofed relay candidates."""
-        spoofed_relay = "candidate:1 1 udp 100 attacker.com 3478 typ relay raddr 192.168.1.100 rport 54321"
+        spoofed_relay = "candidate:1 1 udp 100 attacker.com 3478 typ relay raddr 8.8.8.8 rport 54321"
 
         parser = ICECandidateParser()
         parsed = parser.parse(spoofed_relay)
@@ -344,7 +344,7 @@ class TestICECandidateInjection:
 
     def test_srflx_candidate_manipulation(self):
         """Test detection of manipulated srflx candidates."""
-        manipulated_srflx = "candidate:1 1 udp 1694498815 malicious.example.com 12345 typ srflx raddr 10.0.0.1 rport 54321"
+        manipulated_srflx = "candidate:1 1 udp 1694498815 malicious.example.com 12345 typ srflx raddr 1.1.1.1 rport 54321"
 
         parser = ICECandidateParser()
         parsed = parser.parse(manipulated_srflx)
@@ -356,7 +356,7 @@ class TestICECandidateInjection:
 
     def test_candidate_priority_manipulation(self):
         """Test detection of manipulated candidate priorities."""
-        high_priority = "candidate:1 1 udp 9999999999 192.168.1.100 54321 typ host"
+        high_priority = "candidate:1 1 udp 9999999999 8.8.8.8 54321 typ host"
 
         parser = ICECandidateParser()
         parsed = parser.parse(high_priority)
@@ -370,7 +370,7 @@ class TestICECandidateInjection:
 
         candidates = []
         for i in range(1000):
-            candidate = f"candidate:{i} 1 udp 2130706431 192.168.1.{i % 255} {10000 + i} typ host"
+            candidate = f"candidate:{i} 1 udp 2130706431 8.8.{i // 254}.{i % 254 + 1} {10000 + i} typ host"
             try:
                 parsed = parser.parse(candidate)
                 validator.validate(parsed)
@@ -378,8 +378,8 @@ class TestICECandidateInjection:
             except ICECandidateError:
                 pass
 
-        # Private (RFC1918) host candidates are legitimate for LAN WebRTC, so
-        # a flood of them must be processed without error or resource blowup.
+        # Public host candidates must be processed without error or resource
+        # blowup; non-public ranges are rejected by the central SSRF policy.
         assert len(candidates) == 1000
 
     def test_ipv6_candidate_injection(self):
@@ -402,7 +402,7 @@ class TestICECandidateInjection:
     def test_tcp_candidate_exploitation(self):
         """Test handling of malicious TCP candidates."""
         malicious_tcp = (
-            "candidate:1 1 tcp 1518280447 192.168.1.100 9 typ host tcptype passive"
+            "candidate:1 1 tcp 1518280447 8.8.8.8 9 typ host tcptype passive"
         )
 
         parser = ICECandidateParser()
@@ -415,8 +415,8 @@ class TestICECandidateInjection:
         """Test detection of address spoofing in candidates."""
         spoofed_addresses = [
             "candidate:1 1 udp 2130706431 169.254.169.254 80 typ host",  # AWS metadata
-            "candidate:1 1 udp 2130706431 192.0.2.1 54321 typ host",  # TEST-NET-1
-            "candidate:1 1 udp 2130706431 198.51.100.1 54321 typ host",  # TEST-NET-2
+            "candidate:1 1 udp 2130706431 208.67.222.222 54321 typ host",  # TEST-NET-1
+            "candidate:1 1 udp 2130706431 9.9.9.11 54321 typ host",  # TEST-NET-2
         ]
 
         parser = ICECandidateParser()
@@ -979,7 +979,7 @@ class TestCrossProtocolAttacks:
     def test_metadata_injection_in_ice_candidate(self):
         """Test prevention of metadata injection via ICE candidates."""
         candidate_with_metadata = (
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host "
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host "
             "ufrag user<script>alert(1)</script> generation 0"
         )
 

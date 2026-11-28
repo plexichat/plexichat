@@ -48,6 +48,7 @@ import utils.logger as logger
 from src.core.artifacts.repository import get_artifact
 from src.core.plexijoin.manager import RemoteURLBlockedError, resolve_remote_target
 from src.utils.security import pinned_request_target
+from src.core.webhooks.url_safety import redact_url
 
 # Inbound route paths (relative to the remote instance's base URL) that receive
 # forwarded artifact ops/events. Mirrors the route registered in
@@ -250,7 +251,7 @@ class HttpFederationTransport:
         body = json.dumps(payload).encode("utf-8")
         if not shared_key:
             logger.error(
-                "FederationArtifactBridge: refusing unsigned delivery to %s", remote_url
+                "FederationArtifactBridge: refusing unsigned delivery to %s", redact_url(remote_url)
             )
             return
         timestamp = str(int(time.time()))
@@ -281,7 +282,7 @@ class HttpFederationTransport:
         except (RemoteURLBlockedError, ValueError) as e:
             logger.warning(
                 "FederationArtifactBridge: refusing delivery to %s: %s",
-                remote_url,
+                redact_url(remote_url),
                 e,
             )
             return
@@ -310,14 +311,14 @@ class HttpFederationTransport:
                     return
                 logger.warning(
                     "FederationArtifactBridge: %s answered %s for %s",
-                    remote_url,
+                    redact_url(remote_url),
                     response.status_code,
                     path,
                 )
             except Exception as e:  # pragma: no cover - network failure
                 logger.warning(
                     "FederationArtifactBridge: transport POST to %s failed: %s",
-                    remote_url,
+                    redact_url(remote_url),
                     e,
                 )
             if attempt < self._max_retries:
@@ -325,7 +326,7 @@ class HttpFederationTransport:
 
         logger.error(
             "FederationArtifactBridge: giving up on %s after %s attempts",
-            remote_url,
+            redact_url(remote_url),
             self._max_retries + 1,
         )
 

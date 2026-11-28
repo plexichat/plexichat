@@ -145,13 +145,15 @@ async def test_kick_invalidates_cached_member_access():
 
     assert result.success is True
     # Kicking changes the member list and the channel list; the cached
-    # sticker/sound listings of the server are scoped to its members too.
+    # sticker/sound/emoji listings of the server are scoped to its members too.
     required = {
         "server_members_api:*",
         "user_servers_api:*",
         "server_channels_api:*",
         "server_stickers_api:*",
         "server_sounds_api:*",
+        "emoji_list_api:*",
+        "emoji_detail_api:*",
     }
     # 9fd057fea legitimately added emoji_list_api/emoji_detail_api clears;
     # those (and any later hardening) are a valid superset. Keep the guard

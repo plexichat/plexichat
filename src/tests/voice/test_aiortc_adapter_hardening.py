@@ -126,7 +126,7 @@ class TestValidation:
 
     def test_accepts_candidate(self) -> None:
         cand, mid, idx = validate_ice_candidate_payload(
-            "candidate:1 1 udp 2122260223 192.168.1.2 5000 typ host",
+            "candidate:1 1 udp 2122260223 8.8.4.5 5000 typ host",
             sdp_mid="0",
             sdp_mline_index=0,
         )

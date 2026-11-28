@@ -32,6 +32,7 @@ from src.core.servers.validation import (
 )
 from .converters import _row_to_server, _server_to_dict, _dict_to_server
 from .member_count_cache import prime_member_counts, invalidate_member_count_cache
+from .list_counts import prime_server_list_counts
 from .protocol import ServerProtocol
 
 
@@ -361,23 +362,18 @@ class ServerOpsMixin(ServerProtocol):
         # negative limit would bypass the page cap and dump the whole list.
         limit = max(0, min(limit, 200))
 
-        # Correlated scalar subqueries instead of three LEFT JOINs: the old
-        # form materialised a members x channels x roles cross product per
-        # server before collapsing it with distinct counts.  These counts use
-        # the (server_id) indexes directly and membership is an EXISTS, so
-        # each server contributes exactly one row regardless of how many
-        # channels/roles/members it has.
+        # One row per server, with membership as an EXISTS rather than a join:
+        # the old LEFT JOIN form materialised a members x channels x roles
+        # cross product per server before collapsing it with distinct counts.
         #
-        # The member count is intentionally NOT a correlated COUNT(*) here:
-        # the same server appears in many users' lists and on every refresh of
-        # one user's list, so that subquery re-counted srv_members on each call.
-        # It now comes from a bounded, short-TTL per-server cache (see
+        # None of the three display counts is a correlated subquery here. The
+        # member count comes from a bounded, short-TTL per-server cache (see
         # member_count_cache) whose misses are resolved in one batched query;
-        # join/leave mutations invalidate it. channel/role counts stay inline.
+        # join/leave mutations invalidate it. The channel/role counts are
+        # hydrated for the whole page by one grouped aggregate over the page's
+        # ids (bounded IN chunks, fail-closed per-id fallback) in list_counts.
         query = """
-            SELECT s.*,
-                   (SELECT COUNT(*) FROM srv_channels WHERE server_id = s.id AND deleted = 0) as channel_count,
-                   (SELECT COUNT(*) FROM srv_roles WHERE server_id = s.id AND deleted = 0) as role_count
+            SELECT s.*
             FROM srv_servers s
             WHERE s.deleted = 0
               AND EXISTS (
@@ -391,10 +387,15 @@ class ServerOpsMixin(ServerProtocol):
         if not rows:
             return []
 
-        member_counts = prime_member_counts(self._db, [row["id"] for row in rows])
+        page_ids = [row["id"] for row in rows]
+        list_counts = prime_server_list_counts(self._db, page_ids)
+        member_counts = prime_member_counts(self._db, page_ids)
         servers = []
         for row in rows:
             data = dict(row)
+            counts = list_counts[int(row["id"])]
+            data["channel_count"] = counts["channel_count"]
+            data["role_count"] = counts["role_count"]
             data["member_count"] = member_counts[int(row["id"])]
             servers.append(_row_to_server(data, self._encrypt_descriptions))
         return servers
@@ -774,6 +775,19 @@ class ServerOpsMixin(ServerProtocol):
         cache_delete(f"server:{server_id}")
         self._invalidate_permission_caches(server_id, user_id)
         self._invalidate_permission_caches(server_id, new_owner_id)
+        # Ownership is an authorization-relevant field: the cached Member
+        # snapshots (``member_data:*``) and both per-viewer roster tiers
+        # embed data filled behind ownership/membership gates. Sibling
+        # member/server mutations (update_member, the role-wide funnel,
+        # join/kick/ban and channel overrides) evict these tiers at the
+        # write boundary; core-only ownership-transfer callers
+        # (admin/bot/automation) never traverse an HTTP helper, so evict
+        # here. Fail closed: a miss recomputes from the authoritative
+        # tables.
+        invalidate_pattern(f"member_data:*{user_id}*")
+        invalidate_pattern(f"member_data:*{new_owner_id}*")
+        invalidate_pattern("server_members_api:*")
+        self._invalidate_roster_caches(server_id)
 
         self._log_audit(
             server_id,

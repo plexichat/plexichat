@@ -22,6 +22,13 @@ from ..typing_coalesce import TypingWriteCoalescer
 # UPSERT). Coalesce those into one write per short window. The tracker is
 # bounded and only consulted when Valkey confirms the live state — see
 # ``start_typing`` for the correctness argument.
+#: Upper bound on how many members of the cross-worker
+#: ``typing:channel:<id>`` set one read may inspect and prune. A worker
+#: that dies without running ``stop_typing`` leaves its members behind
+#: while peers keep refreshing the shared key TTL; bounding inspection
+#: keeps orphan cleanup O(bounded) per read.
+MAX_TYPING_ORPHANS_PER_CHECK = 64
+
 _typing_write_coalescer = TypingWriteCoalescer()
 
 # The Valkey typing set grows with every live typist in a channel, so binding
@@ -116,7 +123,8 @@ class TypingMixin(PresenceManagerBase):
             channel_id: ID of the channel
 
         Returns:
-            True if successful
+            True only when the shared Valkey record was torn down;
+            False on a broker failure, with local state kept for retry.
         """
         if valkey_available():
             client = get_valkey_client()
@@ -126,6 +134,12 @@ class TypingMixin(PresenceManagerBase):
                     client.srem(f"typing:user:{user_id}", str(channel_id))
                 except Exception as e:
                     logger.debug(f"Valkey stop_typing failed: {e}")
+                    # The shared typing member is still live on sibling
+                    # workers. Gate EVERY local teardown on the authoritative
+                    # SREM: on a broker failure keep the backing row and the
+                    # local write claim so a later stop can retry, and report
+                    # no release (fail closed).
+                    return False
 
         self._db.execute(
             "DELETE FROM pres_typing WHERE user_id = ? AND channel_id = ?",
@@ -139,6 +153,50 @@ class TypingMixin(PresenceManagerBase):
         logger.debug(f"User {user_id} stopped typing in channel {channel_id}")
 
         return True
+
+    def _prune_expired_typing_members(
+        self,
+        channel_id: int,
+        ids: List[int],
+        expiry_by_user: dict,
+        now: int,
+    ) -> List[int]:
+        """Evict cross-worker typing ghosts whose lease has expired.
+
+        ``typing:channel:<id>`` is a Valkey SET shared by every worker.
+        ``start_typing`` adds a member and refreshes the whole-key TTL, but a
+        worker that dies without running ``stop_typing`` never removes its
+        members. Sibling workers keep refreshing that shared TTL with their
+        own frames, so the dead worker's members would otherwise survive
+        indefinitely and render phantom typists on every sibling.
+
+        The persisted ``pres_typing.expires_at`` is the per-member lease:
+        ``start_typing`` refreshes it on every real write (the bounded 1s
+        write coalescer only delays it, leaving a wide live margin under the
+        6s typing timeout). A member with no backing row or an expired lease
+        has no proof of life and is SREM'd from both shared sets on read.
+        Inspection is capped at MAX_TYPING_ORPHANS_PER_CHECK members per call;
+        members beyond the cap are left untouched so one read cannot be
+        forced to scan an unbounded set.
+        """
+        client = get_valkey_client()
+        if client is None:
+            return ids
+        key = f"typing:channel:{channel_id}"
+        limit = min(len(ids), MAX_TYPING_ORPHANS_PER_CHECK)
+        live: List[int] = []
+        for uid in ids[:limit]:
+            expires_at = expiry_by_user.get(uid)
+            if expires_at is not None and expires_at > now:
+                live.append(uid)
+                continue
+            try:
+                client.srem(key, str(uid))
+                client.srem(f"typing:user:{uid}", str(channel_id))
+            except Exception as e:
+                logger.debug(f"Valkey stale typing member prune failed: {e}")
+        live.extend(ids[limit:])
+        return live
 
     def get_typing_users(self, channel_id: int) -> List[TypingIndicator]:
         """
@@ -161,26 +219,46 @@ class TypingMixin(PresenceManagerBase):
                         # ids, not timestamps. Fetch the real started_at /
                         # expires_at rows from the DB (written by
                         # ``start_typing``) instead of fabricating values.
-                        indicators: List[TypingIndicator] = []
+                        # Fetch in bounded chunks so a busy channel cannot
+                        # exceed the backend placeholder ceiling, then union
+                        # the chunk results before pruning expired ghosts.
+                        rows: List[dict] = []
                         for start in range(0, len(ids), _TYPING_ID_CHUNK_SIZE):
                             chunk = ids[start : start + _TYPING_ID_CHUNK_SIZE]
                             placeholders = ",".join("?" * len(chunk))
-                            rows = self._db.fetch_all(
-                                f"""SELECT * FROM pres_typing
-                                    WHERE channel_id = ? AND user_id IN ({placeholders})""",
-                                (channel_id, *chunk),
-                            )
-                            for row in rows or []:
-                                indicators.append(
-                                    TypingIndicator(
-                                        user_id=row["user_id"],
-                                        channel_id=row["channel_id"],
-                                        started_at=row["started_at"],
-                                        expires_at=row["expires_at"],
-                                    )
+                            rows.extend(
+                                self._db.fetch_all(
+                                    f"""SELECT * FROM pres_typing
+                                        WHERE channel_id = ? AND user_id IN ({placeholders})""",
+                                    (channel_id, *chunk),
                                 )
-                        if indicators:
-                            return indicators
+                                or []
+                            )
+                        now = self._get_timestamp()
+                        expiry_by_user = {
+                            int(row["user_id"]): int(row["expires_at"])
+                            for row in rows
+                        }
+                        live_ids = set(
+                            self._prune_expired_typing_members(
+                                channel_id, ids, expiry_by_user, now
+                            )
+                        )
+                        live_rows = [
+                            row
+                            for row in rows
+                            if int(row["user_id"]) in live_ids
+                        ]
+                        if live_rows:
+                            return [
+                                TypingIndicator(
+                                    user_id=row["user_id"],
+                                    channel_id=row["channel_id"],
+                                    started_at=row["started_at"],
+                                    expires_at=row["expires_at"],
+                                )
+                                for row in live_rows
+                            ]
                 except Exception as e:
                     logger.debug(f"Valkey get_typing_users failed: {e}")
 
@@ -225,10 +303,19 @@ class TypingMixin(PresenceManagerBase):
             user_id: ID of the user
 
         Returns:
-            List of channel IDs that were cleared
+            List of channel IDs that were cleared (empty when the
+            authoritative shared teardown failed)
         """
         channels = self.get_user_typing_channels(user_id)
 
+        # Authoritative shared teardown runs FIRST and gates every local
+        # drop. Sibling workers read live typing state from these Valkey
+        # sets, so swallowing a broker failure here used to leave this
+        # user rendered as a phantom typist on every other worker while
+        # this worker dropped its local write claims, deleted the backing
+        # rows and reported every channel cleared. Fail closed: on any
+        # broker error keep ALL local state and report zero channels
+        # cleared so the disconnect can be retried.
         if valkey_available():
             client = get_valkey_client()
             if client:
@@ -238,6 +325,7 @@ class TypingMixin(PresenceManagerBase):
                     client.delete(f"typing:user:{user_id}")
                 except Exception as e:
                     logger.debug(f"Valkey clear_all_typing failed: {e}")
+                    return []
 
         # Drop every claim for this user on disconnect so a reconnect burst
         # always re-establishes the backing DB rows.

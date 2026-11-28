@@ -13,6 +13,9 @@ def _response(manager):
     request = MagicMock()
     with (
         patch.object(migrations_route, "check_host_restriction"),
+        patch.object(migrations_route, "get_admin_from_token", return_value=1),
+        # The handler re-checks the read scope in its body; this unit test
+        # supplies the authenticated admin id and stubs the scope gate.
         patch.object(migrations_route, "require_admin_permission", return_value=1),
     ):
         return asyncio.run(
@@ -66,6 +69,9 @@ def test_pending_detail_reuses_cached_status_snapshot():
             return_value=[("002", "/tmp/002_add_widgets.py")],
         ),
         patch.object(migrations_route, "check_host_restriction"),
+        patch.object(migrations_route, "get_admin_from_token", return_value=1),
+        # The handler re-checks the read scope in its body; this unit test
+        # supplies the authenticated admin id and stubs the scope gate.
         patch.object(migrations_route, "require_admin_permission", return_value=1),
     ):
         result = asyncio.run(
@@ -85,6 +91,9 @@ def test_pending_detail_still_404s_for_unknown_version():
 
     with (
         patch.object(migrations_route, "check_host_restriction"),
+        patch.object(migrations_route, "get_admin_from_token", return_value=1),
+        # The handler re-checks the read scope in its body; this unit test
+        # supplies the authenticated admin id and stubs the scope gate.
         patch.object(migrations_route, "require_admin_permission", return_value=1),
         pytest.raises(HTTPException) as exc,
     ):

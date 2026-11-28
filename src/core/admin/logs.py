@@ -40,6 +40,7 @@ _LOG_FILTER_INDEX: "OrderedDict[Tuple[Any, ...], Tuple[int, List[Dict[str, Any]]
     OrderedDict()
 )
 
+
 def _is_compressed_log(name: str) -> bool:
     return name.endswith(_COMPRESSED_LOG_SUFFIXES)
 
@@ -52,7 +53,9 @@ def get_log_dir() -> Path:
 
     if not log_dir:
         # Fallback to default
-        log_dir = Path.home() / ".plexichat" / "logs"
+        from src.runtime_paths import logs_base_dir
+
+        log_dir = logs_base_dir()
     else:
         log_dir = Path(os.path.expanduser(log_dir))
 
@@ -62,18 +65,39 @@ def get_log_dir() -> Path:
 
 
 def list_logs() -> List[Dict[str, Any]]:
-    """List available log files with metadata."""
-    log_dir = get_log_dir()
+    """List available log files with metadata, confined to the log directory.
+
+    ``logs_dir`` is operator-configured but the directory can be writable by a
+    less-trusted process (log shippers, sidecars). ``Path.is_file()`` and
+    ``Path.stat()`` follow symlinks, so a ``.log`` symlink planted there could
+    disclose the size and mtime of a file *outside* the configured directory to
+    every admin holding the ``logs.read`` scope. Resolve each entry and require
+    it to stay inside the resolved log directory before reading any metadata,
+    and refuse symlink entries outright.
+    """
+    log_dir = get_log_dir().resolve()
     logs = []
 
     for item in log_dir.iterdir():
-        if item.suffix != ".log" and not _is_compressed_log(item.name):
+        # A symlink entry is never listed: its target is outside the control of
+        # the configured directory, and following it even for metadata is the
+        # read this guard exists to prevent.
+        if item.is_symlink():
+            continue
+        try:
+            resolved = item.resolve()
+            resolved.relative_to(log_dir)
+        except (OSError, ValueError):
+            continue
+        # Cheap suffix rejection comes before any stat. Combined with the
+        # confinement above this only ever stats a regular local log entry.
+        if resolved.suffix != ".log" and not _is_compressed_log(resolved.name):
             continue
         # Reuse one stat for the regular-file check and the metadata. The old
         # is_file() + stat() stat'd this same log file twice per listing
         # request; a single stat supplies both without a staleness window.
         try:
-            stats = item.stat()
+            stats = resolved.stat()
         except OSError:
             continue
         if not stat.S_ISREG(stats.st_mode):

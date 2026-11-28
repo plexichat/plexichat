@@ -17,6 +17,7 @@ from src.api.request_guards import MAX_AVATAR_UPLOAD, read_upload_capped
 
 from src.core.avatars.manager.upload_guard import (
     content_disposition,
+    detect_containers,
     extension_for_content_type,
 )
 
@@ -35,6 +36,7 @@ from fastapi import (
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.core.database import invalidate_user_rows
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.avatars import AvatarUploadResponse, IconUploadResponse
 from src.api.schemas.common import (
@@ -65,7 +67,87 @@ from .validation import (
     validate_avatar_upload,
 )
 
+# Secret-bearing image responses are served with no-store. CORS is never
+# assembled here: the response-policy middleware applies the configured
+# origin allowlist to every response, so a handler cannot widen it.
 router = APIRouter(tags=["Avatars"])
+
+
+# The stored ``content_type`` column is written from the client's declared
+# multipart type. Even though upload validation and the serve-safety check
+# reject SVG / active markup, the HTTP response must not depend on that
+# client-controlled value: derive the media type from the bytes actually
+# served instead. ``detect_containers`` is the shared classifier already used
+# by the upload/serve guards, so the mapping agrees with the format the
+# manager re-encoded.
+_SERVED_MIME_BY_MARKER: tuple[tuple[str, str], ...] = (
+    ("png", "image/png"),
+    ("gif", "image/gif"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+)
+
+
+def _served_content_type(payload: bytes) -> str:
+    """Return the raster media type implied by ``payload``'s magic bytes.
+
+    Fail closed to ``application/octet-stream``: an unrecognised or
+    uninspectable payload is never served as an active document type.
+    """
+    try:
+        markers = detect_containers(payload)
+    except Exception:
+        return "application/octet-stream"
+    for marker, mime in _SERVED_MIME_BY_MARKER:
+        if marker in markers:
+            return mime
+    return "application/octet-stream"
+
+# Per-user budget for expensive avatar/icon image transforms. Each accepted
+# upload re-decodes and resizes the image inside the manager and rewrites the
+# stored row plus its Valkey caches; the global request limiter's per-user
+# ceiling (10k/min) is far too high to bound that CPU/I/O amplification. Spend
+# a dedicated, bounded counter before entering the image pipeline.
+MAX_AVATAR_UPLOADS_PER_MINUTE = 10
+AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_avatar_upload_rate_limit(user_id: int, scope: str) -> None:
+    """Charge a per-user bucket before an expensive avatar/image upload.
+
+    Uses the shared rate-limit helper (which keeps a bounded in-memory counter
+    when Valkey is unavailable) and fails closed if the limiter itself errors,
+    so a store outage cannot silently reopen an unbounded upload corridor.
+    """
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"avatars:{scope}:upload:{user_id}",
+            MAX_AVATAR_UPLOADS_PER_MINUTE,
+            AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Avatar upload rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Avatar uploads temporarily unavailable",
+                }
+            },
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many avatar uploads. Please slow down.",
+                }
+            },
+        )
 
 
 def _not_available() -> HTTPException:
@@ -220,7 +302,7 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                         # a shared cache store them, and never grant wildcard
                         # cross-origin reads. The response-policy middleware
                         # applies the configured CORS allowlist instead.
-                        "Cache-Control": "no-store",
+                        "Cache-Control": "no-store",  # user bytes may embed credentials
                         "ETag": f'"{svg_etag}"',
                         "Cross-Origin-Resource-Policy": "cross-origin",
                         "X-Content-Type-Options": "nosniff",
@@ -240,25 +322,29 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch avatar"}},
             )
 
-        avatar_data, content_type, checksum = result
+        avatar_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
 
+        # Never echo the stored (client-supplied) type as the response MIME;
+        # derive it from the validated bytes actually being served.
+        served_content_type = _served_content_type(avatar_data)
+
         return Response(
             content=avatar_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
                 # Fail closed: see the default-avatar branch above. User-uploaded
                 # image bytes must never be shared-cached or CORS-wildcarded.
-                "Cache-Control": "no-store",
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(avatar_data)),
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
-                    f"avatar.{extension_for_content_type(content_type)}",
+                    f"avatar.{extension_for_content_type(served_content_type)}",
                     disposition="inline",
                 ),
             },
@@ -340,6 +426,11 @@ async def upload_my_avatar(
             detail={"error": {"code": 400, "message": "File must be an image"}},
         )
 
+    # Bound repeated expensive uploads before the manager decodes/resizes.
+    # Cheap rejections above (bad type, oversized body, failed validation)
+    # leave the budget untouched.
+    _check_avatar_upload_rate_limit(current_user.user_id, "user")
+
     try:
         try:
             result = avatars.upload_user_avatar(
@@ -366,9 +457,7 @@ async def upload_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar upload: {e}"
@@ -450,9 +539,7 @@ async def delete_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar deletion: {e}"
@@ -610,7 +697,7 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                             # carry credential material. No shared cache, no
                             # wildcard CORS; the response-policy middleware owns
                             # the configured CORS allowlist.
-                            "Cache-Control": "no-store",
+                            "Cache-Control": "no-store",  # user bytes may embed credentials
                             "ETag": f'"{svg_etag}"',
                             "Cross-Origin-Resource-Policy": "cross-origin",
                             "X-Content-Type-Options": "nosniff",
@@ -635,25 +722,29 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch icon"}},
             )
 
-        icon_data, content_type, checksum = result
+        icon_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_icon_checksum_cache, sid, checksum)
 
+        # Derive the response MIME from the validated payload, never from the
+        # stored (client-supplied) content-type column.
+        served_content_type = _served_content_type(icon_data)
+
         return Response(
             content=icon_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
                 # Fail closed: see the default-icon branch above. Server icons
                 # must never be shared-cached or CORS-wildcarded.
-                "Cache-Control": "no-store",
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(icon_data)),
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
                 "Content-Disposition": content_disposition(
-                    f"icon.{extension_for_content_type(content_type)}",
+                    f"icon.{extension_for_content_type(served_content_type)}",
                     disposition="inline",
                 ),
             },
@@ -802,6 +893,10 @@ async def upload_server_icon(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "File must be an image"}},
             )
+
+        # Same bounded budget for server icons (separate key so alternating
+        # between the two endpoints cannot double the allowance).
+        _check_avatar_upload_rate_limit(current_user.user_id, "server")
 
         try:
             result = avatars.upload_server_icon(
@@ -952,11 +1047,16 @@ async def delete_server_icon(
                 },
             )
 
-        # Invalidate server cache
+        # Invalidate only this server's cached rows. The old
+        # ``invalidate_pattern(f"server:*{sid}*")`` used the id as a substring:
+        # deleting the icon for server 7 also evicted rows for 17, 70, 700, ...
+        # on every worker in a scaled fleet. Delegate to the anchored helper:
+        # it refuses glob metacharacters and clears the real ``server:{sid}``
+        # and ``servers:{sid}`` row keys.
         try:
-            from src.core.database import invalidate_pattern
+            from src.core.database import invalidate_server
 
-            invalidate_pattern(f"server:*{sid}*")
+            invalidate_server(sid)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for server {sid} after icon deletion: {e}"

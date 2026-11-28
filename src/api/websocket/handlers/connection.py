@@ -2,6 +2,7 @@
 Connection handlers - Handle connection-related opcodes (heartbeat, identify, resume).
 """
 
+import asyncio
 from collections import OrderedDict
 from typing import Optional, Dict, Any, Tuple, TYPE_CHECKING
 
@@ -101,6 +102,18 @@ class ConnectionHandler:
         """
         connection.record_heartbeat()
 
+        # Refresh the cross-worker connection lease. A worker that dies
+        # without publishing an offline/disconnect event stops refreshing
+        # it, so sibling workers prune its ghost member from the global
+        # registry instead of leaving the user permanently online.
+        if connection.is_authenticated and connection.user_id:
+            try:
+                self._session_manager._valkey_refresh_connection_lease(
+                    connection.user_id, connection.connection_id
+                )
+            except Exception as e:
+                logger.debug(f"Heartbeat connection lease refresh failed: {e}")
+
         # CORRECTNESS FIX: keep last_seen fresh while the user is connected.
         # Without this, last_seen stays frozen at the moment they connected
         # (or went offline), so "last seen" reported stale data for active
@@ -165,6 +178,11 @@ class ConnectionHandler:
         headers = getattr(connection.websocket, "headers", None)
         user_agent = headers.get("User-Agent") if headers is not None else None
 
+        # Capture the verified TokenInfo so the READY payload can reuse its
+        # already-resolved username instead of re-reading the user row. The
+        # credential is verified exactly once (ticket stays single-use) and
+        # the captured verdict is the authoritative one for this socket.
+        verified_token_info: dict = {}
         user_id = await self._verify_token(
             token,
             ip_address=connection.websocket.client.host
@@ -173,6 +191,7 @@ class ConnectionHandler:
             user_agent=user_agent,
             is_selftest=connection.is_selftest,
             bind_connection=connection,
+            token_info_out=verified_token_info,
         )
         if user_id is None:
             return None, None, int(GatewayCloseCode.AUTHENTICATION_FAILED)
@@ -197,7 +216,10 @@ class ConnectionHandler:
         # sharing, so a status read cannot leak between connections.
         status_memo = _StatusMemo()
         ready_data = await self._build_ready_payload(
-            user_id, session.session_id, status_memo=status_memo
+            user_id,
+            session.session_id,
+            status_memo=status_memo,
+            token_info=verified_token_info.get("value"),
         )
 
         logger.info(f"User {user_id} identified with session {session.session_id}")
@@ -316,6 +338,7 @@ class ConnectionHandler:
         user_agent: Optional[str] = None,
         is_selftest: bool = False,
         bind_connection: Optional["Connection"] = None,
+        token_info_out: Optional[dict] = None,
     ) -> Optional[int]:
         """Verify a token and return the gateway principal it binds to.
 
@@ -365,6 +388,13 @@ class ConnectionHandler:
         ).lower() not in ("active", "none", ""):
             return None
 
+        # Hand the verified verdict back so downstream payload building can
+        # reuse fields (e.g. username) already resolved from the user row
+        # during verification. NEVER re-verify: WS tickets are single-use, so
+        # a second verify would reject a legitimate IDENTIFY.
+        if token_info_out is not None:
+            token_info_out["value"] = token_info
+
         # Bind only AFTER a successful verification, and only when a connection
         # was supplied. Never bind on the failure paths below.
         # ``session_id`` is Optional (bot tokens carry None); read it defensively
@@ -395,16 +425,40 @@ class ConnectionHandler:
         session_id: str,
         *,
         status_memo: Optional[_StatusMemo] = None,
+        token_info: Optional[TokenInfo] = None,
     ) -> Dict[str, Any]:
         """Build the READY event payload."""
-        user_data: Dict[str, Any] = {"id": str(user_id)}
-        guilds = []
 
-        if self._auth:
+        # The user row, presence status and guild list are independent reads:
+        # each is keyed only by the already-verified ``user_id`` and fills a
+        # disjoint part of the payload. Gathering them removes three
+        # sequential threadpool round trips per IDENTIFY without changing any
+        # value, fallback or authorization decision.
+        async def _resolve_user_data() -> Dict[str, Any]:
+            fallback = {"id": str(user_id)}
+            if not self._auth:
+                return fallback
+            # Verification already resolved the user row's username into
+            # TokenInfo. Reuse that verified value instead of issuing a second
+            # user-row read on every connection. Only a missing/partial verdict
+            # falls back to the explicit lookup (keeps mocks/failures safe).
+            verified_username = (
+                getattr(token_info, "username", None)
+                if token_info is not None
+                else None
+            )
+            if verified_username:
+                return {
+                    "id": str(user_id),
+                    "username": verified_username,
+                    "discriminator": "0",
+                    "avatar": None,
+                    "bot": False,
+                }
             try:
                 user = await run_in_threadpool(self._auth.get_user, user_id)
                 if user:
-                    user_data = {
+                    return {
                         "id": str(user_id),
                         "username": user.username,
                         "discriminator": "0",
@@ -413,49 +467,61 @@ class ConnectionHandler:
                     }
             except Exception as member_error:
                 logger.debug(f"ready payload member lookup failed: {member_error}")
+            return fallback
 
-        # P1 parity: the client reads data.user.presence.status on boot to
-        # honour the server-known status (including a persisted idle/dnd).
-        # Without this object every reconnect silently reset to "online".
-        presence_status = "online"
-        if self._presence:
+        async def _resolve_presence_status() -> str:
+            # P1 parity: the client reads data.user.presence.status on boot to
+            # honour the server-known status (including a persisted idle/dnd).
+            # Without this object every reconnect silently reset to "online".
+            if not self._presence:
+                return "online"
             try:
                 status_enum = await self._read_presence_status(
                     status_memo if status_memo is not None else _StatusMemo(),
                     user_id,
                 )
-                presence_status = (
+                return (
                     status_enum.value
                     if hasattr(status_enum, "value")
                     else str(status_enum)
                 )
             except Exception as status_error:
                 logger.debug(f"ready payload presence status failed: {status_error}")
-        user_data["presence"] = {"status": presence_status}
+                return "online"
 
-        # Resolve guilds through the INJECTED servers boundary only, so the
-        # handler stays fully self-contained (and unit tests never touch a
-        # live database). Reaching into the process-global ``src.api`` here
-        # used to fire a real ``get_servers`` query from an AnyIO worker
-        # thread on every identify; each distinct worker thread then held a
-        # SQLite pool connection in thread-local state forever, exhausting
-        # the shared pool (max 16) and stalling later identifies for the
-        # full connect timeout. The gateway always injects the servers
-        # module, so a handler without one simply reports no guilds.
-        servers_mod = self._servers
-        if servers_mod:
+        async def _resolve_guilds() -> list:
+            # Resolve guilds through the INJECTED servers boundary only, so the
+            # handler stays fully self-contained (and unit tests never touch a
+            # live database). Reaching into the process-global ``src.api`` here
+            # used to fire a real ``get_servers`` query from an AnyIO worker
+            # thread on every identify; each distinct worker thread then held a
+            # SQLite pool connection in thread-local state forever, exhausting
+            # the shared pool (max 16) and stalling later identifies for the
+            # full connect timeout. The gateway always injects the servers
+            # module, so a handler without one simply reports no guilds.
+            servers_mod = self._servers
+            if not servers_mod:
+                return []
             try:
                 servers = await run_in_threadpool(servers_mod.get_servers, user_id)
-                for server in servers or []:
-                    guilds.append(
-                        {
-                            "id": str(server.id),
-                            "name": server.name,
-                            "unavailable": False,
-                        }
-                    )
+                return [
+                    {
+                        "id": str(server.id),
+                        "name": server.name,
+                        "unavailable": False,
+                    }
+                    for server in servers or []
+                ]
             except Exception as payload_error:
                 logger.debug(f"ready payload enrichment failed: {payload_error}")
+                return []
+
+        user_data, presence_status, guilds = await asyncio.gather(
+            _resolve_user_data(),
+            _resolve_presence_status(),
+            _resolve_guilds(),
+        )
+        user_data["presence"] = {"status": presence_status}
 
         return {
             "v": 10,
@@ -493,9 +559,12 @@ class ConnectionHandler:
                 await self._dispatch_presence_to_friends(user_id, "offline", None, None)
                 return
 
+            # ``set_status`` rehydrates the row and returns it; keep the result
+            # so the broadcast below does not re-read the same presence row.
+            fresh_presence = None
             if current_status == UserStatus.OFFLINE:
                 try:
-                    await run_in_threadpool(
+                    fresh_presence = await run_in_threadpool(
                         self._presence.set_status, user_id, UserStatus.ONLINE
                     )
                     current_status = UserStatus.ONLINE
@@ -507,10 +576,17 @@ class ConnectionHandler:
 
             # Reflect the persisted custom status (text and/or emoji-only) so
             # friends' clients do not see it flash to null on reconnect.
+            # Reuse the row rehydrated by ``set_status`` instead of issuing a
+            # second identical presence read on every connect. Paths without a
+            # successful write keep the original explicit lookup and values.
             custom_text: Optional[str] = None
             custom_emoji: Optional[str] = None
             try:
-                pres = await run_in_threadpool(self._presence.get_presence, user_id)
+                pres = fresh_presence
+                if pres is None:
+                    pres = await run_in_threadpool(
+                        self._presence.get_presence, user_id
+                    )
                 if pres and pres.custom_status:
                     custom_text = pres.custom_status.text
                     custom_emoji = pres.custom_status.emoji

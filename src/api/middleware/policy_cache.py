@@ -194,7 +194,7 @@ def warm_static_policy_cache() -> None:
 
 
 def clear_static_policy_cache() -> None:
-    """Drop cached policy (including admin paths and the rate-limit bypass) so the next access re-derives it."""
+    """Drop cached policy values (including admin paths, the rate-limit bypass and CORS origins) so the next access re-derives them."""
     _policy_snapshot.invalidate()
     _admin_paths_snapshot.invalidate()
     _rate_limit_bypass_snapshot.invalidate()
@@ -263,7 +263,7 @@ def _rate_limit_bypass_version() -> Tuple[Any, ...]:
     return base + (id(getter),)
 
 
-def _build_rate_limit_bypass_secret() -> Tuple[Optional[str], ...]:
+def _build_rate_limit_bypass_secret() -> Tuple[str, ...]:
     """Derive the static rate-limit bypass secret from config.
 
     ``get_user_info_from_request`` used to read ``rate_limiting.bypass_secret``
@@ -272,32 +272,43 @@ def _build_rate_limit_bypass_secret() -> Tuple[Optional[str], ...]:
     so derive it once in a version-keyed snapshot. The constant-time comparison
     itself stays in the middleware and still runs on every request.
 
-    The secret is wrapped in a one-element tuple because an unset secret is
-    ``None`` and a snapshot treats a ``None`` value as "not cached yet"; the
-    wrapper lets the common no-secret configuration be cached as a hit.
+    An absent/empty secret is represented as ``""`` rather than ``None``: the
+    snapshot treats ``None`` as "not cached yet", so caching ``None`` would
+    rebuild on every access. Both values are falsy at the ``if bypass_secret:``
+    gate, so the bypass behaviour is unchanged. Keeping the value in a
+    one-element tuple, as the DEV side did, makes the normal no-secret case a
+    cache hit too, while the string normalisation keeps the public getter's
+    return type stable.
     """
     try:
         import utils.config as config
 
         rl_config = config.get("rate_limiting", {}) or {}
-        secret = rl_config.get("bypass_secret")
     except Exception:
-        return (None,)
-    return (cast(Optional[str], secret) if secret else None,)
+        return ("",)
+    if not isinstance(rl_config, dict):
+        return ("",)
+    secret = rl_config.get("bypass_secret")
+    return (str(secret) if secret else "",)
 
+
+# Both branches named this loader differently; keep the FIX branch's name as
+# an alias of the single combined implementation so neither call site is lost.
+_build_bypass_secret = _build_rate_limit_bypass_secret
 
 _rate_limit_bypass_snapshot = VersionedConfigSnapshot(
-    cast(Callable[[], Tuple[Optional[str], ...]], _build_rate_limit_bypass_secret),
+    cast(Callable[[], Tuple[str, ...]], _build_rate_limit_bypass_secret),
     version_fn=_rate_limit_bypass_version,
     max_age=_POLICY_MAX_AGE_SECONDS,
 )
+# The FIX branch invalidated this snapshot under the shorter name; both names
+# point at the same object, so either invalidation call clears the same cache.
+_bypass_secret_snapshot = _rate_limit_bypass_snapshot
 
 
-def get_rate_limit_bypass_secret() -> Optional[str]:
+def get_rate_limit_bypass_secret() -> str:
     """Return the cached, request-invariant rate-limit bypass secret."""
-    snapshot = cast(
-        Tuple[Optional[str], ...], _rate_limit_bypass_snapshot.snapshot()
-    )
+    snapshot = cast(Tuple[str, ...], _rate_limit_bypass_snapshot.snapshot())
     return snapshot[0]
 
 

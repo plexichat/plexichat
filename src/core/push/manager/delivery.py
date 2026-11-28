@@ -16,6 +16,7 @@ from src.utils.encryption import blind_index_scope_key
 
 from .base import (
     PUSH_TOKEN_BLIND_INDEX_SCOPE,
+    PUSH_TOKEN_PRELOAD,
     PushManagerBase,
     _FANOUT_TOKEN_INDEX_KEY,
 )
@@ -25,6 +26,7 @@ from .async_fanout import (
     DEFAULT_QUEUE_SIZE,
     bounded_fanout,
 )
+from ..delivery_claims import push_delivery_key
 
 # APNs caps an alert at ~4 KB and FCM/Web Push have similar practical limits.
 # These strings are copied into every device's outbound payload, so an
@@ -314,10 +316,11 @@ class DeliveryMixin(PushManagerBase):
         data = _bounded_data(data)
 
         # The notification fan-out prefetches device tokens for the whole
-        # recipient batch; a direct caller leaves ``tokens`` unset and
-        # keeps the scalar lookup. Never fall back to per-user reads when
-        # the caller supplied an empty list -- that would restore the N+1.
-        tokens = self.get_user_tokens(user_id) if tokens is None else tokens
+        # recipient batch; a direct caller leaves ``tokens`` unset and uses the
+        # standard (preload-aware) per-user lookup. Never fall back to per-user
+        # reads when the caller supplied an empty list -- that would restore
+        # the N+1.
+        tokens = self._lookup_user_tokens(user_id) if tokens is None else tokens
         if not tokens:
             return 0
 
@@ -349,6 +352,22 @@ class DeliveryMixin(PushManagerBase):
                     f"Push settings lookup failed; suppressing push (fail closed): {e}"
                 )
                 return 0
+
+        # Shared cross-node guard: the in-process dispatcher dedupe only
+        # spans one worker. A replayed fan-out event must not send the same
+        # device push from every node, so the shared-database delivery
+        # claim is the single-winner authority (with a bounded lease for
+        # crashed nodes).
+        claim_store = getattr(self, "_delivery_claim_store", None)
+        claim_key = (
+            push_delivery_key(user_id, data) if claim_store is not None else None
+        )
+        if claim_key is not None and not claim_store.claim(claim_key):
+            logger.debug(
+                f"Push delivery already claimed for notification "
+                f"in user {user_id}; skipping duplicate"
+            )
+            return 0
 
         sent_count = 0
         invalid_tokens = []
@@ -390,6 +409,8 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
+        if claim_key is not None and sent_count:
+            claim_store.mark_delivered(claim_key)
         return sent_count
 
     async def send_push_async(
@@ -418,7 +439,36 @@ class DeliveryMixin(PushManagerBase):
         sound = _bounded_text(sound, "sound", MAX_SOUND_LENGTH)
         data = _bounded_data(data)
 
-        tokens = await asyncio.to_thread(self.get_user_tokens, user_id)
+        # These two reads are independent: both are keyed only by the
+        # already-authorized recipient id (plus the server scope carried in
+        # the already-bounded payload), they fill disjoint fields (the device
+        # token list vs the per-server mobile_push preference), and neither
+        # consults the other's result. Resolve them together so one push does
+        # not pay two serialized threadpool round trips. Each read keeps its
+        # own fallback: an empty token list still short-circuits, and a
+        # failed/missing preference still fails closed below.
+        async def _mobile_push_allowed() -> bool:
+            if not self._notifications:
+                return True
+            try:
+                settings = await asyncio.to_thread(
+                    self._notifications.get_notification_settings,
+                    user_id,
+                    _notification_server_id(data),
+                )
+                return bool(settings.mobile_push)
+            except Exception as e:
+                # FAIL CLOSED: same gate as the synchronous path. A failed
+                # preference lookup must suppress, never grant, device push.
+                logger.warning(
+                    f"Push settings lookup failed; suppressing push (fail closed): {e}"
+                )
+                return False
+
+        tokens, mobile_push_allowed = await asyncio.gather(
+            asyncio.to_thread(self._lookup_user_tokens, user_id),
+            _mobile_push_allowed(),
+        )
         if not tokens:
             return 0
         # One user cannot hold more than MAX_TOKENS_PER_USER tokens; bound here
@@ -427,22 +477,15 @@ class DeliveryMixin(PushManagerBase):
         if not device_tokens:
             return 0
 
-        if self._notifications:
-            try:
-                settings = await asyncio.to_thread(
-                    self._notifications.get_notification_settings,
-                    user_id,
-                    _notification_server_id(data),
-                )
-                if not settings.mobile_push:
-                    return 0
-            except Exception as e:
-                # FAIL CLOSED: same gate as the synchronous path. A failed
-                # preference lookup must suppress, never grant, device push.
-                logger.warning(
-                    f"Push settings lookup failed; suppressing push (fail closed): {e}"
-                )
-                return 0
+        if not mobile_push_allowed:
+            return 0
+
+        claim_store = getattr(self, "_delivery_claim_store", None)
+        claim_key = (
+            push_delivery_key(user_id, data) if claim_store is not None else None
+        )
+        if claim_key is not None and not claim_store.claim(claim_key):
+            return 0
 
         # Resolve the process-wide push config once for this fan-out. Every
         # device send runs in a ``to_thread`` worker, which copies the current
@@ -493,6 +536,8 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
+        if claim_key is not None and sent_count:
+            claim_store.mark_delivered(claim_key)
         return sent_count
 
     def _send_to_platform(
@@ -563,13 +608,24 @@ class DeliveryMixin(PushManagerBase):
         # the helper also stops an oversized input early instead of
         # materialising the whole list just to slice it.
         users = _bounded_unique_users(user_ids, MAX_BULK_PUSH_USERS)
+        if not users:
+            return 0
+        # ONE grouped token lookup for the whole audience instead of one
+        # query per recipient via send_push. The ContextVar exposes the
+        # preloaded records to each send_push without changing its public
+        # signature or leaking state across concurrent bulk calls.
+        tokens_by_user = self.get_users_tokens(users)
+        preload_token = PUSH_TOKEN_PRELOAD.set(tokens_by_user)
         total_sent = 0
-        for user_id in users:
-            try:
-                sent = self.send_push(user_id, title, body, data)
-                total_sent += sent
-            except Exception as e:
-                logger.debug(f"Failed to send push to user {user_id}: {e}")
+        try:
+            for user_id in users:
+                try:
+                    sent = self.send_push(user_id, title, body, data)
+                    total_sent += sent
+                except Exception as e:
+                    logger.debug(f"Failed to send push to user {user_id}: {e}")
+        finally:
+            PUSH_TOKEN_PRELOAD.reset(preload_token)
         return total_sent
 
     async def send_bulk_push_async(
@@ -600,6 +656,11 @@ class DeliveryMixin(PushManagerBase):
         )
         if not users:
             return 0
+        # Resolve the whole audience with one grouped lookup off-loop, then
+        # let each user job consume its own preloaded records. Platform
+        # routing and the per-user mobile_push gate stay in send_push_async.
+        tokens_by_user = await asyncio.to_thread(self.get_users_tokens, users)
+        preload_token = PUSH_TOKEN_PRELOAD.set(tokens_by_user)
 
         async def send_user(user_id: int) -> int:
             try:
@@ -608,11 +669,14 @@ class DeliveryMixin(PushManagerBase):
                 logger.debug(f"Failed to send push to user {user_id}: {e}")
                 return 0
 
-        results = await bounded_fanout(
-            users,
-            send_user,
-            concurrency=USER_FANOUT_CONCURRENCY,
-            max_queue=USER_FANOUT_QUEUE_SIZE,
-            timeout=PUSH_SEND_TIMEOUT_S * 2,
-        )
+        try:
+            results = await bounded_fanout(
+                users,
+                send_user,
+                concurrency=USER_FANOUT_CONCURRENCY,
+                max_queue=USER_FANOUT_QUEUE_SIZE,
+                timeout=PUSH_SEND_TIMEOUT_S * 2,
+            )
+        finally:
+            PUSH_TOKEN_PRELOAD.reset(preload_token)
         return sum(result or 0 for result in results)

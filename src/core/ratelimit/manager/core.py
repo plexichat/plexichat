@@ -273,10 +273,14 @@ class RateLimitManager:
                     )
                 )
 
-        # 2. User or IP limit
-        if user_id is not None and not is_webhook:
+        # 2. User or IP limit.
+        # SECURITY: webhook requests are NOT exempt from this layer. The
+        # per-webhook bucket is keyed only by webhook_id, so a caller can
+        # rotate the id in the URL and open a fresh bucket each time.
+        # Skipping this layer left only the much looser global backstop.
+        if user_id is not None:
             checks.append(self._check_user_limit(user_id, cost, unix_now))
-        elif ip_address is not None and not is_webhook:
+        elif ip_address is not None:
             checks.append(self._check_ip_limit(ip_address, cost, unix_now))
 
         # 3. Route/Resource/Webhook limit
@@ -557,10 +561,14 @@ class RateLimitManager:
                     )
                 )
 
-        # 2. User or IP limit
-        if user_id is not None and not is_webhook:
+        # 2. User or IP limit.
+        # SECURITY: webhook requests are NOT exempt from this layer. The
+        # per-webhook bucket is keyed only by webhook_id, so a caller can
+        # rotate the id in the URL and open a fresh bucket each time.
+        # Skipping this layer left only the much looser global backstop.
+        if user_id is not None:
             checks.append(await self._acheck_user_limit(user_id, cost, unix_now))
-        elif ip_address is not None and not is_webhook:
+        elif ip_address is not None:
             checks.append(await self._acheck_ip_limit(ip_address, cost, unix_now))
 
         # 3. Route/Resource/Webhook limit

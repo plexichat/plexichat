@@ -51,7 +51,7 @@ def _resolve_manager(db: Any) -> Optional[ChannelRatchetManager]:
             return None
         return ChannelRatchetManager(db)
     except Exception as exc:  # pragma: no cover - defensive
-        logger.debug(f"Failed to build ChannelRatchetManager: {exc}")
+        logger.debug(f"Failed to build ChannelRatchetManager: {type(exc).__name__}")
         return None
 
 
@@ -73,8 +73,67 @@ def _parse_channel_id(channel_id: str) -> int:
     return require_channel_snowflake(channel_id)
 
 
+def _channel_server_id(channel: Any) -> Any:
+    """Return the parent server id carried by a channel returned by the servers module."""
+    if isinstance(channel, dict):
+        return channel.get("server_id")
+    return getattr(channel, "server_id", None)
+
+
+def _conversation_server_id(servers_mod: Any, cid: int) -> Any:
+    """Reverse-map a conversation-addressed ratchet id to its parent server id.
+
+    Clients also address the ratchet endpoint by the linked conversation id
+    (the ratchet alias). Deleting a server does not tombstone its channels, so
+    the membership-agnostic reverse lookup still resolves and yields the server
+    id that must be checked for liveness. A genuine DM has no server channel
+    and returns ``None``.
+    """
+    by_conversation = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(by_conversation):
+        return None
+    mapping = by_conversation(cid)
+    if not mapping:
+        return None
+    if isinstance(mapping, dict):
+        return mapping.get("server_id")
+    return getattr(mapping, "server_id", None)
+
+
+def _server_is_tombstoned(servers_mod: Any, server_id: Any) -> bool:
+    """True when the parent server is gone (``srv_servers.deleted = 1``).
+
+    Deleting a server only flips its ``deleted`` flag: the channel row and its
+    linked messaging conversation stay live, and the membership/permission
+    caches behind ``get_channel`` (or the participant row behind
+    ``get_conversation``) can keep granting after the server is tombstoned.
+    ``server_exists`` is the membership-agnostic helper that filters
+    ``deleted = 0``; consult it before serving a wrapped ratchet key. A
+    channel/conversation with no parent server (a DM) has no id to test and is
+    left to the existing live-authority decision.
+    """
+    if server_id is None:
+        return False
+    exists_probe = getattr(servers_mod, "server_exists", None)
+    if not callable(exists_probe):
+        return False
+    return not bool(exists_probe(server_id))
+
+
 def _require_channel_access(cid: int, user_id: int) -> None:
-    """Raise ``HTTPException`` unless ``user_id`` can see the channel."""
+    """Raise ``HTTPException`` unless ``user_id`` can still see the channel.
+
+    Fail-closed live-authority gate for both ratchet key reads. ``get_channel``
+    re-checks server membership and ``channels.view`` on every call, but a
+    viewer who loses that grant usually remains a *participant* in the linked
+    conversation (participation is seeded on join and is not a view grant).
+    Treating a denied channel read as "maybe this is a DM" and falling through
+    to ``get_conversation`` would hand the wrapped interval key -- and with it
+    the ability to decrypt past messages -- to a revoked viewer on the strength
+    of that stale participation verdict. Probe ``channel_exists`` so a genuine
+    channel denial is final, and never let a warm membership/role cache stand
+    in for the live decision.
+    """
     messaging = api.get_messaging()
     servers_mod = api.get_servers()
     if messaging is None and servers_mod is None:
@@ -88,29 +147,70 @@ def _require_channel_access(cid: int, user_id: int) -> None:
             },
         )
 
-    has_access = False
     try:
         if servers_mod is not None and hasattr(servers_mod, "get_channel"):
             channel = servers_mod.get_channel(cid, user_id)
             if channel is not None:
-                has_access = True
-    except Exception as exc:
-        logger.debug(f"channel access probe failed: {exc}")
+                # A live channel view is not enough: the parent server may have
+                # been deleted while the channel row and its caches stayed
+                # live. Fail closed when the server is tombstoned.
+                if _server_is_tombstoned(
+                    servers_mod, _channel_server_id(channel)
+                ):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {"code": 404, "message": "Channel not found"}
+                        },
+                    )
+                return
+            # The channel row exists but the live membership/view probe denied.
+            # That verdict is authoritative: do not fall through to the
+            # participation-based DM path, where a stale participant row can
+            # still grant access after the role was revoked.
+            exists_probe = getattr(servers_mod, "channel_exists", None)
+            if callable(exists_probe) and exists_probe(cid):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": 403, "message": "Channel access denied"}},
+                )
 
-    if not has_access and messaging is not None:
-        try:
+        if messaging is not None and hasattr(messaging, "get_conversation"):
             conv = messaging.get_conversation(cid, user_id)
             if conv is not None:
-                has_access = True
-        except Exception as exc:
-            logger.debug(f"conversation probe failed: {exc}")
+                # Conversation-addressed ratchet reads can resolve a server
+                # channel that outlived its parent server (deletion does not
+                # tombstone the conversation). Reverse-map to the channel's
+                # server and deny when it is gone; a DM has no such mapping.
+                if servers_mod is not None and _server_is_tombstoned(
+                    servers_mod, _conversation_server_id(servers_mod, cid)
+                ):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "error": {"code": 404, "message": "Channel not found"}
+                        },
+                    )
+                return
 
-    if not has_access:
         raise HTTPException(
             status_code=404,
             detail={"error": {"code": 404, "message": "Channel not found"}},
         )
-
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A failing live probe must never be read as a grant.
+        logger.debug(f"channel access probe failed: {type(exc).__name__}")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": 500,
+                    "message": "Failed to verify channel access",
+                }
+            },
+        ) from exc
 
 def _resolve_db() -> Any:
     try:

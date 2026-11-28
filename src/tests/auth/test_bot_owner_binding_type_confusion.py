@@ -15,6 +15,7 @@ Run with::
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -22,6 +23,13 @@ from src.core.auth.exceptions import PermissionDeniedError
 from src.core.auth.managers.bot import BotMixin
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _no_cache_invalidation():
+    with patch("src.core.auth.managers.bot.invalidate_pattern"):
+        yield
+
 
 _BOT_ID = 500
 _REAL_OWNER_ID = 999

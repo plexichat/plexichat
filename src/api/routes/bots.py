@@ -64,6 +64,21 @@ router = APIRouter(prefix="/bots", tags=["Bots"])
 # === Schemas ===
 
 
+# Public bot metadata (directory entries and profiles) is rendered by the
+# client. Tags are ``UIText`` at the write boundary, but free-form descriptions
+# are deliberately unrestricted and rows written before that policy (plus the
+# application-description fallback, owned by another module) can contain
+# tag-like text. Strip it on the way out so no public read path serves
+# executable markup regardless of how the stored value got there.
+_HTML_TAG_LIKE = re.compile(r"<[^>]*>")
+
+
+def _neutralize_markup(value):
+    if not value or ("<" not in value and ">" not in value):
+        return value
+    return _HTML_TAG_LIKE.sub("", value)
+
+
 class ApprovedBotResponse(BaseModel):
     """Response schema for an approved bot."""
 
@@ -115,6 +130,18 @@ class BotProfileResponse(BaseModel):
     nsfw: bool = False
     private: bool = False
 
+    @field_validator("description", "short_description", mode="before")
+    @classmethod
+    def _strip_profile_markup(cls, value):
+        return _neutralize_markup(value)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _strip_profile_tag_markup(cls, value):
+        if not value:
+            return value
+        return [_neutralize_markup(tag) for tag in value]
+
 
 class AuthorizedAppResponse(BaseModel):
     """Response schema for a user's authorized application."""
@@ -129,21 +156,6 @@ class AuthorizedAppResponse(BaseModel):
     # null until its first verified request. It was required, which made the
     # list endpoint 500 for every never-used grant.
     last_used_at: Optional[int] = None
-
-
-# Directory text is rendered by the public client. Tags are ``UIText`` at the
-# write boundary, but free-form descriptions are deliberately unrestricted and
-# rows written before that policy (plus the application-description fallback,
-# owned by another module) can contain tag-like text. Strip it on the way out
-# so the public directory never serves executable markup regardless of how the
-# stored value got there.
-_HTML_TAG_LIKE = re.compile(r"<[^>]*>")
-
-
-def _neutralize_markup(value):
-    if not value or ("<" not in value and ">" not in value):
-        return value
-    return _HTML_TAG_LIKE.sub("", value)
 
 
 class BotDirectoryEntry(BaseModel):
@@ -883,6 +895,13 @@ async def list_bot_directory(
                     "bot_id": str(bot["bot_id"])
                     if bot.get("bot_id") is not None
                     else None,
+                    # SEC-125: get_bot_profile (the detail route) already runs
+                    # redact_secrets over the same profile description /
+                    # short_description columns. The directory derives its
+                    # free-text ``description`` from those columns too, so
+                    # scrub it here as well: a pasted credential must not leak
+                    # through the list view.
+                    "description": redact_secrets(bot.get("description")),
                 }
             )
             for bot in result["bot_list"]

@@ -179,6 +179,7 @@ from .permissions import (
     delete_channel_override,
     has_permission,
     get_permissions,
+    get_channel_view_user_ids,
     require_permission,
 )
 
@@ -237,6 +238,7 @@ __all__ = [
     # Permission checks
     "has_permission",
     "get_permissions",
+    "get_channel_view_user_ids",
     "require_permission",
     # Invite operations
     "create_invite",

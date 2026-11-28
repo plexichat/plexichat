@@ -180,6 +180,9 @@ _REVERTS: tuple[tuple[str, str, str], ...] = (
         "",
     ),
     (
+        # The committed funnel imports both router helpers in a parenthesized
+        # form (the two-name line exceeds the formatter's line length), so the
+        # revert drops the DM name from that block rather than from a one-liner.
         "no-dm-participant-import",
         "        from src.core.events.router import (\n"
         "            clear_presence_audience_cache,\n"

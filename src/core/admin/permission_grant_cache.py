@@ -40,6 +40,13 @@ from typing import Any, Callable, Hashable
 _LOCK = threading.Lock()
 _TOKEN_LOCK = threading.Lock()
 
+# Monotonic invalidation barrier: a grant set loaded before a privilege
+# mutation must not be cached after that mutation clears the store.
+_GENERATION = 0
+
+# Bound the retry loop when invalidations keep landing during a load.
+_MAX_LOAD_ATTEMPTS = 3
+
 # A stable, collision-free identity per database object.  Weak keys mean a
 # collected/replaced db cannot keep its token (or cached grants) alive.
 _DB_TOKENS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
@@ -107,47 +114,65 @@ def get_cached_grants(
     ``loader`` performs the actual (fail-closed) database read and must return
     a ``frozenset``.  The TTL and size bound keep the store finite; invalidation
     after privilege mutations is handled by :func:`invalidate_grant_cache`.
+    A load that spans a revocation is retried, so a stale scope set is never
+    written back with a fresh TTL.
     """
     key = _make_key(db, credential, subject)
-    now = time.monotonic()
+    value: frozenset = frozenset()
+    for _ in range(_MAX_LOAD_ATTEMPTS):
+        now = time.monotonic()
 
-    # Phase 1 - fast, unlocked read on the hot path. Stored values are immutable
-    # (expiry, frozenset) tuples; the only mutations are the bounded refill
-    # below and an atomic ``clear()`` on invalidation, both under ``_LOCK``. A
-    # read can therefore only observe a complete, still-live entry: it never
-    # widens a grant, and a call that starts after invalidation sees the empty
-    # (or new) store and reloads fail-closed. Keeping the global lock off hits
-    # stops every concurrent authorization reader from queueing behind it.
-    entry = _ENTRIES.get(key)
-    if entry is not None and entry[0] > now:
-        return entry[1]
-
-    # Phase 2 - miss (or expired): load outside the lock, then take the lock
-    # only for the bounded refill. Re-check under the lock so a value another
-    # caller stored while we loaded wins instead of being overwritten.
-    value = loader()
-    if not isinstance(value, frozenset):
-        # Never cache a non-immutable value: a caller could mutate it into a
-        # grant after the fact. Fail closed instead.
-        value = frozenset()
-
-    with _LOCK:
+        # Phase 1 - fast, unlocked read on the hot path. Stored values are
+        # immutable (expiry, frozenset) tuples; the only mutations are the
+        # bounded refill below and an atomic ``clear()`` on invalidation. A
+        # read can therefore only observe a complete, still-live entry: it
+        # never widens a grant, and keeping the global lock off hits stops
+        # concurrent authorization readers from queueing behind it.
         entry = _ENTRIES.get(key)
         if entry is not None and entry[0] > now:
             return entry[1]
-        if len(_ENTRIES) >= _MAX_ENTRIES:
-            for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
-                _ENTRIES.pop(stale, None)
-            while len(_ENTRIES) >= _MAX_ENTRIES:
-                oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
-                _ENTRIES.pop(oldest, None)
-        _ENTRIES[key] = (now + ttl, value)
+
+        with _LOCK:
+            # Re-check under the lock and capture the invalidation barrier
+            # together with the miss, before the load runs.
+            entry = _ENTRIES.get(key)
+            if entry is not None and entry[0] > now:
+                return entry[1]
+            gen = _GENERATION
+
+        # Phase 2 - load outside the lock, then take the lock only for the
+        # bounded refill. A revocation that lands during the load must not be
+        # undone by caching the old scopes with a fresh TTL.
+        value = loader()
+        if not isinstance(value, frozenset):
+            # Never cache a non-immutable value: a caller could mutate it into
+            # a grant after the fact. Fail closed instead.
+            value = frozenset()
+
+        with _LOCK:
+            if gen != _GENERATION:
+                continue
+            entry = _ENTRIES.get(key)
+            if entry is not None and entry[0] > now:
+                return entry[1]
+            if len(_ENTRIES) >= _MAX_ENTRIES:
+                for stale in [k for k, (exp, _) in _ENTRIES.items() if exp <= now]:
+                    _ENTRIES.pop(stale, None)
+                while len(_ENTRIES) >= _MAX_ENTRIES:
+                    oldest = min(_ENTRIES, key=lambda k: _ENTRIES[k][0])
+                    _ENTRIES.pop(oldest, None)
+            _ENTRIES[key] = (now + ttl, value)
+            return value
+    # Repeated invalidations: return the last fail-closed value uncached.
     return value
 
 
 def invalidate_grant_cache() -> None:
     """Drop every cached grant set (called after a privilege mutation)."""
+    global _GENERATION
     with _LOCK:
+        # Loads captured before this barrier must discard their stale result.
+        _GENERATION += 1
         _ENTRIES.clear()
 
 

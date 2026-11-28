@@ -25,6 +25,9 @@ from ...tokens import (
 )
 from ..protocol import AuthManagerProtocol
 
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+from ...session_lifetime import absolute_session_expired
+
 
 from typing import Dict, Tuple
 from src.core.database import cached
@@ -37,6 +40,17 @@ from ...tokens import create_ws_ticket
 # SQLite's classic 999-parameter ceiling and PostgreSQL's limit alike, 500
 # binds per query keeps the admin overview's fan-out constant in the user set.
 _SESSION_BULK_IN_CHUNK = 500
+
+# A site-wide purge must never put an unbounded list of session ids on the
+# cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# each user's revoked sessions into several bounded events.
+_MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS = 256
+
+# A single bulk revoke must never put an unbounded list of session ids on
+# the cross-worker wire. Match the receiver cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` (256).
+_MAX_BULK_REVOKE_REVOCATION_SESSIONS = 256
 
 # revoke-all forwards every live session id for the caller; a user can
 # mint sessions without limit (one per login), so one request can exceed
@@ -216,7 +230,11 @@ class LifecycleMixin(AuthManagerProtocol):
             # malformed sources fold onto the shared invalid bucket.
             principal = normalise_ip_address(ip_address) or INVALID_IP_PRINCIPAL
             allowed, _ = check_rate_limit(
-                key=f"token_verify:{principal}",
+                # SECURITY: use the canonical IP principal on the shared
+                # guessing budget (both sides' fixes): equivalent address
+                # spellings share one bucket, malformed sources stay in the
+                # invalid bucket.
+                key=f"token_verify:{canonical_rate_limit_ip(principal)}",
                 limit=int(rate_limit),
                 window_seconds=60,
             )
@@ -290,6 +308,12 @@ class LifecycleMixin(AuthManagerProtocol):
 
         if is_expired(row["expires_at"], self._get_timestamp()):
             raise TokenExpiredError("Expired")
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
+            raise TokenExpiredError("Session lifetime exceeded")
 
         if self._config.get("security", {}).get("token_binding", False):
             if not ip_address:
@@ -430,6 +454,16 @@ class LifecycleMixin(AuthManagerProtocol):
         )
         if not owner_row:
             raise TokenInvalidError("Invalid Bot")
+        # A bot token is a bearer credential DELEGATED by its human owner: it
+        # carries the owner's user_id and exercises the owner's authority. The
+        # owner's live account state must gate the credential itself, not just
+        # interactive login. Without this, banning/suspending an owner
+        # (account_locked = 1) or freezing their account for deletion left
+        # every bot token they minted usable on EVERY worker: the bot's own row
+        # stayed enabled and only its stored permission map was checked against
+        # the owner's CURRENT grants. Read the grants and the account state in
+        # ONE authoritative SELECT (no check->use TOCTOU) and fail closed when
+        # the owner is locked, being deleted, or unreadable.
         # Mirror the owner-state gate from VerificationMixin._verify_bot_token:
         # a bot token is a bearer credential delegated by its human owner and
         # carries that owner's user_id, so a ban (account_locked=1) or an
@@ -569,6 +603,31 @@ class LifecycleMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Ticket session no longer valid")
 
+        # A gateway ticket is a short-lived bearer DERIVED from the auth
+        # session it names. The live session verifier, ``refresh_session`` and
+        # ``rotate_session_id`` all apply the absolute lifetime ceiling from
+        # ``created_at``; without the same gate here a ticket minted just
+        # before the ceiling can be exchanged after it, laundering a dead
+        # credential into a live gateway socket. Keep this check before the
+        # single-use consume below so a rejected parent does not burn the
+        # ticket for its legitimate holder.
+        if absolute_session_expired(
+            srow.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
+            raise TokenInvalidError("Ticket session lifetime exceeded")
+
+        # Mirror TicketMixin's live-owner-state gate: a gateway ticket is a
+        # bearer DELEGATED by its owner auth session, so the owner's live
+        # account state must gate it here too. The admin status-toggle writes
+        # account_locked = 1 without revoking auth_sessions, and non-active
+        # deletion states other than "frozen" are possible; the active
+        # TicketMixin verifier denies both. This mirror is reachable directly
+        # (and after any MRO reorder), so leaving it weak lets a disabled or
+        # deleting owner exchange a minted ticket. Fail closed on unknown
+        # deletion state, matching the active verifier. Kept before single-use
+        # consumption so a rejected owner does not burn the ticket.
         # Mirror of TicketMixin._verify_ws_ticket's owner-state gate, kept in
         # sync so a future MRO reorder or a direct caller of this exported
         # mixin cannot bypass it. A gateway ticket is delegated from the
@@ -627,6 +686,11 @@ class LifecycleMixin(AuthManagerProtocol):
             "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0",
             (row["id"],),
         )
+        # Fail closed when the driver cannot report an affected-row count (or
+        # reports an unknown sentinel such as None/-1). This mirrors the active
+        # TicketMixin verifier: an unknown count is not proof this caller
+        # consumed the single-use ticket, so concurrent exchanges must not both
+        # authenticate a gateway connection from one captured ticket.
         # Fail closed when the driver cannot report an affected-row count.
         # An unknown rowcount (DB-API ``None`` or ``-1``) is NOT proof that this
         # caller consumed the single-use ticket: two concurrent exchanges both
@@ -747,6 +811,14 @@ class LifecycleMixin(AuthManagerProtocol):
         ):
             return None
         if is_expired(row["expires_at"], self._get_timestamp()):
+            return None
+        # Absolute ceiling: a stolen refresh bearer kept warm must not
+        # be able to mint fresh credentials forever.
+        if absolute_session_expired(
+            row.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
             return None
         # N644: verify the PRESENTED refresh credential's context against the
         # session's bound indexes, mirroring the fail-closed gate in
@@ -977,8 +1049,11 @@ class LifecycleMixin(AuthManagerProtocol):
         # authenticates only at IDENTIFY/RESUME, so an already-open socket on
         # a sibling worker stays authenticated after a site-wide purge unless
         # every worker receives a cross-worker revocation bound to the exact
-        # sessions that were revoked.
-        by_user: dict = {}
+        # sessions that were revoked. The SECURITY_LOGOUT hint pushed by the
+        # admin route is client-side only; without a bounded cross-worker
+        # revocation an already-open socket on a sibling worker stays
+        # authenticated server-side until its own per-socket re-check/expiry.
+        revoked_by_user: Dict[int, List[int]] = {}
         try:
             rows = self._db.fetch_all(
                 "SELECT id, user_id FROM auth_sessions WHERE revoked = 0"
@@ -992,28 +1067,60 @@ class LifecycleMixin(AuthManagerProtocol):
                 sid = int(row["id"])
             except (KeyError, TypeError, ValueError):
                 continue
-            by_user.setdefault(uid, []).append(sid)
+            revoked_by_user.setdefault(uid, []).append(sid)
 
         self._db.execute("UPDATE auth_sessions SET revoked = 1 WHERE revoked = 0")
         # Invalidate after the write so a concurrent verify_token cannot
         # re-cache a still-valid row in between (as in logout_all above).
         invalidate_pattern("token_verify:*")
-        for uid, session_ids in by_user.items():
-            # Best-effort: the authoritative revoke has already committed.
-            # Bind the close to the exact revoked ids so a replay cannot
-            # close a socket established under a newer session.
-            try:
-                from src.core.events.gateway_emit import emit_security_alert
-
-                emit_security_alert(
-                    uid,
-                    "session_revoked",
-                    detail={"revoke": True, "session_ids": session_ids},
-                )
-            except Exception as exc:
-                logger.debug(f"site-wide logout session_revoked alert failed: {exc}")
+        self._emit_logout_all_users_revocation(revoked_by_user)
         logger.info("Site-wide session purge: all users logged out")
         return 1
+
+    def _emit_logout_all_users_revocation(
+        self, revoked_by_user: Dict[int, List[int]]
+    ) -> None:
+        """Publish bounded per-user revocations for a site-wide purge.
+
+        Each worker's dispatcher only knows its own sockets, so the purge must
+        reach every worker over the shared event bus. ``session_revoked`` is a
+        recognised server-side revocation action (see
+        ``_cross_worker_revocation_target``); the explicit ``revoke`` marker and
+        exact ``session_ids`` bind closure to the rows this purge actually
+        revoked, so a replay cannot close a socket created under a newer
+        session. User ids are taken from the authoritative rows, never from the
+        event audience. Ids are chunked so no envelope is unbounded.
+
+        Non-raising: the purge has already committed by the time this runs.
+        """
+        try:
+            from src.core.events.gateway_emit import emit_security_alert
+
+            for uid, ids in revoked_by_user.items():
+                if not ids:
+                    # Fail safe: close all of this user's sockets when the
+                    # enumeration yielded no ids (no ids -> user-wide close).
+                    emit_security_alert(
+                        uid, "session_revoked", detail={"revoke": True}
+                    )
+                    continue
+                for start in range(
+                    0, len(ids), _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+                ):
+                    emit_security_alert(
+                        uid,
+                        "session_revoked",
+                        detail={
+                            "revoke": True,
+                            "session_ids": ids[
+                                start : start
+                                + _MAX_LOGOUT_ALL_USERS_REVOCATION_SESSIONS
+                            ],
+                        },
+                    )
+        except Exception as exc:
+            # The purge already committed; an alert failure is advisory.
+            logger.debug(f"logout_all_users revocation alert not emitted: {exc}")
 
     def _session_from_row(self, r) -> Session:
         """Build one (live, non-revoked) Session from a row.
@@ -1224,11 +1331,24 @@ class LifecycleMixin(AuthManagerProtocol):
             try:
                 from src.core.events.gateway_emit import emit_security_alert
 
-                emit_security_alert(
-                    user_id,
-                    "session_revoked",
-                    detail={"revoke": True, "session_ids": revoked_ids},
-                )
+                # The receiver caps a single remote revocation at
+                # ``_MAX_REMOTE_REVOCATION_SESSIONS`` ids and the publisher bounds
+                # the cross-worker envelope, so one unbounded alert would leave
+                # sessions past the cap authenticated on sibling workers. Chunk
+                # them exactly as logout_all / password reset do.
+                for start in range(
+                    0, len(revoked_ids), _MAX_BULK_REVOKE_REVOCATION_SESSIONS
+                ):
+                    emit_security_alert(
+                        user_id,
+                        "session_revoked",
+                        detail={
+                            "revoke": True,
+                            "session_ids": revoked_ids[
+                                start : start + _MAX_BULK_REVOKE_REVOCATION_SESSIONS
+                            ],
+                        },
+                    )
             except Exception as exc:
                 logger.debug(f"session_revoked alert not emitted: {exc}")
             # Close them one by one by auth-session id rather than blanket

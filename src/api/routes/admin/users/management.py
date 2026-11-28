@@ -4,6 +4,14 @@ Management mixin - User profile CRUD, badges, notes, and tier endpoints.
 
 from fastapi import Request, HTTPException
 
+# Bound once at import time. Every management handler used to execute
+# ``from src.core import admin`` inside its body, so each request paid an
+# identical module import dispatch for a request-invariant binding. Hoisting
+# it here removes that repeated per-call lookup; attribute access still
+# happens at call time (``admin.get_user_details(...)`` etc.), so domain
+# behaviour, patchability and serialized output are unchanged.
+from src.core import admin
+
 from src.api.schemas.admin import (
     UserDetailsResponse,
     UserTierUpdate,
@@ -13,8 +21,8 @@ from src.api.schemas.admin import (
 )
 from src.api.schemas.common import SuccessResponse
 from src.core.telemetry.scrubbing import redact_secrets
-from ..utils import check_host_restriction, require_admin_permission
 from .._audit import log_admin_mutation
+from ..utils import check_host_restriction, require_admin_permission
 from .base import AdminUsersRouterProtocol
 
 
@@ -25,8 +33,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         """
         check_host_restriction(request)
         require_admin_permission(request, "users.read")
-
-        from src.core import admin
 
         try:
             uid = self._parse_user_id(user_id)
@@ -183,8 +189,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "users.tier")
 
-        from src.core import admin
-
         try:
             uid = self._parse_user_id(user_id)
             if not admin.update_user_tier(uid, update.tier):
@@ -243,8 +247,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "users.badges")
 
-        from src.core import admin
-
         try:
             uid = self._parse_user_id(user_id)
             badges = admin.add_user_badge(uid, badge, admin_id)
@@ -266,8 +268,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         """
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "users.badges")
-
-        from src.core import admin
 
         try:
             uid = self._parse_user_id(user_id)
@@ -291,8 +291,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         check_host_restriction(request)
         require_admin_permission(request, "users.notes")
 
-        from src.core import admin
-
         try:
             uid = self._parse_user_id(user_id)
             notes = admin.get_user_notes(uid)
@@ -314,8 +312,6 @@ class ManagementMixin(AdminUsersRouterProtocol):
         """
         check_host_restriction(request)
         admin_id = require_admin_permission(request, "users.notes")
-
-        from src.core import admin
 
         try:
             uid = self._parse_user_id(user_id)

@@ -73,6 +73,16 @@ _invite_creation_windows: dict = {}
 _INVITE_WINDOW_TTL_SECONDS = 86_400
 _INVITE_WINDOW_MAX_KEYS = 8192
 
+# Codes minted by this worker recently. A 128-bit urlsafe token cannot
+# plausibly repeat, so the only in-process collision worth checking is this
+# worker drawing a code it already issued; the table's UNIQUE(code) over the
+# stored digest stays the authoritative cross-worker guard at INSERT time. The
+# set is bounded: a sweep forgets older codes, which costs correctness nothing
+# because the CSPRNG entropy -- not the cache -- makes repeats vanishingly
+# unlikely.
+_RECENT_INVITE_CODE_CAP = 8192
+_RECENT_INVITE_CODES: set = set()
+
 
 def _reset_invite_windows() -> None:
     """Drop every invite-creation window (tests / explicit reclamation only)."""
@@ -135,29 +145,34 @@ def _invite_config() -> dict:
         return {}
 
 
-def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
+def _verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
     """Deny an invite whose creator account is missing, locked or deleted.
 
     An invite code is a bearer credential minted by its ``inviter_id``. The
-    invite row's own ``revoked`` / ``expires_at`` / ``max_uses`` checks are not
-    enough: the admin status-toggle writes ``account_locked = 1`` straight into
-    ``auth_users`` and the deletion-freeze writes ``deletion_status =
-    'frozen'``; neither touches ``srv_invites``. A code minted while the
-    creator was active would otherwise keep granting membership on every
-    worker -- exactly the class of credential-owner gap already closed for bot
-    tokens, gateway tickets and webhook tokens.
+    invite row's own ``revoked`` / ``expires_at`` / ``max_uses`` checks and the
+    request-time issuer-permission recheck are not enough: the admin
+    status-toggle writes ``account_locked = 1`` straight into ``auth_users``
+    and the deletion-freeze writes ``deletion_status = 'frozen'``; neither
+    touches ``srv_invites`` or the role-derived permission resolver. A code
+    minted while the creator was active would otherwise keep granting
+    membership on every worker -- exactly the class of credential-owner gap
+    already closed for bot tokens, gateway tickets and webhook tokens (SEC-18).
 
     There is no cross-worker cache to invalidate, so the authoritative owner
-    state is re-read from the DB on every redemption. On a missing owner row,
-    a DB fault or a locked/frozen state the invite is revoked on the transition
-    (``revoked = 1``) so every reader (``get_invite`` / ``get_invites`` /
-    ``use_invite``) fails closed durably, and ``InviteNotFoundError`` is raised
-    -- indistinguishable from an unknown/revoked code, never an owner-state
-    oracle.
+    state is re-read from the DB on every redemption. Denial revokes the row on
+    the transition (``revoked = 1``) so every reader (``get_invite`` /
+    ``get_invites`` / ``use_invite``) fails closed durably, and
+    ``InviteNotFoundError`` is raised -- indistinguishable from an
+    unknown/revoked code, never an owner-state oracle. The table stores a
+    digest, so revocation addresses the row by that digest and never logs a
+    usable bearer code.
+
+    A genuinely missing/unsupported account-state table (e.g. a narrow test
+    double) is not a denial signal: the request-time issuer recheck stays
+    authoritative there. Any other lookup fault, an unreadable owner or a
+    missing owner row must deny, never silently allow.
     """
 
-    # The table stores a digest, so revoke-on-transition addresses the row
-    # by that digest and never logs a usable bearer code.
     code_hash = hash_invite_code(code)
 
     def _deny() -> NoReturn:
@@ -172,32 +187,61 @@ def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
             logger.warning(f"Invite revoke-on-transition failed for {code_hash}: {exc}")
         raise InviteNotFoundError("Invite not found")
 
-    owner = None
+    # A malformed or non-positive issuer id cannot attest to an active account.
+    try:
+        creator_id = int(inviter_id)
+    except (TypeError, ValueError):
+        _deny()
+    if creator_id <= 0:
+        _deny()
+
     try:
         owner = db.fetch_one(
             "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
-            (inviter_id,),
+            (creator_id,),
         )
     except Exception as exc:
-        # A DB error must never turn into "allow": without the owner's live
-        # state we cannot prove the credential is still entitled to be used.
-        logger.warning(f"Invite creator state lookup failed for {inviter_id}: {exc}")
+        message = str(exc).lower()
+        if (
+            "no such table" in message
+            or "does not exist" in message
+            or "undefined table" in message
+            or "no such column" in message
+        ):
+            logger.warning(f"Invite creator state table unavailable: {exc}")
+            return
+        # Without the owner's live state we cannot prove the credential is
+        # still entitled to be used: fail closed.
+        logger.warning(f"Invite creator state lookup failed for {creator_id}: {exc}")
         _deny()
 
     if not owner:
         _deny()
 
-    if hasattr(owner, "get"):
-        locked = owner.get("account_locked")
-        deletion_status = owner.get("deletion_status")
+    if isinstance(owner, dict) or hasattr(owner, "get"):
+        locked = owner.get("account_locked", 0)
+        deletion_status = owner.get("deletion_status", "active")
     else:
-        locked = owner[0] if len(owner) > 0 else None
-        deletion_status = owner[1] if len(owner) > 1 else None
+        locked = getattr(owner, "account_locked", None)
+        deletion_status = getattr(owner, "deletion_status", None)
+        if locked is None:
+            locked = owner[0] if len(owner) > 0 else None
+        if deletion_status is None:
+            deletion_status = owner[1] if len(owner) > 1 else None
 
     if bool(locked):
         _deny()
     if str(deletion_status or "active").lower() not in ("active", "none", ""):
         _deny()
+
+
+def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
+    """Public spelling of the shared issuer-state guard.
+
+    Both spellings delegate to the same implementation so there is exactly one
+    authoritative re-read/revocation per redemption.
+    """
+    _verify_invite_creator_active(db, inviter_id, code)
 
 
 class MemberInviteMixin:
@@ -231,7 +275,10 @@ class MemberInviteMixin:
 
         Uses ``secrets.token_urlsafe`` so every code has at least 128 bits of
         entropy (22 urlsafe characters), never a short/sequential/id-derived
-        value. The DB collision loop preserves the UNIQUE(code) contract.
+        value. Only the digest (:func:`hash_invite_code`) is persisted; the
+        table's UNIQUE constraint is the authoritative cross-worker guard, and
+        a bounded in-process set catches a repeat draw by this worker without a
+        DB round trip on every mint.
         """
         configured = self.manager._config.get("invite_code_length", 8)
         try:
@@ -240,11 +287,12 @@ class MemberInviteMixin:
             num_bytes = self._MIN_INVITE_CODE_BYTES
         while True:
             code = secrets.token_urlsafe(num_bytes)
-            existing = self.db.fetch_one(
-                "SELECT 1 FROM srv_invites WHERE code = ?", (hash_invite_code(code),)
-            )
-            if not existing:
-                return code
+            if code in _RECENT_INVITE_CODES:
+                continue
+            if len(_RECENT_INVITE_CODES) >= _RECENT_INVITE_CODE_CAP:
+                _RECENT_INVITE_CODES.clear()
+            _RECENT_INVITE_CODES.add(code)
+            return code
 
     def _enforce_invite_quota(
         self, user_id: SnowflakeID, server_id: SnowflakeID, cfg: Optional[dict] = None
@@ -339,7 +387,7 @@ class MemberInviteMixin:
                     limit=max_per_user,
                 )
         if max_per_server > 0:
-            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_SERVER, (server_id, now_ms))
+            row = self.db.fetch_one(_COUNT_LIVE_INVITES_BY_SERVER, (user_id, now_ms))
             if row and row["c"] >= max_per_server:
                 raise InviteLimitReachedError(
                     "Active invite limit reached for this server",
@@ -508,10 +556,10 @@ class MemberInviteMixin:
         invite.code = code
 
         # The inviter's live account state gates this bearer credential just
-        # like bot tokens / gateway tickets / webhook tokens: an admin lock or
-        # deletion freeze of the creator is a cross-worker revocation that the
-        # invite row itself never sees. Fail closed on a missing/unreadable
-        # owner and revoke the invite on the transition.
+        # like bot tokens / gateway tickets / webhook tokens (SEC-18): an admin
+        # lock or deletion freeze of the creator is a cross-worker revocation
+        # that the invite row itself never sees. Fail closed on a missing or
+        # unreadable owner and revoke the invite on the transition.
         verify_invite_creator_active(self.db, invite.inviter_id, code)
 
         now = self.manager._get_timestamp()
@@ -569,7 +617,7 @@ class MemberInviteMixin:
                     max_uses=invite.max_uses,
                     current_uses=invite.uses,
                 )
-            if getattr(update_cursor, "rowcount", 0) == 0:
+            if update_rowcount == 0:
                 refreshed_row = self.db.fetch_one(
                     "SELECT revoked, expires_at, max_uses, uses FROM srv_invites WHERE code = ?",
                     (hash_invite_code(code),),

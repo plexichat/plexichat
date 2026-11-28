@@ -624,7 +624,20 @@ class ConversationService(BaseService):
                 raise ConversationAccessDeniedError("Only owner can delete group")
 
         now = self._get_timestamp()
-        self._repo.soft_delete(conversation_id, now)
+        if conv_type == ConversationType.GROUP.value:
+            # ``conv.owner_id`` came from the get_conversation() read above.
+            # Ownership can transfer in the check->write gap (a leaving owner
+            # promoting a successor, or another privileged path), so bind the
+            # soft delete to the authoritative owner predicate and fail closed
+            # when the guarded UPDATE matches no row.
+            changed = self._repo.soft_delete_if_owner(conversation_id, now, user_id)
+            if changed == 0:
+                raise ConversationAccessDeniedError(
+                    "Conversation ownership changed concurrently; "
+                    "refusing to delete"
+                )
+        else:
+            self._repo.soft_delete(conversation_id, now)
 
         # Invalidate cache
         invalidate_pattern(f"conv_data:*int:{conversation_id}:*")
@@ -711,10 +724,11 @@ class ConversationService(BaseService):
         # Remove participant
         self._participant_svc.remove_participant(conversation_id, user_id)
 
-        # If this was the last participant, delete the conversation.
-        if not self._participant_svc._repo.get_user_ids_by_conversation(
-            conversation_id
-        ):
+        # If this was the last participant, delete the conversation. Only the
+        # emptiness of the roster matters, so ask for a scalar COUNT instead of
+        # materializing every remaining participant user id (which scaled with
+        # group size for a boolean verdict).
+        if self._participant_svc._repo.count_by_conversation(conversation_id) == 0:
             return self.delete_conversation(user_id, conversation_id)
 
         return True

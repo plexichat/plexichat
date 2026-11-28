@@ -730,7 +730,8 @@ class _FilesMixin:
         the messaging layer's participation check. For server-backed channels
         the live ``get_channel`` accessor -- which enforces both membership and
         ``channels.view`` -- is authoritative. Anything that cannot be resolved
-        fails closed.
+        fails closed. A tombstoned conversation is never treated as an
+        access-granting DM merely because its message rows are still live.
         """
         channel_id: Optional[int] = None
         backing_row: Any = None
@@ -745,6 +746,21 @@ class _FilesMixin:
                 conv = get_conversation(conv_id, user_id)
             except Exception:
                 conv = None
+            if conv is None:
+                # Deleting a channel tombstones its linked conversation but
+                # leaves the sharing message/attachment rows live, so step 2
+                # of ``check_file_access`` still finds a "live" reference.
+                # The fallback below would then mistake the tombstone for a
+                # genuine DM and grant the file to a former participant whose
+                # server membership still satisfies ``is_participant``. Probe
+                # live existence and fail closed when it cannot be proven.
+                exists = getattr(manager, "conversation_exists", None)
+                if callable(exists):
+                    try:
+                        if not exists(conv_id):
+                            return False
+                    except Exception:
+                        return False
             metadata = getattr(conv, "metadata", None) if conv is not None else None
             if isinstance(metadata, dict) and metadata.get("channel_id") is not None:
                 try:

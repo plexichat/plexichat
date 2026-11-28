@@ -6,6 +6,7 @@ owns the manager's state (credential probes, the APNs JWT cache) and the
 contract the behaviour mixins implement, so no mixin imports another one.
 """
 
+import contextvars
 import threading
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,6 +33,14 @@ _FANOUT_TOKEN_INDEX_KEY: "ContextVar[Optional[bytes]]" = ContextVar(
 )
 
 
+# Preloaded tokens for an in-flight bulk fan-out. A ContextVar keeps the
+# preload scoped to the current coroutine/thread instead of mutating shared
+# manager state, so concurrent bulk calls cannot steal each other's tokens.
+PUSH_TOKEN_PRELOAD: contextvars.ContextVar[
+    Optional[Dict[int, List[Dict[str, Any]]]]
+] = contextvars.ContextVar("push_token_preload", default=None)
+
+
 class PushManagerBase:
     """Manager state plus the cross-mixin method contract."""
 
@@ -50,6 +59,11 @@ class PushManagerBase:
     def __init__(self, db, notifications_module=None):
         self._db = db
         self._notifications = notifications_module
+        # Shared across every worker using this DB: an atomic primary-key
+        # claim makes exactly one node deliver a replayed push event.
+        from ..delivery_claims import PushDeliveryClaimStore
+
+        self._delivery_claim_store = PushDeliveryClaimStore(db)
         self._fcm_available = False
         self._apns_available = False
         self._vapid_available = False
@@ -122,6 +136,24 @@ class PushManagerBase:
         self, user_id: int, platform: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         raise NotImplementedError
+
+    def get_users_tokens(self, user_ids) -> Dict[int, List[Dict[str, Any]]]:
+        """Resolve a whole recipient audience in one grouped lookup.
+
+        Database-backed implementations override this with a single bounded
+        ``IN`` query. The fallback keeps mixin-only test doubles working by
+        resolving each id through :meth:`get_user_tokens`.
+        """
+        return {uid: self.get_user_tokens(uid) for uid in dict.fromkeys(user_ids)}
+
+    def _lookup_user_tokens(
+        self, user_id: int, platform: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Return one recipient's tokens, honouring a bulk preload."""
+        preload = PUSH_TOKEN_PRELOAD.get()
+        if preload is not None and platform is None and user_id in preload:
+            return list(preload[user_id])
+        return self.get_user_tokens(user_id, platform)
 
     def send_push(
         self,

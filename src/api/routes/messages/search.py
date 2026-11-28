@@ -3,6 +3,9 @@ Message search routes - Search messages in channels.
 """
 
 from src.core.security.hardening import parse_id
+from src.core.messaging.render_generation import get as get_render_generation
+
+import asyncio
 
 from typing import List
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -11,6 +14,10 @@ from starlette.concurrency import run_in_threadpool
 import src.api as api
 import utils.logger as logger
 from src.core.database import cached
+from src.core.database.cache.request_local import (
+    channel_by_conversation_key,
+    coalesced_cache_get,
+)
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.routes.users.helpers import authenticated_cache_key
 from src.api.schemas.messages import MessageResponse
@@ -29,6 +36,60 @@ def _not_found() -> HTTPException:
     return HTTPException(
         status_code=404,
         detail={"error": {"code": 404, "message": "Channel not found"}},
+    )
+
+
+def _search_channel_key(channel_id, user_id) -> str:
+    """Full-identity memo key for a viewer's channel resolution."""
+    return f"search_messages:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _search_exists_key(channel_id) -> str:
+    """Membership-agnostic memo key for a channel existence probe."""
+    return f"search_messages:exists:{int(channel_id)}"
+
+
+def _search_get_channel(servers_mod, channel_id, user_id):
+    """Resolve ``get_channel`` once per request for the search live gate.
+
+    The gate is a route-level check that runs before the cached body; the
+    cached body's authoritative core gate resolves the same conversation-id
+    alias. Both share this request-local memo, so the alias fallback branch
+    no longer pays for a duplicate lookup. ``None`` (denial or DM) is
+    memoised; exceptions are not, and the live decision is unchanged.
+    """
+    getter = getattr(servers_mod, "get_channel", None)
+    if not callable(getter):
+        return None
+    return coalesced_cache_get(
+        _search_channel_key(channel_id, user_id),
+        loader=lambda: getter(channel_id, user_id),
+    )
+
+
+def _search_channel_exists(servers_mod, channel_id):
+    """Resolve the membership-agnostic existence probe once per request."""
+    probe = getattr(servers_mod, "channel_exists", None)
+    if not callable(probe):
+        return None
+    return coalesced_cache_get(
+        _search_exists_key(channel_id),
+        loader=lambda: bool(probe(channel_id)),
+    )
+
+
+def _search_reverse(servers_mod, channel_id):
+    """Resolve the conversation-id alias once per request.
+
+    Uses the same key as the cached body's authoritative core gate so the
+    fallback branch's lookup is reused instead of repeated.
+    """
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(reverse):
+        return None
+    return coalesced_cache_get(
+        channel_by_conversation_key(channel_id),
+        loader=lambda: reverse(channel_id),
     )
 
 
@@ -52,12 +113,19 @@ async def _search_messages_cached(
     content: str,
     limit: int,
     current_user: TokenInfo,
+    generation: int,
 ) -> List[MessageResponse]:
     """Data-only cold path for a channel message search.
 
     Callers must have already applied the live participant gate. The core
     search enforces it again on this cold path as defence in depth, but that
     check cannot protect a cache hit -- hence the route-level gate.
+
+    ``generation`` is not read here: it exists solely so the credential-
+    scoped cache key also carries the conversation's render generation.
+    Every message write bumps that generation (see
+    ``MessageRepository.invalidate_conversation_cache``), so a page
+    memoized before an edit/delete can never be replayed after it.
     """
     messaging = api.get_messaging()
     auth = api.get_auth()
@@ -114,32 +182,31 @@ async def _search_messages_cached(
                 logger.debug(f"search author enrichment failed: {user_error}")
 
         media_mod = api.get_media()
+        message_ids = [
+            mid
+            for mid in (getattr(m, "id", None) for m in messages)
+            if mid is not None
+        ]
 
-        # BEFORE: ``_message_to_response`` resolved embed suppression with one
-        # are_embeds_suppressed() query per hit, and each media attachment
-        # without a file_id triggered its own get_file_by_filename() query.
-        # Both are now resolved for the whole result set in one query each.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=media_mod
-        )
-        suppressed_ids = await run_in_threadpool(
-            batch_embed_suppressed_ids,
-            [
-                mid
-                for mid in (getattr(m, "id", None) for m in messages)
-                if mid is not None
-            ],
-            embeds_mod=api.get_embeds(),
-        )
-
-        # Poll results are viewer-specific; hydrate the whole hit set for the
-        # requesting viewer in one bounded batch rather than one get_results()
-        # query storm during serialization.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
+        # These enrichment reads are independent: each is keyed only by the
+        # message ids the already-authorized search returned, and each produces
+        # a disjoint field (attachment metadata, the suppression id set, and
+        # the viewer-scoped poll map). Resolve them concurrently so the search
+        # hot path pays one threadpool round trip instead of three serialized
+        # ones. Every per-field fallback lives inside the helper and is kept.
+        _, suppressed_ids, poll_results_map = await asyncio.gather(
+            run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=media_mod
+            ),
+            run_in_threadpool(
+                batch_embed_suppressed_ids, message_ids, embeds_mod=api.get_embeds()
+            ),
+            run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            ),
         )
 
         result = []
@@ -209,7 +276,9 @@ async def search_messages(
         # Resolve channel_id to conversation_id for server channels.
         channel = None
         if servers_mod:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _search_get_channel(
+                servers_mod, cid, current_user.user_id
+            )
 
         # Message routes also accept a server channel's linked conversation id
         # as the URL id. get_channel/channel_exists only know channel ids, so
@@ -236,7 +305,7 @@ async def search_messages(
                 if not callable(reverse):
                     raise _not_found()
                 try:
-                    backing = reverse(cid)
+                    backing = _search_reverse(servers_mod, cid)
                 except Exception as lookup_error:
                     logger.debug(
                         f"message search backing-channel lookup failed for {cid}: "
@@ -255,8 +324,8 @@ async def search_messages(
                         alias_channel_id = int(raw_id)
                     except (TypeError, ValueError):
                         raise _not_found()
-                    channel = servers_mod.get_channel(
-                        alias_channel_id, current_user.user_id
+                    channel = _search_get_channel(
+                        servers_mod, alias_channel_id, current_user.user_id
                     )
             # A clean `None` backing result is a genuine DM/group: no server
             # channel to gate, and the participation check below still applies.
@@ -271,7 +340,7 @@ async def search_messages(
         # the backing channel or its permission cannot be established.
         channel_exists = getattr(servers_mod, "channel_exists", None)
         is_server_channel = alias_channel_id is not None or (
-            bool(channel_exists(cid))
+            _search_channel_exists(servers_mod, cid)
             if callable(channel_exists)
             else channel is not None
         )
@@ -331,6 +400,7 @@ async def search_messages(
             content=content,
             limit=limit,
             current_user=current_user,
+            generation=get_render_generation(conv_id),
         )
     except HTTPException:
         raise

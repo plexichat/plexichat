@@ -21,6 +21,19 @@ from ..exceptions import InvalidStatusError
 from ..validation import validate_status
 
 
+#: Upper bound on how many members of the cross-worker ``presence:online_users``
+#: SET one revalidation pass inspects. The whole-set TTL is refreshed by ANY
+#: member's heartbeat, so a crashed worker's ghosts survive while siblings keep
+#: pushing the TTL out. Reading/pruning every member in one pass turned one
+#: large shared set into an O(all users) worker scan and a single broker command
+#: that grew with the whole deployment. Capping inspection keeps a pass
+#: O(bounded); members past the cap are left for a later pass (SMEMBERS order is
+#: not stable across calls, so every member is eventually inspected).
+MAX_ONLINE_REVALIDATION_MEMBERS = 256
+#: Maximum ids packed into one SREM command. Keeps the broker command bounded
+#: even if the inspection cap above is raised for a larger deployment.
+_ONLINE_REVALIDATION_SREM_CHUNK = 100
+
 class StatusMixin(PresenceManagerBase):
     """Mixin providing online status operations."""
 
@@ -48,6 +61,21 @@ class StatusMixin(PresenceManagerBase):
                 client.expire(key, self._presence_timeout_ms // 1000)
             else:
                 client.srem(key, str(user_id))
+                # A focus entry's TTL is refreshed by every focus SET and is
+                # otherwise released only by an explicit channel_id=None. A
+                # stale/lagging focus frame on a sibling worker can therefore
+                # re-SET + EXPIRE the key after this user went OFFLINE, reviving
+                # hour-long notification-suppression state for a user who is no
+                # longer present. The OFFLINE transition owns focus teardown.
+                client.delete(f"presence:focus:{user_id}")
+                # The cached presence snapshot (``presence:{user_id}``)
+                # holds derived status text, custom status and activity and
+                # is re-written with a fresh TTL by every status/activity/
+                # heartbeat write. Leaving it warm across an OFFLINE
+                # transition lets a delayed sibling frame re-write it with
+                # a fresh TTL, keeping that derived state alive for a user
+                # who is no longer present. OFFLINE owns its teardown too.
+                client.delete(f"presence:{user_id}")
         except Exception as e:
             logger.debug(f"Failed to update online users set: {e}")
 
@@ -91,9 +119,13 @@ class StatusMixin(PresenceManagerBase):
 
             cutoff = now - self._presence_timeout_ms
             valid_ids: set = set()
+            # Inspect only a bounded prefix of the cross-worker set per pass
+            # instead of every member. DB lease checks stay chunked (500) and
+            # the number of queries per pass is now bounded too.
+            inspected = candidate_ids[:MAX_ONLINE_REVALIDATION_MEMBERS]
             chunk_size = 500
-            for start in range(0, len(candidate_ids), chunk_size):
-                chunk = candidate_ids[start : start + chunk_size]
+            for start in range(0, len(inspected), chunk_size):
+                chunk = inspected[start : start + chunk_size]
                 placeholders = ",".join("?" * len(chunk))
                 rows = self._db.fetch_all(
                     f"""SELECT user_id FROM pres_presence
@@ -104,9 +136,19 @@ class StatusMixin(PresenceManagerBase):
                 )
                 valid_ids.update(row["user_id"] for row in rows)
 
-            stale = [uid for uid in candidate_ids if uid not in valid_ids]
+            stale = [uid for uid in inspected if uid not in valid_ids]
             if stale:
-                client.srem("presence:online_users", *[str(uid) for uid in stale])
+                # Chunk the prune: one SREM carrying every stale id can blow the
+                # broker's argument-size limit on a large shared set. Emit
+                # bounded batches instead of a single unbounded command.
+                for start in range(0, len(stale), _ONLINE_REVALIDATION_SREM_CHUNK):
+                    batch = [
+                        str(uid)
+                        for uid in stale[
+                            start : start + _ONLINE_REVALIDATION_SREM_CHUNK
+                        ]
+                    ]
+                    client.srem("presence:online_users", *batch)
                 logger.debug(
                     f"Revalidated online-users set; evicted {len(stale)} stale members"
                 )

@@ -1,8 +1,11 @@
 """Stash file uploads and the upload size ceilings."""
 
 import src.api as api
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
+
+from src.api.request_guards import read_body_capped
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
 from src.api.routes.users.helpers import require_user_token
@@ -26,6 +29,12 @@ from .serializers import (
 MAX_UPLOAD_ENCODED_LEN = 70_000_000
 MAX_UPLOAD_DECODED_BYTES = 50 * 1024 * 1024
 
+# The JSON envelope around the base64 ``content`` field carries a handful of
+# small metadata fields (title, filename, description, tags). Leave generous
+# headroom for them so the body ceiling cannot reject an otherwise valid upload,
+# but derive it from the encoded cap so a lowered cap takes effect here too.
+_STASH_BODY_JSON_OVERHEAD = 64 * 1024
+
 
 def _limits() -> tuple[int, int]:
     """Read the upload ceilings off the package so tests can lower them."""
@@ -46,7 +55,7 @@ def _limits() -> tuple[int, int]:
     },
 )
 async def upload_file(
-    body: StashFileUploadRequest,
+    request: Request,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
     require_user_token(current_user)
@@ -56,10 +65,26 @@ async def upload_file(
     content-type detection, sanitization, and size limits) and the Stash item
     references the returned media object id. No filesystem path is accepted.
     """
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte base64 ``content`` field was fully materialised in memory
+    # before the encoded-size ceiling below could be checked. Read the body
+    # incrementally instead and fail the instant the ceiling is crossed.
+    max_encoded, max_decoded = _limits()
+    raw_body = await read_body_capped(
+        request, max_encoded + _STASH_BODY_JSON_OVERHEAD
+    )
+    try:
+        body = StashFileUploadRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
+
     try:
         import base64 as base64_module
 
-        max_encoded, max_decoded = _limits()
         raw = body.content
         if raw.startswith("data:"):
             comma = raw.find(",")

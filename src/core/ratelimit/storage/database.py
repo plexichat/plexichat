@@ -7,6 +7,7 @@ Supports both SQLite and PostgreSQL via the Database abstraction.
 # Database class uses mixins which pyright's protocol checking doesn't fully recognize
 import time
 import json
+import math
 from typing import Callable, Optional, List, Dict, Any
 from src.core.database import Database
 from ..exceptions import RateLimitStoreUnavailable
@@ -17,6 +18,96 @@ def _is_lock_error(exc: Exception) -> bool:
     """Return True for transient SQLite lock errors worth retrying."""
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
+
+
+# --- Bounded decode of the peer-writable shared bucket row ----------------
+# ``ratelimit_buckets.data`` is the distributed bucket document: every worker
+# using this backend reads and rewrites the SAME row in the shared database.
+# The old reader fed that peer-writable text straight to ``json.loads`` and
+# installed the result as the mutable enforcement bucket. A sibling worker
+# (or any client with write access to the table) could therefore plant an
+# oversized/deeply nested document that every node decoded and wrote back.
+# Apply a byte ceiling BEFORE ``json.loads`` can allocate, then bound the
+# decoded tree on an iterative walk (depth/node/key/string/sequence and
+# finite-float limits). Any violation is a cache miss: fail closed to an
+# empty bucket so the caller recomputes from the authoritative numeric
+# columns instead of trusting the poisoned blob.
+MAX_DB_BUCKET_STATE_BYTES = 64 * 1024
+MAX_DB_BUCKET_STATE_DEPTH = 12
+MAX_DB_BUCKET_STATE_NODES = 1024
+MAX_DB_BUCKET_STATE_KEYS = 128
+MAX_DB_BUCKET_STATE_KEY_CHARS = 256
+MAX_DB_BUCKET_STATE_STRING_CHARS = 16 * 1024
+MAX_DB_BUCKET_STATE_SEQUENCE = 512
+MAX_DB_BUCKET_STATE_INT = 2 ** 63 - 1
+
+
+def decode_database_bucket_state(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded bucket-state mapping, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from the shared row (the byte ceiling is
+    enforced before the parse) or an already-decoded mapping from a client
+    that only exposes higher-level JSON helpers. The shape walk is iterative
+    so attacker-controlled nesting cannot exhaust the Python stack, and
+    non-finite floats / non-string keys are never admitted to enforcement.
+    ``raw`` is never mutated; the result is a fresh top-level copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if not encoded or len(encoded) > MAX_DB_BUCKET_STATE_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError, RecursionError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict):
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_DB_BUCKET_STATE_NODES or depth > MAX_DB_BUCKET_STATE_DEPTH:
+            return None
+        if node is None or isinstance(node, bool):
+            continue
+        if isinstance(node, int):
+            if abs(node) > MAX_DB_BUCKET_STATE_INT:
+                return None
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return None
+        elif isinstance(node, str):
+            if len(node) > MAX_DB_BUCKET_STATE_STRING_CHARS:
+                return None
+            if len(node.encode("utf-8", "ignore")) > MAX_DB_BUCKET_STATE_STRING_CHARS:
+                return None
+        elif isinstance(node, (list, tuple)):
+            if len(node) > MAX_DB_BUCKET_STATE_SEQUENCE:
+                return None
+            stack.extend((item, depth + 1) for item in node)
+        elif isinstance(node, dict):
+            if len(node) > MAX_DB_BUCKET_STATE_KEYS:
+                return None
+            for key, item in node.items():
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or len(key) > MAX_DB_BUCKET_STATE_KEY_CHARS
+                ):
+                    return None
+                stack.append((item, depth + 1))
+        else:
+            # Unexpected Python object from the shared row: never reflect it.
+            return None
+    return dict(value)
 
 
 class DatabaseStorage(RateLimitStorage):
@@ -119,9 +210,11 @@ class DatabaseStorage(RateLimitStorage):
 
         try:
             data = (
-                json.loads(row["data"]) if row["data"] and row["data"].strip() else {}
-            )
-        except (json.JSONDecodeError, TypeError):
+                decode_database_bucket_state(row["data"])
+                if row["data"] and str(row["data"]).strip()
+                else {}
+            ) or {}
+        except (TypeError, ValueError):
             data = {}
         data.update({"tokens": row["tokens"], "last_update": row["last_update"]})
         return data
@@ -212,11 +305,11 @@ class DatabaseStorage(RateLimitStorage):
 
             try:
                 data = (
-                    json.loads(old_data)
+                    decode_database_bucket_state(old_data)
                     if old_data is not None and str(old_data).strip()
                     else {}
-                )
-            except (json.JSONDecodeError, TypeError):
+                ) or {}
+            except (TypeError, ValueError):
                 data = {}
             state: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
             state["tokens"] = old_tokens

@@ -18,6 +18,15 @@ from typing import Any, Dict, Optional
 
 from fastapi import Request
 
+# Bound once at import time. ``log_admin_mutation`` used to execute
+# ``from src.core.admin.permissions import log_admin_action`` in its body,
+# so every audit write paid an identical module import dispatch for a
+# request-invariant binding. Binding the module here removes that repeated
+# per-call lookup; the attribute is still resolved at call time
+# (``_permissions.log_admin_action(...)``), so patchability and the
+# serialized audit output stay unchanged.
+from src.core.admin import permissions as _permissions
+
 
 def _server_authoritative_actor(request: Request, admin_id: int) -> int:
     """Resolve the actor the server authenticated for ``request``.
@@ -82,11 +91,10 @@ def log_admin_mutation(
     the caller, so a forged ``admin_id`` cannot attribute a mutation to another
     admin.  The target is ``target_type``/``target_id``, the caller IP is taken
     from the request, and the timestamp is added by ``AdminLogger`` when it
-    writes the entry.  Imports are local to avoid the admin-router import cycle
-    at module-import time (the same pattern the roles/approvals routers use).
+    writes the entry.  The permissions binding is hoisted to module scope so
+    audit writes do not repeat the identical import dispatch; the call still
+    resolves the symbol at call time, so patching remains possible.
     """
-    from src.core.admin.permissions import log_admin_action
-
     # The caller-supplied value is only a fallback for request doubles.
     actor_id = _server_authoritative_actor(request, admin_id)
 
@@ -102,7 +110,7 @@ def log_admin_mutation(
     # must not break the audit write itself.
     client = getattr(request, "client", None)
     ip_address = getattr(client, "host", None) or "unknown"
-    return log_admin_action(
+    return _permissions.log_admin_action(
         db,
         actor_id,
         action,

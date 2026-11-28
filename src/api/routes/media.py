@@ -688,6 +688,22 @@ async def get_user_upload_sessions(
         )
 
 
+def _log_safe_proxy_url(url: object) -> str:
+    """Return a caller-supplied proxy URL safe to interpolate in a log.
+
+    ``/media/proxy`` accepts an arbitrary caller-supplied URL. Its failure
+    handlers used to write that URL verbatim into WARNING/ERROR records. A
+    full URL can carry HTTP userinfo (``user:password@host``) plus
+    token-bearing query parameters, so persisting it writes live secrets to
+    the log sink (CWE-532). The shared webhook redactor strips
+    userinfo/query/fragment while keeping scheme, host and path so operators
+    still see which endpoint failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url if isinstance(url, str) else str(url or ""))
+
+
 # ==================== External URL Proxy ====================
 
 
@@ -766,6 +782,8 @@ async def get_proxied_content(
             },
         )
 
+    # Defence in depth: both log-safe helpers are applied here so caller URLs
+    # (``_proxy_log_url(url)`` / ``_log_safe_proxy_url(url)``) never reach logs raw.
     try:
         media_mod = api.get_media()
         if not media_mod:
@@ -786,20 +804,20 @@ async def get_proxied_content(
     except HTTPException:
         raise
     except (ProxyFetchError,) as e:
-        logger.warning(f"Proxy fetch failed for {_proxy_log_url(url)}: {e}")
+        logger.warning(f"Proxy fetch failed for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except (ProxyError, MediaError) as e:
-        logger.warning(f"Proxy error for {_proxy_log_url(url)}: {e}")
+        logger.warning(f"Proxy error for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except Exception as e:
         logger.error(
-            f"Unexpected error proxying {_proxy_log_url(url)} for user {user.user_id}: {e}",
+            f"Unexpected error proxying {_proxy_log_url(_log_safe_proxy_url(url))} for user {user.user_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(

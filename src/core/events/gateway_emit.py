@@ -68,6 +68,18 @@ def clear_channel_recipient_cache() -> None:
     membership-change code that wants an immediate, unconditional flush.
     """
     _channel_recipient_cache.clear()
+    # DM participant removals and block changes reach this same funnel. The
+    # typing handler's DM participant memo is derived from those rows, so a
+    # removed participant must not keep receiving typing frames from a warm
+    # list. Lazy import keeps the core event tier decoupled at module load.
+    try:
+        from src.api.websocket.handlers.presence import (
+            clear_typing_dm_participant_cache,
+        )
+
+        clear_typing_dm_participant_cache()
+    except Exception as e:
+        logger.debug(f"typing DM participant cache invalidation failed: {e}")
 
 
 def get_channel_recipient_cache_stats() -> Dict[str, int]:
@@ -319,6 +331,13 @@ def _dm_participants_without_blocks(participants, actor_id: Optional[int]) -> Li
 
         relationships = api.get_relationships()
     except Exception:
+        relationships = None
+    # ``api.get_relationships()`` falls back to importing the core module,
+    # which imports cleanly before ``setup()`` but raises on every lookup. That
+    # is "not configured", not "wired and failing": treating it as wired would
+    # silence every DM event in such a process, which the fail-closed rule
+    # below is deliberately reserved for real lookup failures.
+    if not _module_is_live(relationships):
         relationships = None
     if relationships is None:
         return list(participants)

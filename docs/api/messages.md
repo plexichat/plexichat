@@ -1,375 +1,375 @@
 # Messages API
 
-Manage messages, pins, read receipts, and typing indicators.
+Create, read, update and delete messages, and work with pins, reactions, threads, attachments, read receipts and typing indicators. Server channels and direct-message (DM) / group conversations are addressed through the same endpoints.
 
 **Base URL**
 
 `https://api.plexichat.com/api/v1`
 
-For development, use `http://localhost:8000/api/v1`.
+For local development use `http://localhost:8000/api/v1`. Every path below is relative to that prefix.
 
-All endpoints in this document are prefixed with `/api/v1` unless noted. All endpoints require `Authorization: Bearer <token>`.
+## Authentication and authorization
+
+Every endpoint in this document requires a token. Send it in the `Authorization` header:
+
+```http
+Authorization: Bearer YOUR_SESSION_TOKEN
+```
+
+The gateway also accepts `Bot <token>` for bot credentials on most routes. A missing, malformed or expired credential returns `401`. Some write endpoints (for example adding a reaction and `GET /users/@me/unread`) explicitly require a user token and reject bot credentials.
+
+Beyond authentication, access is checked at two levels:
+
+- **Server channels** — the caller must be able to view the channel (`channels.view`) and hold the relevant per-channel permission: `messages.read` to list/search, `messages.send` to post, `messages.manage` to moderate (for example deleting another member's message). A member who is timed out in the server cannot send or edit.
+- **DM / group conversations** — access is by conversation participation. There is no separate channel permission.
+
+The `channel_id` path parameter may be either a server channel id or the linked conversation id of a server channel. For single-message operations the URL channel must match the message's real conversation; a mismatch returns the same opaque `404` as a missing message, so the API cannot be used to probe for messages in channels you cannot see.
+
+OAuth clients that need to read a user's messages request the privileged `messages.read` scope. See [OAuth scopes](../oauth-scopes.md) and [Authentication](authentication.md).
+
+Error bodies use a consistent envelope:
+
+```json
+{ "error": { "code": 404, "message": "Message not found" } }
+```
+
+Some domain errors add fields (for example `violations`, `expected_edited_at`). See [Errors](../errors.md). Rate-limited requests return `429`; message sending has a dedicated route limit (10 requests per 5 seconds, burst 5 by default). See [Rate limits](../rate-limits.md).
+
+## Pagination and identifiers
+
+All IDs are Snowflake IDs serialized as decimal strings. Passing a malformed, zero or out-of-range id returns `400` (or `422` when Pydantic rejects the path parameter before the handler).
+
+List endpoints use snowflake cursors rather than offsets:
+
+- `before=<id>` returns messages **older** than the cursor (newest first).
+- `after=<id>` returns messages **newer** than the cursor (oldest first).
+- With neither cursor, the most recent messages are returned (newest first).
+
+Soft-deleted messages are included in listings as tombstones (`deleted: true`, `content: ""`); clients decide how to render them.
 
 ## List messages
 
 ### `GET /channels/{channel_id}/messages`
 
-Get messages in a channel with pagination. Works for server channels and DM conversations.
+Returns an array of `Message` objects. Works for server channels and DM/group conversations.
 
-**Path parameters**
+| Query parameter | Type | Required | Description |
+|-----------------|------|----------|-------------|
+| `limit` | integer | Optional | Page size, `1`–`100`; default `50`. |
+| `before` | Snowflake ID | Optional | Return messages older than this id. |
+| `after` | Snowflake ID | Optional | Return messages newer than this id. |
 
-| Name | Type | Description |
-|------|------|-------------|
-| `channel_id` | string (Snowflake ID) | Channel ID. |
+Responses are cached briefly (10s) and partitioned by credential; a live channel-view/participation check runs on every request, including cache hits.
 
-**Query parameters**
-
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `limit` | integer | Optional | Max messages to return. 1-100. Default 25. |
-| `before` | string (Snowflake ID) | Optional | Get messages before this ID. |
-| `after` | string (Snowflake ID) | Optional | Get messages after this ID. |
-
-**Response `200 OK`**
-
-Returns an array of `Message` objects.
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 403 | No permission to read messages |
-| 404 | Channel not found |
-
-**Example**
+**Responses:** `200` array of `Message`; `400` invalid channel/cursor id; `401` unauthenticated; `404` channel not found or not viewable; `500` internal error.
 
 ```bash
-curl -X GET "http://localhost:8000/api/v1/channels/123456789012345678/messages?limit=25&before=234567890123456789" \
+curl "http://localhost:8000/api/v1/channels/123456789012345678/messages?limit=25&before=234567890123456789" \
   -H "Authorization: Bearer YOUR_SESSION_TOKEN"
+```
+
+## Get a message
+
+### `GET /channels/{channel_id}/messages/{message_id}`
+
+Returns a single `Message`. The URL `channel_id` must match the message's actual channel (or its linked conversation id); otherwise `404`.
+
+**Responses:** `200` `Message`; `400` invalid id; `401` unauthenticated; `403` access denied; `404` message not found; `500` internal error.
+
+```bash
+curl "http://localhost:8000/api/v1/channels/123456789012345678/messages/234567890123456789" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
+```
+
+## Send a message
+
+### `POST /channels/{channel_id}/messages`
+
+Creates a message in a server channel or DM/group conversation and broadcasts `MESSAGE_CREATE`.
+
+**Request body** (`MessageCreateRequest`):
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `content` | string | Optional | Message text, at most `4000` characters. |
+| `reply_to_id` | Snowflake ID | Optional | Message being replied to. |
+| `attachments` | array of `AttachmentRequest` | Optional | At most `10` attachments. |
+| `embeds` | array of objects | Optional | At most `10` rich embeds. |
+| `poll` | object (`PollInlineCreateRequest`) | Optional | Poll attached to the message; see [Polls](polls.md). |
+
+At least one of `content`, `attachments`, `embeds` or `poll` must be present. When content is empty but another payload exists, the server substitutes a zero-width space so validation passes without visible text. Attachment `hash` values must be hex digests; attachment filename/content-type/URL lengths are bounded.
+
+Server channels run synchronous auto-moderation before creation. A blocked keyword, regex, spam or invite rule prevents the message from being created or broadcast and returns `400`:
+
+```json
+{
+  "error": {
+    "code": "MESSAGE_BLOCKED",
+    "message": "Message blocked by auto-moderation",
+    "violations": ["keyword"]
+  }
+}
+```
+
+AI moderation runs asynchronously after broadcast and may replace the message with a moderation tombstone. Channel slowmode, server timeouts and DM spam protection are also enforced on this route.
+
+**Responses:** `200` created `Message`; `400` empty message, invalid content/embeds, too many attachments/embeds, slowmode or `MESSAGE_BLOCKED`; `401` unauthenticated; `403` no `messages.send`, access denied or timed out; `404` channel not found; `500` internal error.
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/channels/123456789012345678/messages" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "content": "Hello, world!", "reply_to_id": null }'
+```
+
+## Edit a message
+
+### `PATCH /channels/{channel_id}/messages/{message_id}`
+
+Edits the content of one of your own messages. The URL channel must match the message's channel. Edits are subject to the configured `messaging.edit_window_seconds`: when that value is positive, edits older than the window are rejected with `403` and code `EDIT_WINDOW_EXPIRED`; a value of `0` (the default) means no time limit. Conversation owners/admins and server users with `messages.manage` are exempt from the window. Timed-out members cannot edit.
+
+**Request body** (`MessageUpdateRequest`):
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `content` | string | Yes | New text, at most `4000` characters. |
+| `expected_edited_at` | integer | Optional | Optimistic-concurrency token: the last revision you saw. A stale value returns `409`; omit it for last-write-wins. |
+
+**Responses:** `200` updated `Message` (with a new `edited_at`); `400` invalid content or `MESSAGE_BLOCKED`; `401` unauthenticated; `403` not the author, timed out or `EDIT_WINDOW_EXPIRED`; `404` message not found; `409` `EDIT_CONFLICT`; `500` internal error.
+
+A conflict body includes both revisions:
+
+```json
+{
+  "error": {
+    "code": "EDIT_CONFLICT",
+    "message": "Message was modified by another request; refresh and retry",
+    "expected_edited_at": 1704067200000,
+    "actual_edited_at": 1704067201123
+  }
+}
+```
+
+```bash
+curl -X PATCH "http://localhost:8000/api/v1/channels/123456789012345678/messages/234567890123456789" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "content": "Edited text", "expected_edited_at": 1704067200000 }'
+```
+
+## Delete a message
+
+### `DELETE /channels/{channel_id}/messages/{message_id}`
+
+Deletes a message. Allowed for the author, a conversation owner/admin, or a server moderator with `messages.manage`. The URL channel must match the message's real channel.
+
+Deletion soft-deletes the row (a tombstone remains for refetches), removes it from the search index, cleans up thread links, and — when the message metadata contains a `poll_id` — closes the poll. Clients receive both `MESSAGE_DELETE` (remove from the view) and a `MESSAGE_UPDATE` tombstone (`deleted: true`, `content: ""`) so live and refetched views agree.
+
+**Response:** `200` with `{"success": true, "message": null}`.
+**Errors:** `400` invalid id; `401` unauthenticated; `403` not author and no `messages.manage`; `404` message not found; `500` internal error.
+
+```bash
+curl -X DELETE "http://localhost:8000/api/v1/channels/123456789012345678/messages/234567890123456789" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
+```
+
+## Bulk-delete messages
+
+### `POST /channels/{channel_id}/messages/bulk-delete`
+
+Deletes up to `100` messages in one channel. Only messages in the addressed channel that you are authorized to delete (author, conversation owner/admin, or `messages.manage` on the backing server channel) are removed; every other id is skipped. Connected clients receive `MESSAGE_DELETE_BULK`.
+
+**Request body:** `{ "message_ids": ["234567890123456789", "345678901234567890"] }` — at most `100` ids. An empty array succeeds with no deletions.
+
+**Response:** `200`. The `SuccessResponse` reflects the outcome:
+
+| `success` | `message` | Meaning |
+|-----------|-----------|---------|
+| `true` | `null` | All requested messages deleted (or empty request). |
+| `false` | `"No eligible messages were deleted"` | Nothing was eligible. |
+| `false` | `"Deleted N of M messages; the rest were not eligible"` | Partial deletion. |
+
+**Errors:** `400` invalid channel/message id or more than `100` ids; `401` unauthenticated; `403` access denied or missing `messages.manage`; `404` message not found; `500` internal error.
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/channels/123456789012345678/messages/bulk-delete" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "message_ids": ["234567890123456789", "345678901234567890"] }'
 ```
 
 ## Search messages
 
 ### `GET /channels/{channel_id}/messages/search`
 
-Search messages in a channel by content.
+Full-text search within a single channel. For server channels the caller needs `messages.read` on that channel; for DMs the caller must be a participant. Results are credential-scoped and cached briefly (60s), with a live access check on every request.
 
-**Query parameters**
+| Query parameter | Type | Required | Description |
+|-----------------|------|----------|-------------|
+| `content` | string | Yes | Search term, at most `200` characters. |
+| `limit` | integer | Optional | `1`–`100`; default `25`. |
 
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `content` | string | Required | Search query. |
-| `limit` | integer | Optional | Max results. 1-100. Default 25. |
-
-**Response `200 OK`**
-
-Returns an array of matching `Message` objects.
-
-## Send a message
-
-### `POST /channels/{channel_id}/messages`
-
-Send a message to a channel. Works for both server channels and DM conversations. The server runs auto-moderation fast checks before creation; matching keyword or spam rules return `400` with `code: MESSAGE_BLOCKED`.
-
-**Path parameters**
-
-| Name | Type | Description |
-|------|------|-------------|
-| `channel_id` | string (Snowflake ID) | Channel ID. |
-
-**Request body**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `content` | string | Optional | Message text. Up to 4000 characters. |
-| `reply_to_id` | string (Snowflake ID) | Optional | Message to reply to. |
-| `attachments` | array of `AttachmentRequest` | Optional | File attachments. |
-| `embeds` | array of objects | Optional | Rich embeds. |
-| `poll` | object (`PollInlineCreateRequest`) | Optional | Poll to attach. See Polls API. |
-
-At least one of `content`, `attachments`, `embeds`, or `poll` is required. Empty `content` with `attachments`, `embeds`, or `poll` is substituted with a zero-width space to pass validation without visible text.
-
-`AttachmentRequest` fields: `filename`, `content_type`, `size`, `url`, `hash` (optional), `metadata` (optional).
-
-**Response `200 OK`**
-
-Returns the created `Message` object.
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 400 | Empty message or content validation failed or `MESSAGE_BLOCKED` by auto-moderation |
-| 403 | No permission to send |
-| 404 | Channel not found |
-
-## Get a message
-
-### `GET /channels/{channel_id}/messages/{message_id}`
-
-Get a specific message. The URL `channel_id` must match the message's actual channel; a mismatch returns `404`.
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 400 | Invalid message ID |
-| 403 | No permission to read |
-| 404 | Message not found |
-
-## Edit a message
-
-### `PATCH /channels/{channel_id}/messages/{message_id}`
-
-Edit a message. Only the author can edit. Edits are subject to `messaging.edit_window_seconds`: when greater than 0, edits older than that window return `400`; `0` means no limit.
-
-**Request body**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `content` | string | Required | New message content. Up to 4000 characters. |
-| `expected_edited_at` | integer | Optional | Optimistic concurrency token. Pass the last-seen `edited_at` or `created_at`; stale values return `409`. Omit for last-write-wins. |
-
-**Response `200 OK`**
-
-Returns the updated `Message` object with `edited_at` set.
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 400 | Invalid content or edit window exceeded |
-| 403 | Not author |
-| 404 | Message not found |
-| 409 | Edit conflict (stale `expected_edited_at`) |
-
-## Delete a message
-
-### `DELETE /channels/{channel_id}/messages/{message_id}`
-
-Delete a message. The author, a conversation owner or admin, or a server moderator with `messages.manage` can delete. The URL `channel_id` must match the message's actual channel; a mismatch returns the same `404` as a nonexistent message.
-
-On deletion the server broadcasts both `MESSAGE_DELETE` and a `MESSAGE_UPDATE` tombstone (`deleted: true`, `content: ""`) so list refetches and live clients stay consistent. If the message metadata contains `poll_id`, the poll is also deleted.
-
-**Response `200 OK`**
-
-```json
-{ "success": true }
-```
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 400 | Invalid message ID |
-| 403 | Not author and no `messages.manage` permission |
-| 404 | Message not found |
-
-## Bulk-delete messages
-
-### `POST /channels/{channel_id}/messages/bulk-delete`
-
-Delete up to 100 messages at once. Only messages that belong to the specified channel and that the caller is authorized to delete are removed. The server emits `MESSAGE_DELETE_BULK` for connected clients. Requires `messages.manage` permission for non-author messages; authors can only bulk-delete their own messages.
-
-**Path parameters**
-
-| Name | Type | Description |
-|------|------|-------------|
-| `channel_id` | string (Snowflake ID) | Channel ID. Must match each message's channel. |
-
-**Request body**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `message_ids` | array of strings (Snowflake IDs) | Required | Message IDs to delete. Max 100. Empty array returns `success: true`. |
-
-**Response `200 OK`**
-
-Returns `SuccessResponse`:
-
-```json
-{ "success": true }
-```
-
-If some IDs were not eligible (wrong channel, no permission, or not found), the response is still `200` but includes a partial result:
-
-| `success` | `message` |
-|-----------|-----------|
-| `true` | All requested messages deleted (no message field) |
-| `false` | `No eligible messages were deleted` (none deleted) |
-| `false` | `Deleted N of M messages; the rest were not eligible` (partial) |
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 400 | Invalid channel ID, invalid message ID, or more than 100 IDs |
-| 403 | Missing `messages.manage` permission or access denied |
-| 404 | Channel or message lookup failed for some implementations (service may also return partial `200` instead) |
-
-**Example**
+**Responses:** `200` array of `Message`; `400` invalid channel id; `401` unauthenticated; `404` channel not found or no read access; `500` internal error.
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/channels/123456789012345678/messages/bulk-delete \
-  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{ "message_ids": ["234567890123456789", "345678901234567890"] }'
+curl "http://localhost:8000/api/v1/channels/123456789012345678/messages/search?content=hello&limit=25" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
 ```
 
----
+For cross-channel and resource-wide search see [Search](search.md).
 
 ## Pinned messages
 
+Pinning requires conversation participation and channel-view access; pinning another member's message is recorded in the audit trail. The pinned list is bounded and cached for 120s with a live access check per request.
+
 ### `GET /channels/{channel_id}/pins`
 
-Get all pinned messages in a channel.
+Returns an array of `Message` objects (most recently pinned first).
 
-**Response `200 OK`**
-
-Returns an array of `Message` objects where `pinned` is `true`.
+| Query parameter | Type | Required | Description |
+|-----------------|------|----------|-------------|
+| `limit` | integer | Optional | `1`–`200`; default `100`. |
 
 ### `PUT /channels/{channel_id}/pins/{message_id}`
 
-Pin a message. Requires `messages.manage`.
-
-**Response `200 OK`**
-
-```json
-{ "success": true }
-```
-
-**Error responses**
-
-| Code | Condition |
-|------|-----------|
-| 403 | Missing `messages.manage` |
-| 404 | Message not found |
+Pins a message and broadcasts a `MESSAGE_UPDATE` with `pinned: true` plus a channel pins update. Returns `200` `{"success": true, "message": null}`. `400` if the conversation pin quota (default `50`) is reached (`"Pin limit reached"`); `403` access denied; `404` message not found or channel mismatch.
 
 ### `DELETE /channels/{channel_id}/pins/{message_id}`
 
-Unpin a message. Requires `messages.manage`.
+Unpins a message. Returns `200` `{"success": true, "message": null}`. `400` if the message is not pinned (`"Message is not pinned"`); `403` access denied; `404` message not found or channel mismatch.
 
-**Response `200 OK`**
-
-```json
-{ "success": true }
+```bash
+curl -X PUT "http://localhost:8000/api/v1/channels/123456789012345678/pins/234567890123456789" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
 ```
 
----
+## Reactions
+
+Reaction routes live alongside messages and are documented in full in [Reactions](reactions.md). A summary:
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `PUT` | `/channels/{channel_id}/messages/{message_id}/reactions/{emoji}` | Add your reaction. |
+| `DELETE` | `/channels/{channel_id}/messages/{message_id}/reactions/{emoji}` | Remove your own reaction. |
+| `DELETE` | `/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/all` | Moderator: remove all reactions of one emoji. |
+| `DELETE` | `/channels/{channel_id}/messages/{message_id}/reactions` | Moderator: clear all reactions. |
+| `GET` | `/channels/{channel_id}/messages/{message_id}/reactions/{emoji}` | List users who reacted (`limit` `1`–`100`, default `50`, `after` cursor). |
+| `GET` | `/channels/{channel_id}/messages/{message_id}/reactions` | List reactions on the message. |
+
+The emoji is a URL path segment and is validated/normalized; an invalid value returns `400`. Write routes require a user token, channel-view access, and are rate limited (`429` on abuse, `503` when the reactions module is unavailable).
+
+## Threads
+
+Threads are exposed directly under the API prefix. Creating a thread can start from a channel or from an existing message; a thread message body is `{ "content": "<1–2000 chars>" }`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/channels/{channel_id}/threads` | List active threads in a channel. |
+| `POST` | `/channels/{channel_id}/threads` | Create a thread (`name`, `thread_type`, `auto_archive_duration`, optional `parent_message_id`). |
+| `GET` | `/threads/{thread_id}` | Get a thread. |
+| `PATCH` | `/threads/{thread_id}` | Update a thread. |
+| `DELETE` | `/threads/{thread_id}` | Delete a thread. |
+| `POST` | `/threads/{thread_id}/join` | Join a thread. |
+| `POST` | `/threads/{thread_id}/leave` | Leave a thread. |
+| `GET` | `/threads/{thread_id}/members` | List thread members. |
+| `POST` / `DELETE` | `/threads/{thread_id}/members/{user_id}` | Add / remove a member. |
+| `POST` | `/threads/{thread_id}/archive` · `/unarchive` · `/lock` · `/unlock` | Change thread state. |
+| `GET` | `/channels/{channel_id}/threads/archived` | List archived threads. |
+| `GET` | `/users/@me/threads` | List threads you belong to. |
+| `GET` | `/threads/{thread_id}/messages` | Get thread messages (`limit` `1`–`100`, default `50`; `before_id`/`after_id` cursors). |
+| `POST` | `/threads/{thread_id}/messages` | Send a message to a thread. |
+
+Thread creation, membership and state changes emit `THREAD_CREATE` / `THREAD_UPDATE` / `THREAD_DELETE` gateway events. See [Channels](channels.md) and [WebSocket events](../websocket/events.md).
+
+## Attachments
+
+Upload a file first, then include the returned reference in a message's `attachments` array:
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/channels/123456789012345678/attachments" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN" \
+  -F "file=@./image.png"
+```
+
+`POST /channels/{channel_id}/attachments` is a multipart upload that requires `messages.send` on a server channel (or participation in a DM). It returns an `AttachmentUploadResponse` with `id`, `filename`, `size`, `content_type`, `url`, `hash` and optional `thumbnails`. Invalid or oversized files return `400`/`413`; missing permission returns `403`. See [Media](media.md).
+
+To attach an existing file when sending a message, include `AttachmentRequest` objects:
+
+```json
+{
+  "content": "See attached",
+  "attachments": [
+    {
+      "filename": "image.png",
+      "content_type": "image/png",
+      "size": 12345,
+      "url": "https://cdn.example.com/attachments/image.png",
+      "hash": "abc123..."
+    }
+  ]
+}
+```
+
+`hash` is optional; `metadata` is optional. Attachment URLs in responses are signed for the requesting viewer.
 
 ## Read receipts
 
 ### `POST /channels/{channel_id}/messages/ack`
 
-Mark messages as read. If `message_id` is provided, marks all messages up to and including that ID as read; otherwise marks all messages in the channel as read. Voice and stage channels return `messages_marked: 0`. The server also marks notifications for the channel as read and broadcasts `MESSAGE_ACK`.
+Marks messages as read. With `message_id`, marks everything up to and including that snowflake; without it, marks the whole channel. Also marks channel notifications read and broadcasts `MESSAGE_ACK` (except to the actor and blocked users). Voice and stage channels return `messages_marked: 0`.
 
-**Query parameters**
+| Query parameter | Type | Required | Description |
+|-----------------|------|----------|-------------|
+| `message_id` | Snowflake ID | Optional | Mark as read up to this message. |
 
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `message_id` | string (Snowflake ID) | Optional | Mark as read up to this ID. |
-
-**Response `200 OK`**
-
-```json
-{ "success": true, "messages_marked": 15 }
-```
+**Response:** `200` `{ "success": true, "messages_marked": 15 }`.
 
 ### `GET /channels/{channel_id}/messages/unread`
 
-Get unread count for a channel. Resolves server channels to their underlying conversation.
-
-**Response `200 OK`**
-
-```json
-{ "channel_id": "123456789012345678", "unread_count": 5 }
-```
+**Response:** `200` `{ "channel_id": "123456789012345678", "unread_count": 5 }`.
 
 ### `GET /channels/{channel_id}/messages/last-read`
 
-Get your last read position in a channel.
-
-**Response `200 OK`**
-
-```json
-{
-  "channel_id": "123456789012345678",
-  "last_read_message_id": "234567890123456789",
-  "last_read_at": 1704067200
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `channel_id` | string (Snowflake ID) | Channel ID. |
-| `last_read_message_id` | string or null | Last read message ID. |
-| `last_read_at` | integer or null | Timestamp of last read. |
+**Response:** `200` `{ "channel_id": "...", "last_read_message_id": "..." | null, "last_read_at": 1704067200 | null }`.
 
 ### `POST /channels/{channel_id}/messages/mark-unread`
 
-Mark messages as unread.
-
-**Request body**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `message_id` | string (Snowflake ID) | Optional | Mark unread from this message onwards. |
-
-**Response `200 OK`**
-
-```json
-{ "success": true, "unread_count": 3 }
-```
+**Body:** optional `{ "message_id": "..." }` — mark unread from that message onward.
+**Response:** `200` `{ "success": true, "unread_count": 3 }`.
 
 ### `GET /users/@me/unread`
 
-Get unread counts for all conversations. Result is cached for 10 seconds.
-
-**Response `200 OK`**
-
-```json
-{ "unread_counts": { "123456789012345678": 5, "234567890123456789": 12 } }
-```
+Unread counts for all conversations, keyed by conversation id; cached for 10s. Requires a user token.
+**Response:** `200` `{ "unread_counts": { "123456789012345678": 5 } }`.
 
 ### `POST /channels/ack/bulk`
 
-Mark messages as read in multiple channels.
-
-**Request body**
-
-A JSON object mapping `channel_id` to `message_id` or `null`. Example: `{ "123": "456", "789": null }`.
-
-**Response `200 OK`**
-
-```json
-{ "success": true }
-```
+Body is a map of channel id to optional read cursor: `{ "123": "456", "789": null }`. At most `100` channels and a `32 KiB` body cap. Broadcasts `MESSAGE_ACK` per changed channel. **Response:** `200` `{"success": true, "message": null}`; `400` if more than `100` channels; `413` if the body is too large.
 
 ### `POST /servers/{server_id}/messages/read-all`
 
-Mark all channels in a server as read.
-
-**Response `200 OK`**
-
-```json
-{ "success": true, "channels_marked": 8 }
-```
-
----
+Marks every channel in a server as read. **Response:** `200` `{ "success": true, "channels_marked": 8 }`.
 
 ## Typing indicator
 
 ### `POST /channels/{channel_id}/typing`
 
-Trigger a typing indicator. Broadcasts to other participants. Works for server channels and DM conversations.
+Broadcasts a `TYPING_START` event to the other participants/viewers of the channel and starts the server-side typing state. Voice and stage channels silently return success without a broadcast. **Response:** `200` `{"success": true, "message": null}`.
 
-**Response `200 OK`**
-
-```json
-{ "success": true }
+```bash
+curl -X POST "http://localhost:8000/api/v1/channels/123456789012345678/typing" \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
 ```
 
----
+## Transcript export
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/channels/{channel_id}/messages/export` | Request an export. Body: `format` (`json`, `csv`, `txt`, `html`; default `json`), optional ISO 8601 `from_date`/`to_date` and `timezone` (default `UTC`). |
+| `GET` | `/channels/{channel_id}/messages/export/{export_id}` | Poll export status (`pending`, `generating`, `ready`, `failed`). Ownership enforced; others get `404`. |
+| `GET` | `/channels/{channel_id}/messages/export/{export_id}/download` | Download a ready export before `expires_at`. |
+
+Status responses contain `export_id`, `status`, `message_count`, optional `file_url`, `expires_at` and `error`.
 
 ## Message object
 
@@ -382,7 +382,7 @@ Trigger a typing indicator. Broadcasts to other participants. Works for server c
   "author_avatar_url": "https://cdn.example.com/avatars/123.png",
   "author_badges": ["staff"],
   "content": "Hello, world!",
-  "created_at": 1704067200,
+  "created_at": 1704067200000,
   "edited_at": null,
   "deleted": false,
   "reply_to_id": null,
@@ -394,7 +394,7 @@ Trigger a typing indicator. Broadcasts to other participants. Works for server c
   "read_count": 5,
   "read": true,
   "read_by": [
-    {"id": "123456789012345678", "username": "janedoe", "avatar_url": "https://cdn.example.com/avatars/456.png"}
+    { "id": "234567890123456789", "username": "janedoe", "avatar_url": "https://cdn.example.com/avatars/456.png" }
   ],
   "mentions": [],
   "reactions": [],
@@ -406,30 +406,30 @@ Trigger a typing indicator. Broadcasts to other participants. Works for server c
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `id` | string | Snowflake ID. |
-| `channel_id` | string | Channel ID. |
+| `id` | string | Message Snowflake ID. |
+| `channel_id` | string | Channel/conversation Snowflake ID. |
 | `author_id` | string | Author user ID. |
 | `author_username` | string or null | Author username. |
 | `author_avatar_url` | string or null | Author avatar URL. |
-| `author_badges` | array of strings | Author badges. |
-| `content` | string or null | Message text. Empty or `""` for tombstones. |
-| `created_at` | integer | Creation Unix timestamp. |
-| `edited_at` | integer or null | Last edit timestamp. |
-| `deleted` | boolean | When `true`, render a tombstone. |
-| `reply_to_id` | string or null | Reply target ID. |
-| `attachments` | array of `AttachmentResponse` | File attachments. |
-| `embeds` | array | Rich embeds. |
-| `pinned` | boolean | Pinned status. |
-| `status` | string or null | `sent`, `delivered`, or `read` for current user. |
-| `delivery_count` | integer | Number of users who received the message. |
-| `read_count` | integer | Number of users who read the message. |
+| `author_badges` | array of strings | Author profile badges. |
+| `content` | string or null | Message text; `""` on tombstones. |
+| `created_at` | integer | Creation timestamp (epoch milliseconds). |
+| `edited_at` | integer or null | Last edit timestamp, or `null`. |
+| `deleted` | boolean | `true` means render a tombstone. |
+| `reply_to_id` | string or null | Reply target id. |
+| `attachments` | array of `AttachmentResponse` | File attachments with viewer-signed URLs. |
+| `embeds` | array of objects | Rich embeds. |
+| `pinned` | boolean | Whether the message is pinned. |
+| `status` | string or null | `sent`, `delivered` or `read` for the current user. |
+| `delivery_count` | integer | Number of recipients. |
+| `read_count` | integer | Number of readers. |
 | `read` | boolean | Whether the current user has read it. |
-| `read_by` | array of `ReaderInfo` | Users who read the message. Each entry has `id`, `username`, `avatar_url`. Only visible to the sender. |
-| `mentions` | array of strings | User IDs mentioned. |
-| `reactions` | array | Reaction data. |
-| `metadata` | object or null | Additional metadata (for example, `poll_id`). |
+| `read_by` | array of `ReaderInfo` | Readers (`id`, `username`, `avatar_url`); populated only for messages you authored. |
+| `mentions` | array of strings | IDs of @mentioned users. |
+| `reactions` | array of `ReactionResponse` | Reactions on the message. |
+| `metadata` | object or null | Extra metadata (for example `poll_id`). |
 | `poll` | `PollResponse` or null | Attached poll. |
-| `poll_results` | `PollResultsResponse` or null | Current results and your vote. |
+| `poll_results` | `PollResultsResponse` or null | Results and your vote, scoped to the viewer. |
 
 ## Attachment object
 
@@ -449,13 +449,16 @@ Trigger a typing indicator. Broadcasts to other participants. Works for server c
 | `id` | string | Attachment Snowflake ID. |
 | `filename` | string | Original filename. |
 | `content_type` | string | MIME type. |
-| `size` | integer | File size in bytes. |
-| `url` | string | Download URL. |
-| `hash` | string or null | SHA-256 hash. |
+| `size` | integer | Size in bytes. |
+| `url` | string | Download URL (signed for the viewer). |
+| `hash` | string or null | SHA-256 digest used for content reporting. |
 
 ## Related endpoints
 
 - [Channels](channels.md)
 - [Reactions](reactions.md)
 - [Polls](polls.md)
-- [WebSocket Events](../websocket/events.md)
+- [Search](search.md)
+- [Media](media.md)
+- [WebSocket events](../websocket/events.md)
+- [Rate limits](../rate-limits.md)

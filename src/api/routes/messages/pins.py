@@ -17,6 +17,7 @@ from src.core.messaging.exceptions import (
     PinLimitError,
     MessageNotPinnedError,
 )
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.servers.exceptions import (
     ServerNotFoundError,
     ChannelNotFoundError,
@@ -43,6 +44,38 @@ def _channel_not_found() -> HTTPException:
     return HTTPException(
         status_code=404,
         detail={"error": {"code": 404, "message": "Message not found"}},
+    )
+
+
+def _pin_channel_cache_key(channel_id: int, user_id: int) -> str:
+    """Request-local memo key for a pin/unpin channel-view resolution."""
+    return f"pin_view:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _resolve_pin_view_channel(servers_mod, channel_id: int, user_id: int):
+    """Resolve ``get_channel`` at most once per request for pin/unpin.
+
+    Both ``pin_message`` and ``unpin_message`` run the live
+    ``_require_channel_view`` gate and then resolve the very same
+    ``get_channel(channel_id, user_id)`` again in the post-write block to
+    compute ``server_id`` for the pins-update event. Both steps now share a
+    request-local memo keyed by the full (channel, user) identity, so the
+    second lookup is served from a per-request dict instead of another
+    channel-row read, membership query and ``channels.view`` walk.
+
+    The gate itself still runs on every request, so authorization is never
+    cached: the memo holds exactly the value the authoritative resolver
+    returned (including ``None``). Exceptions are not memoised -- a lookup
+    failure still propagates to the gate's fail-closed path. The store lives
+    only for this ASGI request (see ``request_local``) and never crosses the
+    request or viewer boundary.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        return None
+    return coalesced_cache_get(
+        _pin_channel_cache_key(channel_id, user_id),
+        loader=lambda: get_channel(channel_id, user_id),
     )
 
 
@@ -90,7 +123,7 @@ def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
             raise _channel_not_found()
         return
     try:
-        if get_channel(cid, user_id) is not None:
+        if _resolve_pin_view_channel(servers_mod, cid, user_id) is not None:
             return
     except Exception:
         raise _channel_not_found()
@@ -292,7 +325,9 @@ async def pin_message(
                 servers_mod = api.get_servers()
                 if servers_mod:
                     try:
-                        chan = servers_mod.get_channel(cid, current_user.user_id)
+                        chan = _resolve_pin_view_channel(
+                            servers_mod, cid, current_user.user_id
+                        )
                         server_id = getattr(chan, "server_id", None)
                     except Exception as channel_error:
                         logger.debug(f"pin server id lookup failed: {channel_error}")
@@ -469,7 +504,9 @@ async def unpin_message(
                 servers_mod = api.get_servers()
                 if servers_mod:
                     try:
-                        chan = servers_mod.get_channel(cid, current_user.user_id)
+                        chan = _resolve_pin_view_channel(
+                            servers_mod, cid, current_user.user_id
+                        )
                         server_id = getattr(chan, "server_id", None)
                     except Exception as channel_error:
                         logger.debug(f"pin server id lookup failed: {channel_error}")

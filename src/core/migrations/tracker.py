@@ -576,7 +576,11 @@ class MigrationTracker(MigrationLockingMixin):
             )
 
             rowcount = getattr(cursor, "rowcount", None)
-            if isinstance(rowcount, int) and rowcount >= 0:
+            if (
+                isinstance(rowcount, int)
+                and not isinstance(rowcount, bool)
+                and rowcount >= 0
+            ):
                 if rowcount > 0:
                     logger.warning(
                         "Emergency override token validated "

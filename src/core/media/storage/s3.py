@@ -7,6 +7,7 @@ from typing import BinaryIO, Tuple, Optional
 import utils.logger as logger
 
 from src.core.security.hardening import HardeningViolation, require_http_url
+from src.core.webhooks.url_safety import redact_url
 
 from .base import StorageBackendBase
 from ..exceptions import (
@@ -133,7 +134,9 @@ class S3Storage(StorageBackendBase):
                     f"S3 HeadBucket failed (might be unsupported by provider): {head_err}"
                 )
 
-            endpoint_info = f" (endpoint: {endpoint_url})" if endpoint_url else ""
+            endpoint_info = (
+                f" (endpoint: {redact_url(endpoint_url)})" if endpoint_url else ""
+            )
             logger.info(f"Connected to S3 storage: bucket={bucket}{endpoint_info}")
         except Exception as e:
             logger.error(f"Failed to initialize S3 client: {e}")

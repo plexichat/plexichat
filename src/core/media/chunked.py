@@ -341,8 +341,16 @@ class ChunkedUploadManager:
         now = int(time.time() * 1000)
         expires_at = now + (self._config["session_timeout"] * 1000)
 
-        # Create temp file
-        temp_path = safe_join(self._temp_dir, f"{session_id}.tmp")
+        # Persist only a RELATIVE storage key in the shared sessions table.
+        # The absolute temp path is node-local: on a multi-node deployment the
+        # next chunk (or the completion request) may be routed to a different
+        # node, which would read back this row and try to open the uploader's
+        # path -- absent on that node, or outside its managed temp dir and so
+        # rejected by ``_confine_temp_path``. Every reader already resolves the
+        # DB value through that helper, so a relative key is rebased onto each
+        # node's own configured temp directory at read time.
+        temp_key = f"{session_id}.tmp"
+        temp_path = safe_join(self._temp_dir, temp_key)
 
         # Pre-allocate file. ``open(path, "wb")`` uses the process umask
         # (0644 under the common 022), which left every in-progress upload --
@@ -398,7 +406,7 @@ class ChunkedUploadManager:
                     now,
                     now,
                     expires_at,
-                    temp_path,
+                    temp_key,
                     user_id,
                     now,
                     max_active_sessions,
@@ -596,8 +604,20 @@ class ChunkedUploadManager:
                     _updated_at,
                 ),
             )
-            if getattr(cursor, "rowcount", 1) > 0:
-                return uploaded_chunks, uploaded_bytes, is_complete
+            # An unknown rowcount (DB-API ``None``/``-1``) or a driver
+            # that omits ``rowcount`` is NOT proof that this optimistic-
+            # concurrency write won the CAS: the old truthy default of
+            # ``1`` reported a losing/failed guarded UPDATE as a
+            # successfully recorded chunk. ``bool`` is an ``int``
+            # subclass but is never an affected-row count.
+            rowcount = getattr(cursor, "rowcount", None)
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                continue
+            return uploaded_chunks, uploaded_bytes, is_complete
 
         logger.warning(
             f"Failed to record chunk progress for {session_id} after {max_retries} retries"
@@ -1055,7 +1075,17 @@ class ChunkedUploadManager:
                  AND updated_at = ?""",
             (now, session_id, user_id, session.updated_at),
         )
-        if getattr(cursor, "rowcount", 1) == 0:
+        # An unknown rowcount (DB-API ``None``/``-1``) or a driver that omits
+        # ``rowcount`` is NOT proof that this caller won the single-use claim;
+        # the old literal default of ``1`` treated every such driver as the
+        # winner, letting two callers redeem the same assembled upload.
+        # ``bool`` is an ``int`` subclass but is never an affected-row count.
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
             logger.warning(
                 f"Refusing duplicate redemption of upload session {session_id} "
                 f"for user {user_id}"

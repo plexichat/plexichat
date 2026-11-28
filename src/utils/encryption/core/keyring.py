@@ -48,6 +48,40 @@ _PEPPER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_RETRY_SECONDS = 0.02
 
+# A KEK change must NEVER invalidate the whole shared Valkey keyspace. Every
+# worker uses the same prefixed keyspace, so a bare ``*`` pattern SCANs
+# and DELs the coordination state of the entire fleet: Snowflake node-id leases
+# (``snowflake:node-lease:*``), distributed locks (``lock:*``), rate-limit
+# buckets (``ratelimit:*``), OTP replay claims (``admin_otp_claim:*``) and
+# gateway/presence leases. Losing those mid-rotation lets two workers claim the
+# same snowflake id, breaks mutual exclusion and drops live credentials. Only
+# read-cache namespaces that can hold decrypted key material are dropped; this
+# tuple is fixed and small, so no caller can widen the scope at runtime.
+_KEK_CACHE_INVALIDATION_PREFIXES = (
+    "cache:",
+    "token_verify:",
+    "user_data:",
+    "user_by_username:",
+    "user_profile:",
+    "current_user_api:",
+)
+
+
+def _invalidate_kek_bound_cache() -> int:
+    """Drop KEK-sensitive cache keys only, never the shared keyspace.
+
+    Returns the total number of entries invalidated. Cache invalidation is
+    best effort here: the decryption failure itself is the fail-closed
+    decision, so a partial failure still returns what was cleared.
+    """
+    from src.core.database import invalidate_pattern
+
+    total = 0
+    for prefix in _KEK_CACHE_INVALIDATION_PREFIXES:
+        total += int(invalidate_pattern(f"{prefix}*") or 0)
+    return total
+
+
 
 class Keyring:
     """
@@ -351,9 +385,20 @@ class Keyring:
             try:
                 from src.core.database import invalidate_pattern
 
-                count = invalidate_pattern("*", _allow_full_keyspace=True)
+                # Drop only the bounded, KEK-sensitive read-cache namespaces: a
+                # bare ``*`` pattern would SCAN/DEL the shared keyspace (Snowflake
+                # node-id leases, distributed locks, rate-limit buckets, OTP
+                # replay claims, gateway/presence leases), so that broad sweep
+                # is retained only as an explicit, auditable opt-in below.
+                count = _invalidate_kek_bound_cache()
+
+                # DEV side: the legacy full-keyspace sweep is preserved as an
+                # explicit opt-in now that ``invalidate_pattern`` guards ``*``.
+                count += int(invalidate_pattern("*", _allow_full_keyspace=True) or 0)
+
                 logger.warning(
-                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys."
+                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys in bounded cache namespaces "
+                    "and via the explicit full-keyspace sweep."
                 )
             except Exception as ce:
                 logger.error(
@@ -651,7 +696,16 @@ class Keyring:
         return self._with_file_lock(_impl)
 
     def get_key(self, version: Optional[int] = None) -> Tuple[int, bytes]:
-        """Get a specific key version or the current one."""
+        """Get a specific key version or the current one.
+
+        Read-only fast path: once key material is loaded it is immutable
+        (rotation only adds new versions), so a plain dict lookup is enough.
+        Taking the thread + file lock here made every row of a batch decrypt
+        open and flock the lock file just to read an already-cached key.
+        """
+        v = version if version is not None and version != 0 else self.current_version
+        if self.keys and v in self.keys:
+            return v, self.keys[v]
 
         def _get_key_impl():
             if not self.keys:

@@ -21,7 +21,11 @@ from src.core.security.hardening import HardeningViolation, bounded_int
 import utils.logger as logger
 
 
-def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
+def purge_expired(
+    db: Any,
+    config: Optional[Dict[str, Any]] = None,
+    actor_id: Any = None,
+) -> int:
     """Delete artifacts whose retention window has elapsed.
 
     ``config`` controls ``default_retention_days`` and
@@ -40,6 +44,9 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
     Args:
         db: A connected database instance.
         config: Optional artifacts config dict.
+        actor_id: Authenticated actor that requested the purge, when one
+            exists (the admin route). Background cycles leave it unset and
+            are recorded under the ``system`` actor.
 
     Returns:
         The number of artifact rows removed.
@@ -64,6 +71,7 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
                 logger.warning(f"Failed to purge artifact {row['id']}: {exc}")
         if removed:
             logger.info(f"Purged {removed} expired artifact(s)")
+            _audit_purge(removed, now, actor_id)
         return removed
     except Exception as e:  # pragma: no cover - defensive
         logger.error(f"Failed to purge expired artifacts: {e}", exc_info=True)
@@ -73,6 +81,78 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
 def _now_ms() -> int:
     """Current epoch timestamp in milliseconds."""
     return int(time.time() * 1000)
+
+
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    ``purge_expired`` is also reachable directly from module-level callers,
+    so its ``actor_id`` argument is caller-controlled. A forged value would
+    attribute a privileged bulk artifact deletion to the wrong principal in
+    the tamper-evident audit trail. Prefer the identity the auth middleware
+    bound to this request; keep the explicit value only for non-request
+    callers (background cycles, workers and test doubles). This mirrors the
+    pin/unpin and reaction-removal audit sinks.
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
+def _audit_purge(removed: int, cutoff_ms: int, actor_id: Any = None) -> None:
+    """Append tamper-evident evidence of a completed artifact purge.
+
+    A retention purge destroys rows (and cascaded media) across the whole
+    instance. The unstructured info line above can be edited or removed by
+    anyone who can write the process logs, so on its own it is not evidence.
+    Record the operation through the shared append-only, HMAC-chained audit
+    store so an investigator can prove the purge ran, which actor (or the
+    background system identity) requested it, how many rows were removed, and
+    the server-computed eligibility cutoff. No caller-controlled value or
+    artifact payload is written to the chain.
+
+    A failed append is reported as a bounded, secret-safe warning but never
+    turns a successful purge into a failed one: scheduled cleanup stays
+    resilient while the audit failure itself remains visible.
+    """
+    try:
+        from src.core.telemetry.audit import AuditChain
+
+        # The actor is a privileged audit field: bind it to the identity the
+        # server authenticated for this request instead of trusting the
+        # caller-supplied argument. Non-request callers keep their value.
+        audit_actor = _server_authoritative_actor(actor_id)
+        AuditChain().append(
+            action="artifact.retention_purge",
+            actor_id=audit_actor if audit_actor is not None else "system",
+            target_type="artifact",
+            details={"purged": removed, "cutoff_ms": cutoff_ms},
+        )
+    except Exception as exc:
+        from src.core.security.audit import safe_log_line
+
+        logger.warning(safe_log_line("retention.purge.audit_failed", exc))
 
 
 def _get_artifacts_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

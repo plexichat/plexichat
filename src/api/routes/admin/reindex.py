@@ -273,6 +273,7 @@ async def reindex_status(request: Request):
     "/search/reindex/conversation/{conversation_id}",
     responses={
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        403: {"model": ErrorResponse, "description": "Access denied"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -283,9 +284,23 @@ async def reindex_conversation(
 ):
     check_host_restriction(request)
     require_admin_permission(request, "admin.data.reindex")
+    # Re-decrypting a conversation's messages into the search index is the
+    # same destructive bulk operation as the global rebuild paths, just
+    # narrowed to one caller-supplied conversation. It must not be a shortcut
+    # around the elevated scope, the single-use approval gate or the explicit
+    # confirmation phrase. Bind the approval to the exact conversation and
+    # acting admin so an approval filed for another target cannot authorize
+    # this rebuild.
+    admin_id = require_admin_permission(request, "maintenance")
+    require_approved_request(
+        "search.reindex", target_context=(conversation_id, admin_id)
+    )
+    force = bool(body.force) if body else False
+    require_destructive_confirmation(
+        "search.reindex", body.confirmation if body else None, dry_run=not force
+    )
     _require_search_ready()
 
-    force = bool(body.force) if body else False
     try:
         indexed = await run_in_threadpool(
             search_module._manager.reindex_conversation, conversation_id, force

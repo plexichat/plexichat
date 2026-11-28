@@ -4,7 +4,10 @@
 query cache keyed only on SQL + params, with a ~1s TTL. Writes committed through
 that same instance clear the cache, but a ticket burned by a sibling worker
 (another process / another DB handle) has no handle on this cache and cannot
-invalidate it.
+invalidate it. A gateway ticket is a single-use bearer delegated by an auth
+session, so a ticket consumed -- or a parent session revoked on logout -- on a
+sibling worker cannot clear this worker's cached ``used = 0`` row: the credential
+stayed redeemable here for the cache TTL.
 
 ``TicketMixin._verify_ws_ticket`` (and its mirror in ``LifecycleMixin``) reads the
 single-use credential with ``fetch_one("SELECT * FROM auth_ws_tickets WHERE id = ?")``
@@ -13,10 +16,11 @@ the read was served from the per-instance query cache. A sibling worker consumin
 the ticket through its own Database instance cannot clear this worker's cache: the
 burned ``used = 0`` row kept the ticket acceptable here until the cache TTL expired.
 
-The fix classifies ``auth_ws_tickets`` as credential state so the ticket row is
-re-read from the source of truth on every verification. The tests force the stale
-entry in, consume through an independent sqlite handle, and assert the burned
-ticket is seen as used on the worker that held the warm cache entry.
+The fix classifies ``auth_ws_tickets`` as credential state (both the general auth
+state classification and the WS-ticket-specific classification) so the ticket row
+is re-read from the source of truth on every verification. The tests force the
+stale entry in, consume through an independent sqlite handle, and assert the
+burned ticket is seen as used on the worker that held the warm cache entry.
 """
 
 from __future__ import annotations
@@ -26,9 +30,12 @@ import sqlite3
 import pytest
 import utils.config as config
 from src.core.database import Database
-from src.core.database.core.execution import _query_reads_auth_state
+from src.core.database.core.execution import (
+    _query_reads_auth_state,
+    _query_reads_ws_ticket_state,
+)
 
-pytestmark = [pytest.mark.unit, pytest.mark.security]
+pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 _TICKET_ID = 983_001
 _TICKET_SQL = "SELECT * FROM auth_ws_tickets WHERE id = ?"
@@ -92,11 +99,49 @@ def _committed_used(db):
         conn.close()
 
 
+def _remote_write(db, query, params):
+    """Commit through an independent handle, like a sibling worker."""
+    conn = sqlite3.connect(db.config["path"])
+    try:
+        conn.execute(query, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _force_stale(db, sql, params, row):
+    key = f"one:{sql}:{params}"
+    db._cache_put(key, dict(row), db._query_cache_ttl)
+    with db._query_cache_lock:
+        assert key in db._query_cache, "non-vacuity: stale row must be cached"
+
+
 def test_ws_ticket_read_is_classified_as_auth_state():
     assert _query_reads_auth_state(_TICKET_SQL) is True
     # Control: the classification stays scoped to credential/authorization state.
     assert (
         _query_reads_auth_state("SELECT id FROM authz_roles WHERE user_id = ?") is False
+    )
+
+
+def test_ws_ticket_state_read_is_classified():
+    assert _query_reads_ws_ticket_state(_TICKET_SQL) is True
+    assert (
+        _query_reads_ws_ticket_state(
+            "SELECT ticket_hash FROM auth_ws_tickets WHERE id = ?"
+        )
+        is True
+    )
+    # Scoping controls: unrelated tables and near-miss names stay cacheable.
+    assert (
+        _query_reads_ws_ticket_state("SELECT id FROM auth_users WHERE id = ?")
+        is False
+    )
+    assert (
+        _query_reads_ws_ticket_state(
+            "SELECT id FROM auth_ws_tickets_archive WHERE id = ?"
+        )
+        is False
     )
 
 
@@ -120,6 +165,42 @@ def test_sibling_consumption_is_not_masked_by_warm_query_cache(db):
     )
 
 
+def test_warm_used_zero_row_cannot_mask_sibling_consumption(db, test_user):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
+        "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
+        "ticket_hash TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO auth_ws_tickets "
+        "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
+        "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
+        (_TICKET_ID, test_user.id),
+    )
+    _force_stale(
+        db,
+        _TICKET_SQL,
+        (_TICKET_ID,),
+        {"id": _TICKET_ID, "user_id": 1, "session_id": 2,
+         "ticket_hash": "ticket-hash", "used": 0},
+    )
+    _remote_write(
+        db,
+        "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0",
+        (_TICKET_ID,),
+    )
+    committed = sqlite3.connect(db.config["path"]).execute(
+        "SELECT used FROM auth_ws_tickets WHERE id = ?", (_TICKET_ID,)
+    ).fetchone()[0]
+    assert committed == 1, "sibling consumption must really be committed"
+
+    fresh = db.fetch_one(_TICKET_SQL, (_TICKET_ID,))
+    assert fresh is not None and fresh["used"] == 1, (
+        "stale used=0 WS ticket survived a sibling-worker consumption"
+    )
+
+
 def test_auth_state_ticket_read_does_not_populate_query_cache(db):
     with db._query_cache_lock:
         db._query_cache.clear()
@@ -127,5 +208,29 @@ def test_auth_state_ticket_read_does_not_populate_query_cache(db):
     db.fetch_one(_TICKET_SQL, _TICKET_PARAMS)
     with db._query_cache_lock:
         assert _CACHE_KEY not in db._query_cache, (
+            "WS-ticket credential read must never be cached"
+        )
+
+
+def test_ws_ticket_read_does_not_populate_query_cache(db, test_user):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
+        "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
+        "ticket_hash TEXT NOT NULL, created_at INTEGER NOT NULL, "
+        "expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO auth_ws_tickets "
+        "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
+        "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
+        (_TICKET_ID, test_user.id),
+    )
+    with db._query_cache_lock:
+        db._query_cache.clear()
+
+    db.fetch_one(_TICKET_SQL, (_TICKET_ID,))
+    key = f"one:{_TICKET_SQL}:{(_TICKET_ID,)}"
+    with db._query_cache_lock:
+        assert key not in db._query_cache, (
             "WS-ticket credential read must never be cached"
         )

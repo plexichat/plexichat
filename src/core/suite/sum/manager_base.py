@@ -9,6 +9,7 @@ import utils.config as config
 from typing import Any, Dict, List, Optional
 
 from src.core.database.cache.request_local import coalesced_cache_get
+from src.runtime_paths import data_base_dir, resolve_config_path
 
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
@@ -79,7 +80,16 @@ class SumManagerBase(SumManagerProtocol):
                 raise SumStorageError(
                     "PlexiSum requires the configured media storage adapter"
                 )
-            base_dir = storage_dir or os.path.join(os.getcwd(), "data", "sum")
+            # The dev/test opt-in redirects to a dedicated directory under
+            # the data root; it never resolves against the process CWD or the
+            # source checkout.
+            base_dir = str(
+                resolve_config_path(
+                    "plexisum.storage_dir",
+                    storage_dir or "sum",
+                    base=data_base_dir() / "dev",
+                )
+            )
             self._blob = LocalBlobStore(base_dir)
 
     # ── helpers ──────────────────────────────────────────────────────────────

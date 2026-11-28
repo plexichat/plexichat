@@ -4,7 +4,8 @@ Before the fix, ``validate_mentions`` called ``_user_exists`` once per USER
 mention -- one auth/DB round trip per mentioned recipient, repeated for a
 user named twice in the same message. The distinct target set is now resolved
 first: one scalar call for a single target, one bounded ``IN`` batch for
-several, with an exact per-mention fallback on any backend failure.
+several, with an exact per-mention fallback on any backend failure. All
+assertions are scalar/attribute only.
 """
 
 import pytest
@@ -77,6 +78,7 @@ def test_distinct_user_mentions_resolve_in_one_bounded_batch():
     h = _Harness(db)
     result = h.validate_mentions(1, _user_mentions(*ids))
 
+    assert len(result) == 5
     assert all(m.valid for m in result)
     assert db.bulk_calls == [tuple(ids)]
     assert h.per_user_calls == []
@@ -103,6 +105,7 @@ def test_missing_user_still_fails_closed_in_batch():
     assert [m.valid for m in result] == [True, False]
     assert result[1].error == "User not found"
     assert db.bulk_calls == [(10, 11)]
+    assert h.per_user_calls == []
 
 
 @pytest.mark.notifications

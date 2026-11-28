@@ -1,3 +1,4 @@
+import os
 from typing import Optional, Union
 
 import utils.logger as logger
@@ -48,6 +49,7 @@ async def asetup() -> Optional[ValkeyClient]:
     :func:`setup`'s graceful-degradation contract.
     """
     global _default_client
+    _ensure_worker_local_client()
     if _default_client is None:
         _default_client = ValkeyClient()
 
@@ -65,8 +67,52 @@ async def asetup() -> Optional[ValkeyClient]:
         return None
 
 
+def _ensure_worker_local_client() -> Optional[ValkeyClient]:
+    """Replace a client inherited from a parent process before it is used.
+
+    ``setup()``/``asetup()`` can run before a pre-fork worker model forks
+    (gunicorn ``--preload``, uvicorn with a preloaded app). GLIDE handles
+    are bound to the process that created them: the sync pool's sockets
+    and the async handle's event loop are not usable in a child. Every
+    accessor goes through here so no worker can issue a command on the
+    parent's socket.
+
+    Re-connection is best effort. A failure leaves the fresh client
+    disconnected, so guarded operations raise (fail closed) instead of
+    silently falling back to the inherited cross-worker state.
+    """
+    global _default_client
+    client = _default_client
+    if client is None:
+        return None
+    owner_pid = getattr(client, "_owner_pid", None)
+    current_pid = os.getpid()
+    if owner_pid is None or owner_pid == current_pid:
+        return client
+
+    logger.info(
+        "Valkey client inherited from PID %s; reinitializing for worker PID %s",
+        owner_pid,
+        current_pid,
+    )
+    detach = getattr(client, "detach_after_fork", None)
+    if callable(detach):
+        detach()
+
+    fresh = ValkeyClient()
+    _default_client = fresh
+    if fresh.enabled:
+        try:
+            fresh.connect()
+        except Exception as e:
+            logger.warning(
+                f"Valkey worker re-init failed, continuing disconnected: {e}"
+            )
+    return fresh
+
+
 def get_client() -> Optional[ValkeyClient]:
-    return _default_client
+    return _ensure_worker_local_client()
 
 
 def is_available() -> bool:
@@ -76,6 +122,7 @@ def is_available() -> bool:
     case too: a deployment whose event loop opened the async handle but
     never the sync one is fully usable on the async paths.
     """
-    if _default_client is None:
+    client = _ensure_worker_local_client()
+    if client is None:
         return False
-    return _default_client._connected or _default_client._aconnected
+    return client._connected or client._aconnected

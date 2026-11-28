@@ -109,6 +109,8 @@ PERMISSION_SCOPES = {
     "data_export.process": "Approve, deny, and generate data exports",
     # Admin audit trail
     "admin.audit.read": "View and export the admin audit log",
+    # Database monitoring
+    "admin.database.read": "View database pool health and connection statistics",
     # Database migrations
     "admin.migrations.read": "View migration status, metadata, and execution logs",
     "admin.migrations.execute": "Run, apply, and roll back database migrations",
@@ -266,15 +268,21 @@ def _payloads_grant(payloads, required_permission: str) -> bool:
     This reproduces the three checks in ``check_permission`` verbatim: a
     super-admin ``*``, a wildcard ``scope.*`` prefix, then the exact scope.
     """
+    # ``scope_prefix`` depends only on the requested scope, not on the role
+    # payloads being scanned. An admin usually holds several roles, so the
+    # identical split/format was repeated for every payload on every gate.
+    # Resolve it once here; the three grant checks below are unchanged.
+    if "." in required_permission:
+        scope_prefix = required_permission.split(".")[0] + ".*"
+    else:
+        scope_prefix = None
     for permissions in payloads:
         if not isinstance(permissions, dict):
             continue
         if _is_granted(permissions.get("*")):
             return True
-        if "." in required_permission:
-            scope_prefix = required_permission.split(".")[0] + ".*"
-            if _is_granted(permissions.get(scope_prefix)):
-                return True
+        if scope_prefix is not None and _is_granted(permissions.get(scope_prefix)):
+            return True
         if _is_granted(permissions.get(required_permission)):
             return True
     return False
@@ -461,6 +469,34 @@ def check_admin_permission(
     return result.has_permission
 
 
+def _validated_approval_actor_id(value, field: str) -> int:
+    """Return a genuine admin id for an approval-workflow actor.
+
+    ``admin_id`` / ``requested_by`` are used to decide super-admin approval
+    bypasses and are written verbatim into ``admin_approvals.requested_by``.
+    SQLite's INTEGER affinity promotes coercible values into a *different,
+    real* account id: ``True`` -> 1, ``7.9`` -> 7 and ``"7"`` -> 7. A direct
+    core caller of the approval workflow could therefore file a request
+    attributed to an account that never filed it, or ride a forged id into a
+    super-admin bypass. Reject bools, floats, junk, negatives and out-of-range
+    values; normalise canonical decimal strings (the HTTP layer's
+    ``SnowflakeID`` is a ``str`` subclass) to a genuine in-range ``int``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if type(value) is int:
+        actor = value
+    elif isinstance(value, str):
+        if not value or not all("0" <= ch <= "9" for ch in value):
+            raise ValueError(f"invalid {field}")
+        actor = int(value)
+    else:
+        raise ValueError(f"invalid {field}")
+    if not 1 <= actor <= 2**63 - 1:
+        raise ValueError(f"invalid {field}")
+    return actor
+
+
 def check_approval_required(
     admin_id: int, action: str, db, config: Optional[Dict[str, Any]] = None
 ) -> AdminPermission:
@@ -477,6 +513,7 @@ def check_approval_required(
         AdminPermission with approval requirements
     """
     try:
+        admin_id = _validated_approval_actor_id(admin_id, "admin_id")
         # Get admin config
         admin_config = config or {}
         approval_config = admin_config.get("approval_workflows", {})
@@ -581,6 +618,7 @@ def _create_approval_request(
 ) -> int:
     """Create an approval request for an action."""
     try:
+        requested_by = _validated_approval_actor_id(requested_by, "requested_by")
         now = int(time.time() * 1000)
         expires_hours = config.get("approval_timeout_hours", 48)
         expires_at = now + (expires_hours * 3600 * 1000)
@@ -850,6 +888,9 @@ PRIVILEGE_MUTATING_ACTIONS = frozenset(
         # ``record_system_alert`` side channel, so a disabled DB-audit
         # configuration or an alert failure could leave no queryable row and
         # stale request-scoped admin authorization snapshots were never dropped.
+        # A disabled DB-audit config or a failed system alert must not hide
+        # the row, and stale request-scoped admin authorization snapshots
+        # must be dropped after the mutation.
         "user.tier.update",
         # PlexiJoin federation admin routes persist cross-instance trust state:
         # minting a connection stores an HMAC shared signing key (a credential),

@@ -24,6 +24,22 @@ import utils.config as config
 from src.utils.security import URLValidator, bracket_ip_literal
 
 
+def _log_safe_preview_url(url: object) -> str:
+    """Return a caller-supplied preview URL safe to interpolate in a log.
+
+    ``generate_preview`` accepts an arbitrary caller-supplied URL.  The SSRF
+    gate screens only the hostname, so a URL that embeds HTTP userinfo
+    (``user:password@host``) still passes validation and was written verbatim
+    into DEBUG records on cache hits and on successful generation.  Route it
+    through the shared ``redact_url`` helper so credentials and token-bearing
+    query/fragment never reach the log sink while operators keep scheme, host
+    and path.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url if isinstance(url, str) else str(url or ""))
+
+
 # Image magic bytes for validation
 IMAGE_MAGIC_BYTES = {
     b"\xff\xd8\xff": "image/jpeg",
@@ -923,7 +939,10 @@ class LinkPreviewService:
         if not skip_cache:
             resolved = self._resolution_cache.get(key)
             if resolved is not None:
-                logger.debug(f"Resolution cache hit for URL preview: {url}")
+                logger.debug(
+                    f"Resolution cache hit for URL preview: "
+                    f"{_log_safe_preview_url(url)}"
+                )
                 # get() hands back a detached copy: a later request from a
                 # different user cannot observe mutations made to this one.
                 return resolved.metadata
@@ -932,7 +951,7 @@ class LinkPreviewService:
         if not skip_cache:
             cached = self._get_cached_preview(url)
             if cached:
-                logger.debug(f"Cache hit for URL preview: {url}")
+                logger.debug(f"Cache hit for URL preview: {_log_safe_preview_url(url)}")
                 # Warm the short-TTL tier so a burst need not hit the DB again.
                 self._resolution_cache.put(
                     key, cached.metadata, cached.proxied_image_id
@@ -1050,7 +1069,7 @@ class LinkPreviewService:
         self._cache_preview(url, metadata, proxied_image_id)
         self._resolution_cache.put(key, metadata, proxied_image_id)
 
-        logger.debug(f"Generated preview for: {url}")
+        logger.debug(f"Generated preview for: {_log_safe_preview_url(url)}")
         return metadata
 
     def resolution_inflight_stats(self) -> Dict[str, Any]:

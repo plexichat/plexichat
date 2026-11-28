@@ -8,12 +8,15 @@ from typing import Optional, Annotated
 from datetime import datetime, timezone
 import csv
 import io
+import ipaddress
 import json
+import re
 import time
 
 from pydantic import BeforeValidator
 
 from .utils import check_host_restriction, require_admin_permission
+from ._audit import log_admin_mutation
 from . import _summary_cache
 from ._summary_cache import get_or_compute
 from src.api.schemas.common import ErrorResponse, NullableSnowflakeIDParam
@@ -52,6 +55,16 @@ _MAX_AUDIT_DATE_RANGE_MS = _MAX_AUDIT_SCAN_DAYS * 24 * 60 * 60 * 1000
 # value stored in a signed 64-bit column, so reject anything outside that range.
 _MIN_AUDIT_TIMESTAMP_MS = 0
 _MAX_AUDIT_TIMESTAMP_MS = 2**63 - 1
+
+# Exporting the audit trail is itself a privileged, security-relevant read.
+# It used to complete without leaving any row in that trail: there was no
+# durable record of who exported it or why. Every export now leaves an
+# immutable admin_audit_log entry whose actor is the session-resolved admin id
+# (never a client-supplied field) and whose reason is a fixed, server-chosen
+# code. Caller-supplied reason text is never written to the permanent log.
+_AUDIT_EXPORT_ACTION = "admin.audit.export"
+_AUDIT_EXPORT_TARGET_TYPE = "audit_log_export"
+_AUDIT_EXPORT_REASON_CODE = "admin_audit_export"
 
 # The stats endpoint summarises today's admin_audit_log rows (three totals plus
 # one count per action family). Operators poll it from the dashboard every few
@@ -146,6 +159,60 @@ _CSV_EXPORT_HEADER = [
 # (a JS Number would round a 64-bit id past 2**53).
 _JSON_SNOWFLAKE_COLUMNS = ("admin_id", "target_id", "target_user_id")
 
+# Exported rows are a downloadable artifact that leaves the authenticated list
+# view and is stored/shared, so sanitisation must be stricter than on-screen
+# reads. ``redact_secrets`` catches ``key=value`` secrets but deliberately
+# leaves IP literals and URL userinfo (``https://user:pass@host``) intact, so
+# both were previously copied verbatim into the CSV/JSON export. Close those
+# two gaps at the single export boundary.
+_EXPORT_REDACTED = "[REDACTED]"
+_URL_USERINFO_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@"
+)
+_IPV4_LITERAL_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_IPV6_LITERAL_RE = re.compile(
+    r"\b(?=[0-9A-Fa-f:]{2,}\b)(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b"
+)
+
+
+def _mask_ip_literals(text: str) -> str:
+    """Replace IP literals embedded in free text with a fixed placeholder."""
+
+    def _v4(match):
+        try:
+            ipaddress.IPv4Address(match.group())
+        except ValueError:
+            return match.group()
+        return _EXPORT_REDACTED
+
+    def _v6(match):
+        try:
+            ipaddress.IPv6Address(match.group())
+        except ValueError:
+            return match.group()
+        return _EXPORT_REDACTED
+
+    return _IPV6_LITERAL_RE.sub(_v6, _IPV4_LITERAL_RE.sub(_v4, text))
+
+
+def _export_safe_value(key, value):
+    """Sanitise one audit row field before it enters a downloadable export.
+
+    The generic secret scrub runs first (tokens/passwords in ``key=value`` form
+    stay redacted), then the two classes it ignores are closed: credentials in
+    URL userinfo and IP literals. The dedicated ``ip_address`` column is masked
+    in full (IPv4 or IPv6) rather than relying on free-text matching.
+    """
+    if key == "ip_address":
+        return _EXPORT_REDACTED if value else value
+    scrubbed = redact_secrets(value)
+    if not isinstance(scrubbed, str):
+        return scrubbed
+    scrubbed = _URL_USERINFO_RE.sub(
+        lambda m: f"{m.group('scheme')}{_EXPORT_REDACTED}@", scrubbed
+    )
+    return _mask_ip_literals(scrubbed)
+
 
 def _iter_audit_export_rows(db, first_page, conditions, params, page_size, max_rows):
     """Yield audit rows in bounded, keyset-paginated pages.
@@ -202,15 +269,15 @@ def _iter_audit_csv(rows):
         )
         writer.writerow(
             [
-                _csv_cell(redact_secrets(log["id"])),
-                _csv_cell(redact_secrets(log["admin_id"])),
-                _csv_cell(redact_secrets(log["action"])),
-                _csv_cell(redact_secrets(log.get("target_type", ""))),
-                _csv_cell(redact_secrets(log.get("target_id", ""))),
-                _csv_cell(redact_secrets(log.get("details", ""))),
-                _csv_cell(redact_secrets(log.get("ip_address", ""))),
-                _csv_cell(redact_secrets(log.get("user_agent", ""))),
-                _csv_cell(redact_secrets(log["status"])),
+                _csv_cell(_export_safe_value("id", log["id"])),
+                _csv_cell(_export_safe_value("admin_id", log["admin_id"])),
+                _csv_cell(_export_safe_value("action", log["action"])),
+                _csv_cell(_export_safe_value("target_type", log.get("target_type", ""))),
+                _csv_cell(_export_safe_value("target_id", log.get("target_id", ""))),
+                _csv_cell(_export_safe_value("details", log.get("details", ""))),
+                _csv_cell(_export_safe_value("ip_address", log.get("ip_address", ""))),
+                _csv_cell(_export_safe_value("user_agent", log.get("user_agent", ""))),
+                _csv_cell(_export_safe_value("status", log["status"])),
                 _csv_cell(timestamp),
             ]
         )
@@ -228,7 +295,7 @@ def _iter_audit_json(rows):
         for key in _JSON_SNOWFLAKE_COLUMNS:
             if row.get(key) is not None:
                 row[key] = str(row[key])
-        payload = {key: redact_secrets(value) for key, value in row.items()}
+        payload = {key: _export_safe_value(key, value) for key, value in row.items()}
         if not first:
             yield ","
         yield json.dumps(payload, default=str, ensure_ascii=False)
@@ -656,7 +723,7 @@ async def export_audit_logs(
     Export audit logs as CSV or JSON.
     """
     check_host_restriction(request)
-    require_admin_permission(request, "admin.audit.read")
+    exporter_admin_id = require_admin_permission(request, "admin.audit.read")
 
     try:
         import src.api as api
@@ -706,6 +773,24 @@ async def export_audit_logs(
         query += " ORDER BY created_at DESC, id DESC"
 
         page_size = _AUDIT_EXPORT_CHUNK_SIZE
+        # Record the export before any bytes are streamed. The actor is the
+        # admin id validated by the permission gate above (never a request
+        # field), and the reason is the server's own fixed code, so a caller
+        # cannot omit attribution or inject arbitrary text into the permanent
+        # log. The shared sink writes the dual file/DB audit trail.
+        log_admin_mutation(
+            request,
+            exporter_admin_id,
+            _AUDIT_EXPORT_ACTION,
+            _AUDIT_EXPORT_TARGET_TYPE,
+            details={
+                "reason_code": _AUDIT_EXPORT_REASON_CODE,
+                "format": format,
+                "filtered": bool(conditions),
+                "max_rows": _MAX_AUDIT_EXPORT_ROWS,
+            },
+        )
+
         # Fetch the first page eagerly: small exports still issue a single data
         # query and DB errors surface before the response starts. The remaining
         # pages are pulled lazily in bounded slices while the overall number of

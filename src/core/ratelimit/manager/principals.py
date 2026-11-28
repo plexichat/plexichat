@@ -80,7 +80,10 @@ def normalise_ip_address(value: object) -> Optional[str]:
     :data:`INVALID_IP_PRINCIPAL` rather than producing a caller-chosen bucket,
     so rotating a malformed source cannot mint a fresh brute-force budget.
     Parseable addresses are canonicalized so every textual spelling of one
-    host shares a single rate-limit bucket.
+    host shares a single rate-limit bucket. Unparseable values collapse onto
+    the same shared sentinel: a raw string is NOT an authoritative IP
+    principal, and returning it verbatim would let a caller mint a fresh
+    bucket for every malformed spelling it sends.
     """
     if not isinstance(value, str):
         return None
@@ -99,6 +102,11 @@ def normalise_ip_address(value: object) -> Optional[str]:
         # through this helper, so a caller-chosen malformed string would mint
         # a fresh budget on every guess. Re-validation failed above -- fold the
         # non-IP into the single shared "invalid-ip" floor.
+        # SEC-131: an unparseable string is not an authoritative IP
+        # principal. Returning it verbatim let a caller behind a trusted
+        # proxy rotate junk XFF spellings and mint a fresh bucket per
+        # request. Fold every malformed source onto the one shared
+        # sentinel; the request stays limited at a coarser granularity.
         return INVALID_IP_PRINCIPAL
     # An IPv4 peer may surface as ::ffff:a.b.c.d from a dual-stack socket but
     # as a.b.c.d in X-Forwarded-For; fold the mapped form so both spellings

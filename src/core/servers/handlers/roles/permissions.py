@@ -6,6 +6,204 @@ from typing import Optional, List, Dict, Any
 from src.core.base import SnowflakeID
 from src.core.database import cached
 
+# --- Bounded decode of the cross-worker permission cache -------------------
+# ``perms:{user}:{server}:{channel}`` is written into the shared Valkey cache
+# by whichever worker resolved it (``cache_set`` at the end of
+# ``get_permissions``) and read back by every sibling worker.  A stale, corrupt
+# or peer-poisoned value on that shared channel therefore reaches this worker
+# WITHOUT passing through the validated cross-worker event decoder.  The old
+# reader fed the raw string straight to ``json.loads`` and installed the result
+# as an authoritative permission map in the in-memory cache.  Decode under
+# hard byte/shape bounds instead and recompute from the database on any
+# violation (fail closed).
+MAX_CACHED_PERMISSION_BYTES = 32 * 1024
+MAX_CACHED_PERMISSION_KEYS = 256
+MAX_CACHED_PERMISSION_KEY_CHARS = 128
+
+
+def decode_cached_permissions(raw: Any) -> Optional[Dict[str, bool]]:
+    """Return a bounded ``{permission: bool}`` map, or ``None`` on any violation.
+
+    Accepts raw JSON text from Valkey (the common case), bytes, or an
+    already-decoded mapping.  Never mutates ``raw``; the returned dict is a
+    fresh copy whose values are genuine booleans, so a truthy string/int can
+    never be interpreted as a grant.  Every malformed or oversized input is
+    refused so the caller recomputes from authoritative rows.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except UnicodeEncodeError:
+            return None
+        # Pre-parse byte ceiling: refuse an oversized buffer before json.loads
+        # can allocate for it; never let a peer pin unbounded parse work.
+        if len(encoded) > MAX_CACHED_PERMISSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_CACHED_PERMISSION_KEYS:
+        return None
+    result: Dict[str, bool] = {}
+    for key, allowed in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > MAX_CACHED_PERMISSION_KEY_CHARS
+            or not isinstance(allowed, bool)
+        ):
+            return None
+        result[key] = allowed
+    return result
+
+
+def _read_shared_permissions(cache_key: str) -> Optional[Dict[str, bool]]:
+    """Read the shared permission snapshot through the bounded decoder.
+
+    A raw GET applies the byte ceiling *before* any JSON parse or reflective
+    object reconstruction (``cache_get`` runs ``reconstruct_object`` over the
+    whole payload).  On a Valkey miss, fall back to the in-memory tier through
+    ``cache_get`` so a copy written by a worker whose Valkey write failed is
+    still honoured -- it is decoded under the same bounds.
+    """
+    from src.core.database import cache_get, get_valkey_client, valkey_available
+
+    if valkey_available():
+        client = get_valkey_client()
+        if client is not None and hasattr(client, "get"):
+            try:
+                raw = client.get(cache_key)
+            except Exception:
+                raw = None
+            if raw is not None:
+                return decode_cached_permissions(raw)
+    return decode_cached_permissions(cache_get(cache_key))
+
+# --- Bounded decode of the PREFIXED shared permission cache ---------------
+# ``srv_permission:perms:*`` is a second, independent peer-writable copy of the
+# SAME permission map held in the bare ``perms:*`` tier bounded above. It is
+# written by ``_cache_set`` on every worker and read back by the generic
+# ``cache_get`` (``get_json`` -> unbounded ``json.loads`` + ``reconstruct_object``).
+# ``get_permissions`` used to trust that read verbatim as an authoritative
+# permission map, so a stale or peer-poisoned value reached an authz decision
+# with no byte/shape bound. Decode this tier under hard byte/depth/node/key/
+# string/sequence ceilings and fail closed (``None`` -> recompute from rows).
+MAX_PREFIXED_PERMISSION_BYTES = 32 * 1024
+MAX_PREFIXED_PERMISSION_DEPTH = 8
+MAX_PREFIXED_PERMISSION_NODES = 1024
+MAX_PREFIXED_PERMISSION_KEYS = 256
+MAX_PREFIXED_PERMISSION_KEY_CHARS = 128
+MAX_PREFIXED_PERMISSION_STRING_CHARS = 4096
+MAX_PREFIXED_PERMISSION_ITEMS = 256
+
+
+def decode_prefixed_permissions(raw: Any) -> Optional[Dict[str, bool]]:
+    """Return a bounded prefixed-cache permission map, or ``None`` on violation.
+
+    The raw byte ceiling is applied BEFORE ``json.loads`` can allocate for the
+    text; the decoded tree is walked with bounded depth/nodes/key and string
+    widths so a small but hostile shape cannot pin hydration either. Only a
+    flat mapping of short string keys to genuine booleans is accepted -- a
+    truthy string/int can never be laundered into a grant. Never returns the
+    caller's object: the top-level mapping is a fresh copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if len(encoded) > MAX_PREFIXED_PERMISSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_PREFIXED_PERMISSION_KEYS:
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if (
+            nodes > MAX_PREFIXED_PERMISSION_NODES
+            or depth > MAX_PREFIXED_PERMISSION_DEPTH
+        ):
+            return None
+        if isinstance(item, dict):
+            if len(item) > MAX_PREFIXED_PERMISSION_KEYS:
+                return None
+            for key, child in item.items():
+                if (
+                    not isinstance(key, str)
+                    or len(key) > MAX_PREFIXED_PERMISSION_KEY_CHARS
+                ):
+                    return None
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_PREFIXED_PERMISSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_PREFIXED_PERMISSION_ITEMS:
+                return None
+            for child in item:
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_PREFIXED_PERMISSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (str, bytes, bytearray)):
+            if len(item) > MAX_PREFIXED_PERMISSION_STRING_CHARS:
+                return None
+    result: Dict[str, bool] = {}
+    for key, allowed in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > MAX_PREFIXED_PERMISSION_KEY_CHARS
+            or not isinstance(allowed, bool)
+        ):
+            return None
+        result[key] = allowed
+    return result
+
+
+def _read_prefixed_shared_permissions(
+    shared_key: str,
+) -> Optional[Dict[str, bool]]:
+    """Read one prefixed permission snapshot through the bounded decoder.
+
+    Prefer the raw GET so the byte ceiling is enforced before any JSON parse;
+    fall back to ``cache_get`` for minimal clients and for the process-local
+    memory tier, decoding the returned value under the same shape bounds. Any
+    error or violation is a miss and makes the caller recompute from rows.
+    """
+    from src.core.database import cache_get, get_valkey_client, valkey_available
+
+    if valkey_available():
+        client = get_valkey_client()
+        if client is not None and hasattr(client, "get"):
+            try:
+                raw = client.get(shared_key)
+            except Exception:
+                raw = None
+            if raw is not None:
+                return decode_prefixed_permissions(raw)
+    return decode_prefixed_permissions(cache_get(shared_key))
+
+
 from ...channel_access_cache import get_channel_access_cache
 from ...permission_utils import (
     calculate_base_permissions,
@@ -140,23 +338,25 @@ class RolePermissionMixin(RoleHandlerProtocol):
         """Get all permissions for a user in a server/channel (cached in Valkey)."""
         cache_key = f"perms:{user_id}:{server_id}:{channel_id or 0}"
 
-        # 1. Try internal memory first
-        mem_cached = self.manager._cache_get(
-            self.manager._permission_cache_prefix, cache_key
-        )
+        # 1. Read the PREFIXED shared tier through a bounded decoder.
+        # ``srv_permission:perms:{user}:{server}:{channel}`` is a second,
+        # peer-writable copy of this authoritative permission map, written by
+        # ``_cache_set`` on every worker and read back by siblings through the
+        # generic ``cache_get`` -> ``get_json`` -> unbounded ``json.loads``
+        # path. That path used to be returned verbatim as an authz decision
+        # with no byte/shape bound at all. Decode under hard ceilings instead.
+        prefix = self.manager._permission_cache_prefix
+        shared_key = f"{prefix}{self.manager._permission_cache_key(prefix, cache_key)}"
+        mem_cached = _read_prefixed_shared_permissions(shared_key)
         if mem_cached is not None:
             return mem_cached
 
         # 2. Try Valkey
-        from src.core.database import cache_get, cache_set, valkey_available
+        from src.core.database import cache_set, valkey_available
 
         if valkey_available():
-            valkey_cached = cache_get(cache_key)
-            if valkey_cached is not None:
-                if isinstance(valkey_cached, str):
-                    perms = json.loads(valkey_cached)
-                else:
-                    perms = valkey_cached
+            perms = _read_shared_permissions(cache_key)
+            if perms is not None:
                 self.manager._cache_set(
                     self.manager._permission_cache_prefix, cache_key, perms
                 )
@@ -173,12 +373,14 @@ class RolePermissionMixin(RoleHandlerProtocol):
             )
             if not server_row:
                 return {}
-            # SECURITY: only a genuine integer id from the authoritative
-            # srv_servers.owner_id row may attest to ownership. Coercing a
-            # malformed-but-coercible value with int() ("05"->5, 5.9->5,
-            # True->1) would launder it into a genuine cached int and grant
-            # owner permissions here AND on every later cache hit. Prime only
-            # genuine ints; type() also rejects bool.
+            # SECURITY: only an authoritative integer owner id may attest to
+            # ownership. Coercing a text/float-coded column value with int()
+            # ("5", 5.9, True) laundered a non-owner member whose id matched
+            # into the server owner, handing them the FULL permission set --
+            # and with it the ability to grant scopes they do not hold through
+            # role creation/update. Prime the cache only with a genuine int,
+            # mirroring the member-presence and bulk-permission paths, and fail
+            # closed on a malformed row.
             authoritative_owner_id = server_row["owner_id"]
             if type(authoritative_owner_id) is int:
                 owner_id = authoritative_owner_id
@@ -186,10 +388,29 @@ class RolePermissionMixin(RoleHandlerProtocol):
                     self.manager._server_owner_cache_prefix, server_id, owner_id
                 )
 
-        # SECURITY: a cached non-int must never be coerced into an owner match;
-        # type() also rejects bool, which int() would turn into user id 1.
-        is_owner = type(owner_id) is int and owner_id == int(user_id)
-        role_rows = self.manager._get_member_role_rows(server_id, user_id)
+        # SECURITY: a cached non-int must never be coerced into an owner
+        # match; type() also rejects bool, which int() would turn into
+        # user id 1. The explicit None check keeps fail-closed semantics
+        # for a missing/unusable cached owner id.
+        is_owner = (
+            owner_id is not None
+            and type(owner_id) is int
+            and owner_id == int(user_id)
+        )
+
+        # ONE authoritative member read for the whole resolution. It feeds the
+        # role-row prefetch, the channel-override branch and the timeout gate.
+        # All three are request-invariant (no membership write between them),
+        # so each used to issue its own ``get_member`` -- two extra srv_members
+        # + srv_member_roles reads per channel-scoped permission check. Pass it
+        # to ``_get_member_role_rows`` so even an L0 role-row miss reuses the
+        # row instead of re-fetching it. A supplied None is authoritative ("no
+        # membership row"), never a reason to read again; the fail-closed
+        # owner/override/timeout decisions below consume this same snapshot.
+        member = self.manager.get_member(server_id, user_id)
+        role_rows = self.manager._get_member_role_rows(
+            server_id, user_id, member=member
+        )
         base_perms = calculate_base_permissions(role_rows, is_owner)
 
         # The server owner is an administrator even if a legacy or partially
@@ -198,7 +419,6 @@ class RolePermissionMixin(RoleHandlerProtocol):
         # restrictions below must still be evaluated.
         result = base_perms
         if channel_id:
-            member = self.manager.get_member(server_id, user_id)
             if not member:
                 if not is_owner:
                     return {}
@@ -262,10 +482,9 @@ class RolePermissionMixin(RoleHandlerProtocol):
 
         # 4. Check for timeout. Channel overrides (if any) were already applied
         #    above; here we only revoke the interaction permissions of a timed-out
-        #    member on top of the resolved permission set.
-        # get_member() is @cached and may hand back a plain dict on cache hits,
-        # so normalize before touching attributes.
-        member = self.manager.get_member(server_id, user_id)
+        #    member on top of the resolved permission set. Reuse the single row
+        #    loaded above (it may be a cached plain dict, so normalize before
+        #    touching attributes) instead of fetching the same member again.
         if isinstance(member, dict):
             timeout_until = member.get("timeout_until")
         else:
@@ -345,6 +564,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
             return self._compute_has_permission(user_id, server_id, permission, None)
 
         cache = get_channel_access_cache()
+        # Capture the decision identity BEFORE the (slow, DB-backed) resolver
+        # runs. ``put`` files the result under this exact version: when a
+        # channel override is rewritten, a role changes or a member is kicked
+        # while the resolution is in flight, the mutation's epoch bump retires
+        # the captured key, so a pre-revocation ALLOW cannot be replayed under
+        # the new epoch for the rest of the decision TTL.
+        try:
+            version = cache.version(int(server_id), int(user_id))
+        except Exception:
+            version = None  # cache unusable: skip filing, never guess a version
         try:
             cached = cache.get(
                 int(server_id), int(user_id), int(channel_id), permission
@@ -358,10 +587,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
         decision = bool(
             self._compute_has_permission(user_id, server_id, permission, channel_id)
         )
-        try:
-            cache.put(
-                int(server_id), int(user_id), int(channel_id), permission, decision
-            )
-        except Exception:
-            pass
+        if version is not None:
+            try:
+                cache.put(
+                    int(server_id),
+                    int(user_id),
+                    int(channel_id),
+                    permission,
+                    decision,
+                    version=version,
+                )
+            except Exception:
+                pass
         return decision

@@ -51,8 +51,11 @@ def _cookie_csrf_allowed(request: Request) -> bool:
     sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
     if sec_fetch_site == "cross-site":
         return False
-    if sec_fetch_site == "same-origin":
-        return True
+    # A claimed ``same-origin`` hint is not proof of origin: it is absent for
+    # non-browser clients and can be supplied by a header-rewriting proxy.
+    # Any presented Origin/Referer must still match the exact CORS allowlist,
+    # so a forged header cannot waive the gate. With neither header present
+    # the helper returns True, preserving genuine same-origin callers.
     return AuthenticationMiddleware._origin_allowed(request)
 
 

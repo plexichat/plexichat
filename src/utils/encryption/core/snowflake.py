@@ -28,6 +28,14 @@ from typing import Dict, Optional
 import utils.logger as logger
 
 
+# Last sequence run handed out per 10-bit node id. A generator recreated for
+# the same node id (a worker restart / re-init in one process) resumes after
+# this run instead of reissuing sequence 0 inside a millisecond the previous
+# generator instance already served. Keyed by the 10-bit node id and bounded
+# to 1024 entries, so it cannot grow without limit.
+_last_reserved: Dict[int, tuple[int, int]] = {}
+
+
 @functools.lru_cache(maxsize=256)
 def _node_id_from_host(hostname: str, pid: int) -> int:
     """Derive the stable 10-bit node identity for a (hostname, pid) pair.
@@ -96,6 +104,11 @@ class SnowflakeGenerator:
         # Per-thread batch: ``ts``, ``next_seq`` and ``end_seq`` describe the
         # disjoint run of sequence values this thread may serve lock-free.
         self._local = threading.local()
+
+        self._node_key = (self.datacenter_id << 5) | self.worker_id
+        # Resolved on first use against the clock at that moment; applying
+        # it at construction could trip the rollback guard before any ID.
+        self._resume_from = _last_reserved.get(self._node_key)
 
         logger.debug(
             f"SnowflakeGenerator initialized: worker={self.worker_id}, datacenter={self.datacenter_id}"
@@ -173,6 +186,9 @@ class SnowflakeGenerator:
         with self._lock:
             self.worker_id = worker_id & 0x1F
             self.datacenter_id = datacenter_id & 0x1F
+            self._node_key = (self.datacenter_id << 5) | self.worker_id
+            if self.last_timestamp == -1:
+                self._resume_from = _last_reserved.get(self._node_key)
 
     def _get_timestamp(self) -> int:
         return int(time.time() * 1000)
@@ -220,6 +236,15 @@ class SnowflakeGenerator:
             # Re-read under the lock: the fast-path clock read can be stale by
             # the time we acquire it. A genuine backwards step still raises.
             now = self._get_timestamp()
+            resume = self._resume_from
+            if resume is not None and self.last_timestamp == -1:
+                self._resume_from = None
+                if resume[0] <= now:
+                    # Continue the previous incarnation's run instead of
+                    # starting again at sequence 0 in the same millisecond.
+                    self.last_timestamp = resume[0]
+                    self.sequence = resume[1]
+                    self._reserve_cursor = resume[1]
             if now < self.last_timestamp:
                 raise RuntimeError("Clock moved backwards")
 
@@ -241,6 +266,7 @@ class SnowflakeGenerator:
 
             end = min(sequence + self._BATCH_SIZE, 0x1000)
             self._reserve_cursor = end - 1
+            _last_reserved[self._node_key] = (now, end - 1)
             self.last_timestamp = now
 
             tl.ts = now

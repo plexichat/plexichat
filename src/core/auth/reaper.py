@@ -1,3 +1,5 @@
+import os
+import re
 import time
 import threading
 
@@ -7,6 +9,37 @@ from src.core.database import invalidate_pattern
 
 from .deletion_log import DeletionLog
 from .gateway_revocation import close_user_gateway_connections
+
+
+# Export object names use ``dsar_<request_id>.<ext>``. ``dsar_requests`` is a
+# table shared with other workers, so ``storage_path`` is untrusted: the
+# scrub's legacy local fallback deletes an absolute path verbatim. Without an
+# id-binding check a row for one account could turn that account's erasure
+# into the deletion of a *different* subject's export file. The DSAR expiry
+# sweep (``DSARHarvester._expired_export_path_is_safe``) applies the same rule.
+_DSAR_EXPORT_NAME = re.compile(r"dsar_(\d+)\.(?:json|zip)\Z")
+
+
+def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
+    """False when the object name names a request other than this row's own.
+
+    Legacy paths that do not use the ``dsar_<id>.<ext>`` scheme are left to
+    the caller's existing handling; only the id-bearing form is bound.
+    """
+    path = request.get("storage_path") if isinstance(request, dict) else None
+    if not path:
+        return True
+    match = _DSAR_EXPORT_NAME.fullmatch(os.path.basename(str(path)))
+    if match is None:
+        return True
+    from src.core.dsar.security import InvalidExportInput, validate_export_id
+
+    try:
+        embedded = int(match.group(1))
+        own = validate_export_id(request.get("id"))
+    except (InvalidExportInput, ValueError, TypeError):
+        return False
+    return embedded == own
 
 
 class AccountReaper:
@@ -254,8 +287,52 @@ class AccountReaper:
 
         logger.info(f"Reaper: Beginning harvest for {len(purge_list)} accounts")
 
-        for user in purge_list:
-            self.purge_user(user["id"], user["username"])
+        # The admin_audit_log schema is fixed for the whole batch: resolving
+        # target_user_id support once here avoids a real table+column lookup
+        # (column_exists issues SQL) for every account. A failed probe leaves
+        # the value as None so each purge still performs its own guarded
+        # probe and reports its own failure, exactly as before the hoist.
+        try:
+            audit_has_target_col = self._db.column_exists(
+                "admin_audit_log", "target_user_id"
+            )
+        except Exception as exc:
+            logger.debug(
+                "Reaper: admin_audit_log schema probe failed (%s); "
+                "falling back to per-account probe",
+                exc,
+            )
+            audit_has_target_col = None
+
+        self._batch_audit_has_target_col = audit_has_target_col
+        try:
+            for user in purge_list:
+                # Per-account error isolation: a single account whose erasure
+                # raises must not abort the whole harvest cycle, or every other
+                # scheduled deletion behind it is starved (a denial of service
+                # on GDPR erasure). Record the failure as a tamper-evident audit
+                # event naming the account with a fixed reason, then continue.
+                uid = user["id"]
+                try:
+                    self.purge_user(uid, user["username"])
+                except Exception as exc:
+                    self._log.log_event(
+                        uid,
+                        "PURGE_FAILED",
+                        f"user:{uid}",
+                        {"reason": "harvest_purge_exception"},
+                    )
+                    logger.error(
+                        "Reaper: Purge failed for user %s (%s) during harvest; "
+                        "continuing batch: %s",
+                        uid,
+                        user["username"],
+                        exc,
+                    )
+                    continue
+        finally:
+            # Direct purge callers must resolve this probe themselves.
+            self._batch_audit_has_target_col = None
 
     def _cleanup_ws_tickets(self):
         """Purge expired single-use gateway tickets.
@@ -560,6 +637,19 @@ class AccountReaper:
                 path = request.get("storage_path")
                 if not path:
                     continue
+                # A erasure must not become a cross-subject delete: a
+                # tampered row for this user whose object name carries a
+                # different request id would otherwise scrub that other
+                # subject's export. Report it as unswept for an operator.
+                if not _dsar_export_path_is_bound_to_request(request):
+                    logger.warning(
+                        "Reaper: DSAR export path for request %s names a "
+                        "different request; refusing to scrub another "
+                        "subject's data",
+                        request.get("id"),
+                    )
+                    unswept.append(path)
+                    continue
                 try:
                     if not manager._scrub_export_files(request):
                         unswept.append(path)
@@ -597,6 +687,10 @@ class AccountReaper:
     def purge_user(self, user_id: int, username: str):
         """
         Performs a full idempotent erasure of a user account.
+
+        ``harvest`` binds the batch-invariant schema probe on the instance
+        for the duration of the batch; direct callers see no binding and
+        still probe per call, preserving their behaviour and signature.
         """
         logger.info(f"Reaper: Purging user {user_id} ({username})")
 
@@ -755,7 +849,16 @@ class AccountReaper:
                 "DELETE FROM message_reports WHERE reporter_id = ? OR reported_user_id = ?",
                 (user_id, user_id),
             )
-            if self._db.column_exists("admin_audit_log", "target_user_id"):
+            audit_has_target_col = getattr(
+                self, "_batch_audit_has_target_col", None
+            )
+            if audit_has_target_col is None:
+                # Direct caller outside a harvest batch: preserve the
+                # legacy per-account probe inside the purge try/except.
+                audit_has_target_col = self._db.column_exists(
+                    "admin_audit_log", "target_user_id"
+                )
+            if audit_has_target_col:
                 self._db.execute(
                     "DELETE FROM admin_audit_log WHERE admin_id = ? OR target_user_id = ?",
                     (user_id, user_id),

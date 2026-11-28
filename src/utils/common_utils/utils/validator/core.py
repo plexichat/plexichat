@@ -3,6 +3,14 @@ import html
 from typing import List, Optional, Pattern
 from dataclasses import dataclass
 
+# The default blocklist contains patterns with multiple greedy/lazy ``.*``
+# quantifiers (e.g. ``\bSELECT\s+.*\s+FROM\b`` and
+# ``<script.*?>.*?</script.*?>``).  On unbounded input those patterns backtrack
+# quadratically: a single validate() call on attacker-controlled text can
+# consume unbounded CPU.  Fail closed on oversized input before any regex runs
+# so the work per call is bounded, while ordinary payloads are unaffected.
+MAX_VALIDATION_LENGTH = 10_000
+
 
 @dataclass
 class ValidationResult:
@@ -102,6 +110,18 @@ class Validator:
         """
         if not text:
             return ValidationResult(True, text)
+
+        # Bound the input before the blocklist loop.  Without this, long
+        # adversarial strings are amplified by regex backtracking into CPU
+        # exhaustion (measured ~4x time per 2x input length on the default
+        # pattern set).  Rejection is fail-closed: no sanitized value is
+        # returned for input we did not fully inspect.
+        if len(text) > MAX_VALIDATION_LENGTH:
+            return ValidationResult(
+                False,
+                None,
+                f"Input exceeds maximum length of {MAX_VALIDATION_LENGTH}",
+            )
 
         # 1. Blocklist Pattern Matching
         saw_escaped_pattern = False

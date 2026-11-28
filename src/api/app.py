@@ -240,6 +240,31 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
 
         warmup_task = start_warmup(app)
 
+        # Defer the legacy automod-rules backfill off the startup path shared
+        # by ``start`` and ``pre-flight``. It scans every server row, so it is
+        # started only by the serving lifespan, after the port is bound. The
+        # helper is gated on ``automod.enabled`` and never raises into boot.
+        import asyncio as _backfill_asyncio
+
+        from src.api import get_database as _get_database
+        from src.server.initializer import backfill_automod_default_rules
+
+        async def _deferred_automod_backfill() -> None:
+            try:
+                await _backfill_asyncio.sleep(0)
+                db = _get_database()
+                if db is None:
+                    return
+                await _backfill_asyncio.get_running_loop().run_in_executor(
+                    None, backfill_automod_default_rules, db
+                )
+            except Exception as e:
+                logger.debug(f"Deferred automod rules backfill skipped: {e}")
+
+        automod_backfill_task = _backfill_asyncio.create_task(
+            _deferred_automod_backfill()
+        )
+
         # Register route templates so client-supplied telemetry endpoints are
         # allowlisted against real API routes (cardinality protection).
         # ``route.path`` carries the router mount prefix (e.g. /api/v1) while
@@ -296,6 +321,10 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             yield
         finally:
             await stop_warmup(warmup_task)
+            try:
+                await automod_backfill_task
+            except Exception as e:
+                logger.debug(f"Automod rules backfill stop error: {e}")
             await stop_poll_expiry_sweep(poll_expiry_task)
             await stop_media_maintenance_sweep(media_maintenance_task)
             await stop_telemetry_retention_sweep(telemetry_retention_task)

@@ -58,11 +58,30 @@ class SendMixin(BaseService, MessageServiceProtocol):
                 "Not a participant in this conversation"
             )
 
-        # Both DM gates read the same conversation row and participant-id list.
-        # Share a short-lived per-send dict so those DB reads are paid once.
+        # Both send-time DM gates below need the same conversation row and the
+        # same set of other participants. Resolve them once per message (this
+        # hot path also feeds the DM-spam check) rather than re-reading the
+        # same rows in each gate; both gates keep their own scoping and their
+        # fail-closed decisions. The short-lived ``dm_ctx`` dict is shared by
+        # both gates so any lookup that still happens inside a gate is cached
+        # across them as well.
         dm_ctx: Dict[str, Any] = {}
-        self._enforce_dm_block_rules(conversation_id, user_id, dm_ctx)
-        self._enforce_dm_recipient_privacy(conversation_id, user_id, dm_ctx)
+        conv_row = self._conversation_repo.get_by_id(conversation_id)
+        other_ids = self._dm_send_other_ids(conversation_id, user_id, conv_row)
+        self._enforce_dm_block_rules(
+            conversation_id,
+            user_id,
+            dm_ctx=dm_ctx,
+            conv_row=conv_row,
+            other_ids=other_ids,
+        )
+        self._enforce_dm_recipient_privacy(
+            conversation_id,
+            user_id,
+            dm_ctx=dm_ctx,
+            conv_row=conv_row,
+            other_ids=other_ids,
+        )
 
         user_settings = self._user_settings_svc.get_message_settings(user_id)
         max_length = user_settings.max_message_length or self._get_config(
@@ -447,11 +466,57 @@ class SendMixin(BaseService, MessageServiceProtocol):
             dm_ctx[key] = loader()
         return dm_ctx[key]
 
+    def _dm_send_other_ids(
+        self, conversation_id: SnowflakeID, user_id: SnowflakeID, conv_row: Any
+    ) -> Optional[List[SnowflakeID]]:
+        """Other participants of a DM-shaped conversation, resolved once.
+
+        Both fail-closed send gates need this same set: the block-state gate
+        and the recipient relationship (``allow_dms_from``) gate. ``None``
+        means the conversation is not one the gates act on (a deleted row or
+        a server-channel GROUP row), so no participant lookup is paid. A
+        failed lookup denies the send: neither gate may be reopened with a
+        stale or empty participant set.
+        """
+        if not conv_row or conv_row.get("deleted"):
+            return None
+        conv_type = conv_row.get("conversation_type")
+        if isinstance(conv_type, str):
+            conv_type = conv_type.lower()
+        else:
+            conv_type = getattr(conv_type, "value", conv_type)
+
+        if conv_type == ConversationType.DM.value:
+            pass
+        elif conv_type == ConversationType.GROUP.value:
+            metadata = self._conversation_repo._json_loads(conv_row.get("metadata"))
+            if isinstance(metadata, dict) and metadata.get("server_id"):
+                return None
+        else:
+            return None
+
+        try:
+            return [
+                pid
+                for pid in self._participant_svc.get_participant_ids(conversation_id)
+                if int(pid) != int(user_id)
+            ]
+        except Exception as e:
+            logger.warning(
+                f"DM participant lookup failed for conversation "
+                f"{conversation_id} (failing closed): {e}"
+            )
+            raise ConversationAccessDeniedError(
+                "Cannot send messages in this conversation"
+            ) from e
+
     def _enforce_dm_recipient_privacy(
         self,
         conversation_id: SnowflakeID,
         user_id: SnowflakeID,
         dm_ctx=None,
+        conv_row: Any = None,
+        other_ids: Optional[List[SnowflakeID]] = None,
     ) -> None:
         """Re-check every DM recipient's ``allow_dms_from`` setting at send time.
 
@@ -474,7 +539,9 @@ class SendMixin(BaseService, MessageServiceProtocol):
         """
         conv_row = self._dm_lookup(
             "dm_conv_row",
-            lambda: self._conversation_repo.get_by_id(conversation_id),
+            lambda: conv_row
+            if conv_row is not None
+            else self._conversation_repo.get_by_id(conversation_id),
             dm_ctx,
         )
         if not conv_row or conv_row.get("deleted"):
@@ -488,24 +555,28 @@ class SendMixin(BaseService, MessageServiceProtocol):
         if conv_type != ConversationType.DM.value:
             return
 
-        try:
-            recipient_ids = [
-                pid
-                for pid in self._dm_lookup(
-                    "dm_participant_ids",
-                    lambda: self._participant_svc.get_participant_ids(conversation_id),
-                    dm_ctx,
+        if other_ids is None:
+            try:
+                other_ids = [
+                    pid
+                    for pid in self._dm_lookup(
+                        "dm_participant_ids",
+                        lambda: self._participant_svc.get_participant_ids(
+                            conversation_id
+                        ),
+                        dm_ctx,
+                    )
+                    if int(pid) != int(user_id)
+                ]
+            except Exception as e:
+                logger.warning(
+                    f"DM recipient resolution failed for conversation "
+                    f"{conversation_id} (failing closed): {e}"
                 )
-                if int(pid) != int(user_id)
-            ]
-        except Exception as e:
-            logger.warning(
-                f"DM recipient resolution failed for conversation "
-                f"{conversation_id} (failing closed): {e}"
-            )
-            raise ConversationAccessDeniedError(
-                "Cannot send messages in this conversation"
-            ) from e
+                raise ConversationAccessDeniedError(
+                    "Cannot send messages in this conversation"
+                ) from e
+        recipient_ids = other_ids
 
         relationships = _get_relationships_module()
         for recipient_id in recipient_ids:
@@ -552,6 +623,8 @@ class SendMixin(BaseService, MessageServiceProtocol):
         conversation_id: SnowflakeID,
         user_id: SnowflakeID,
         dm_ctx=None,
+        conv_row: Any = None,
+        other_ids: Optional[List[SnowflakeID]] = None,
     ) -> None:
         """Reject sends into a DM/group DM whose participants block each other.
 
@@ -570,7 +643,9 @@ class SendMixin(BaseService, MessageServiceProtocol):
         """
         conv_row = self._dm_lookup(
             "dm_conv_row",
-            lambda: self._conversation_repo.get_by_id(conversation_id),
+            lambda: conv_row
+            if conv_row is not None
+            else self._conversation_repo.get_by_id(conversation_id),
             dm_ctx,
         )
         if not conv_row or conv_row.get("deleted"):
@@ -598,15 +673,16 @@ class SendMixin(BaseService, MessageServiceProtocol):
 
         relationships = _get_relationships_module()
 
-        other_ids = [
-            pid
-            for pid in self._dm_lookup(
-                "dm_participant_ids",
-                lambda: self._participant_svc.get_participant_ids(conversation_id),
-                dm_ctx,
-            )
-            if pid != user_id
-        ]
+        if other_ids is None:
+            other_ids = [
+                pid
+                for pid in self._dm_lookup(
+                    "dm_participant_ids",
+                    lambda: self._participant_svc.get_participant_ids(conversation_id),
+                    dm_ctx,
+                )
+                if int(pid) != int(user_id)
+            ]
 
         if relationships is not None:
             # One cached two-way block set per sender replaces an authoritative

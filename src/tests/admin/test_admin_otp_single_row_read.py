@@ -96,4 +96,12 @@ def test_reused_code_still_fails_closed(mixin, method):
 
     assert result.success is False
     assert "already used" in (result.error or "")
-    assert not mixin._db.executed, "reuse guard must reject before claiming"
+    # The reuse guard must still refuse to claim the code, but an authenticated
+    # replay now also kills the admin session family minted by the first
+    # redemption (no derived session survives the leaked code).
+    assert not any("otp_last_used_code" in sql for sql in mixin._db.executed), (
+        "reuse guard must reject before claiming"
+    )
+    assert any(
+        "DELETE FROM admin_sessions" in sql for sql in mixin._db.executed
+    ), "authenticated replay must revoke the derived admin session family"

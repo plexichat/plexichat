@@ -62,6 +62,45 @@ MAX_BOT_REQUEST_OFFSET = 1_000_000
 MAX_AUTHORIZED_APP_PAGE = 200
 MAX_AUTHORIZED_APP_OFFSET = 1_000_000
 
+# SEC-210: write-time re-assertion of the bot-review authority predicate.
+# ``review_bot_request`` samples two things from one read snapshot: ownership
+# (the reviewer is not the requester) and the reviewer's server-scoped
+# ``server.manage`` grant. The state-changing UPDATE is a separate,
+# autocommitted statement. Without the predicate below, a reviewer demoted or
+# a request reassigned to the reviewer in the gate->write window keeps
+# approving (and auto-installing) the bot on a stale grant. The predicate
+# recomputes ownership from the row being written and the role grant from the
+# authoritative server/member/role tables *as the write executes*. Fixed SQL
+# text; every external value is a bound parameter.
+_BOT_REVIEW_AUTHORITY_GUARD_SQL = (
+    # Ownership half, recomputed from the target row.
+    "requester_id != ? "
+    "AND server_id = ? "
+    "AND status = 'pending' "
+    # Role-derived scope half: server owner, or a non-deleted role currently
+    # assigned to a member of this server carrying server.manage (the
+    # server.* / administrator / * grants included by has_permission()).
+    "AND ("
+    "EXISTS (SELECT 1 FROM srv_servers brv_s "
+    "WHERE brv_s.id = app_bot_requests.server_id AND brv_s.deleted = 0 "
+    "AND brv_s.owner_id = ?) "
+    "OR EXISTS (SELECT 1 FROM srv_members brv_m "
+    "JOIN srv_member_roles brv_mr ON brv_mr.member_id = brv_m.id "
+    "JOIN srv_roles brv_r ON brv_r.id = brv_mr.role_id "
+    "WHERE brv_m.server_id = app_bot_requests.server_id "
+    "AND brv_m.user_id = ? "
+    "AND brv_r.server_id = app_bot_requests.server_id "
+    "AND brv_r.deleted = 0 "
+    "AND (brv_r.permissions LIKE '%\"server.manage\":true%' "
+    "OR brv_r.permissions LIKE '%\"server.manage\": true%' "
+    "OR brv_r.permissions LIKE '%\"server.*\":true%' "
+    "OR brv_r.permissions LIKE '%\"server.*\": true%' "
+    "OR brv_r.permissions LIKE '%\"administrator\":true%' "
+    "OR brv_r.permissions LIKE '%\"administrator\": true%' "
+    "OR brv_r.permissions LIKE '%\"*\":true%' "
+    "OR brv_r.permissions LIKE '%\"*\": true%')))"
+)
+
 
 def _escape_like(text: str) -> str:
     """Escape LIKE metacharacters so a directory filter matches literally.
@@ -449,13 +488,39 @@ class BotManagementMixin(ApplicationManagerProtocol):
         # the transition on the live status and requiring an affirmative
         # rowcount makes exactly one review win; the loser raises here and never
         # reaches approve_bot.
+        #
+        # SEC-210: the gate above is a read snapshot; the authoritative
+        # write re-asserts the whole predicate (ownership from the row, the
+        # server.manage grant from the authoritative tables, and status).
+        # A lost race matches zero rows and denies before any side effect:
+        # no auto-approval, no install and no cache invalidation.
         cursor = self._db.execute(
-            """UPDATE app_bot_requests SET status = ?, reviewed_by = ?, review_reason = ?,
-               updated_at = ? WHERE id = ? AND status = 'pending'""",
-            (status, reviewer_id, review_reason, now, request_id),
+            "UPDATE app_bot_requests SET status = ?, reviewed_by = ?, "
+            "review_reason = ?, updated_at = ? "
+            f"WHERE id = ? AND {_BOT_REVIEW_AUTHORITY_GUARD_SQL}",
+            (
+                status,
+                reviewer_id,
+                review_reason,
+                now,
+                request_id,
+                reviewer_id,
+                server_id,
+                reviewer_id,
+                reviewer_id,
+            ),
         )
-        if getattr(cursor, "rowcount", 0) != 1:
-            raise BotRequestError("Request already reviewed", request_id)
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount <= 0
+        ):
+            raise PermissionDeniedError(
+                "Request already reviewed, or bot request ownership or "
+                "server.manage grant changed concurrently; refusing to review",
+                "bots.review",
+            )
 
         if approve:
             try:

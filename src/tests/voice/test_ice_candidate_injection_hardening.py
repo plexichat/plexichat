@@ -18,7 +18,7 @@ from src.core.voice.signaling.ice import (
 )
 from src.core.voice.signaling.exceptions import ICECandidateError
 
-BASE = "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host"
+BASE = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host"
 
 
 class TestCandidateControlCharInjection:
@@ -62,7 +62,7 @@ class TestCandidateControlCharInjection:
     def test_valid_candidate_still_accepted(self):
         parsed = ICECandidateParser().parse(BASE)
         assert parsed["type"] == "host"
-        assert parsed["address"] == "192.168.1.100"
+        assert parsed["address"] == "8.8.8.8"
         assert validate_ice_candidate(BASE) is True
 
 
@@ -73,7 +73,7 @@ class TestCandidateSizeBounds:
         huge = (
             "candidate:"
             + "A" * (MAX_ICE_CANDIDATE_LENGTH + 1)
-            + " 1 udp 2130706431 192.168.1.100 54321 typ host"
+            + " 1 udp 2130706431 8.8.8.8 54321 typ host"
         )
         with pytest.raises(ICECandidateError):
             ICECandidateParser().parse(huge)
@@ -87,7 +87,7 @@ class TestCandidateSizeBounds:
         manager = ICECandidateManager()
         for i in range(MAX_CANDIDATES_PER_SESSION):
             candidate = (
-                f"candidate:1 1 udp 2130706431 192.168.1.100 {1024 + i} typ host"
+                f"candidate:1 1 udp 2130706431 8.8.8.8 {1024 + i} typ host"
             )
             manager.add_candidate("session", candidate)
 

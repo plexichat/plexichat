@@ -112,7 +112,9 @@ def get_user_info_from_request(request: Request) -> Dict[str, Any]:
 
     # Secure bypass check — requires non-empty bypass_secret. The secret is
     # static config; take it from the version-keyed snapshot instead of
-    # re-reading (and re-parsing) it on every request.
+    # re-reading (and re-parsing) it on every request. The snapshot serves it
+    # once per config version; reload/test paths call clear_static_policy_cache()
+    # to re-read.
     bypass_secret = get_rate_limit_bypass_secret()
     if bypass_secret:
         bypass_header = request.headers.get("X-RateLimit-Bypass")

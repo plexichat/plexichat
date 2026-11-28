@@ -1,52 +1,33 @@
 # Bot development
 
-Build automated accounts that interact with Plexichat through the REST API and the WebSocket gateway.
+Bots are automated accounts that use the same REST API and WebSocket gateway as human users. This guide describes what the server actually implements, with source references so you can verify each claim against the code.
 
-## Overview
+## Before you start
 
-A bot is an automated user account that can:
+- The gateway is a WebSocket endpoint at `/gateway` (`src/api/websocket/gateway.py`, `gateway_endpoint`). In development use `ws://localhost:8000/gateway`; in production use `wss://<your-host>/gateway`. The path is `/gateway`, **not** `/ws`.
+- REST paths in this guide are relative to the API prefix, which defaults to `/api/v1` (`src/config_defaults.py`, `api.api_prefix`). So `POST /applications` means `POST /api/v1/applications`.
+- Errors use the standard envelope (`src/api/schemas/common.py`, `ErrorResponse`): `{"error":{"code":400,"message":"..."}}`. The `code` mirrors the HTTP status.
+- Snowflake IDs are serialized as decimal strings in JSON. Treat them as opaque strings; a JSON number loses precision past `2**53`.
 
-- Send and receive messages.
-- Manage servers and channels.
-- Handle interactions and commands.
-- Automate moderation tasks.
-- Integrate with external services.
+## Create an application and its bot
 
-The gateway is at `/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`)). In development, connect to `ws://localhost:8000/gateway`. In production, use `wss://your-host/gateway`.
+### 1. Create the application
 
-All REST endpoints in this guide are prefixed with `/api/v1` unless noted. The API prefix defaults to `/api/v1` (`src/config_defaults.py`).
+`POST /applications` requires a **user** bearer token (`Authorization: Bearer <user_token>`), not a bot token. On success it returns `201 Created` with an `ApplicationResponse`.
 
-Errors use the standard envelope (`src/api/schemas/common.py`):
-
-```json
-{
-  "error": {
-    "code": 400,
-    "message": "Bot already exists for this application"
-  }
-}
+```bash
+curl -i -X POST http://localhost:8000/api/v1/applications \
+  -H "Authorization: Bearer YOUR_USER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "My Awesome Bot",
+    "description": "A bot that does awesome things",
+    "bot_public": true,
+    "bot_require_code_grant": false
+  }'
 ```
 
-## Create a bot application
-
-### Step 1: Create the application
-
-Create an application to represent your bot:
-
-```http
-POST /api/v1/applications
-Authorization: Bearer YOUR_USER_TOKEN
-Content-Type: application/json
-
-{
-  "name": "My Awesome Bot",
-  "description": "A bot that does awesome things",
-  "bot_public": true,
-  "bot_require_code_grant": false
-}
-```
-
-Response `200 OK` (`ApplicationResponse`):
+Example `201` response (fields from `ApplicationResponse`, `src/api/routes/applications.py`):
 
 ```json
 {
@@ -60,115 +41,125 @@ Response `200 OK` (`ApplicationResponse`):
   "bot": false,
   "bot_public": true,
   "capabilities": null,
+  "allowed_scopes": [],
   "created_at": 1704067200
 }
 ```
 
-Notes:
+Notes grounded in `CreateApplicationRequest` / the create handler (`src/api/routes/applications.py`):
 
-- No `client_secret` is returned on create. Manage secrets with `POST /api/v1/applications/{application_id}/regenerate-secret`, which returns `{"secret": "..."}`.
-- `redirect_uris` are request-only fields on create and update; the server does not echo them in the response.
-- No bot account is created automatically. `bot_id` is `null` and `bot` is `false` until you create the bot in the next step.
+- Request fields: `name`, optional `description`, `icon_emoji`, `redirect_uris`, `allowed_scopes`, `bot_public`, `bot_require_code_grant`. `redirect_uris` is validated as an OAuth callback allow-list but is never echoed in the response.
+- `bot_id` is `null` and `bot` is `false` until you create the bot account below.
+- Errors: `400` `{"error":{"code":400,"message":"Application limit reached"}}` or `"Invalid application name"`; `401` invalid token; `500` internal error.
+- Rotate the client secret with `POST /applications/{application_id}/regenerate-secret`, which returns `{"secret":"..."}`.
 
-### Step 2: Create the bot account
+### 2. Create the bot account and obtain its token
 
-Create the bot user for the application. On success, `bot_id` is set to the bot's user ID. Creating a second bot for the same application returns `400` with `{"error":{"code":400,"message":"A bot already exists for this application"}}`.
+`POST /applications/{application_id}/bot` requires a user bearer token. A single call creates the bot user **and** returns its token; there is no separate "generate token" endpoint. The response is `201 Created` with `BotTokenResponse` (`token`, `bot_id`).
 
-### Step 3: Generate a bot token
-
-```http
-POST /api/v1/applications/{application_id}/bot
-Authorization: Bearer YOUR_USER_TOKEN
+```bash
+curl -i -X POST http://localhost:8000/api/v1/applications/123456789012345678/bot \
+  -H "Authorization: Bearer YOUR_USER_TOKEN"
 ```
-
-Response:
 
 ```json
-{
-  "token": "bot_token_here",
-  "bot_id": "987654321098765432"
-}
+{"token":"bot_token_here","bot_id":"987654321098765432"}
 ```
 
-Store the token securely. It grants full access to the bot account.
+Store the token securely: it is a long-lived bearer credential delegated by your account. Outcomes (`src/api/routes/applications.py`, `create_bot`):
 
-## Authenticate a bot
+- `400` — a bot already exists for this application: `{"error":{"code":400,"message":"A bot already exists for this application. Use the settings page to manage it."}}`
+- `401` / `403` / `404` — authentication, ownership, or application missing (`"Resource not found"`)
+- `409` `"Bot username already taken"`
+- `429` `"Bot limit exceeded"`
+- `500` internal error
 
-Send the bot token with the `Bot` prefix:
+After creation, `GET /applications/{application_id}` reports `bot_id` set and `bot: true`.
+
+## Authenticate as a bot
+
+For REST calls, send the bot token with the `Bot` scheme:
 
 ```http
 Authorization: Bot bot_token_here
 ```
 
-User sessions use `Bearer <token>`; bots use `Bot <token>`.
+Human sessions use `Authorization: Bearer <token>`. Both schemes are accepted by the middleware (`src/api/middleware/authentication.py`). Many owner-scoped endpoints explicitly reject bot credentials through `require_user_token`; use a user token to manage applications and bot installations, and a bot token only for actions the bot itself performs.
+
+For the gateway, put the **bare** token in the IDENTIFY `token` field — no `Bot ` prefix. The gateway validates it with `validate_ticket` (`src/api/websocket/boundaries.py`), whose pattern `^[A-Za-z0-9._~+/:=@-]+$` disallows spaces; a prefixed value is rejected with close code `4004`.
 
 ## Choose a delivery method
 
-### Use the WebSocket gateway when you need real-time events
+### WebSocket gateway (real-time)
 
-Choose the gateway when you need low latency, full event access, or the ability to send messages at any time.
+Use the gateway when you need low latency, all subscribed events, or the ability to initiate messages at any time.
 
-**Pros**
+- Pros: real-time dispatch of subscribed events, bidirectional, low latency.
+- Cons: persistent connection, you own reconnection and state, higher resource use.
 
-- Real-time dispatch of all subscribed events.
-- Low latency.
-- Bidirectional communication.
+### Webhooks
 
-**Cons**
+Inbound webhooks that post messages *into* Plexichat are implemented; see the [Webhooks API](../api/webhooks.md). Outbound application webhook delivery (Plexichat → your endpoint) is **not implemented**: there is no `POST /api/v1/applications/{id}/webhooks` route to create or manage deliveries. Treat outbound delivery as roadmap.
 
-- Requires a persistent connection.
-- More complex state management.
-- Higher resource usage.
+## Connect to the gateway
 
-**Example**
+1. Open `ws://localhost:8000/gateway` (or `wss://` in production).
+2. The server sends `HELLO` (`op: 10`) with `d.heartbeat_interval` in **milliseconds** (`GatewayDispatcher.send_hello`, `src/api/websocket/dispatcher.py`; default `websocket.heartbeat_interval_ms` is `45000`, `src/config_defaults.py`).
+3. Send `IDENTIFY` (`op: 2`). Fields (`src/api/websocket/handlers/connection.py`): `token` (bare bot token, 1–4096 chars), `intents` (integer bitmask, defaults to `DEFAULT_INTENTS`), and `properties` (`os`, `browser`, `device`). Success returns a `DISPATCH` (`op: 0`) with `t: "READY"` and a session id.
+4. Send `HEARTBEAT` (`op: 1`) periodically; the server replies `HEARTBEAT_ACK` (`op: 11`). Two missed heartbeat windows cause `SESSION_TIMED_OUT` close code `4009` (`_heartbeat_monitor`, `src/api/websocket/gateway.py`).
+5. Events arrive as `DISPATCH` (`op: 0`) with `t` (event name) and `d` (payload).
+
+Runnable Node.js client (requires `npm install ws` and Node 18+ for `fetch`):
 
 ```javascript
-const ws = new WebSocket('ws://localhost:8000/gateway');
+const WebSocket = require('ws');
 
-ws.onopen = () => {
+const ws = new WebSocket('ws://localhost:8000/gateway');
+const token = process.env.BOT_TOKEN;   // bare token, no "Bot " prefix
+const intents = 3178237;               // DEFAULT_INTENTS (see Intents)
+
+ws.on('open', () => {
   ws.send(JSON.stringify({
     op: 2,
     d: {
-      token: 'Bot bot_token_here',
-      properties: {
-        os: 'linux',
-        browser: 'my-bot',
-        device: 'server'
-      },
-      intents: 3178237 // See Intents section; includes GUILDS | GUILD_MESSAGES | ARTIFACTS | SUMS
+      token,
+      intents,
+      properties: { os: 'linux', browser: 'example-bot', device: 'server' }
     }
   }));
-};
+});
+
+ws.on('message', (raw) => {
+  const payload = JSON.parse(raw);
+  if (payload.op === 10) {
+    const interval = payload.d.heartbeat_interval || 45000;
+    const timer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op: 1 }));
+    }, interval);
+    ws.on('close', () => clearInterval(timer));
+  }
+  if (payload.op === 0 && payload.t === 'MESSAGE_CREATE') {
+    console.log('message:', payload.d);
+  }
+  if (payload.op === 7) {
+    // RECONNECT: reopen and RESUME (op 6) with session id + seq, or re-identify.
+  }
+  if (payload.op === 9) {
+    // INVALID_SESSION: drop the cached session and re-identify.
+  }
+});
 ```
 
-The gateway path is `/gateway`, not `/ws` (`src/api/websocket/gateway.py` (`gateway_endpoint`)). The dev and preview proxies forward `/api` and `/gateway` to the API server.
+Gateway close codes are defined in `src/api/websocket/opcodes.py` (`GatewayCloseCode`), including `4004` authentication failed, `4008` rate limited, `4009` session timed out, `4013` invalid intents, `4014` disallowed intents, and `4019` message too big. See the [connection guide](../websocket/connection.md) and [close codes](../websocket/close-codes.md).
 
-### Use webhooks when you want serverless delivery
+## Intents
 
-Choose webhooks when you need specific events without a persistent connection.
+Intents are a bitmask controlling which events are delivered. `GatewayIntent` is defined in `src/core/events/types.py`; validation and event filtering live in `src/api/websocket/intents.py`.
 
-Inbound channel and server webhooks (posting messages *into* Plexichat) are implemented. See [Webhooks API](../api/webhooks.md).
-
-Outbound application webhook delivery (Plexichat → your endpoint) is **not implemented**. There is no `POST /api/v1/applications/{application_id}/webhooks` creation route. Database tables for deliveries exist, but no HTTP API creates or manages them. Treat this as roadmap.
-
-```http
-POST /api/v1/applications/{application_id}/webhooks   # NOT IMPLEMENTED
-Content-Type: application/json
-
-{
-  "url": "https://your-server.com/webhook",
-  "events": ["MESSAGE_CREATE", "MESSAGE_UPDATE"]
-}
-```
-
-## Configure intents
-
-Intents declare which events your bot receives. Calculate the bitfield as a bitwise OR of the values you need.
-
-| Bit | Value | Name | Description |
+| Bit | Value | Name | Events |
 |---|---|---|---|
-| 0 | `1 << 0` | `GUILDS` | Server create, update, delete |
-| 1 | `1 << 1` | `GUILD_MEMBERS` | Member add, update, remove (privileged) |
+| 0 | `1 << 0` | `GUILDS` | Server create/update/delete, channels, roles |
+| 1 | `1 << 1` | `GUILD_MEMBERS` | Member add/update/remove (privileged) |
 | 2 | `1 << 2` | `GUILD_BANS` | Bans |
 | 3 | `1 << 3` | `GUILD_EMOJIS` | Emoji updates |
 | 4 | `1 << 4` | `GUILD_INTEGRATIONS` | Integrations |
@@ -187,638 +178,200 @@ Intents declare which events your bot receives. Calculate the bitfield as a bitw
 | 17 | `1 << 17` | `THREADS` | Threads |
 | 18 | `1 << 18` | `AUTOMOD` | Auto-moderation events |
 | 19 | `1 << 19` | `AUDIT_LOG` | Audit log entries |
-| 20 | `1 << 20` | `ARTIFACTS` | Artifact fabric events (`src/core/events/types.py`) |
-| 21 | `1 << 21` | `SUMS` | PlexiSum workbook events (`src/core/events/types.py`) |
+| 20 | `1 << 20` | `ARTIFACTS` | Artifact fabric events |
+| 21 | `1 << 21` | `SUMS` | PlexiSum workbook events |
 
-Privileged intents require approval: `GUILD_MEMBERS` (`2`), `GUILD_PRESENCES` (`256`), and `MESSAGE_CONTENT` (`32768`). Request them from the server administrator.
-
-Default intents include `ARTIFACTS` and `SUMS` in addition to the core guild and message intents. Example default bitmask `3178237` covers `GUILDS | GUILD_MESSAGES | ARTIFACTS | SUMS` and related baseline events.
+- `DEFAULT_INTENTS` is `3178237` — the guild/message/DM/artifact/sum baseline, with no privileged bits.
+- `ALL_INTENTS` is the OR of every defined bit. A negative, boolean, or unknown bit fails `validate_intents` and closes the socket with `4013` (`INVALID_INTENTS`).
+- Privileged intents are `GUILD_MEMBERS` (`2`), `GUILD_PRESENCES` (`256`), and `MESSAGE_CONTENT` (`32768`). The gateway **rejects** an IDENTIFY carrying any of these bits with close code `4014` (`DISALLOWED_INTENTS`); no in-band approval flow exists on this path.
 
 ```javascript
 const Intents = {
   GUILDS: 1 << 0,
-  GUILD_MEMBERS: 1 << 1,
-  GUILD_BANS: 1 << 2,
-  GUILD_EMOJIS: 1 << 3,
-  GUILD_INTEGRATIONS: 1 << 4,
-  GUILD_WEBHOOKS: 1 << 5,
-  GUILD_INVITES: 1 << 6,
-  GUILD_VOICE_STATES: 1 << 7,
-  GUILD_PRESENCES: 1 << 8,
   GUILD_MESSAGES: 1 << 9,
-  GUILD_MESSAGE_REACTIONS: 1 << 10,
-  GUILD_MESSAGE_TYPING: 1 << 11,
-  DIRECT_MESSAGES: 1 << 12,
-  DIRECT_MESSAGE_REACTIONS: 1 << 13,
-  DIRECT_MESSAGE_TYPING: 1 << 14,
-  MESSAGE_CONTENT: 1 << 15,
-  SCHEDULED_EVENTS: 1 << 16,
-  THREADS: 1 << 17,
-  AUTOMOD: 1 << 18,
-  AUDIT_LOG: 1 << 19,
   ARTIFACTS: 1 << 20,
   SUMS: 1 << 21
 };
-
-const intents = Intents.GUILDS | Intents.GUILD_MESSAGES | Intents.ARTIFACTS | Intents.SUMS;
+const intents = Intents.GUILDS | Intents.GUILD_MESSAGES | Intents.ARTIFACTS | Intents.SUMS; // 3178237
 ```
 
-## Handle gateway opcodes
+For the full set, see [Gateway intents](../websocket/intents.md).
 
-The gateway uses the opcodes in `src/api/websocket/opcodes.py`.
+## Gateway opcodes
 
-| Opcode | Name | Direction |
+From `GatewayOpcode` (`src/api/websocket/opcodes.py`). "C→S" means client-to-server; "S→C" server-to-client.
+
+| Op | Name | Direction |
 |---|---|---|
-| `0` | `DISPATCH` | Server → client |
-| `1` | `HEARTBEAT` | Client → server |
-| `2` | `IDENTIFY` | Client → server |
-| `3` | `PRESENCE_UPDATE` | Client → server |
-| `4` | `VOICE_STATE_UPDATE` | Client → server |
-| `6` | `RESUME` | Client → server |
-| `7` | `RECONNECT` | Server → client |
-| `8` | `REQUEST_GUILD_MEMBERS` | Client → server |
-| `9` | `INVALID_SESSION` | Server → client |
-| `10` | `HELLO` | Server → client |
-| `11` | `HEARTBEAT_ACK` | Server → client |
-| `20` | `VOICE_CONNECT` | Voice signaling |
-| `21` | `VOICE_DISCONNECT` | Voice signaling |
-| `22` | `VOICE_SDP_OFFER` | Voice signaling |
-| `23` | `VOICE_SDP_ANSWER` | Voice signaling |
-| `24` | `VOICE_ICE_CANDIDATE` | Voice signaling |
-| `25` | `VOICE_SPEAKING` | Voice signaling |
-| `26` | `VOICE_QUALITY` | Voice signaling |
-| `30` | `INTERACTION_CREATE` | Dispatch for interactions |
-| `40` | `TYPING_START` | Typing |
-| `41` | `TYPING_STOP` | Typing |
-| `50` | `RATCHET_UPDATE` | Channel ratchet |
-| `60` | `ARTIFACT_SUBSCRIBE` | Artifact fabric |
-| `61` | `ARTIFACT_UNSUBSCRIBE` | Artifact fabric |
-| `62` | `ARTIFACT_OP` | Artifact fabric |
-| `63` | `ARTIFACT_SYNC` | Artifact fabric |
+| `0` | `DISPATCH` | S→C |
+| `1` | `HEARTBEAT` | C→S |
+| `2` | `IDENTIFY` | C→S |
+| `3` | `PRESENCE_UPDATE` | C→S |
+| `4` | `VOICE_STATE_UPDATE` | C→S |
+| `6` | `RESUME` | C→S |
+| `7` | `RECONNECT` | S→C |
+| `8` | `REQUEST_GUILD_MEMBERS` | C→S |
+| `9` | `INVALID_SESSION` | S→C |
+| `10` | `HELLO` | S→C |
+| `11` | `HEARTBEAT_ACK` | S→C |
+| `12` | `SERVER_STATUS` | extension |
+| `13` | `VERSION_CHECK` | extension |
+| `20` | `VOICE_CONNECT` | voice signaling |
+| `21` | `VOICE_DISCONNECT` | voice signaling |
+| `22` | `VOICE_SDP_OFFER` | voice signaling |
+| `23` | `VOICE_SDP_ANSWER` | voice signaling |
+| `24` | `VOICE_ICE_CANDIDATE` | voice signaling |
+| `25` | `VOICE_SPEAKING` | voice signaling |
+| `26` | `VOICE_QUALITY` | voice signaling |
+| `30` | `INTERACTION_CREATE` | interaction dispatch |
+| `31` | `INTERACTION_RESPONSE` | interaction |
+| `40` | `TYPING_START` | typing |
+| `41` | `TYPING_STOP` | typing |
+| `50` | `RATCHET_UPDATE` | channel ratchet |
+| `60` | `ARTIFACT_SUBSCRIBE` | artifact fabric |
+| `61` | `ARTIFACT_UNSUBSCRIBE` | artifact fabric |
+| `62` | `ARTIFACT_OP` | artifact fabric |
+| `63` | `ARTIFACT_SYNC` | artifact fabric |
 | `64` | `SUM_SUBSCRIBE` | PlexiSum fabric |
 | `65` | `SUM_UNSUBSCRIBE` | PlexiSum fabric |
 | `66` | `SUM_OP` | PlexiSum fabric |
 | `67` | `SUM_SYNC` | PlexiSum fabric |
-| `68` | `ARTIFACT_OP_REJECTED` | Artifact fabric rejection |
+| `68` | `ARTIFACT_OP_REJECTED` | artifact fabric |
 
-## Work with slash commands
+See [Gateway opcodes](../websocket/opcodes.md).
 
-> **Not implemented (roadmap):** Command management does not exist yet. There are no `POST /api/v1/applications/{application_id}/commands` routes for registering, listing, or updating commands. The interaction-handling path below is implemented.
+## Interactions
 
-### Create a command (roadmap)
+### Command registration
+
+**Not implemented.** There is no `POST /api/v1/applications/{id}/commands` route for registering, listing, or updating slash commands. The interaction-*handling* path below is implemented.
+
+### Handle an interaction
+
+Interactions arrive as `DISPATCH` (`op: 0`) with `t: "INTERACTION_CREATE"`; opcode `30` is also defined for interaction dispatch. Respond through:
 
 ```http
-POST /api/v1/applications/{application_id}/commands   # NOT IMPLEMENTED
+POST /api/v1/applications/interactions/{interaction_token}/callback
 Content-Type: application/json
-
-{
-  "name": "ping",
-  "description": "Check bot latency",
-  "type": 1
-}
 ```
 
-Command types: `1` chat input (slash command), `2` user context menu, `3` message context menu.
-
-Option types: `3` string, `4` integer, `5` boolean, `6` user, `7` channel, `8` role, `9` mentionable.
-
-### Handle interactions (implemented)
-
-Interactions arrive as gateway dispatches with `op: 30` and `t: "INTERACTION_CREATE"`. Respond through the callback route:
+On success the server returns `204 No Content`. The body is `InteractionCallbackRequest` (`src/api/routes/applications.py`): `application_id` (snowflake string), `type` (response type), and optional `data`. The server verifies that `application_id` matches the token and rate-limits callbacks to **30 per 60 seconds per interaction token**.
 
 ```javascript
-ws.onmessage = (event) => {
-  const payload = JSON.parse(event.data);
-  if (payload.op === 30 && payload.t === 'INTERACTION_CREATE') {
-    const interaction = payload.d;
-    if (interaction.type === 1) {
-      handleCommand(interaction);
+async function respond(interaction, data) {
+  const res = await fetch(
+    `/api/v1/applications/interactions/${interaction.token}/callback`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        application_id: interaction.application_id,
+        type: 4,                      // channel message with source
+        data
+      })
     }
-  }
-};
-
-async function handleCommand(interaction) {
-  const { name } = interaction.data;
-  if (name === 'ping') {
-    await respondToInteraction(interaction.token, {
-      application_id: interaction.application_id,
-      type: 4, // Channel message with source
-      data: { content: 'Pong!' }
-    });
-  }
+  );
+  if (!res.ok) throw new Error(`callback failed: ${res.status}`);
 }
 
-async function respondToInteraction(interactionToken, response) {
-  await fetch(`/api/v1/applications/interactions/${interactionToken}/callback`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(response)
-  });
-}
+// Inside ws.on('message', ...):
+// if (payload.t === 'INTERACTION_CREATE' && payload.d.data?.name === 'ping') {
+//   await respond(payload.d, { content: 'Pong!' });
+// }
 ```
 
-- Endpoint: `POST /api/v1/applications/interactions/{interaction_token}/callback`
-- Success: `204 No Content`. The body must include `application_id`; the server verifies it matches the token and rate-limits per interaction token.
-- Error responses: `400` invalid response, `404` unknown token or application binding, `409` already responded, `410` expired, `429` rate limited. All use `{"error":{"code":...,"message":"..."}}`.
+Response types (`InteractionResponseType`, `src/core/applications/models.py`): `1` pong, `4` channel message with source, `5` deferred channel message with source, `6` deferred update message, `7` update message, `8` autocomplete result, `9` modal.
 
-Interaction response types: `1` pong, `4` channel message with source, `5` deferred channel message, `6` deferred update message, `7` update message.
+Callback errors use the standard envelope: `400` `"Invalid request"`, `404` `"Resource not found"`, `409` `"Resource already exists"`, `410` `"Resource is archived"`, `429` `"Too many interaction callbacks"`, `500` internal error.
 
-## Send message components
+### Message components
 
-Components are interactive UI elements in messages.
-
-### Buttons
+Component types (`ComponentType`, `src/core/applications/models.py`): `1` action row, `2` button, `3` string select, `4` text input, `5` user select, `6` role select, `7` mentionable select, `8` channel select. Button styles (`ButtonStyle`): `1` primary, `2` secondary, `3` success, `4` danger, `5` link.
 
 ```javascript
-await respondToInteraction(interaction.token, {
-  type: 4,
-  data: {
-    content: 'Choose an option:',
+await respond(interaction, {
+  content: 'Choose an option:',
+  components: [{
+    type: 1,
     components: [
-      {
-        type: 1,
-        components: [
-          { type: 2, label: 'Option A', style: 1, custom_id: 'option_a' },
-          { type: 2, label: 'Option B', style: 2, custom_id: 'option_b' }
-        ]
-      }
+      { type: 2, label: 'Option A', style: 1, custom_id: 'option_a' },
+      { type: 2, label: 'Option B', style: 2, custom_id: 'option_b' }
     ]
-  }
+  }]
 });
 ```
 
-Button styles: `1` primary, `2` secondary, `3` success, `4` danger, `5` link.
+Callback data is bounded (`src/api/routes/applications.py`): `content` ≤ 2000 characters, `embeds` and `attachments` ≤ 10 each, `choices` ≤ 25, complex JSON fields ≤ 8192 characters, and the serialized `data` ≤ 64 KiB.
 
-### Select menus
+## Rate limits
 
-```javascript
-await respondToInteraction(interaction.token, {
-  type: 4,
-  data: {
-    content: 'Select a role:',
-    components: [
-      {
-        type: 1,
-        components: [
-          {
-            type: 3,
-            custom_id: 'role_select',
-            options: [
-              { label: 'Moderator', value: 'mod_role_id', description: 'Can moderate messages' },
-              { label: 'Member', value: 'member_role_id', description: 'Regular member' }
-            ]
-          }
-        ]
-      }
-    ]
-  }
-});
-```
+Defaults from `src/config_defaults.py` (`rate_limiting`). They are configurable — do not hard-code them.
 
-## Handle rate limits
+| Scope | Requests | Window | Burst | Hourly | Daily |
+|---|---|---|---|---|---|
+| Global | 25,000 | 60 s | 5,000 | — | — |
+| User | 10,000 | 60 s | 2,500 | 300,000 | 5,000,000 |
+| IP | 5,000 | 60 s | 1,500 | 150,000 | 1,000,000 |
 
-The API and gateway enforce rate limits to prevent abuse.
-
-| Scope | Limit | Window | Burst |
-|---|---|---|---|
-| Global | 25,000 | 60 seconds | 5,000 |
-| User | 10,000 | 60 seconds | 2,500 |
-| IP | 5,000 | 60 seconds | 1,500 |
-| Hourly (user) | 300,000 | 3,600 seconds | — |
-| Daily (user) | 5,000,000 | 86,400 seconds | — |
-
-Defaults are from `src/config_defaults.py`. Do not rely on hard-coded values in older docs. Override them in `config.yaml` and in Nginx if you change them.
-
-Gateway-specific limits:
-
-- Identify: 1 per 5 seconds per token.
-- Resume: no limit.
-- Other gateway payloads: 120 per 60 seconds (`src/config_defaults.py`).
-- Bot requests: multiplied by `1.5` (`src/config_defaults.py`).
-
-Check `X-RateLimit-Remaining` and `X-RateLimit-Reset`. When you receive `429`, read `Retry-After` and retry after that delay. Error bodies use `{"error":{"code":429,"message":"Too many requests"}}`.
-
-```javascript
-async function requestWithRetry(url, options) {
-  while (true) {
-    const response = await fetch(url, options);
-    if (response.status === 429) {
-      const retryAfter = response.headers.get('Retry-After');
-      const delay = (parseInt(retryAfter, 10) || 5) * 1000;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      continue;
-    }
-    return response;
-  }
-}
-```
+- Bot requests use `bot_multiplier` = `1.5` (their buckets refill more slowly).
+- Gateway: `websocket.rate_limit_per_minute` = 120 payloads/minute; `websocket.max_connections_per_user` = 5 — a sixth concurrent IDENTIFY is closed with `4008` (`RATE_LIMITED`). There is no "one IDENTIFY per five seconds" rule in this server.
+- Interaction callbacks: 30 per 60 seconds per token.
+- On `429`, honor `Retry-After` and back off; check `X-RateLimit-Remaining` / `X-RateLimit-Reset` where present. See [Rate limits](../rate-limits.md).
 
 ## Install and manage bots on servers
 
-Bots must be approved by a server administrator before they can join a server. The flow is request → review → approved installation.
+All routes are under `/api/v1`. Management endpoints require a **user** token; a bot cannot approve itself.
 
-### Approval workflow
+Admin actions:
 
-1. A user discovers a bot in the directory.
-2. The user requests the bot for a server.
-3. An admin reviews and approves or denies the request.
-4. The server installs the bot and shows it in the approved list with a BOT tag.
+| Action | Request |
+|---|---|
+| Approve a bot | `POST /bots/servers/{server_id}/approve` with `{"application_id":"...","permissions":"0","bot_name":"..."}` → `201` |
+| List approved bots | `GET /bots/servers/{server_id}/approved` |
+| Remove an approved bot | `DELETE /bots/servers/{server_id}/approved/{application_id}` |
+| List requests | `GET /bots/servers/{server_id}/requests?status_filter=pending` |
+| Review a request | `PUT /bots/servers/{server_id}/requests/{request_id}` with `{"approve":true,"review_reason":"..."}` |
 
-### Manage bots as an admin
+User actions:
 
-**Approve a bot**
+| Action | Request |
+|---|---|
+| Request a bot | `POST /bots/servers/{server_id}/request` with `{"application_id":"...","reason":"..."}` |
+| Browse the directory | `GET /bots/directory?limit=50&offset=0` (optional `server_id` filters out bots already installed) |
+| Get a profile | `GET /bots/profiles/{application_id}` |
+| Update a profile | `PUT /bots/profiles/{application_id}` with `short_description`, `website_url`, `support_url`, `tags`, `nsfw`, `private` |
+| List authorized apps | `GET /bots/authorized-apps` |
+| Revoke an app | `DELETE /bots/authorized-apps/{token_id}` |
 
-```http
-POST /api/v1/bots/servers/{server_id}/approve
-Authorization: Bearer YOUR_TOKEN
-Content-Type: application/json
+Bot owners can also `POST /bots/{bot_id}/disable` and `POST /bots/{bot_id}/enable`. Server admins can review bots under `/admin` (the admin bots router is mounted at the configured admin path).
 
-{
-  "application_id": "123456789012345678",
-  "permissions": "0",
-  "bot_name": "My Utility Bot"
-}
-```
+Limits come from `src/config_defaults.py` (`bots`): `max_per_server` = 10, `max_per_server_premium` = 50; `allow_custom_bots` = `false` and `allow_custom_bots_premium` = `true`. The approve handler returns `400` `"Bot limit reached"` or `402` `"Feature requires valid license"` when a limit or license gate applies.
 
-**List approved bots**
+## OAuth 2.0
 
-```http
-GET /api/v1/bots/servers/{server_id}/approved
-Authorization: Bearer YOUR_TOKEN
-```
-
-**Remove an approved bot**
+Plexichat is **not** an OAuth 2.0 authorization server today: there is no `/oauth2/authorize` endpoint, so the classic `scope=bot&permissions=...` invite URL cannot be used. The live OAuth routes are inbound **login** flows for users:
 
 ```http
-DELETE /api/v1/bots/servers/{server_id}/approved/{application_id}
-Authorization: Bearer YOUR_TOKEN
-```
-
-### Request a bot as a user
-
-**Request a bot**
-
-```http
-POST /api/v1/bots/servers/{server_id}/request
-Authorization: Bearer YOUR_TOKEN
-Content-Type: application/json
-
-{
-  "application_id": "123456789012345678",
-  "reason": "This bot would help with moderation"
-}
-```
-
-**Review a request (admin)**
-
-```http
-PUT /api/v1/bots/servers/{server_id}/requests/{request_id}
-Authorization: Bearer YOUR_TOKEN
-Content-Type: application/json
-
-{
-  "approve": true,
-  "review_reason": "Approved, looks useful"
-}
-```
-
-**View pending requests**
-
-```http
-GET /api/v1/bots/servers/{server_id}/requests?status_filter=pending
-Authorization: Bearer YOUR_TOKEN
-```
-
-### Browse the bot directory
-
-```http
-GET /api/v1/bots/directory?limit=50&offset=0
-GET /api/v1/bots/directory?server_id={server_id}&limit=50&offset=0
-```
-
-Use `server_id` to filter out bots already installed on that server.
-
-### Manage bot profiles
-
-**Get a profile**
-
-```http
-GET /api/v1/bots/profiles/{application_id}
-```
-
-**Update a profile**
-
-```http
-PUT /api/v1/bots/profiles/{application_id}
-Authorization: Bearer YOUR_TOKEN
-Content-Type: application/json
-
-{
-  "short_description": "A moderation bot with auto-flagging",
-  "website_url": "https://mybot.example.com",
-  "support_url": "https://discord.gg/mybotsupport",
-  "tags": ["moderation", "automod", "security"],
-  "nsfw": false,
-  "private": false
-}
-```
-
-### Manage authorized OAuth applications
-
-**List authorized apps**
-
-```http
-GET /api/v1/bots/authorized-apps
-Authorization: Bearer YOUR_TOKEN
-```
-
-**Revoke an app**
-
-```http
-DELETE /api/v1/bots/authorized-apps/{token_id}
-Authorization: Bearer YOUR_TOKEN
-```
-
-### Admin panel
-
-Server admins can manage bots at `/admin`:
-
-1. Open `/admin` and go to the **Bots** tab.
-2. Check totals for bots, approved installations, and pending requests.
-3. Browse applications with approval counts.
-4. Review pending requests.
-
-### Licensing and limits
-
-| Feature | Free tier | Premium tier |
-|---|---|---|
-| Max approved bots per server | 10 | 50 |
-| Custom (non-curated) bots | Disabled | Enabled |
-| Bot directory access | Read-only | Full access |
-| Bot profile management | Limited | Full |
-
-Limits are from `src/config_defaults.py` (`bots.max_per_server`, `bots.max_per_server_premium`).
-
-## Use OAuth 2.0 (roadmap)
-
-> **Not implemented:** Plexichat does not act as an OAuth 2.0 authorization server today. There is no `/oauth2/authorize` endpoint, so the classic `scope=bot&permissions=...` URL cannot be used. See [OAuth integration](../client-development/oauth-integration.md).
-
-For reference, the planned (unimplemented) URL shape is:
-
-```
-https://your-server.com/oauth2/authorize?   # NOT IMPLEMENTED
-  client_id=YOUR_APPLICATION_ID&
-  redirect_uri=https://your-bot.com/callback&
-  response_type=code&
-  scope=bot&
-  permissions=8&
-  state=RANDOM_STATE
-```
-
-The only live OAuth routes are inbound provider sign-in flows for user login. They use PKCE `S256` and an exact `redirect_uri` allow-list:
-
-```http
-GET /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256
+GET  /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256
 POST /api/v1/auth/oauth/{provider}/callback
 ```
 
-Provide `code_challenge` (43–128 `A-Z a-z 0-9 - . _ ~` characters) with `code_challenge_method=S256` at initiation, and `code_verifier` at callback. The server sets an `HttpOnly` cookie `plexichat_oauth_state` and rejects mismatched `state` (`src/api/routes/auth/oauth.py`). See [Authentication API](../api/authentication.md#sign-in-with-oauth).
+They use PKCE with `S256` and an exact `redirect_uri` allow-list. The server sets an `HttpOnly` cookie named `plexichat_oauth_state` and rejects a mismatched `state` (`src/api/routes/auth/oauth.py`). See the [Authentication API](../api/authentication.md) and [OAuth integration](../client-development/oauth-integration.md).
 
-## Host a bot
+## Reliability checklist
 
-### Run on your own server
-
-```javascript
-const { PlexiBot } = require('plexichat-bot');
-
-const bot = new PlexiBot({
-  token: 'Bot bot_token_here',
-  intents: 3178237
-});
-
-bot.on('MESSAGE_CREATE', async (message) => {
-  if (message.content === '!ping') {
-    await bot.sendMessage(message.channel_id, 'Pong!');
-  }
-});
-
-bot.start();
-```
-
-Deployment options: VPS (DigitalOcean, Linode, Vultr), dedicated server, or a home server with port forwarding.
-
-### Deploy to a cloud platform
-
-**AWS Lambda**
-
-```javascript
-exports.handler = async (event) => {
-  const interaction = JSON.parse(event.body);
-  // Handle interaction
-  return { statusCode: 200, body: JSON.stringify(response) };
-};
-```
-
-**Google Cloud Functions**
-
-```javascript
-exports.webhook = (req, res) => {
-  const interaction = req.body;
-  // Handle interaction
-  res.json(response);
-};
-```
-
-**Vercel**
-
-```javascript
-export default async function handler(req, res) {
-  const interaction = req.body;
-  // Handle interaction
-  res.json(response);
-}
-```
-
-### Use Docker
-
-```dockerfile
-FROM node:18-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm install --production
-COPY . .
-CMD ["node", "index.js"]
-```
-
-```yaml
-# docker-compose.yml
-version: '3'
-services:
-  bot:
-    build: .
-    environment:
-      - BOT_TOKEN=bot_token_here
-    restart: unless-stopped
-```
-
-## Test a bot
-
-### Test locally
-
-```bash
-# Start a local server
-cd plexichat
-python main.py
-
-# In another terminal, run your bot
-node bot.js
-```
-
-Your bot connects to `ws://localhost:8000/gateway` with `Authorization: Bot <token>` in the IDENTIFY payload.
-
-### Write unit tests
-
-```javascript
-const { expect } = require('chai');
-
-describe('Bot commands', () => {
-  it('should respond to ping', async () => {
-    const response = await handlePingCommand();
-    expect(response.content).to.equal('Pong!');
-  });
-});
-```
-
-### Write integration tests
-
-```javascript
-describe('Bot integration', () => {
-  it('should send a message', async () => {
-    const message = await bot.sendMessage(testChannelId, 'Test');
-    expect(message.content).to.equal('Test');
-  });
-});
-```
-
-## Deploy to production
-
-### Configure environment variables
-
-```bash
-BOT_TOKEN=bot_token_here
-CLIENT_ID=application_id
-CLIENT_SECRET=client_secret
-REDIRECT_URI=https://your-bot.com/callback
-```
-
-Never commit secrets to version control.
-
-### Manage the process
-
-**PM2**
-
-```bash
-npm install -g pm2
-pm2 start bot.js --name my-bot
-pm2 startup
-pm2 save
-```
-
-**systemd**
-
-```ini
-[Unit]
-Description=Plexichat Bot
-After=network.target
-
-[Service]
-Type=simple
-User=bot
-WorkingDirectory=/opt/my-bot
-ExecStart=/usr/bin/node /opt/my-bot/index.js
-Restart=always
-Environment=BOT_TOKEN=bot_token_here
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### Monitor health
-
-```javascript
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'healthy',
-    uptime: process.uptime(),
-    memory: process.memoryUsage()
-  });
-});
-```
-
-Use structured logging and expose metrics for uptime, gateway disconnects, and `429` counts.
-
-## Follow best practices
-
-**Security**
-
-- Store tokens in environment variables.
-- Validate all user input.
-- Enforce rate limits.
-- Use HTTPS for any webhook endpoint.
-- Rotate tokens periodically.
-
-**Performance**
-
-- Cache frequently accessed data.
-- Paginate large datasets.
-- Use connection pooling.
-- Use `async`/`await` correctly.
-
-**Reliability**
-
-- Implement reconnection logic for the gateway.
-- Handle errors with the `{"error":{"code":...,"message":"..."}}` envelope.
-- Use exponential backoff for retries.
-- Monitor uptime and alert on failures.
-
-**User experience**
-
-- Return helpful error messages.
-- Use slash commands for structured input.
-- Implement autocomplete where available.
-- Respond to interactions within three seconds or defer with type `5`.
-
-## Example bot
-
-```javascript
-const { PlexiBot } = require('plexichat-bot');
-
-const bot = new PlexiBot({
-  token: process.env.BOT_TOKEN,
-  intents: 3178237
-});
-
-bot.registerCommand({
-  name: 'hello',
-  description: 'Say hello',
-  handler: async (interaction) => {
-    await interaction.reply(`Hello, ${interaction.member.user.username}!`);
-  }
-});
-
-bot.on('MESSAGE_CREATE', async (message) => {
-  if (message.content === '!ping') {
-    await bot.sendMessage(message.channel_id, 'Pong!');
-  }
-});
-
-bot.start();
-```
+- Reconnect with exponential backoff; use `RESUME` (`op: 6`) with your session id and last sequence where supported, otherwise re-identify.
+- Never log tokens. Keep them in environment variables and rotate them by recreating the bot credential.
+- Treat snowflake IDs as opaque strings.
+- Handle the `{"error":{"code":...,"message":...}}` envelope and retry `429` responses using `Retry-After`.
 
 ## Related documentation
 
 - [API reference](../api/index.md)
-- [WebSocket guide](../client-development/websocket.md)
-- [OAuth scopes](../oauth-scopes.md) — regrouped by `PERMISSION_SCOPES` (`src/core/admin/permissions.py`)
+- [WebSocket connection guide](../websocket/connection.md)
+- [Gateway events](../websocket/events.md)
+- [Gateway opcodes](../websocket/opcodes.md)
+- [OAuth scopes](../oauth-scopes.md) — derived from `PERMISSION_SCOPES` (`src/core/admin/permissions.py`)
 - [Rate limits](../rate-limits.md) — defaults from `src/config_defaults.py`
-- [Error codes](../errors.md) — envelope is `{"error":{"code":...,"message":"..."}}`
+- [Error codes](../errors.md) — envelope `{"error":{"code":...,"message":...}}`
+- [Webhooks API](../api/webhooks.md)

@@ -868,9 +868,33 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         failed_ids: List[SnowflakeID] = []
         now = self._get_timestamp()
 
+        # PERF: one batched row read replaces up to BULK_DELETE_MAX_IDS (100)
+        # single-row get_by_id round trips. Rows are indexed by id while the
+        # loop still walks message_ids in caller order, so failed/deleted id
+        # ordering, per-message authorisation, per-message cleanup and the
+        # caller's single bulk-delete event are all unchanged. The batch SELECT
+        # has no deleted=0 predicate (matching get_by_id), so tombstones and
+        # duplicate ids behave identically. Managers without a bulk accessor -
+        # or a failed batch read - keep the original per-id path.
+        rows_by_id: Dict[int, Any] = {}
+        batch_getter = getattr(self._repo, "get_batch_by_ids", None)
+        batch_rows = None
+        if callable(batch_getter):
+            try:
+                batch_rows = batch_getter(message_ids)
+            except Exception as e:
+                logger.debug(f"Bulk delete batch row fetch failed: {e}")
+        if batch_rows is not None:
+            rows_by_id = {int(row["id"]): row for row in batch_rows}
+        else:
+            for mid in message_ids:
+                row = self._repo.get_by_id(mid)
+                if row is not None:
+                    rows_by_id[int(mid)] = row
+
         for message_id in message_ids:
             try:
-                msg_row = self._repo.get_by_id(message_id)
+                msg_row = rows_by_id.get(int(message_id))
                 if not msg_row:
                     failed_ids.append(message_id)
                     continue

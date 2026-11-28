@@ -75,6 +75,17 @@ class ScheduledMessageService:
     MIN_SCHEDULE_AHEAD_MS = 60000  # 1 minute minimum
     MAX_SCHEDULE_AHEAD_MS = 7 * 24 * 3600 * 1000  # 7 days maximum
 
+    # Multi-node dispatch safety. Every API/worker node runs the same cron
+    # against the SAME database. ``get_due_messages()`` is only a hint: two
+    # nodes can both read the same 'pending' row before either writes. Without
+    # an atomic claim both would call ``send_message`` (posting the content
+    # twice) and both would then mark it dispatched. The claim below is one
+    # conditional UPDATE, so exactly one node can flip a row out of 'pending'
+    # and become its sender. A node that crashes between claim and completion
+    # leaves the row in 'dispatching'; this lease bounds how long until another
+    # node may reclaim it (at-least-once delivery, never a permanent loss).
+    DISPATCH_LEASE_MS = 5 * 60 * 1000
+
     def __init__(self, db, participant_svc=None):
         self._db = db
         self._participant_svc = participant_svc
@@ -396,10 +407,25 @@ class ScheduledMessageService:
             raise ValueError("Can only cancel pending scheduled messages")
 
         now = self._get_timestamp()
-        self._db.execute(
-            "UPDATE msg_scheduled SET status = 'cancelled', updated_at = ? WHERE id = ?",
-            (now, scheduled_id),
+        # ``author_id`` and ``status`` were read above, but either can rotate
+        # before this write (a reassignment or a concurrent dispatch claim).
+        # Recompute both predicates in SQL so a stale reader cannot cancel a
+        # message that is no longer theirs or no longer pending: no row -> deny.
+        cursor = self._db.execute(
+            "UPDATE msg_scheduled SET status = 'cancelled', updated_at = ? "
+            "WHERE id = ? AND author_id = ? AND status = 'pending'",
+            (now, scheduled_id, user_id),
         )
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
+            raise PermissionError(
+                "Scheduled message ownership or state changed concurrently; "
+                "refusing to cancel"
+            )
         logger.debug(f"Scheduled message {scheduled_id} cancelled by user {user_id}")
         return True
 
@@ -434,13 +460,58 @@ class ScheduledMessageService:
         )
         return [_scheduled_row_to_dict(row) for row in rows]
 
+    def _claim_for_dispatch(self, scheduled_id: SnowflakeID) -> bool:
+        """Atomically claim a due row for THIS node.
+
+        Returns ``True`` only when this caller flipped a still-'pending' row
+        into 'dispatching' (an affirmative affected-row count). A sibling node
+        racing on the same row sees rowcount 0 and skips it, so the scheduled
+        message is posted at most once even when several nodes run the cron
+        concurrently.
+
+        Fail closed: a driver that cannot report an affected-row count must
+        NOT be treated as having won the claim -- that would let every node
+        post. This mirrors the single-use token guards in the auth/OAuth layers
+        (conditional UPDATE + rowcount guard).
+        """
+        now = self._get_timestamp()
+        cursor = self._db.execute(
+            "UPDATE msg_scheduled SET status = 'dispatching', updated_at = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (now, scheduled_id),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        return (
+            isinstance(rowcount, int)
+            and not isinstance(rowcount, bool)
+            and rowcount >= 1
+        )
+
+    def _reclaim_expired_claims(self) -> None:
+        """Release claims whose lease expired (a node died mid-dispatch).
+
+        The UPDATE is idempotent and bounded by the lease, so a live claim
+        (recent ``updated_at``) is never stolen. Two nodes reclaiming the same
+        stale row both reset it to 'pending', but the subsequent atomic claim
+        still elects exactly one sender.
+        """
+        cutoff = self._get_timestamp() - self.DISPATCH_LEASE_MS
+        self._db.execute(
+            "UPDATE msg_scheduled SET status = 'pending' "
+            "WHERE status = 'dispatching' AND updated_at <= ?",
+            (cutoff,),
+        )
+
     def _claim_due(self, scheduled_id: SnowflakeID) -> bool:
         """Atomically claim a due row before sending it.
 
         The guarded UPDATE is the compare-and-swap: a worker wins the row only
-        if it is still pending (or a due retry) at write time. ``rowcount == 0``
-        means another worker (or a restarted one) already took it, so this
-        caller must not send -- fail closed instead of duplicating the send.
+        if it is still pending (or a retry-eligible failed row whose backoff
+        has elapsed) at write time. ``rowcount == 0`` means another worker (or
+        a restarted one) already took it, so this caller must not send -- fail
+        closed instead of duplicating the send. A driver that cannot report an
+        affected-row count is likewise NOT a winner (the same strict guard the
+        single-use token layers use), otherwise every node would post.
         """
         now = self._get_timestamp()
         cursor = self._db.execute(
@@ -450,7 +521,12 @@ class ScheduledMessageService:
             "AND next_retry_at IS NOT NULL AND next_retry_at <= ?))",
             (now, scheduled_id, self.MAX_DELIVERY_ATTEMPTS, now),
         )
-        return getattr(cursor, "rowcount", 1) == 1
+        rowcount = getattr(cursor, "rowcount", None)
+        return (
+            isinstance(rowcount, int)
+            and not isinstance(rowcount, bool)
+            and rowcount >= 1
+        )
 
     def mark_dispatched(
         self, scheduled_id: SnowflakeID, message_id: SnowflakeID
@@ -479,6 +555,11 @@ class ScheduledMessageService:
         Returns:
             List of dispatch result dicts with 'scheduled_id', 'message_id', 'status'
         """
+        # Reclaim rows orphaned by a node that died after claiming them, THEN
+        # read the pending set. The reclaim UPDATE is idempotent; the atomic
+        # claim below still elects exactly one sender when several nodes read
+        # the same pending row in the same cron tick.
+        self._reclaim_expired_claims()
         due_messages = self.get_due_messages()
         if not due_messages:
             return []
@@ -501,9 +582,21 @@ class ScheduledMessageService:
         for scheduled in due_messages[: self.MAX_DISPATCH_PER_TICK]:
             scheduled_id = scheduled["id"]
             try:
-                # Claim before doing any external work: this guarded UPDATE is
-                # what stops two workers (or a restart) from double-sending.
-                if not self._claim_due(scheduled_id):
+                # Claim before doing any external work: the conditional UPDATE
+                # is what stops two workers (two nodes, or a restart) from
+                # double-sending. ``_claim_for_dispatch`` is the single-winner
+                # decision for still-'pending' rows with a strict affected-row
+                # guard; ``_claim_due`` additionally covers retry-eligible
+                # failed rows whose backoff has elapsed. Both fail closed when
+                # the driver cannot report a row count.
+                claimed = self._claim_for_dispatch(scheduled_id) or self._claim_due(
+                    scheduled_id
+                )
+                if not claimed:
+                    logger.debug(
+                        f"Scheduled message {scheduled_id} claimed by another "
+                        "node; skipping"
+                    )
                     continue
                 # SECURITY: the channel gate applied when this message was
                 # SCHEDULED is captured authority, not live authority. The

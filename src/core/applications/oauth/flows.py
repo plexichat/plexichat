@@ -111,6 +111,25 @@ def _require_code_owner_active(db, user_id) -> None:
         raise InvalidGrantError("Authorization code owner is not active")
 
 
+def _single_winner_consumed(cursor) -> Optional[bool]:
+    """Affirmative proof that a single-winner conditional UPDATE claimed a row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot say how many
+    rows a write affected; that is NOT proof of a win. Treating it as one lets
+    a second caller mint a fresh credential from an already-consumed token.
+    Only a genuine integer ``>= 1`` counts as a win; ``0`` is a definite lost
+    race; anything else (including ``None``/``-1``/``bool``) fails closed.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    if not isinstance(rowcount, int) or isinstance(rowcount, bool):
+        return None
+    if rowcount >= 1:
+        return True
+    if rowcount == 0:
+        return False
+    return None
+
+
 class OAuth2Flow:
     """Handles OAuth2 authorization flows."""
 
@@ -528,8 +547,12 @@ class OAuth2Flow:
         if code_record["application_id"] != application_id:
             raise InvalidGrantError("Code was not issued to this application")
 
-        if code_record["used"]:
-            raise InvalidGrantError("Authorization code already used")
+        # Verify the code secret in constant time BEFORE exposing any replay
+        # or expiry signal. A stranger who merely guesses a code id must not
+        # learn its state (an existence oracle) or be able to drive a
+        # family-wide revocation (a DoS primitive).
+        if not verify_token_hash(parsed["secret"], code_record["code_hash"]):
+            raise InvalidGrantError("Invalid authorization code")
 
         # Route the stored expiry through the bounded, fail-closed gate used by
         # the email-verification, passkey-challenge and OAuth-state paths. A raw
@@ -537,9 +560,6 @@ class OAuth2Flow:
         # still live (permanent code) or raised TypeError (a 500).
         if is_expired(code_record["expires_at"], self._current_time()):
             raise AuthorizationCodeExpiredError()
-
-        if not verify_token_hash(parsed["secret"], code_record["code_hash"]):
-            raise InvalidGrantError("Invalid authorization code")
 
         if code_record["redirect_uri"] != redirect_uri:
             raise InvalidGrantError("Redirect URI mismatch")
@@ -579,6 +599,18 @@ class OAuth2Flow:
             if not verify_pkce_challenge(presented, stored_challenge):
                 raise InvalidGrantError("PKCE verification failed")
 
+        # SECURITY: authenticated reuse of a single-use authorization code is
+        # a credential-leak signal. The first exchange minted an access +
+        # refresh token pair; raising alone left that replacement pair live so
+        # an attacker who redeemed a stolen code kept a working session after
+        # replay was detected. Revoke every live token for this user on this
+        # application before reporting the replay. All authentication gates
+        # above (client secret, code secret, redirect URI, PKCE) have passed,
+        # so a non-holder cannot trigger a family-wide revocation.
+        if code_record["used"]:
+            self.revoke_user_tokens(application_id, code_record["user_id"])
+            raise InvalidGrantError("Authorization code already used")
+
         # SECURITY: consuming the authorization code and minting its grant is
         # ONE credential transition. SQLite runs with isolation_level=None, so
         # each execute() commits immediately: back-to-back autocommit writes
@@ -595,6 +627,8 @@ class OAuth2Flow:
         )
         if supports_txn:
             self._db.begin_transaction()
+        txn_active = supports_txn
+        replay_detected = False
         try:
             # SECURITY: the app/owner authority verdicts above were computed
             # BEFORE this transaction. A disable/lock committed in that gap
@@ -610,15 +644,19 @@ class OAuth2Flow:
                 "UPDATE app_oauth_codes SET used = 1 WHERE id = ? AND used = 0",
                 (parsed["id"],),
             )
-            # SECURITY: fail closed. If the driver does not expose rowcount we
-            # cannot prove the single-use guard fired, so the exchange MUST
-            # fail rather than risk double-spending the code.
-            rowcount = getattr(cursor, "rowcount", None)
-            if rowcount is None:
+            # SECURITY: fail closed if the driver cannot prove a genuine
+            # single-winner claim: None/-1/bool never count as a win.
+            consumed = _single_winner_consumed(cursor)
+            if consumed is None:
                 raise InvalidGrantError(
                     "Authorization code could not be atomically consumed"
                 )
-            if rowcount == 0:
+            if consumed is False:
+                # A concurrent exchange won the single-use claim after our
+                # fast-path read above and may already have minted the derived
+                # token pair: treat this authenticated loss as a replay and
+                # revoke that family too.
+                replay_detected = True
                 raise InvalidGrantError("Authorization code already used")
 
             scopes = json.loads(code_record["scopes"])
@@ -627,15 +665,22 @@ class OAuth2Flow:
                 code_record["user_id"],
                 scopes,
             )
-            if supports_txn:
+            if txn_active:
                 self._db.commit()
+                txn_active = False
         except Exception:
-            if supports_txn:
+            if txn_active:
                 try:
                     self._db.rollback()
                 except Exception as rb_exc:  # pragma: no cover - driver failure
                     logger.critical("OAuth code exchange rollback failed: %s", rb_exc)
             raise
+        finally:
+            if replay_detected:
+                # Rollback already discarded the no-op consume; revoke the
+                # winning exchange's token family in autocommit so the replay
+                # cannot leave an attacker with a working session.
+                self.revoke_user_tokens(application_id, code_record["user_id"])
 
         logger.info(
             f"Code exchanged for tokens: app {application_id}, user {code_record['user_id']}"
@@ -697,14 +742,26 @@ class OAuth2Flow:
         if token_record["application_id"] != application_id:
             raise InvalidGrantError("Token was not issued to this application")
 
-        if token_record["revoked"]:
-            raise TokenRevokedError()
-
         if not token_record["refresh_token_hash"]:
             raise InvalidGrantError("No refresh token associated")
 
         if not verify_token_hash(parsed["secret"], token_record["refresh_token_hash"]):
             raise InvalidGrantError("Invalid refresh token")
+
+        # SECURITY: authenticated refresh-token reuse is a credential-leak
+        # signal. The conditional consume below makes each refresh token
+        # single-use, but a stolen token redeemed once mints a NEW token pair
+        # that stays live when the victim later presents the same (now
+        # revoked) token and trips reuse detection. Leaving that replacement
+        # pair valid lets an attacker keep a working session after the theft
+        # was detected. Revoke the whole family -- every live token for this
+        # user on this application -- before reporting the replay. This check
+        # runs AFTER secret verification so a stranger who merely guesses a
+        # token id cannot force a family-wide revocation (a DoS primitive) or
+        # learn that the token was revoked (an existence oracle).
+        if token_record["revoked"]:
+            self.revoke_user_tokens(application_id, token_record["user_id"])
+            raise TokenRevokedError()
 
         # A refresh token is a long-lived bearer credential that mints BRAND
         # NEW grants, so it needs the same owner-state gate as authorization
@@ -722,10 +779,10 @@ class OAuth2Flow:
         # SECURITY: consume the refresh token atomically. The ``revoked``
         # check above is only a fast-fail — two concurrent refreshes can both
         # read ``revoked = 0`` before either writes. The conditional UPDATE
-        # plus rowcount guard (mirroring authorization-code exchange) makes
-        # the refresh single-use: exactly one caller can flip revoked from 0
-        # to 1, and everyone else fails. Fail closed when the driver does not
-        # expose rowcount so the single-use guarantee can never be bypassed.
+        # plus strict single-winner guard makes the refresh single-use:
+        # exactly one caller can flip revoked from 0 to 1, and everyone else
+        # fails. Fail closed when the driver does not expose a genuine int
+        # rowcount so the guarantee can never be bypassed.
         # SECURITY: consuming the refresh token and minting its replacement is
         # ONE credential transition. SQLite runs with isolation_level=None, so
         # each execute() commits immediately: back-to-back autocommit writes
@@ -743,17 +800,16 @@ class OAuth2Flow:
         )
         if supports_txn:
             self._db.begin_transaction()
+        txn_active = supports_txn
         try:
             cursor = self._db.execute(
                 "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
                 (parsed["id"],),
             )
-            rowcount = getattr(cursor, "rowcount", None)
-            if rowcount is None:
-                raise InvalidGrantError(
-                    "Refresh token could not be atomically consumed"
-                )
-            if rowcount == 0:
+            consumed = _single_winner_consumed(cursor)
+            if consumed is None:
+                raise InvalidGrantError("Refresh token could not be atomically consumed")
+            if consumed is False:
                 raise InvalidGrantError("Refresh token already used")
 
             scopes = json.loads(token_record["scopes"])
@@ -762,10 +818,11 @@ class OAuth2Flow:
                 token_record["user_id"],
                 scopes,
             )
-            if supports_txn:
+            if txn_active:
                 self._db.commit()
+                txn_active = False
         except Exception:
-            if supports_txn:
+            if txn_active:
                 try:
                     self._db.rollback()
                 except Exception as rb_exc:  # pragma: no cover - driver failure

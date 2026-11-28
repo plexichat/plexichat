@@ -237,9 +237,28 @@ _MAX_ADMIN_DASHBOARD_JS = 2 * 1024 * 1024
 
 
 def _admin_dashboard_js() -> str:
-    """Concatenate the ordered dashboard parts, caching by (name, mtime)."""
+    """Concatenate the ordered dashboard parts, caching by (name, mtime).
+
+    ``glob`` and ``stat`` follow symlinks, so an entry planted under the
+    bundled dashboard directory could redirect both the cache signature and
+    the content read to a file outside that directory (served to any admin
+    visiting the dashboard as JavaScript). The single-asset readers above are
+    confined via ``_admin_static_path``; apply the same containment to every
+    part discovered by the listing: skip symlink entries outright and require
+    the resolved part to stay inside the resolved dashboard directory.
+    """
     parts_dir = _admin_static_path("dashboard")
-    parts = sorted(parts_dir.glob("*.js"))
+    parts_root = parts_dir.resolve()
+    parts: list[Path] = []
+    for candidate in sorted(parts_dir.glob("*.js")):
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(parts_root)
+        except (OSError, ValueError):
+            continue
+        parts.append(resolved)
     signature = tuple((p.name, p.stat().st_mtime_ns) for p in parts)
     if _ADMIN_DASHBOARD_JS_CACHE["signature"] == signature:
         return _ADMIN_DASHBOARD_JS_CACHE["content"]

@@ -129,7 +129,11 @@ class MessagesCRUDBase:
         raise ValueError(f"Unmapped messaging error: {type(e).__name__}")
 
     def _require_alias_send_access(
-        self, addressed_id: int, user_id: int, servers_mod: Any
+        self,
+        addressed_id: int,
+        user_id: int,
+        servers_mod: Any,
+        _channel_ctx: Optional[dict] = None,
     ) -> None:
         """Fail closed when ``addressed_id`` is a server channel's linked
         conversation id used as a URL alias and the caller cannot post there.
@@ -163,10 +167,23 @@ class MessagesCRUDBase:
         lookup = getattr(servers_mod, "get_channel_by_conversation", None)
         if not callable(lookup):
             raise _deny()
-        try:
-            info = lookup(int(addressed_id))
-        except Exception:
-            raise _deny()
+        # The alias automod gate already reverse-resolved this conversation id
+        # into its static backing-channel mapping earlier in the same request.
+        # Reuse only that mapping: the live view/timeout/messages.send checks
+        # below still run on every send, so authz stays fail closed.
+        cached_key = _channel_ctx.get("alias_id") if _channel_ctx is not None else None
+        cached_info = (
+            _channel_ctx.get("alias_channel_info")
+            if cached_key is not None and str(cached_key) == str(addressed_id)
+            else None
+        )
+        if isinstance(cached_info, dict):
+            info = cached_info
+        else:
+            try:
+                info = lookup(int(addressed_id))
+            except Exception:
+                raise _deny()
         if info is None:
             return  # DM/group conversation: participation gates it in messaging
         channel_id = info.get("id") if isinstance(info, dict) else None
@@ -422,7 +439,9 @@ class MessagesCRUDBase:
             # with no backing channel is a genuine DM/group, gated by the
             # messaging layer's participation check.
             if not server_channel_resolved:
-                self._require_alias_send_access(channel_id, user_id, servers_mod)
+                self._require_alias_send_access(
+                    channel_id, user_id, servers_mod, _channel_ctx
+                )
             try:
                 msg = messaging.send_message(
                     user_id=user_id,
@@ -670,7 +689,12 @@ class MessagesCRUDBase:
         return [code for code in candidates if code in known]
 
     def _enforce_channel_slowmode(
-        self, channel_id: int, user_id: int, servers_mod: Any, fail_closed: bool = False
+        self,
+        channel_id: int,
+        user_id: int,
+        servers_mod: Any,
+        fail_closed: bool = False,
+        channel: Any = None,
     ) -> None:
         """Reject sends that violate the channel's slowmode interval.
 
@@ -685,6 +709,12 @@ class MessagesCRUDBase:
         conversation-id alias). Those paths have no second slowmode check to
         fall back to, so an unavailable/broken gate must deny the send instead
         of silently dropping the limit.
+
+        ``channel`` is the channel the send path already resolved. Passing
+        it lets the gate skip its own ``get_channel`` round-trip (an
+        uncached membership probe plus a view-permission check) on every
+        send. The sub-manager ignores a stale/mismatched object and
+        re-resolves authoritatively, so authz and the interval hold.
         """
         checker = getattr(servers_mod, "check_channel_slowmode", None)
         if not servers_mod or checker is None:
@@ -702,7 +732,10 @@ class MessagesCRUDBase:
             return
 
         try:
-            retry_after = checker(user_id, channel_id)
+            if channel is not None:
+                retry_after = checker(user_id, channel_id, channel=channel)
+            else:
+                retry_after = checker(user_id, channel_id)
         except Exception as e:
             outcome = "failing closed" if fail_closed else "failing open"
             logger.warning(
@@ -796,6 +829,12 @@ class MessagesCRUDBase:
             raise _deny()
         channel_id = int(channel_id)
         server_id = int(server_id)
+        if _channel_ctx is not None:
+            # Hand the static reverse-looked-up mapping to the fail-closed
+            # send gate so it does not issue the same query a second time.
+            # Permission/view state is deliberately not cached here.
+            _channel_ctx["alias_id"] = int(addressed_id)
+            _channel_ctx["alias_channel_info"] = info
 
         automod_context = self._build_automod_context(
             channel_id, user_id, content, servers_mod, messaging, source

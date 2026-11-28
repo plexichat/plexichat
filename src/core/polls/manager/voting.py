@@ -214,7 +214,7 @@ class VotingMixin(PollManagerBase):
 
         self._emit_poll_update(poll, user_id, "vote")
 
-        return self.get_results(poll_id, user_id)
+        return self.get_results(poll_id, user_id, poll=poll)
 
     def change_vote(
         self, user_id: SnowflakeID, poll_id: SnowflakeID, option_ids: List[SnowflakeID]
@@ -330,15 +330,29 @@ class VotingMixin(PollManagerBase):
 
         self._emit_poll_update(poll, user_id, "change")
 
-        return self.get_results(poll_id, user_id)
+        return self.get_results(poll_id, user_id, poll=poll)
 
-    def get_results(self, poll_id: SnowflakeID, user_id: SnowflakeID) -> PollResults:
+    def get_results(
+        self,
+        poll_id: SnowflakeID,
+        user_id: SnowflakeID,
+        poll=None,
+    ) -> PollResults:
         """
         Get poll results.
+
+        ``poll`` is an optional same-request prefetch: vote/change_vote
+        already resolved and authorized the FULL poll row via ``get_poll``
+        before writing. Passing that verified row here avoids re-reading
+        the same poll row and re-running the same message/channel authz
+        gate for the identical snapshot. A prefetch that does not belong
+        to ``poll_id`` (or is malformed) is discarded and the original
+        live-gated path runs, so nothing can widen access.
 
         Args:
             poll_id: ID of poll
             user_id: ID of user requesting results
+            poll: already-authorized poll row from this request (optional)
 
         Returns:
             PollResults
@@ -346,21 +360,46 @@ class VotingMixin(PollManagerBase):
         Raises:
             PollNotFoundError: Poll not found
         """
+        prefetched = None
+        if poll is not None:
+            try:
+                if int(getattr(poll, 'id', None)) == int(poll_id):
+                    prefetched = poll
+            except (TypeError, ValueError):
+                prefetched = None
+        fresh_total_voters = None
+
         cache = getattr(self, "_poll_read_cache", None)
         key = None
-        if cache is not None:
-            # Live authz gate FIRST: the channel-access check is cheap and
-            # must not be skipped on a cache hit. Denials are never cached.
-            if not self.can_access_poll(poll_id, user_id):
-                raise PollNotFoundError("Poll not found")
-            key = self._poll_read_key("results", poll_id, user_id)
-            cached = cache.get(key)
-            if cached is not None:
-                return cached
+        if prefetched is None:
+            if cache is not None:
+                # Live authz gate FIRST: the channel-access check is cheap and
+                # must not be skipped on a cache hit. Denials are never cached.
+                if not self.can_access_poll(poll_id, user_id):
+                    raise PollNotFoundError("Poll not found")
+                key = self._poll_read_key("results", poll_id, user_id)
+                cached = cache.get(key)
+                if cached is not None:
+                    return cached
 
-        poll = self.get_poll(poll_id, user_id)
-        if not poll:
-            raise PollNotFoundError("Poll not found")
+            poll = self.get_poll(poll_id, user_id)
+            if not poll:
+                raise PollNotFoundError("Poll not found")
+        else:
+            poll = prefetched
+            # The write happened after this row was read; refresh the
+            # one aggregate the row carries so the result is identical
+            # to a fresh get_poll() while the verified row is reused.
+            try:
+                fresh_total_voters = int(self._voter_stats(user_id, poll_id)[0])
+            except Exception:
+                # Fail closed: never report the stale pre-write headcount.
+                fresh_total_voters = 0
+            if cache is not None:
+                key = self._poll_read_key("results", poll_id, user_id)
+                cached = cache.get(key)
+                if cached is not None:
+                    return cached
 
         # One conditional-aggregation pass over poll_votes yields both the
         # caller's own option ids and the per-option totals. This used to be
@@ -400,10 +439,13 @@ class VotingMixin(PollManagerBase):
                 )
             )
 
-        # Total votes = number of unique participants.  Reuse the value
-        # get_poll() already computed under the same visibility rule rather
-        # than issuing a duplicate COUNT query.
-        total_voters = poll.total_votes if can_see_results else None
+        # Total votes = number of unique participants. The prefetched row
+        # was captured before the write, so use the freshly aggregated
+        # count when present (still gated by the same visibility rule).
+        authoritative_total = (
+            fresh_total_voters if fresh_total_voters is not None else poll.total_votes
+        )
+        total_voters = authoritative_total if can_see_results else None
 
         results = PollResults(
             poll=poll,

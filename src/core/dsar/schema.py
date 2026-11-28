@@ -4,6 +4,7 @@ GDPR Article 20 Right to Data Portability exports.
 """
 
 from src.core.database.core.schema_splitter import split_sql_statements
+import utils.logger as logger
 
 SCHEMA_SQLITE = """
 -- DSAR requests table
@@ -14,6 +15,8 @@ CREATE TABLE IF NOT EXISTS dsar_requests (
     requested_at BIGINT NOT NULL,
     completed_at BIGINT,
     expires_at BIGINT,
+    claimed_at INTEGER,
+    claim_token TEXT,
     format TEXT NOT NULL DEFAULT 'json',
     storage_backend TEXT NOT NULL DEFAULT 'local',
     storage_path TEXT,
@@ -56,3 +59,18 @@ def create_tables(db) -> None:
             db.convert_schema(statement) if hasattr(db, "convert_schema") else statement
         )
         db.execute(converted)
+
+    # Additive migration. ``CREATE TABLE IF NOT EXISTS`` never alters an
+    # existing table, so deployments created before the multi-node expiry
+    # claim gain its two bookkeeping columns here. Idempotent across boots.
+    try:
+        checks = (
+            ("claimed_at", "ALTER TABLE dsar_requests ADD COLUMN claimed_at INTEGER"),
+            ("claim_token", "ALTER TABLE dsar_requests ADD COLUMN claim_token TEXT"),
+        )
+        if hasattr(db, "column_exists"):
+            for column, ddl in checks:
+                if not db.column_exists("dsar_requests", column):
+                    db.execute(ddl)
+    except Exception as exc:
+        logger.debug(f"DSAR claim-column migration skipped: {exc}")

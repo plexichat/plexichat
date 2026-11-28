@@ -192,41 +192,74 @@ def _cache_set_checksum(cache: Any, key: int, checksum: str) -> None:
 
 
 def _invalidate_user_avatar_cache(user_id: int) -> None:
-    """Drop all cached avatar state so a re-upload/deletion is reflected.
+    """Drop cached avatar state only after the shared checksum is deleted.
 
     The route keeps its own in-process checksum cache (``_avatar_checksum_cache``)
     which is never refreshed by the manager, and the manager caches the ETag
     checksum in Valkey under ``user_avatar_checksum:{user_id}``. Both must be
     cleared or clients keep receiving ``304 Not Modified`` for the old avatar.
-    """
-    _avatar_checksum_cache.pop(user_id, None)
-    _avatar_absent_cache.pop(user_id, None)
-    _user_initials_cache.pop(user_id, None)
-    try:
-        from src.core.database import invalidate_pattern
 
-        invalidate_pattern(f"user_avatar_checksum:{user_id}")
+    The authoritative shared delete runs FIRST. A cached GET rehydrates a local
+    miss from the Valkey checksum, so popping local state first left a failed
+    broker delete with the shared copy still live: the very next request
+    rehydrated the stale checksum and served ``304`` for an avatar the caller
+    had already invalidated. Local eviction is now conditional on the shared
+    delete succeeding (fail closed); with no shared tier to reconcile it stays
+    unconditional.
+    """
+    from src.core.database import invalidate_pattern, valkey_available
+
+    shared_key = f"user_avatar_checksum:{user_id}"
+    had_broker = valkey_available()
+    try:
+        removed = invalidate_pattern(shared_key)
     except Exception as e:  # cache invalidation is best-effort
         logger.debug(
             f"Failed to invalidate user avatar checksum cache for {user_id}: {e}"
         )
+        return
+    if had_broker and removed == 0:
+        # The authoritative delete did not complete, so the shared checksum is
+        # still live. Retain local ownership (fail closed) so a retry can
+        # reconcile both tiers and no worker rehydrates a stale value.
+        logger.debug(
+            f"Kept local avatar checksum cache for {user_id}: shared delete failed"
+        )
+        return
+
+    _avatar_checksum_cache.pop(user_id, None)
+    _avatar_absent_cache.pop(user_id, None)
+    _user_initials_cache.pop(user_id, None)
 
 
 def _invalidate_server_icon_cache(server_id: int) -> None:
-    """Drop all cached server-icon state so a re-upload/deletion is reflected."""
-    _icon_checksum_cache.pop(server_id, None)
-    _icon_absent_cache.pop(server_id, None)
-    _server_initials_cache.pop(server_id, None)
-    _icon_payload_cache.pop(server_id, None)
+    """Drop server-icon L1 state only after the shared checksum is deleted.
 
+    Mirrors ``_invalidate_user_avatar_cache``: the authoritative Valkey delete
+    runs before local eviction, and local state is kept when the delete fails
+    so a still-live shared checksum cannot rehydrate a stale icon verdict.
+    """
+    from src.core.database import invalidate_pattern, valkey_available
+
+    shared_key = f"server_icon_checksum:{server_id}"
+    had_broker = valkey_available()
     try:
-        from src.core.database import invalidate_pattern
-
-        invalidate_pattern(f"server_icon_checksum:{server_id}")
+        removed = invalidate_pattern(shared_key)
     except Exception as e:  # cache invalidation is best-effort
         logger.debug(
             f"Failed to invalidate server icon checksum cache for {server_id}: {e}"
         )
+        return
+    if had_broker and removed == 0:
+        logger.debug(
+            f"Kept local icon checksum cache for {server_id}: shared delete failed"
+        )
+        return
+
+    _icon_checksum_cache.pop(server_id, None)
+    _icon_absent_cache.pop(server_id, None)
+    _server_initials_cache.pop(server_id, None)
+    _icon_payload_cache.pop(server_id, None)
 
 
 def invalidate_avatar_caches(user_id: int) -> None:

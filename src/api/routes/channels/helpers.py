@@ -317,12 +317,6 @@ def _channel_to_response(
         if channel_type is not None and channel_type not in CHANNEL_TYPE_ALLOWLIST:
             logger.warning(f"Unknown channel type {channel_type!r}; using text")
             channel_type = "text"
-        if channel_type is not None and channel_type not in CHANNEL_TYPE_ALLOWLIST:
-            logger.warning(f"Unknown channel type {channel_type!r}; using text")
-            channel_type = "text"
-        if channel_type is not None and channel_type not in CHANNEL_TYPE_ALLOWLIST:
-            logger.warning(f"Unknown channel type {channel_type!r}; using text")
-            channel_type = "text"
 
         name = getattr(channel, "name", None)
         server_id = getattr(channel, "server_id", 0)

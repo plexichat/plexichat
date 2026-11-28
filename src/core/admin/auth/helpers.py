@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from src.core.auth.replay import BoundedReplayGuard
 from src.core.auth.tokens import is_expired
 
@@ -514,7 +515,12 @@ def _check_rate_limit(
     # Use the longer lockout window for the shared atomic bucket. This avoids
     # the old cache_get/list/cache_set race and keeps the denial effective
     # across workers without a separate non-atomic lockout key.
-    principal = _admin_login_principal(ip)
+    # Canonicalize the proxy-resolved IP through BOTH shared normalizers:
+    # _admin_login_principal folds invalid/missing sources and equivalent
+    # spellings onto one fixed principal, and canonical_rate_limit_ip further
+    # collapses case / zero-compression / IPv4-mapped / whitespace variants,
+    # so changing the wire spelling of one host cannot mint a fresh budget.
+    principal = canonical_rate_limit_ip(_admin_login_principal(ip))
     allowed, _remaining = check_rate_limit(
         f"admin_login:{principal}", max_attempts, max(window_seconds, lockout_seconds)
     )

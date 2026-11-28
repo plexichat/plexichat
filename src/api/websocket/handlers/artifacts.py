@@ -142,7 +142,17 @@ class ArtifactHandler:
         """
         if not connection.user_id or artifact is None:
             return False
-        if not _artifact_capability_usable(artifact.artifact_type):
+        # PERF-38: the capability verdict is a property of the artifact type
+        # and the global config, not of the viewer. A gateway fan-out resolves
+        # it once per event and stamps it on the checker instance; each
+        # per-viewer scope check then reuses that verdict instead of
+        # re-evaluating the capability for every recipient. Direct callers
+        # (subscribe / re-authorization / federation) leave it unset and keep
+        # the request-local coalesced evaluation below. A false verdict denies.
+        verdict = getattr(self, "_event_capability_verdict", None)
+        if verdict is None:
+            verdict = _artifact_capability_usable(artifact.artifact_type)
+        if not verdict:
             return False
 
         server_id = artifact.server_id
@@ -172,10 +182,16 @@ class ArtifactHandler:
             except Exception:
                 return False
 
-        # row_to_artifact copies artifacts.author_id verbatim. Only a
-        # genuine int author id may attest ownership: a coercible row
-        # value (7.0 / True) would otherwise equal a stranger's id.
-        author_id = artifact.author_id
+        # ``get_artifact`` copies ``author_id`` verbatim from the
+        # authoritative ``artifacts.author_id`` column. Only a genuine int
+        # id may attest personal-artifact ownership: a coercible value
+        # (7.0, True, "7") would compare equal to a different caller's
+        # genuine integer id and grant that stranger view/edit/relay
+        # authority over somebody else's artifact on the gateway
+        # (opcodes 60/62 and every subscription re-authorization pass).
+        # ``type()`` (not ``isinstance``) also rejects bool. The defensive
+        # ``getattr`` tolerates an artifact row missing the attribute.
+        author_id = getattr(artifact, "author_id", None)
         if type(author_id) is not int or type(connection.user_id) is not int:
             return False
         return author_id == connection.user_id

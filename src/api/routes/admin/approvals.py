@@ -55,6 +55,24 @@ def _parse_approved_by(raw) -> List[int]:
     return ids
 
 
+def _safe_text(value):
+    """Normalise a stored free-text approval column before it reaches a client.
+
+    ``action_type``, ``target_type``, ``action_details``, ``status`` and
+    ``rejection_reason`` in ``admin_approvals`` (and ``comment`` in
+    ``admin_approval_comments``) are admin-supplied free text. The write path
+    already strips control characters from ``target_type`` before it reaches
+    the single-line audit sink, but the read paths returned those same stored
+    columns verbatim. A C0/C1, line-separator or bidi character can therefore
+    forge a row in an admin client or split a downstream parser. Normalise at
+    the single read boundary used by both the dict-row and tuple-row branches.
+    ``None`` is preserved so the response shape does not change.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
+
+
 def _serialize_approval_row(row) -> dict:
     """Serialize an ``admin_approvals`` row, stringifying snowflake ids.
 
@@ -78,16 +96,16 @@ def _serialize_approval_row(row) -> dict:
     return {
         "id": str(get("id", 0)),
         "requested_by": str(requested_by) if requested_by is not None else None,
-        "action_type": get("action_type", 2),
-        "target_type": get("target_type", 3),
+        "action_type": _safe_text(get("action_type", 2)),
+        "target_type": _safe_text(get("target_type", 3)),
         "target_id": str(target_id) if target_id is not None else None,
-        "action_details": redact_secrets(get("action_details", 5)),
-        "status": get("status", 6),
+        "action_details": redact_secrets(_safe_text(get("action_details", 5))),
+        "status": _safe_text(get("status", 6)),
         "required_approvals": get("required_approvals", 7),
         "current_approvals": get("current_approvals", 8),
         "approved_by": get("approved_by", 9),
         "rejected_by": str(rejected_by) if rejected_by is not None else None,
-        "rejection_reason": redact_secrets(get("rejection_reason", 11)),
+        "rejection_reason": redact_secrets(_safe_text(get("rejection_reason", 11))),
         "expires_at": get("expires_at", 12),
         "created_at": get("created_at", 13),
         "updated_at": get("updated_at", 14),
@@ -818,6 +836,27 @@ async def cancel_approval(request: Request, approval_id: SnowflakeIDParam):
                 },
             )
 
+    # SECURITY: the check above samples the authority predicate (requester
+    # ownership OR super-admin scope) from a read snapshot. The super-admin
+    # decision is derived from the actor's assigned roles, so a concurrent
+    # demotion in the gate->write window used to let a former super admin
+    # cancel somebody else's approval using the stale grant. The conditional
+    # UPDATE below re-asserts that exact predicate in its WHERE: the ownership
+    # half is recomputed from the row being written and the super-admin half
+    # from the authoritative role tables *as the write executes*. A lost race
+    # matches zero rows, so the existing rowcount guard denies with 409 before
+    # any cache invalidation, audit row or alert side effect. Fixed SQL text;
+    # the actor id is a bound parameter.
+    authority_guard_sql = (
+        " AND (CAST(? AS BIGINT) = requested_by "
+        "OR EXISTS (SELECT 1 FROM admin_roles car "
+        "JOIN admin_role_assignments caa ON caa.role_id = car.id "
+        "WHERE caa.admin_id = CAST(? AS BIGINT) "
+        "AND (car.permissions LIKE '%\"*\":true%' "
+        "OR car.permissions LIKE '%\"*\": true%')))"
+    )
+    authority_guard_params = (admin_id, admin_id)
+
     now = int(time.time() * 1000)
 
     # SECURITY: the SELECT above is only an advisory check. Without a guard on
@@ -827,12 +866,11 @@ async def cancel_approval(request: Request, approval_id: SnowflakeIDParam):
     # compare-and-swap on the exact status we observed so a stale cancel can
     # never overwrite a newer state.
     cursor = db.execute(
-        """
-        UPDATE admin_approvals
-        SET status = 'cancelled', updated_at = ?
-        WHERE id = ? AND status = 'pending'
-    """,
-        (now, approval_id),
+        "UPDATE admin_approvals "
+        "SET status = 'cancelled', updated_at = ? "
+        "WHERE id = ? AND status = 'pending'"
+        + authority_guard_sql,
+        (now, approval_id, *authority_guard_params),
     )
     if getattr(cursor, "rowcount", 0) <= 0:
         raise HTTPException(
@@ -998,7 +1036,7 @@ async def get_approval_comments(
             {
                 "id": str(c["id"]),
                 "admin_id": str(c["admin_id"]) if c["admin_id"] is not None else None,
-                "comment": redact_secrets(c["comment"]),
+                "comment": redact_secrets(_safe_text(c["comment"])),
                 "created_at": c["created_at"],
             }
             for c in comments

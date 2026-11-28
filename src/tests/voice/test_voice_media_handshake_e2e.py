@@ -37,7 +37,7 @@ CONNECT_TIMEOUT_S = 15.0
 
 # A syntactically valid, non-loopback host candidate. The manager's ICE
 # validator rejects loopback, so this is the shape a real client would send.
-HOST_CANDIDATE = "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host"
+HOST_CANDIDATE = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host"
 
 
 class _ToneTrack(MediaStreamTrack):
@@ -212,7 +212,7 @@ async def test_trickled_candidate_reaches_the_sfu_media_plane(wired_call):
         # aiortc records it asynchronously on the ICE transport.
         await wait_until_async(
             lambda: any(
-                candidate.ip == "192.168.1.100" and candidate.port == 54321
+                candidate.ip == "8.8.8.8" and candidate.port == 54321
                 for candidate in _remote_candidates(peer.pc)
             ),
             timeout=5.0,
@@ -225,7 +225,7 @@ async def test_trickled_candidate_reaches_the_sfu_media_plane(wired_call):
         # ...and it is still recorded on the signaling connection.
         connection = signaling._get_manager()._connections[owner.id]
         assert any(
-            "192.168.1.100" in candidate.candidate
+            "8.8.8.8" in candidate.candidate
             for candidate in connection.ice_candidates
         )
     finally:

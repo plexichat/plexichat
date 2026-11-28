@@ -39,13 +39,14 @@ def _json_loads(value: Any) -> Any:
 def _artifact_field_for_request(prefix: str, values: tuple, loader) -> Any:
     """Derive one stored artifact field at most once per request.
 
-    A single export request normalizes the same stored payload field twice:
+    A single export request derives the same stored payload field twice:
     ``_artifact_export_text`` extracts readable text for the response body and
-    ``_artifact_export_html`` renders the download document from that same
-    field. Memoise the derivation by a digest of the values the renderer reads
+    bounded summary, and ``_artifact_export_html`` renders the download
+    document from that same field; both normalize the identical JSON blob.
+    Memoise the derivation by a digest of exactly the values the renderer reads,
     so one export pays a single parse instead of two. The key never holds the
-    content itself, and a changed field is a different key, so no stale text
-    can cross requests.
+    content itself, and a changed field maps to a different key, so no stale
+    value can cross requests.
     """
     parts: List[str] = []
     for value in values:

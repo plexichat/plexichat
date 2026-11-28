@@ -315,6 +315,8 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
             # Bulk delete must not be a bypass of the single-delete view gate:
             # being a participant in a server channel's conversation proves
             # only server membership, not channels.view on a private channel.
+            # The id range check above runs first so a malformed id is a 400
+            # instead of a 404 that discloses whether the channel exists.
             _require_channel_view(cid, current_user.user_id, api.get_servers())
 
             deleted = messaging.delete_messages_bulk(

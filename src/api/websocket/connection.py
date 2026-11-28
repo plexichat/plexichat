@@ -43,6 +43,18 @@ MAX_SERIALIZE_CACHE_ENTRIES = 16
 MAX_SHARED_SERIALIZE_ENTRIES = 128
 _shared_serialize_cache: "OrderedDict[int, Tuple[Any, bytes]]" = OrderedDict()
 
+#: Bounded cache of scrubbed frame variants.  A fan-out may hand the SAME
+#: frame object to many viewers with different intent masks.  Every viewer
+#: denied the privileged content needs the byte-identical scrubbed copy, so
+#: rebuilding it per socket produces N distinct-but-identical frames and the
+#: identity-keyed serialization cache misses for all of them.  Cache one
+#: scrubbed frame per (frame identity, privileged fields, scope); the entry
+#: keeps a strong ref to the frame so id() cannot be recycled, and the identity
+#: check on lookup makes the hit exact.  Frames authorized for the content are
+#: never cached -- they keep the original object and its own serialization.
+MAX_SCRUBBED_FRAME_ENTRIES = 128
+_scrubbed_frame_cache: "OrderedDict[tuple, Tuple[Any, Any]]" = OrderedDict()
+
 
 #: Frame types whose ``d`` carries the message body as an OPTIONAL field on top
 #: of a base-authorized payload. Delivery of these frames is gated by a base
@@ -102,11 +114,26 @@ def _scrub_privileged_frame_fields(data: Any, intents: Any) -> Any:
 
     if validate_intents(intents) and should_include_message_content(intents, is_dm):
         return data
+    # PERF: the authorization decision above depends only on the shared ``d``
+    # object and the viewer's intent mask, so all viewers denied the content
+    # need the same scrubbed frame. Reuse one cached copy per (frame, fields,
+    # scope) rather than rebuilding a fresh dict for every socket: a fan-out to
+    # N denied viewers used to pay N dict rebuilds and N json.dumps calls. The
+    # authorized branch above still returns the original frame untouched, so
+    # viewer-specific field stripping is unchanged.
+    scrub_key = (id(data), tuple(fields), is_dm)
+    cached = _scrubbed_frame_cache.get(scrub_key)
+    if cached is not None and cached[0] is data:
+        _scrubbed_frame_cache.move_to_end(scrub_key)
+        return cached[1]
     scrubbed = dict(payload)
     for key in fields:
         scrubbed[key] = None
     out = dict(data)
     out["d"] = scrubbed
+    if len(_scrubbed_frame_cache) >= MAX_SCRUBBED_FRAME_ENTRIES:
+        _scrubbed_frame_cache.popitem(last=False)
+    _scrubbed_frame_cache[scrub_key] = (data, out)
     return out
 
 

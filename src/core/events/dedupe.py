@@ -17,6 +17,12 @@ receiver checks/records on ingestion, sharing one registry so a worker
 recognises its own echoes without relying solely on the ``sw`` tag.  The
 registry is hard-bounded (``max_entries``) and time-bounded (``ttl_sec``),
 so it cannot become an unbounded "retained message" memory leak.
+
+Seen ids are additionally scoped by a worker generation. A restart /
+identity rebind advances that generation, so an id remembered by a
+previous incarnation cannot suppress a legitimate re-delivery of the
+same event type with the same id. Advancing the generation drops the
+old-epoch entries instead of retaining them forever.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 #: Hard ceiling for the cumulative observability counters.  A long-lived
 #: worker can ingest billions of events; the registry's ``_seen`` set is capped
@@ -35,6 +41,11 @@ from typing import Dict, Union
 #: counter means "at least MAX_COUNTER" instead of an exact total.  The
 #: dedupe decisions themselves are untouched by this bound.
 MAX_COUNTER = (1 << 32) - 1
+
+#: Upper bound for a publisher-stamped monotonic order value (milliseconds
+#: since the epoch in production). Bools are rejected separately because
+#: ``bool`` subclasses ``int``; values outside this range are legacy/unordered.
+MAX_ORDER_VALUE = (1 << 63) - 1
 
 
 class CrossWorkerDedupe:
@@ -58,6 +69,17 @@ class CrossWorkerDedupe:
         self._max_counter = max(1, int(max_counter))
         self._seen: "OrderedDict[str, float]" = OrderedDict()
         self._lock = threading.Lock()
+        # Worker generation. A restart / identity rebind advances it so
+        # ids remembered by a previous incarnation cannot suppress a
+        # legitimate re-delivery of the same type with the same id.
+        # Bounded: a single integer, never a growing id history.
+        self._epoch = 0
+        # Per-resource monotonic watermark for cross-worker deliveries.
+        # This registry belongs to ONE worker instance, so the watermarks do
+        # not leak between in-process peers. Bounded exactly like ``_seen``.
+        self._watermarks: "OrderedDict[str, int]" = OrderedDict()
+        self._stale_drops = 0
+        self._stale_drops_saturated = False
         # Observability counters — surface via health/dashboards.  These are
         # saturating (see ``MAX_COUNTER``) so they cannot grow without reset
         # over a long-lived worker's lifetime.
@@ -77,7 +99,7 @@ class CrossWorkerDedupe:
         if not event_id:
             return
         with self._lock:
-            self._store(event_id)
+            self._store(self._key(event_id))
 
     def is_duplicate(self, event_id: str) -> bool:
         """Return ``True`` if ``event_id`` was seen recently; record if new.
@@ -89,11 +111,72 @@ class CrossWorkerDedupe:
             return False
         with self._lock:
             self._sweep_expired_locked()
-            if event_id in self._seen:
+            key = self._key(event_id)
+            if key in self._seen:
                 self._record_duplicate_locked()
                 return True
-            self._store(event_id)
+            self._store(key)
             return False
+
+    def is_stale(self, key: str, version: object) -> bool:
+        """True when ``version`` predates the newest delivery for ``key``.
+
+        ``key`` identifies one logical resource on the bus (a resource id such
+        as ``artifact_id:<id>``), and ``version`` is the monotonic value the
+        publishing worker stamped in the envelope. A delayed peer delivery of
+        an older artifact/workbook revision (or of a delete that predates a
+        re-add) must not overwrite newer state on this node, so the receiver
+        drops it before fan-out.
+
+        Missing, non-integer, boolean or out-of-range versions are treated as
+        unordered legacy envelopes and are allowed through (duplicate-by-id
+        suppression still applies). That keeps mixed-version workers working
+        and, importantly, never turns a security event into a fail-open drop.
+        The watermark registry is FIFO-bounded by ``max_entries``, so it cannot
+        become an unbounded retained-resource map.
+        """
+        if not key or isinstance(version, bool) or not isinstance(version, int):
+            return False
+        if version < 0 or version > MAX_ORDER_VALUE:
+            return False
+        with self._lock:
+            previous = self._watermarks.get(key)
+            if previous is not None and version < previous:
+                if self._stale_drops >= self._max_counter:
+                    self._stale_drops_saturated = True
+                else:
+                    self._stale_drops += 1
+                return True
+            if key in self._watermarks:
+                del self._watermarks[key]
+            self._watermarks[key] = version
+            while len(self._watermarks) > self._max_entries:
+                self._watermarks.popitem(last=False)
+            return False
+
+    def watermark(self, key: str) -> Optional[int]:
+        """Current monotonic watermark for ``key`` (tests/observability)."""
+        with self._lock:
+            return self._watermarks.get(key)
+
+    def _key(self, event_id: str) -> str:
+        """Epoch-scoped storage key for ``event_id``. Lock held by callers."""
+        return f"{self._epoch}:{event_id}"
+
+    def bump_epoch(self) -> int:
+        """Advance the worker generation, dropping prior-incarnation ids.
+
+        A worker restart (identity rebind) must not let a still-live id
+        from the previous incarnation suppress a legitimate re-delivery
+        of the same event type with the same id. Clearing on the bump
+        also keeps retention bounded: old-epoch ids are freed, not
+        accumulated. The public call shape of ``is_duplicate(event_id)``
+        is unchanged, so legacy peers and test doubles keep working.
+        """
+        with self._lock:
+            self._epoch += 1
+            self._seen.clear()
+            return self._epoch
 
     def _record_duplicate_locked(self) -> None:
         """Bump the duplicate counter with a hard ceiling.  Lock held."""
@@ -152,10 +235,14 @@ class CrossWorkerDedupe:
         """
         with self._lock:
             self._seen.clear()
+            self._epoch = 0
+            self._watermarks.clear()
             self._duplicates = 0
             self._evictions = 0
+            self._stale_drops = 0
             self._duplicates_saturated = False
             self._evictions_saturated = False
+            self._stale_drops_saturated = False
 
     def metrics(self) -> Dict[str, Union[int, bool]]:
         """Return a snapshot of the dedupe cache size and counters.
@@ -173,7 +260,10 @@ class CrossWorkerDedupe:
                 "evictions": self._evictions,
                 "duplicates_saturated": self._duplicates_saturated,
                 "evictions_saturated": self._evictions_saturated,
+                "stale_drops": self._stale_drops,
+                "stale_drops_saturated": self._stale_drops_saturated,
                 "max_counter": self._max_counter,
+                "epoch": self._epoch,
             }
 
 
