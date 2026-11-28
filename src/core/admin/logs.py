@@ -53,7 +53,9 @@ def get_log_dir() -> Path:
 
     if not log_dir:
         # Fallback to default
-        log_dir = Path.home() / ".plexichat" / "logs"
+        from src.runtime_paths import logs_base_dir
+
+        log_dir = logs_base_dir()
     else:
         log_dir = Path(os.path.expanduser(log_dir))
 

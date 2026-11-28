@@ -29,9 +29,9 @@ def test_default_config_uses_expected_branding_and_paths():
     config = get_default_config()
 
     assert config["application"]["name"] == "Plexichat"
-    assert config["database"]["path"] == str(
-        Path.home() / ".plexichat" / "data" / "plexichat.db"
-    )
+    from src.runtime_paths import data_base_dir
+
+    assert config["database"]["path"] == str(data_base_dir() / "plexichat.db")
     # dbname uses interpolation: ${POSTGRES_DBNAME:-plexichat}
     assert config["database"]["postgres"]["dbname"] == "${POSTGRES_DBNAME:-plexichat}"
     assert config["valkey"]["key_prefix"] == "plexichat:"

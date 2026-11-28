@@ -9,11 +9,11 @@ You configure media under the `media` key in `config.yaml`.
 ```yaml
 media:
   storage_backend: "local"
-  local_path: "~/.plexichat/media"
+  local_path: "$XDG_DATA_HOME/plexichat/media"
   local_url: "/media"
 ```
 
-Defaults use `~/.plexichat` as the home directory. See `src/config_defaults.py` for the `home_dir` definition.
+Defaults use the platform data directory: `$XDG_DATA_HOME/plexichat` on a fresh Linux install, or `~/.plexichat/data` for an existing legacy install. See `src/runtime_paths.py` for the authoritative resolver and source-tree guard.
 
 ## Choose a storage backend
 
@@ -39,13 +39,13 @@ Local storage writes files to the filesystem. Use it for development or single-s
 ```yaml
 media:
   storage_backend: "local"
-  local_path: "~/.plexichat/media"
+  local_path: "$XDG_DATA_HOME/plexichat/media"
   local_url: "/media"
 ```
 
 | Field | Default | Description |
 |---|---|---|
-| `local_path` | `~/.plexichat/media` | Filesystem path where the server stores media. The value comes from `home_dir / "media"` in `src/config_defaults.py`. |
+| `local_path` | `$XDG_DATA_HOME/plexichat/media` | Filesystem path where the server stores media. A relative value is anchored to the data base (never the CWD) and must resolve outside the source checkout; see `src/runtime_paths.py`. |
 | `local_url` | `/media` | URL prefix where the server serves media. |
 
 Do not use the stale nested keys `media.local.path` or `media.local.url_prefix`. The correct flat keys are `media.local_path` and `media.local_url` as defined in `src/config_defaults.py`.
@@ -56,10 +56,10 @@ Additional directory keys are available under `media` :
 
 ```yaml
 media:
-  data_dir: "~/.plexichat/data"
-  logs_dir: "~/.plexichat/logs"
-  media_dir: "~/.plexichat/media"
-  temp_dir: "~/.plexichat/temp"
+  data_dir: "$XDG_DATA_HOME/plexichat"
+  logs_dir: "$XDG_STATE_HOME/plexichat/logs"
+  media_dir: "$XDG_DATA_HOME/plexichat/media"
+  temp_dir: "$XDG_CACHE_HOME/plexichat"
   encrypt_at_rest: true
 ```
 
@@ -291,3 +291,29 @@ Do not use the stale keys `media.external_proxy.enabled` or `media.external_prox
 *   [Deployment guide](../getting-started.md) — Deployment and CDN integration.
 *   [Security best practices](../../security.md) — File upload security.
 *   [Voice configuration](config-voice.md) — Voice and video file handling.
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

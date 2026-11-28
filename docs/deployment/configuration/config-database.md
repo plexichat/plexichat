@@ -52,10 +52,10 @@ load.
 ```yaml
 database:
   type: sqlite
-  path: /root/.plexichat/data/plexichat.db
+  path: $XDG_DATA_HOME/plexichat/plexichat.db
 ```
 
-The default path is `~/.plexichat/data/plexichat.db`. For production, use
+The default path is `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy installs keep `~/.plexichat/data/plexichat.db`). For production, use
 an absolute path such as `/var/lib/plexichat/plexichat.db` and ensure the
 application user can read and write the directory.
 
@@ -194,7 +194,7 @@ track execution time trends.
 database:
   migrations:
     auto_migrate: true
-    migration_dir: /root/.plexichat/migrations
+    migration_dir: $XDG_CONFIG_HOME/plexichat/migrations
     irreversible_migration_delay_days: 7
 ```
 
@@ -218,3 +218,29 @@ Best practices for production:
 * [Authentication configuration](config-authentication.md)
 * [Valkey configuration](config-valkey.md)
 * [Getting started](../getting-started.md)
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

@@ -34,7 +34,7 @@ Place these options before the subcommand. They apply to all subcommands.
 
 | Option | Description |
 |---|---|
-| `--config PATH` | Path to a custom YAML configuration file. If you omit this flag, the server auto-detects `~/.plexichat/config/config.yaml` first, then `./config/config.yaml` (`src/server/config_loader.py`). |
+| `--config PATH` | Path to a custom YAML configuration file. If you omit this flag, the server auto-detects the user config (`$XDG_CONFIG_HOME/plexichat/config.yaml`, or legacy `~/.plexichat/config/config.yaml`), then `/etc/plexichat/config.yaml`, then `./config/config.yaml` (`src/server/config_loader.py`). |
 | `--host HOST` | Override the server bind address. Default `127.0.0.1` from `server.host` (`src/config_defaults.py`). |
 | `--port PORT` | Override the server port. Default `8000` from `server.port` (`src/config_defaults.py`). |
 
@@ -43,6 +43,8 @@ Environment variable alternatives:
 | Variable | Overrides |
 |---|---|
 | `PLEXICHAT_CONFIG` | Config file path (alternative to `--config`) |
+| `PLEXICHAT_CONFIG_DIR` | User config base directory (XDG on Linux, legacy `~/.plexichat/config`) |
+| `PLEXICHAT_DATA_DIR` | Runtime data base directory (XDG on Linux, legacy `~/.plexichat/data`) |
 | `HOST` | Bind address (`server.host`) |
 | `PORT` | Port (`server.port`) |
 
@@ -68,7 +70,7 @@ python main.py --config production.yaml start
 
 The server does the following, in order:
 
-1. Create data directories under `~/.plexichat/` (`data`, `logs`, `media`, `temp`, `config`).
+1. Create the runtime directories under the platform bases (`data`, `logs`, `media`, `temp`, `config`): XDG directories on a fresh Linux install, the legacy `~/.plexichat/` layout for an existing install. Paths resolving into the source checkout are refused.
 2. Load configuration from `--config`, `PLEXICHAT_CONFIG`, or the auto-detected path.
 3. Set up logging and security key checks.
 4. Validate configuration types.
@@ -130,8 +132,8 @@ python main.py create-config
 
 The command writes to the first writable location in the search order:
 
-1. `~/.plexichat/config/config.yaml` (preferred)
-2. `<project_root>/config/config.yaml` (fallback)
+1. `$XDG_CONFIG_HOME/plexichat/config.yaml` (preferred; legacy `~/.plexichat/config/config.yaml` for existing installs)
+   The read-only system directory `/etc/plexichat/` and the source checkout are never write targets.
 
 If a file already exists at the chosen location, the command does nothing and reports the existing path (`src/cli/main.py`).
 
@@ -230,6 +232,8 @@ In addition to the global options, these variables affect server behavior:
 | Variable | Purpose |
 |---|---|
 | `PLEXICHAT_CONFIG` | Config file path (alternative to `--config`). |
+| `PLEXICHAT_CONFIG_DIR` | User config base directory (XDG on Linux, legacy `~/.plexichat/config`). |
+| `PLEXICHAT_DATA_DIR` | Runtime data base directory (XDG on Linux, legacy `~/.plexichat/data`). |
 | `PLEXICHAT_SYSTEM_KEY` | Root system encryption key. |
 | `PLEXICHAT_MESSAGE_KEY` | Message encryption key. |
 | `PLEXICHAT_SMTP_PASSWORD` | SMTP password for email. |
@@ -285,3 +289,29 @@ python main.py migrate-kek --kek-keyring message_keyring.json \
 ```
 
 For subcommand-specific flags, run `python main.py <subcommand> --help`.
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

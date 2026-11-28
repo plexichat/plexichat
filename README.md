@@ -50,7 +50,15 @@ Useful commands:
 | `python main.py pre-flight` | Validate config without starting |
 | `python main.py --help` | List CLI options |
 
-The server stores data in `~/.plexichat/` and exposes:
+On Linux, runtime data lives under `$XDG_DATA_HOME/plexichat` (fallback
+`~/.local/share/plexichat`), config under `$XDG_CONFIG_HOME/plexichat`
+(fallback `~/.config/plexichat`), and logs under
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`).
+Existing installs with `~/.plexichat` keep that layout (with a one-time
+warning). On macOS and Windows the historic home-based layout is unchanged.
+All directory-producing config paths are resolved against these bases, never
+the process working directory, and a path landing inside the source checkout
+is rejected. The server exposes:
 
 * API at `http://127.0.0.1:8000/api/v1` (`api.api_prefix` in `src/config_defaults.py:130`)
 * WebSocket gateway at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`))
@@ -61,11 +69,16 @@ The server stores data in `~/.plexichat/` and exposes:
 
 Plexichat loads configuration in this order (later sources override earlier ones):
 
-1. `config/config.yaml` in the repository
-2. `~/.plexichat/config/config.yaml` (user home)
-3. Environment variables such as `PLEXICHAT_CONFIG`, `PLEXICHAT_SYSTEM_KEY`, `POSTGRES_PASSWORD`, and `VALKEY_PASSWORD`
+1. `config/config.yaml` in the repository (last development fallback)
+2. `/etc/plexichat/config.yaml` (read-only system config, Linux only)
+3. `$XDG_CONFIG_HOME/plexichat/config.yaml` (user config; legacy `~/.plexichat/config/config.yaml` for existing installs)
+4. Environment variables such as `PLEXICHAT_CONFIG`, `PLEXICHAT_DATA_DIR`, `PLEXICHAT_CONFIG_DIR`, `PLEXICHAT_SYSTEM_KEY`, `POSTGRES_PASSWORD`, and `VALKEY_PASSWORD`
 
-If you set `PLEXICHAT_CONFIG`, it points directly to the file you want to use (see `docker-compose.yml:167`).
+If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
+file you want to use and takes precedence over every search location (see
+`docker-compose.yml:167`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+override the data/config base directories. See [configuration](docs/configuration.md)
+for full precedence and migration details.
 
 ### Core settings
 
@@ -74,7 +87,7 @@ If you set `PLEXICHAT_CONFIG`, it points directly to the file you want to use (s
 | `server.host` | `127.0.0.1` | Bind address (`src/config_defaults.py:70`) |
 | `server.port` | `8000` | HTTP port |
 | `api.api_prefix` | `/api/v1` | Prefix for all REST routes (`src/config_defaults.py:130`) |
-| `tls.enabled` | `false` | Enable TLS; cert paths default to `~/.plexichat/certs/` (`src/config_defaults.py:621`) |
+| `tls.enabled` | `false` | Enable TLS; cert paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (legacy `~/.plexichat/certs/`) |
 | `voice.sfu_backend` | `aiortc` | SFU backend: `aiortc`, `mediasoup`, or `janus` (`src/config_defaults.py:396`) |
 | `database.type` | `sqlite` | `sqlite` for development, `postgres` for production |
 | `valkey.enabled` | `false` | Set `true` when you run multiple workers |
@@ -280,3 +293,29 @@ pipeline merges `dev` into `master`, and `master` then marks the merge as
 `<version>-build<pipeline id>` (`1.0.0-build<pipeline id>` today, since the tag
 is derived from this constant). See
 `docs/deployment/versioning.md#release-flow`.
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

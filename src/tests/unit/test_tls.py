@@ -19,9 +19,10 @@ class TestTLSModule:
     def test_get_default_cert_dir(self):
         """Test default certificate directory path."""
         from src.core.tls import get_default_cert_dir
+        from src.runtime_paths import config_base_dir
 
         cert_dir = get_default_cert_dir()
-        assert cert_dir == Path.home() / ".plexichat" / "certs"
+        assert cert_dir == config_base_dir() / "certs"
 
     @patch("src.core.tls.config")
     def test_is_tls_enabled_false_by_default(self, mock_config):

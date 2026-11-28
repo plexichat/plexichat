@@ -4,6 +4,8 @@ import sys
 import utils.logger as logger
 import utils.config as config
 
+from src.runtime_paths import logs_base_dir
+
 
 def handle_migrate_db(project_root: str, dry_run: bool = False) -> None:
     from src.core.database import Database
@@ -13,7 +15,7 @@ def handle_migrate_db(project_root: str, dry_run: bool = False) -> None:
 
     log_config = config.get("logging", {})
     media_config = config.get("media", {})
-    log_dir = media_config.get("logs_dir", os.path.join(project_root, "logs"))
+    log_dir = media_config.get("logs_dir", str(logs_base_dir()))
     log_dir = os.path.expanduser(log_dir)
 
     logger.setup(

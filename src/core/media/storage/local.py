@@ -8,6 +8,8 @@ from typing import BinaryIO, Tuple
 
 import utils.logger as logger
 
+from src.runtime_paths import data_base_dir, guard_path, resolve_config_path
+
 from src.core.security.hardening import HardeningViolation, safe_join
 
 from .base import StorageBackendBase
@@ -30,7 +32,16 @@ class LocalStorage(StorageBackendBase):
             base_path: Base directory for file storage
             base_url: Base URL prefix for serving files
         """
-        self._base_path = os.path.abspath(base_path)
+        expanded = os.path.expanduser(base_path)
+        if os.path.isabs(expanded):
+            self._base_path = os.path.abspath(expanded)
+        else:
+            self._base_path = str(
+                resolve_config_path(
+                    "media.local_path", expanded, base=data_base_dir()
+                )
+            )
+        guard_path("media.local_path", self._base_path)
         self._base_url = base_url.rstrip("/")
 
         os.makedirs(self._base_path, exist_ok=True)
