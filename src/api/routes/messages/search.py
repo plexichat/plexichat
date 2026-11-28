@@ -3,6 +3,7 @@ Message search routes - Search messages in channels.
 """
 
 from src.core.security.hardening import parse_id
+from src.core.messaging.render_generation import get as get_render_generation
 
 from typing import List
 from fastapi import APIRouter, HTTPException, Depends, Query
@@ -52,12 +53,19 @@ async def _search_messages_cached(
     content: str,
     limit: int,
     current_user: TokenInfo,
+    generation: int,
 ) -> List[MessageResponse]:
     """Data-only cold path for a channel message search.
 
     Callers must have already applied the live participant gate. The core
     search enforces it again on this cold path as defence in depth, but that
     check cannot protect a cache hit -- hence the route-level gate.
+
+    ``generation`` is not read here: it exists solely so the credential-
+    scoped cache key also carries the conversation's render generation.
+    Every message write bumps that generation (see
+    ``MessageRepository.invalidate_conversation_cache``), so a page
+    memoized before an edit/delete can never be replayed after it.
     """
     messaging = api.get_messaging()
     auth = api.get_auth()
@@ -331,6 +339,7 @@ async def search_messages(
             content=content,
             limit=limit,
             current_user=current_user,
+            generation=get_render_generation(conv_id),
         )
     except HTTPException:
         raise
