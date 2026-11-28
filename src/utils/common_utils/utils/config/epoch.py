@@ -8,10 +8,14 @@ bump this monotonic counter after a config change; readers fold it into the
 version they check and reload from source when it moves.
 
 The backend is pluggable so tests can inject an in-memory counter. Production
-uses a Valkey ``INCR`` and degrades to local-only increments when Valkey is
-unavailable. A failure never widens policy: a read error keeps the last known
-value (the previous local-only behaviour), and a failed reload raises instead
-of caching a stale verdict.
+uses a Valkey ``INCR``; when Valkey is unavailable the backend reports no
+shared value and the counter degrades to local-only increments (the accepted
+single-instance behaviour). A failed *broadcast* is different: the backend
+raising means the new epoch never reached sibling workers, so ``bump()`` raises
+``ConfigEpochBroadcastError`` rather than returning a locally-advanced version
+that would let a writer report success while peers stay stale. A read error
+keeps the last known value, and a failed reload raises instead of caching a
+stale verdict.
 """
 
 from __future__ import annotations
@@ -22,6 +26,16 @@ from typing import Any, Optional
 
 EPOCH_KEY = "plexichat:config:epoch"
 _MIRROR_TTL_SECONDS = 0.25
+
+
+class ConfigEpochBroadcastError(RuntimeError):
+    """A config change could not be published to sibling workers.
+
+    Raised when the shared-epoch backend fails while bumping. Returning a
+    locally-advanced version in that case would let ``ConfigLoader.set()``
+    report a successful write while every other worker kept serving the old
+    document until its own file copy changed.
+    """
 
 
 class _ValkeyConfigEpochBackend:
@@ -63,11 +77,21 @@ class SharedConfigEpoch:
         self._checked_at: Optional[float] = None
 
     def bump(self) -> int:
-        """Advance the counter after a config change; return the new version."""
+        """Advance the counter after a config change; return the new version.
+
+        Fail closed on a broadcast error: a backend exception means the epoch
+        never reached the shared bus, so sibling workers would keep serving the
+        old config. The caller must learn about that instead of receiving a
+        locally-advanced version that looks like a successful propagation. A
+        backend that reports "unavailable" (returns ``None``) remains the
+        single-instance, local-only degradation; it is not a publish error.
+        """
         try:
             value = self._backend.bump()
-        except Exception:
-            value = None
+        except Exception as exc:
+            raise ConfigEpochBroadcastError(
+                "Config change could not be broadcast to sibling workers"
+            ) from exc
         with self._lock:
             # Monotonic guard: a shared counter that reports an older epoch
             # than one already observed (Valkey restart/FLUSHDB, a stale
@@ -121,6 +145,7 @@ def bump_config_epoch() -> int:
 
 __all__ = [
     "EPOCH_KEY",
+    "ConfigEpochBroadcastError",
     "SharedConfigEpoch",
     "bump_config_epoch",
     "get_config_epoch",
