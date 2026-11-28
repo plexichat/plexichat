@@ -73,6 +73,14 @@ _CONNECTION_REGISTRY_SCAN_PAGES = (
 #: connection. KEYS are prefixed by ``eval_lua`` like every other Valkey
 #: command, so the same key shapes are used here as on the read paths.
 _UNREGISTER_CONNECTION_LUA = """
+-- Owner-token guard: the info hash's ``worker`` field is the lease token and
+-- changes when a cross-worker RESUME hands the socket to a peer. A stale
+-- worker that lost the lease must not tear down the successor's state. Fail
+-- closed with NO mutations when the token is missing or does not match.
+local owner = redis.call('HGET', KEYS[1], 'worker')
+if not owner or owner ~= ARGV[2] then
+    return 0
+end
 redis.call('DEL', KEYS[1])
 redis.call('DECR', KEYS[2])
 return redis.call('SREM', KEYS[3], ARGV[1])
@@ -1192,17 +1200,30 @@ class SessionManager:
             return False
 
         try:
-            eval_lua(
+            result = eval_lua(
                 _UNREGISTER_CONNECTION_LUA,
                 [
                     f"conn:{connection_id}:info",
                     "stats:total_connections",
                     connection_registry_key(user_id),
                 ],
-                [f"{self._worker_id}:{connection_id}"],
+                [f"{self._worker_id}:{connection_id}", self._worker_id],
             )
         except Exception as e:
             logger.debug(f"Valkey session unregistration failed: {e}")
+            return False
+        # Fail closed on a token mismatch (or an unreadable result): the shared
+        # lease belongs to another worker now, so this teardown must not claim
+        # success and drop local ownership.
+        try:
+            applied = int(result) == 1
+        except (TypeError, ValueError):
+            applied = False
+        if not applied:
+            logger.debug(
+                "Valkey connection unregister skipped: connection "
+                f"{connection_id!r} is not owned by this worker"
+            )
             return False
         return True
 
