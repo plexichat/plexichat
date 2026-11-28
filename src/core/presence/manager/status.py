@@ -55,6 +55,14 @@ class StatusMixin(PresenceManagerBase):
                 # hour-long notification-suppression state for a user who is no
                 # longer present. The OFFLINE transition owns focus teardown.
                 client.delete(f"presence:focus:{user_id}")
+                # The cached presence snapshot (``presence:{user_id}``)
+                # holds derived status text, custom status and activity and
+                # is re-written with a fresh TTL by every status/activity/
+                # heartbeat write. Leaving it warm across an OFFLINE
+                # transition lets a delayed sibling frame re-write it with
+                # a fresh TTL, keeping that derived state alive for a user
+                # who is no longer present. OFFLINE owns its teardown too.
+                client.delete(f"presence:{user_id}")
         except Exception as e:
             logger.debug(f"Failed to update online users set: {e}")
 
