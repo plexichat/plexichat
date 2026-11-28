@@ -66,6 +66,20 @@ CREATE INDEX IF NOT EXISTS idx_push_token_platform_user
     ON push_tokens(platform, user_id);
 CREATE INDEX IF NOT EXISTS idx_push_token_index ON push_tokens(token_index);
 
+-- Cross-node push delivery claims. delivery_key is a primary key, so an
+-- insert-or-ignore is an atomic single-winner claim shared by every
+-- worker using this database. expires_at is epoch MILLISECONDS: an
+-- undelivered lease is reclaimed once it lapses, while a completed claim
+-- is retained (then pruned) so a replayed event cannot re-deliver.
+CREATE TABLE IF NOT EXISTS push_delivery_claims (
+    delivery_key TEXT PRIMARY KEY,
+    claimed_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_push_delivery_claims_expires
+    ON push_delivery_claims(expires_at);
+
 -- Last chat tracking table
 CREATE TABLE IF NOT EXISTS user_last_chat (
     id INTEGER PRIMARY KEY,

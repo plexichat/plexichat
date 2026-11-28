@@ -15,6 +15,7 @@ from .async_fanout import (
     DEFAULT_QUEUE_SIZE,
     bounded_fanout,
 )
+from ..delivery_claims import push_delivery_key
 
 # APNs caps an alert at ~4 KB and FCM/Web Push have similar practical limits.
 # These strings are copied into every device's outbound payload, so an
@@ -282,6 +283,22 @@ class DeliveryMixin(PushManagerBase):
                 )
                 return 0
 
+        # Shared cross-node guard: the in-process dispatcher dedupe only
+        # spans one worker. A replayed fan-out event must not send the same
+        # device push from every node, so the shared-database delivery
+        # claim is the single-winner authority (with a bounded lease for
+        # crashed nodes).
+        claim_store = getattr(self, "_delivery_claim_store", None)
+        claim_key = (
+            push_delivery_key(user_id, data) if claim_store is not None else None
+        )
+        if claim_key is not None and not claim_store.claim(claim_key):
+            logger.debug(
+                f"Push delivery already claimed for notification "
+                f"in user {user_id}; skipping duplicate"
+            )
+            return 0
+
         sent_count = 0
         invalid_tokens = []
 
@@ -315,6 +332,8 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
+        if claim_key is not None and sent_count:
+            claim_store.mark_delivered(claim_key)
         return sent_count
 
     async def send_push_async(
@@ -369,6 +388,13 @@ class DeliveryMixin(PushManagerBase):
                 )
                 return 0
 
+        claim_store = getattr(self, "_delivery_claim_store", None)
+        claim_key = (
+            push_delivery_key(user_id, data) if claim_store is not None else None
+        )
+        if claim_key is not None and not claim_store.claim(claim_key):
+            return 0
+
         async def send_one(token_record: Dict[str, Any]) -> Optional[bool]:
             return await asyncio.to_thread(
                 self._send_to_platform,
@@ -409,6 +435,8 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
+        if claim_key is not None and sent_count:
+            claim_store.mark_delivered(claim_key)
         return sent_count
 
     def _send_to_platform(

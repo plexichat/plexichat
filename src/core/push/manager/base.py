@@ -34,6 +34,11 @@ class PushManagerBase:
     def __init__(self, db, notifications_module=None):
         self._db = db
         self._notifications = notifications_module
+        # Shared across every worker using this DB: an atomic primary-key
+        # claim makes exactly one node deliver a replayed push event.
+        from ..delivery_claims import PushDeliveryClaimStore
+
+        self._delivery_claim_store = PushDeliveryClaimStore(db)
         self._fcm_available = False
         self._apns_available = False
         self._vapid_available = False
