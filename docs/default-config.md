@@ -737,7 +737,6 @@ artifacts:
     - xml
     - csv
     - conf
-    max_file_size_mb: 50
   whiteboard:
     enabled: true
     licensed_feature: artifacts_whiteboard
