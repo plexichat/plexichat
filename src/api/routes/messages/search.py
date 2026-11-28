@@ -153,10 +153,20 @@ async def _search_messages_cached(
 
             messages = await run_in_threadpool(_search_messages_sync)
 
-        # Bulk fetch all author info
+        # Bulk fetch all author info. This read is independent of the other
+        # page enrichments below: it is keyed only by the author ids on the
+        # already-authorized search hits, fills the disjoint author username /
+        # avatar / badge fields, and never consults (or gates) the attachment,
+        # suppression or viewer-scoped poll reads. Move it into the same
+        # ``asyncio.gather`` so a slow profile query no longer serializes ahead
+        # of them. Its per-field fallback (an empty cache on lookup failure)
+        # stays entirely inside this coroutine.
         author_ids = list(set(m.author_id for m in messages))
-        author_cache = {}
-        if auth and author_ids:
+
+        async def _resolve_authors() -> dict:
+            cache = {}
+            if not auth or not author_ids:
+                return cache
             try:
 
                 def _get_users_bulk_sync():
@@ -170,7 +180,7 @@ async def _search_messages_cached(
                             db.close()
 
                 users = await run_in_threadpool(_get_users_bulk_sync)
-                author_cache = {
+                return {
                     str(uid): {
                         "username": u["username"],
                         "avatar_url": u.get("avatar_url"),
@@ -180,6 +190,7 @@ async def _search_messages_cached(
                 }
             except Exception as user_error:
                 logger.debug(f"search author enrichment failed: {user_error}")
+                return cache
 
         media_mod = api.get_media()
         message_ids = [
@@ -194,7 +205,8 @@ async def _search_messages_cached(
         # the viewer-scoped poll map). Resolve them concurrently so the search
         # hot path pays one threadpool round trip instead of three serialized
         # ones. Every per-field fallback lives inside the helper and is kept.
-        _, suppressed_ids, poll_results_map = await asyncio.gather(
+        author_cache, _, suppressed_ids, poll_results_map = await asyncio.gather(
+            _resolve_authors(),
             run_in_threadpool(
                 batch_attachment_file_ids, messages, media_mod=media_mod
             ),
