@@ -467,6 +467,28 @@ def _query_reads_device_trust_state(query: str) -> bool:
     return bool(_DEVICE_TRUST_STATE_TABLE_RE.search(query))
 
 
+# User account rows carry the live ``account_locked`` and ``deletion_status``
+# flags that gate bearer credentials minted by the user: webhook execution
+# (``verify_webhook_owner_active`` / ``load_active_webhook_owner_ids``), the bot
+# owner check in session verification, and account-state checks in login. Those
+# call sites deliberately re-read the user row on EVERY request because an admin
+# status-toggle or deletion-freeze commits ``auth_users`` directly from a sibling
+# worker without touching the credential row they already verified. That re-read
+# went through this Database instance's private query-result cache, which no peer
+# can invalidate, so a cached ``account_locked = 0`` / ``deletion_status =
+# 'active'`` row kept a locked or frozen creator's credential authenticating here
+# until the short TTL expired. Reads touching the table are classified as auth
+# state and bypass both the lookup and the fill. Word-boundary matching fails
+# closed: an over-match only disables a short-lived cache; an under-match
+# re-opens the stale-credential window.
+_AUTH_USER_STATE_TABLE_RE = re.compile(r"\bauth_users\b", re.IGNORECASE)
+
+
+def _query_reads_auth_user_state(query: str) -> bool:
+    """True when a SELECT reads user account lock/deletion authz state."""
+    return bool(_AUTH_USER_STATE_TABLE_RE.search(query))
+
+
 # Per-user feature-flag / tier rows carry authorization state: ``has_feature``
 # gates capability flags (e.g. ``can_voice``) and ``get_user_tier`` selects the
 # quota/multiplier tier, both read through ``get_user_features`` ->
@@ -1078,6 +1100,7 @@ class DatabaseExecutionMixin:
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
             or _query_reads_feature_state(query)
+            or _query_reads_auth_user_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1164,6 +1187,7 @@ class DatabaseExecutionMixin:
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
             or _query_reads_feature_state(query)
+            or _query_reads_auth_user_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
