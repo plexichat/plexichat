@@ -24,13 +24,16 @@ def cache_presence(
     when it tried to hydrate the cached entry. ``user_id`` is now included so
     the entry is always consumable by ``_dict_to_presence``.
     """
+    # Both fields describe this one update; a single clock read keeps them
+    # consistent and avoids a duplicate syscall on the presence hot path.
+    now_ms = int(time.time() * 1000)
     presence_data: Dict[str, Any] = {
         "user_id": user_id,
         "status": status,
         "custom_status": custom_status,
         "activity": None,
-        "last_seen": int(time.time() * 1000),
-        "updated_at": int(time.time() * 1000),
+        "last_seen": now_ms,
+        "updated_at": now_ms,
         "current_channel_id": None,
         "current_server_id": None,
     }
