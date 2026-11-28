@@ -24,6 +24,7 @@ from .decorators import (
     clear_flight_for_key,
     clear_local_and_bump,
     clear_local_pattern,
+    decode_cached_value,
     get_cache_stats,
 )
 
@@ -45,16 +46,37 @@ _MGET_BATCH = 500
 
 
 def cache_get(key: str) -> Optional[Any]:
-    """Get a value from cache, falling back to in-memory cache."""
+    """Get a value from cache, falling back to in-memory cache.
+
+    The shared tier is peer-writable: raw text is decoded through the bounded,
+    fail-closed decoder before ``reconstruct_object`` so an oversized or
+    deeply nested document from another worker is a miss, not unbounded work.
+    """
     stats = get_cache_stats()
     client = get_client()
     if client and is_available():
         try:
-            value = client.get_json(key)
-            if value is not None:
+            # Prefer the raw GET so the byte ceiling is applied BEFORE
+            # json.loads; fall back to get_json for clients exposing only the
+            # higher-level helper. The shared tier is written by any peer, so
+            # nothing from it may reach reconstruct_object or local state
+            # until it passes the bounded, fail-closed decoder.
+            raw = client.get(key) if hasattr(client, "get") else None
+            candidate = raw if raw is not None else client.get_json(key)
+            had_value = candidate is not None
+            bounded = decode_cached_value(candidate) if had_value else None
+            if bounded is not None:
                 stats["hits"] += 1
                 logger.debug(f"Cache GET HIT: {key}")
-                return reconstruct_object(value)
+                return reconstruct_object(bounded)
+            if had_value:
+                # A value existed but violated the bounds: count it as an
+                # error and fall through to the local tier (fail closed).
+                stats["errors"] += 1
+                logger.warning(
+                    "Rejected oversized/malformed shared cache value "
+                    f"for {key}"
+                )
             else:
                 stats["misses"] += 1
                 logger.debug(f"Cache GET MISS: {key}")
@@ -144,8 +166,18 @@ def cache_get_many(keys):
                 bulk = client.mget_json(chunk) or {}
                 for k in chunk:
                     v = bulk.get(k)
-                    if v is not None:
-                        out[k] = reconstruct_object(v)
+                    if v is None:
+                        continue
+                    bounded = decode_cached_value(v)
+                    if bounded is None:
+                        stats = get_cache_stats()
+                        stats["errors"] += 1
+                        logger.warning(
+                            "Rejected oversized/malformed shared cache value "
+                            f"for {k}"
+                        )
+                        continue
+                    out[k] = reconstruct_object(bounded)
             return out
         except ValkeyOperationError as exc:
             logger.warning(f"Cache GET_MANY failed (falling back): {exc}")
