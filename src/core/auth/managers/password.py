@@ -11,9 +11,55 @@ from src.core.database import invalidate_pattern
 
 from ..gateway_revocation import close_user_gateway_connections
 
+from typing import List
+
 import utils.logger as logger
 
 from .protocol import AuthManagerProtocol
+
+
+# A single credential reset must never put an unbounded list of session ids on
+# the cross-worker wire. Match the receiver's cap in
+# ``src.api.websocket.dispatcher._MAX_REMOTE_REVOCATION_SESSIONS`` and chunk
+# larger revocations into several bounded events.
+_MAX_PASSWORD_RESET_REVOCATION_SESSIONS = 256
+
+
+def _emit_password_reset_revocation(user_id: int, session_ids: List[int]) -> None:
+    """Publish a bounded session-revocation ``SECURITY_ALERT`` for siblings.
+
+    ``reset_password`` revokes the rows and closes the local worker's sockets,
+    but a dispatcher only knows sockets in its own process. Without this
+    publication an already-open socket on a sibling worker stays authenticated
+    until its own per-socket re-check/expiry. ``password_change`` is a
+    recognised server-side revocation action on every worker (see
+    ``_cross_worker_revocation_target``); the explicit ``detail.revoke`` marker
+    and exact ``session_ids`` bound the close to just the revoked sessions, so
+    a replay cannot close a socket established under a newer session id.
+
+    Non-raising: the reset has already committed by the time this runs. Ids are
+    chunked so no envelope is unbounded.
+    """
+    if not session_ids:
+        return
+    try:
+        from src.core.events.gateway_emit import emit_security_alert
+
+        ids = [int(sid) for sid in session_ids]
+        for start in range(0, len(ids), _MAX_PASSWORD_RESET_REVOCATION_SESSIONS):
+            emit_security_alert(
+                user_id,
+                "password_change",
+                detail={
+                    "revoke": True,
+                    "session_ids": ids[
+                        start : start + _MAX_PASSWORD_RESET_REVOCATION_SESSIONS
+                    ],
+                },
+            )
+    except Exception as exc:
+        # The reset already committed; an alert failure is advisory.
+        logger.debug(f"password reset revocation alert not emitted: {exc}")
 
 
 class PasswordMixin(AuthManagerProtocol):
@@ -270,6 +316,14 @@ class PasswordMixin(AuthManagerProtocol):
             "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL WHERE id = ?",
             (self.crypto.hash_password(new_password), rec["user_id"]),
         )
+        # Capture the live sessions before revoking them so sibling workers can
+        # close exactly these sockets instead of blanket-closing the user (which
+        # would also kill a session created after the reset).
+        owned = self._db.fetch_all(
+            "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+            (rec["user_id"],),
+        )
+        revoked_ids = [int(row["id"]) for row in owned]
         # Revoke all existing sessions so a compromised/reset credential cannot persist.
         self._db.execute(
             "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (rec["user_id"],)
@@ -282,6 +336,10 @@ class PasswordMixin(AuthManagerProtocol):
         # A reset revokes every session: close live gateway sockets server-side
         # so the old credential cannot keep using an already-authenticated one.
         close_user_gateway_connections(rec["user_id"], "Password reset")
+        # The local close above only reaches sockets in this worker. Publish a
+        # bounded revocation so every sibling worker closes its own matching
+        # sockets server-side, exactly as an intentional password change does.
+        _emit_password_reset_revocation(rec["user_id"], revoked_ids)
         invalidate_pattern(f"user_data:{rec['user_id']}*")
         invalidate_pattern(f"user_api:{rec['user_id']}*")
         return True
