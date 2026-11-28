@@ -65,7 +65,9 @@ class _SpyDB:
 def _facade(db):
     """Servers facade wired to the real delete_invite handler over a spy DB."""
     manager = SimpleNamespace(
-        get_server=lambda server_id, user_id: SimpleNamespace(owner_id=_OWNER),
+        get_server=lambda server_id, user_id, member=None: SimpleNamespace(
+            owner_id=_OWNER
+        ),
         require_permission=lambda *a, **k: None,
         _log_audit=lambda *a, **k: None,
     )

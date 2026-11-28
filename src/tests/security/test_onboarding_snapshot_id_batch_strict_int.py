@@ -79,6 +79,15 @@ def _sqlite_int(value):
 
 
 class _DB:
+    def _permission_cache_key(self, prefix, key):
+        if (
+            prefix == self._permission_cache_prefix
+            and isinstance(key, tuple)
+            and len(key) == 3
+        ):
+            return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+        return key
+
     def __init__(self, roles):
         self.roles = roles
         self.executed = []
@@ -115,7 +124,7 @@ def _handler(roles):
     handler = assignments.RoleAssignmentMixin()
     handler.db = _DB(roles)
     handler.manager = SimpleNamespace(
-        get_member=lambda server_id, user_id: SimpleNamespace(id=user_id),
+        get_member=lambda server_id, user_id, member=None: SimpleNamespace(id=user_id),
         _buffered_audit=contextlib.nullcontext,
         _get_timestamp=lambda: 1000,
         _generate_id=lambda: 777,

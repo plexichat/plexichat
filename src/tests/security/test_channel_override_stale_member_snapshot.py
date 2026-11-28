@@ -58,6 +58,15 @@ def recorded(monkeypatch):
             return None
 
     class _Manager:
+        def _permission_cache_key(self, prefix, key):
+            if (
+                prefix == self._permission_cache_prefix
+                and isinstance(key, tuple)
+                and len(key) == 3
+            ):
+                return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+            return key
+
         _permission_cache_prefix = "srv_permission:"
 
         def __init__(self):

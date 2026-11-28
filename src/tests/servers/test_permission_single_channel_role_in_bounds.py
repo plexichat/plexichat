@@ -54,6 +54,15 @@ class _RecordingDB:
 
 
 class _Manager:
+    def _permission_cache_key(self, prefix, key):
+        if (
+            prefix == self._permission_cache_prefix
+            and isinstance(key, tuple)
+            and len(key) == 3
+        ):
+            return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+        return key
+
     def __init__(self, role_rows=()):
         self._permission_cache_prefix = "srv_permission:perms:"
         self._server_owner_cache_prefix = "srv_permission:owner:"
@@ -66,7 +75,7 @@ class _Manager:
     def _cache_set(self, prefix, key, value):
         self.warmed.append((prefix, key, value))
 
-    def _get_member_role_rows(self, server_id, user_id):
+    def _get_member_role_rows(self, server_id, user_id, member=None):
         return [dict(r) for r in self._role_rows]
 
     def get_member(self, server_id, user_id):

@@ -19,6 +19,15 @@ os.environ.setdefault("PLEXICHAT_SYNC_NOTIFICATION_DISPATCH", "1")
 # it; the real ~/.plexichat keyring is never touched by tests.
 _test_pepper_dir = tempfile.mkdtemp()
 
+# DSAR audit log default path is ``~/.plexichat/data/...`` (shared, persists
+# across runs). A leftover jsonl with no key sidecar makes every config-driven
+# ``dsar_setup`` fail closed ("sidecar is missing for a non-empty chain").
+# ``config.get`` does not traverse dotted paths, so the DSAR code always reads
+# ``Path.home()``; point HOME at a throwaway dir so that default is isolated.
+_test_home_dir = tempfile.mkdtemp()
+os.environ["HOME"] = _test_home_dir
+os.environ["USERPROFILE"] = _test_home_dir
+
 
 DEFAULT_TEST_CONFIG = {
     "authentication": {

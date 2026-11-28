@@ -40,7 +40,7 @@ class _DB:
 class _Servers:
     """No roles for anyone: a genuine non-owner cannot outrank by hierarchy."""
 
-    def _get_member_role_rows(self, server_id, user_id):
+    def _get_member_role_rows(self, server_id, user_id, member=None):
         return []
 
 

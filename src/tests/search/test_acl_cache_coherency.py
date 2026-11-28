@@ -43,7 +43,7 @@ class TestMembershipRevocationDropsSearchMemo:
         stub = SimpleNamespace(
             _roster_cache_prefix="srv_roster",
             _invalidate_roster_caches=lambda server_id: None,
-            _invalidate_permission_caches=lambda server_id, user_id: None,
+            _invalidate_permission_caches=lambda server_id, user_id, member=None: None,
         )
         cache_ops.CacheOpsMixin._invalidate_member_caches(stub, 10, 42)
 

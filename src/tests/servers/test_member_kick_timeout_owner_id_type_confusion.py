@@ -37,7 +37,7 @@ def _handler(owner_id):
         return [{"position": 5}] if user_id == 2 else [{"position": 1}]
 
     manager = SimpleNamespace(
-        get_server=lambda server_id, user_id: server,
+        get_server=lambda server_id, user_id, member=None: server,
         require_permission=lambda *a, **k: None,
         _get_member_role_rows=_get_member_role_rows,
         _messaging=None,

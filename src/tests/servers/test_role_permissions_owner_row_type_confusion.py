@@ -23,6 +23,16 @@ _VIEW_AUDIT = "server.view_audit_log"
 
 class _Mgr:
     _permission_cache_prefix = "perm"
+
+    def _permission_cache_key(self, prefix, key):
+        if (
+            prefix == self._permission_cache_prefix
+            and isinstance(key, tuple)
+            and len(key) == 3
+        ):
+            return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+        return key
+
     _server_owner_cache_prefix = "server_owner"
 
     def __init__(self):
@@ -37,7 +47,7 @@ class _Mgr:
         if prefix == self._server_owner_cache_prefix:
             self.owner_primes.append(value)
 
-    def _get_member_role_rows(self, server_id, user_id):
+    def _get_member_role_rows(self, server_id, user_id, member=None):
         return []
 
     def get_member(self, server_id, user_id):

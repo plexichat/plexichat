@@ -44,7 +44,9 @@ def _handler(inviter_id, owner_id, *, has_manage=False):
             raise PermissionDeniedError("Missing " + permission, permission)
 
     manager = SimpleNamespace(
-        get_server=lambda server_id, user_id: SimpleNamespace(owner_id=owner_id),
+        get_server=lambda server_id, user_id, member=None: SimpleNamespace(
+            owner_id=owner_id
+        ),
         require_permission=require_permission,
         _log_audit=lambda *a, **kw: None,
     )

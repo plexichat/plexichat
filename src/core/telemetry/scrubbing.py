@@ -63,6 +63,12 @@ _KEY_TOKENS = re.compile(r"[^a-z0-9]+")
 # word such as ``request`` or ``user``. Matches the fail-closed suffix rule
 # already used for DSAR export fields. Ordinary metadata is unaffected.
 _SENSITIVE_SUFFIXES = ("_hash", "_salt", "_nonce", "_encrypted")
+
+# Keys whose ``_hash`` value is an intentional, non-secret digest that must not
+# be redacted: the DSAR audit chain's ``integrity_hash`` (the tamper-evident
+# checksum) and ``identifier_hash`` (a pseudonymised user id). Redacting either
+# would silently break ``verify_chain``.
+_NON_SECRET_HASH_KEYS = frozenset({"integrity_hash", "identifier_hash"})
 # JSON/JS style keys are frequently camelCase or PascalCase. Tokenising only on
 # non-alphanumerics turns ``clientSecret`` into one opaque token that slips
 # past the sensitive-token set even though ``client_secret`` is caught. Split
@@ -271,6 +277,11 @@ def _is_sensitive_key(key: Any) -> bool:
     # sensitive word into harmless fragments for the ``[^a-z0-9]+`` tokeniser.
     name = _strip_format_characters(name)
     lowered = name.lower()
+    # These keys intentionally hold a non-secret digest (an audit-chain
+    # integrity hash or a pseudonymised identifier hash) that must survive
+    # redaction verbatim -- redacting them would break chain verification.
+    if lowered in _NON_SECRET_HASH_KEYS:
+        return False
     # Derived secret material keeps its sensitivity even when the stem is an
     # ordinary word (``request_nonce``, ``user_hash``, ``data_encrypted``).
     if lowered.endswith(_SENSITIVE_SUFFIXES):

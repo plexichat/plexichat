@@ -37,7 +37,7 @@ def _handler(owner_id, actor_id):
         }
     )
     manager = SimpleNamespace(
-        get_server=lambda server_id, user_id: server,
+        get_server=lambda server_id, user_id, member=None: server,
         _get_member_role_rows=_get_member_role_rows,
     )
     return SimpleNamespace(

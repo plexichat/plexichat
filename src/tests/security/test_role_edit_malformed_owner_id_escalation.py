@@ -61,8 +61,8 @@ def _crud_handler():
     server = SimpleNamespace(owner_id=OWNER_ID_TEXT)
     manager = SimpleNamespace(
         require_permission=lambda *a, **k: None,
-        get_server=lambda server_id, user_id: server,
-        _get_member_role_rows=lambda server_id, user_id: [{"position": 2}],
+        get_server=lambda server_id, user_id, member=None: server,
+        _get_member_role_rows=lambda server_id, user_id, member=None: [{"position": 2}],
         _log_audit=lambda *a, **k: None,
     )
     handler = SimpleNamespace(manager=manager, db=_DB())
@@ -82,8 +82,8 @@ def test_malformed_owner_id_cannot_edit_role_above_rank(malformed_owner):
     server = SimpleNamespace(owner_id=malformed_owner)
     manager = SimpleNamespace(
         require_permission=lambda *a, **k: None,
-        get_server=lambda server_id, user_id: server,
-        _get_member_role_rows=lambda server_id, user_id: [{"position": 2}],
+        get_server=lambda server_id, user_id, member=None: server,
+        _get_member_role_rows=lambda server_id, user_id, member=None: [{"position": 2}],
         _log_audit=lambda *a, **k: None,
     )
     handler = SimpleNamespace(manager=manager, db=_DB())
@@ -97,6 +97,15 @@ def test_malformed_owner_id_does_not_grant_full_permission_set():
     """A coercible owner id must not hand the actor every server permission."""
 
     class _Mgr:
+        def _permission_cache_key(self, prefix, key):
+            if (
+                prefix == self._permission_cache_prefix
+                and isinstance(key, tuple)
+                and len(key) == 3
+            ):
+                return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+            return key
+
         _permission_cache_prefix = "perm:"
         _server_owner_cache_prefix = "srv_owner:"
 
@@ -106,7 +115,7 @@ def test_malformed_owner_id_does_not_grant_full_permission_set():
         def _cache_set(self, prefix, key, value):
             pass
 
-        def _get_member_role_rows(self, server_id, user_id):
+        def _get_member_role_rows(self, server_id, user_id, member=None):
             return []
 
         def get_member(self, server_id, user_id):
@@ -138,7 +147,7 @@ def test_float_or_text_owner_id_does_not_become_genuine(malformed_owner):
         def _cache_set(self, prefix, key, value):
             pass
 
-        def _get_member_role_rows(self, server_id, user_id):
+        def _get_member_role_rows(self, server_id, user_id, member=None):
             return []
 
         def get_member(self, server_id, user_id):

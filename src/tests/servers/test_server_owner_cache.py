@@ -45,7 +45,7 @@ class _Servers:
     def __init__(self, roles_by_user=None):
         self._roles = roles_by_user or {}
 
-    def _get_member_role_rows(self, server_id, user_id):
+    def _get_member_role_rows(self, server_id, user_id, member=None):
         return list(self._roles.get(user_id, ()))
 
 

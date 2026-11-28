@@ -41,7 +41,7 @@ class _Manager:
     def require_permission(self, user_id, server_id, permission):
         return None
 
-    def _get_member_role_rows(self, server_id, user_id):
+    def _get_member_role_rows(self, server_id, user_id, member=None):
         return []
 
     def get_server(self, server_id, user_id):
