@@ -24,6 +24,8 @@ from ...tokens import (
 )
 from ..protocol import AuthManagerProtocol
 
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+
 
 from typing import Dict, Tuple
 from src.core.database import cached
@@ -202,7 +204,7 @@ class LifecycleMixin(AuthManagerProtocol):
             from src.core.database.cache import check_rate_limit
 
             allowed, _ = check_rate_limit(
-                key=f"token_verify:{ip_address}",
+                key=f"token_verify:{canonical_rate_limit_ip(ip_address)}",  # SECURITY: canonical IP principal
                 limit=int(rate_limit),
                 window_seconds=60,
             )

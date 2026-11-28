@@ -19,6 +19,8 @@ from ...tokens import (
 )
 from ..protocol import AuthManagerProtocol
 
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+
 # CORRECTNESS FIX: the cached verifier reconstructs its return value from JSON
 # on a hit. Without registering TokenInfo on the reconstruction allowlist, a
 # hit returns a PLAIN DICT and every consumer that touches
@@ -79,7 +81,7 @@ class VerificationMixin(AuthManagerProtocol):
             from src.core.database.cache import check_rate_limit
 
             allowed, _ = check_rate_limit(
-                key=f"token_verify:{ip_address}",
+                key=f"token_verify:{canonical_rate_limit_ip(ip_address)}",  # SECURITY: canonical IP principal
                 limit=int(rate_limit),
                 window_seconds=60,
             )
