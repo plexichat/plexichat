@@ -337,8 +337,16 @@ class ChunkedUploadManager:
         now = int(time.time() * 1000)
         expires_at = now + (self._config["session_timeout"] * 1000)
 
-        # Create temp file
-        temp_path = safe_join(self._temp_dir, f"{session_id}.tmp")
+        # Persist only a RELATIVE storage key in the shared sessions table.
+        # The absolute temp path is node-local: on a multi-node deployment the
+        # next chunk (or the completion request) may be routed to a different
+        # node, which would read back this row and try to open the uploader's
+        # path -- absent on that node, or outside its managed temp dir and so
+        # rejected by ``_confine_temp_path``. Every reader already resolves the
+        # DB value through that helper, so a relative key is rebased onto each
+        # node's own configured temp directory at read time.
+        temp_key = f"{session_id}.tmp"
+        temp_path = safe_join(self._temp_dir, temp_key)
 
         # Pre-allocate file
         try:
@@ -378,7 +386,7 @@ class ChunkedUploadManager:
                     now,
                     now,
                     expires_at,
-                    temp_path,
+                    temp_key,
                     user_id,
                     now,
                     max_active_sessions,
