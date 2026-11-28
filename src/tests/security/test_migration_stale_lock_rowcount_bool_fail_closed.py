@@ -11,6 +11,7 @@ claimant is deliberately forced to fail so it cannot mask a fail-open: the only
 way to acquire the lock in this test is the conditional UPDATE and its guard.
 """
 
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -55,7 +56,10 @@ class _TakeoverDB:
 def test_stale_lock_takeover_rowcount_guard(reported, monkeypatch):
     db = _TakeoverDB(reported)
     host = _LockHost(db)
-    monkeypatch.setattr(host, "_utcnow", lambda: 1_700_000_000_000)
+    # _utcnow() is a naive datetime in the tracker; the stale-lock cutoff
+    # subtracts a timedelta from it.
+    frozen = datetime(2024, 1, 1)
+    monkeypatch.setattr(host, "_utcnow", lambda: frozen)
     # Freeze the loop clock so the retry loop runs exactly once.
     times = iter([100.0, 100.1, 200.0])
     fake_time = SimpleNamespace(time=lambda: next(times), sleep=lambda _: None)
