@@ -18,6 +18,22 @@ from ..navigation import (
 from ..theme import build_brand_styles
 
 
+# Served docs pages are HTML documents built from on-disk markdown and runtime
+# config. Pin the exact content type and refuse sniffing so a tampered page
+# cannot be reinterpreted as an active document under our origin. The sibling
+# help/admin HTML responses apply the same policy.
+_DOCS_HTML_HEADERS = {"X-Content-Type-Options": "nosniff"}
+
+
+def _docs_html_response(body: str) -> HTMLResponse:
+    """Return doc HTML with a deterministic content type and nosniff."""
+    return HTMLResponse(
+        content=body,
+        media_type="text/html",
+        headers=_DOCS_HTML_HEADERS,
+    )
+
+
 class ServingMixin:
     async def _serve_page(
         self, request: Request, file_path: Path, title: str, current_path: str = ""
@@ -46,7 +62,7 @@ class ServingMixin:
                 self._html_cache, html_key, conf.cache.ttl_seconds
             )
             if cached_html is not None:
-                return HTMLResponse(cached_html)
+                return _docs_html_response(cached_html)
 
         content: Optional[str] = None
         if conf.cache.enabled and conf.cache.cache_markdown:
@@ -150,4 +166,4 @@ class ServingMixin:
                 self._html_cache, html_key, html, conf.cache.max_entries
             )
 
-        return HTMLResponse(html)
+        return _docs_html_response(html)
