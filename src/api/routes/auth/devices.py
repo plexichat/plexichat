@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.core.security.hardening import HardeningViolation
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.policy_types import UIText
 from src.api.routes.users.helpers import require_user_token
@@ -54,12 +55,21 @@ def _get_auth():
     return auth
 
 
-def _get_devices(user_id: int, limit: int | None = None, offset: int = 0):
+def _get_devices(
+    user_id: int,
+    limit: int | None = None,
+    offset: int = 0,
+    before_id: Optional[str] = None,
+):
     # Only the listing endpoint needs the rows. Callers that just mutate a
     # device use _get_auth() directly so they do not pay for a full
     # SELECT * FROM auth_devices plus a decrypt of every device's PII fields.
     auth = _get_auth()
-    return auth, auth.get_devices(user_id, limit=limit, offset=offset)
+    if before_id is None:
+        return auth, auth.get_devices(user_id, limit=limit, offset=offset)
+    return auth, auth.get_devices(
+        user_id, limit=limit, offset=offset, before_id=before_id
+    )
 
 
 @router.get(
@@ -77,9 +87,21 @@ async def list_devices(
     # both the page and the walk depth so one request cannot dump every row.
     limit: int = Query(200, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1_000_000),
+    before_id: Annotated[
+        Optional[str],
+        Query(max_length=32, description="Keyset cursor: id of the last device seen"),
+    ] = None,
 ) -> List[DeviceResponse]:
     require_user_token(current_user)
-    _, devices = _get_devices(current_user.user_id, limit=limit, offset=offset)
+    try:
+        _, devices = _get_devices(
+            current_user.user_id, limit=limit, offset=offset, before_id=before_id
+        )
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(exc)}},
+        ) from exc
     return [
         DeviceResponse(
             id=SnowflakeID(d.id),

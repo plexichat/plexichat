@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
-from src.core.security.hardening import bounded_int
+from src.core.security.hardening import HardeningViolation, bounded_int
 
 from ..gateway_revocation import close_session_gateway_connections
 from ..models import AuditEventType, Device
@@ -128,13 +128,25 @@ class DeviceMixin(AuthManagerProtocol):
         )
 
     def get_devices(
-        self, user_id: int, limit: int | None = None, offset: int = 0
+        self,
+        user_id: int,
+        limit: int | None = None,
+        offset: int = 0,
+        *,
+        before_id: Optional[str] = None,
     ) -> List[Device]:
         """Return one bounded page of the user's devices, newest first.
 
         Both bounds are validated against fixed ceilings, so neither a direct
         caller nor the listing route can force an unbounded scan or an
         arbitrarily deep walk. ``None`` means the page-size ceiling.
+
+        ``before_id`` is an opt-in keyset cursor: the ``id`` of the last device
+        the caller saw. ``ORDER BY id DESC`` already follows the primary-key
+        index, so a keyset page is one ``id < ?`` seek with a bound ``LIMIT``
+        instead of an OFFSET walk that deepens with the page number. The
+        ``user_id`` ownership predicate stays on both branches, so a cursor
+        borrowed from somebody else's listing can never widen this result.
         """
         safe_limit = bounded_int(
             limit, "limit", minimum=1, maximum=MAX_DEVICES_PAGE,
@@ -143,11 +155,38 @@ class DeviceMixin(AuthManagerProtocol):
         safe_offset = bounded_int(
             offset, "offset", minimum=0, maximum=MAX_DEVICES_OFFSET, default=0
         )
-        rows = self._db.fetch_all(
-            "SELECT * FROM auth_devices WHERE user_id = ? "
-            "ORDER BY id DESC LIMIT ? OFFSET ?",
-            (user_id, safe_limit, safe_offset),
-        )
+
+        cursor: Optional[int] = None
+        if before_id is not None:
+            # Mixing the two paging styles would silently drop one of them, so
+            # refuse the combination before any query runs. The cursor is an
+            # opaque snowflake string: range-check it before it can reach SQL.
+            if offset:
+                raise HardeningViolation("before_id cannot be combined with offset")
+            if (
+                isinstance(before_id, bool)
+                or not isinstance(before_id, str)
+                or not before_id.isascii()
+                or not before_id.isdigit()
+                or len(before_id) > 19
+            ):
+                raise HardeningViolation("invalid before_id cursor")
+            cursor = int(before_id)
+            if cursor <= 0 or cursor > 2**63 - 1:
+                raise HardeningViolation("invalid before_id cursor")
+
+        if cursor is not None:
+            rows = self._db.fetch_all(
+                "SELECT * FROM auth_devices WHERE user_id = ? AND id < ? "
+                "ORDER BY id DESC LIMIT ?",
+                (user_id, cursor, safe_limit),
+            )
+        else:
+            rows = self._db.fetch_all(
+                "SELECT * FROM auth_devices WHERE user_id = ? "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
+                (user_id, safe_limit, safe_offset),
+            )
         return [self._device_from_row(r) for r in rows]
 
     def get_devices_bulk(self, user_ids) -> Dict[int, List[Device]]:
