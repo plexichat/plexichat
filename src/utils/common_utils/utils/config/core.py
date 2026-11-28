@@ -4,6 +4,7 @@ import tempfile
 import yaml
 import logging
 import re
+import time
 from typing import Any, Dict, Optional
 from enum import Enum
 
@@ -122,6 +123,11 @@ class ConfigLoader:
         config_path: str,
         default_config: Optional[Dict[str, Any]] = None,
         malformed_action: MalformedConfigAction = MalformedConfigAction.CRASH_ON_SINGLE,
+        *,
+        epoch: Optional[Any] = None,
+        refresh_max_age: Optional[float] = 5.0,
+        clock: Optional[Any] = None,
+        on_reload: Optional[Any] = None,
     ):
         """
         Initialize the ConfigLoader.
@@ -139,7 +145,62 @@ class ConfigLoader:
         # Hot-path cache for get(). Invalidated on set() / reload.
         self._get_cache: Dict[Any, Any] = {}
 
+        # The document above is a process-local snapshot. Without a version
+        # check, a worker that did not perform an admin config write keeps
+        # serving stale rate limits, feature gates and security flags forever.
+        # A cheap (file metadata + shared epoch) token bounds that staleness;
+        # the short ceiling throttles the stat on the hot get() path.
+        self._epoch = epoch
+        self._refresh_max_age = (
+            None if refresh_max_age is None else float(refresh_max_age)
+        )
+        self._clock = clock or time.monotonic
+        self._on_reload = on_reload
+        self._source_version: Optional[Any] = None
+        self._version_checked_at: Optional[float] = None
+
         self._load_config()
+
+    def _source_token(self) -> Any:
+        """Version of the source: local file metadata + shared config epoch."""
+        try:
+            stat = os.stat(self.config_path)
+            file_part: Optional[tuple] = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            file_part = None
+        epoch_part = self._epoch.version() if self._epoch is not None else 0
+        return (file_part, epoch_part)
+
+    def _mark_source_version(self) -> None:
+        self._source_version = self._source_token()
+        self._version_checked_at = self._clock()
+
+    def _maybe_refresh(self) -> None:
+        """Reload the document when another worker/node changed the source.
+
+        Fail closed: the reload reuses the bounded cold-start parser, so a
+        malformed edit raises rather than leaving a stale value cached with a
+        freshly advanced check clock. A failed reload leaves the old version
+        in place so the next access retries.
+        """
+        if self._refresh_max_age is None:
+            return
+        now = self._clock()
+        within_ceiling = (
+            self._refresh_max_age > 0
+            and self._version_checked_at is not None
+            and (now - self._version_checked_at) < self._refresh_max_age
+        )
+        if within_ceiling:
+            return
+        version = self._source_token()
+        if version == self._source_version:
+            self._version_checked_at = now
+            return
+        self._load_config()
+        if self._on_reload is not None:
+            self._on_reload(self)
+        self._version_checked_at = self._clock()
 
     def _resolve_value(self, value: str) -> str:
         """
@@ -342,6 +403,7 @@ class ConfigLoader:
 
         # The config dict was just (re)built — any cached get() result is stale.
         self._invalidate_cache()
+        self._mark_source_version()
 
     def _deep_merge(
         self, base: Dict[str, Any], override: Dict[str, Any]
@@ -466,6 +528,7 @@ class ConfigLoader:
         is set, so callers can treat the result as authoritative for the
         current snapshot of the file.
         """
+        self._maybe_refresh()
         # Cache key includes repr(default) so that the same key with
         # different defaults gets separate entries. We fall back to the
         # direct dict lookup if either the key or the default is unhashable.
@@ -490,6 +553,11 @@ class ConfigLoader:
         self._save_config()
         # Only the mutated key went stale; preserve every other hot-path entry.
         self._invalidate_cache(key)
+        # Broadcast the change: sibling workers (and other nodes) fold this
+        # epoch into their version token and reload on their next get().
+        if self._epoch is not None:
+            self._epoch.bump()
+        self._mark_source_version()
 
     def _invalidate_cache(self, key: Optional[str] = None) -> None:
         """Invalidate cached :meth:`get` results.

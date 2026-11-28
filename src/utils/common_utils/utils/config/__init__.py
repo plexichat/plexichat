@@ -22,6 +22,11 @@ from .core import (
     MAX_CONFIG_BYTES,
     safe_load_bounded,
 )
+from .epoch import (
+    SharedConfigEpoch as SharedConfigEpoch,
+    get_config_epoch as get_config_epoch,
+    bump_config_epoch as bump_config_epoch,
+)
 
 # Global config instance
 _config_instance: Optional[ConfigLoader] = None
@@ -147,7 +152,13 @@ def setup(
     )
 
     _config_instance = ConfigLoader(
-        config_path=config_path, default_config=default_config, malformed_action=action
+        config_path=config_path,
+        default_config=default_config,
+        malformed_action=action,
+        epoch=get_config_epoch(),
+        # A source reload must restore explicit security allowlists from the
+        # new file; otherwise the deep merge would silently re-widen them.
+        on_reload=_apply_explicit_allowlists,
     )
     _apply_explicit_allowlists(_config_instance)
     _setup_called = True
@@ -203,8 +214,21 @@ def get_all() -> Dict[str, Any]:
     """
     _ensure_setup()
     assert _config_instance is not None
+    refresher = getattr(_config_instance, "_maybe_refresh", None)
+    if callable(refresher):
+        refresher()
     return _copy.deepcopy(_config_instance.config)
 
 
 # For backward compatibility, also expose the ConfigLoader class and enum
-__all__ = ["ConfigLoader", "MalformedConfigAction", "setup", "get", "set", "get_all"]
+__all__ = [
+    "ConfigLoader",
+    "MalformedConfigAction",
+    "SharedConfigEpoch",
+    "bump_config_epoch",
+    "get_config_epoch",
+    "setup",
+    "get",
+    "set",
+    "get_all",
+]
