@@ -123,7 +123,8 @@ class Service(ItemVersionMixin):
     def _audit(self, *args, **kwargs):
         return None
 
-    def get_version(self, user_id, item_id, version_id):
+    def get_version(self, user_id, item_id, version_id, item=None):
+        # PERF-120: tolerate the optional row prefetch from create_version.
         return {"id": str(version_id)}
 
 
