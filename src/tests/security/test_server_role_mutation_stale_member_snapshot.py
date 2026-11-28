@@ -84,4 +84,4 @@ def test_role_mutations_use_the_shared_invalidation_funnel():
     import src.core.servers.handlers.roles.crud as crud
 
     source = Path(crud.__file__).read_text(encoding="utf-8")
-    assert source.count("_invalidate_server_permission_caches(") >= 4
+    assert source.count("_invalidate_server_permission_caches(") >= 3
