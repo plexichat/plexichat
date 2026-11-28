@@ -23,6 +23,38 @@ import utils.config as config
 import utils.logger as logger
 
 
+# Bounds (milliseconds) for config-supplied presence/typing timeouts. These
+# values feed the TTLs on cross-worker shared-store keys: ``EXPIRE`` on
+# ``presence:online_users`` / ``typing:*`` and the ``SET EX`` issued via
+# ``cache_set`` for the cached presence snapshot. In a multi-node deployment
+# an unbounded value is unsafe: ``0``/negative expires those shared keys
+# immediately (liveness loss on every node) while a huge value keeps stale
+# keys forever. Numeric input is clamped into this range; malformed input
+# fails closed to the module default so a bad config can never produce an
+# invalid TTL.
+_MIN_TIMEOUT_MS = 1000
+_MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000
+_DEFAULT_TYPING_TIMEOUT_MS = 6000
+_DEFAULT_PRESENCE_TIMEOUT_MS = 300000
+
+
+def _bounded_timeout_ms(value: Any, default: int) -> int:
+    """Coerce a config-supplied timeout (ms) into ``[MIN, MAX]``.
+
+    Fails closed to ``default`` for malformed input (non-numeric, bool,
+    NaN/inf). Valid numbers are clamped to the explicit module bounds.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, float) and not value.is_integer():
+        return default
+    try:
+        numeric = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(_MIN_TIMEOUT_MS, min(numeric, _MAX_TIMEOUT_MS))
+
+
 class PresenceManagerBase(BaseManager):
     """Base class providing typed access to shared state and utility methods."""
 
@@ -67,8 +99,12 @@ class PresenceManagerBase(BaseManager):
         self._servers = servers_module
         self._config = self._load_config()
 
-        self._typing_timeout_ms = self._config.get("typing_timeout_ms", 6000)
-        self._presence_timeout_ms = self._config.get("timeout_ms", 300000)
+        self._typing_timeout_ms = _bounded_timeout_ms(
+            self._config.get("typing_timeout_ms"), _DEFAULT_TYPING_TIMEOUT_MS
+        )
+        self._presence_timeout_ms = _bounded_timeout_ms(
+            self._config.get("timeout_ms"), _DEFAULT_PRESENCE_TIMEOUT_MS
+        )
 
         logger.info("Presence module initialized")
 
