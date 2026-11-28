@@ -27,6 +27,8 @@ from .session import SessionManager
 from .dispatcher import GatewayDispatcher
 from src.core.events.dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from src.utils.system_alerts import record_system_alert as _record_system_alert
+from .boundaries import decode_cross_worker_envelope
+from src.core.security.hardening import HardeningViolation
 
 __all__ = [
     "setup",
@@ -361,10 +363,17 @@ def _cross_worker_order_key(event_type: str, event_data: object) -> Optional[str
 
 async def _handle_cross_worker_message(raw_message: str) -> None:
     """Parse a cross-worker event and dispatch it to local connections."""
+    # Peer-published envelopes are untrusted: the publisher-side
+    # _CROSS_WORKER_DATA_BYTE_CEILING only bounds events emitted through
+    # EventManager._publish_cross_worker. A peer publishing directly to the
+    # shared channel could otherwise force unbounded allocation in json.loads
+    # (and recursion in downstream helpers) with an oversized or pathological
+    # envelope. Decode under the gateway's bounded parser and drop fail-closed
+    # on any violation, so a malformed envelope never reaches the intent gate.
     try:
-        payload = json.loads(raw_message)
-    except (json.JSONDecodeError, TypeError):
-        logger.debug("Cross-worker: invalid JSON payload")
+        payload = decode_cross_worker_envelope(raw_message)
+    except (HardeningViolation, ValueError):
+        logger.debug("Cross-worker: rejected oversized/malformed envelope")
         return
 
     source_worker = payload.get("sw", "")

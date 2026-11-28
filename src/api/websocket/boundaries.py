@@ -116,6 +116,75 @@ def decode_gateway_frame(raw: bytes) -> dict:
     return value
 
 
+# --- Cross-worker pub/sub envelope bounds ----------------------------------
+# A cross-worker envelope arrives from a *peer*, not from a client frame. The
+# publisher-side ``_CROSS_WORKER_DATA_BYTE_CEILING`` bounds data emitted by
+# ``EventManager._publish_cross_worker`` but cannot constrain a peer that
+# publishes straight to the shared Valkey channel. The receiver therefore
+# applies its own bounded parse. The audience list ``u`` may legitimately
+# contain up to ``EventRouter.DEFAULT_MAX_RECIPIENTS`` (4096) ids, so its
+# sequence bound is wider than the client-frame one; every other dimension
+# (bytes, depth, key width, string bytes) stays tight.
+MAX_CROSS_WORKER_BYTES = MAX_FRAME_BYTES
+MAX_CROSS_WORKER_SEQUENCE = 8192
+
+
+def validate_cross_worker_envelope(value: Any, _depth: int = 0) -> None:
+    """Reject decoded cross-worker envelopes whose shape is unbounded.
+
+    Raises :class:`HardeningViolation` when nesting depth, object width,
+    sequence length or an individual string exceeds its ceiling. The value is
+    walked once and never mutated.
+    """
+    if _depth > MAX_PARSED_DEPTH:
+        raise HardeningViolation("cross-worker envelope nesting too deep")
+    if isinstance(value, dict):
+        if len(value) > MAX_PARSED_KEYS:
+            raise HardeningViolation("cross-worker envelope has too many keys")
+        for key, item in value.items():
+            if isinstance(key, str) and len(key.encode("utf-8", "ignore")) > 256:
+                raise HardeningViolation("cross-worker envelope key too long")
+            validate_cross_worker_envelope(item, _depth + 1)
+    elif isinstance(value, (list, tuple)):
+        if len(value) > MAX_CROSS_WORKER_SEQUENCE:
+            raise HardeningViolation("cross-worker envelope sequence too long")
+        for item in value:
+            validate_cross_worker_envelope(item, _depth + 1)
+    elif isinstance(value, str):
+        if len(value.encode("utf-8", "ignore")) > MAX_PARSED_STRING_BYTES:
+            raise HardeningViolation("cross-worker envelope string too long")
+
+
+def decode_cross_worker_envelope(raw: Any) -> dict:
+    """Decode one untrusted peer-published envelope under hard bounds.
+
+    Combines a pre-parse byte ceiling, UTF-8 decoding, JSON parsing, the
+    object-shape requirement and a structural bound into a single call so the
+    receiver cannot accidentally skip one of them. Raises
+    :class:`HardeningViolation` on any failure; callers must drop fail-closed.
+    """
+    if not isinstance(raw, str):
+        raise HardeningViolation("cross-worker envelope is not text")
+    # Cheap character count first: a hostile str larger than the byte ceiling
+    # is rejected without allocating an equally large bytes object to measure.
+    if len(raw) > MAX_CROSS_WORKER_BYTES:
+        raise HardeningViolation("cross-worker envelope exceeds the byte ceiling")
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise HardeningViolation("cross-worker envelope is not valid UTF-8") from exc
+    if len(encoded) > MAX_CROSS_WORKER_BYTES:
+        raise HardeningViolation("cross-worker envelope exceeds the byte ceiling")
+    try:
+        value = json.loads(encoded.decode("utf-8"))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HardeningViolation("cross-worker envelope is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise HardeningViolation("cross-worker envelope is not an object")
+    validate_cross_worker_envelope(value)
+    return value
+
+
 # --- Aggregate inbound frame ceiling ---------------------------------------
 # Per-opcode throttles (``handlers.INBOUND_RATE_LIMITS``) cap the expensive work
 # done by each opcode, and the completeness guard keeps that table exhaustive
