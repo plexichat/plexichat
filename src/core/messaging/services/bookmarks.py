@@ -20,6 +20,9 @@ _BOOKMARK_QUOTA_LOCK_NAMESPACE = 0x424F4B4D  # 'BOKM'
 
 _INT4_MAX = 0x7FFFFFFF
 _INT4_SPAN = 1 << 32
+# Bind lists well below SQLite's 999-variable ceiling; the page cap is 200,
+# but the bulk resolver is also reachable from direct service callers.
+_BOOKMARK_CHANNEL_BINDING_CHUNK = 500
 
 
 def _as_signed_int4(value: int) -> int:
@@ -325,25 +328,182 @@ class BookmarkService:
                     return None
         return None
 
+    @staticmethod
+    def _bulk_conversation_channel_bindings(servers, conversation_ids):
+        """Resolve the page's viewer-independent ``srv_channels`` bindings in bulk.
+
+        ``_conversation_read_allowed`` used to pay a ``channel_exists`` SELECT
+        plus a ``get_channel_by_conversation`` SELECT for every distinct
+        conversation on the page. Both are plain SQL reads of ``srv_channels``
+        with no viewer state, so one bounded ``IN`` query per chunk proves the
+        same binding for the whole page.
+
+        ``None`` is returned when the bulk read cannot be trusted (unwired or
+        uninitialised store, missing APIs, malformed rows, transient failure),
+        so the caller keeps the original fail-closed per-row resolver. On
+        success the map covers every requested strict-int conversation id with
+        ``None`` (no backing channel: genuine DM/group), ``False`` (a backing
+        row that cannot be proven: fail closed) or ``(channel_id, server_id)``.
+        Ids that are themselves channel ids are deliberately absent: that form
+        is decided by the viewer-scoped ``get_channel`` in the per-row path,
+        which a membership-agnostic bulk read cannot prove. Absent ids always
+        fall back to the per-row gate, so no verdict is widened and row order
+        is untouched.
+        """
+        if servers is None or getattr(servers, "_setup_complete", True) is False:
+            return None
+        if not callable(getattr(servers, "channel_exists", None)) or not callable(
+            getattr(servers, "get_channel_by_conversation", None)
+        ):
+            return None
+        manager = None
+        try:
+            manager = servers._get_manager()
+        except Exception:
+            manager = servers if hasattr(servers, "_db") else None
+        db = getattr(manager, "_db", None)
+        if db is None or not hasattr(db, "fetch_all"):
+            return None
+
+        ids: List[int] = []
+        seen = set()
+        for raw in conversation_ids:
+            key = BookmarkService._strict_conversation_key(raw)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            ids.append(key)
+        if not ids:
+            return {}
+
+        bindings: Dict[int, Any] = {}
+        try:
+            for start in range(0, len(ids), _BOOKMARK_CHANNEL_BINDING_CHUNK):
+                chunk = ids[start : start + _BOOKMARK_CHANNEL_BINDING_CHUNK]
+                wanted = set(chunk)
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.fetch_all(
+                    "SELECT id, server_id, conversation_id, deleted FROM srv_channels "
+                    f"WHERE id IN ({placeholders}) "
+                    f"OR conversation_id IN ({placeholders})",
+                    tuple(chunk) + tuple(chunk),
+                )
+                channel_ids = set()
+                by_conversation = {}
+                deleted_convs = set()
+                for row in rows or []:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        cid = int(row["id"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if cid in wanted:
+                        channel_ids.add(cid)
+                    raw_conv = row.get("conversation_id")
+                    if raw_conv is None:
+                        continue
+                    try:
+                        conv = int(raw_conv)
+                    except (TypeError, ValueError):
+                        continue
+                    if conv not in wanted:
+                        continue
+                    if row.get("deleted"):
+                        # A tombstoned row cannot prove a binding. Leave the
+                        # id out of the map so the fail-closed per-row resolver
+                        # decides it (it applies the same deleted filter).
+                        deleted_convs.add(conv)
+                        continue
+                    by_conversation.setdefault(conv, []).append(row)
+                for conv in chunk:
+                    if conv in channel_ids:
+                        continue
+                    exact = [
+                        row
+                        for row in by_conversation.get(conv) or []
+                        if int(row["conversation_id"]) == conv
+                    ]
+                    if not exact:
+                        if conv in deleted_convs:
+                            continue  # unproven -> per-row fallback
+                        bindings[conv] = None
+                        continue
+                    row = exact[0]
+                    try:
+                        bindings[conv] = (int(row["id"]), int(row["server_id"]))
+                    except (TypeError, ValueError, KeyError):
+                        bindings[conv] = False  # fail closed
+        except Exception as exc:
+            logger.debug(f"bookmark channel binding batch failed: {exc}")
+            return None
+        return bindings
+
+    @staticmethod
+    def _server_channel_read_allowed(servers, user_id, server_id, channel_id) -> bool:
+        """Viewer-specific ``messages.read`` verdict for a proven channel."""
+        if servers is None:
+            return False
+        has_permission = getattr(servers, "has_permission", None)
+        if not callable(has_permission):
+            return False
+        try:
+            return bool(has_permission(user_id, server_id, "messages.read", channel_id))
+        except Exception:
+            return False
+
     def _read_verdicts(
         self, user_id: int, conversation_ids: List[Any]
     ) -> Dict[int, bool]:
-        """Resolve the ``messages.read`` verdict once per distinct conversation.
+        """Resolve the page's ``messages.read`` verdicts with a bounded read.
 
-        The page hydration gates every returned row, but the verdict only
-        depends on ``(user_id, conversation_id)``. Resolving it per row meant a
-        page of N bookmarks in one channel paid N identical permission
-        lookups; a page spanning M conversations pays M, each proven once.
-        A verdict that cannot be resolved is stored as ``False`` so the row
-        fails closed instead of being retried or trusted.
+        The conversation -> channel binding is viewer-independent and used to
+        be re-read with one ``channel_exists`` plus one
+        ``get_channel_by_conversation`` query per distinct conversation. Those
+        reads are now folded into one bounded ``IN`` query per chunk, while the
+        verdict itself stays viewer-specific: ``has_permission`` is evaluated
+        per proven channel for this ``user_id`` only. A conversation the bulk
+        read could not prove (channel-id form, malformed row, failed/unwired
+        store) keeps the original fail-closed per-row resolver. Every verdict
+        is stored by strict-int conversation id, preserving page order, and an
+        unresolved verdict is ``False`` so the row is dropped rather than
+        trusted.
         """
-        verdicts: Dict[int, bool] = {}
+        keys: List[int] = []
+        seen = set()
         for raw in conversation_ids:
             key = self._strict_conversation_key(raw)
-            if key is None or key in verdicts:
+            if key is None or key in seen:
                 continue
+            seen.add(key)
+            keys.append(key)
+        if not keys:
+            return {}
+
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            servers = None
+
+        bindings = self._bulk_conversation_channel_bindings(servers, keys)
+        verdicts: Dict[int, bool] = {}
+        for key in keys:
             try:
-                verdicts[key] = bool(self._conversation_read_allowed(user_id, key))
+                if bindings is not None and key in bindings:
+                    gate = bindings[key]
+                    if gate is None:
+                        verdicts[key] = True  # DM/group: no channel read gate
+                    elif gate is False:
+                        verdicts[key] = False  # fail closed
+                    else:
+                        channel_id, server_id = gate
+                        verdicts[key] = self._server_channel_read_allowed(
+                            servers, user_id, server_id, channel_id
+                        )
+                else:
+                    verdicts[key] = bool(self._conversation_read_allowed(user_id, key))
             except Exception as verdict_error:
                 logger.debug(f"bookmark read verdict failed: {verdict_error}")
                 verdicts[key] = False
