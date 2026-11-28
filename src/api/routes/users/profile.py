@@ -14,7 +14,7 @@ from src.api.schemas.users import (
     UserDeletionRequest,
 )
 from src.api.schemas.common import SnowflakeID, SuccessResponse
-from src.core.database import cached, invalidate_pattern
+from src.core.database import cached, invalidate_user_rows
 from src.core.security.hardening import parse_id
 from src.core.auth.exceptions import (
     InvalidCredentialsError,
@@ -300,7 +300,11 @@ class ProfileMixin:
                 )
 
             try:
-                invalidate_pattern(f"user_data:*{current_user.user_id}*")
+                # Anchored invalidation: clear the real user_data row and
+                # every typed sub-key, never the substring glob that also
+                # evicted ids that merely contained <uid> (42 -> 142/420)
+                # on every worker in the fleet.
+                invalidate_user_rows(current_user.user_id)
             except Exception as ce:
                 logger.debug(
                     f"Cache invalidation failed for user {current_user.user_id}: {ce}"
@@ -386,8 +390,10 @@ class ProfileMixin:
             "UPDATE auth_users SET avatar_url = ? WHERE id = ?", (canonical, user_id)
         )
         try:
-            invalidate_pattern(f"user:{user_id}*")
-            invalidate_pattern(f"user_avatar*{user_id}*")
+            # The old ``user:<uid>*`` / ``user_avatar*<uid>*`` globs
+            # matched numeric-prefix neighbours and missed the real row
+            # key; use the same guard-checked, anchored helper as above.
+            invalidate_user_rows(user_id)
         except Exception as ce:
             logger.debug(f"Cache invalidation failed for user {user_id}: {ce}")
 
