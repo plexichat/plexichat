@@ -877,7 +877,7 @@ class _FilesMixin:
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
-                   ) AND a.deleted = 0 AND m.author_id = ?""",
+                   ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     checksum,
                     f'"media_file_id": {file_id_token}',
@@ -904,7 +904,7 @@ class _FilesMixin:
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
                        OR a.metadata LIKE '%' || ? || '%'
-                   ) AND a.deleted = 0 AND m.author_id = ?""",
+                   ) AND a.deleted = 0 AND m.deleted = 0 AND m.author_id = ?""",
                 (
                     search_filename,
                     search_filename,
