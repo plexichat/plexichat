@@ -503,15 +503,17 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     reusable until its 48h expiry, so one approved ``migrations.run``
     request authorized unlimited runs.
 
-    An approval is also bound to the exact object and actor it was granted
-    for. ``target_context`` is an optional ``(target_id, acting_admin_id)``
+    An approval is also bound to the exact object, actor and action it was
+    granted for. ``target_context`` is an optional ``(target_id, acting_admin_id)``
     pair; when supplied, only an approved row whose ``target_id`` and
     ``requested_by`` match may authorize the action, and BOTH predicates are
     part of the atomic consume below (a TOCTOU gap between selection and
-    consumption therefore cannot swap the target or the actor). The calling
-    route has already re-checked the acting admin's execution scope, so an
-    approval filed by a different admin can never be executed here — it only
-    authorizes the requester who actually holds the underlying permission.
+    consumption therefore cannot swap the target or the actor). The action type
+    is likewise re-stated on the atomic consume, so a row selected for one
+    action cannot be spent on another if it changed in the interval. The
+    calling route has already re-checked the acting admin's execution scope,
+    so an approval filed by a different admin can never be executed here — it
+    only authorizes the requester who actually holds the underlying permission.
     Plain single-argument callers (global operations, direct tests) keep the
     historical action-only behaviour.
 
@@ -616,9 +618,9 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # 'consumed' so a second gated execution (even by another admin holding
     # the scope) cannot reuse it. The conditional UPDATE + rowcount check
     # makes the claim race-free against concurrent executions. Re-stating the
-    # expiry, target and requester predicates on the authoritative write (they
-    # were already on the SELECT) means a row that changed between the two
-    # cannot authorize an operation it was never granted for.
+    # expiry, target, requester and action predicates on the authoritative
+    # write (they were already on the SELECT) means a row that changed between
+    # the two cannot authorize an operation it was never granted for.
     #
     # SECURITY: re-read the clock at the atomic consume. The SELECT above
     # checked expiry against an earlier ``now_ms``; carrying that stale value
@@ -634,6 +636,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
             WHERE id = ? AND status = 'approved' AND expires_at > ?
               AND (CAST(? AS BIGINT) IS NULL OR target_id = CAST(? AS BIGINT))
               AND (CAST(? AS BIGINT) IS NULL OR requested_by = CAST(? AS BIGINT))
+              AND action_type = ?
             """,
             (
                 consume_now_ms,
@@ -643,6 +646,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
                 target_id,
                 acting_admin_id,
                 acting_admin_id,
+                action_type,
             ),
         )
     except Exception as e:
