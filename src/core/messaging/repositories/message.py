@@ -620,7 +620,28 @@ class MessageRepository(BaseRepository[Message]):
         return row["prev_id"]
 
     def invalidate_conversation_cache(self, conversation_id: SnowflakeID) -> None:
-        """Invalidate all message list caches for a conversation."""
+        """Invalidate one conversation's caches, never numeric-prefix neighbours'.
+
+        The old ``*messages_list:*{conversation_id}*`` and
+        ``*messages_api:*{conversation_id}*`` globs used the id as a substring,
+        so a write on conversation 42 also evicted every cached page whose id
+        merely contained ``42`` (142, 420, ...): on a scaled fleet one message
+        write forced a fleet-wide re-fetch of two hot namespaces. Anchor the id
+        to whole ``:``-delimited segments, clear the real ``@cached`` row keys,
+        and refuse ids carrying glob metacharacters.
+        """
+        from src.core.database.cache.session import _glob_safe_id
+
+        cid = _glob_safe_id(conversation_id)
+        if cid is None:
+            from utils.logger import warning
+
+            warning(
+                "Refusing to build message cache invalidation pattern from "
+                f"non-numeric conversation id {conversation_id!r}"
+            )
+            return
+
         # Bump the in-process render generation FIRST so a hot LRU page is
         # stale even if the Redis/Valkey pattern invalidation below fails.
         try:
@@ -630,15 +651,22 @@ class MessageRepository(BaseRepository[Message]):
         except Exception:
             pass
         try:
-            # Use wider globs to catch various argument serializations (str:ID vs int:ID)
-            # Add leading wildcards to catch keys like 'cache:src.api.routes.messages.get_channel_messages:channel_id:int:...'
-            pattern1 = f"*messages_list:*{conversation_id}*"
-            pattern2 = f"*messages_api:*{conversation_id}*"
-
-            count1 = invalidate_pattern(pattern1)
-            count2 = invalidate_pattern(pattern2)
-
-            total = count1 + count2
+            # Core repo rows: @cached(prefix="messages_list") keys the first
+            # positional argument as ``int:<cid>`` (``str:<cid>`` for string
+            # callers). Anchor the id so 42 cannot match 142/420.
+            # HTTP rows: @cached(prefix="messages_api") carries the channel id
+            # under ``channel_id:<type>:<cid>`` for user credentials and
+            # ``channel_id=<cid>`` for bot credentials.
+            patterns = (
+                f"messages_list:int:{cid}:*",
+                f"messages_list:str:{cid}:*",
+                f"messages_api:*:channel_id:int:{cid}:*",
+                f"messages_api:*:channel_id:str:{cid}:*",
+                f"messages_api:*:channel_id={cid}:*",
+            )
+            total = 0
+            for pattern in patterns:
+                total += invalidate_pattern(pattern)
             if total > 0:
                 from utils.logger import debug
 
