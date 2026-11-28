@@ -265,17 +265,17 @@ def _message_report_to_response(report) -> MessageReportResponse:
         server_id=str(report.server_id) if report.server_id is not None else None,
         reporter_id=str(report.reporter_id),
         reported_user_id=str(report.reported_user_id),
-        reason=report.reason,
+        reason=redact_secrets(report.reason),
         category=report.category,
-        details=report.details,
-        message_content=report.message_content,
+        details=redact_secrets(report.details),
+        message_content=redact_secrets(report.message_content),
         status=report.status.value
         if hasattr(report.status, "value")
         else str(report.status),
         reported_at=report.reported_at,
         reviewed_at=report.reviewed_at,
         reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
-        admin_notes=report.admin_notes,
+        admin_notes=redact_secrets(report.admin_notes),
         action_taken=report.action_taken,
     )
 
@@ -285,9 +285,9 @@ def _user_report_to_response(report) -> UserReportResponse:
         id=str(report.id),
         reported_user_id=str(report.reported_user_id),
         reporter_id=str(report.reporter_id),
-        reason=report.reason,
+        reason=redact_secrets(report.reason),
         category=report.category,
-        details=report.details,
+        details=redact_secrets(report.details),
         evidence_message_ids=[str(i) for i in (report.evidence_message_ids or [])],
         status=report.status.value
         if hasattr(report.status, "value")
@@ -295,7 +295,7 @@ def _user_report_to_response(report) -> UserReportResponse:
         reported_at=report.reported_at,
         reviewed_at=report.reviewed_at,
         reviewed_by=str(report.reviewed_by) if report.reviewed_by is not None else None,
-        admin_notes=report.admin_notes,
+        admin_notes=redact_secrets(report.admin_notes),
         action_taken=report.action_taken,
     )
 
@@ -334,13 +334,13 @@ async def get_hash_reports(
                 phash_value=r.phash_value,
                 reporter_id=str(r.reporter_id),
                 reporter_username=r.reporter_username,
-                reason=r.reason,
-                details=r.details,
+                reason=redact_secrets(r.reason),
+                details=redact_secrets(r.details),
                 status=r.status,
                 reported_at=r.reported_at,
                 reviewed_at=r.reviewed_at,
                 reviewed_by=str(r.reviewed_by) if r.reviewed_by else None,
-                admin_notes=r.admin_notes,
+                admin_notes=redact_secrets(r.admin_notes),
                 uploader_id=str(r.uploader_id) if r.uploader_id else None,
                 message_id=str(r.message_id) if r.message_id else None,
                 attachment_url=r.attachment_url,
