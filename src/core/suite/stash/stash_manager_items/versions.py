@@ -3,6 +3,7 @@ from typing import Any, Dict, List
 
 from .._shared import (
     StashNotFoundError,
+    StashPermissionError,
 )
 from ..stash_manager_protocol import StashManagerProtocol
 
@@ -23,6 +24,37 @@ class ItemVersionMixin(StashManagerProtocol):
         self._resolve_media_object(media_object_id, user_id)
         version_id = self._generate_id()
         now = int(time.time() * 1000)
+        # SEC-168: the authorization above is a snapshot of one SELECT. The
+        # item can be soft-deleted, reassigned, or otherwise mutated by a
+        # concurrent worker between that read and this write. Recompute the
+        # ownership/status predicate inside the UPDATE (compare-and-swap)
+        # and fail closed on a zero or untrustworthy rowcount, so a stale
+        # caller cannot mutate the item and no orphan version is inserted.
+        cursor = self._db.execute(
+            "UPDATE stash_items SET current_version_id = ?, "
+            "media_object_id = COALESCE(?, media_object_id), updated_at = ? "
+            "WHERE id = ? AND deleted = 0 AND owner_id = ? AND updated_at = ?",
+            (
+                version_id,
+                media_object_id,
+                now,
+                int(item_id),
+                row["owner_id"],
+                row["updated_at"],
+            ),
+        )
+        changed = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(changed, int)
+            or isinstance(changed, bool)
+            or changed != 1
+        ):
+            # No row matched (item deleted/reassigned/changed meanwhile) or
+            # the driver did not report a trustworthy rowcount: deny before
+            # inserting any version row.
+            raise StashPermissionError(
+                "Stash item changed during version creation"
+            )
         self._db.execute(
             "INSERT INTO stash_versions (id, item_id, created_by, media_object_id, content_type, size_bytes, checksum, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -35,10 +67,6 @@ class ItemVersionMixin(StashManagerProtocol):
                 fields.get("checksum"),
                 now,
             ),
-        )
-        self._db.execute(
-            "UPDATE stash_items SET current_version_id = ?, media_object_id = COALESCE(?, media_object_id), updated_at = ? WHERE id = ?",
-            (version_id, media_object_id, now, item_id),
         )
         self._audit("edit", "version", version_id, user_id, {"item_id": int(item_id)})
         if media_object_id is not None:
