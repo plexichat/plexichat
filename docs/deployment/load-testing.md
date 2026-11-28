@@ -19,7 +19,7 @@ The scaffold lives at `plexichat/loadtest/` (run from the `plexichat/` directory
 | `bench_primitives.py` | Component micro-benchmarks (Argon2, AESGCM, BLAKE2b blind index/token indexing, JSON+zlib fanout encode, local SQLite FTS/token-row pattern). Writes `results/primitives.json`. **Not** end-to-end stack throughput. |
 | `compute_envelope.py` | Derives a per-message CPU-primitive floor from `primitives.json` → `results/envelope.json`. **Not** end-to-end throughput. |
 | `login_load.py` | Scenario 01: login/verify throughput & latency (Argon2-bound). |
-| `ws_idle.py` | Scenario 02: connect `ws(s)://<host>/gateway` → HELLO → IDENTIFY (single-use `wst.*` ticket from `POST /api/v1/auth/ws-ticket`) → READY, heartbeat, hold idle connections. `PL_COMPRESS=1|0`. Max 5 connections/user. |
+| `ws_idle.py` | Scenario 02: connect `ws(s)://<host>/gateway` → HELLO → IDENTIFY (single-use `wst.*` ticket from `POST /api/v1/auth/ws-ticket`) → READY, heartbeat, hold idle connections. `PL_COMPRESS=1\|0`. Max 5 connections/user. |
 | `msg_send.py` | Scenario 03: receivers hold WS; sender posts `POST /api/v1/channels/{id}/messages` at fixed RPS. Measures send latency + WS `MESSAGE_CREATE` receipt (e2e) and fanout. Requires `PL_CHANNEL_ID`. Compare **DM/small channel vs large channel**. |
 | `docker_stats_sample.sh` | Sample `docker stats` during a run. |
 
