@@ -57,10 +57,39 @@ class DeletionMixin(AuthManagerProtocol):
         # previously made 30-day grace periods expire in ~43 minutes.
         deletion_at = now + (grace_days * 86400 * 1000)
 
-        self._db.execute(
-            "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
-            (deletion_at, user_id),
+        # SEC-185: the SELECT above is an authority snapshot. The verified
+        # password/2FA credential and the account's deletion status can rotate
+        # or be claimed by a sibling worker between that read and this write,
+        # so an unconditional ``UPDATE ... WHERE id`` let a stale caller freeze
+        # an account whose credentials had changed, or let two callers both
+        # schedule (and both insert a record for) the same deletion. Recompute
+        # the predicate inside the UPDATE (compare-and-swap) and fail closed on
+        # a zero or untrustworthy rowcount. The guarded write runs BEFORE the
+        # deletion record is inserted, so a lost race cannot leave an orphan
+        # record behind.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? "
+            "WHERE id = ? AND deletion_status = 'active' "
+            "AND password_hash = ? "
+            "AND COALESCE(totp_enabled, 0) = COALESCE(?, 0) "
+            "AND COALESCE(totp_secret_encrypted, '') = COALESCE(?, '')",
+            (
+                deletion_at,
+                user_id,
+                row["password_hash"],
+                row["totp_enabled"],
+                row["totp_secret_encrypted"],
+            ),
         )
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
+            raise InvalidCredentialsError(
+                "Account credentials changed concurrently; retry"
+            )
 
         record_id = self._generate_id()
         identifier = row["username"]
