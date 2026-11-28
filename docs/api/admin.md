@@ -1,294 +1,383 @@
 # Admin API
 
-The Plexichat backend exposes an operator-only admin surface in addition to the public REST API. This guide covers the base path, access model, and all route groups mounted by `src/api/routes/admin/__init__.py`.
+The admin surface is an operator-only set of REST endpoints shipped alongside the public API. It is assembled in `src/api/routes/admin/__init__.py` and mounted by `src/api/routes/__init__.py`. This page documents the routes, authorization scopes, payloads, and limits that exist in the current source. For third-party integrations prefer the public API ([API index](index.md), [authentication](authentication.md)).
 
 ## Base path
 
-All paths in this guide are relative to the configured admin base path. The default is `/admin`, mounted under the API prefix. The effective default base path is:
+| Setting | Default | Defined in |
+|---|---|---|
+| `api.api_prefix` | `/api/v1` | `src/config_defaults.py`, `src/api/config.py` |
+| `admin_ui.path` | `/admin` | `src/config_defaults.py` |
+
+The admin router is included into the API router at `admin_ui.path`, and the API router is mounted at `api.api_prefix`. Every path on this page is therefore relative to:
 
 ```
-<admin-base> = /api/v1/admin
+/api/v1/admin
 ```
 
-Both `api.api_prefix` and `admin_ui.path` are configurable in `src/config_defaults.py`. If `admin_ui.enabled` is `false`, the admin router is not mounted at runtime.
+The four user-feature endpoints (badge catalog, tier catalog, and per-user features) are declared in `src/api/routes/features/tier_features.py` with `/admin/...` paths on a router that is mounted directly at the API prefix; they resolve to the same effective base.
 
 ## Access model
 
-- Most JSON routes require administrator credentials or an admin session token (`Authorization: Bearer <admin-token>`).
-- Host restrictions are enforced before handlers run. See `admin_ui.host_restriction` in `src/config_defaults.py`.
-- Some UI routes return HTML and are intentionally excluded from the OpenAPI schema.
-- Permissions are checked against `PERMISSION_SCOPES` in `src/core/admin/permissions.py`. The role endpoints reject wildcard scopes such as `*` or `users.*` with `400` (`src/api/routes/admin/roles.py`). Do not document `users.force_password_change`, `servers.ban`, or `reports.resolve`; use `users.force_username_change`, `servers.edit`, and `reports.action` instead.
-- Destructive actions may require approval when `admin_ui.approval_workflows.enabled` is `true`. By default `users.force_purge`, `users.delete`, and `servers.delete` require approval.
+- **Credentials.** Log in with `POST /login` (and, when 2FA is configured, `/verify-otp`) to obtain an admin session token. Send it as `Authorization: Bearer <admin-token>`; `get_admin_from_token` in `src/api/routes/admin/utils.py` validates it via `admin.validate_session`.
+- **Two gates per handler.** Most handlers first call `check_host_restriction(request)` — which enforces the configured `admin_ui.host_restriction.allowed_hosts` (loopback by default), a proxy-spoofing guard, and a provisional-license host allowlist — then `require_admin_permission(request, scope)`, which checks the concrete scope through `check_admin_permission`. Missing/invalid token is `401`; insufficient scope is `403`; a failed host check is `403` (or `404` when the UI is disabled).
+- **Disabled UI.** `admin_ui.enabled` defaults to `true`. When it is `false` the admin router is still mounted, but routes that call `check_host_restriction` answer `404`. The tier/feature routes pass `require_admin_ui=False`, so they keep the host/licence/allowlist checks but do not require the standalone admin UI to be enabled.
+- **Scope vocabulary.** Valid scopes are declared in `PERMISSION_SCOPES` in `src/core/admin/permissions.py`. Role creation and update call `validate_delegable_permissions`, which rejects unknown and wildcard (`*`, `users.*`) scopes with `400`, and `can_delegate_permissions`, which prevents an operator from granting scopes they do not themselves hold. See [RBAC](../admin/rbac.md) and [OAuth scopes](../oauth-scopes.md).
+- **Feature-endpoint exception.** The four feature routes authenticate through `get_admin_access`, which accepts either a dedicated admin session **or** a normal user token carrying `administrator`, `admin.*`, or `*`. Admin membership alone is not sufficient: each route still checks a concrete scope (`users.read`, `users.tier`, or `config.read`) and returns `403` without it.
+- **Approvals.** `admin_ui.approval_workflows.enabled` defaults to `true`; the default gated actions are `users.force_purge`, `users.delete`, and `servers.delete`, with `single_admin_bypass: true`, `approval_required_admins: 2`, a 48-hour timeout, and auto-approval after 72 hours. See [Approval workflows](../admin/approval-workflows.md).
+- **Error shape.** Handlers return errors as `{"error": {"code": <status>, "message": "..."}}`. The parent router declares `400`, `401`, and `403` responses using `ErrorResponse`.
 
-## Route groups
-
-All routes below are prefixed with `<admin-base>`.
-
-### Authentication and session management
-
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `<admin-base>/login` | Authenticate an admin |
-| `POST` | `<admin-base>/verify-otp` | Verify a one-time password |
-| `POST` | `<admin-base>/logout` | End the admin session |
-| `POST` | `<admin-base>/auth/change-password` | Change own password |
-| `POST` | `<admin-base>/auth/force-password-change/{target_admin_id}` | Force a password change for another admin |
-| `GET` | `<admin-base>/auth/security-status` | Get 2FA and security status |
-| `POST` | `<admin-base>/auth/2fa/begin-setup` | Begin 2FA setup |
-| `POST` | `<admin-base>/auth/2fa/disable` | Disable 2FA |
-| `POST` | `<admin-base>/auth/2fa/regenerate-backup-codes` | Regenerate backup codes |
+## Authentication and session management
 
 Router: `src/api/routes/admin/auth.py`.
 
-### Dashboard, logs, and database health
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `POST` | `/login` | — | Body `{"username", "password"}`. Returns `status: "success"` + `token`; `status: "otp_required"` or `"otp_setup_required"` + `admin_id`, `challenge_token` (and `otp_secret`, `otp_qr_uri` on setup). Failed logins are `401`, or `429` when rate-limited. |
+| `POST` | `/verify-otp` | — | Body `{"admin_id", "code", "challenge_token", "is_setup"}`. Returns a token on success. |
+| `POST` | `/logout` | — | Ends the admin session. |
+| `POST` | `/auth/change-password` | valid session | Body `AdminChangePasswordRequest`. |
+| `POST` | `/auth/force-password-change/{target_admin_id}` | `admin.edit` | Forces a password change for another admin. |
+| `GET` | `/auth/security-status` | `admin.read` | 2FA and security status. |
+| `POST` | `/auth/2fa/begin-setup` | valid session | Returns setup material. |
+| `POST` | `/auth/2fa/disable` | valid session | Disables 2FA. |
+| `POST` | `/auth/2fa/regenerate-backup-codes` | valid session | Returns fresh backup codes. |
 
-| Method | Path | Description |
+## Users
+
+Routers: `src/api/routes/admin/users/` (composed in `composer.py`), `src/api/routes/admin/users/admin_users.py`, and `src/api/routes/features/tier_features.py`. User IDs are parsed through the strict ASCII snowflake gate (`parse_id`); malformed IDs yield `400`.
+
+### Profiles, quotas, badges, and notes
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/users/search` | `users.read` | Query-parameter search; returns `UserSearchListResponse`. |
+| `GET` | `/users/scheduled-deletions` | `users.read` | Accounts in the 30-day deletion grace period. |
+| `GET` | `/users/{user_id}` | `users.read` | `UserDetailsResponse`: `id`, `username`, `email`, `tier`, `badges`, `created_at`, `last_login`, `account_locked`, `locked_until`, `force_username_change`, `deletion_status`, `deletion_at`. |
+| `PUT` | `/users/{user_id}/tier` | `users.tier` | Body `{"tier": "..."}`; returns `SuccessResponse`. |
+| `GET` | `/users/{user_id}/storage` | `users.read` | Usage plus effective quota/override. |
+| `PUT` | `/users/{user_id}/storage` | `users.storage` | Body `{"clear": true}` or `{"limit_bytes": <int>, "unlimited": false, "note": "..."}`; `limit_bytes` must be a non-negative integer, `note` at most 500 characters. Returns `{"success": true, "user_id": "...", ...status}`. |
+| `POST` | `/users/{user_id}/badges/{badge}` | `users.badges` | Returns the updated badge list. |
+| `DELETE` | `/users/{user_id}/badges/{badge}` | `users.badges` | Returns the updated badge list. |
+| `GET` | `/users/{user_id}/notes` | `users.notes` | `UserNotesResponse`. |
+| `POST` | `/users/{user_id}/notes` | `users.notes` | Body `{"notes": "..."}`; returns `SuccessResponse`. |
+
+### Lifecycle
+
+| Method | Path | Scope |
 |---|---|---|
-| `GET` | `<admin-base>/dashboard` | Operator dashboard data |
-| `GET` | `<admin-base>/dashboard/cross-worker-tuning` | Get worker poll-loop tuning |
-| `PATCH` | `<admin-base>/dashboard/cross-worker-tuning` | Update worker poll-loop tuning (`admin.dashboard.tuning`) |
-| `GET` | `<admin-base>/dashboard/cross-worker-tuning/audit` | Tuning change history |
-| `GET` | `<admin-base>/dashboard/system-alerts` | System alerts |
-| `GET` | `<admin-base>/dashboard/system-alerts/stats` | Alert stats |
-| `GET` | `<admin-base>/logs` | List available log files |
-| `GET` | `<admin-base>/logs/{filename}` | Fetch a log file |
-| `GET` | `<admin-base>/database/pool-health` | Database pool health |
+| `POST` | `/users/{user_id}/force-username-change` | `users.force_username_change` |
+| `POST` | `/users/{user_id}/cancel-deletion` | `users.edit` |
+| `POST` | `/users/{user_id}/delay-deletion` | `users.edit` |
+| `POST` | `/users/{user_id}/force-purge` | `users.force_purge` |
 
-Routers: `dashboard`, `logs`, `database`.
+There is no `POST /users/{user_id}/logout-all`. To revoke sessions use `POST /security/force-logout` (targeted) or `POST /security/logout-all` (global).
 
-### Tickets and user operations
+### Admin accounts
 
-| Method | Path | Description |
+Role hierarchy is enforced: an operator can only manage admins at or below their own position.
+
+| Method | Path | Scope |
 |---|---|---|
-| `GET` | `<admin-base>/tickets` | List support tickets |
-| `GET` | `<admin-base>/tickets/{ticket_id}` | Get a ticket |
-| `PATCH` | `<admin-base>/tickets/{ticket_id}/status` | Update ticket status |
-| `GET` | `<admin-base>/tickets/{ticket_id}/notes` | List ticket notes |
-| `POST` | `<admin-base>/tickets/{ticket_id}/notes` | Add a ticket note |
-| `GET` | `<admin-base>/users/search` | Search users |
-| `GET` | `<admin-base>/users/scheduled-deletions` | List scheduled deletions |
-| `GET` | `<admin-base>/users/{user_id}` | Get a user profile |
-| `PUT` | `<admin-base>/users/{user_id}/tier` | Change a user's tier (`users.tier`) |
-| `GET` | `<admin-base>/users/{user_id}/storage` | Get usage and effective storage quota (`users.read`) |
-| `PUT` | `<admin-base>/users/{user_id}/storage` | Set/clear a storage override (`users.storage`) |
-| `POST` | `<admin-base>/users/{user_id}/badges/{badge}` | Add a badge (`users.badges`) |
-| `DELETE` | `<admin-base>/users/{user_id}/badges/{badge}` | Remove a badge (`users.badges`) |
-| `GET` | `<admin-base>/users/{user_id}/notes` | List internal notes (`users.notes`) |
-| `POST` | `<admin-base>/users/{user_id}/notes` | Add an internal note (`users.notes`) |
-| `POST` | `<admin-base>/users/{user_id}/force-username-change` | Force a username change (`users.force_username_change`) |
-| `POST` | `<admin-base>/users/{user_id}/cancel-deletion` | Cancel a scheduled deletion (`users.edit`) |
-| `POST` | `<admin-base>/users/{user_id}/delay-deletion` | Extend a grace period (`users.edit`) |
-| `POST` | `<admin-base>/users/{user_id}/force-purge` | Immediately purge a scheduled deletion (`users.force_purge`) |
+| `GET` | `/admin-users` | `admin.read` |
+| `GET` | `/admin-users/{user_id}` | `admin.read` |
+| `POST` | `/admin-users` | `admin.edit` |
+| `PUT` | `/admin-users/{user_id}` | `admin.edit` |
+| `DELETE` | `/admin-users/{user_id}` | `admin.edit` |
+| `POST` | `/admin-users/{user_id}/toggle-status` | `admin.edit` |
 
-There is no per-user `POST <admin-base>/users/{user_id}/logout-all`. To revoke sessions, use the security routes `POST <admin-base>/security/force-logout` (targeted) or `POST <admin-base>/security/logout-all` (global).
+### Features, tiers, and badge catalog
 
-Routers: `tickets`, `users`.
+These four routes use the dual-authentication `get_admin_access` dependency described above; each still checks the concrete scope listed.
 
-### User features, tiers, and badges
-
-| Method | Path | Description | Required scope |
+| Method | Path | Scope | Response |
 |---|---|---|---|
-| `GET` | `<admin-base>/badges` | List the badges an operator can grant | `config.read` |
-| `GET` | `<admin-base>/tiers` | List the configured rate-limit tiers and their limits | `config.read` |
-| `GET` | `<admin-base>/users/{user_id}/features` | Get a user's tier, badges, and feature flags | `users.read` |
-| `PUT` | `<admin-base>/users/{user_id}/features` | Update a user's tier, badges, and feature flags | `users.tier` |
+| `GET` | `/badges` | `config.read` | `BadgesResponse` — name, display name, description, icon, colour per available badge. |
+| `GET` | `/tiers` | `config.read` | `TiersResponse` — tier limits plus the default tier. |
+| `GET` | `/users/{user_id}/features` | `users.read` | `UserFeaturesResponse` — tier, badges, tier limits, `expires_at`. |
+| `PUT` | `/users/{user_id}/features` | `users.tier` | `UserFeaturesResponse`; body `UpdateFeaturesRequest` (`rate_limit_tier`, `expires_at`, `notes`), all validated and bounded. |
 
-Router: `src/api/routes/features/tier_features.py`. These four routes are mounted under the admin prefix and authenticate through `get_admin_access`, which accepts **either** a dedicated admin session bearer **or** a normal user token whose permissions include `administrator`, `admin.*`, or `*`. The rest of the admin surface accepts only the admin session token. Admin membership alone is **not** sufficient on these four routes: each route also checks the concrete scope listed above (`check_admin_permission`), so a scoped admin lacking it receives `403`.
+## Servers
 
-### Admin account management
+There is no dedicated `/admin/servers/*` route family. Server CRUD, channels, roles, bans, and AutoMod membership routes live in the public API under `/api/v1/servers` ([Servers API](servers.md)). The platform scope catalogue does define `servers.read`, `servers.edit`, `servers.delete`, and `servers.transfer`, and `servers.delete` is one of the default approval-gated actions, but those scopes govern the public server routes — they are not exposed through an admin router path. Platform-wide moderation actions that target servers are under [Moderation](#moderation-and-automod) and take a `server_id` query parameter.
 
-| Method | Path | Description |
+## Moderation and AutoMod
+
+Router: `src/api/routes/admin/moderation.py`. Read endpoints require `reports.read`; review endpoints require `reports.action`.
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/reports` | `reports.read` | Enhanced reports. |
+| `GET` | `/reports/counts` | `reports.read` | Counts. |
+| `GET` | `/hash-reports` | `reports.read` | `HashReportResponse` list. |
+| `GET` | `/hash-reports/counts` | `reports.read` | `HashReportCountsResponse`. |
+| `POST` | `/hash-reports/{report_id}/review` | `reports.action` | `HashReportReviewResponse`. |
+| `GET` | `/message-reports` | `reports.read` | `MessageReportResponse` list. |
+| `GET` | `/message-reports/counts` | `reports.read` | Counts. |
+| `POST` | `/message-reports/{report_id}/review` | `reports.action` | Review response. |
+| `GET` | `/user-reports` | `reports.read` | `UserReportResponse` list. |
+| `GET` | `/user-reports/counts` | `reports.read` | Counts. |
+| `POST` | `/user-reports/{report_id}/review` | `reports.action` | Review response. |
+| `GET` | `/blocked-hashes` | `blocked_hashes.read` | Blocked hash list. |
+| `POST` | `/blocked-hashes` | `admin.moderation.hashes` | Body `{"hash_value", "reason"}`; 16/32-hex phash or 64-hex SHA-256. |
+| `DELETE` | `/blocked-hashes/{hash_value}` | `admin.moderation.hashes` | `SuccessResponse`. |
+| `GET` | `/blocked-users` | `blocked_users.read` | Blocked user list. |
+| `POST` | `/blocked-users` | `admin.moderation.bans` | Blocks a user platform-wide. |
+| `DELETE` | `/blocked-users/{user_id}` | `admin.moderation.bans` | `SuccessResponse`. |
+| `GET` | `/automod/rules` | `automod.read` | Requires `?server_id=<snowflake>`; rules for that server. |
+| `POST` | `/automod/rules` | `admin.moderation.rules` | Creates a server-scoped rule; body includes `server_id`, `name`, `rule_type`, `config`, `actions`, and optional `exempt_roles`, `exempt_channels`, `priority`, `check_all`, `enabled`. |
+| `PATCH` | `/automod/rules/{rule_id}` | `admin.moderation.rules` | Updates a rule. |
+| `DELETE` | `/automod/rules/{rule_id}` | `admin.moderation.rules` | `SuccessResponse`. |
+| `GET` | `/automod/config` | `automod.read` | `AutomodConfigResponse`. |
+| `PUT` | `/automod/config` | `admin.moderation.config` | Updates global AutoMod config. |
+
+Note the distinct read/write scopes: listing blocked hashes/users and AutoMod rules uses the `*.read` scopes, while all writes use the `admin.moderation.*` scopes. See [Reports API](reports.md) and [Admin security](../admin/security.md).
+
+## Configuration and capabilities
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/capabilities` | `config.read` | Router `capabilities.py` with prefix `/capabilities` and an empty sub-path. Returns `{"capabilities": {...}, "summary": {...}}`: availability state of each artifacts feature, including why unavailable. Cached briefly; gates run before the cache. Not the same route as the public `GET /capabilities` ([System API](system.md)). |
+
+No admin route exposes arbitrary config edits; the scope catalogue includes `config.edit` and `config.security`, but they are not wired to an admin router path in this tree.
+
+## Audit log
+
+Router: `src/api/routes/admin/audit.py`. All three routes require `admin.audit.read`.
+
+| Method | Path | Notes |
 |---|---|---|
-| `GET` | `<admin-base>/admin-users` | List admin users |
-| `GET` | `<admin-base>/admin-users/{user_id}` | Get an admin user |
-| `POST` | `<admin-base>/admin-users` | Create an admin user |
-| `PUT` | `<admin-base>/admin-users/{user_id}` | Update an admin user |
-| `DELETE` | `<admin-base>/admin-users/{user_id}` | Delete an admin user |
-| `POST` | `<admin-base>/admin-users/{user_id}/toggle-status` | Enable or disable an admin user |
+| `GET` | `/audit/logs` | Paginated search with bounded filters (`action_family`, `status`, `admin_id`, `target_type`, epoch `date_from`/`date_to`); invalid or overly wide ranges return `400`. |
+| `GET` | `/audit/logs/stats` | Today's totals by action family. |
+| `GET` | `/audit/logs/export` | `?format=csv` (default) or `?format=json`; same filters as the list; returns a file download. |
 
-Router: `users/admin_users.py`. Role hierarchy is enforced: you can only manage admins and roles below your own position.
+State-changing admin handlers write to this log; see [Audit logging](../admin/audit-logging.md).
 
-### Roles and approval workflows
+## Telemetry
 
-| Method | Path | Description |
+Router: `src/api/routes/admin/telemetry.py`. Reads require `metrics.read`; the reset requires `admin.telemetry.reset`. Telemetry is opt-in (`telemetry.enabled`).
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/telemetry/stats` | `metrics.read` | `TelemetryStatsResponse`. |
+| `GET` | `/telemetry/history` | `metrics.read` | Requires `?endpoint=<path>`; optional `method` (default `GET`), `hours` (1–8760, default 24), `bucket_minutes` (1–1440, default 5). |
+| `POST` | `/telemetry/reset` | `admin.telemetry.reset` | `TelemetryResetResponse`. |
+| `GET` | `/telemetry/export` | `metrics.read` | `?format=json` (also CSV and plain text), `?hours=<1..8760>`. |
+
+See the public [Telemetry API](telemetry.md) for the ingestion route (`POST /telemetry`), which has its own limits.
+
+## Database and migrations
+
+Routers: `src/api/routes/admin/database.py` and `src/api/routes/admin/migrations.py`.
+
+### Database health
+
+| Method | Path | Scope |
 |---|---|---|
-| `GET` | `<admin-base>/roles` | List roles |
-| `GET` | `<admin-base>/roles/{role_id}` | Get a role |
-| `POST` | `<admin-base>/roles` | Create a role (`admin.roles`). Rejects `*` and `*.` scopes |
-| `PUT` | `<admin-base>/roles/{role_id}` | Update a role |
-| `DELETE` | `<admin-base>/roles/{role_id}` | Delete a role |
-| `POST` | `<admin-base>/roles/assign` | Assign a role to an admin |
-| `DELETE` | `<admin-base>/roles/{admin_id}/{role_id}` | Revoke a role |
-| `GET` | `<admin-base>/admins/{admin_id}/roles` | List an admin's roles |
-| `GET` | `<admin-base>/approvals` | List approval requests |
-| `POST` | `<admin-base>/approvals/request` | Create an approval request for a gated action |
-| `GET` | `<admin-base>/approvals/{approval_id}` | Get one request |
-| `DELETE` | `<admin-base>/approvals/{approval_id}` | Cancel a pending request |
-| `POST` | `<admin-base>/approvals/{approval_id}/approve` | Approve a request |
-| `POST` | `<admin-base>/approvals/{approval_id}/reject` | Reject a request |
-| `GET` | `<admin-base>/approvals/{approval_id}/comments` | List the comment thread on a request |
-| `POST` | `<admin-base>/approvals/{approval_id}/comments` | Add a comment to a request |
+| `GET` | `/database/pool-health` | `admin.database.read` |
+| `GET` | `/database/migrations/status` | `maintenance` |
+| `GET` | `/database/migrations/integrity` | `maintenance` |
+| `POST` | `/database/migrations/apply-all` | `maintenance` **and** `admin.migrations.execute` |
+| `POST` | `/database/migrations/apply/{version}` | `maintenance` **and** `admin.migrations.execute` |
+| `POST` | `/database/migrations/rollback/{version}` | `maintenance` **and** `admin.migrations.execute` |
 
-Every approvals route requires `admin.approvals`. An approved request is consumed by the gated action it authorises (single use), so one approval covers exactly one execution.
+Where two scopes are listed, both `require_admin_permission` checks must pass (the request-scoped admin ID is memoised so the second check does not repeat the session lookup). See [Database](../database.md).
 
-Routers: `roles`, `approvals`. Valid scopes are defined in `src/core/admin/permissions.py`.
+### Migration management
 
-### Data export (DSAR)
-
-Admin review surface for user data-export requests. See [Data export](../admin/data-export.md).
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `GET` | `<admin-base>/data-export` | List export requests | `data_export.read` |
-| `GET` | `<admin-base>/data-export/{request_id}` | Get a request | `data_export.read` |
-| `POST` | `<admin-base>/data-export/{request_id}/approve` | Approve a request | `data_export.process` |
-| `POST` | `<admin-base>/data-export/{request_id}/deny` | Deny a request (`{ "reason": ... }`) | `data_export.process` |
-| `POST` | `<admin-base>/data-export/{request_id}/generate` | Generate the export archive | `data_export.process` |
-
-Router: `data_export`.
-
-### Security controls
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `GET` | `<admin-base>/security/blocked-ips` | List blocked IPs | `admin.security.ipblock` |
-| `POST` | `<admin-base>/security/block-ip` | Block an IP | `admin.security.ipblock` |
-| `DELETE` | `<admin-base>/security/unblock-ip/{ip_address}` | Unblock an IP | `admin.security.ipblock` |
-| `GET` | `<admin-base>/security/access-tokens` | List API access tokens | `admin.security.tokens` |
-| `POST` | `<admin-base>/security/access-tokens` | Create an access token | `admin.security.tokens` |
-| `GET` | `<admin-base>/security/access-tokens/{token_id}` | Get a token | `admin.security.tokens` |
-| `PATCH` | `<admin-base>/security/access-tokens/{token_id}` | Update a token | `admin.security.tokens` |
-| `POST` | `<admin-base>/security/access-tokens/{token_id}/rotate` | Rotate a token | `admin.security.tokens` |
-| `POST` | `<admin-base>/security/access-tokens/{token_id}/scopes` | Add token scopes | `admin.security.tokens` |
-| `DELETE` | `<admin-base>/security/access-tokens/{token_id}/scopes/{scope_id}` | Remove a token scope | `admin.security.tokens` |
-| `POST` | `<admin-base>/security/access-tokens/{token_id}/revoke` | Revoke a token | `admin.security.tokens` |
-| `POST` | `<admin-base>/security/access-tokens/{token_id}/unrevoke` | Unrevoke a token | `admin.security.tokens` |
-| `GET` | `<admin-base>/security/banned-usernames` | List banned username patterns | `admin.security.usernames` |
-| `POST` | `<admin-base>/security/banned-usernames` | Ban a username pattern | `admin.security.usernames` |
-| `DELETE` | `<admin-base>/security/banned-usernames/{pattern_id}` | Remove a banned pattern | `admin.security.usernames` |
-| `POST` | `<admin-base>/security/force-logout` | Force logout a user | `admin.security.sessions` |
-| `POST` | `<admin-base>/security/lock-user` | Lock a user account | `admin.security.sessions` |
-| `POST` | `<admin-base>/security/unlock-user` | Unlock a user account | `admin.security.sessions` |
-| `POST` | `<admin-base>/security/logout-all` | Invalidate all user sessions | `admin.security.logout_all` |
-| `GET` | `<admin-base>/device-trust/overview` | Device-trust and session-duration overview | `admin.security.devices` |
-
-Router: `security` (`device-trust/overview` is served by `device_trust.py`, registered directly on the admin router in `src/api/routes/admin/__init__.py`).
-
-### Moderation and AutoMod
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `GET` | `<admin-base>/reports` | List enhanced reports | `reports.read` |
-| `GET` | `<admin-base>/reports/counts` | Count enhanced reports | `reports.read` |
-| `GET` | `<admin-base>/hash-reports` | List hash reports | `reports.read` |
-| `GET` | `<admin-base>/hash-reports/counts` | Count hash reports | `reports.read` |
-| `POST` | `<admin-base>/hash-reports/{report_id}/review` | Review a hash report | `reports.action` |
-| `GET` | `<admin-base>/message-reports` | List message reports | `reports.read` |
-| `GET` | `<admin-base>/message-reports/counts` | Count message reports | `reports.read` |
-| `POST` | `<admin-base>/message-reports/{report_id}/review` | Review a message report | `reports.action` |
-| `GET` | `<admin-base>/user-reports` | List user reports | `reports.read` |
-| `GET` | `<admin-base>/user-reports/counts` | Count user reports | `reports.read` |
-| `POST` | `<admin-base>/user-reports/{report_id}/review` | Review a user report | `reports.action` |
-| `GET` | `<admin-base>/blocked-hashes` | List blocked hashes | `blocked_hashes.read` |
-| `POST` | `<admin-base>/blocked-hashes` | Block a hash | `blocked_hashes.edit` / `admin.moderation.hashes` |
-| `DELETE` | `<admin-base>/blocked-hashes/{hash_value}` | Unblock a hash | `blocked_hashes.edit` / `admin.moderation.hashes` |
-| `GET` | `<admin-base>/blocked-users` | List blocked users | `blocked_users.read` |
-| `POST` | `<admin-base>/blocked-users` | Block a user | `blocked_users.edit` / `admin.moderation.bans` |
-| `DELETE` | `<admin-base>/blocked-users/{user_id}` | Unblock a user | `blocked_users.edit` / `admin.moderation.bans` |
-| `GET` | `<admin-base>/automod/rules` | List AutoMod rules | `automod.read` / `admin.moderation.rules` |
-| `POST` | `<admin-base>/automod/rules` | Create an AutoMod rule | `automod.edit` / `admin.moderation.rules` |
-| `PATCH` | `<admin-base>/automod/rules/{rule_id}` | Update a rule | `automod.edit` / `admin.moderation.rules` |
-| `DELETE` | `<admin-base>/automod/rules/{rule_id}` | Delete a rule | `automod.edit` / `admin.moderation.rules` |
-| `GET` | `<admin-base>/automod/config` | Get AutoMod config | `automod.read` / `admin.moderation.config` |
-| `PUT` | `<admin-base>/automod/config` | Update AutoMod config | `admin.moderation.config` |
-
-Router: `moderation`.
-
-### Search, migrations, and bulk operations
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `POST` | `<admin-base>/search/reindex` | Rebuild the search index | `admin.data.reindex` |
-| `POST` | `<admin-base>/search/reindex/standalone` | Rebuild the index in a standalone worker | `admin.data.reindex` |
-| `POST` | `<admin-base>/search/reindex/cancel` | Cancel a running reindex | `admin.data.reindex` |
-| `GET` | `<admin-base>/search/reindex/status` | Get reindex status | `admin.data.reindex` or `admin.read` |
-| `POST` | `<admin-base>/search/reindex/conversation/{conversation_id}` | Reindex one conversation (`{ "force": true }` rebuilds instead of updating) | `admin.data.reindex` |
-| `GET` | `<admin-base>/migrations` | List migrations | `admin.migrations.execute` / `config.read` |
-| `GET` | `<admin-base>/migrations/status` | Migration system status and integrity | `admin.migrations.execute` / `config.read` |
-| `GET` | `<admin-base>/migrations/{version}` | Get one migration | `admin.migrations.execute` / `config.read` |
-| `POST` | `<admin-base>/migrations/{version}/run` | Run a migration | `admin.migrations.execute` |
-| `POST` | `<admin-base>/migrations/{version}/rollback` | Roll back a migration | `admin.migrations.execute` |
-| `POST` | `<admin-base>/migrations/emergency-override` | Emergency migration override | `admin.migrations.execute` |
-| `GET` | `<admin-base>/database/migrations/status` | Database migration status | `maintenance` |
-| `GET` | `<admin-base>/database/migrations/integrity` | Verify applied migrations against their recorded checksums | `maintenance` |
-| `POST` | `<admin-base>/database/migrations/apply-all` | Apply all pending migrations | `maintenance` / `admin.migrations.execute` |
-| `POST` | `<admin-base>/database/migrations/apply/{version}` | Apply one migration | `maintenance` / `admin.migrations.execute` |
-| `POST` | `<admin-base>/database/migrations/rollback/{version}` | Roll back one migration | `maintenance` / `admin.migrations.execute` |
-
-Routers: `reindex`, `migrations`, `database`.
-
-### Bots, artifacts, and licensing
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `GET` | `<admin-base>/bots/stats` | Bot dashboard stats | `admin.read` |
-| `GET` | `<admin-base>/bots/applications` | List bot applications | `admin.read` |
-| `GET` | `<admin-base>/bots/requests` | List bot install requests | `admin.read` |
-| `GET` | `<admin-base>/artifacts` | List artifacts | `admin.artifacts.manage` |
-| `DELETE` | `<admin-base>/artifacts/{artifact_id}` | Delete an artifact | `admin.artifacts.manage` |
-| `POST` | `<admin-base>/artifacts/retention/purge` | Purge expired artifacts | `admin.artifacts.manage` |
-| `POST` | `<admin-base>/artifacts/retention/server` | Set a per-server retention override | `admin.artifacts.manage` |
-| `GET` | `<admin-base>/artifacts/features/{feature}?server_id=...` | Get per-server feature settings | `admin.artifacts.manage` |
-| `POST` | `<admin-base>/artifacts/features/{feature}` | Set per-server feature settings (`{ "server_id": ..., "settings": {...} }`) | `admin.artifacts.manage` |
-| `GET` | `<admin-base>/audit/logs` | Query the audit log | `admin.audit.read` |
-| `GET` | `<admin-base>/audit/logs/stats` | Audit log stats | `admin.audit.read` |
-| `GET` | `<admin-base>/audit/logs/export` | Export the audit log (CSV/JSON) | `admin.audit.read` |
-| `GET` | `<admin-base>/license/status` | Get license status | `admin.license.manage` / `admin.read` |
-| `GET` | `<admin-base>/license/features` | List licensed features | `admin.license.manage` / `admin.read` |
-| `POST` | `<admin-base>/license/validate` | Validate the license | `admin.license.manage` |
-| `POST` | `<admin-base>/license/apply` | Apply a license | `admin.license.manage` |
-| `POST` | `<admin-base>/license/check` | Re-check license state | `admin.license.manage` |
-
-Routers: `bots`, `artifacts`, `audit`, `licensing`.
-
-### Federation, capabilities, and telemetry
-
-| Method | Path | Description | Required scope |
-|---|---|---|---|
-| `GET` | `<admin-base>/plexijoin/connections` | List federation connections | `admin.plexijoin.manage` |
-| `POST` | `<admin-base>/plexijoin/connections` | Create a federation connection | `admin.plexijoin.manage` |
-| `GET` | `<admin-base>/plexijoin/connections/{connection_id}` | Get a connection | `admin.plexijoin.manage` |
-| `DELETE` | `<admin-base>/plexijoin/connections/{connection_id}` | Remove a connection | `admin.plexijoin.manage` |
-| `POST` | `<admin-base>/plexijoin/connections/{connection_id}/test` | Test a connection | `admin.plexijoin.manage` |
-| `GET` | `<admin-base>/plexijoin/requests` | List federation requests | `admin.plexijoin.manage` |
-| `POST` | `<admin-base>/plexijoin/requests/{request_id}/approve` | Approve a request | `admin.plexijoin.manage` |
-| `POST` | `<admin-base>/plexijoin/requests/{request_id}/deny` | Deny a request | `admin.plexijoin.manage` |
-| `GET` | `<admin-base>/plexijoin/status` | Federation status | `admin.plexijoin.manage` |
-| `GET` | `<admin-base>/plexijoin/traffic` | Federation traffic | `admin.plexijoin.manage` |
-| `GET` | `<admin-base>/capabilities` | Get artifact feature capabilities | `config.read` |
-| `GET` | `<admin-base>/telemetry/stats` | Get telemetry stats | `admin.read` / `metrics.read` |
-| `GET` | `<admin-base>/telemetry/history` | Get telemetry history | `admin.read` / `metrics.read` |
-| `POST` | `<admin-base>/telemetry/reset` | Reset telemetry | `admin.telemetry.reset` |
-| `GET` | `<admin-base>/telemetry/export` | Export telemetry | `admin.read` / `metrics.read` |
-
-Routers: `plexijoin`, `capabilities`, `telemetry`.
-
-### Admin telemetry and UI
-
-| Method | Path | Description |
+| Method | Path | Scope |
 |---|---|---|
-| `GET` | `<admin-base>/` | Admin root (HTML or redirect) |
-| `GET` | `<admin-base>/login` | Login page (HTML) |
-| `GET` | `<admin-base>/ui` | Admin UI (HTML) |
-| `GET` | `<admin-base>/ui-dashboard` | UI dashboard (HTML) |
-| `GET` | `<admin-base>/ui-migrations` | Migrations page (HTML) |
-| `GET` | `<admin-base>/static/dashboard.css` | Dashboard stylesheet |
-| `GET` | `<admin-base>/static/dashboard.js` | Dashboard script |
+| `GET` | `/migrations` | `admin.migrations.read` |
+| `GET` | `/migrations/status` | `admin.migrations.read` |
+| `GET` | `/migrations/{version}` | `admin.migrations.read` |
+| `POST` | `/migrations/{version}/run` | `admin.migrations.execute` |
+| `POST` | `/migrations/{version}/rollback` | `admin.migrations.execute` **and** `maintenance` |
+| `POST` | `/migrations/emergency-override` | `admin.migrations.execute` |
 
-Router: `ui`. These routes serve HTML and redirect helpers; all other admin routes return JSON.
+The `/migrations/*` routes and the `/database/migrations/*` routes are separate surfaces backed by different handlers. See [Migrations](../migrations.md).
+
+### Search reindex
+
+Router: `src/api/routes/admin/reindex.py`. All routes require `admin.data.reindex`; the mutating rebuild endpoints additionally require `maintenance`.
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/search/reindex` | Full rebuild; also `maintenance`. |
+| `POST` | `/search/reindex/standalone` | Rebuild in a standalone worker; also `maintenance`. |
+| `POST` | `/search/reindex/cancel` | Cancels a running reindex. |
+| `GET` | `/search/reindex/status` | Progress: `in_progress`, `last_run`, `last_count`, `last_duration_ms`, `last_incremental`, `last_error`, `indexed_so_far`, `cancel_requested`. |
+| `POST` | `/search/reindex/conversation/{conversation_id}` | Reindex one conversation; body `{"force": true}` rebuilds instead of updating; also `maintenance`. |
+
+## Security controls
+
+Router: `src/api/routes/admin/security.py`; the device overview is registered directly on the admin router by `src/api/routes/admin/__init__.py` and served by `device_trust.py`. Token rotation requires re-authentication (`_require_admin_reauth`).
+
+| Method | Path | Scope |
+|---|---|---|
+| `GET` | `/security/blocked-ips` | `admin.security.ipblock` |
+| `POST` | `/security/block-ip` | `admin.security.ipblock` |
+| `DELETE` | `/security/unblock-ip/{ip_address}` | `admin.security.ipblock` |
+| `GET` | `/security/access-tokens` | `admin.security.tokens` |
+| `POST` | `/security/access-tokens` | `admin.security.tokens` |
+| `GET` | `/security/access-tokens/{token_id}` | `admin.security.tokens` |
+| `PATCH` | `/security/access-tokens/{token_id}` | `admin.security.tokens` |
+| `POST` | `/security/access-tokens/{token_id}/rotate` | `admin.security.tokens` |
+| `POST` | `/security/access-tokens/{token_id}/scopes` | `admin.security.tokens` |
+| `DELETE` | `/security/access-tokens/{token_id}/scopes/{scope_id}` | `admin.security.tokens` |
+| `POST` | `/security/access-tokens/{token_id}/revoke` | `admin.security.tokens` |
+| `POST` | `/security/access-tokens/{token_id}/unrevoke` | `admin.security.tokens` |
+| `GET` | `/security/banned-usernames` | `admin.security.usernames` |
+| `POST` | `/security/banned-usernames` | `admin.security.usernames` |
+| `DELETE` | `/security/banned-usernames/{pattern_id}` | `admin.security.usernames` |
+| `POST` | `/security/force-logout` | `admin.security.sessions` |
+| `POST` | `/security/lock-user` | `admin.security.sessions` |
+| `POST` | `/security/unlock-user` | `admin.security.sessions` |
+| `POST` | `/security/logout-all` | `admin.security.logout_all` |
+| `GET` | `/device-trust/overview` | `admin.security.devices` |
+
+## Roles and approvals
+
+Routers: `src/api/routes/admin/roles.py` and `approvals.py`. Every role-management route requires `admin.roles`; every approvals route requires `admin.approvals`.
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/roles` / `/roles/{role_id}` | Role catalogue; the list response is briefly cached and invalidated on role writes. |
+| `POST` | `/roles` | Body `{"name", "description", "permissions": {...}}`; wildcard/unknown scopes rejected with `400`. |
+| `PUT` | `/roles/{role_id}` | Same scope validation and delegation checks. |
+| `DELETE` | `/roles/{role_id}` | System roles cannot be deleted. |
+| `POST` | `/roles/assign` | Assigns a role to an admin. |
+| `DELETE` | `/roles/{admin_id}/{role_id}` | Revokes a role. |
+| `GET` | `/admins/{admin_id}/roles` | Lists an admin's roles. |
+| `GET` | `/approvals` / `/approvals/{approval_id}` | Queue and detail. |
+| `POST` | `/approvals/request` | Body `{"action_type", "target_type"?, "target_id"?, "action_details"?}`. |
+| `DELETE` | `/approvals/{approval_id}` | Cancels a pending request (super-admin only). |
+| `POST` | `/approvals/{approval_id}/approve` | Body `ApprovalDecision` (`decision: "approve"`, optional `reason`). |
+| `POST` | `/approvals/{approval_id}/reject` | Body `ApprovalDecision` (`decision: "reject"`, optional `reason`). |
+| `GET` / `POST` | `/approvals/{approval_id}/comments` | `{"comment": "..."}` (1–1000 chars). |
+
+Snowflake IDs in approval responses are serialised as decimal strings. An approved request is consumed by the gated action it authorises (single use). See [Approval workflows](../admin/approval-workflows.md).
+
+## Data export (DSAR)
+
+Router: `src/api/routes/admin/data_export.py`. See [Data export](../admin/data-export.md).
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/data-export` | `data_export.read` | `?status=`, `?limit=1..200` (default 50), `?offset=0..1000000`. |
+| `GET` | `/data-export/{request_id}` | `data_export.read` | Serialised request detail. |
+| `POST` | `/data-export/{request_id}/approve` | `data_export.process` | Approves for the harvester. |
+| `POST` | `/data-export/{request_id}/deny` | `data_export.process` | Body `{"reason": "<1..500 chars>"}`. |
+| `POST` | `/data-export/{request_id}/generate` | `data_export.process` | Manually triggers archive generation. |
+
+`denial_reason` and `error_message` are redacted on read; snowflake IDs are returned as strings.
+
+## Bots, artifacts, and licensing
+
+| Method | Path | Scope |
+|---|---|---|
+| `GET` | `/bots/stats` | `admin.bots.read` |
+| `GET` | `/bots/applications` | `admin.bots.read` |
+| `GET` | `/bots/requests` | `admin.bots.read` |
+| `GET` | `/artifacts` | `admin.artifacts.manage` |
+| `DELETE` | `/artifacts/{artifact_id}` | `admin.artifacts.manage` |
+| `POST` | `/artifacts/retention/purge` | `admin.artifacts.manage` |
+| `POST` | `/artifacts/retention/server` | `admin.artifacts.manage` |
+| `GET` | `/artifacts/features/{feature}?server_id=...` | `admin.artifacts.manage` |
+| `POST` | `/artifacts/features/{feature}` | `admin.artifacts.manage` |
+| `GET` | `/license/status` | `admin.license.manage` |
+| `GET` | `/license/features` | `admin.license.manage` |
+| `POST` | `/license/validate` | `admin.license.manage` |
+| `POST` | `/license/apply` | `admin.license.manage` |
+| `POST` | `/license/check` | `admin.license.manage` |
+
+Routers: `bots.py`, `artifacts.py` (prefix `/artifacts`), `licensing.py` (prefix `/license`). The artifacts feature routes take the target server in `server_id` and a `settings` object in the POST body.
+
+## Federation, dashboard, logs, tickets, and UI
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| `GET` | `/plexijoin/connections` | `admin.plexijoin.manage` | Federation connections. |
+| `POST` | `/plexijoin/connections` | `admin.plexijoin.manage` | Creates a connection. |
+| `GET` | `/plexijoin/connections/{connection_id}` | `admin.plexijoin.manage` | Detail. |
+| `DELETE` | `/plexijoin/connections/{connection_id}` | `admin.plexijoin.manage` | Removes it. |
+| `POST` | `/plexijoin/connections/{connection_id}/test` | `admin.plexijoin.manage` | Tests it. |
+| `GET` | `/plexijoin/requests` | `admin.plexijoin.manage` | Request queue. |
+| `POST` | `/plexijoin/requests/{request_id}/approve` | `admin.plexijoin.manage` | Approve. |
+| `POST` | `/plexijoin/requests/{request_id}/deny` | `admin.plexijoin.manage` | Deny. |
+| `GET` | `/plexijoin/status` | `admin.plexijoin.manage` | Status. |
+| `GET` | `/plexijoin/traffic` | `admin.plexijoin.manage` | Traffic. |
+| `GET` | `/dashboard` | `metrics.read` | Operator dashboard. |
+| `GET` / `PATCH` | `/dashboard/cross-worker-tuning` | `admin.dashboard.tuning` | Read / update poll-loop tuning. |
+| `GET` | `/dashboard/cross-worker-tuning/audit` | `admin.audit.read` | Tuning change history. |
+| `GET` | `/dashboard/system-alerts` | `metrics.read` | Alerts. |
+| `GET` | `/dashboard/system-alerts/stats` | `metrics.read` | Alert stats. |
+| `GET` | `/logs` | `logs.read` | List log files. |
+| `GET` | `/logs/{filename}` | `logs.read` | Fetch one log. |
+| `GET` | `/tickets` / `/tickets/{ticket_id}` | `tickets.read` | Ticket list/detail. |
+| `PATCH` | `/tickets/{ticket_id}/status` | `tickets.close` | Update status. |
+| `GET` | `/tickets/{ticket_id}/notes` | `tickets.read` | List notes. |
+| `POST` | `/tickets/{ticket_id}/notes` | `tickets.respond` | Add a note. |
+
+**HTML UI routes** (`src/api/routes/admin/ui.py`) are declared with `include_in_schema=False` and serve HTML or redirects: `GET /`, `/login`, `/ui`, `/ui-dashboard`, `/ui-migrations`, and static assets `/static/favicon.svg`, `/static/chart.umd.min.js`, `/static/dashboard.css`, `/static/dashboard.js`. All other routes on this page return JSON. Root-level `/admin` and `/admin/` redirects to `/api/v1/admin/ui` are registered only when `admin_ui.enabled` is `true`.
+
+## Rate limits
+
+Rate limiting is enforced by the shared `src.core.ratelimit` engine. Explicit per-route buckets in `src/core/ratelimit/config.py` (`DEFAULT_ROUTE_LIMITS`) cover three admin reads:
+
+| Route | Requests | Window | Burst | Algorithm | Bucket |
+|---|---|---|---|---|---|
+| `GET /admin/ui-dashboard` | 120 | 60 s | 20 | token bucket | user |
+| `GET /admin/telemetry/stats` | 120 | 60 s | 20 | token bucket | user |
+| `GET /admin/database/pool-health` | 120 | 60 s | 20 | token bucket | user |
+
+All other admin routes use the global/user/IP buckets configured under `rate_limiting` in `src/config_defaults.py`; there are no per-role tiers. When `rate_limiting.admin_bypass` is `true` (the default), requests identified by an admin session bypass these limits. Admin login has its own brute-force limiter (`admin_ui.rate_limit`: 5 attempts per 300 s, 900 s lockout) and returns `429`. See [Rate limits](../rate-limits.md) and [Configuration](../configuration.md).
+
+## Examples
+
+Substitute a token obtained from `/login`. The default host allowlist is loopback, so these run against a local instance.
+
+```bash
+ADMIN_TOKEN='<admin-session-token>'
+BASE='http://127.0.0.1:8000/api/v1/admin'
+
+# Log in (returns a token, or an OTP challenge)
+curl -sS -X POST "$BASE/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<password>"}'
+
+# Search users
+curl -sS "$BASE/users/search?limit=25" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Read a user's effective storage quota
+curl -sS "$BASE/users/123456789/storage" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Set a 1 GiB storage override with an audit note
+curl -sS -X PUT "$BASE/users/123456789/storage" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"limit_bytes":1073741824,"unlimited":false,"note":"verified quota"}'
+
+# Query the audit log as JSON
+curl -sS "$BASE/audit/logs/export?format=json" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# AutoMod rules for one server
+curl -sS "$BASE/automod/rules?server_id=987654321" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Telemetry history for the last day
+curl -sS "$BASE/telemetry/history?endpoint=/api/v1/messages&hours=24" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Deny a data-export request
+curl -sS -X POST "$BASE/data-export/123456789/deny" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reason":"Identity verification failed"}'
+```
 
 ## Notes
 
-- The admin surface is operator-focused, not a public third-party integration surface. Prefer the public API for integrations.
-- UI routes serve HTML, while the JSON routes return `application/json` and are documented in the OpenAPI schema.
-- If `admin_ui.enabled` is `false`, the admin router is not mounted and all `<admin-base>` paths return `404`.
+- The admin surface is operator-focused; prefer the public API for integrations.
+- JSON routes are documented in the OpenAPI schema; the HTML UI routes above are excluded from it.
+- Source of truth: `src/api/routes/admin/__init__.py` and the router modules named in each section. Scope definitions live in `src/core/admin/permissions.py`.
