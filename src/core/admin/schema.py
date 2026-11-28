@@ -122,6 +122,11 @@ CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log(action);
 -- the whole query in one ordered scan.
 CREATE INDEX IF NOT EXISTS idx_admin_audit_action_created ON admin_audit_log(action, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_log(target_type, target_id);
+-- Audit-log list/export searches filter by target_type and page newest-first.
+-- idx_admin_audit_target trails with target_id, so every target-filtered page
+-- materialises a temporary B-tree to order by created_at. A composite whose
+-- trailing column is the sort key serves the whole page in one ordered seek.
+CREATE INDEX IF NOT EXISTS idx_admin_audit_target_created ON admin_audit_log(target_type, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_status ON admin_audit_log(status);
 -- The stats counts seek a UTC-midnight created_at range and then filter by
