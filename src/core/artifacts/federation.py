@@ -37,6 +37,7 @@ route/permission layer; this module does not relax any local access check.
 
 import concurrent.futures
 import hashlib
+import threading
 import hmac as _hmac
 import json
 import secrets
@@ -175,6 +176,55 @@ class HttpFederationTransport:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="plexijoin-artifact",
         )
+        # One connection-pooled client is shared by every federation POST.
+        # Building a fresh httpx.Client inside _post_with_retry made each
+        # artifact op (and every retry) pay a new TCP + TLS handshake to the
+        # peer, then discard the warm connection. httpx.Client is safe for
+        # concurrent use, so construct it once under a lock and hand the same
+        # instance to every fan-out worker. Per-request IP pinning still lives
+        # in the request extensions, so a pooled client never pins one peer to
+        # another peer's approved address.
+        self._http_client: Any = None
+        self._http_client_lock = threading.Lock()
+        self._client_constructions = 0
+
+    def _get_http_client(self) -> Any:
+        """Return the shared, connection-pooled federation HTTP client."""
+        client = self._http_client
+        if client is None:
+            with self._http_client_lock:
+                client = self._http_client
+                if client is None:
+                    import httpx
+
+                    # Same transport flags the per-call client had: no env
+                    # proxy (the SSRF gate pinned the address) and no automatic
+                    # redirects (never leave the vetted peer).
+                    client = httpx.Client(
+                        timeout=self._timeout,
+                        trust_env=False,
+                        follow_redirects=False,
+                    )
+                    self._http_client = client
+                    self._client_constructions += 1
+        return client
+
+    def _drop_http_client(self) -> None:
+        """Fail-closed reconnect: retire a client after a transport error.
+
+        A failed POST may leave the pooled handle unusable. Drop it so the
+        retry (or the next artifact op) builds a fresh client instead of
+        reusing a dead socket. Closing is best effort and never masks the
+        error that triggered the reset.
+        """
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("Federation HTTP client close failed during reset")
 
     def _connection(self, conn_id: int) -> Optional[Dict[str, Any]]:
         try:
@@ -246,8 +296,6 @@ class HttpFederationTransport:
         payload: Dict[str, Any],
         path: str,
     ) -> None:
-        import httpx
-
         body = json.dumps(payload).encode("utf-8")
         if not shared_key:
             logger.error(
@@ -295,15 +343,13 @@ class HttpFederationTransport:
                 # request to HTTP_PROXY/HTTPS_PROXY — an authority the gate
                 # never vetted — and automatic redirects could reconnect to
                 # another unvetted authority. Stay on the pinned address.
-                with httpx.Client(
-                    timeout=self._timeout, trust_env=False, follow_redirects=False
-                ) as client:
-                    response = client.post(
-                        request_url,
-                        content=body,
-                        headers=headers,
-                        extensions=extensions,
-                    )
+                client = self._get_http_client()
+                response = client.post(
+                    request_url,
+                    content=body,
+                    headers=headers,
+                    extensions=extensions,
+                )
                 # A peer that answers 4xx/5xx did not receive the op either.
                 # This loop used to return on *any* response, so a rejection
                 # was reported as delivery and the retries never fired.
@@ -316,6 +362,10 @@ class HttpFederationTransport:
                     path,
                 )
             except Exception as e:  # pragma: no cover - network failure
+                # Fail closed: a transport error may have poisoned the pooled
+                # handle. Retire it so the retry reconnects with a fresh
+                # client instead of reusing a possibly dead socket.
+                self._drop_http_client()
                 logger.warning(
                     "FederationArtifactBridge: transport POST to %s failed: %s",
                     redact_url(remote_url),
