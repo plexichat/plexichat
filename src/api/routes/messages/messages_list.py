@@ -2,6 +2,8 @@
 Message list routes - Fetching lists of messages (channel messages, pinned messages).
 """
 
+import asyncio
+
 from src.core.security.hardening import parse_id
 
 from typing import List, Any
@@ -783,28 +785,35 @@ async def get_pinned_messages(
         # at most ``limit`` pins regardless of what the storage layer returns.
         messages = messages[:limit]
 
-        # One media lookup for every attachment on the page instead of one
-        # get_file_by_filename() query per attachment in the serializer.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=api.get_media()
-        )
+        # These enrichment reads are independent: each is keyed only by the
+        # message rows the already-authorized pins lookup returned (plus the
+        # verified viewer id for the poll map) and fills a disjoint field.
+        # Gathering them removes three serialized threadpool round trips from
+        # the pins hot path. Every per-field fallback lives inside its helper
+        # and stays intact, as does the viewer id used for poll authz.
+        async def _resolve_attachment_file_ids() -> None:
+            await run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=api.get_media()
+            )
 
-        author_cache = {}
-        author_ids = {m.author_id for m in messages}
-        if auth and author_ids:
+        async def _resolve_authors() -> dict:
+            cache = {}
+            ids = {m.author_id for m in messages}
+            if not auth or not ids:
+                return cache
 
             def _get_users_bulk_sync():
                 import src.api as api_module
 
                 db = api_module.get_db()
                 try:
-                    return auth.get_user_profiles_bulk(list(author_ids))
+                    return auth.get_user_profiles_bulk(list(ids))
                 finally:
                     if db:
                         db.close()
 
             users = await run_in_threadpool(_get_users_bulk_sync)
-            author_cache = {
+            return {
                 int(uid): {
                     "username": u.get("username"),
                     "avatar_url": u.get("avatar_url"),
@@ -812,17 +821,23 @@ async def get_pinned_messages(
                 }
                 for uid, u in users.items()
             }
+
+        async def _resolve_poll_results():
+            return await run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            )
+
+        _, author_cache, poll_results_map = await asyncio.gather(
+            _resolve_attachment_file_ids(),
+            _resolve_authors(),
+            _resolve_poll_results(),
+        )
         suppressed_ids = batch_embed_suppressed_ids(
             [m.id for m in messages if getattr(m, "id", None) is not None],
             embeds_mod=api.get_embeds(),
-        )
-        # Same flat poll hydration as the channel list: one batched lookup for
-        # the whole pin page, scoped to this viewer.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
         )
         result = []
         for m in messages:
