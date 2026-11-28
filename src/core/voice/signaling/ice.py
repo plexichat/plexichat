@@ -31,6 +31,12 @@ ICE_CANDIDATE_PATTERN = re.compile(
     r"(?:\s+network-cost\s+(\d+))?"  # network-cost (optional)
 )
 
+# PERF-136: hoisted out of the per-candidate validator. ``re.Pattern`` is
+# immutable and safe to share across calls and workers.
+_HOSTNAME_PATTERN = re.compile(
+    r"^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*$"
+)
+
 # Valid candidate types
 CANDIDATE_TYPES = {"host", "srflx", "prflx", "relay"}
 
@@ -320,10 +326,7 @@ class ICECandidateValidator:
 
     def _is_valid_hostname(self, address: str) -> bool:
         """Check if address is a valid DNS hostname (relay candidates only)."""
-        hostname_pattern = re.compile(
-            r"^[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]*[a-zA-Z0-9])?)*$"
-        )
-        return bool(hostname_pattern.match(address))
+        return bool(_HOSTNAME_PATTERN.match(address))
 
 
 class ICECandidateManager:
