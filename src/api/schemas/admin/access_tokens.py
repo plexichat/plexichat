@@ -71,6 +71,11 @@ class AccessTokenRotateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     token: Optional[str] = Field(None, min_length=32, max_length=128)
+    # Step-up re-authentication: the route re-verifies the acting admin's
+    # current password before minting a replacement bearer secret. Optional
+    # at the schema level so older clients get a uniform 401 instead of a
+    # 422; bounded to the same 200-char ceiling as other admin passwords.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class AccessTokenScopeCreateRequest(BaseModel):

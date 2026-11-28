@@ -45,6 +45,55 @@ router = APIRouter()
 _MAX_SECURITY_LIST_LIMIT = 500
 _MAX_SECURITY_LIST_OFFSET = 1_000_000
 
+# Rotating an API access token mints a fresh bearer secret and hands it to the
+# caller. A valid admin session + scope alone is not enough: a stolen session
+# could rotate a token and exfiltrate the replacement. Reuse the account-scoped,
+# fail-closed admin password primitives so guessing is bounded per admin;
+# uniform errors never echo the submitted secret.
+_ADMIN_REAUTH_REQUIRED_ERROR = "Step-up authentication required"
+_ADMIN_REAUTH_THROTTLE_ERROR = "Too many confirmation attempts; try again later"
+
+
+def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
+    """Fail closed unless ``confirm_password`` re-authenticates this admin."""
+    from src.api import get_db
+    from src.core.admin.auth.helpers import (
+        _check_admin_password_budget,
+        _verify_admin_password,
+    )
+
+    def _deny() -> HTTPException:
+        return HTTPException(
+            status_code=401,
+            detail={"error": {"code": 401, "message": _ADMIN_REAUTH_REQUIRED_ERROR}},
+        )
+
+    if not isinstance(confirm_password, str) or not confirm_password:
+        raise _deny()
+    try:
+        db = get_db()
+        if db is None:
+            raise _deny()
+        if not _check_admin_password_budget(int(admin_id)):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": {"code": 429, "message": _ADMIN_REAUTH_THROTTLE_ERROR}
+                },
+            )
+        valid, _row, _message = _verify_admin_password(
+            db, int(admin_id), confirm_password
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        # Never surface or log the secret (or an exception that may echo it).
+        raise _deny()
+    if not valid:
+        raise _deny()
+
+
+
 
 def _serialize_access_token(token) -> AccessTokenResponse:
     return AccessTokenResponse(
@@ -380,6 +429,10 @@ async def rotate_access_token(
                 }
             },
         )
+    # A session is not a fresh credential: require password step-up before
+    # minting a replacement bearer secret. Placed after the client-token check
+    # so that contract guard still returns its original 400.
+    _require_admin_reauth(admin_id, body.confirm_password)
     from src.core import auth
 
     try:
