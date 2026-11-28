@@ -4,7 +4,7 @@ Read receipt routes - Message acknowledgment and unread counts.
 
 from src.core.security.hardening import parse_id
 
-from typing import Optional, Dict, NoReturn
+from typing import Any, Optional, Dict, NoReturn
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
 
@@ -186,6 +186,153 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
     _gate_alias()
 
 
+# Both bind sets (channel ids + conversation ids) in every batched ``IN``
+# query stay under the backend's parameter ceiling even for a huge id list.
+_UNREAD_CHANNEL_BINDING_CHUNK = 400
+
+
+def _bulk_unread_channel_bindings(servers, conversation_ids):
+    """Resolve the unread page's membership-agnostic channel bindings in bulk.
+
+    ``_viewer_can_read_conversation`` used to pay one ``channel_exists``
+    ``SELECT`` and, on a miss, one ``get_channel_by_conversation`` ``SELECT``
+    for EVERY row of ``GET /users/@me/unread``. Both are membership-agnostic
+    reads over ``srv_channels`` with no viewer state, so one bounded ``IN``
+    query per chunk proves the whole page. Anything the bulk read cannot prove
+    -- a channel-id alias (whose verdict still needs the viewer-scoped
+    ``get_channel`` on the raw id), a manager-less stub, an uninitialised
+    store, malformed rows and transient failures -- is left out of the map so
+    the caller keeps the original fail-closed per-row resolver. No verdict is
+    widened.
+    """
+    if servers is None:
+        return None
+    if getattr(servers, "_setup_complete", True) is False:
+        return None
+    if not callable(getattr(servers, "channel_exists", None)) or not callable(
+        getattr(servers, "get_channel_by_conversation", None)
+    ):
+        return None
+    manager = None
+    try:
+        manager = servers._get_manager()
+    except Exception:
+        manager = servers if hasattr(servers, "_db") else None
+    db = getattr(manager, "_db", None)
+    if db is None or not hasattr(db, "fetch_all"):
+        return None
+
+    bindings: Dict[int, Any] = {}
+    try:
+        for start in range(0, len(conversation_ids), _UNREAD_CHANNEL_BINDING_CHUNK):
+            chunk = conversation_ids[
+                start : start + _UNREAD_CHANNEL_BINDING_CHUNK
+            ]
+            wanted = set(chunk)
+            placeholders = ",".join("?" for _ in chunk)
+            rows = db.fetch_all(
+                "SELECT id, server_id, conversation_id, deleted FROM srv_channels "
+                f"WHERE id IN ({placeholders}) "
+                f"OR conversation_id IN ({placeholders})",
+                tuple(chunk) + tuple(chunk),
+            )
+            by_channel_id = set()
+            by_conversation = {}
+            for row in rows or []:
+                # Canonical adapters return dict rows; anything else stays
+                # unresolved so the per-row gate decides.
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    cid = int(row["id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if cid in wanted:
+                    by_channel_id.add(cid)
+                raw_conv = row.get("conversation_id")
+                if raw_conv is None:
+                    continue
+                try:
+                    conv = int(raw_conv)
+                except (TypeError, ValueError):
+                    continue
+                if conv in wanted:
+                    by_conversation.setdefault(conv, []).append(row)
+            for conv in chunk:
+                # ``channel_exists`` reports the channel-id spelling even for
+                # a tombstoned row, and that form's server id comes from the
+                # viewer-scoped ``get_channel`` on the raw id. Keep it verbatim
+                # in the per-row resolver.
+                if conv in by_channel_id:
+                    continue
+                exact = []
+                for row in by_conversation.get(conv) or []:
+                    if row.get("deleted"):
+                        continue
+                    try:
+                        match_conv = int(row["conversation_id"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if match_conv == conv:
+                        exact.append(row)
+                if not exact:
+                    bindings[conv] = None  # genuine DM/group: no gate
+                    continue
+                row = exact[0]
+                try:
+                    channel_id = int(row["id"])
+                    server_id = int(row["server_id"])
+                except (TypeError, ValueError, KeyError):
+                    bindings[conv] = False  # fail closed
+                    continue
+                bindings[conv] = (channel_id, server_id)
+    except Exception as exc:
+        logger.debug(f"unread-count channel binding batch failed: {exc}")
+        return None
+    return bindings
+
+
+def _viewer_can_read_channel(
+    user_id: int, channel_id, server_id, servers_mod
+) -> bool:
+    """Viewer-specific half of the unread gate, given a proven binding.
+
+    ``get_channel`` (live ``channels.view``) and ``messages.read`` depend on
+    the viewer, so they are deliberately NOT folded into the bulk binding
+    read. Only the membership-agnostic id-to-channel/server mapping above is
+    viewer-independent. Every failure to prove a grant fails closed.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if callable(get_channel):
+        try:
+            channel = get_channel(channel_id, user_id)
+        except Exception:
+            return False
+        if channel is None:
+            return False
+        if server_id is None:
+            server_id = (
+                channel.get("server_id")
+                if isinstance(channel, dict)
+                else getattr(channel, "server_id", None)
+            )
+    elif server_id is None:
+        # No view accessor and no server id from the reverse lookup: the live
+        # view grant cannot be proven.
+        return False
+
+    if not server_id:
+        return False
+
+    has_permission = getattr(servers_mod, "has_permission", None)
+    if not callable(has_permission):
+        return False
+    try:
+        return bool(has_permission(user_id, server_id, "messages.read", channel_id))
+    except Exception:
+        return False
+
+
 def _viewer_can_read_conversation(user_id: int, conversation_id: int, servers_mod) -> bool:
     """Fail-closed viewer gate for one aggregate unread-count row.
 
@@ -200,6 +347,9 @@ def _viewer_can_read_conversation(user_id: int, conversation_id: int, servers_mo
     ``messages.read``, and drop the row on any unproven lookup. Genuine
     DM/group conversations have no backing channel and stay governed by the
     messaging layer's participation boundary.
+
+    This is the original per-row resolver and remains the fallback whenever
+    the page-level bulk binding read cannot prove a row.
     """
     if servers_mod is None:
         # Without a servers store a private-channel alias cannot be ruled out;
@@ -233,36 +383,7 @@ def _viewer_can_read_conversation(user_id: int, conversation_id: int, servers_mo
     if channel_id is None:
         return True  # genuine DM/group: participation is the only boundary
 
-    # A backing server channel exists. Require a live view grant from the same
-    # resolver the single-channel unread route uses, then messages.read.
-    if callable(get_channel):
-        try:
-            channel = get_channel(channel_id, user_id)
-        except Exception:
-            return False
-        if channel is None:
-            return False
-        if server_id is None:
-            server_id = (
-                channel.get("server_id")
-                if isinstance(channel, dict)
-                else getattr(channel, "server_id", None)
-            )
-    elif server_id is None:
-        # No view accessor and no server id from the reverse lookup: the live
-        # view grant cannot be proven.
-        return False
-
-    if not server_id:
-        return False
-
-    has_permission = getattr(servers_mod, "has_permission", None)
-    if not callable(has_permission):
-        return False
-    try:
-        return bool(has_permission(user_id, server_id, "messages.read", channel_id))
-    except Exception:
-        return False
+    return _viewer_can_read_channel(user_id, channel_id, server_id, servers_mod)
 
 
 def _filter_blocked_dm_ack_recipients(actor_id, user_ids, relationships=None):
@@ -922,12 +1043,51 @@ def get_all_unread_counts(
         # same viewer/read check the single-channel unread route and
         # recent-chats apply, dropping unreadable rows before counting. Fail
         # closed on any unproven lookup while preserving the response shape.
+        # Resolve the page's membership-agnostic channel bindings ONCE per
+        # bounded chunk instead of paying channel_exists +
+        # get_channel_by_conversation for every conversation. The viewer-
+        # specific get_channel / messages.read verdict stays per row; ids the
+        # bulk read cannot prove keep the original fail-closed resolver.
+        parsed_ids = []
+        for raw_conv in counts:
+            if isinstance(raw_conv, bool):
+                continue
+            try:
+                parsed_ids.append(int(raw_conv))
+            except (TypeError, ValueError):
+                continue
+        bindings = (
+            _bulk_unread_channel_bindings(servers_mod, parsed_ids)
+            if parsed_ids
+            else {}
+        )
+
+        def _unread_visible(raw_conv):
+            if bindings is not None and not isinstance(raw_conv, bool):
+                try:
+                    cid = int(raw_conv)
+                except (TypeError, ValueError):
+                    cid = None
+                if cid is not None and cid in bindings:
+                    gate = bindings[cid]
+                    if gate is None:
+                        return True  # genuine DM/group: no channel gate
+                    if gate is False:
+                        return False  # unproven binding: fail closed
+                    if isinstance(gate, tuple) and len(gate) == 2:
+                        return _viewer_can_read_channel(
+                            current_user.user_id, gate[0], gate[1], servers_mod
+                        )
+            # Unproven spelling or failed bulk read: the original per-row
+            # resolver decides, and it fails closed.
+            return _viewer_can_read_conversation(
+                current_user.user_id, raw_conv, servers_mod
+            )
+
         counts = {
             conv_id: count
             for conv_id, count in counts.items()
-            if _viewer_can_read_conversation(
-                current_user.user_id, conv_id, servers_mod
-            )
+            if _unread_visible(conv_id)
         }
         # Convert int keys to string for JSON
         return AllUnreadCountsResponse(
