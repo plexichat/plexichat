@@ -591,7 +591,13 @@ class LifecycleMixin(AuthManagerProtocol):
             "UPDATE auth_ws_tickets SET used = 1 WHERE id = ? AND used = 0",
             (row["id"],),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        # Fail closed when the driver cannot report an affected-row count (or
+        # reports an unknown sentinel such as None/-1). This mirrors the active
+        # TicketMixin verifier: an unknown count is not proof this caller
+        # consumed the single-use ticket, so concurrent exchanges must not both
+        # authenticate a gateway connection from one captured ticket.
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
             logger.warning(f"WS ticket replay detected (id={row['id']})")
             raise TokenInvalidError("Ticket already used")
 
