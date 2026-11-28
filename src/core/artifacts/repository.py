@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
@@ -189,6 +190,50 @@ def get_artifact(db, artifact_id: SnowflakeID) -> Optional[Artifact]:
     if not row:
         return None
     return row_to_artifact(row)
+
+
+def get_artifact_gate_scope(db, artifact_id: SnowflakeID) -> Optional[SimpleNamespace]:
+    """Fetch only the columns an artifact authorization gate actually reads.
+
+    ``get_artifact`` selects every column and parses the ``payload``,
+    ``summary`` and ``retention_policy`` JSON blobs, which can be megabytes of
+    user-authored text. A WebSocket subscription re-authorization pass runs
+    once per live subscription on every artifact opcode and only needs the
+    artifact's existence, scope, owner id and type. Read exactly those four
+    columns instead of the whole row, keeping the missing-row and legacy-type
+    semantics (unknown types fall back to ``FUTURE``) so the gate stays
+    fail-closed without loading the large columns.
+    """
+    row = db.fetch_one(
+        "SELECT conversation_id, server_id, author_id, artifact_type "
+        "FROM artifacts WHERE id = ?",
+        (artifact_id,),
+    )
+    if not row:
+        return None
+    if isinstance(row, dict):
+        conversation_id = row.get("conversation_id")
+        server_id = row.get("server_id")
+        author_id = row.get("author_id")
+        raw_type = row.get("artifact_type")
+    else:
+        # Defensive: positional adapters use this column order.
+        conversation_id, server_id, author_id, raw_type = (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+        )
+    try:
+        artifact_type = ArtifactType(raw_type)
+    except ValueError:
+        artifact_type = ArtifactType.FUTURE
+    return SimpleNamespace(
+        conversation_id=conversation_id,
+        server_id=server_id,
+        author_id=author_id,
+        artifact_type=artifact_type,
+    )
 
 
 # Maximum number of ids a single batched hydration query may carry. Conversion

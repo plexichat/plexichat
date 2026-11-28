@@ -48,7 +48,7 @@ def test_reauthorize_collapses_same_capability_verdict(monkeypatch):
         )
 
     monkeypatch.setattr(ha.api, "get_db", lambda: object())
-    monkeypatch.setattr(ha, "get_artifact", _artifact)
+    monkeypatch.setattr(ha, "get_artifact_gate_scope", _artifact)
     monkeypatch.setattr(ha, "capability_allows_artifact", _counting_capability)
 
     conn = MagicMock()

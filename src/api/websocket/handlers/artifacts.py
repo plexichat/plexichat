@@ -40,7 +40,10 @@ from src.api.websocket.artifacts import (
     send_artifact_op_rejected,
     send_artifact_sync,
 )
-from src.core.artifacts.repository import get_artifact
+from src.core.artifacts.repository import (
+    get_artifact,
+    get_artifact_gate_scope,
+)
 from src.core.artifacts.capabilities import (
     artifact_type_capability,
     capability_allows_artifact,
@@ -212,7 +215,12 @@ class ArtifactHandler:
 
         def _authorized(artifact_id: int) -> bool:
             db = api.get_db()
-            artifact = get_artifact(db, artifact_id) if db is not None else None
+            # This gate reads only existence, scope, owner and type. The full
+            # artifact row (with its potentially large payload JSON) is not
+            # needed and must not be parsed for every held subscription.
+            artifact = (
+                get_artifact_gate_scope(db, artifact_id) if db is not None else None
+            )
             return artifact is not None and self._has_artifact_access(
                 connection, artifact, "artifact.view"
             )
