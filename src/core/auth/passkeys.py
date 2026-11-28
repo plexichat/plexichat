@@ -445,7 +445,8 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
             raise ValueError("Challenge already used")
 
         credential_id = self._base64url_encode(verification.credential_id)
@@ -676,7 +677,8 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(consume_rowcount, int) or consume_rowcount < 1:
             raise ValueError("Challenge already used")
 
         new_sign_count = verification.new_sign_count
