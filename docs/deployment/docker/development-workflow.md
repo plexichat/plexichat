@@ -148,7 +148,7 @@ SELECT count(*) FROM msg_messages;
 Migrations run automatically on startup. To trigger them manually:
 
 ```bash
-docker compose exec backend python main.py --db-migrate
+docker compose exec backend python main.py migrate-db
 ```
 
 ### Back up the database
