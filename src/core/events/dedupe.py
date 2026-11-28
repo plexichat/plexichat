@@ -17,6 +17,12 @@ receiver checks/records on ingestion, sharing one registry so a worker
 recognises its own echoes without relying solely on the ``sw`` tag.  The
 registry is hard-bounded (``max_entries``) and time-bounded (``ttl_sec``),
 so it cannot become an unbounded "retained message" memory leak.
+
+Seen ids are additionally scoped by a worker generation. A restart /
+identity rebind advances that generation, so an id remembered by a
+previous incarnation cannot suppress a legitimate re-delivery of the
+same event type with the same id. Advancing the generation drops the
+old-epoch entries instead of retaining them forever.
 """
 
 from __future__ import annotations
@@ -63,6 +69,11 @@ class CrossWorkerDedupe:
         self._max_counter = max(1, int(max_counter))
         self._seen: "OrderedDict[str, float]" = OrderedDict()
         self._lock = threading.Lock()
+        # Worker generation. A restart / identity rebind advances it so
+        # ids remembered by a previous incarnation cannot suppress a
+        # legitimate re-delivery of the same type with the same id.
+        # Bounded: a single integer, never a growing id history.
+        self._epoch = 0
         # Per-resource monotonic watermark for cross-worker deliveries.
         # This registry belongs to ONE worker instance, so the watermarks do
         # not leak between in-process peers. Bounded exactly like ``_seen``.
@@ -88,7 +99,7 @@ class CrossWorkerDedupe:
         if not event_id:
             return
         with self._lock:
-            self._store(event_id)
+            self._store(self._key(event_id))
 
     def is_duplicate(self, event_id: str) -> bool:
         """Return ``True`` if ``event_id`` was seen recently; record if new.
@@ -100,10 +111,11 @@ class CrossWorkerDedupe:
             return False
         with self._lock:
             self._sweep_expired_locked()
-            if event_id in self._seen:
+            key = self._key(event_id)
+            if key in self._seen:
                 self._record_duplicate_locked()
                 return True
-            self._store(event_id)
+            self._store(key)
             return False
 
     def is_stale(self, key: str, version: object) -> bool:
@@ -146,6 +158,25 @@ class CrossWorkerDedupe:
         """Current monotonic watermark for ``key`` (tests/observability)."""
         with self._lock:
             return self._watermarks.get(key)
+
+    def _key(self, event_id: str) -> str:
+        """Epoch-scoped storage key for ``event_id``. Lock held by callers."""
+        return f"{self._epoch}:{event_id}"
+
+    def bump_epoch(self) -> int:
+        """Advance the worker generation, dropping prior-incarnation ids.
+
+        A worker restart (identity rebind) must not let a still-live id
+        from the previous incarnation suppress a legitimate re-delivery
+        of the same event type with the same id. Clearing on the bump
+        also keeps retention bounded: old-epoch ids are freed, not
+        accumulated. The public call shape of ``is_duplicate(event_id)``
+        is unchanged, so legacy peers and test doubles keep working.
+        """
+        with self._lock:
+            self._epoch += 1
+            self._seen.clear()
+            return self._epoch
 
     def _record_duplicate_locked(self) -> None:
         """Bump the duplicate counter with a hard ceiling.  Lock held."""
@@ -204,6 +235,7 @@ class CrossWorkerDedupe:
         """
         with self._lock:
             self._seen.clear()
+            self._epoch = 0
             self._watermarks.clear()
             self._duplicates = 0
             self._evictions = 0
@@ -231,6 +263,7 @@ class CrossWorkerDedupe:
                 "stale_drops": self._stale_drops,
                 "stale_drops_saturated": self._stale_drops_saturated,
                 "max_counter": self._max_counter,
+                "epoch": self._epoch,
             }
 
 

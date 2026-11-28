@@ -334,6 +334,11 @@ class EventManager:
         will still be received by sibling workers (including this
         one — harmless re-delivery, but wasteful).
         """
+        # Rebinding the identity is a restart boundary for dedupe: ids
+        # seen under the previous incarnation must not suppress a new
+        # incarnation's legitimate re-delivery of the same type/id.
+        if worker_id != self._worker_id:
+            self._cross_worker_dedupe.bump_epoch()
         self._worker_id = worker_id
 
     def set_cross_worker_dedupe(self, dedupe: CrossWorkerDedupe) -> None:
