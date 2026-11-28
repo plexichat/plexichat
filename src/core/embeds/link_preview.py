@@ -919,18 +919,22 @@ class LinkPreviewService:
         if not self._config["enabled"]:
             raise RuntimeError("Link previews are disabled")
 
-        # Atomically consume the rate-limit budget BEFORE any further work so
-        # concurrent requests cannot race past the limit. This applies to
-        # cache hits as well so the limit cannot be bypassed by hammering a
-        # cached URL.
-        if not self._consume_rate_limit(user_id):
-            raise RuntimeError("Rate limit exceeded for link previews")
-
         # Validate the URL (SSRF + scheme checks) BEFORE consulting ANY cache
         # so a cached entry can never be served for an unvalidated/unsafe URL.
         # This is a per-request gate: a cache hit never satisfies it, and it is
         # never skipped just because the same URL was resolved previously.
         hostname, resolved_ip, validated_url = self._validate_url(url)
+
+        # Spend the shared per-user budget only AFTER the URL gate accepts the
+        # request. A blocked/invalid URL raises above; charging it there would
+        # let repeated denials drain the caller's allowance (and, for a bot
+        # token, its human owner's allowance) without any preview being served.
+        # The spend is still one atomic conditional upsert -- so concurrent
+        # requests cannot race past the cap -- and still precedes every cache
+        # tier, so a cached URL cannot dodge the charge.
+        if not self._consume_rate_limit(user_id):
+            raise RuntimeError("Rate limit exceeded for link previews")
+
         key = self._normalize_url(url)
 
         # Short-TTL, bounded in-process tier in front of the expensive remote
