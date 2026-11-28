@@ -30,6 +30,9 @@ class SharedEpoch:
     def read(self):
         return self.value
 
+    def version(self):
+        return self.value
+
 
 def _loaders(tmp_path):
     path = tmp_path / "config.yaml"
