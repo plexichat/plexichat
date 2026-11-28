@@ -129,8 +129,8 @@ def check(repo: Path) -> list[str]:
     """Run every pinning invariant and return the human-readable failures."""
     errors: list[str] = []
     for source_name, lock_name in (
-        ("requirements.in", "requirements.txt"),
-        ("requirements-dev.in", "requirements-dev.txt"),
+        ("requirements/base.in", "requirements/base.txt"),
+        ("requirements/dev.in", "requirements/dev.txt"),
     ):
         source = repo / source_name
         lock = repo / lock_name

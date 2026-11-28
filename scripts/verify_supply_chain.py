@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_COMPOSE = REPO_ROOT / "docker-compose.yml"
+DEFAULT_COMPOSE = REPO_ROOT / "docker" / "docker-compose.yml"
 
 # First-party images whose tags are operator-controlled via env vars.
 FIRST_PARTY_IMAGE_RE = re.compile(

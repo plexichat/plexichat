@@ -87,8 +87,8 @@ SKIP_SUFFIXES = (
     ".gz",
 )
 SKIP_FILES = {
-    ".secrets.baseline",
-    ".bandit-baseline.json",
+    ".ci/.secrets.baseline",
+    ".ci/.bandit-baseline.json",
     "package-lock.json",
     "pytest-shard-map.json",
 }
@@ -109,7 +109,7 @@ ALLOWLIST_MARKER = "pragma: allowlist secret"
 
 def _hash(secret: str) -> str:
     # Identical to detect-secrets' hash_secret: SHA1 of the utf-8 secret bytes.
-    return hashlib.sha1(secret.encode("utf-8"), usedforsecurity=False).hexdigest()
+    return hashlib.sha1(secret.encode("utf-8")).hexdigest()
 
 
 def _baseline_digests(path: Path) -> set[str]:

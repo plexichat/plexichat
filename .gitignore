@@ -104,8 +104,8 @@ certs/
 *.key
 *.pem
 *.txt
-!requirements.txt
-!requirements-dev.txt
+!requirements/base.txt
+!requirements/dev.txt
 !src/core/auth/data/common-passwords.txt
 !static/robots.txt
 

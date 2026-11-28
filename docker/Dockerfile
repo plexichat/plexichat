@@ -43,7 +43,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
 # packages and remove them, breaking every compiled extension (psycopg, av,
 # aiortc) at runtime. The compiler toolchain, VCS client and C headers are NOT
 # needed once the wheels are built and are dropped at the end of this layer.
-COPY requirements.txt /app/requirements.txt
+COPY requirements/base.txt /app/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt \
     && export DEBIAN_FRONTEND=noninteractive \
     && apt-get purge -y --auto-remove \

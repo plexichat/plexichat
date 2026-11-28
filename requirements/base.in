@@ -3,11 +3,11 @@
 # Runtime (production) dependencies only, pinned deliberately. This file is the
 # policy list: several pins exist purely to clear a specific advisory, and the
 # reason is recorded inline. Test frameworks and developer tooling live in
-# requirements-dev.in so they are never shipped in the runtime image or pulled
+# requirements/dev.in so they are never shipped in the runtime image or pulled
 # into the production audit surface.
 #
-#   uv pip compile requirements.in --python-version 3.14 \
-#       --generate-hashes -o requirements.txt
+#   uv pip compile requirements/base.in --python-version 3.14 \
+#       --generate-hashes -o requirements/base.txt
 #
 # materialises the full transitive tree (with integrity hashes) used by the
 # Dockerfile and by the pip-audit / osv-scanner CI jobs.

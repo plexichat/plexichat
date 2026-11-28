@@ -32,10 +32,9 @@ config/docker-config.yaml
 **/*.key
 **/*.crt
 certs/
-.secrets.baseline
+.ci/.secrets.baseline
 # Root-level runtime config and local instance state (gitignored, but present
 # on developer/CI checkouts that build images).
-config.yaml
 temp_config.yaml
 .plexichat
 
@@ -46,12 +45,9 @@ src/tests
 tests/
 test_*.py
 *_test.py
-conftest.py
 test-results.xml
 test_artifacts
-trivy-report.json
-osv-report.json
-.bandit-baseline.json
+.ci/.bandit-baseline.json
 
 # CI scratch that lands inside the checkout ($CI_PROJECT_DIR). PIP_CACHE_DIR
 # points at $CI_PROJECT_DIR/.cache/pip, so without this the image carried a

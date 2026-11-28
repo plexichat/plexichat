@@ -1,6 +1,6 @@
 .PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
 
-COMPOSE ?= docker-compose.yml
+COMPOSE ?= docker/docker-compose.yml
 REPORTS ?= test-results-*.xml
 LARGE_FILE_LINES ?= 1000
 # Prefer the project virtualenv so lint/typecheck/test use the pinned tools.
@@ -119,7 +119,7 @@ shard-map-check:
 
 scan-deps:
 	python3 ci-tooling/license_audit.py
-	python3 -m pip_audit -r requirements.txt --progress-spinner=off || true
+	python3 -m pip_audit -r requirements/base.txt --progress-spinner=off || true
 	@echo "Use CI for authoritative dependency scanning (pinned tools, fail-closed)."
 
 scan-images:

@@ -424,7 +424,9 @@ def provenance(out: Path, compose: Path, images: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--compose", default=str(REPO_ROOT / "docker-compose.yml"))
+    ap.add_argument(
+        "--compose", default=str(REPO_ROOT / "docker" / "docker-compose.yml")
+    )
     ap.add_argument("--out", default=str(REPO_ROOT / "sbom"))
     ap.add_argument("--images-only", action="store_true")
     ap.add_argument("--python-only", action="store_true")
@@ -439,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--lockfile",
-        default=str(REPO_ROOT / "requirements.txt"),
+        default=str(REPO_ROOT / "requirements" / "base.txt"),
         help="compiled, hash-pinned requirements lock used when --source=lockfiles",
     )
     ap.add_argument(

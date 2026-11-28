@@ -523,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--requirements",
-        default=str(REPO_ROOT / "requirements.txt"),
+        default=str(REPO_ROOT / "requirements" / "base.txt"),
         help="lock file defining the shipping set (default: requirements.txt)",
     )
     parser.add_argument(
