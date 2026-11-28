@@ -2,6 +2,8 @@
 Emoji routes - Custom emoji management endpoints.
 """
 
+import hashlib
+
 from src.api.request_guards import MAX_EMOJI_UPLOAD, read_upload_capped
 
 import asyncio
@@ -43,12 +45,39 @@ _EMOJI_CACHE_TTL = 10
 _EMOJI_CACHE_L1_TTL = 2
 
 
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _cache_key_segment(value: object) -> str:
+    """Render ``value`` as one bounded, delimiter-free, glob-inert segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
 def _cache_id(value):
-    """Normalize a path id so reads and mutations build the same key segment."""
+    """Normalize a route id to ONE bounded, delimiter-free key segment.
+
+    Numeric ids keep their legacy decimal shape so the invalidation globs in
+    ``_invalidate_emoji_cache`` keep matching. Every other value is escaped:
+    the list/detail keys are built by joining ``sid``/``eid`` fragments with
+    ``:``, so a raw id carrying the delimiter forged the prefix of a different
+    tuple, and a glob metacharacter could widen an eviction SCAN.
+    """
     try:
-        return int(value)
+        return str(int(value))
     except (TypeError, ValueError):
-        return value
+        return _cache_key_segment(value)
 
 
 def _emoji_cache_key_builder(prefix: str):
