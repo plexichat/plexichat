@@ -35,6 +35,15 @@ class PubSubMixin(ValkeyClientBase):
     # Plexichat instance; raise deliberately if a deployment needs headroom.
     _MAX_SUBSCRIPTIONS = 1024
 
+    # A reconnect can land while Valkey is still finishing its own
+    # handshake, so the first RESUBSCRIBE may transiently fail. Callers
+    # that subscribe only once at startup never issue another subscribe()
+    # to trigger the handle-change refresh path, so a single failure would
+    # leave the node deaf for good. Restore boundedly on the reconnect
+    # hook itself; if every attempt fails the hook still returns success
+    # (connection is up) but resubscribe() has left _listening False.
+    _RESUBSCRIBE_ATTEMPTS = 2
+
     _listening: bool = False
 
     # --- bounded subscription registry ----------------------------------
@@ -137,23 +146,38 @@ class PubSubMixin(ValkeyClientBase):
         """Connect, then restore subscriptions tracked before a connection drop."""
         ok = super().connect()
         if ok and getattr(self, "_subscriptions", None):
-            try:
-                self.resubscribe()
-            except Exception as e:
+            last_error = None
+            for _attempt in range(self._RESUBSCRIBE_ATTEMPTS):
+                try:
+                    self.resubscribe()
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+            if last_error is not None:
                 # A failed resubscribe must not mask a successful connection;
                 # surface it loudly so operators can see the degraded state.
-                logger.warning("Pub/sub resubscribe after reconnect failed: %s", e)
+                logger.warning(
+                    "Pub/sub resubscribe after reconnect failed: %s", last_error
+                )
         return ok
 
     async def aconnect(self) -> bool:
         """Async counterpart of :meth:`connect`."""
         ok = await super().aconnect()
         if ok and getattr(self, "_subscriptions", None):
-            try:
-                await self.aresubscribe()
-            except Exception as e:
+            last_error = None
+            for _attempt in range(self._RESUBSCRIBE_ATTEMPTS):
+                try:
+                    await self.aresubscribe()
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+            if last_error is not None:
                 logger.warning(
-                    "Pub/sub async resubscribe after reconnect failed: %s", e
+                    "Pub/sub async resubscribe after reconnect failed: %s",
+                    last_error,
                 )
         return ok
 
