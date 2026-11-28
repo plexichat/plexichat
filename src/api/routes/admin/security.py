@@ -12,6 +12,7 @@ from src.api.schemas.admin import (
     BannedUsernameResponse,
     BannedUsernameCreate,
     ForceLogoutRequest,
+    LogoutAllRequest,
     UserLockRequest,
     AccessTokenCreateRequest,
     AccessTokenCreateResponse,
@@ -1477,15 +1478,24 @@ async def admin_unlock_user(request: Request, body: ForceLogoutRequest):
     response_model=SuccessResponse,
     responses={
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        429: {"model": ErrorResponse, "description": "Too many confirmation attempts"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def logout_all_users(request: Request):
+async def logout_all_users(request: Request, body: LogoutAllRequest | None = None):
     """
     Invalidate all active sessions for every user on the platform.
     """
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "admin.security.logout_all")
+    # This is the global, irreversible form of force-logout: it revokes every
+    # session on the platform and drops every live socket. A stolen admin
+    # session plus the scope must not be enough. Require the same fail-closed
+    # fresh-password step-up the sibling token create/rotate and force-logout
+    # routes use, BEFORE any revocation runs. The body is optional so older
+    # clients that post no body receive the uniform 401 step-up error rather
+    # than a 422; a wrong, stale or over-budget confirmation is denied too.
+    _require_admin_reauth(admin_id, getattr(body, "confirm_password", None))
     from src.core import auth
 
     auth.logout_all_users()

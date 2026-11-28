@@ -147,6 +147,18 @@ class ForceLogoutRequest(BaseModel):
     confirm_password: Optional[str] = Field(None, max_length=200)
 
 
+class LogoutAllRequest(BaseModel):
+    """Request to invalidate every active session on the platform."""
+
+    # The site-wide purge is at least as destructive as the per-user
+    # force-logout above, so it requires the same fresh-password step-up.
+    # Optional at the schema level so older clients that post no body (or an
+    # empty one) still parse and receive a uniform 401 step-up error instead
+    # of a 422; the route enforces it server-side. Same 200-char ceiling as
+    # every other admin password field so no unbounded value reaches the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
 class ForceUsernameChangeRequest(BaseModel):
     """Request to force a username change."""
 

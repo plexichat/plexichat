@@ -239,6 +239,9 @@ def test_logout_all_alert_stringifies_actor():
         guard_b,
         patch("src.utils.system_alerts.record_system_alert", capture),
         patch("src.core.auth.logout_all_users", return_value=None),
+        # Step-up is covered in test_admin_logout_all_stepup.py; stub it so
+        # this test stays focused on the alert payload.
+        patch.object(routes, "_require_admin_reauth", return_value=None),
     ):
         resp = TestClient(app, raise_server_exceptions=False).post(
             "/api/v1/admin/security/logout-all"
