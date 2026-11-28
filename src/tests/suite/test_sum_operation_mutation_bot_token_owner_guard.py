@@ -91,13 +91,46 @@ def _body():
     )
 
 
+def _request(body):
+    """A Starlette request carrying a complete, bounded operation body."""
+    import json
+    from starlette.requests import Request
+
+    payload = json.dumps(
+        {
+            "operation_id": body.operation_id,
+            "operation_type": body.operation_type,
+            "base_revision": body.base_revision,
+            "cells": body.cells,
+        }
+    ).encode()
+    seen = []
+
+    async def receive():
+        if seen:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        seen.append(payload)
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/suite/sum/workbooks/1/sheets/42/operations",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+    )
+
+
 def test_owner_user_token_can_apply_operation(manager):
     """Non-vacuous: the human owner genuinely lands a cell mutation."""
     result = _call(
         operations_route.apply_operation,
         workbook_id=str(_WORKBOOK_ID),
         sheet_id=str(_SHEET_ID),
-        body=_body(),
+        request=_request(_body()),
         current_user=_token(_OWNER_ID),
     )
     assert result.revision == 2
@@ -113,7 +146,7 @@ def test_bot_token_cannot_apply_owner_operation(manager):
             operations_route.apply_operation,
             workbook_id=str(_WORKBOOK_ID),
             sheet_id=str(_SHEET_ID),
-            body=_body(),
+            request=_request(_body()),
             current_user=bot,
         )
     assert exc.value.status_code == 403

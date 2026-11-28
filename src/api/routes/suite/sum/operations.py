@@ -1,6 +1,9 @@
 """Viewport reads, mutations, sorting, and replay."""
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
+from pydantic import ValidationError
+
+from src.api.request_guards import read_body_capped
 
 from src.core.security.hardening import parse_id
 
@@ -26,6 +29,21 @@ from .router import router
 #: ``filters[:50]`` slice ever bounds the work.
 #: 50 small criteria are all the manager consumes, so a few KiB is generous.
 MAX_VIEWPORT_FILTERS_JSON_LENGTH = 8 * 1024
+
+# A cell operation carries a list of up to 2000 cells, and each cell value
+# is bounded to 100_000 characters at the manager boundary. A Pydantic
+# body parameter makes FastAPI buffer the whole JSON document via
+# ``request.body()`` before those ceilings can run, so cap the serialized
+# body while it streams and validate the bounded bytes ourselves. Keep the
+# ceilings as public module constants so the streaming-cap regression can
+# lower them without touching the schema or the manager.
+MAX_OPERATION_CELLS = 2000
+MAX_OPERATION_CELL_VALUE_CHARS = 100_000
+MAX_OPERATION_BODY_JSON_OVERHEAD = 64 * 1024
+MAX_OPERATION_BODY_BYTES = (
+    MAX_OPERATION_CELLS * (MAX_OPERATION_CELL_VALUE_CHARS + 8192)
+    + MAX_OPERATION_BODY_JSON_OVERHEAD
+)
 
 
 @router.get(
@@ -100,19 +118,34 @@ async def read_viewport(
         400: {"model": ErrorResponse, "description": "Invalid request data"},
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
         403: {"model": ErrorResponse, "description": "PlexiSum is unavailable"},
+        413: {"model": ErrorResponse, "description": "Operation is too large"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def apply_operation(
+    request: Request,
     workbook_id: str,
     sheet_id: str,
-    body: SumCellOperationRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumOperationResponse:
     # See sheets.create_sheet/download_file: the manager authorizes this WRITE
     # on ``current_user.user_id``, which for a bot credential is the owner.
     # Reject bot tokens before they can mutate the owner's private workbook.
     require_user_token(current_user)
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte ``cells`` list was fully materialised in memory before
+    # the cell-count/value-length ceilings could be checked. Read the body
+    # incrementally and fail the instant the running byte count crosses
+    # the cap, then validate the bounded bytes ourselves.
+    raw_body = await read_body_capped(request, MAX_OPERATION_BODY_BYTES)
+    try:
+        body = SumCellOperationRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
     try:
         result = _manager().apply_operation(
             current_user.user_id,

@@ -140,6 +140,32 @@ def _no_call_manager(called):
     return Manager()
 
 
+def _operation_request(body):
+    """A Starlette request carrying a bounded operation body (as JSON)."""
+    import json
+    from starlette.requests import Request
+
+    payload = json.dumps(vars(body)).encode()
+    seen = []
+
+    async def receive():
+        if seen:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        seen.append(payload)
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/suite/sum/workbooks/42/sheets/99/operations",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+    )
+
+
 def _kwargs(handler_name, workbook_id, sheet_id):
     user = types.SimpleNamespace(user_id=7)
     if handler_name == "read_viewport":
@@ -161,7 +187,10 @@ def _kwargs(handler_name, workbook_id, sheet_id):
             cells=[{}],
         )
         return dict(
-            workbook_id=workbook_id, sheet_id=sheet_id, body=body, current_user=user
+            workbook_id=workbook_id,
+            sheet_id=sheet_id,
+            request=_operation_request(body),
+            current_user=user,
         )
     if handler_name == "sort_range":
         body = types.SimpleNamespace(
