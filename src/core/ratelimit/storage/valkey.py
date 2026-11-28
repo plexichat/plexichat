@@ -374,6 +374,156 @@ def _script_truth(value: Any) -> bool:
     return str(decoded).strip().lower() in {"true", "1"}
 
 
+# --- Bounded leader lease for the shared key-cap prune --------------------
+# The cap prune is throttled locally (60s) on EVERY worker, so an N-worker
+# fleet runs N scans of the same ``ratelimit:*`` keyspace and races to delete
+# the same excess keys on the same tick. Elect one leader per tick with a
+# short owner-token lease: only the token holder sweeps the shared keyspace.
+# The lease is acquired with a bounded TTL, renewed (owner-validated) before
+# any shared mutation, and released only while we still own the key. A worker
+# that cannot acquire or renew the lease fails closed -- it skips the sweep
+# instead of duplicating another node's work.
+_CAP_PRUNE_LEASE_KEY = "ratelimit:cap-prune"
+_CAP_PRUNE_LEASE_TTL_MS = 30_000          # bounded reclaim window
+_CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT = 0.001  # one non-blocking SET NX attempt
+_CAP_PRUNE_LEASE_MAX_RENEWALS = 4
+
+
+class _CapPruneLease:
+    """Owner-token leader lease around one shared cap-prune tick.
+
+    ``renew``/``release`` are injected so the same bounded logic drives sync
+    and async storage paths; no threads, sleeps or wall-clock reads are
+    needed. A lost lease fails closed: ``renew`` returns False and ``check``
+    raises before the caller may mutate the shared keyspace.
+    """
+
+    def __init__(self, token, renew, release):
+        self.token = token
+        self._renew = renew
+        self._release = release
+        self._renewals = 0
+        self._lost = False
+
+    def renew(self):
+        """Owner-validated renewal; bounded count; False = lease lost."""
+        if self._lost or self._renewals >= _CAP_PRUNE_LEASE_MAX_RENEWALS:
+            self._lost = True
+            return False
+        try:
+            ok = bool(self._renew(self.token, _CAP_PRUNE_LEASE_TTL_MS))
+        except Exception:
+            ok = False
+        if not ok:
+            self._lost = True
+            return False
+        self._renewals += 1
+        return True
+
+    def check(self):
+        """Fail-closed hook: raise once the lease can no longer be trusted."""
+        if self._lost:
+            raise RuntimeError("cap-prune leader lease lost")
+
+    def release(self):
+        """Release only while our token still owns the key; never raises."""
+        try:
+            self._release(self.token)
+        except Exception:
+            pass
+
+
+class _AsyncCapPruneLease(_CapPruneLease):
+    """Awaitable twin of :class:`_CapPruneLease`."""
+
+    async def arenew(self):
+        if self._lost or self._renewals >= _CAP_PRUNE_LEASE_MAX_RENEWALS:
+            self._lost = True
+            return False
+        try:
+            ok = bool(await self._renew(self.token, _CAP_PRUNE_LEASE_TTL_MS))
+        except Exception:
+            ok = False
+        if not ok:
+            self._lost = True
+            return False
+        self._renewals += 1
+        return True
+
+    async def arelease(self):
+        try:
+            await self._release(self.token)
+        except Exception:
+            pass
+
+
+class _NoopCapPruneLease:
+    """Legacy client with no lock surface: single-process, no leadership."""
+
+    def renew(self):
+        return True
+
+    async def arenew(self):
+        return True
+
+    def check(self):
+        return None
+
+    def release(self):
+        return True
+
+    async def arelease(self):
+        return True
+
+
+def _acquire_cap_prune_lease(client):
+    """Return the leader lease for this tick, or None when not the leader."""
+    acquire = getattr(client, "acquire_lock", None)
+    if not callable(acquire):
+        return _NoopCapPruneLease()
+    try:
+        token = acquire(
+            _CAP_PRUNE_LEASE_KEY,
+            timeout=_CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT,
+            lock_timeout=_CAP_PRUNE_LEASE_TTL_MS,
+        )
+    except Exception as exc:
+        import utils.logger as logger
+        logger.debug(f"rate limit cap-prune lease acquisition failed: {exc}")
+        return None
+    if not token:
+        return None
+    return _CapPruneLease(
+        token,
+        lambda tok, ttl: client.renew_lock(_CAP_PRUNE_LEASE_KEY, tok, ttl),
+        lambda tok: client.release_lock(_CAP_PRUNE_LEASE_KEY, tok),
+    )
+
+
+async def _acap_prune_lease(client):
+    """Awaitable twin of :func:`_acquire_cap_prune_lease`."""
+    acquire = getattr(client, "aacquire_lock", None)
+    if not callable(acquire):
+        return _NoopCapPruneLease()
+    try:
+        token = await acquire(
+            _CAP_PRUNE_LEASE_KEY,
+            timeout=_CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT,
+            lock_timeout=_CAP_PRUNE_LEASE_TTL_MS,
+        )
+    except Exception as exc:
+        import utils.logger as logger
+        logger.debug(f"rate limit cap-prune lease acquisition failed: {exc}")
+        return None
+    if not token:
+        return None
+    return _AsyncCapPruneLease(
+        token,
+        lambda tok, ttl: client.arenew_lock(_CAP_PRUNE_LEASE_KEY, tok, ttl),
+        lambda tok: client.arelease_lock(_CAP_PRUNE_LEASE_KEY, tok),
+    )
+
+
 class ValkeyStorage(RateLimitStorage):
     """Distributed Valkey storage for rate limit buckets."""
 
@@ -486,6 +636,11 @@ class ValkeyStorage(RateLimitStorage):
         if now - getattr(self, "_last_cap_check", 0.0) < self._CAP_CHECK_INTERVAL:
             return
         self._last_cap_check = now
+        lease = _acquire_cap_prune_lease(client)
+        if lease is None:
+            # Not the leader (or lease unavailable): fail closed, skip the
+            # shared scan instead of racing sibling workers on this tick.
+            return
         try:
             keys = self._cap_scan_keys(client, f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
@@ -506,6 +661,15 @@ class ValkeyStorage(RateLimitStorage):
             scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
             excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
             victims = [key for _, key in scored[:excess]]
+            # Re-validate ownership before mutating the shared keyspace. A
+            # lost/stolen lease stops the sweep here (fail closed): another
+            # node may have taken leadership while we were scanning.
+            if not lease.renew():
+                return
+            try:
+                lease.check()
+            except RuntimeError:
+                return
             # Chunk the eviction: a single DEL carrying every victim grows with
             # the deployment and can blow the broker's argument-size limit.
             for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
@@ -514,6 +678,8 @@ class ValkeyStorage(RateLimitStorage):
             import utils.logger as logger
 
             logger.debug(f"rate limit Valkey key cap prune failed: {prune_error}")
+        finally:
+            lease.release()
 
     async def _amaybe_enforce_key_cap(self, client: Any) -> None:
         """Awaitable counterpart of :meth:`_maybe_enforce_key_cap`."""
@@ -521,6 +687,11 @@ class ValkeyStorage(RateLimitStorage):
         if now - getattr(self, "_last_cap_check", 0.0) < self._CAP_CHECK_INTERVAL:
             return
         self._last_cap_check = now
+        lease = await _acap_prune_lease(client)
+        if lease is None:
+            # Not the leader (or lease unavailable): fail closed, skip the
+            # shared scan instead of racing sibling workers on this tick.
+            return
         try:
             keys = await self._acap_scan_keys(client, f"{self._key_prefix}:*")
             if len(keys) <= self.MAX_BUCKET_KEYS:
@@ -536,6 +707,13 @@ class ValkeyStorage(RateLimitStorage):
             scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
             excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
             victims = [key for _, key in scored[:excess]]
+            # Re-validate ownership before mutating the shared keyspace.
+            if not await lease.arenew():
+                return
+            try:
+                lease.check()
+            except RuntimeError:
+                return
             for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
                 await client.adelete(
                     *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
@@ -544,6 +722,8 @@ class ValkeyStorage(RateLimitStorage):
             import utils.logger as logger
 
             logger.debug(f"rate limit Valkey key cap prune failed: {prune_error}")
+        finally:
+            await lease.arelease()
 
     def get_bucket(self, key: str) -> Optional[Dict[str, Any]]:
         """Get bucket state by key."""
