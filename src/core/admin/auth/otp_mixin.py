@@ -50,6 +50,33 @@ def _is_canonical_totp_code(code: Any) -> bool:
     return isinstance(code, str) and bool(_ASCII_DIGITS_RE.fullmatch(code))
 
 
+def _revoke_sessions_on_admin_otp_replay(db: Any, admin_id: int) -> None:
+    """Revoke the derived admin-session family after an authenticated replay.
+
+    A successful admin OTP verification mints a fresh bearer session in
+    ``admin_sessions``. With ``valid_window=1`` the consumed TOTP code is still
+    a live authentication secret for the remainder of its window, so presenting
+    it a second time means the credential leaked. Every admin session derived
+    from the first redemption must die with it, just as ``complete_2fa``
+    revokes the user session family on a consumed challenge replay.
+
+    This helper is only called after the presented code has been verified as a
+    currently-valid TOTP for this admin. A wrong secret therefore fails before
+    any revocation and cannot be used as an admin-wide logout primitive.
+    """
+    try:
+        db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
+    except Exception as exc:
+        # Fail loud: a revocation failure must not silently leave the
+        # replay-derived admin session family live.
+        import utils.logger as logger
+
+        logger.warning(
+            f"Failed to revoke admin sessions on OTP replay for {admin_id}: {exc}",
+            exc_info=True,
+        )
+
+
 def _check_admin_otp_budget(admin_id: int) -> bool:
     """Consume one account-wide OTP guess, independent of the challenge token."""
     return _check_otp_attempt_limit(
@@ -148,14 +175,20 @@ class OTPMixin(SessionMixin, PasswordMixin):
         if not secret:
             return AdminLoginResult(success=False, error="OTP not configured")
 
+        # Verify the secret BEFORE interpreting a reuse. Only a code that is
+        # still a valid TOTP for this admin can constitute an authenticated
+        # replay; a wrong code never reaches the family revocation below.
+        totp_ok = _is_canonical_totp_code(code) and bool(
+            pyotp.TOTP(secret).verify(code, valid_window=1)
+        )
         if _same_otp_code(last_code, code):
+            if totp_ok:
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
             return AdminLoginResult(
                 success=False, error="Code already used — wait for next code"
             )
 
-        if not _is_canonical_totp_code(code) or not pyotp.TOTP(secret).verify(
-            code, valid_window=1
-        ):
+        if not totp_ok:
             return AdminLoginResult(success=False, error="Invalid OTP code")
 
         now_ms = int(time.time() * 1000)
@@ -165,6 +198,10 @@ class OTPMixin(SessionMixin, PasswordMixin):
             (code, now_ms, admin_id, code),
         )
         if getattr(cursor, "rowcount", 0) != 1:
+            # Another request won the single-use claim with the same verified
+            # code: an authenticated replay. Revoke the derived admin session
+            # family just as the explicit reuse branch does.
+            _revoke_sessions_on_admin_otp_replay(db, admin_id)
             return AdminLoginResult(
                 success=False, error="Code already used — wait for next code"
             )
@@ -259,14 +296,20 @@ class OTPMixin(SessionMixin, PasswordMixin):
         if not secret:
             return AdminLoginResult(success=False, error="OTP not configured")
 
+        # Verify the secret before the reuse decision so that only an
+        # authenticated replay (a still-valid code already consumed) can
+        # revoke the admin session family. A guessed secret never revokes.
+        totp_ok = _is_canonical_totp_code(code) and bool(
+            pyotp.TOTP(secret).verify(code, valid_window=1)
+        )
         if _same_otp_code(last_code, code):
+            if totp_ok:
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
             return AdminLoginResult(
                 success=False, error="Code already used — wait for next code"
             )
 
-        if _is_canonical_totp_code(code) and pyotp.TOTP(secret).verify(
-            code, valid_window=1
-        ):
+        if totp_ok:
             # Single-use claim: the pre-check above is racy (two concurrent
             # logins both read the same "last used" value), so the UPDATE must
             # itself refuse a code another request already consumed. Mirror
@@ -279,6 +322,8 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 (code, now_ms, now_ms, admin_id, code),
             )
             if getattr(cursor, "rowcount", 0) != 1:
+                # Concurrent authenticated replay with the same verified code.
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
                 return AdminLoginResult(
                     success=False, error="Code already used — wait for next code"
                 )
