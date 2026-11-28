@@ -166,7 +166,7 @@ CSP report received from <ip>: <redacted json>
 
 `<ip>` is the raw socket peer (`request.client.host`). The **unsanitized** report and that IP are additionally forwarded to `telemetry.record_csp_violation(report, client_ip)` only when the telemetry module is enabled, initialized, and exposes that method; otherwise the report is only logged.
 
-**Response.** Always `204 No Content`, including for malformed reports or when telemetry is disabled. Any exception is logged at `ERROR` and never returned to the browser.
+**Response.** `204 No Content` for accepted reports, including malformed reports or when telemetry is disabled. Oversized reports and reports exceeding the JSON depth/width limits are rejected with `413`. Other exceptions are logged at `ERROR` and never returned to the browser.
 
 #### Example
 
