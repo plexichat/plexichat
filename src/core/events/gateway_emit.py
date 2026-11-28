@@ -643,15 +643,38 @@ def resolve_channel_event_recipients(
 # --------------------------------------------------------------------------
 # User / profile
 # --------------------------------------------------------------------------
+#: Fields a USER_UPDATE frame may expose. Callers build ``user`` from a
+#: re-fetched DB row (the profile route uses ``auth.get_user``), so the dict
+#: can carry email, password hash, session/API tokens and private flags. The
+#: frame goes to connected clients: forward only the public identity subset,
+#: mirroring the explicit field lists the sibling emitters build their
+#: payloads from. Unknown/private keys are dropped, never forwarded.
+_USER_UPDATE_PUBLIC_FIELDS = (
+    "id",
+    "username",
+    "avatar_url",
+    "created_at",
+    "badges",
+)
+
+
 @_non_raising
 def emit_user_update(
     user: Dict[str, Any], exclude_user_id: Optional[int] = None
 ) -> None:
-    """Notify connected clients that a user's profile changed (avatar, username...)."""
+    """Notify connected clients that a user's profile changed (avatar, username...).
+
+    The payload is built from :data:`_USER_UPDATE_PUBLIC_FIELDS` only. A caller
+    may hand us the whole user row; private columns (email, password hash,
+    tokens, verification/lock flags) must never ride along in the frame.
+    """
     uid = user.get("id")
+    public_user = {
+        field: user[field] for field in _USER_UPDATE_PUBLIC_FIELDS if field in user
+    }
     _emit(
         EventType.USER_UPDATE,
-        {"user": stringify_snowflake_ids(user)},
+        {"user": stringify_snowflake_ids(public_user)},
         user_ids=[int(uid)] if uid is not None else None,
         exclude_user_ids=[exclude_user_id] if exclude_user_id is not None else None,
     )
