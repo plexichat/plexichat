@@ -57,6 +57,33 @@ def file_version(*paths: Optional[str]) -> Tuple[Optional[Tuple[int, int]], ...]
     return tuple(parts)
 
 
+def _shared_epoch_token(epoch: Any = None) -> Any:
+    """Bounded shared config epoch token; fail closed on a broker read error.
+
+    ``SharedConfigEpoch.version_fail_closed`` reads the shared counter through
+    its short local mirror, so folding the result into a version token costs a
+    broker read at most once per mirror window.  On a read failure a freshly
+    allocated token is returned: it never compares equal to a previous one, so
+    the cache rebuilds from the authoritative source instead of replaying a
+    value that may be stale on every other worker.  A missing epoch facility is
+    the accepted single-process degradation (stable ``None``).
+    """
+    if epoch is None:
+        try:
+            from utils.config import get_config_epoch
+
+            epoch = get_config_epoch()
+        except Exception:
+            return None
+    try:
+        value = epoch.version_fail_closed()
+    except Exception:
+        value = None
+    if value is not None:
+        return int(value)
+    return object()
+
+
 def config_source_version(*extra: Hashable) -> Tuple[Any, ...]:
     """Version token for values derived from the live config source.
 
@@ -72,6 +99,13 @@ def config_source_version(*extra: Hashable) -> Tuple[Any, ...]:
     ``utils.config`` is imported lazily so importing this helper never forces
     config setup and cannot create an import cycle.  Callers typically hand
     the result to :class:`VersionedConfigSnapshot` as its ``version_fn``.
+
+    The token also folds in the shared config epoch (see
+    ``src.utils.config.epoch``): workers that do not share the writer's config
+    file otherwise never observe a cross-node config change and replay the
+    same cached value indefinitely, even though the ``ConfigLoader`` sibling
+    re-checks that epoch before reusing its document.  The epoch is read
+    through a short-lived local mirror, so the check is bounded.
     """
     try:
         import utils.config as config
@@ -80,7 +114,7 @@ def config_source_version(*extra: Hashable) -> Tuple[Any, ...]:
     else:
         loader = getattr(config, "_config_instance", None)
     path = getattr(loader, "config_path", None)
-    return (id(loader), file_version(path), *extra)
+    return (id(loader), file_version(path), _shared_epoch_token(), *extra)
 
 
 class VersionedConfigSnapshot(Generic[_T]):

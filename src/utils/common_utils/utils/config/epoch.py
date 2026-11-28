@@ -79,6 +79,8 @@ class SharedConfigEpoch:
         self._shared = 0
         self._local = 0
         self._checked_at: Optional[float] = None
+        # Fail-closed read status: True until a broker read raises.
+        self._read_failed = False
 
     def bump(self) -> int:
         """Advance the counter after a config change; return the new version.
@@ -108,6 +110,8 @@ class SharedConfigEpoch:
             # Always advance locally so same-process readers observe the change
             # even when the shared backend is unavailable.
             self._local += 1
+            # A successful bump means the shared bus is reachable.
+            self._read_failed = False
             self._checked_at = self._clock()
             return self._shared + self._local
 
@@ -122,6 +126,35 @@ class SharedConfigEpoch:
         except Exception:
             value = None
         with self._lock:
+            if value is not None and int(value) > self._shared:
+                self._shared = int(value)
+            self._checked_at = now
+            return self._shared + self._local
+
+
+    def version_fail_closed(self) -> Optional[int]:
+        """Current version, or ``None`` when the shared store could not be read.
+
+        Mirrors :meth:`version` (same short local mirror, so the broker is read
+        at most once per window), but a broker exception is surfaced instead of
+        degrading to the last known value. Callers that memoize config-derived
+        values can then refuse to serve a warm value that may be stale on every
+        other worker (fail closed). A backend that reports "unavailable"
+        (``None``) is the accepted single-instance degradation, not a failure.
+        """
+        now = self._clock()
+        with self._lock:
+            if self._checked_at is not None and (now - self._checked_at) < self._ttl:
+                return None if self._read_failed else self._shared + self._local
+        try:
+            value = self._backend.read()
+        except Exception:
+            with self._lock:
+                self._read_failed = True
+                self._checked_at = now
+            return None
+        with self._lock:
+            self._read_failed = False
             if value is not None and int(value) > self._shared:
                 self._shared = int(value)
             self._checked_at = now
