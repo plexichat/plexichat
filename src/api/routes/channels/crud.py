@@ -11,6 +11,7 @@ from src.api.routes.users.helpers import authenticated_cache_key, require_user_t
 from src.api.schemas.servers import ChannelResponse, ChannelUpdateRequest
 from src.api.schemas.common import ErrorResponse
 from src.core.database import cached
+from src.core.database.cache.request_local import coalesced_cache_get
 
 import utils.logger as logger
 
@@ -33,6 +34,47 @@ async def _cap_channel_update_body(request: Request) -> None:
     await read_body_capped(request, MAX_CHANNEL_UPDATE_BODY)
 
 
+def _channel_detail_channel_key(channel_id: int, user_id: int) -> str:
+    """Request-local memo key for a single-channel detail resolution."""
+    return f"channel_detail:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _channel_detail_exists_key(channel_id: int) -> str:
+    """Request-local memo key for a channel-existence probe."""
+    return f"channel_detail:exists:{int(channel_id)}"
+
+
+def _channel_detail_exists(servers_mod, channel_id: int) -> bool:
+    """Resolve ``channel_exists`` at most once per request for channel detail.
+
+    The live access gate and the cached cold-path loader probe the same channel
+    back-to-back on a cache miss. Both share this request-local memo so the
+    second probe is served from a per-request dict instead of another store
+    read. The probe is membership-agnostic (keyed by channel only), the memo
+    expires with the request scope, and no value crosses a viewer boundary.
+    """
+    return bool(
+        coalesced_cache_get(
+            _channel_detail_exists_key(channel_id),
+            loader=lambda: servers_mod.channel_exists(channel_id),
+        )
+    )
+
+
+def _resolve_channel_detail_channel(servers_mod, channel_id: int, user_id: int):
+    """Resolve ``get_channel`` at most once per request for channel detail.
+
+    The gate's authoritative view decision is reused by the cached loader's
+    cold path. ``None`` (a denial or a DM) is memoised too, so the cold body
+    never widens a grant; exceptions are not memoised and still propagate to
+    the gate's fail-closed path.
+    """
+    return coalesced_cache_get(
+        _channel_detail_channel_key(channel_id, user_id),
+        loader=lambda: servers_mod.get_channel(channel_id, user_id),
+    )
+
+
 async def _require_channel_access(channel_id: str, user_id: int) -> None:
     """Live channel/DM access gate that runs before the cached read.
 
@@ -53,8 +95,13 @@ async def _require_channel_access(channel_id: str, user_id: int) -> None:
             detail={"error": {"code": 500, "message": "Servers module not available"}},
         )
     try:
-        if servers_mod.channel_exists(cid):
-            channel = await run_in_threadpool(servers_mod.get_channel, cid, user_id)
+        # get_channel is resolved through the per-request memo so the cached
+        # cold body reuses this authoritative view decision instead of
+        # repeating the same channel row / membership / view walk.
+        if await run_in_threadpool(_channel_detail_exists, servers_mod, cid):
+            channel = await run_in_threadpool(
+                _resolve_channel_detail_channel, servers_mod, cid, user_id
+            )
             if not channel:
                 raise HTTPException(
                     status_code=403,
@@ -189,8 +236,10 @@ class ChannelCRUDMixin(ChannelBase):
                         # -> 403. If the channel doesn't exist at all,
                         # fall through to the messaging-conversation
                         # path so DMs are still findable by id.
-                        if servers_mod.channel_exists(cid):
-                            ch = servers_mod.get_channel(cid, current_user.user_id)
+                        if _channel_detail_exists(servers_mod, cid):
+                            ch = _resolve_channel_detail_channel(
+                                servers_mod, cid, current_user.user_id
+                            )
                             if not ch:
                                 raise HTTPException(
                                     status_code=403,
