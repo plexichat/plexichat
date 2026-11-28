@@ -54,10 +54,11 @@ class SanitizingFilter(logging.Filter):
         # the failing token/path, so pre-render and sanitize those too — once
         # ``exc_text`` is set the Formatter reuses it instead of regenerating
         # an unsanitized copy (same for the pre-formatted ``stack_info``).
-        if getattr(record, "exc_info", None):
+        exc_info = getattr(record, "exc_info", None)
+        if exc_info:
             try:
                 record.exc_text = sanitize_log_message(
-                    _EXC_FORMATTER.formatException(record.exc_info)
+                    _EXC_FORMATTER.formatException(exc_info)
                 )
             except Exception:
                 record.exc_text = ""

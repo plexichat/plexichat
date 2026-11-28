@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 __all__ = [
     "RuntimePathError",
@@ -230,7 +230,7 @@ def resolve_config_path(key: str, value: Any, *, base: Any = None) -> Path:
         candidate = os.path.abspath(expanded)
     else:
         root = base if base is not None else _BASE_FOR_KEY.get(key, data_base_dir)()
-        root_path = root() if callable(root) else Path(root)
+        root_path = cast(Path, root() if callable(root) else Path(root))
         candidate = os.path.abspath(str(root_path / expanded))
     return guard_path(key, candidate)
 

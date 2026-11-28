@@ -93,7 +93,7 @@ class SnowflakeGenerator:
 
         self.worker_id = worker_id & 0x1F
         self.datacenter_id = datacenter_id & 0x1F
-        self.sequence = 0
+        self.sequence: int = 0
         self.last_timestamp = -1
         self._lock = threading.Lock()
 

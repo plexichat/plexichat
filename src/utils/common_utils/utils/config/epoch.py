@@ -46,14 +46,20 @@ class _ValkeyConfigEpochBackend:
 
         if not valkey_available():
             return None
-        return int(get_valkey_client().incr(EPOCH_KEY))
+        client = get_valkey_client()
+        if client is None:
+            return None
+        return int(client.incr(EPOCH_KEY))
 
     def read(self) -> Optional[int]:
         from src.core.database import get_valkey_client, valkey_available
 
         if not valkey_available():
             return None
-        return int(get_valkey_client().get(EPOCH_KEY) or 0)
+        client = get_valkey_client()
+        if client is None:
+            return None
+        return int(client.get(EPOCH_KEY) or 0)
 
 
 class SharedConfigEpoch:

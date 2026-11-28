@@ -17,7 +17,7 @@ def _truthy(raw: str | None) -> bool:
     return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _resolve_snowflake_id(configured: object) -> int | None:
+def _resolve_snowflake_id(configured: int | str | None) -> int | None:
     """Resolve a configured Snowflake worker/datacenter id.
 
     ``None`` (the config default meaning "derive automatically") must be
