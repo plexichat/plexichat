@@ -134,6 +134,65 @@ def _invite_config() -> dict:
         return {}
 
 
+def _verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
+    """Refuse a bearer invite whose creator is no longer an active account.
+
+    An invite code is a bearer credential minted under its creator's live
+    ``invites.create`` grant. The row's ``revoked``/``expires_at``/``max_uses``
+    state and the request-time issuer-permission recheck are not enough: an
+    admin lock writes ``auth_users.account_locked = 1`` and the deletion freeze
+    writes ``deletion_status = 'frozen'`` straight into ``auth_users``, leaving
+    the role-derived permission resolver (and therefore the invite row) intact.
+    Without this check a code minted by a locked/frozen creator stays cashable
+    and grants membership (and the server's default role) after the creator has
+    lost the ability to grant it.
+
+    Denial revokes the row so every reader (``get_invite``, ``get_invites``,
+    ``use_invite``) sees the same static "not found" answer -- no creator-state
+    oracle. A missing/unsupported account-state table (e.g. a narrow test double)
+    is not treated as a disable signal; the request-time issuer recheck remains
+    authoritative there.
+    """
+
+    def _revoke() -> None:
+        try:
+            db.execute(
+                "UPDATE srv_invites SET revoked = 1 WHERE code = ? AND revoked = 0",
+                (code,),
+            )
+        except Exception:
+            pass
+
+    try:
+        creator_id = int(inviter_id)
+    except (TypeError, ValueError):
+        _revoke()
+        raise InviteNotFoundError("Invite not found")
+    if creator_id <= 0:
+        _revoke()
+        raise InviteNotFoundError("Invite not found")
+
+    try:
+        state = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (creator_id,),
+        )
+    except Exception:
+        # No account-state table available; do not manufacture a denial.
+        return
+    if not state:
+        return
+
+    if isinstance(state, dict):
+        locked = bool(state.get("account_locked", 0))
+        status = state.get("deletion_status") or "active"
+    else:
+        locked = bool(getattr(state, "account_locked", False))
+        status = getattr(state, "deletion_status", "active") or "active"
+    if locked or str(status).lower() not in ("active", "none", ""):
+        _revoke()
+        raise InviteNotFoundError("Invite not found")
+
 class MemberInviteMixin:
     """Invite codes and the quota that bounds their creation."""
 
@@ -411,6 +470,11 @@ class MemberInviteMixin:
             raise InviteNotFoundError("Invite not found")
 
         invite = _row_to_invite(row)
+
+        # SEC-18: the bearer credential must still have a usable issuer. A
+        # locked or deletion-frozen creator can no longer grant membership, so
+        # their outstanding invite codes are revoked and refused here.
+        _verify_invite_creator_active(self.db, invite.inviter_id, code)
 
         now = self.manager._get_timestamp()
         if invite.expires_at is not None and invite.expires_at <= now:
