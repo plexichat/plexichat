@@ -16,6 +16,7 @@ two decisions (view for reads, send for writes) can never be conflated.
 from ...base import SnowflakeID
 from ..exceptions import PermissionDeniedError
 from .reading import _can_view_poll_message
+from .message_identity import resolve_poll_message
 
 
 def _get_servers_module():
@@ -34,7 +35,9 @@ def can_post_poll_message(
     conversation with no backing server channel is a genuine DM/group and
     needs no further gate -- participation is the only boundary there.
     """
-    msg = messaging.get_message(user_id, message_id)
+    # Share the identity resolved by the live view gate and reused by
+    # the event fan-out; the send decision below stays live.
+    msg = resolve_poll_message(messaging, user_id, message_id)
     if not msg:
         return False
 

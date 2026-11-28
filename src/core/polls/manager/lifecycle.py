@@ -13,6 +13,7 @@ from ..limits import bound_timestamp
 from ..models import Poll
 from .base import PollManagerBase
 from .post_gate import require_poll_post_access
+from .message_identity import resolve_poll_message
 
 
 # A single expiry sweep can span thousands of polls. Bound both the ``IN``
@@ -234,7 +235,9 @@ class LifecycleMixin(PollManagerBase):
         try:
             channel_id = None
             if self._messaging:
-                msg = self._messaging.get_message(int(actor_id), poll.message_id)
+                msg = resolve_poll_message(
+                    self._messaging, int(actor_id), poll.message_id
+                )
                 if msg is not None:
                     channel_id = getattr(msg, "conversation_id", None)
             from src.core.events.gateway_emit import emit_poll_update

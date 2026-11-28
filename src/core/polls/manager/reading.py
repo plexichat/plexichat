@@ -8,6 +8,7 @@ from ...base import SnowflakeID
 
 from ..models import Poll, PollOption, PollResults, PollResultsVisibility
 from .base import PollManagerBase
+from .message_identity import resolve_poll_message
 
 #: Bound a single batched hydration so a hostile id list cannot blow up the
 #: IN (...) placeholder count. Lists are chunked, never rejected wholesale.
@@ -140,7 +141,9 @@ def _can_view_poll_message(
     a genuine DM/group and needs no further gate. Fails closed: any lookup that
     cannot be resolved denies the read.
     """
-    msg = messaging.get_message(user_id, message_id)
+    # Same request-local identity as the send gate and the fan-out: the
+    # live view check below still runs on every request.
+    msg = resolve_poll_message(messaging, user_id, message_id)
     if not msg:
         return False
     return _can_view_poll_message_obj(messaging, msg, user_id)
