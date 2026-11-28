@@ -215,6 +215,21 @@ class NotificationCreatorMixin(NotificationProtocol):
                 logger.debug(f"bulk role-member hydration failed: {e}")
                 role_members_by_id = None
 
+        # A single message can pack several channel/@everyone mentions. Every
+        # such mention needs the SAME server roster, so resolving it once per
+        # mention paid one identical DB read per mention on the notification
+        # hot path. Memoise the roster for this one fan-out (lazily -- only a
+        # roster-based mention triggers the read), and keep handing every
+        # recipient decision the exact same list. The per-recipient author /
+        # blocked / type de-dup below is unchanged.
+        server_members_cache: dict = {}
+
+        def _server_members_for_fanout():
+            key = int(server_id)
+            if key not in server_members_cache:
+                server_members_cache[key] = get_server_members(self._db, server_id)
+            return server_members_cache[key]
+
         for mention in validated:
             if not mention.valid:
                 continue
@@ -259,7 +274,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 if channel_id and mention.target_id == channel_id:
                     # Get members who can view this channel
                     if server_id:
-                        server_members = get_server_members(self._db, server_id)
+                        server_members = _server_members_for_fanout()
                         for member_id in server_members:
                             if (
                                 member_id != author_id
@@ -274,7 +289,7 @@ class NotificationCreatorMixin(NotificationProtocol):
 
             elif mention.mention_type == MentionType.EVERYONE:
                 if server_id:
-                    server_members = get_server_members(self._db, server_id)
+                    server_members = _server_members_for_fanout()
                     for member_id in server_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
