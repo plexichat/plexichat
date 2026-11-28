@@ -700,9 +700,21 @@ class TwoFactorMixin(AuthManagerProtocol):
         # the connection does not record the auth-session id; forcing a fresh
         # authenticated handshake here is the fail-closed choice.
         close_user_gateway_connections(user_id, "Two-factor enabled")
-        self._db.execute(
-            "UPDATE auth_users SET totp_enabled = 1 WHERE id = ?", (user_id,)
+        # SECURITY: CAS the enable against the exact TOTP secret snapshot
+        # read and verified above. Both setup_2fa (re-enrolment) and
+        # disable_2fa rewrite totp_secret_encrypted between that read and
+        # this write; without re-asserting it, a code for the OLD secret
+        # could flip totp_enabled on the account's CURRENT secret (or on
+        # a NULL secret left by a concurrent disable), so the decision
+        # would rest on a stale snapshot. Zero matched rows, an unknown
+        # rowcount, or a boolean rowcount all deny rather than succeed.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET totp_enabled = 1 "
+            "WHERE id = ? AND totp_secret_encrypted = ?",
+            (user_id, user["totp_secret_encrypted"]),
         )
+        if not _conditional_update_consumed(cursor):
+            raise AuthError("2FA secret changed concurrently; retry")
         self._log_audit(AuditEventType.TWO_FACTOR_ENABLED, user_id, True)
         try:
             from src.core.events.gateway_emit import emit_security_alert
