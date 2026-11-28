@@ -256,10 +256,20 @@ async def _verify_channel_messages_access(
 # ``TokenInfo:<user_id>``, and bot tokens carry their owner's user_id. Without
 # authenticated_cache_key a bot and its owner collide on the same key, so one
 # credential's message page is replayed to the other (cross-credential leak).
+# GET /channels/{id}/messages is the hottest shared read in the API. On a
+# cold miss every worker re-runs the same message fetch plus author/reaction/
+# poll enrichment for the same credential-scoped key, so a hot key expiry
+# stampedes the backing store. The sibling reaction-body cache already
+# coalesces its cold misses and serves a bounded stale copy while revalidating;
+# this body cache was the unguarded half. Take a short, token-guarded claim on
+# the shared backend so the fleet computes the page once per burst; bounded
+# waiters reuse the published value, and a worker that cannot take the claim
+# still computes directly (fail closed -- at least one result is produced).
 @cached(
     ttl=10,
     prefix="messages_api",
     key_builder=authenticated_cache_key("messages_api"),
+    cross_worker_flight=True,
 )
 async def get_channel_messages(
     channel_id: str,
