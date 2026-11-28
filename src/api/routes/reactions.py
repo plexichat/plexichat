@@ -81,6 +81,15 @@ def _resolve_reaction_conversation_id(reactions, user_id, message_id):
 # served for at most ``_REACTION_READ_STALE_TTL`` more seconds while one refresh
 # runs in the background (bounded stale-while-revalidate). Invalidation clears
 # both the stale copy and any in-flight refresh.
+#
+# The single-flight above is process-local, so on a cold miss every replica
+# that shares this credential-scoped key still independently re-runs the same
+# reaction hydration and serialization -- a short TTL expiry stampedes the
+# backing store fleet-wide. Take a short, token-guarded claim on the shared
+# backend (the same cross-worker helper the message-page and presence-target
+# caches use): the fleet computes the body once per burst, bounded waiters
+# reuse the published value, and a worker that cannot take the claim still
+# computes directly (fail closed -- at least one result is produced).
 _REACTION_READ_CACHE_TTL = 10
 _REACTION_READ_L1_TTL = 2
 _REACTION_READ_STALE_TTL = 3
@@ -146,6 +155,7 @@ def _invalidate_reaction_read_cache() -> bool:
     single_flight=True,
     stale_while_revalidate=True,
     stale_ttl=_REACTION_READ_STALE_TTL,
+    cross_worker_flight=True,
 )
 async def _load_reactions(*, message_id: int, current_user: TokenInfo) -> list[dict]:
     """Cold path for GET .../reactions: hydrate and serialize the pills.
