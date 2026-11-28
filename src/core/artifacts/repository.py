@@ -1017,19 +1017,60 @@ def set_feature_setting(
         )
 
 
+# A bulk save used to call ``set_feature_setting`` once per key (one UPDATE,
+# plus an INSERT for every miss). The whole non-null batch now goes through a
+# single ``execute_many`` upsert keyed on the table's existing UNIQUE
+# constraint, and cleared keys go through one scoped DELETE. 500 is the same
+# bind-variable bound other bulk helpers in this tree use; the HTTP route caps
+# a request at 50 keys, so normal batches issue exactly one DELETE.
+_FEATURE_SETTINGS_KEY_CHUNK_SIZE = 500
+
+_FEATURE_SETTING_UPSERT_SQL = (
+    "INSERT INTO server_artifact_feature_settings "
+    "(server_id, feature, setting_key, setting_value, created_at, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT (server_id, feature, setting_key) DO UPDATE SET "
+    "setting_value = excluded.setting_value, updated_at = excluded.updated_at"
+)
+
+
 def set_feature_settings_bulk(
     db, server_id: SnowflakeID, feature: str, settings: Dict[str, Optional[str]]
 ) -> Dict[str, str]:
     """Set or clear multiple feature settings atomically.
 
+    The replaced loop paid ``set_feature_setting`` (1-2 statements) per key.
+    All non-null values are folded into one ``execute_many`` upsert; the
+    conflict target preserves an existing row's ``id``/``created_at`` just as
+    the old UPDATE did and closes the SELECT/INSERT race without a per-key
+    retry. Cleared keys are removed with one server/feature-scoped DELETE.
+    Validation stays in the route and the caller still emits exactly one
+    audit/change event per request, so no per-key side effect is lost.
     Returns the full effective settings after the operation.
     """
     in_trans = getattr(db, "in_transaction", False)
     if not in_trans:
         db.begin_transaction()
     try:
-        for key, value in settings.items():
-            set_feature_setting(db, server_id, feature, key, value)
+        now = int(time.time() * 1000)
+        to_set = [
+            (server_id, feature, key, value, now, now)
+            for key, value in settings.items()
+            if value is not None
+        ]
+        if to_set:
+            db.execute_many(_FEATURE_SETTING_UPSERT_SQL, to_set)
+
+        to_clear = [key for key, value in settings.items() if value is None]
+        for start in range(0, len(to_clear), _FEATURE_SETTINGS_KEY_CHUNK_SIZE):
+            chunk = to_clear[start : start + _FEATURE_SETTINGS_KEY_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            db.execute(
+                "DELETE FROM server_artifact_feature_settings "
+                "WHERE server_id = ? AND feature = ? "
+                f"AND setting_key IN ({placeholders})",
+                (server_id, feature, *chunk),
+            )
         if not in_trans:
             db.commit()
     except Exception:
