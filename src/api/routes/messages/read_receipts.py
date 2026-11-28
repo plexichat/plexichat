@@ -25,6 +25,7 @@ from src.api.schemas.messages import (
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core.database import cached
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.servers.exceptions import (
     ServerNotFoundError,
     ChannelNotFoundError,
@@ -46,6 +47,36 @@ MAX_BULK_ACK_BODY = 32 * 1024
 async def _cap_bulk_ack_body(request: Request) -> None:
     """Reject oversized bulk-ACK bodies before Pydantic parses them."""
     await read_body_capped(request, MAX_BULK_ACK_BODY)
+
+
+def _read_receipt_channel_key(channel_id: int, user_id: int) -> str:
+    """Request-local memo key for a read-receipt channel view resolution."""
+    return f"read_receipt:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _resolve_read_receipt_channel(servers_mod, channel_id: int, user_id: int):
+    """Resolve ``get_channel`` at most once per request for read receipts.
+
+    Every read-receipt route runs the live view gate
+    (:func:`_require_read_receipt_channel_view`) and then resolves the same
+    ``get_channel(channel_id, user_id)`` again for the linked
+    ``conversation_id``. Both steps now share a request-local memo so the
+    second is served from a per-request dict instead of another channel-row
+    read, membership query and ``channels.view`` walk.
+
+    The memo lives only for this ASGI request (see ``request_local``), is keyed
+    by the full (channel, user) identity, and holds exactly the value the
+    authoritative resolver returned -- including ``None`` (a miss) -- so it
+    never widens a grant. Exceptions are not memoised: a lookup failure still
+    propagates to the gate's fail-closed path.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        return None
+    return coalesced_cache_get(
+        _read_receipt_channel_key(channel_id, user_id),
+        loader=lambda: get_channel(channel_id, user_id),
+    )
 
 
 def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> None:
@@ -114,7 +145,7 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
         if channel_id == cid:
             return  # addressed-id gate already checked this exact channel
         try:
-            if get_channel(channel_id, user_id) is None:
+            if _resolve_read_receipt_channel(servers_mod, channel_id, user_id) is None:
                 _deny()
         except HTTPException:
             raise
@@ -135,7 +166,7 @@ def _require_read_receipt_channel_view(cid: int, user_id: int, servers_mod) -> N
         return
 
     try:
-        if get_channel(cid, user_id) is not None:
+        if _resolve_read_receipt_channel(servers_mod, cid, user_id) is not None:
             return  # live view grant on the addressed id
     except HTTPException:
         raise
@@ -237,7 +268,7 @@ async def get_unread_count(
         conv_id = cid
         if servers_mod:
             try:
-                channel = servers_mod.get_channel(cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
                 if channel and getattr(channel, "conversation_id", None):
                     conv_id = channel.conversation_id
             except (ServerNotFoundError, ChannelNotFoundError) as channel_error:
@@ -346,7 +377,7 @@ async def acknowledge_messages(
         if servers_mod:
             try:
                 # Use a fast check first
-                channel = servers_mod.get_channel(cid, current_user.user_id)
+                channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
                 if channel:
                     is_server_channel = True
                     current_server_id = getattr(channel, "server_id", None)
@@ -861,7 +892,7 @@ async def get_last_read(
     conv_id = cid
     if servers_mod:
         try:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id
@@ -938,7 +969,7 @@ async def mark_unread(
     conv_id = cid
     if servers_mod:
         try:
-            channel = servers_mod.get_channel(cid, current_user.user_id)
+            channel = _resolve_read_receipt_channel(servers_mod, cid, current_user.user_id)
             if channel:
                 if hasattr(channel, "conversation_id") and channel.conversation_id:
                     conv_id = channel.conversation_id
