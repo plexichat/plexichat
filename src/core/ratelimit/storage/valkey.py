@@ -63,7 +63,13 @@ _TOKEN_BUCKET_LUA = """
         end
 
         state.tokens = tokens
-        state.last_update = now
+        -- SECURITY (multi-node failover): never move the refill clock
+        -- backwards. A worker whose wall clock lags the stamp left by
+        -- another worker -- or by the pre-failover primary -- must not
+        -- rewrite last_update with its older `now`, or the next request
+        -- re-accrues the same elapsed time and mints free tokens. Keep
+        -- the greatest clock, matching DatabaseStorage.eval_token_bucket.
+        state.last_update = math.max(now, last_update)
         redis.call('SET', key, cjson.encode(state), 'EX', ttl)
 
         local reset_after = 0
@@ -186,7 +192,13 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         end
 
         state.tokens = tokens
-        state.last_update = now
+        -- SECURITY (multi-node failover): never move the refill clock
+        -- backwards. A worker whose wall clock lags the stamp left by
+        -- another worker -- or by the pre-failover primary -- must not
+        -- rewrite last_update with its older `now`, or the next request
+        -- re-accrues the same elapsed time and mints free tokens. Keep
+        -- the greatest clock, matching DatabaseStorage.eval_token_bucket.
+        state.last_update = math.max(now, last_update)
         redis.call('SET', key, cjson.encode(state), 'EX', ttl)
 
         return {tostring(allowed), tostring(remaining), tostring(reset_after), '1'}
