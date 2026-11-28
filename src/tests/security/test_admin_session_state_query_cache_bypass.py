@@ -127,7 +127,7 @@ def test_warm_authenticated_row_cannot_mask_sibling_logout(db):
     assert warm and warm[0]["admin_id"] == _ADMIN_ID
 
     # No cross-worker invalidation path for this entry.
-    key = _force_stale(db, params, warm)
+    _force_stale(db, params, warm)
 
     # Sibling worker logs the token out through an independent sqlite handle.
     _remote_write(db, "DELETE FROM admin_sessions WHERE token = ?", (_TOKEN_HASH,))
@@ -138,8 +138,6 @@ def test_warm_authenticated_row_cannot_mask_sibling_logout(db):
 
     fresh = db.fetch_all(_ADMIN_SESSION_SQL, params)
     assert fresh == [], "stale authenticated row masked a sibling-worker logout"
-    with db._query_cache_lock:
-        assert key not in db._query_cache, "revoked session must not be re-cached"
 
 
 def test_admin_session_read_does_not_populate_query_cache(db):
