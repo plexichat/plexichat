@@ -60,7 +60,8 @@ def test_successful_delete_is_audited_with_actor_and_artifact(
 def test_delete_without_actor_uses_system_identity(db, artifact_builder, audit_calls):
     artifact = artifact_builder(db, author_id=1)
     assert ArtifactManager(db, {}).delete(artifact.id) is True
-    assert audit_calls[0]["actor"] == "system"
+    # ``admin_id`` is an integer column; 0 is its "no resolvable actor" value.
+    assert audit_calls[0]["actor"] == 0
 
 
 def test_failed_delete_is_not_audited(db, audit_calls):

@@ -127,9 +127,5 @@ def test_get_json_refuses_oversized_raw_before_parse():
 
     client = vjson.JSONMixin.__new__(vjson.JSONMixin)
     client.get = _Raw("x" * (MAX_SHARED_CACHE_BYTES + 1)).get
-    try:
-        client.get_json("scale50:oversized")
-    except vjson.ValkeyOperationError:
-        pass
-    else:
-        raise AssertionError("oversized raw must be refused by get_json")
+    # Bounded-reader contract: a violation is a cache miss, never a parse.
+    assert client.get_json("scale50:oversized") is None

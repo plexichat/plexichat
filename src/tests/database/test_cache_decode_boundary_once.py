@@ -19,7 +19,7 @@ from src.core.database.cache.bounded import (
     decode_cached_value,
     validate_cached_value,
 )
-from src.core.database.valkey_client import ValkeyClient, ValkeyOperationError
+from src.core.database.valkey_client import ValkeyClient
 
 _PREFIX = "pc:"
 
@@ -93,14 +93,15 @@ def test_mget_json_serves_valid_string_value():
 
 
 def test_get_json_still_refuses_oversized_and_malformed():
+    # The bounded reader fails closed as a cache miss (see
+    # test_valkey_bounded_json_decode.py): a poisoned peer value is refused,
+    # but it does not raise into every caller that reads that key.
     oversized = _client(
         {_PREFIX + "big": json.dumps({"blob": "z" * (MAX_SHARED_CACHE_BYTES + 1)})}
     )
-    with pytest.raises(ValkeyOperationError):
-        oversized.get_json("big")
+    assert oversized.get_json("big") is None
     malformed = _client({_PREFIX + "bad": "not json"})
-    with pytest.raises(ValkeyOperationError):
-        malformed.get_json("bad")
+    assert malformed.get_json("bad") is None
 
 
 def test_get_json_parses_blob_once(monkeypatch):
