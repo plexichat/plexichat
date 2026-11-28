@@ -85,17 +85,23 @@ def read_exactly(stream: BinaryIO, n: int) -> bytes:
     Read exactly n bytes from a stream.
     Raises EOFError if the stream ends before n bytes are read.
     """
-    result = b""
-    while len(result) < n:
-        chunk = stream.read(n - len(result))
+    # Accumulate chunks in a list and join once. Repeated ``result += chunk``
+    # reallocated and copied the whole buffer on every read, making a
+    # many-chunk read quadratic. A single join keeps it linear while emitting
+    # byte-for-byte identical output, including the empty-input case.
+    chunks: list[bytes] = []
+    total = 0
+    while total < n:
+        chunk = stream.read(n - total)
         if not chunk:
-            if not result:
+            if not chunks:
                 return b""  # True EOF at start
             raise EOFError(
-                f"Unexpected end of stream: got {len(result)} bytes, expected {n}"
+                f"Unexpected end of stream: got {total} bytes, expected {n}"
             )
-        result += chunk
-    return result
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 @dataclass
