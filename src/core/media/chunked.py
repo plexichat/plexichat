@@ -584,8 +584,20 @@ class ChunkedUploadManager:
                     _updated_at,
                 ),
             )
-            if getattr(cursor, "rowcount", 1) > 0:
-                return uploaded_chunks, uploaded_bytes, is_complete
+            # An unknown rowcount (DB-API ``None``/``-1``) or a driver
+            # that omits ``rowcount`` is NOT proof that this optimistic-
+            # concurrency write won the CAS: the old truthy default of
+            # ``1`` reported a losing/failed guarded UPDATE as a
+            # successfully recorded chunk. ``bool`` is an ``int``
+            # subclass but is never an affected-row count.
+            rowcount = getattr(cursor, "rowcount", None)
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                continue
+            return uploaded_chunks, uploaded_bytes, is_complete
 
         logger.warning(
             f"Failed to record chunk progress for {session_id} after {max_retries} retries"
