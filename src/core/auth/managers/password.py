@@ -11,7 +11,7 @@ from src.core.database import invalidate_pattern
 
 from ..gateway_revocation import close_user_gateway_connections
 
-from typing import List
+from typing import Any, List
 
 import utils.logger as logger
 
@@ -61,6 +61,22 @@ def _emit_password_reset_revocation(user_id: int, session_ids: List[int]) -> Non
         # The reset already committed; an alert failure is advisory.
         logger.debug(f"password reset revocation alert not emitted: {exc}")
 
+
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report None or -1 when it cannot determine the
+    affected row count. Neither means the row was updated, so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale password check
+    overwrite a credential rotated between the read and the write. ``bool``
+    is excluded explicitly: it is an int subclass but never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
 
 class PasswordMixin(AuthManagerProtocol):
     def _invalidate_trusted_devices(self, user_id: int) -> None:
@@ -128,10 +144,21 @@ class PasswordMixin(AuthManagerProtocol):
         # account. Retire the stored digests in the same write as the new
         # hash. 2FA stays enabled; fresh codes can be minted with the new
         # password.
-        self._db.execute(
-            "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL WHERE id = ?",
-            (self.crypto.hash_password(new), user_id),
+        # SECURITY: CAS the rotation against the exact credential that was
+        # verified above. The SELECT and verify operate on a snapshot of
+        # ``password_hash``; a sibling worker that rotates the credential
+        # between that read and this write would otherwise be silently
+        # overwritten by the stale decision (including its backup-code
+        # reset). Re-stating the verified hash in the WHERE makes the
+        # authorization atomic with the write: zero matched rows means the
+        # snapshot went stale, so deny.
+        cursor = self._db.execute(
+            "UPDATE auth_users SET password_hash = ?, backup_codes_hash = NULL "
+            "WHERE id = ? AND password_hash = ?",
+            (self.crypto.hash_password(new), user_id, user["password_hash"]),
         )
+        if not _conditional_update_consumed(cursor):
+            raise InvalidCredentialsError("Password changed concurrently; retry")
         self._db.execute(
             "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
         )
