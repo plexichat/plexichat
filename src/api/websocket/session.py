@@ -1209,11 +1209,14 @@ class SessionManager:
     def _valkey_refresh_connection_lease(
         self, user_id: int, connection_id: str
     ) -> None:
-        """Refresh the bounded lease of a live connection.
+        """Refresh the bounded lease of a connection this worker still owns.
 
         Called from the gateway HEARTBEAT path. Without this a healthy,
         long-lived socket would look like a crashed worker's ghost and be
-        pruned from the cross-worker registry.
+        pruned from the cross-worker registry. The refresh is owner-guarded:
+        ``conn:<id>:info.worker`` is the lease token, so a stale worker whose
+        connection was re-claimed by a peer cannot extend that peer's lease.
+        A missing or mismatched token fails closed (no refresh).
         """
         if not valkey_available():
             return
@@ -1222,6 +1225,21 @@ class SessionManager:
             return
         try:
             info_key = f"conn:{connection_id}:info"
+            # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
+            # changes when a cross-worker RESUME/re-registration hands the
+            # connection to a peer. Extending the lease without re-checking it
+            # let a stale worker keep a reclaimed lease alive for its new
+            # owner. Fail closed on a missing or mismatched token instead of
+            # reviving an unowned or stolen lease.
+            owner = client.hget(info_key, "worker")
+            if isinstance(owner, bytes):
+                owner = owner.decode("utf-8", "replace")
+            if not owner or str(owner) != self._worker_id:
+                logger.debug(
+                    "Valkey connection lease refresh skipped: connection "
+                    f"{connection_id!r} is not owned by this worker"
+                )
+                return
             client.hset(
                 info_key,
                 "expires_at",
