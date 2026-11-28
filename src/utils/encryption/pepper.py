@@ -265,6 +265,12 @@ class KeyringPepperProvider(PepperProvider):
         self._key: Optional[bytes] = None
 
     def _load_key(self) -> bytes:
+        # Read-only fast path: a loaded pepper is immutable, so a repeated
+        # prehash() only needs an attribute read. Taking the thread lock here
+        # made every password hash acquire it just to re-read a cached key.
+        key = self._key
+        if key is not None:
+            return key
         # Imported lazily: keyring pulls in AESGCM/vault, and pepper is
         # imported by the password mixin at hash time.
         from .core.keyring import Keyring
