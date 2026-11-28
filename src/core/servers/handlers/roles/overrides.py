@@ -213,6 +213,16 @@ class RoleOverrideMixin(RoleHandlerProtocol):
         # every member of the server, so bump the whole server epoch; this also
         # covers the member-target case. No stale grant may survive.
         get_channel_access_cache().bump(channel.server_id)
+        # An override is part of the affected members' effective
+        # authorization snapshot. ``MemberHandler.get_member`` memoises
+        # role ids under ``member_data:*`` (30s) and the HTTP/core roster
+        # tiers embed the same snapshot; neither is versioned by the RBAC
+        # epoch bump above. Without these clears a warm member/roster
+        # payload survives the override until TTL expiry. Evict them here
+        # at the mutation boundary (fail closed: a miss recomputes).
+        invalidate_pattern("member_data:*")
+        invalidate_pattern("server_members_api:*")
+        invalidate_pattern(f"srv_roster:*:{int(channel.server_id)}:*")
 
         result = self.get_channel_override(channel_id, target_type, target_id)
         assert result is not None
@@ -266,5 +276,15 @@ class RoleOverrideMixin(RoleHandlerProtocol):
         # Removing an override can revoke channel access; retire every cached
         # decision in the server so the change is visible immediately.
         get_channel_access_cache().bump(channel.server_id)
+        # An override is part of the affected members' effective
+        # authorization snapshot. ``MemberHandler.get_member`` memoises
+        # role ids under ``member_data:*`` (30s) and the HTTP/core roster
+        # tiers embed the same snapshot; neither is versioned by the RBAC
+        # epoch bump above. Without these clears a warm member/roster
+        # payload survives the override until TTL expiry. Evict them here
+        # at the mutation boundary (fail closed: a miss recomputes).
+        invalidate_pattern("member_data:*")
+        invalidate_pattern("server_members_api:*")
+        invalidate_pattern(f"srv_roster:*:{int(channel.server_id)}:*")
 
         return True
