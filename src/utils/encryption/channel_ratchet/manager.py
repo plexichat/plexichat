@@ -24,6 +24,7 @@ and AAD = ``b"ENC:3:" + interval_id_bytes``.
 from __future__ import annotations
 
 import base64
+import codecs
 import os
 import secrets
 import threading
@@ -54,6 +55,12 @@ _DEFAULT_RATCHET_KEYRING_PATH = (
 
 
 CONTEXT_TAG = b"plexichat.channel-message.v3"
+
+# Interval snapshots render the fixed context tag as text. The tag is the
+# same bytes for every message and every interval, so decode it once here
+# rather than on each snapshot (``snapshot_list`` builds one snapshot per
+# interval). Kept as a separate name so ``CONTEXT_TAG`` stays bytes for HKDF.
+CONTEXT_TAG_TEXT = codecs.decode(CONTEXT_TAG, "utf-8")
 
 WIRE_VERSION = 3
 WIRE_PREFIX = f"ENC:{WIRE_VERSION}:"
@@ -166,7 +173,7 @@ class ChannelRatchetManager:
         """
         snap = interval.to_dict()
         snap["start_key"] = base64.b64encode(interval.start_key).decode("ascii")
-        snap["context_tag"] = CONTEXT_TAG.decode("utf-8")
+        snap["context_tag"] = CONTEXT_TAG_TEXT
         snap["nonce_bytes"] = NONCE_BYTES
         snap["key_bytes"] = KEY_BYTES
         return snap
