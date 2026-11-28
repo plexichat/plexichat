@@ -1,53 +1,37 @@
 # Rate limits
 
-Plexichat applies multiple layers of request protection to keep the API stable under normal traffic and abuse conditions. The values below are **configurable defaults**; the single source of truth for documented defaults is `src/config_defaults.py` (`rate_limiting`), which is merged into runtime config at startup. Enforcement reads from runtime config (`src/core/ratelimit/*`), and `src/core/ratelimit/config.py` fallbacks are kept aligned with `config_defaults.py`. Operators may tune any limit in `config.yaml`.
+Plexichat enforces rate limits in ASGI middleware on top of the `src.core.ratelimit` package. This page describes the limits clients receive and how the server derives them.
+
+The defaults below come from the `rate_limiting` block in `src/config_defaults.py`, which is merged into runtime configuration at startup. `src/core/ratelimit/config.py` builds the enforcement objects from that runtime configuration, with fallbacks kept aligned to the same defaults. Override any value in `config.yaml`. For the full configuration reference, see [Rate limiting configuration](deployment/configuration/config-rate-limiting.md) and [Default configuration reference](default-config.md).
+
+Setting `rate_limiting.enabled: false` stops the rate-limit middleware from being added to the app, so no request is limited. Keep it enabled in production.
 
 ## Default limits
 
-Configure limits under `rate_limiting` in `config.yaml`. The server reloads them at startup. If the config key is missing, the fallback values in `src/core/ratelimit/config.py` apply.
+A bucket's effective capacity is `requests + burst`. The secondary `hourly_limit` and `daily_limit` ceilings are evaluated in the same atomic operation as the short window, so a client can be denied by an hourly cap even while its per-minute budget remains.
 
-### Global limits
+| Layer | Requests | Window | Burst | Secondary ceilings | Algorithm | Bucket key |
+|---|---|---|---|---|---|---|
+| Global | 25000 | 60 s | 5000 | none | Token bucket | `global:u:{user_id}` or `global:ip:{ip}` |
+| Per user | 10000 | 60 s | 2500 | 300000/hour, 5000000/day | Sliding window | `user:u:{user_id}` |
+| Per IP | 5000 | 60 s | 1500 | 150000/hour, 1000000/day | Sliding window | `ip:ip:{ip}` |
 
-Global limits apply to all requests regardless of source. They act as a backstop against total server overload.
-
-*   **25000** requests per **60** seconds, burst **5000**
+The global layer is a backstop evaluated on every request, but it is **not a single shared counter**: its bucket is keyed by the authenticated user, or by the client IP when the request is unauthenticated. An authenticated request is charged to the user; rotating `X-Forwarded-For` cannot move it to a fresh bucket.
 
 ```yaml
+# config.yaml
 rate_limiting:
+  enabled: true
   global:
     requests: 25000
     window_seconds: 60.0
     burst: 5000
-```
-
-### Per-user limits
-
-Per-user limits apply to each authenticated user.
-
-*   **10000** requests per **60** seconds, burst **2500**
-*   **300000** requests per hour
-*   **5000000** requests per day
-
-```yaml
-rate_limiting:
   user:
     requests: 10000
     window_seconds: 60.0
     burst: 2500
     hourly_limit: 300000
     daily_limit: 5000000
-```
-
-### Per-IP limits
-
-Per-IP limits apply to each client IP address regardless of authentication. They catch unauthenticated abuse and credential-stuffing attempts.
-
-*   **5000** requests per **60** seconds, burst **1500**
-*   **150000** requests per hour
-*   **1000000** requests per day
-
-```yaml
-rate_limiting:
   ip:
     requests: 5000
     window_seconds: 60.0
@@ -56,9 +40,9 @@ rate_limiting:
     daily_limit: 1000000
 ```
 
-Configure `api.trusted_proxies` and `api.trust_x_forwarded_for` when you run behind a reverse proxy. Otherwise all traffic appears to come from the proxy IP and shares a single bucket. See [API and server configuration](deployment/configuration/config-api.md).
+Per-IP limits apply to unauthenticated traffic (login, registration, password reset, static assets) and as an additional layer for authenticated requests when no user principal is available. Configure `api.trusted_proxies` and `api.trust_x_forwarded_for` when running behind a reverse proxy; otherwise every request appears to come from the proxy IP and shares one IP bucket. See [API and server configuration](deployment/configuration/config-api.md).
 
-### Multipliers and bypass
+## Multipliers and bypass
 
 ```yaml
 rate_limiting:
@@ -68,66 +52,130 @@ rate_limiting:
   internal_bypass: true
 ```
 
-| Field | Default | Description |
+| Field | Default | Effect |
 |---|---|---|
-| `bot_multiplier` | `1.5` | Multiplier for bot accounts. A bot gets 15000 requests per minute when users get 10000. |
-| `webhook_multiplier` | `1.0` | Multiplier for webhook delivery requests. |
-| `admin_bypass` | `true` | When `true`, admins bypass per-user limits. Global and IP limits still apply. |
-| `internal_bypass` | `true` | When `true`, internal service-to-service requests bypass limits. |
+| `bot_multiplier` | `1.5` | Scales the selected **route** configuration for bot requests on the routes in `BOT_HIGHER_LIMIT_ROUTES` in `src/core/ratelimit/config.py`. |
+| `webhook_multiplier` | `1.0` | Scales the selected **route** configuration for webhook requests. |
+| `admin_bypass` | `true` | Requests identified as admin bypass limiting. |
+| `internal_bypass` | `true` | Requests identified as internal bypass limiting. |
 
-The server also supports a bypass secret in the `X-RateLimit-Bypass` header. The value is compared with `hmac.compare_digest` on UTF-8 encodings to avoid timing attacks and `500` errors on malformed headers. See `src/api/middleware/rate_limiting.py` and `src/core/ratelimit/middleware.py`.
+`RateLimitConfig.with_multiplier()` scales `requests`, `burst`, and any hourly/daily limits together. These multipliers apply to per-route limits; the global, per-user, and per-IP buckets described above are not scaled by them. The startup initializer passes the configured multipliers to `ratelimit.setup()`.
 
-Do not use stale values such as `bot_multiplier: 0.5` or `webhook_multiplier: 2.0`. A multiplier below `1.0` restricts bots below user levels, which you rarely want.
+Bypass decisions live in `src/core/ratelimit/manager/bypass.py` and fail closed: if the config cannot be read or a custom `bypass_check` hook raises, the request is limited rather than let through. Internal status is only trusted when set server-side — either from `request.state.is_internal` or by presenting the configured `rate_limiting.bypass_secret` in the `X-RateLimit-Bypass` header, compared in constant time over UTF-8 bytes. Do not expose that secret to clients. A custom bypass hook can be installed with `ratelimit.setup(bypass_check=...)` or `ratelimit.set_bypass_check(...)`.
 
-## Route-level limits
+For bot tokens, the bucket principal is the bot's own account id (`account_id`), not the human owner's `user_id`. If a bot credential has no distinct, valid account id, the request falls back to the IP principal instead of charging the owner.
 
-The code defines stricter limits for sensitive or high-volume routes in addition to the global, user, and IP limits. See `src/core/ratelimit/config.py` (`DEFAULT_ROUTE_LIMITS`).
+## Route and resource limits
 
-Common examples:
+The middleware resolves each request to a canonical `"METHOD /path"` pattern and then looks up `DEFAULT_ROUTE_LIMITS` in `src/core/ratelimit/config.py`. Routes with no specific entry use `get_default_config()`: 60 requests per 30 seconds, burst 10, sliding window, route scope.
 
-*   Auth endpoints — `POST /auth/login` (5 per 60s), `POST /auth/register` (3 per 60s), `POST /auth/2fa/*` (5 per 60s). See `src/core/ratelimit/middleware.py`.
-*   Message send — `POST /channels/{id}/messages` (10 per 5s, burst 5, wired to `rate_limiting.routes.send_message`).
-*   Media uploads — `POST /media/upload` (10 per 60s, hourly 100).
-*   Webhooks — `POST /webhooks/{id}/{token}` (5 per 2s).
-*   Static client — `static_client:html` (300 per 60s) and `static_client:assets` (5000 per 60s), wired through `src/config_defaults.py`.
+| Route | Limit | Window | Burst | Scope / algorithm |
+|---|---|---|---|---|
+| `POST /auth/login` | 5 | 60 s | 0 | Route / fixed window (hourly 20) |
+| `POST /auth/register` | 3 | 60 s | 0 | Route / fixed window (hourly 10, daily 20) |
+| `POST /auth/2fa/*` | 5 | 60 s | 0–2 | Route / fixed or sliding window |
+| `POST /channels/{id}/messages` | 10 | 5 s | 5 | Resource / token bucket |
+| `PUT`/`DELETE` message reactions | 1 | 0.25 s | 1 | Resource / token bucket |
+| `POST /media/upload` | 10 | 60 s | 2 | User / token bucket (hourly 100) |
+| `POST /webhooks/{id}/{token}` | 5 | 2 s | 5 | Webhook / token bucket |
+| `static_client:html` | 300 | 60 s | 100 | IP / sliding window (hourly 6000) |
+| `static_client:assets` | 5000 | 60 s | 1000 | IP / token bucket (hourly 180000) |
 
-Use `get_route_config(route)` and `get_default_config()` from `src/core/ratelimit/config.py` to inspect the active route config.
+`POST /channels/{id}/messages` is read from `rate_limiting.routes.send_message.requests` and `.window` with code fallbacks of 10 and 5.0. The static-client limits are fully configurable under `rate_limiting.routes.static_client_html` and `rate_limiting.routes.static_client_assets`. Webhook delivery also checks a channel-wide bucket (`DEFAULT_WEBHOOK_CHANNEL_LIMIT`: 30 requests per 60 seconds, burst 10) when a channel id is available.
 
-## How the middleware works
+Use `get_route_config(route)` and `get_default_config()` from `src.core.ratelimit` to inspect the active route configuration.
 
-Plexichat enforces limits in ASGI middleware (`src/core/ratelimit/middleware.py` and `src/api/middleware/rate_limiting.py`). For each HTTP request the middleware:
+Unknown paths are bounded: query strings and fragments are stripped, numeric/UUID/long-hex path segments collapse to `{id}`, paths are capped at 512 characters, and beyond 128 distinct unknown routes the remainder hash into 16 overflow buckets. This prevents a client from minting a fresh bucket per URL. See `src/core/ratelimit/middleware.py` and `src/core/ratelimit/manager/route_keys.py`.
 
-1.  Extracts the client IP with `src/utils/net.py:get_client_ip()` (trusted-proxy aware).
-2.  Extracts user info (`user_id`, `is_bot`, `is_admin`, `is_internal`) from `request.state`.
-3.  Resolves a route pattern with `extract_route_info()` (`src/core/ratelimit/middleware.py`).
-4.  Calls `ratelimit.check_rate_limit()` and returns `429` with rate-limit headers when the check fails.
+## How a check works
 
-`OPTIONS` requests (CORS preflight) and paths in `exclude_paths` are not rate-limited.
+`RateLimitManager.check_rate_limit()` (and its awaitable counterpart `acheck_rate_limit()`) runs the same sequence for both the blocking and event-loop paths:
 
-## What clients should expect
+1. Normalize the cost, the principal, the resource/webhook ids, and the route string. Malformed ids are rejected or reduced to a shared, bounded bucket rather than creating fresh keys.
+2. Evaluate the bypass decision first. A bypass never touches storage.
+3. Check the global bucket, keyed by user or IP.
+4. Check the per-user bucket (authenticated) or per-IP bucket (unauthenticated).
+5. Check the route/resource/webhook bucket selected by the route configuration. Webhook routes also check the channel-wide bucket.
+6. Each bucket read-modify-write runs inside the backend's per-key lock. The first denial is returned; if all buckets allow, the most specific result supplies the response headers.
 
-*   Limits can be applied globally, per user, per IP, or per route and resource.
-*   The server can tune any limit away from the code defaults in `src/config_defaults.py`.
-*   Bots and feature tiers may receive different multipliers depending on server policy. See `src/core/ratelimit/config.py`.
-*   Admin and internal bypass behavior is configurable. Do not assume it is available.
+Key generation in `src/core/ratelimit/manager/keys.py` escapes `:` and `%` inside components, caps the route component at 256 characters and other components at 64 (total 288), and hashes overlong values with a SHA-256 prefix. The `X-RateLimit-Bucket` header exposes only a short, non-reversible hash of the key.
+
+The default storage backend is `MemoryStorage`, which is per-process. The server selects `ValkeyStorage` when Valkey is available, otherwise `DatabaseStorage` when a database is configured, and warns about per-worker counter divergence when it must fall back to memory. Both distributed backends ship with the module and keep bucket mutations atomic across workers. Use the `a*` methods (`acheck_rate_limit`, `aincrement_custom_usage`, and so on) on the event loop; the ASGI middleware and the `@rate_limit` decorator already do this.
 
 ## Responses and headers
 
-Rate-limited requests return `429 Too Many Requests` with standard rate-limit headers and retry metadata in the response body. See `src/core/ratelimit/middleware.py`.
+A limited request returns `429 Too Many Requests` with a JSON body assembled by `RateLimitResult.response_body`:
 
-On success, the middleware can include rate-limit headers when `include_headers_on_success` is `true` (the default in `src/api/middleware/rate_limiting.py`).
+```json
+{
+  "message": "You are being rate limited.",
+  "retry_after": 4.567,
+  "global": false,
+  "scope": "route"
+}
+```
 
-## Client recommendations
+`retry_after` is the number of seconds until the bucket is expected to have capacity; `global` is true only for the global bucket; `scope` is the bucket type that denied the request (for example `user`, `ip`, `route`, `resource`, `webhook`, `channel_webhook`, or `store`).
 
-*   Back off on `429` instead of retrying immediately. Use exponential backoff.
-*   Use pagination and caching to reduce repeated reads.
-*   Batch operations where the API supports it.
-*   Keep message send loops and reaction spam under control.
-*   Prefer gateway events over high-frequency polling.
+Every result carries these headers:
+
+| Header | Meaning |
+|---|---|
+| `X-RateLimit-Limit` | Effective capacity (`requests + burst`) |
+| `X-RateLimit-Remaining` | Requests remaining, never negative |
+| `X-RateLimit-Reset` | Unix timestamp when the bucket resets |
+| `X-RateLimit-Reset-After` | Seconds until reset |
+| `X-RateLimit-Bucket` | Short bucket identifier |
+| `X-RateLimit-Scope` | Bucket scope that produced the result |
+| `Retry-After` | Present on denials; whole seconds to wait |
+| `X-RateLimit-Global` | `true` only when the global bucket is hit |
+
+Rate-limit headers are also added to successful responses by default; set `include_headers_on_success=False` on the middleware to disable that. `OPTIONS` requests (CORS preflight) and explicitly excluded paths are not limited.
+
+### Fail closed
+
+The limiter never converts an infrastructure failure into an unlimited pass-through. If a storage operation raises, or a backend returns without confirming that the mutation ran, the check becomes a denial with `scope: "store"`, `remaining: 0`, and `Retry-After: 60`. Bypass-hook and config-read failures likewise disable the bypass. `ratelimit.setup()` also refuses a later call that would downgrade an already-configured distributed backend to `MemoryStorage`.
+
+## Client guidance
+
+A runnable retry loop in the standard library:
+
+```python
+import json
+import time
+import urllib.request
+import urllib.error
+
+url = "https://example.invalid/api/v1/channels/123/messages"
+
+for attempt in range(5):
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(resp.status, json.load(resp))
+            break
+    except urllib.error.HTTPError as err:
+        if err.code != 429:
+            raise
+        body = json.load(err)
+        # Prefer the server's hint, then fall back to exponential backoff.
+        wait = float(body.get("retry_after") or 2 ** attempt)
+        print(f"rate limited ({body.get('scope')}); sleeping {wait:.3f}s")
+        time.sleep(wait)
+```
+
+Other recommendations:
+
+* Honor `Retry-After` and `X-RateLimit-Reset-After`; add jitter when many clients retry together.
+* Treat `429` as a signal to slow down, not as an invitation to retry immediately.
+* Use pagination, caching, and batching where the API supports them.
+* Prefer gateway events over high-frequency polling. See [WebSocket close codes](websocket/close-codes.md).
+* Keep message-send and reaction loops within the per-route budgets in the table above. See [Messages](api/messages.md) and [Reactions](api/reactions.md).
+* Use each bot's own credentials so it is charged to its own account, not its owner.
 
 ## Related pages
 
-*   [Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
-*   [Messages](api/messages.md)
-*   [Reactions](api/reactions.md)
-*   [WebSocket close codes](websocket/close-codes.md)
+* [Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
+* [API and server configuration](deployment/configuration/config-api.md)
+* [Configuration](configuration.md)
+* [Default configuration reference](default-config.md)
