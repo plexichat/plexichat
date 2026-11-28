@@ -10,8 +10,8 @@ For the full table of contents, start at the [deployment index](index.md).
 |---|---|---|
 | **Standalone deploy scripts** (recommended for a quick production install) | You want credentials, config, and images provisioned without cloning the repository | [Getting started](getting-started.md) |
 | **Docker Compose from a clone** (recommended for production and development) | You want the canonical stack and full control over configuration | [Docker deployment](docker/index.md), [Quick start](docker/quick-start.md) |
-| **Native / from source** | Small installs, development, and debugging | [Getting started](getting-started.md#installation) |
-| **VM, cloud, or orchestrator** | You manage the host or run the services under Swarm, Kubernetes, or Nomad | [System requirements](requirements.md#virtualization-and-containerization) |
+| **Native / from source** | Small installs, development, and debugging | [Getting started](getting-started.md#run-from-source) |
+| **VM, cloud, or orchestrator** | You manage the host or run the services under Swarm, Kubernetes, or Nomad | [System requirements](requirements.md#hardware-sizing) |
 
 All modes run the same server image behaviour: the backend is stateless, and durable state lives in PostgreSQL, Valkey, and S3-compatible object storage. Choose the mode that fits your operations; you can move between them without changing application data.
 
@@ -89,7 +89,7 @@ Install the following before deployment. For a complete list, see [System requir
 - **Node.js 20+** only when running the web client end-to-end tests with Playwright.
 - Native libraries for the backend wheels: `libpq-dev`, `libopus-dev`, `libsrtp2-dev`, `libvpx-dev`, and `ffmpeg` (the same set the Docker image installs).
 
-In production keep `NO_STRICT_CONFIG=false` and `application.environment: production`; placeholder or default security keys and passwords abort production boot. See [Security hardening](hardened.md#no_strict_config--production-checks).
+In production keep `NO_STRICT_CONFIG=false` and `application.environment: production`; placeholder or default security keys and passwords abort production boot. See [Security hardening](hardened.md#8-fail-closed-behavior-you-can-rely-on).
 
 ## Network ports
 
@@ -157,7 +157,7 @@ chmod 600 .env
 BACKEND_VERSION=1.0.0a239 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` are required. The Compose file pins third-party images by digest and refuses floating tags unless explicitly overridden for audited, non-production use. See [Docker configuration](docker/configuration.md#environment-variables-reference) and [Versioning and updates](versioning.md).
+`BACKEND_VERSION` and `CLIENT_VERSION` are required. The Compose file pins third-party images by digest and refuses floating tags unless explicitly overridden for audited, non-production use. See [Docker configuration](docker/configuration.md#environment-variable-reference) and [Versioning and updates](versioning.md).
 
 Verify the deployment with the health endpoints:
 
@@ -190,7 +190,7 @@ Key rules, all reflected in `docker-compose.yml`:
 - `deploy.resources.limits` are **per replica**: budget roughly `N × backend CPU/memory` plus the fixed services.
 - For Swarm, `BACKEND_SWARM_REPLICAS` controls `deploy.replicas`, and `update_config` rolls workers one at a time with `start-first`. Plain `docker compose up` ignores these and uses `--scale`.
 
-For large deployments, use shared PostgreSQL, shared Valkey, and shared media storage (S3 or a shared filesystem), and keep WebRTC sessions sticky (`ip_hash`) at the load balancer. See [Production setup](docker/production-setup.md) and [System requirements](requirements.md#scaling-guidelines).
+For large deployments, use shared PostgreSQL, shared Valkey, and shared media storage (S3 or a shared filesystem), and keep WebRTC sessions sticky (`ip_hash`) at the load balancer. See [Production setup](docker/production-setup.md) and [System requirements](requirements.md#hardware-sizing).
 
 ## TLS and reverse proxy
 
