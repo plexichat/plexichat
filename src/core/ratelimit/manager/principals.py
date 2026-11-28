@@ -80,6 +80,9 @@ def normalise_ip_address(value: object) -> Optional[str]:
     fresh hashed bucket, so header rotation cannot grow the keyspace. Control
     characters are rejected outright. Parseable addresses are canonicalized so
     every textual spelling of one host shares a single rate-limit bucket.
+    Unparseable values collapse onto the same shared sentinel: a raw string is
+    NOT an authoritative IP principal, and returning it verbatim would let a
+    caller mint a fresh bucket for every malformed spelling it sends.
     """
     if not isinstance(value, str):
         return None
@@ -93,9 +96,12 @@ def normalise_ip_address(value: object) -> Optional[str]:
     try:
         parsed = ipaddress.ip_address(candidate)
     except ValueError:
-        # Unparseable but bounded input stays attributable and limited
-        # verbatim; none of the checks above are weakened.
-        return candidate
+        # SEC-131: an unparseable string is not an authoritative IP
+        # principal. Returning it verbatim let a caller behind a trusted
+        # proxy rotate junk XFF spellings and mint a fresh bucket per
+        # request. Fold every malformed source onto the one shared
+        # sentinel; the request stays limited at a coarser granularity.
+        return INVALID_IP_PRINCIPAL
     # An IPv4 peer may surface as ::ffff:a.b.c.d from a dual-stack socket but
     # as a.b.c.d in X-Forwarded-For; fold the mapped form so both spellings
     # share one budget.
