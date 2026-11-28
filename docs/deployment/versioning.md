@@ -99,22 +99,26 @@ Response (`ServerVersionResponse` in `src/api/schemas/version.py`):
 ```json
 {
   "version": {
-    "epoch": 0,
     "release": [1, 0, 0],
-    "pre": { "kind": "a", "n": 51 },
+    "pre": ["a", 51],
+    "post": null,
+    "dev": null,
+    "local": null,
     "string": "1.0.0a51"
   },
   "min_supported_version": {
-    "epoch": 0,
     "release": [1, 0, 0],
-    "pre": { "kind": "a", "n": 1 },
+    "pre": ["a", 1],
+    "post": null,
+    "dev": null,
+    "local": null,
     "string": "1.0.0a1"
   },
   "api_version": "v1"
 }
 ```
 
-- `version` is a `VersionInfo` object with `epoch`, `release`, `pre`, `post`, `dev`, `local`, and `string` (`src/api/schemas/version.py`).
+- `version` is a `VersionInfo` object with `release`, `pre`, `post`, `dev`, `local`, and `string` (`src/api/schemas/version.py`); the schema has no `epoch` field.
 - `min_supported_version` is `null` if no minimum is configured.
 - `api_version` is the API prefix version, currently `v1`.
 
