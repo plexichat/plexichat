@@ -313,10 +313,25 @@ class ScheduledMessageService:
             raise ValueError("Can only cancel pending scheduled messages")
 
         now = self._get_timestamp()
-        self._db.execute(
-            "UPDATE msg_scheduled SET status = 'cancelled', updated_at = ? WHERE id = ?",
-            (now, scheduled_id),
+        # ``author_id`` and ``status`` were read above, but either can rotate
+        # before this write (a reassignment or a concurrent dispatch claim).
+        # Recompute both predicates in SQL so a stale reader cannot cancel a
+        # message that is no longer theirs or no longer pending: no row -> deny.
+        cursor = self._db.execute(
+            "UPDATE msg_scheduled SET status = 'cancelled', updated_at = ? "
+            "WHERE id = ? AND author_id = ? AND status = 'pending'",
+            (now, scheduled_id, user_id),
         )
+        rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
+            raise PermissionError(
+                "Scheduled message ownership or state changed concurrently; "
+                "refusing to cancel"
+            )
         logger.debug(f"Scheduled message {scheduled_id} cancelled by user {user_id}")
         return True
 
