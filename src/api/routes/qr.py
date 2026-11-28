@@ -143,8 +143,11 @@ async def generate_qr(
             content=image_bytes,
             media_type=content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
-                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",  # caller data may carry TOTP secrets / login links
+                # No hardcoded wildcard CORS: a QR can encode TOTP secrets, one-time
+                # login links or invite codes, so any origin must not be able
+                # to read it. The response-policy middleware applies the
+                # configured origin allowlist instead.
             },
         )
     except Exception as e:
