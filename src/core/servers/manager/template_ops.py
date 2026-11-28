@@ -42,6 +42,14 @@ INSERT INTO srv_templates
     WHERE (SELECT COUNT(*) FROM srv_templates WHERE creator_id = ?) < ?
 """
 
+# ``template_code_length`` is operator config: a tiny value makes the
+# 62**length keyspace exhaustible on a busy fleet. The old ``while True``
+# collision loop then pinned the worker with one SELECT per attempt forever.
+# Cap the random draws and, once they are spent, derive a code from a
+# snowflake id (unique across workers) with a single final probe.
+_MAX_CODE_ATTEMPTS = 16
+_MAX_CODE_LENGTH = 64
+
 
 def _is_template_creator(creator_id: Any, user_id: Optional[int]) -> bool:
     """Only a genuine ``int`` creator id from the authoritative row proves ownership.
@@ -95,16 +103,33 @@ class TemplateManager:
         return generate_snowflake_id()
 
     def _generate_template_code(self) -> str:
-        """Generate a unique template code."""
-        length = self._config.get("template_code_length", 8)
+        """Generate a unique template code with a bounded collision loop."""
+        try:
+            length = int(self._config.get("template_code_length", 8))
+        except (TypeError, ValueError):
+            length = 8
+        length = max(1, min(length, _MAX_CODE_LENGTH))
         chars = string.ascii_letters + string.digits
-        while True:
+        for _ in range(_MAX_CODE_ATTEMPTS):
             code = "".join(secrets.choice(chars) for _ in range(length))
             existing = self._db.fetch_one(
                 "SELECT 1 FROM srv_templates WHERE code = ?", (code,)
             )
             if not existing:
                 return code
+
+        # Keyspace exhausted (tiny configured length or a very full table).
+        # A snowflake id is unique across workers, so its hex form (a subset
+        # of ``chars``) makes the extended code unique without another probe
+        # loop. Fail closed if even that collides rather than spinning forever.
+        code = "".join(secrets.choice(chars) for _ in range(length)) + format(
+            generate_snowflake_id(), "x"
+        )
+        if self._db.fetch_one(
+            "SELECT 1 FROM srv_templates WHERE code = ?", (code,)
+        ):
+            raise TemplateError("Unable to generate a unique template code")
+        return code
 
     def create_template(
         self,
