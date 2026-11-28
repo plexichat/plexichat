@@ -30,8 +30,16 @@ def wired_relationships(db):
         relationships._setup_complete = previous_setup
 
 
-def _count_block_probes(db):
-    """Count every authoritative query that touches ``rel_blocked``."""
+def _count_block_probes(db, monkeypatch):
+    """Count every authoritative query that touches ``rel_blocked``.
+
+    Installed through ``monkeypatch`` rather than assigned onto ``db``: a raw
+    assignment outlives the test it was made in, and the leftover spy then
+    intercepts the Database that later tests in the same worker use.  It did
+    exactly that to ``test_recent_chats_participation_batching``, whose bulk
+    participation read then fell back to one check per row (6 -> 22 queries)
+    depending only on which test ran first.
+    """
     real_fetch_one = db.fetch_one
     real_fetch_all = db.fetch_all
     calls = []
@@ -46,15 +54,15 @@ def _count_block_probes(db):
             calls.append(str(query))
         return real_fetch_all(query, *args, **kwargs)
 
-    db.fetch_one = spy_one
-    db.fetch_all = spy_all
+    monkeypatch.setattr(db, "fetch_one", spy_one)
+    monkeypatch.setattr(db, "fetch_all", spy_all)
     return calls
 
 
 @pytest.mark.messaging
 class TestSendDmBlockCachedLookup:
     def test_warm_block_set_makes_repeated_sends_probe_free(
-        self, db, messaging_manager, wired_relationships, two_users
+        self, db, messaging_manager, wired_relationships, two_users, monkeypatch
     ):
         user1, user2 = two_users
         dm = messaging_manager.create_dm(user1.id, user2.id)
@@ -62,7 +70,7 @@ class TestSendDmBlockCachedLookup:
         # Warm the cached two-way block set before measuring the send path.
         assert wired_relationships.get_all_blocked_ids(user1.id) == []
 
-        probes = _count_block_probes(db)
+        probes = _count_block_probes(db, monkeypatch)
         for _ in range(5):
             messaging_manager.send_message(user1.id, dm.id, "hello")
 

@@ -251,7 +251,46 @@ class LastChatService:
 
         return result
 
-    def _conversation_read_allowed(self, user_id: int, conversation_id: int) -> bool:
+    def _read_gate_channel_map(
+        self, conversation_ids: List[int]
+    ) -> Optional[Dict[int, Optional[Dict[str, Any]]]]:
+        """Resolve the page's backing server channels in one query.
+
+        ``_conversation_read_allowed`` asks the servers module whether a
+        conversation is a server channel before it can apply the read grant,
+        and that question costs two queries per row (an existence probe, then
+        the reverse lookup). For a page of DMs both come back empty, so a
+        ten-row page spent twenty queries to learn nothing. The bulk resolver
+        answers the same question for the whole page at once; the per-row
+        answer for every id it returns is identical to the single lookup.
+
+        Returns ``None`` when the bulk resolver or the servers module is not
+        available, so the caller keeps the per-row path (and its fail-closed
+        behaviour) unchanged.
+        """
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            return None
+        if servers is None or getattr(servers, "_setup_complete", True) is False:
+            return None
+        bulk = getattr(servers, "get_channels_by_conversations", None)
+        if not callable(bulk):
+            return None
+        try:
+            resolved = bulk(conversation_ids)
+        except Exception:
+            return None
+        return resolved if isinstance(resolved, dict) else None
+
+    def _conversation_read_allowed(
+        self,
+        user_id: int,
+        conversation_id: int,
+        channel_map: Optional[Dict[int, Optional[Dict[str, Any]]]] = None,
+    ) -> bool:
         """Whether messages in the server channel behind ``conversation_id`` may be read.
 
         ``is_participant`` grants every member of a server participation in all
@@ -287,25 +326,37 @@ class LastChatService:
 
         channel_id = None
         server_id = None
-        channel_exists = getattr(servers, "channel_exists", None)
-        if callable(channel_exists):
-            try:
-                if channel_exists(conversation_id):
-                    channel_id = conversation_id
-            except Exception:
-                return False
-        if channel_id is None:
-            reverse = getattr(servers, "get_channel_by_conversation", None)
-            if callable(reverse):
+        if channel_map is not None:
+            # One bulk answer for the page instead of two queries per row.
+            # ``None`` for an id means "not a server channel", which the
+            # single path reaches only after both lookups come back empty.
+            info = channel_map.get(int(conversation_id))
+            if not isinstance(info, dict):
+                return True  # genuine DM/group conversation
+            channel_id = info.get("id")
+            server_id = info.get("server_id")
+            if channel_id is None:
+                return True
+        else:
+            channel_exists = getattr(servers, "channel_exists", None)
+            if callable(channel_exists):
                 try:
-                    info = reverse(conversation_id)
+                    if channel_exists(conversation_id):
+                        channel_id = conversation_id
                 except Exception:
                     return False
-                if isinstance(info, dict):
-                    channel_id = info.get("id")
-                    server_id = info.get("server_id")
-        if channel_id is None:
-            return True  # genuine DM/group conversation
+            if channel_id is None:
+                reverse = getattr(servers, "get_channel_by_conversation", None)
+                if callable(reverse):
+                    try:
+                        info = reverse(conversation_id)
+                    except Exception:
+                        return False
+                    if isinstance(info, dict):
+                        channel_id = info.get("id")
+                        server_id = info.get("server_id")
+            if channel_id is None:
+                return True  # genuine DM/group conversation
 
         if server_id is None:
             get_channel = getattr(servers, "get_channel", None)
@@ -382,6 +433,17 @@ class LastChatService:
         else:
             allowed = None
 
+        page_ids: List[int] = []
+        for data in normalized:
+            conv_id = data.get("conversation_id")
+            if not conv_id:
+                continue
+            try:
+                page_ids.append(int(conv_id))
+            except (TypeError, ValueError):
+                # Not a usable id: the loop below drops the row the same way.
+                continue
+        read_gate_map = self._read_gate_channel_map(page_ids)
         results = []
         for data in normalized:
             # Verify user is still a participant.  A row without a
@@ -389,7 +451,7 @@ class LastChatService:
             conv_id = data.get("conversation_id")
             if not conv_id:
                 continue
-            if bulk_check is not None:
+            if bulk_check is not None and allowed is not None:
                 try:
                     permitted = allowed.get(int(conv_id), False)
                 except (TypeError, ValueError):
@@ -402,7 +464,9 @@ class LastChatService:
             # _conversation_read_allowed). A recent-chat row exposes unread state
             # and last-message metadata, so drop conversations the caller cannot
             # read. Fails closed; the existing participation gate is unchanged.
-            if not self._conversation_read_allowed(user_id, int(conv_id)):
+            if not self._conversation_read_allowed(
+                user_id, int(conv_id), read_gate_map
+            ):
                 continue
             results.append(data)
 

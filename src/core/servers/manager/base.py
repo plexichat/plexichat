@@ -1,5 +1,5 @@
 import secrets
-from typing import Optional, List, Dict, Any, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 import utils.config as config
 import utils.logger as logger
@@ -348,6 +348,72 @@ class ServerManager(
             return bool(row["exists"])
         except KeyError:
             return False
+
+    def get_channels_by_conversations(
+        self, conversation_ids: Iterable[SnowflakeID]
+    ) -> Dict[SnowflakeID, Optional[Dict[str, Any]]]:
+        """Bulk form of :meth:`get_channel_by_conversation` for page reads.
+
+        ``get_recent_chats`` gates every row through the single lookup to learn
+        whether a conversation is a server channel at all, which cost two
+        queries per row -- twenty for a ten-row page whose conversations were
+        all DMs. This answers the whole page in one ``IN`` query with the same
+        rules: ``deleted = 0``, and an exact ``conversation_id`` link wins over
+        a channel whose numeric ``id`` happens to collide with the value.
+
+        Every requested id is present in the result. ``None`` means the id is
+        not backed by a server channel (a DM or group), which is what the
+        single lookup reports too.
+        """
+        requested: List[int] = []
+        seen = set()
+        for value in conversation_ids or ():
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            requested.append(cid)
+
+        resolved: Dict[SnowflakeID, Optional[Dict[str, Any]]] = {
+            cid: None for cid in requested
+        }
+        if not requested:
+            return resolved
+
+        # Same page bound as the participation helper: every IN clause is
+        # built from at most this many ids, so a future caller cannot trip the
+        # backend's parameter limit.
+        chunk_size = 256
+        for start in range(0, len(requested), chunk_size):
+            chunk = requested[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                "SELECT id, server_id, conversation_id FROM srv_channels "
+                f"WHERE deleted = 0 AND (conversation_id IN ({placeholders}) "
+                f"OR id IN ({placeholders}))",
+                (*chunk, *chunk),
+            )
+            linked: Dict[int, Dict[str, Any]] = {}
+            by_id: Dict[int, Dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    row_id = int(row["id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                info = {"id": row_id, "server_id": row["server_id"]}
+                conversation_id = row["conversation_id"]
+                if conversation_id is not None:
+                    try:
+                        linked.setdefault(int(conversation_id), info)
+                    except (TypeError, ValueError):
+                        pass
+                by_id.setdefault(row_id, info)
+            for cid in chunk:
+                resolved[cid] = linked.get(cid) or by_id.get(cid)
+        return resolved
 
     def get_channel_conversation_id(
         self, channel_id: SnowflakeID

@@ -61,6 +61,13 @@ class ChannelMixin:
             return None
         return lookup(conversation_id)
 
+    def get_channels_by_conversations(self, conversation_ids: Any) -> Any:
+        """Bulk reverse lookup: the server channels backing a page's conversations."""
+        lookup = getattr(self._manager, "get_channels_by_conversations", None)
+        if lookup is None:
+            return {}
+        return lookup(conversation_ids)
+
     def create_channel(
         self,
         user_id: SnowflakeID,
