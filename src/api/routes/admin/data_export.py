@@ -39,6 +39,8 @@ from src.core.dsar import (
 )
 from src.core.dsar.security import InvalidExportInput, validate_export_id
 
+from src.core.telemetry.scrubbing import redact_secrets
+
 router = APIRouter()
 
 # Explicit response allowlist. ``dsar_requests`` rows are NEVER serialised
@@ -70,9 +72,20 @@ _REQUEST_DETAIL_SQL = (
 )
 
 
+# ``denial_reason`` is admin-entered free text and ``error_message`` is the
+# raw exception text of a failed generation. Both are stored verbatim, so a
+# credential in a historical row would survive write-time scrubbing and reach
+# every admin holding ``data_export.read``. Redact them on read, at the single
+# serializer shared by the list, detail and generate responses.
+_RESPONSE_TEXT_FIELDS = ("denial_reason", "error_message")
+
+
 def _serialize_request(row: dict) -> dict:
     record = dict(row or {})
     serialized = {key: record.get(key) for key in REQUEST_RESPONSE_COLUMNS}
+    for field in _RESPONSE_TEXT_FIELDS:
+        if serialized.get(field) is not None:
+            serialized[field] = redact_secrets(serialized[field])
     # ``dsar_requests`` ids are 64-bit snowflakes (``generate_snowflake_id``),
     # so ``id``/``user_id``/``admin_id`` must cross the wire as decimal
     # strings — a JS Number rounds them past 2**53 and the admin UI would
