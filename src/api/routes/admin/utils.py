@@ -469,6 +469,25 @@ def _coerce_bound_id(value):
     raise ValueError("not an id")
 
 
+def _approval_gate_denial(action_type: str, message: Optional[str] = None) -> HTTPException:
+    """Return the uniform denial for every approval-gate failure.
+
+    Missing/expired approvals, stale or concurrently consumed claims, invalid
+    bindings and database failures all exit through this helper, so the client
+    always sees one status code and one structured ``error`` body. The
+    database exception itself is never exposed -- only this fixed message.
+    """
+    if message is None:
+        message = (
+            f"Action '{action_type}' requires an approved request "
+            "(POST /approvals/request) before it can be executed"
+        )
+    return HTTPException(
+        status_code=403,
+        detail={"error": {"code": 403, "message": message}},
+    )
+
+
 def require_approved_request(action_type: str, target_context=None) -> Optional[int]:
     """
     Approval gate for destructive operations.
@@ -508,18 +527,12 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     acting_admin_id = None
     if target_context is not None:
         if not isinstance(target_context, (tuple, list)) or len(target_context) != 2:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": {"code": 403, "message": "Invalid approval binding"}},
-            )
+            raise _approval_gate_denial(action_type, "Invalid approval binding")
         try:
             target_id = _coerce_bound_id(target_context[0])
             acting_admin_id = _coerce_bound_id(target_context[1])
         except ValueError:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": {"code": 403, "message": "Invalid approval binding"}},
-            )
+            raise _approval_gate_denial(action_type, "Invalid approval binding")
 
     import src.api as api_mod
 
@@ -596,18 +609,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
         logger.warning(
             f"Blocked '{action_type}': no approved request in admin_approvals"
         )
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": {
-                    "code": 403,
-                    "message": (
-                        f"Action '{action_type}' requires an approved request "
-                        "(POST /approvals/request) before it can be executed"
-                    ),
-                }
-            },
-        )
+        raise _approval_gate_denial(action_type)
     approval_id = int(approval_id)
 
     # SECURITY: single-use — atomically transition the approval to
@@ -624,40 +626,39 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # SELECT -> UPDATE window still authorize the destructive action. A fresh
     # timestamp drives both ``updated_at`` and the re-stated expiry predicate.
     consume_now_ms = int(time.time() * 1000)
-    cursor = db.execute(
-        """
-        UPDATE admin_approvals
-        SET status = 'consumed', updated_at = ?
-        WHERE id = ? AND status = 'approved' AND expires_at > ?
-          AND (CAST(? AS BIGINT) IS NULL OR target_id = CAST(? AS BIGINT))
-          AND (CAST(? AS BIGINT) IS NULL OR requested_by = CAST(? AS BIGINT))
-        """,
-        (
-            consume_now_ms,
-            approval_id,
-            consume_now_ms,
-            target_id,
-            target_id,
-            acting_admin_id,
-            acting_admin_id,
-        ),
-    )
+    try:
+        cursor = db.execute(
+            """
+            UPDATE admin_approvals
+            SET status = 'consumed', updated_at = ?
+            WHERE id = ? AND status = 'approved' AND expires_at > ?
+              AND (CAST(? AS BIGINT) IS NULL OR target_id = CAST(? AS BIGINT))
+              AND (CAST(? AS BIGINT) IS NULL OR requested_by = CAST(? AS BIGINT))
+            """,
+            (
+                consume_now_ms,
+                approval_id,
+                consume_now_ms,
+                target_id,
+                target_id,
+                acting_admin_id,
+                acting_admin_id,
+            ),
+        )
+    except Exception as e:
+        # SECURITY: the atomic consume IS the authorization decision. If the
+        # database cannot complete the claim, the destructive action must be
+        # denied. The DB error is logged server-side only (it may carry SQL,
+        # bind values or filesystem paths); the client gets the same fixed,
+        # structured denial as every other gate failure, never an unhandled
+        # 500 whose shape or message depends on the backend exception.
+        logger.error(f"Approval gate could not consume approval {approval_id}: {e}")
+        raise _approval_gate_denial(action_type) from None
     if getattr(cursor, "rowcount", 0) <= 0:
         logger.warning(
             f"Blocked '{action_type}': approval {approval_id} was consumed concurrently"
         )
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": {
-                    "code": 403,
-                    "message": (
-                        f"Action '{action_type}' requires an approved request "
-                        "(POST /approvals/request) before it can be executed"
-                    ),
-                }
-            },
-        )
+        raise _approval_gate_denial(action_type)
 
     # The approval row just moved to 'consumed'. The admin approval list is
     # served from a short-lived response cache, so drop it here as well —
