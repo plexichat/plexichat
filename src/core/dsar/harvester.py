@@ -350,7 +350,11 @@ class DSARHarvester:
             (now, token, *ids),
         )
         rowcount = getattr(cursor, "rowcount", None)
-        if not isinstance(rowcount, int) or rowcount < 1:
+        if (
+            not isinstance(rowcount, int)
+            or isinstance(rowcount, bool)
+            or rowcount < 1
+        ):
             return token, []
         rows = self._db.fetch_all(
             "SELECT id FROM dsar_requests "
