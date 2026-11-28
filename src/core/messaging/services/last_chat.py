@@ -12,6 +12,14 @@ from typing import Optional, Dict, Any, List
 import utils.logger as logger
 from src.utils.encryption import generate_snowflake_id
 from src.core.database import cache_get, cache_set, cache_delete
+from src.core.security.hardening import HardeningViolation, parse_id
+
+# A full page of recent chats used to pay one ``get_channel`` plus one
+# ``has_permission`` (messages.read) per server-channel row. Resolve the whole
+# page's verdicts with ONE bounded ``get_permissions_batch`` call per server
+# instead. Chunking keeps the IN-list under the DB bind ceiling even if a
+# caller supplies more rows than the route's cap.
+_RECENT_CHAT_BATCH_CHUNK = 500
 
 # ``user_last_chat`` columns in schema order (see
 # ``src/core/chat_tracking/schema.py``). ``fetch_one``/``fetch_all`` may
@@ -251,39 +259,37 @@ class LastChatService:
 
         return result
 
-    def _conversation_read_allowed(self, user_id: int, conversation_id: int) -> bool:
-        """Whether messages in the server channel behind ``conversation_id`` may be read.
-
-        ``is_participant`` grants every member of a server participation in all
-        of its channel conversations, so it is NOT a read boundary. The normal
-        channel message listing path additionally requires the per-channel
-        ``messages.read`` grant. A recent-chat row carries unread state and the
-        last-message id/at for that conversation, so returning it for a private
-        channel a member cannot read leaks activity in that channel. Resolve the
-        backing channel membership-agnostically (both the channel-id and
-        conversation-id forms are accepted on this API) and require a live read
-        grant. A genuine DM/group has no backing channel and needs no extra
-        gate. Fails closed whenever the channel or its permission cannot be
-        resolved.
-        """
+    @staticmethod
+    def _get_servers_module():
+        """Resolve the servers module lazily; an unproven lookup is ``None``."""
         try:
             import src.api as api
 
-            servers = api.get_servers()
+            return api.get_servers()
         except Exception:
-            return False
+            return None
+
+    @staticmethod
+    def _resolve_conversation_channel(user_id, conversation_id, servers):
+        """Resolve the server channel behind a conversation, membership-agnosticly.
+
+        Returns ``(channel_id, server_id)`` when a per-channel read gate
+        applies, ``None`` for a genuine DM/group (or a store with no channel
+        table), and ``False`` when the channel or its scope cannot be proven
+        (fail closed). Both the channel-id and conversation-id forms are
+        accepted, exactly as the original gate did.
+        """
         if servers is None:
-            # The backing-channel lookup cannot be evaluated without the
-            # servers module. A private-channel alias can exist in the DB
-            # independently of that module, so skipping the gate here would
-            # leak a denied channel's unread count and last-message metadata.
-            # Deny instead (the unwired-dependency invariant in
+            # A private-channel alias can exist in the DB independently of the
+            # servers module, so skipping the gate would leak a denied
+            # channel's unread count and last-message metadata (the
+            # unwired-dependency invariant in
             # src/tests/api/test_unwired_dependency_fails_closed.py).
             return False
         if getattr(servers, "_setup_complete", True) is False:
             # Present but uninitialized: no server-channel store exists in
             # this runtime, so a DM/group is the only possible conversation.
-            return True  # no server store: only DM/group conversations exist
+            return None
 
         channel_id = None
         server_id = None
@@ -305,7 +311,7 @@ class LastChatService:
                     channel_id = info.get("id")
                     server_id = info.get("server_id")
         if channel_id is None:
-            return True  # genuine DM/group conversation
+            return None  # genuine DM/group conversation
 
         if server_id is None:
             get_channel = getattr(servers, "get_channel", None)
@@ -324,7 +330,11 @@ class LastChatService:
             )
         if not server_id:
             return False
+        return (channel_id, server_id)
 
+    @staticmethod
+    def _has_channel_read_permission(user_id, server_id, channel_id, servers):
+        """The original, fail-closed per-row ``messages.read`` gate."""
         has_permission = getattr(servers, "has_permission", None)
         if not callable(has_permission):
             return False
@@ -332,6 +342,85 @@ class LastChatService:
             return bool(has_permission(user_id, server_id, "messages.read", channel_id))
         except Exception:
             return False
+
+    def _batch_recent_chat_read_verdicts(self, user_id, resolved, servers):
+        """Pre-resolve the page's ``messages.read`` verdicts, keyed by channel id.
+
+        ``resolved`` maps a strict-int conversation id to its backing
+        ``(channel_id, server_id)`` tuple, ``None`` (no gate) or ``False``
+        (fail closed). Only tuples enter the batch. Strict snowflake parsing
+        keeps malformed ids out of the bind list, and verdicts for ids the
+        batch did not prove are absent so the caller fails closed. A missing or
+        failing bulk resolver returns ``None`` so callers keep the original
+        per-row gate: it is itself fail closed and preserves authorization for
+        alternate servers modules and transient store outages.
+        """
+        if not callable(getattr(servers, "has_permission", None)):
+            return None
+        role_handler = getattr(servers, "role_handler", None)
+        batch = getattr(role_handler, "get_permissions_batch", None)
+        if not callable(batch):
+            return None
+
+        by_server = {}
+        for gate in resolved.values():
+            if not isinstance(gate, tuple) or len(gate) != 2:
+                continue
+            channel_id, server_id = gate
+            try:
+                cid = parse_id(channel_id, "channel_id")
+                sid = parse_id(server_id, "server_id")
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+            by_server.setdefault(sid, set()).add(cid)
+
+        verdicts = {}
+        for sid, channel_ids in by_server.items():
+            ordered = sorted(channel_ids)
+            for start in range(0, len(ordered), _RECENT_CHAT_BATCH_CHUNK):
+                chunk = ordered[start : start + _RECENT_CHAT_BATCH_CHUNK]
+                try:
+                    resolved_perms = batch(user_id, sid, chunk) or {}
+                except Exception as exc:
+                    logger.debug(f"recent-chat read gate batch failed: {exc}")
+                    return None
+                if not isinstance(resolved_perms, dict):
+                    # An unrecognised bulk result is unproven: keep the
+                    # original per-row gate instead of guessing a verdict.
+                    return None
+                for raw_channel_id, perms in resolved_perms.items():
+                    try:
+                        key = parse_id(raw_channel_id, "channel_id")
+                    except (HardeningViolation, TypeError, ValueError):
+                        continue
+                    if not isinstance(perms, dict):
+                        continue
+                    verdicts[key] = bool(perms.get("messages.read", False))
+        return verdicts
+
+    def _conversation_read_allowed(
+        self, user_id: int, conversation_id: int, *, servers=None
+    ) -> bool:
+        """Standalone, per-row gate: kept for direct callers and as the fallback.
+
+        ``is_participant`` grants every member of a server participation in all
+        of its channel conversations, so it is NOT a read boundary. The normal
+        channel message listing path additionally requires the per-channel
+        ``messages.read`` grant. A recent-chat row carries unread state and the
+        last-message id/at for that conversation, so returning it for a private
+        channel a member cannot read leaks activity in that channel.
+        """
+        if servers is None:
+            servers = self._get_servers_module()
+        gate = self._resolve_conversation_channel(user_id, conversation_id, servers)
+        if gate is None:
+            return True  # genuine DM/group: no channel read gate applies
+        if gate is False:
+            return False
+        channel_id, server_id = gate
+        return self._has_channel_read_permission(
+            user_id, server_id, channel_id, servers
+        )
 
     def get_recent_chats(self, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
         """
@@ -382,6 +471,29 @@ class LastChatService:
         else:
             allowed = None
 
+        # Resolve the backing channel for every row ONCE, then pre-resolve the
+        # whole page's messages.read verdicts with ONE bounded bulk call per
+        # server. The old path called `_conversation_read_allowed` per row,
+        # which issued a get_channel plus a has_permission lookup for every
+        # server-channel conversation (2N expensive resolutions, each expanding
+        # owner, membership, roles and channel overrides). The gate below keeps
+        # the same per-channel, fail-closed decision; only the verdict source
+        # moves from N lookups to the batch map.
+        servers = self._get_servers_module()
+        resolved = {}
+        for data in normalized:
+            raw_conv = data.get("conversation_id")
+            if not raw_conv:
+                continue
+            try:
+                conv_id = parse_id(raw_conv, "conversation_id")
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+            resolved[conv_id] = self._resolve_conversation_channel(
+                user_id, conv_id, servers
+            )
+        verdicts = self._batch_recent_chat_read_verdicts(user_id, resolved, servers)
+
         results = []
         for data in normalized:
             # Verify user is still a participant.  A row without a
@@ -398,12 +510,34 @@ class LastChatService:
                 permitted = checker.is_participant(conv_id, user_id)
             if not permitted:
                 continue
-            # Participation alone does not authorize a server-channel read (see
-            # _conversation_read_allowed). A recent-chat row exposes unread state
-            # and last-message metadata, so drop conversations the caller cannot
-            # read. Fails closed; the existing participation gate is unchanged.
-            if not self._conversation_read_allowed(user_id, int(conv_id)):
+
+            # The read gate is keyed by a strict-int conversation id. Malformed
+            # ids were never resolved above and fail closed here.
+            try:
+                key = parse_id(conv_id, "conversation_id")
+            except (HardeningViolation, TypeError, ValueError):
                 continue
+            gate = resolved.get(key, False)
+            if gate is None:
+                # Genuine DM/group (or a store with no channel table): no read
+                # grant applies, same as the original gate.
+                pass
+            elif gate is False:
+                continue
+            else:
+                channel_id, server_id = gate
+                if verdicts is not None:
+                    try:
+                        verdict_key = parse_id(channel_id, "channel_id")
+                    except (HardeningViolation, TypeError, ValueError):
+                        continue
+                    channel_allowed = bool(verdicts.get(verdict_key, False))
+                else:
+                    channel_allowed = self._has_channel_read_permission(
+                        user_id, server_id, channel_id, servers
+                    )
+                if not channel_allowed:
+                    continue
             results.append(data)
 
         return results
