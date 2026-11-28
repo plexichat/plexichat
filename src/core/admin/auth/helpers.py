@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
 from src.core.auth.replay import BoundedReplayGuard
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 
 
 # An OTP challenge is a single-attempt credential: validation must consume it.
@@ -405,7 +406,13 @@ def _check_rate_limit(
     # the old cache_get/list/cache_set race and keeps the denial effective
     # across workers without a separate non-atomic lockout key.
     allowed, _remaining = check_rate_limit(
-        f"admin_login:{ip}", max_attempts, max(window_seconds, lockout_seconds)
+        # SECURITY: the proxy-resolved IP is caller-controlled text. Fold it
+        # through the shared canonical principal so case / zero-compression /
+        # IPv4-mapped / whitespace spellings of one host cannot mint a fresh
+        # guess budget (blank/missing share UNKNOWN_IP_PRINCIPAL).
+        f"admin_login:{canonical_rate_limit_ip(ip)}",
+        max_attempts,
+        max(window_seconds, lockout_seconds),
     )
     if allowed:
         return True, None
