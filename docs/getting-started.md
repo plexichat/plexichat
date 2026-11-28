@@ -90,7 +90,7 @@ It writes to `~/.plexichat/config/config.yaml` (preferred) or `<repo>/config/con
 | `database.type` | `sqlite` | Use `postgres` in production |
 | `valkey.enabled` | `false` | Enable for multi-worker deployments |
 | `docs.path` | `/docs/api` | Narrative documentation portal |
-| `docs.docs_url` / `redoc_url` / `openapi_url` | `/docs` / `/redoc` / `/openapi.json` | Interactive and machine-readable API docs |
+| `api.docs_url` / `redoc_url` / `openapi_url` | `/docs` / `/redoc` / `/openapi.json` | Interactive and machine-readable API docs |
 | `tls.enabled` | `false` | TLS certificate paths default to `~/.plexichat/certs/` |
 | `admin_ui.path` | `/admin` | Admin UI mount path |
 
