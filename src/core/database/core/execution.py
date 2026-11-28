@@ -158,6 +158,23 @@ def _query_mutates_data(query: str) -> bool:
     return not effective.upper().startswith(_QUERY_CACHE_READ_PREFIXES)
 
 
+
+# Webhook rows carry both the inbound bearer-token hash and the Ed25519
+# signing keypair used to sign/verify deliveries. The per-instance query-result
+# cache has no cross-worker invalidation: a sibling worker's
+# regenerate_token()/rotate_signing_key()/delete_webhook() cannot clear it. A
+# cached pre-rotation row kept the old token valid and let signatures made with
+# a retired key verify until the short TTL expired. Reads that touch this table
+# are therefore never served from (or written into) that cache. Word-boundary
+# matching over the raw SQL fails closed: an over-match only disables a
+# short-lived cache, an under-match would re-open the stale-credential window.
+_WEBHOOK_CREDENTIAL_TABLE_RE = re.compile(r"\bwebhook_webhooks\b", re.IGNORECASE)
+
+
+def _query_reads_webhook_credentials(query: str) -> bool:
+    """True when a SELECT reads webhook credential / revocation state."""
+    return bool(_WEBHOOK_CREDENTIAL_TABLE_RE.search(query))
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -725,9 +742,12 @@ class DatabaseExecutionMixin:
     def fetch_one(
         self: _DatabaseExecutionProtocol, query: str, params: Optional[Tuple] = None
     ) -> Optional[Dict[str, Any]]:
+        # Webhook credential rows must never be served from (or fill) the
+        # per-instance cache; a peer worker's rotation cannot invalidate it.
+        cacheable = not _query_reads_webhook_credentials(query)
         cache_key = f"one:{query}:{params}"
 
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key) if cacheable else None
         if cached is not None:
             return cached
 
@@ -781,16 +801,19 @@ class DatabaseExecutionMixin:
         # (see execute(): releasing under a live read cursor is unsafe).
         self._release_conn()
 
-        self._cache_put(cache_key, final_result, self._query_cache_ttl)
+        if cacheable:
+            self._cache_put(cache_key, final_result, self._query_cache_ttl)
 
         return final_result
 
     def fetch_all(
         self: _DatabaseExecutionProtocol, query: str, params: Optional[Tuple] = None
     ) -> List[Dict[str, Any]]:
+        # See fetch_one: webhook credential reads are never cached.
+        cacheable = not _query_reads_webhook_credentials(query)
         cache_key = f"all:{query}:{params}"
 
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key) if cacheable else None
         if cached is not None:
             return cached
 
@@ -839,7 +862,8 @@ class DatabaseExecutionMixin:
         # Rows consumed — the connection is safe to return to the pool now.
         self._release_conn()
 
-        self._cache_put(cache_key, final_results, self._query_cache_ttl)
+        if cacheable:
+            self._cache_put(cache_key, final_results, self._query_cache_ttl)
 
         return final_results
 
