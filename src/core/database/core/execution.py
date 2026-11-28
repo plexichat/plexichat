@@ -563,6 +563,32 @@ def _query_reads_admin_role_assignment_state(query: str) -> bool:
     return bool(_ADMIN_ROLE_ASSIGNMENT_STATE_TABLE_RE.search(query))
 
 
+
+
+# Media-upload blocklist rows carry the ``reason``/``expires_at`` verdict read
+# by ``BlockingMixin.is_user_blocked`` through ``Database.fetch_one``
+# (``SELECT reason, expires_at FROM media_blocked_users WHERE user_id = ?``).
+# That boolean is a hard gate: both upload paths reject the file before any
+# validation when it is True, and there is NO atomic re-check in the write
+# path -- the cached row (or its absence) IS the verdict. ``block_user``
+# (upsert) and ``unblock_user`` (DELETE) commit from sibling workers and can
+# only clear THEIR OWN Database instance's private query-result cache, so a
+# cached blocked row kept this worker rejecting a legitimately unblocked user
+# (and a cached "not blocked" None kept admitting a newly blocked user) until
+# the short TTL expired. Reads touching the table are classified as auth state
+# and bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache; an under-match re-opens the
+# stale-blocklist window. Near-miss tables (``media_blocked_users_archive``,
+# ``media_blocked_hashes``) do not share this verdict and stay cacheable.
+_MEDIA_USER_BLOCK_STATE_TABLE_RE = re.compile(
+    r"\bmedia_blocked_users\b", re.IGNORECASE
+)
+
+
+def _query_reads_media_user_block_state(query: str) -> bool:
+    """True when a SELECT reads media-upload blocklist / gate state."""
+    return bool(_MEDIA_USER_BLOCK_STATE_TABLE_RE.search(query))
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1157,6 +1183,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ip_blocklist_state(query)
             or _query_reads_admin_role_state(query)
             or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -1247,6 +1274,7 @@ class DatabaseExecutionMixin:
             or _query_reads_ip_blocklist_state(query)
             or _query_reads_admin_role_state(query)
             or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
