@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 from src.core.base import SnowflakeID
 from ..models import Rule, ActionType, RuleType, ViolationSeverity, UserReputation
@@ -48,9 +48,21 @@ class AutoModProtocol:
         user_id: SnowflakeID,
         channel_id: SnowflakeID,
         user_role_ids: Optional[List[SnowflakeID]] = None,
+        exempt_rule_ids: Optional[Set[SnowflakeID]] = None,
     ) -> bool:
         return cast(AutoModProtocol, super())._is_exempt_from_rule(
-            rule, user_id, channel_id, user_role_ids
+            rule, user_id, channel_id, user_role_ids, exempt_rule_ids
+        )
+
+    def _get_rule_exempted_rule_ids(
+        self,
+        server_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        user_role_ids: List[SnowflakeID],
+    ) -> Set[SnowflakeID]:
+        """Batch the rule-scoped exemption probes for one message."""
+        return cast(AutoModProtocol, super())._get_rule_exempted_rule_ids(
+            server_id, channel_id, user_role_ids
         )
 
     def _increment_rate_tracking(

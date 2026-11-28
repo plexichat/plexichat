@@ -39,7 +39,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Hashable, Tuple
+from typing import Any, Callable, Dict, Tuple
 
 #: Hard cap on live entries. A few thousand users/channels is ample for even a
 #: large server while keeping retained memory tightly bounded.
@@ -82,15 +82,15 @@ class VoiceLookupCache:
 
     # --- key helpers -----------------------------------------------------
     @staticmethod
-    def state_key(user_id: Hashable) -> Key:
+    def state_key(user_id: int) -> Key:
         return ("state", int(user_id))
 
     @staticmethod
-    def channel_key(channel_id: Hashable) -> Key:
+    def channel_key(channel_id: int) -> Key:
         return ("channel", int(channel_id))
 
     @staticmethod
-    def settings_key(channel_id: Hashable) -> Key:
+    def settings_key(channel_id: int) -> Key:
         return ("settings", int(channel_id))
 
     # --- core operations -------------------------------------------------
@@ -133,10 +133,10 @@ class VoiceLookupCache:
                     removed += 1
         return removed
 
-    def invalidate_state(self, user_id: Hashable) -> int:
+    def invalidate_state(self, user_id: int) -> int:
         return self.invalidate(self.state_key(user_id))
 
-    def invalidate_channel(self, channel_id: Hashable) -> int:
+    def invalidate_channel(self, channel_id: int) -> int:
         cid = int(channel_id)
         return self.invalidate(self.channel_key(cid), self.settings_key(cid))
 
@@ -150,7 +150,7 @@ class VoiceLookupCache:
             return len(self._data)
 
     # --- observability ---------------------------------------------------
-    def stats(self) -> Dict[str, int]:
+    def stats(self) -> Dict[str, float]:
         with self._lock:
             return {
                 "size": len(self._data),

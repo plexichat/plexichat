@@ -8,7 +8,7 @@ manager protocol). Real implementations always win over these declarations:
 in the composed ``SumManager`` MRO every mixin precedes this class.
 """
 
-from typing import Any, Callable
+from typing import Any, Callable, Dict
 
 from src.core.base import SnowflakeID
 
@@ -35,6 +35,11 @@ class SumManagerProtocol:
         raise NotImplementedError
 
     def get_workbook(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _require_workbook_owner(self, workbook: Dict[str, Any], user_id: int) -> None:
+        # Implemented by SumManagerBase; the admin/workbook mixins gate
+        # destructive lifecycle changes on owner-level authority.
         raise NotImplementedError
 
     def apply_operation(self, *args: Any, **kwargs: Any) -> Any:

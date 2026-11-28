@@ -100,7 +100,8 @@ class _ViolationBodyGate:
     def has_permission(self, user_id, server_id, permission, channel_id=None):
         if permission in _VIOLATION_BODY_PERMISSIONS:
             try:
-                verdict = self._verdicts.get(int(channel_id))
+                # A missing channel id is the fail-closed case below.
+                verdict = self._verdicts.get(int(channel_id or 0))
             except (TypeError, ValueError):
                 verdict = None
             if not isinstance(verdict, dict):

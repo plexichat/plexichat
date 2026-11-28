@@ -250,7 +250,7 @@ class ChannelAccessCache:
         )
         # Monotone combined-version high-water per scope. Guards against a
         # shared counter dropping (backend outage) reviving a stale key.
-        self._shared_seen: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = (
+        self._shared_seen: OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]] = (
             OrderedDict()
         )
         self._entries: "OrderedDict[_Key, bool]" = OrderedDict()
@@ -271,7 +271,7 @@ class ChannelAccessCache:
             1, int(max_epoch_entries or DEFAULT_MAX_EPOCH_ENTRIES)
         )
         self._server_epochs: "OrderedDict[int, int]" = OrderedDict()
-        self._user_epochs: "OrderedDict[Tuple[int, int], int]" = OrderedDict()
+        self._user_epochs: "OrderedDict[Tuple[int, Optional[int]], int]" = OrderedDict()
         # Monotonic high-water mark for every epoch ever handed out. A scope
         # with no resident epoch is bound to this value, which is >= every
         # epoch previously assigned, so eviction can never revive a stale
@@ -373,7 +373,7 @@ class ChannelAccessCache:
         uid = None if user_id is None else int(user_id)
         shared_s, shared_u = self._shared_bump(sid, uid)
         with self._lock:
-            scope = (sid, uid)
+            scope: Tuple[int, Optional[int]] = (sid, uid)
             prev = self._shared_seen.get(scope, (0, 0))
             local_s = self._server_epochs.get(sid, self._epoch_seq)
             local_u = self._user_epochs.get(scope, self._epoch_seq)

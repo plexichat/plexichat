@@ -6,7 +6,7 @@ import asyncio
 
 from src.core.security.hardening import parse_id
 
-from typing import List, Any
+from typing import Any, Dict, List, cast
 from fastapi import APIRouter, HTTPException, Depends, Query
 from starlette.concurrency import run_in_threadpool
 
@@ -712,7 +712,7 @@ async def _verify_pinned_channel_access(
             ) from None
         if backing is not None:
             try:
-                real_channel_id = int(backing["id"])
+                real_channel_id = int(cast(Any, backing)["id"])
             except (KeyError, TypeError, ValueError, IndexError):
                 raise HTTPException(
                     status_code=500,
@@ -878,12 +878,16 @@ async def get_pinned_messages(
             if not auth or not ids:
                 return cache
 
+            # Bind the reader outside the thread body: the ``auth`` narrowing
+            # above does not carry into a nested closure.
+            read_profiles_bulk = auth.get_user_profiles_bulk
+
             def _get_users_bulk_sync():
                 import src.api as api_module
 
                 db = api_module.get_db()
                 try:
-                    return auth.get_user_profiles_bulk(list(ids))
+                    return read_profiles_bulk(list(ids))
                 finally:
                     if db:
                         db.close()
@@ -931,6 +935,9 @@ async def get_pinned_messages(
         for result in results:
             if isinstance(result, BaseException):
                 raise result
+        # Past the failure check the gather results are the enrichment values.
+        author_cache = cast(Dict[Any, Any], author_cache)
+        poll_results_map = cast(Dict[int, Any], poll_results_map)
         result = []
         for m in messages:
             author_id = m.author_id

@@ -90,7 +90,9 @@ def test_reserve_source_uses_csprng_token_hex_not_uuid4():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
                 calls.append((node.func.value.id, node.func.attr, node))
-    secret_calls = [n for owner, attr, n in calls if (owner, attr) == ("secrets", "token_hex")]
+    secret_calls = [
+        n for owner, attr, n in calls if (owner, attr) == ("secrets", "token_hex")
+    ]
     assert len(secret_calls) == 1
     args = secret_calls[0].args
     assert len(args) == 1

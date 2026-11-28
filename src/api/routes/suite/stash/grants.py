@@ -8,6 +8,7 @@ import src.api as api
 from fastapi import Depends, HTTPException, Query, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
@@ -261,7 +262,7 @@ async def create_download_ticket(
 async def redeem_download_ticket(
     body: StashDownloadRedeemRequest,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,  # type: ignore[assignment]
+    request: Request = MISSING_REQUEST,
 ) -> StashDownloadRedeemResponse:
     require_user_token(current_user)
     """Redeem a ticket once and recheck item authorization at use time."""

@@ -50,8 +50,8 @@ def _target_source() -> str:
     # Committed tree is authoritative when a .git is present; a packed
     # committed checkout has no .git, so read the file it was built from.
     blob = _git_show_head(_TARGET)
-    return blob if blob is not None else (_REPO_ROOT / _TARGET).read_text(
-        encoding="utf-8"
+    return (
+        blob if blob is not None else (_REPO_ROOT / _TARGET).read_text(encoding="utf-8")
     )
 
 
@@ -63,7 +63,10 @@ def _load_reactions_kwargs() -> dict:
         if node.name != "_load_reactions":
             continue
         for deco in node.decorator_list:
-            if isinstance(deco, ast.Call) and getattr(deco.func, "id", None) == "cached":
+            if (
+                isinstance(deco, ast.Call)
+                and getattr(deco.func, "id", None) == "cached"
+            ):
                 return {
                     kw.arg: (
                         kw.value.value
@@ -195,9 +198,7 @@ async def test_concurrent_cold_misses_compute_once_and_reuse(monkeypatch) -> Non
         await gate.wait()
         return {"pills": [{"emoji": "ok", "count": 1}], "key": key}
 
-    tasks = [
-        asyncio.create_task(load_body("msg:42:viewer:7")) for _ in range(8)
-    ]
+    tasks = [asyncio.create_task(load_body("msg:42:viewer:7")) for _ in range(8)]
     await started.wait()
     gate.set()
     results = await asyncio.gather(*tasks)

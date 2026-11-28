@@ -15,7 +15,7 @@ import utils.config as config
 import utils.logger as logger
 from src.api.dependencies import get_optional_user
 from src.api.json_depth_guard import JSONTooDeep, JSONTooWide, scan_json_depth
-from src.api.request_guards import read_body_capped
+from src.api.request_guards import MISSING_REQUEST, read_body_capped
 from src.core.auth.models import TokenInfo
 from src.api.schemas.telemetry import TelemetrySubmission, TelemetryResponse
 from src.api.schemas.common import ErrorResponse
@@ -68,7 +68,7 @@ async def submit_response_times(
     submission: Annotated[
         Optional[TelemetrySubmission], Depends(_no_submission)
     ] = None,
-    request: Request = None,  # type: ignore[assignment]
+    request: Request = MISSING_REQUEST,
     current_user: Optional[TokenInfo] = Depends(get_optional_user),
 ) -> TelemetryResponse:
     """

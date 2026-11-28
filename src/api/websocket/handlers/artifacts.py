@@ -129,6 +129,11 @@ class ArtifactHandler:
     the repository.
     """
 
+    #: Set by the gateway fan-out (PERF-38) with the single event-wide
+    #: capability verdict; unset for direct callers, which evaluate it once
+    #: per request instead.
+    _event_capability_verdict: Optional[bool] = None
+
     def __init__(self) -> None:
         self._registry = get_artifact_subscription_registry()
 

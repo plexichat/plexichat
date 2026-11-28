@@ -629,13 +629,16 @@ class PresenceHandler:
             if auth:
 
                 async def _resolve_username() -> Optional[str]:
+                    # Snapshot the id: the connection may be unbound by the
+                    # time this coroutine runs.
+                    user_id = connection.user_id
+                    if user_id is None:
+                        return None
                     try:
-                        user = await run_in_threadpool(
-                            auth.get_user, connection.user_id
-                        )
+                        user = await run_in_threadpool(auth.get_user, user_id)
                         if user and user.username:
                             name = user.username
-                            _typing_username_cache.put(connection.user_id, name)
+                            _typing_username_cache.put(user_id, name)
                             return name
                     except Exception as user_error:
                         logger.debug(f"typing user lookup failed: {user_error}")

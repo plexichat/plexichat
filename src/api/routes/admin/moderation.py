@@ -108,7 +108,9 @@ def _audit_automod_rule_denial(request: Request, action: str, reason: str) -> No
             admin_id = None
         log_admin_action(
             db,
-            admin_id,
+            # Ungated denials still get an audit row; 0 marks "no resolvable
+            # admin" without dropping the record.
+            admin_id or 0,
             action,
             "automod_rule",
             None,
@@ -1310,7 +1312,9 @@ async def create_automod_rule(body: AutomodRuleCreateRequest, request: Request):
         )
         if body.enabled is False:
             automod.set_rule_enabled(int(admin_id), rule.id, False, _skip_authz=True)
-            rule = automod.get_rule(rule.id)
+            refreshed = automod.get_rule(rule.id)
+            if refreshed is not None:
+                rule = refreshed
         log_admin_mutation(
             request,
             admin_id,

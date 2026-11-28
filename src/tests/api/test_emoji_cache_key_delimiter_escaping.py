@@ -9,7 +9,6 @@ metacharacter in an id could widen that eviction. Non-numeric segments are
 now escaped and bounded; decimal ids keep their legacy shape.
 """
 
-
 from src.api.routes.emojis import (
     _EMOJI_DETAIL_CACHE_PREFIX,
     _EMOJI_LIST_CACHE_PREFIX,

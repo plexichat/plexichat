@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request, Depends, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from src.api.middleware.authentication import get_current_user, TokenInfo
-from src.api.request_guards import read_body_capped
+from src.api.request_guards import MISSING_REQUEST, read_body_capped
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.security.hardening import HardeningViolation, parse_id
@@ -708,7 +708,7 @@ async def regenerate_secret(
 async def respond_to_interaction(
     interaction_token: str,
     body: InteractionCallbackRequest,
-    request: Request = None,  # type: ignore[assignment]
+    request: Request = MISSING_REQUEST,
 ):
     """Respond to an interaction with a callback."""
     try:

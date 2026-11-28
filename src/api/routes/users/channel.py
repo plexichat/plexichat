@@ -11,6 +11,7 @@ from fastapi import HTTPException, Depends, Request
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.channels import (
     DMChannelResponse,
     RecipientResponse,
@@ -51,7 +52,7 @@ class ChannelMixin:
 
     async def get_notes_channel(
         self,
-        request: Request = None,
+        request: Request = MISSING_REQUEST,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> NotesChannelResponse:
         require_user_token(current_user)

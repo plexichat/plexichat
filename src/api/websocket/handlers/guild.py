@@ -50,7 +50,9 @@ _BULK_LOOKUP_CHUNK_SIZE = 500
 _ENRICHMENT_READ_CONCURRENCY = 4
 
 
-async def _bounded_bulk_reads(reads, *, concurrency: int = _ENRICHMENT_READ_CONCURRENCY):
+async def _bounded_bulk_reads(
+    reads, *, concurrency: int = _ENRICHMENT_READ_CONCURRENCY
+):
     """Run independent bulk reads under a bounded semaphore.
 
     ``results`` keeps the input order regardless of completion order, and every

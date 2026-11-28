@@ -6,7 +6,7 @@ Distributed implementation for multi-instance deployments.
 import json
 import math
 import time
-from typing import Optional, List, Dict, Any, Callable
+from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 
 from src.core.database.valkey_client import (
     get_client,
@@ -384,7 +384,7 @@ def _script_truth(value: Any) -> bool:
 # that cannot acquire or renew the lease fails closed -- it skips the sweep
 # instead of duplicating another node's work.
 _CAP_PRUNE_LEASE_KEY = "ratelimit:cap-prune"
-_CAP_PRUNE_LEASE_TTL_MS = 30_000          # bounded reclaim window
+_CAP_PRUNE_LEASE_TTL_MS = 30_000  # bounded reclaim window
 _CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT = 0.001  # one non-blocking SET NX attempt
 _CAP_PRUNE_LEASE_MAX_RENEWALS = 4
 
@@ -489,6 +489,7 @@ def _acquire_cap_prune_lease(client):
         )
     except Exception as exc:
         import utils.logger as logger
+
         logger.debug(f"rate limit cap-prune lease acquisition failed: {exc}")
         return None
     if not token:
@@ -506,13 +507,19 @@ async def _acap_prune_lease(client):
     if not callable(acquire):
         return _NoopCapPruneLease()
     try:
-        token = await acquire(
-            _CAP_PRUNE_LEASE_KEY,
-            timeout=_CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT,
-            lock_timeout=_CAP_PRUNE_LEASE_TTL_MS,
+        # ``callable()`` narrows the looked-up attribute to an untyped
+        # callable; this is the client's awaitable lease acquire.
+        token = await cast(
+            Awaitable[Any],
+            acquire(
+                _CAP_PRUNE_LEASE_KEY,
+                timeout=_CAP_PRUNE_LEASE_ACQUIRE_TIMEOUT,
+                lock_timeout=_CAP_PRUNE_LEASE_TTL_MS,
+            ),
         )
     except Exception as exc:
         import utils.logger as logger
+
         logger.debug(f"rate limit cap-prune lease acquisition failed: {exc}")
         return None
     if not token:

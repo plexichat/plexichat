@@ -36,10 +36,18 @@ class FixMarker:
 _GATE_DEF = '_VIOLATION_BODY_PERMISSIONS = ("channels.view", "messages.read")\n\n\ndef _viewer_can_read_violation_body(\n    servers_mod, viewer_id, server_id, channel_id\n) -> bool:'
 _FAIL_CLOSED = "    if not channel_id:\n        return False\n    try:\n        cid = int(channel_id)\n    except (TypeError, ValueError):\n        return False\n    if not cid:\n        return False\n    for permission in _VIOLATION_BODY_PERMISSIONS:\n        try:\n            if not servers_mod.has_permission(viewer_id, server_id, permission, cid):\n                return False\n        except Exception:\n            return False\n    return True"
 _GATE_CALL = "    can_read = _viewer_can_read_violation_body(\n        servers_mod, viewer_id, server_id, violation.channel_id\n    )"
+# 8b29ee0d9 wrapped both fields in ``redact_secrets`` so a credential pasted
+# into a legacy row is stripped on read as well as gated; the markers track
+# the live spelling, which is what a revert has to remove.
 _MATCHED_REDACTED = (
-    '        matched_content=violation.matched_content if can_read else "",'
+    "        matched_content=redact_secrets(violation.matched_content)"
+    ' if can_read else "",'
 )
-_METADATA_REDACTED = "        metadata=(violation.metadata or {}) if can_read else {},"
+_METADATA_REDACTED = (
+    "        metadata=redact_secrets(_safe_violation_metadata(violation.metadata))\n"
+    "        if can_read\n"
+    "        else {},"
+)
 
 FIX_MARKERS: tuple[FixMarker, ...] = (
     FixMarker(

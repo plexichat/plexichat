@@ -332,7 +332,18 @@ def _validate_jwks_document(body: bytes) -> Dict[str, Any]:
 
 
 class _BoundedFetchJWKSClientMixin:
-    """PyJWKClient.fetch_data replacement that bounds and validates the body."""
+    """PyJWKClient.fetch_data replacement that bounds and validates the body.
+
+    The attributes below are supplied by the PyJWKClient base class this mixin
+    is combined with at runtime; declaring them here keeps the mixin
+    type-checkable on its own.
+    """
+
+    uri: str
+    headers: Dict[str, str]
+    ssl_context: Any
+    timeout: Any
+    jwk_set_cache: Any
 
     def fetch_data(self) -> Any:
         try:
@@ -347,7 +358,7 @@ class _BoundedFetchJWKSClientMixin:
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 exc.close()
-            raise _jwt.PyJWKClientConnectionError(
+            raise getattr(_jwt, "PyJWKClientConnectionError", RuntimeError)(
                 f'Fail to fetch bounded data from the url, err: "{exc}"'
             ) from exc
         if self.jwk_set_cache is not None:
@@ -525,6 +536,10 @@ def _verify_id_token_signature(
         client = _get_oidc_jwks_client(provider)
         if client is None:
             # No pinned key source (or no verifier library) => cannot authenticate.
+            raise refusal
+        if _jwt is None:
+            # ``client`` implies PyJWT is importable, but state it explicitly so
+            # the decode call below is never reached without a verifier.
             raise refusal
         signing_key = client.get_signing_key_from_jwt(id_token)
         # Verify the SIGNATURE ONLY. Claim checks (iss/aud/exp/sub/...) and the

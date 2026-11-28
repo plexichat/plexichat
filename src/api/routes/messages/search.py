@@ -168,13 +168,16 @@ async def _search_messages_cached(
             if not auth or not author_ids:
                 return cache
             try:
+                # Bind the reader outside the thread body: the ``auth``
+                # narrowing above does not carry into a nested closure.
+                read_profiles_bulk = auth.get_user_profiles_bulk
 
                 def _get_users_bulk_sync():
                     import src.api as api_module
 
                     db = api_module.get_db()
                     try:
-                        return auth.get_user_profiles_bulk(author_ids)
+                        return read_profiles_bulk(author_ids)
                     finally:
                         if db:
                             db.close()

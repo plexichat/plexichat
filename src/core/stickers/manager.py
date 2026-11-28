@@ -4,7 +4,7 @@ Sticker manager - Core business logic for sticker operations.
 
 import json
 import re
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import utils.config as config
 import utils.logger as logger
@@ -35,6 +35,22 @@ from .exceptions import (
     PermissionDeniedError,
     ServerNotFoundError,
 )
+
+
+class _QuotaGuard(NamedTuple):
+    """The atomic INSERT plus the quota/lock values that guard it.
+
+    Only pack types with a quota install a guard; keeping the parts together
+    means the guarded path never reads a value that the branch that installed
+    the guard did not set.
+    """
+
+    sql: str
+    params: tuple
+    lock_ns: int
+    lock_key: int
+    max_packs: int
+    message: str
 
 
 # One statement re-checks the per-pack sticker cap at the instant of the
@@ -345,12 +361,7 @@ class StickerManager(StickerUsageDiscoveryMixin):
         # transaction for an obviously-full bucket). The atomic guarded INSERT
         # at commit time is authoritative: two concurrent creators can both see
         # a stale below-cap count, but only one can insert the last slot.
-        atomic_sql = None
-        guard_params: tuple = ()
-        lock_ns = None
-        lock_key = None
-        max_packs = None
-        over_limit_msg = None
+        quota: Optional[_QuotaGuard] = None
         if pack_type == PackType.SERVER:
             if not server_id:
                 raise ServerNotFoundError("Server ID required for server packs")
@@ -369,14 +380,17 @@ class StickerManager(StickerUsageDiscoveryMixin):
                     max_packs,
                     count_row["count"],
                 )
-            atomic_sql = _ATOMIC_SERVER_PACK_INSERT_SQL
-            guard_params = (server_id, max_packs)
             # Namespace 121 stays clear of the soundboard (120), sticker-sticker
             # (102), reaction (103), emoji (100/101) and invite (1/2) lock
             # namespaces; masking to 30 bits keeps the key in signed int4 range.
-            lock_ns = 121
-            lock_key = server_id
-            over_limit_msg = f"Server has reached maximum of {max_packs} sticker packs"
+            quota = _QuotaGuard(
+                _ATOMIC_SERVER_PACK_INSERT_SQL,
+                (server_id, max_packs),
+                121,
+                server_id,
+                max_packs,
+                f"Server has reached maximum of {max_packs} sticker packs",
+            )
         elif pack_type == PackType.PERSONAL:
             # Personal packs were previously created as SERVER packs with a NULL
             # server_id and therefore bypassed the per-server limit entirely,
@@ -398,18 +412,19 @@ class StickerManager(StickerUsageDiscoveryMixin):
                     max_packs,
                     count_row["count"],
                 )
-            atomic_sql = _ATOMIC_PERSONAL_PACK_INSERT_SQL
-            guard_params = (
-                user_id,
-                PackType.PERSONAL.value,
-                PackType.SERVER.value,
-                max_packs,
-            )
             # Namespace 122 is disjoint from every other quota lock namespace.
-            lock_ns = 122
-            lock_key = user_id
-            over_limit_msg = (
-                f"User has reached maximum of {max_packs} personal sticker packs"
+            quota = _QuotaGuard(
+                _ATOMIC_PERSONAL_PACK_INSERT_SQL,
+                (
+                    user_id,
+                    PackType.PERSONAL.value,
+                    PackType.SERVER.value,
+                    max_packs,
+                ),
+                122,
+                user_id,
+                max_packs,
+                f"User has reached maximum of {max_packs} personal sticker packs",
             )
         now = self._get_timestamp()
         pack_id = self._generate_id()
@@ -444,7 +459,7 @@ class StickerManager(StickerUsageDiscoveryMixin):
             now,
         )
         is_postgres = getattr(self._db, "type", "") == "postgres"
-        if atomic_sql is not None and is_postgres:
+        if quota is not None and is_postgres:
             # PostgreSQL READ COMMITTED would let two concurrent guarded
             # INSERT..SELECT statements both see a stale count. Serialise per
             # quota bucket with an advisory xact lock inside the transaction.
@@ -452,13 +467,13 @@ class StickerManager(StickerUsageDiscoveryMixin):
             try:
                 self._db.execute(
                     "SELECT pg_advisory_xact_lock(?, ?)",
-                    (lock_ns, int(lock_key) & 0x3FFFFFFF),
+                    (quota.lock_ns, quota.lock_key & 0x3FFFFFFF),
                 )
             except Exception:
                 self._db.rollback()
                 raise
         try:
-            if atomic_sql is not None and not is_postgres:
+            if quota is not None and not is_postgres:
                 self._db.begin_transaction()
             # SECURITY: the ``server.manage`` verdict computed by the early
             # ``_check_server_permission`` call was derived BEFORE this
@@ -467,30 +482,34 @@ class StickerManager(StickerUsageDiscoveryMixin):
             # (121/122), so the actor can lose the grant in the check->write
             # gap and still mint a pack. Re-derive the verdict under the held
             # transaction/lock and fail closed.
-            if pack_type == PackType.SERVER and not self._check_server_permission(
-                user_id, server_id
+            if (
+                pack_type == PackType.SERVER
+                and server_id is not None
+                and not self._check_server_permission(user_id, server_id)
             ):
                 raise PermissionDeniedError(
                     "Missing permission to manage server", "server.manage"
                 )
-            if atomic_sql is not None:
-                cursor = self._db.execute(atomic_sql, insert_params + guard_params)
+            if quota is not None:
+                cursor = self._db.execute(quota.sql, insert_params + quota.params)
                 # rowcount 0 means the authoritative guard found the bucket
                 # already at (or over) its cap at insert time — a concurrent
                 # creator won the last slot. Fail closed with the usual quota
                 # error instead of silently creating an over-cap pack.
                 if getattr(cursor, "rowcount", 0) == 0:
-                    raise PackLimitError(over_limit_msg, max_packs, max_packs)
+                    raise PackLimitError(
+                        quota.message, quota.max_packs, quota.max_packs
+                    )
             else:
                 # DEFAULT packs are not quota-bound; keep the plain insert.
                 self._db.execute(
                     "INSERT INTO sticker_packs (id, name, description_encrypted, pack_type, server_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     insert_params,
                 )
-            if atomic_sql is not None:
+            if quota is not None:
                 self._db.commit()
         except Exception:
-            if atomic_sql is not None:
+            if quota is not None:
                 self._db.rollback()
             raise
         result = self.get_pack(pack_id, user_id)

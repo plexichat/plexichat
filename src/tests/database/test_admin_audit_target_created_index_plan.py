@@ -70,9 +70,11 @@ TARGET_ID_QUERY = (
 
 
 def _load_migration():
-    path = Path(pkg.__file__).parent / "015_admin_audit_target_created_index.py"
+    # Version 015 is the session-user index; this migration was renumbered to
+    # 022 so the tracker cannot see two 015 entries with different checksums.
+    path = Path(pkg.__file__).parent / "022_admin_audit_target_created_index.py"
     spec = importlib.util.spec_from_file_location(
-        "migration_015_admin_audit_target_index", path
+        "migration_022_admin_audit_target_index", path
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

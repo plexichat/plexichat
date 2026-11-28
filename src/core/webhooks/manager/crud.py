@@ -125,14 +125,15 @@ def load_active_webhook_owner_ids(db: Any, creator_ids: Any) -> set:
             if not _owner_row_is_active(row):
                 continue
             if hasattr(row, "get"):
-                owner_id = row.get("id")
+                raw_owner_id = row.get("id")
             else:
-                owner_id = row[2] if len(row) > 2 else None
+                raw_owner_id = row[2] if len(row) > 2 else None
             try:
-                owner_id = int(owner_id)
+                owner_id = int(raw_owner_id) if raw_owner_id is not None else None
             except (TypeError, ValueError):
-                pass
-            active.add(owner_id)
+                owner_id = None
+            if owner_id is not None:
+                active.add(owner_id)
     return active
 
 

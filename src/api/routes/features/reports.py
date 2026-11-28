@@ -11,6 +11,7 @@ import utils.logger as logger
 import src.api as api
 from src.utils.encryption import generate_snowflake_id
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam
 from src.core.security.hardening import (
     HardeningViolation,
@@ -721,7 +722,7 @@ async def update_report_status(
     report_id: SnowflakeIDParam,
     body: ReportStatusUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ):
     # Privileged admin moderation mutation. Enforce the same host perimeter
     # as every other admin action (join.py and tier_features.py already do

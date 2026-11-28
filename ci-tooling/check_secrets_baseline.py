@@ -109,7 +109,9 @@ ALLOWLIST_MARKER = "pragma: allowlist secret"
 
 def _hash(secret: str) -> str:
     # Identical to detect-secrets' hash_secret: SHA1 of the utf-8 secret bytes.
-    return hashlib.sha1(secret.encode("utf-8")).hexdigest()
+    # This is a baseline lookup key, not a security primitive -- the digest only
+    # has to match the one detect-secrets wrote -- so it is marked as such.
+    return hashlib.sha1(secret.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def _baseline_digests(path: Path) -> set[str]:

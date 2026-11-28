@@ -123,7 +123,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             if client:
                 try:
                     online_set = client.smembers("presence:online_users")
-                    online_ids = self._live_online_ids(online_set, client)
+                    online_ids = list(self._live_online_ids(online_set, client))
                     return [fid for fid in friend_ids if fid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_friends failed: {e}")
@@ -193,7 +193,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             if client:
                 try:
                     online_set = client.smembers("presence:online_users")
-                    online_ids = self._live_online_ids(online_set, client)
+                    online_ids = list(self._live_online_ids(online_set, client))
                     return [mid for mid in member_ids if mid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_server_members failed: {e}")

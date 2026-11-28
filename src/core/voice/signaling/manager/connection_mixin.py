@@ -41,9 +41,7 @@ def _media_token_fingerprint(token: str) -> str:
     """Keyed one-way fingerprint used as the registry key for a media token."""
     if not isinstance(token, str) or not token:
         return ""
-    return hmac.new(
-        _MEDIA_TOKEN_KEY, token.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
+    return hmac.new(_MEDIA_TOKEN_KEY, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class ConnectionManagementMixin:

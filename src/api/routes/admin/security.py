@@ -3,7 +3,7 @@ Admin security routes.
 """
 
 from fastapi import APIRouter, Request, HTTPException, Query
-from typing import List
+from typing import Any, Dict, List, cast
 import secrets
 
 from src.api.schemas.admin import (
@@ -157,7 +157,9 @@ def _audit_access_token_scope_denial(
             admin_id = None
         log_admin_action(
             db,
-            admin_id,
+            # Ungated/unauthenticated denials still get an audit row; 0 marks
+            # "no resolvable admin" without dropping the record.
+            admin_id or 0,
             action,
             "access_token",
             None,
@@ -193,7 +195,9 @@ def _audit_ip_denial(request: Request, action: str, reason: str) -> None:
             admin_id = None
         log_admin_action(
             db,
-            admin_id,
+            # Ungated/unauthenticated denials still get an audit row; 0 marks
+            # "no resolvable admin" without dropping the record.
+            admin_id or 0,
             action,
             "ip_address",
             None,
@@ -229,7 +233,9 @@ def _audit_username_ban_denial(request: Request, action: str, reason: str) -> No
             admin_id = None
         log_admin_action(
             db,
-            admin_id,
+            # Ungated/unauthenticated denials still get an audit row; 0 marks
+            # "no resolvable admin" without dropping the record.
+            admin_id or 0,
             action,
             "banned_username",
             None,
@@ -743,7 +749,7 @@ async def add_access_token_scope(
         "access_token",
         int(token_id),
         {
-            "scope_id": str(scope.id),
+            "scope_id": str(cast(Dict[str, Any], scope)["id"]),
             "scope_type": body.scope_type,
             "value": body.value,
         },
@@ -1013,7 +1019,10 @@ async def get_banned_usernames(
 
     items = []
     for p in admin.get_banned_usernames(limit=limit, offset=offset):
-        data = dict(p.__dict__) if hasattr(p, "__dict__") else dict(p)
+        row = cast(Any, p)
+        data: Dict[str, Any] = (
+            dict(vars(row)) if hasattr(row, "__dict__") else dict(row)
+        )
         # ``reason`` is admin-supplied free text stored verbatim by the core;
         # scrub it on read so a credential in a historical row cannot leak.
         for field in _BANNED_USERNAME_TEXT_FIELDS:

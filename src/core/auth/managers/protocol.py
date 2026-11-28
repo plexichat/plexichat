@@ -24,6 +24,24 @@ class AuthManagerProtocol:
         # (e.g. the profile mixin's post-change re-verification) type-check.
         raise NotImplementedError
 
+    def _invalidate_trusted_devices(self, user_id: int) -> None:
+        # Implemented by PasswordMixin; the two-factor recovery paths revoke
+        # trusted devices alongside the credentials they reset.
+        raise NotImplementedError
+
+    def _revoke_oauth_tokens(self, user_id: int) -> None:
+        # Implemented by PasswordMixin; declared here for the same reason.
+        raise NotImplementedError
+
+    def _revoke_oauth_codes(self, user_id: int) -> None:
+        # Implemented by PasswordMixin; declared here for the same reason.
+        raise NotImplementedError
+
+    def revoke_session(self, user_id: int, session_id: int) -> bool:
+        # Implemented by the session-lifecycle mixin; the rotation path revokes
+        # the old session before minting its replacement.
+        raise NotImplementedError
+
     blacklist: Any = None
     deletion_log: Any = None
     passkeys: Any = None

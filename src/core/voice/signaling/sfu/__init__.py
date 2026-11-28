@@ -10,6 +10,8 @@ Supported backends:
 - janus: REST API adapter for Janus Gateway
 """
 
+from typing import TYPE_CHECKING
+
 from .base import (
     SFUAdapter,
     SFUTransport,
@@ -25,7 +27,14 @@ from .acoustic_defense import (
 # Adapters are imported lazily. Pulling in aiortc, mediasoup and janus at
 # module import time costs roughly a second of startup for a feature many
 # installs never use. ``from ... import AiortcAdapter`` still works through
-# the module-level __getattr__ below.
+# the module-level __getattr__ below. The imports here are type-checker only,
+# so ``__all__`` names resolve statically at no runtime cost.
+if TYPE_CHECKING:
+    from .aiortc_adapter import AiortcAdapter
+    from .janus import JanusAdapter
+    from .mediasoup import MediasoupAdapter
+    from .mediasoup_ws import MediasoupWSAdapter
+
 _LAZY_ADAPTERS = {
     "AiortcAdapter": ".aiortc_adapter",
     "MediasoupAdapter": ".mediasoup",

@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Optional, List
+from typing import Any, List, Optional, cast
 
 import utils.logger as logger
 
@@ -289,7 +289,9 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
         cache = self._sticker_pack_id_cache()
         cached = cache.get(sticker_id)
         if cached is not _PACK_ID_MISS:
-            return cached
+            # A cached entry is either a pack id or the cached "no sticker"
+            # answer; the sentinel above is the only miss marker.
+            return cast(Optional[int], cached)
         row = self._db.fetch_one(
             "SELECT pack_id FROM sticker_stickers WHERE id = ?", (sticker_id,)
         )

@@ -25,9 +25,7 @@ SECRET = "correct horse battery staple"
 
 
 def _body(confirm_password):
-    return ForceLogoutRequest(
-        user_id=str(TARGET_ID), confirm_password=confirm_password
-    )
+    return ForceLogoutRequest(user_id=str(TARGET_ID), confirm_password=confirm_password)
 
 
 class _HierarchyDB:

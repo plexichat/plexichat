@@ -362,7 +362,11 @@ class DeliveryMixin(PushManagerBase):
         claim_key = (
             push_delivery_key(user_id, data) if claim_store is not None else None
         )
-        if claim_key is not None and not claim_store.claim(claim_key):
+        if (
+            claim_store is not None
+            and claim_key is not None
+            and not claim_store.claim(claim_key)
+        ):
             logger.debug(
                 f"Push delivery already claimed for notification "
                 f"in user {user_id}; skipping duplicate"
@@ -409,7 +413,7 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
-        if claim_key is not None and sent_count:
+        if claim_store is not None and claim_key is not None and sent_count:
             claim_store.mark_delivered(claim_key)
         return sent_count
 
@@ -484,7 +488,11 @@ class DeliveryMixin(PushManagerBase):
         claim_key = (
             push_delivery_key(user_id, data) if claim_store is not None else None
         )
-        if claim_key is not None and not claim_store.claim(claim_key):
+        if (
+            claim_store is not None
+            and claim_key is not None
+            and not claim_store.claim(claim_key)
+        ):
             return 0
 
         # Resolve the process-wide push config once for this fan-out. Every
@@ -536,7 +544,7 @@ class DeliveryMixin(PushManagerBase):
             )
             logger.debug(f"Removed invalid push token for user {user_id}")
 
-        if claim_key is not None and sent_count:
+        if claim_store is not None and claim_key is not None and sent_count:
             claim_store.mark_delivered(claim_key)
         return sent_count
 

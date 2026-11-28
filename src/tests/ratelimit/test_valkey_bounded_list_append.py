@@ -121,7 +121,9 @@ def test_normal_append_semantics_unchanged(monkeypatch):
     _wire(monkeypatch, client)
     storage = ValkeyStorage()
 
-    sizes = [storage.add_to_list("shared:key", "items", i, max_size=3) for i in range(7)]
+    sizes = [
+        storage.add_to_list("shared:key", "items", i, max_size=3) for i in range(7)
+    ]
 
     assert sizes == [1, 2, 3, 3, 3, 3, 3]
     assert _stored_list(client) == [4, 5, 6]

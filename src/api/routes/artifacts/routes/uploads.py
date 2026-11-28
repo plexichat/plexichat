@@ -12,6 +12,7 @@ import src.api as api
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.users.helpers import require_user_token
 from src.api.routes.admin._audit import log_admin_mutation
 from src.api.schemas.artifacts import ArtifactResponse, ConvertUploadRequest
@@ -98,7 +99,7 @@ def _bounded_max_artifact_size_mb(raw: Any) -> int:
 async def _convert_upload_impl(
     body: ConvertUploadRequest,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> ArtifactResponse:
     """Convert an existing attachment into an artifact."""
     # A bot token's user_id is its human owner. Without this gate a narrow

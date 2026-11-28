@@ -4,7 +4,7 @@ import time
 import threading
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
@@ -584,6 +584,10 @@ class DSARHarvester:
             # writer: JSON shares the envelope bytes, ZIP shares its member
             # bytes (the old ZIP path pretty-printed the payload twice).
             generated_at = int(time.time())
+            # Bound before the format branch so both the quota gate and the
+            # writer below read an initialised value.
+            zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
+            envelope_bytes: Optional[bytes] = None
             if export_format == "zip":
                 # ZIP members serve both the quota size gate and the writer.
                 # The JSON envelope probe would pretty-print every collected

@@ -5,7 +5,7 @@ Makes real HTTP calls to user-configured moderation endpoints.
 """
 
 import json
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional, cast
 from urllib.parse import urlparse
 from urllib.request import Request
 
@@ -51,8 +51,14 @@ def urlopen(request: Request, timeout: float = 30):
     headers = dict(request.header_items()) if isinstance(request, Request) else {}
     method = request.get_method() if isinstance(request, Request) else "GET"
     data = request.data if isinstance(request, Request) else None
+    # ``urllib`` types the body as a wider union (it also accepts an iterable);
+    # these adapters only ever pass bytes.
     return _pinned_urlopen(
-        url, timeout=timeout, method=method, data=data, headers=headers
+        url,
+        timeout=timeout,
+        method=method,
+        data=cast(Optional[bytes], data),
+        headers=headers,
     )
 
 
@@ -97,6 +103,7 @@ class CustomAdapter(BaseAIAdapter):
                 method="POST",
             )
 
+            response_data: Any = None
             with urlopen(request, timeout=self._timeout) as response:
                 response_data = json.loads(response.read().decode("utf-8"))
 

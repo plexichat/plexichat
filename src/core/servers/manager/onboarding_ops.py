@@ -596,6 +596,10 @@ class OnboardingManager:
             selected_roles = response.get("selected_roles", [])
             step_options = step.options or {}
             allowed_roles = step_options.get("role_ids", [])
+            # Bound outside the whitelist branch: the write binding below is
+            # always defined, and the validation call fills it when an author
+            # is recorded.
+            _perm_snapshots: Dict[int, Any] = {}
             if allowed_roles:
                 # Re-run the author's rank + grantability validation against
                 # CURRENT roles. Without this, an admin could raise a
@@ -608,10 +612,9 @@ class OnboardingManager:
                         "Onboarding role whitelist has no recorded author"
                     )
                 # Capture the exact permission payload the grantability
-                # re-check read for each whitelisted role; bind the writes below
-                # to those snapshots so a role widened in the check->write gap
-                # cannot escalate the completing member (N745/N642 CAS).
-                _perm_snapshots: Dict[int, Any] = {}
+                # re-check read for each whitelisted role; the writes below are
+                # bound to those snapshots so a role widened in the check->write
+                # gap cannot escalate the completing member (N745/N642 CAS).
                 try:
                     self._validate_step_options(
                         int(author_id),

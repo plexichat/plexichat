@@ -108,7 +108,9 @@ async def admin_login(request: Request, login_data: AdminLoginRequest):
                 if _login_ok:
                     get_admin_logger().log_login(
                         _admin_db,
-                        admin_id=result.user_id,
+                        # A successful login always carries the actor; 0 keeps
+                        # the audit row writable if a backend omits it.
+                        admin_id=result.user_id or 0,
                         success=True,
                         ip_address=client_ip,
                     )

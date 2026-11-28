@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.common import SuccessResponse
 from src.core.security.hardening import (
     content_disposition,
@@ -300,7 +301,7 @@ class DataExportMixin:
     async def download_data_export(
         self,
         request_id: str,
-        request: Request = None,
+        request: Request = MISSING_REQUEST,
         current_user: TokenInfo = Depends(get_current_user),
     ):
         require_user_token(current_user)

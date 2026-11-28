@@ -86,7 +86,10 @@ def test_css_url_match_output_unchanged():
     cases = (
         ("rect { fill: URL( #safe ); }", ["#safe"]),
         ("a{background:url('x')}", ["x"]),
-        ('a{background: url( "data:image/png;base64,AAAA" );}', ["data:image/png;base64,AAAA"]),
+        (
+            'a{background: url( "data:image/png;base64,AAAA" );}',
+            ["data:image/png;base64,AAAA"],
+        ),
         ("a{background:u r l(x)}", []),
     )
     for css, expected in cases:

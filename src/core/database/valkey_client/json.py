@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import utils.logger as logger
 
@@ -10,6 +10,13 @@ JsonSerializable = Union[dict, list, str, int, float, bool, None, object]
 
 class JSONMixin(ValkeyClientBase):
     """JSON values, in blocking and awaitable form."""
+
+    if TYPE_CHECKING:
+        # Supplied by BasicMixin in the composed ``ValkeyClient``; declared
+        # here so this mixin can call them in isolation.
+        def mget(self, keys: List[str]) -> List[Optional[str]]: ...
+
+        async def amget(self, keys: List[str]) -> List[Optional[str]]: ...
 
     def set_json(
         self, key: str, value: JsonSerializable, ttl: Optional[int] = None
@@ -119,7 +126,7 @@ class JSONMixin(ValkeyClientBase):
             raise ValkeyOperationError(f"JSON bulk deserialization failed: {e}")
 
     def _decode_json_mget(
-        self, keys: List[str], values: List[Optional[Union[str, bytes]]]
+        self, keys: List[str], values: Sequence[Optional[Union[str, bytes]]]
     ) -> Dict[str, JsonSerializable]:
         from ..cache.bounded import validate_cached_value
 

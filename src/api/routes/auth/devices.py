@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.core.security.hardening import HardeningViolation
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.policy_types import UIText
@@ -190,7 +191,7 @@ async def revoke_device(
 async def trust_device(
     body: TrustDeviceRequest,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> SuccessResponse:
     require_user_token(current_user)
     auth = _get_auth()
@@ -226,7 +227,7 @@ async def trust_device(
 async def untrust_device(
     body: TrustDeviceRequest,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> SuccessResponse:
     require_user_token(current_user)
     auth = _get_auth()

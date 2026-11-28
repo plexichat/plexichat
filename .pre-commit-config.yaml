@@ -59,6 +59,11 @@ repos:
               src/.*/tests?/.*|
               src/.*/test_.*\.py|
               docs/.*|
+              # Machine-generated SBOM: every entry is a package hash or
+              # checksum, so the high-entropy hex detector fires on dependency
+              # digests rather than on a credential. Regenerating the artifact
+              # (scripts/generate_sbom.py) must not require a baseline churn.
+              sbom/.*|
               .*/README\.md|
               \.bandit-baseline\.json|
               \.ci/\.secrets\.baseline

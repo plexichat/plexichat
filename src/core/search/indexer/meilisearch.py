@@ -8,7 +8,7 @@ import json
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse
-from typing import List, Dict, Any, Optional, Union
+from typing import Any, Dict, List, Optional, Union, cast
 
 import utils.logger as logger
 
@@ -154,7 +154,8 @@ class MeilisearchIndexer(BaseIndexer):
     ) -> Dict[str, Any]:
         """Make HTTP request to Meilisearch."""
         if self._http_client is not None:
-            return self._http_client.request(method, path, body)
+            # The injected transport returns a decoded JSON response.
+            return cast(Dict[str, Any], self._http_client.request(method, path, body))
         try:
             url = self._validate_http_url(f"{self._host}{path}")
             data = json.dumps(body).encode() if body else None
@@ -163,13 +164,16 @@ class MeilisearchIndexer(BaseIndexer):
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
 
+            response_data = ""
             with pinned_urlopen(
                 url, timeout=30, method=method, data=data, headers=headers
             ) as response:
                 response_data = response.read().decode()
-                if response_data:
-                    return json.loads(response_data)
-                return {}
+
+            # Decode after the response is closed: the body is already read.
+            if response_data:
+                return cast(Dict[str, Any], json.loads(response_data))
+            return {}
 
         except urllib.error.HTTPError as e:
             error_body = e.read().decode() if e.fp else ""

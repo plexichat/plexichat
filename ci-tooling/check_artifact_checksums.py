@@ -128,7 +128,12 @@ def check(repo: Path, ci_files: list[Path]) -> list[str]:
                             "without a sha256 verification in the same job"
                         )
 
-    for lock in sorted(repo.glob("requirements*.txt")):
+    # Locks live at the root and, since the root-file reorg, under
+    # ``requirements/``; glob both so a moved lock cannot skip the hash gate.
+    locks = sorted(repo.glob("requirements*.txt")) + sorted(
+        (repo / "requirements").glob("*.txt")
+    )
+    for lock in locks:
         errors.extend(_lock_is_hashed(lock))
     errors.extend(_sidecars(repo))
     return errors

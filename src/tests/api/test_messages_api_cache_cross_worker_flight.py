@@ -47,8 +47,8 @@ def _target_source() -> str:
     # Committed tree is authoritative when a .git is present; a packed
     # committed checkout has no .git, so read the file it was built from.
     blob = _git_show_head(_TARGET)
-    return blob if blob is not None else (_REPO_ROOT / _TARGET).read_text(
-        encoding="utf-8"
+    return (
+        blob if blob is not None else (_REPO_ROOT / _TARGET).read_text(encoding="utf-8")
     )
 
 
@@ -60,7 +60,10 @@ def _get_channel_messages_kwargs() -> dict:
         if node.name != "get_channel_messages":
             continue
         for deco in node.decorator_list:
-            if isinstance(deco, ast.Call) and getattr(deco.func, "id", None) == "cached":
+            if (
+                isinstance(deco, ast.Call)
+                and getattr(deco.func, "id", None) == "cached"
+            ):
                 return {
                     kw.arg: (
                         kw.value.value
@@ -196,6 +199,4 @@ async def test_claim_refusal_fails_closed_to_direct_compute(monkeypatch) -> None
     assert [r["key"] for r in results] == keys
     assert all(r["page"] and isinstance(r["page"][0], int) for r in results)
     assert len(backend.store) == 5
-    assert all(
-        isinstance(value["page"][0], int) for value in backend.store.values()
-    )
+    assert all(isinstance(value["page"][0], int) for value in backend.store.values())

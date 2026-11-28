@@ -1,4 +1,4 @@
-from typing import Optional, List, Union
+from typing import Any, Iterable, List, Optional, Union, cast
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
@@ -335,7 +335,8 @@ def _is_blocked_between(viewer_id: int, owner_id: int) -> bool:
     lookup = getattr(relationships, "get_all_blocked_ids", None)
     if callable(lookup):
         try:
-            return int(owner_id) in {int(uid) for uid in lookup(viewer_id)}
+            blocked = cast(Iterable[Any], lookup(viewer_id))
+            return int(owner_id) in {int(uid) for uid in blocked}
         except Exception as e:
             logger.debug(f"Block-set lookup failed for {viewer_id}: {e}")
             return True

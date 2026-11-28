@@ -111,8 +111,8 @@ async def get_telemetry_stats(
                     # decoded once at ingest; decoding again corrupts literal
                     # '%' sequences and aliases distinct endpoints. Stats and
                     # export paths now treat stored values identically.
-                    endpoint=_safe_label(s.endpoint),
-                    method=_safe_label(s.method),
+                    endpoint=_safe_label(s.endpoint) or "",
+                    method=_safe_label(s.method) or "",
                     count=s.count,
                     avg_ms=round(s.avg_response_time_ms, 2),
                     min_ms=round(s.min_response_time_ms, 2)
@@ -261,8 +261,8 @@ async def export_telemetry_stats(
                 hours=hours,
                 stats=[
                     TelemetryEndpointStat(
-                        endpoint=_safe_label(s.endpoint),
-                        method=_safe_label(s.method),
+                        endpoint=_safe_label(s.endpoint) or "",
+                        method=_safe_label(s.method) or "",
                         count=s.count,
                         avg_ms=round(s.avg_response_time_ms, 2),
                         min_ms=round(s.min_response_time_ms, 2)
@@ -346,7 +346,7 @@ async def export_telemetry_stats(
             lines.append("-" * len(header))
             for s in stats:
                 lines.append(
-                    f"{_safe_label(s.endpoint)[:50]:<50} {_safe_label(s.method):<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
+                    f"{(_safe_label(s.endpoint) or '')[:50]:<50} {_safe_label(s.method) or '':<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
                 )
             return Response(
                 content="\n".join(lines),

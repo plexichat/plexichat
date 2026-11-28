@@ -68,7 +68,8 @@ class HashReportRequest(BaseModel):
         a valid-looking "hash" to the rest of the pipeline. Require an anchored
         hex token; real SHA-256 and perceptual digests are unaffected.
         """
-        return require_hex_digest(value, "hash_value")
+        # Only "" passes through (a required field never receives None).
+        return require_hex_digest(value, "hash_value") or ""
 
     @field_validator("phash_value")
     @classmethod

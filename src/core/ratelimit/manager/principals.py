@@ -163,6 +163,8 @@ def resolve_credential_principal(credential: object) -> Optional[Any]:
     """
     if getattr(credential, "token_type", "") == "bot":
         raw_bot_id = getattr(credential, "account_id", None)
+        if raw_bot_id is None:
+            return None
         try:
             bot_id = int(raw_bot_id)
         except (TypeError, ValueError):

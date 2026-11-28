@@ -131,7 +131,6 @@ class SharedConfigEpoch:
             self._checked_at = now
             return self._shared + self._local
 
-
     def version_fail_closed(self) -> Optional[int]:
         """Current version, or ``None`` when the shared store could not be read.
 

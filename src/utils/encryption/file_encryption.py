@@ -96,9 +96,7 @@ def read_exactly(stream: BinaryIO, n: int) -> bytes:
         if not chunk:
             if not chunks:
                 return b""  # True EOF at start
-            raise EOFError(
-                f"Unexpected end of stream: got {total} bytes, expected {n}"
-            )
+            raise EOFError(f"Unexpected end of stream: got {total} bytes, expected {n}")
         chunks.append(chunk)
         total += len(chunk)
     return b"".join(chunks)

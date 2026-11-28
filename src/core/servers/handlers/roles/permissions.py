@@ -1,7 +1,7 @@
 """Effective permission resolution, caching and permission checks."""
 
 import json
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.core.base import SnowflakeID
 from src.core.database import cached
@@ -139,7 +139,7 @@ def decode_prefixed_permissions(raw: Any) -> Optional[Dict[str, bool]]:
     if not isinstance(value, dict) or len(value) > MAX_PREFIXED_PERMISSION_KEYS:
         return None
     nodes = 0
-    stack = [(value, 1)]
+    stack: List[Tuple[Any, int]] = [(value, 1)]
     while stack:
         item, depth = stack.pop()
         nodes += 1

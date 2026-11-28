@@ -7,7 +7,6 @@ and allowing a third node to claim the same Snowflake id. Release must use an
 atomic owner-validated compare-and-delete, like the lock primitive does.
 """
 
-
 import src.core.database.valkey_node_id as vni
 
 

@@ -174,7 +174,9 @@ class MetadataResultCache:
                 self._entries.clear()
                 return
             prefix = str(scope)
-            for key in [k for k in self._entries if k[0] == prefix]:
+            for key in [
+                k for k in self._entries if isinstance(k, tuple) and str(k[0]) == prefix
+            ]:
                 self._entries.pop(key, None)
 
     def stats(self) -> dict:

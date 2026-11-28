@@ -98,9 +98,11 @@ def test_refresh_hashes_presented_secret_once(monkeypatch):
         hashed.append(value)
         return real_hash(value)
 
-    with patch.object(tokens, "hash_token", _spy), patch.object(
-        lifecycle_mod, "hash_token", _spy
-    ), patch.object(lifecycle_mod, "refresh_replay_guard", host.guard):
+    with (
+        patch.object(tokens, "hash_token", _spy),
+        patch.object(lifecycle_mod, "hash_token", _spy),
+        patch.object(lifecycle_mod, "refresh_replay_guard", host.guard),
+    ):
         new_token = host.refresh_session(token, _IP, _UA)
 
     # Identical behaviour: a fresh bearer is minted and the session row is

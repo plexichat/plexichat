@@ -131,7 +131,10 @@ class ItemCreationMixin(StashManagerProtocol):
             raise StashNotFoundError("Stash item not found")
         if prefetched is None:
             self._authorize(row, user_id, "view_metadata")
-        item = self._row_to_item(
+        # Projected into its own name: ``item`` above is the Optional prefetch
+        # argument, and its declared type would otherwise leak ``None`` into
+        # the grant-injection branch below.
+        projected = self._row_to_item(
             row, include_storage=self._can_expose_storage(row, user_id)
         )
         # Only the owner (or a server administrator/moderator) may see who an
@@ -148,8 +151,8 @@ class ItemCreationMixin(StashManagerProtocol):
             and self._can_administer_server(user_id, int(server_id))
         )
         if can_see_grants:
-            item["grants"] = self._item_grants(int(item_id))
-        return item
+            projected["grants"] = self._item_grants(int(item_id))
+        return projected
 
     def _project_item_after_mutation(
         self, user_id: int, item_id: int

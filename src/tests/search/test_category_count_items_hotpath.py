@@ -24,9 +24,7 @@ class _FakeDB:
         self._counts = counts
 
     def fetch_all(self, _sql, _params=None):
-        return [
-            {"category": cid, "count": n} for cid, n in self._counts.items()
-        ]
+        return [{"category": cid, "count": n} for cid, n in self._counts.items()]
 
 
 def test_update_category_counts_uses_items_without_reindex():

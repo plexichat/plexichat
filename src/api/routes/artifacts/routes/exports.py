@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import StreamingResponse
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.admin._audit import log_admin_mutation
 from src.core.artifacts.export.security import (
     UnsafeExportInput,
@@ -105,7 +106,7 @@ async def _export_artifact_impl(
     artifact_id: str,
     export_format: str = Query("html", alias="export_format", max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> Response:
     """Export an artifact as a downloadable file in the requested format.
 

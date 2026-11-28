@@ -154,9 +154,7 @@ def test_async_non_leader_skips_and_leader_prunes(monkeypatch):
 
 
 def test_lease_renewals_are_bounded_and_fail_closed():
-    lease = valkey_module._CapPruneLease(
-        "tok", lambda tok, ttl: True, lambda tok: True
-    )
+    lease = valkey_module._CapPruneLease("tok", lambda tok, ttl: True, lambda tok: True)
     for _ in range(valkey_module._CAP_PRUNE_LEASE_MAX_RENEWALS):
         assert lease.renew() is True
     assert lease.renew() is False

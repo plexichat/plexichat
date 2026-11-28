@@ -171,12 +171,16 @@ class MessagesCRUDBase:
         # into its static backing-channel mapping earlier in the same request.
         # Reuse only that mapping: the live view/timeout/messages.send checks
         # below still run on every send, so authz stays fail closed.
-        cached_key = _channel_ctx.get("alias_id") if _channel_ctx is not None else None
-        cached_info = (
-            _channel_ctx.get("alias_channel_info")
-            if cached_key is not None and str(cached_key) == str(addressed_id)
-            else None
-        )
+        cached_key = None
+        if _channel_ctx is not None:
+            cached_key = _channel_ctx.get("alias_id")
+        cached_info = None
+        if (
+            _channel_ctx is not None
+            and cached_key is not None
+            and str(cached_key) == str(addressed_id)
+        ):
+            cached_info = _channel_ctx.get("alias_channel_info")
         if isinstance(cached_info, dict):
             info = cached_info
         else:

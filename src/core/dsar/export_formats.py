@@ -41,6 +41,10 @@ class ExportFormatGenerator:
     the same storage backend(s) the media module uses for uploaded files.
     """
 
+    #: Envelope bytes already serialized for the quota gate, handed in by the
+    #: generator so ``generate_json`` does not serialize the payload twice.
+    _dsar_envelope_bytes: Optional[bytes] = None
+
     def __init__(self, db=None, config_override: Optional[Dict[str, Any]] = None):
         self._db = db
         self._dsar_config = config_override or config.get("dsar", {}) or {}

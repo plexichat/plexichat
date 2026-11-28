@@ -9,9 +9,9 @@ capped so a lying ``Content-Length`` cannot force the allocation either.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 MAX_AVATAR_UPLOAD = 10 * 1024 * 1024
 MAX_EMOJI_UPLOAD = 5 * 1024 * 1024
@@ -20,6 +20,16 @@ MAX_VOICE_UPLOAD = 25 * 1024 * 1024
 
 #: Federated peers send signed JSON envelopes; nothing legitimate is near 1 MiB.
 MAX_FEDERATION_BODY = 1024 * 1024
+
+#: Default for a handler's ``request: Request`` parameter.
+#:
+#: FastAPI only injects the request when the parameter is annotated exactly
+#: ``Request``, so the parameter cannot be ``Optional[Request]``. Handlers that
+#: are also called directly (in tests and from other handlers) still need a
+#: default. This is that default: a typed ``None``, so the annotation stays
+#: ``Request`` for FastAPI and for any caller the value is the same ``None`` the
+#: previous ``request: Request = None`` default produced.
+MISSING_REQUEST: Request = cast(Request, None)
 
 
 def _too_large(limit: int) -> HTTPException:

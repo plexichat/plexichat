@@ -28,7 +28,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, cast
 
 import utils.logger as logger
 from src.core.webhooks.url_safety import (
@@ -266,9 +266,10 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
     # Shared, immutable denylist -- never rebuilt on the delivery hot path.
     # The idempotency header (a case-variant of the server-authored key) is
     # folded into the module-level frozenset above, so a tampered/stale row
-    # still cannot smuggle it through. Only Connection tokens mutate ``deny``,
-    # and that arm makes a private copy first.
-    deny = _FORWARDED_HEADER_DENY
+    # still cannot smuggle it through. Only Connection tokens extend the deny
+    # set, and they collect in ``deny_extra`` so the common case (no Connection
+    # header) never copies the frozenset.
+    deny_extra: Optional[Set[str]] = None
     pairs = list((headers or {}).items())
 
     # RFC 7230: a sender may list extra hop-by-hop headers in Connection.
@@ -279,16 +280,18 @@ def sanitize_forwarded_headers(headers: Dict[str, Any]) -> Dict[str, str]:
             for token in str(raw_value).split(","):
                 token = token.strip().lower()
                 if token:
-                    if deny is _FORWARDED_HEADER_DENY:
-                        deny = set(deny)
-                    deny.add(token)
+                    if deny_extra is None:
+                        deny_extra = set(_FORWARDED_HEADER_DENY)
+                    deny_extra.add(token)  # narrows above
 
     cleaned: Dict[str, str] = {}
     for raw_name, raw_value in pairs:
         name = str(raw_name)
         value = str(raw_value)
         lowered = name.strip().lower()
-        if lowered in deny:
+        if lowered in _FORWARDED_HEADER_DENY or (
+            deny_extra is not None and lowered in deny_extra
+        ):
             logger.warning(f"Stripped unsafe header from webhook delivery: {lowered}")
             continue
         if (
@@ -449,7 +452,9 @@ class WebhookDeliverer:
             try:
                 sign_bytes = getattr(self._signer, "sign_payload_bytes", None)
                 if callable(sign_bytes) and payload_bytes is not None:
-                    refreshed = sign_bytes(webhook_id, payload_bytes) or {}
+                    refreshed = cast(
+                        Dict[str, str], sign_bytes(webhook_id, payload_bytes) or {}
+                    )
                 else:
                     refreshed = self._signer(webhook_id, payload) or {}
                 if refreshed:

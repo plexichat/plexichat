@@ -15,7 +15,6 @@ Run with::
     pytest src/tests/security/test_app_installer_strict_int.py -q -n 0
 """
 
-
 import pytest
 
 from src.core.applications.exceptions import PermissionDeniedError

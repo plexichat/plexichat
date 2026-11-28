@@ -2,7 +2,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
@@ -618,6 +618,10 @@ class DSARManager:
             # the writer share the JSON envelope bytes or the ZIP member
             # bytes. The old ZIP path pretty-printed the payload twice.
             generated_at = int(time.time())
+            # Bound before the format branch so both the quota gate and the
+            # writer below read an initialised value.
+            zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
+            envelope_bytes: Optional[bytes] = None
             if export_format == "zip":
                 # ZIP members serve both the quota size gate and the writer.
                 # The JSON envelope probe would pretty-print every collected

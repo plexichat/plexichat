@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from src.api.routes.admin._audit import log_admin_mutation
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.artifacts import (
     ArtifactCreateRequest,
@@ -347,7 +348,7 @@ async def list_artifacts(
 async def get_artifact(
     artifact_id: str,
     current_user: TokenInfo = Depends(get_current_user),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> ArtifactResponse:
     """Fetch a single artifact by id."""
     try:

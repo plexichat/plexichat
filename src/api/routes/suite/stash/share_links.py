@@ -2,10 +2,12 @@
 
 import hashlib
 import logging
+from typing import Optional
 
 from fastapi import Depends, HTTPException, Request, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
@@ -60,7 +62,7 @@ def _share_link_verify_key(client_ip: object) -> str:
     return f"stash:share-link-verify:ip:{principal}:fp:{fingerprint}"
 
 
-def _source_client_ip(request: object) -> object:
+def _source_client_ip(request: Request) -> Optional[str]:
     """Resolve the trusted source; a fault folds to the shared fallback."""
     if request is None:
         return None
@@ -183,7 +185,7 @@ async def revoke_share_link(
 )
 async def resolve_share_link(
     body: StashShareLinkResolveRequest,
-    request: Request = None,  # type: ignore[assignment]
+    request: Request = MISSING_REQUEST,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashShareLinkResolveResponse:
     require_user_token(current_user)
@@ -216,7 +218,7 @@ async def resolve_share_link(
 )
 async def share_link_download(
     body: StashShareDownloadRequest,
-    request: Request = None,  # type: ignore[assignment]
+    request: Request = MISSING_REQUEST,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashDownloadTicketResponse:
     require_user_token(current_user)

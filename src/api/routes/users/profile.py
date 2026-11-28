@@ -7,6 +7,7 @@ from fastapi import HTTPException, Depends, Request
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.auth import UserResponse
 from src.api.schemas.users import (
     UserUpdateRequest,
@@ -113,7 +114,7 @@ class ProfileMixin:
         self,
         body: UserUpdateRequest,
         current_user: TokenInfo = Depends(get_current_user),
-        request: Request = None,
+        request: Request = MISSING_REQUEST,
     ) -> UserResponse:
         require_user_token(current_user)
         auth = api.get_auth()
@@ -470,7 +471,7 @@ class ProfileMixin:
         self,
         body: UserDeletionRequest,
         current_user: TokenInfo = Depends(get_current_user),
-        request: Request = None,
+        request: Request = MISSING_REQUEST,
     ) -> SuccessResponse:
         require_user_token(current_user)
         auth = api.get_auth()

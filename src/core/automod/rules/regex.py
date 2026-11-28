@@ -9,7 +9,7 @@ import importlib
 import re
 import utils.logger as logger
 from functools import lru_cache
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base import BaseRule
 from ..limits import (
@@ -441,7 +441,7 @@ def _atoms_overlap(a: Optional[tuple], b: Optional[tuple]) -> bool:
     return False
 
 
-def _flat_atom_descriptor(pattern_str: str, i: int) -> Optional[tuple]:
+def _flat_atom_descriptor(pattern_str: str, i: int) -> Tuple[Optional[Any], int]:
     """Descriptor and length of the atom at ``i`` (None if not a simple atom).
 
     Returns ``(descriptor, consumed)``. Parentheses are intentionally not

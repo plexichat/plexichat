@@ -125,9 +125,7 @@ class TemplateManager:
         code = "".join(secrets.choice(chars) for _ in range(length)) + format(
             generate_snowflake_id(), "x"
         )
-        if self._db.fetch_one(
-            "SELECT 1 FROM srv_templates WHERE code = ?", (code,)
-        ):
+        if self._db.fetch_one("SELECT 1 FROM srv_templates WHERE code = ?", (code,)):
             raise TemplateError("Unable to generate a unique template code")
         return code
 

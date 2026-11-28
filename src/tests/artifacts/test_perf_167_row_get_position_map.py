@@ -69,6 +69,9 @@ def test_cached_map_matches_legacy_index_positions():
         assert mapped == {name: columns.index(name) for name in columns}
         assert privacy._column_positions(columns) is mapped  # cached, one build
     # A position beyond a short tuple still yields the caller's default.
-    assert privacy._row_get(
-        ("only",), "consented_participants", columns=privacy._VOICE_CALL_COLUMNS
-    ) is None
+    assert (
+        privacy._row_get(
+            ("only",), "consented_participants", columns=privacy._VOICE_CALL_COLUMNS
+        )
+        is None
+    )

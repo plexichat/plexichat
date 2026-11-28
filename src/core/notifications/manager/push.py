@@ -1,7 +1,7 @@
 from ..models import Notification, PushPayload, MentionType
 
 
-from typing import Optional
+from typing import Any, Dict, Optional, cast
 
 import utils.logger as logger
 from src.core.events.snowflakes import stringify_snowflake_ids
@@ -197,7 +197,9 @@ class PushMixin(NotificationProtocol):
         bulk_tokens = getattr(manager, "get_user_tokens_bulk", None)
         if callable(bulk_tokens):
             try:
-                tokens_by_user = bulk_tokens([n.user_id for n in batch]) or {}
+                tokens_by_user = cast(
+                    Dict[Any, Any], bulk_tokens([n.user_id for n in batch]) or {}
+                )
             except Exception as e:
                 logger.debug(f"Bulk push-token hydration failed: {e}")
                 tokens_by_user = {}

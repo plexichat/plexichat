@@ -1,6 +1,6 @@
 """Storage quota endpoints for the current user."""
 
-from typing import Annotated, Optional
+from typing import Annotated, Any, Dict, Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -103,14 +103,17 @@ async def list_my_storage_files(
     """
     require_user_token(current_user)
     try:
-        return _safe_scan_results(
-            get_manager().list_user_files(
-                current_user.user_id,
-                limit=limit,
-                offset=offset,
-                path_prefix=path,
-                before_id=before_id,
-            )
+        return cast(
+            Dict[str, Any],
+            _safe_scan_results(
+                get_manager().list_user_files(
+                    current_user.user_id,
+                    limit=limit,
+                    offset=offset,
+                    path_prefix=path,
+                    before_id=before_id,
+                )
+            ),
         )
     except HardeningViolation as exc:
         raise HTTPException(

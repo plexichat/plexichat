@@ -682,9 +682,14 @@ def _pinned_azure_get(
 
     import httpx
 
-    return httpx.get(
-        request_url, headers=merged_headers, extensions=extensions, timeout=timeout
-    )
+    # ``httpx.get`` has no ``extensions`` parameter: the pinned-connection
+    # extensions are only accepted by the client request API.
+    with httpx.Client(
+        timeout=timeout, trust_env=False, follow_redirects=False
+    ) as client:
+        return client.request(
+            "GET", request_url, headers=merged_headers, extensions=extensions
+        )
 
 
 class AzureSpeechProvider(TranscriptionProvider):

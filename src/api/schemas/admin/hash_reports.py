@@ -36,7 +36,8 @@ class ManualBlockHashRequest(BaseModel):
     @field_validator("hash_value")
     @classmethod
     def _hash_value_is_hex(cls, value: str) -> str:
-        return require_hex_digest(value, "hash_value")
+        # Only "" passes through (a required field never receives None).
+        return require_hex_digest(value, "hash_value") or ""
 
 
 class BlockedHashResponse(BaseModel):

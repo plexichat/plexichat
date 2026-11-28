@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Depends, status, Request
 import utils.logger as logger
 from src.core.database.cache import cached
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.users.helpers import authenticated_cache_key
 from src.api.schemas.voice import (
     ICEServerConfig,
@@ -136,7 +137,7 @@ async def get_ice_servers(
 )
 async def get_voice_channel_info(
     channel_id: str,
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> VoiceChannelInfoResponse:
     if _cross_site_state_change_blocked(request):

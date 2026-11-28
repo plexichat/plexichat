@@ -383,7 +383,9 @@ class ArtifactManager(BaseManager):
 
             log_admin_action(
                 self._db,
-                actor_id if actor_id is not None else "system",
+                # 0 is the audit sink's "no resolvable actor" id; the actor
+                # column is an integer, not the "system" label.
+                int(actor_id) if actor_id is not None else 0,
                 "artifact.delete",
                 "artifact",
                 int(artifact.id),

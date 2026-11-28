@@ -1,5 +1,5 @@
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from ...boundaries import (
     MAX_WORKSPACE_DESCRIPTION_LENGTH,
@@ -97,7 +97,7 @@ class ItemMutationMixin(StashManagerProtocol):
         user_id: int,
         server_id: int,
         *,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> bool:
         """Return whether the caller may perform lifecycle actions on a server.
 

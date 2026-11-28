@@ -65,7 +65,9 @@ def _audit_connect_denial(request: Request) -> None:
             admin_id = None
         log_admin_action(
             db,
-            admin_id,
+            # Ungated denials still get an audit row; 0 marks "no resolvable
+            # admin" without dropping the record.
+            admin_id or 0,
             "plexijoin.create",
             "connection",
             None,

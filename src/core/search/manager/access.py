@@ -1,4 +1,4 @@
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 from src.core.servers.permission_utils import has_permission as _check_permission
 
@@ -8,10 +8,26 @@ from .base import SearchManagerBase
 # approached; Postgres accepts far more but chunking is harmless there.
 _BIND_CHUNK = 500
 
-#: Sentinel for a backing-channel lookup whose result cannot be trusted. It
-#: never compares equal to a channel id, so a caller can never turn an unproven
-#: lookup into a read grant.
-_UNPROVEN_BACKING_CHANNEL = object()
+
+class _UnprovenBackingChannel:
+    """Sentinel for a backing-channel lookup whose result cannot be trusted.
+
+    An instance never compares identical to a channel id, so a caller can never
+    turn an unproven lookup into a read grant; being a real type (rather than a
+    bare ``object()``) lets the resolved mapping say what it can hold.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "_UNPROVEN_BACKING_CHANNEL"
+
+
+_UNPROVEN_BACKING_CHANNEL = _UnprovenBackingChannel()
+
+#: One resolved backing-channel entry: a channel id, no backing channel (DM),
+#: or the unproven sentinel.
+_BackingChannel = Optional[Union[int, _UnprovenBackingChannel]]
 
 # ``RelationshipManager.get_friend_ids`` is ``@cached(prefix="user_friends")``
 # and every send/accept/remove/block path invalidates that prefix for the
@@ -249,9 +265,9 @@ class AccessControlMixin(SearchManagerBase):
             )
             if channel and self._can_access_channel_row(user_id, channel_id, channel):
                 conv_id = channel["conversation_id"]
-                if conv_id is not None and conv_id in self._tombstoned_conversation_ids(
-                    [conv_id]
-                ):
+                if conv_id is None:
+                    return []
+                if conv_id in self._tombstoned_conversation_ids([conv_id]):
                     return []
                 return [conv_id]
             return []
@@ -307,7 +323,7 @@ class AccessControlMixin(SearchManagerBase):
         self,
         conversation_ids,
         access_cache: Optional[Dict] = None,
-    ) -> Dict[int, object]:
+    ) -> Dict[int, _BackingChannel]:
         """Resolve the authoritative server channel backing each conversation.
 
         A server-channel message can sit in the search index without a
@@ -327,7 +343,7 @@ class AccessControlMixin(SearchManagerBase):
         Results are memoized in the request-scoped ``access_cache`` so a paged
         search resolves each conversation once, never across users.
         """
-        memo: Dict[int, object] = (
+        memo: Dict[int, _BackingChannel] = (
             access_cache.setdefault("backing", {}) if access_cache is not None else {}
         )
         pending = [
@@ -336,7 +352,7 @@ class AccessControlMixin(SearchManagerBase):
             if cid is not None and cid not in memo
         ]
         if pending:
-            resolved: Dict[int, object] = {}
+            resolved: Dict[int, _BackingChannel] = {}
             for start in range(0, len(pending), _BIND_CHUNK):
                 chunk = pending[start : start + _BIND_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
@@ -352,13 +368,17 @@ class AccessControlMixin(SearchManagerBase):
                     for cid in chunk:
                         resolved[cid] = _UNPROVEN_BACKING_CHANNEL
                     continue
-                by_conversation: Dict[int, object] = {}
+                by_conversation: Dict[int, _BackingChannel] = {}
                 for row in rows or []:
                     cid = self._as_id(row.get("conversation_id"))
                     channel_id = self._as_id(row.get("id"))
                     server_id = self._as_id(row.get("server_id"))
                     deleted = row.get("deleted", 0)
-                    if cid is None or channel_id is None or server_id is None:
+                    if cid is None:
+                        # No conversation to bind this row to; nothing is
+                        # written, so the caller keeps the unproven default.
+                        continue
+                    if channel_id is None or server_id is None:
                         # A corrupt row cannot prove which grant to check.
                         by_conversation[cid] = _UNPROVEN_BACKING_CHANNEL
                     elif deleted not in (None, 0, False, "0"):
@@ -477,7 +497,7 @@ class AccessControlMixin(SearchManagerBase):
                 continue
             # Finally enforce the authoritative backing channel's read grant,
             # even when the index row carried no channel id of its own.
-            if backing_channel is not None and not channel_ok.get(
+            if isinstance(backing_channel, int) and not channel_ok.get(
                 backing_channel, False
             ):
                 continue

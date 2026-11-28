@@ -380,7 +380,7 @@ def register_attachment_route(app: FastAPI) -> None:
                     exp_raw = _signed_exp_from_query(request.url.query)
                     try:
                         remaining_seconds = (
-                            int(exp_raw) - int(time.time() * 1000)
+                            int(exp_raw or 0) - int(time.time() * 1000)
                         ) // 1000
                     except (TypeError, ValueError):
                         remaining_seconds = -1

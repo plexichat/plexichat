@@ -327,7 +327,7 @@ class StashManagerBase(StashManagerProtocol):
         user_id: int,
         server_id: int,
         *,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> bool:
         # A grant/delegation request asks the same (user, server) membership
         # question once per delegated permission. Reuse the verdict within one
@@ -419,7 +419,7 @@ class StashManagerBase(StashManagerProtocol):
         user_id: int,
         permission: str,
         *,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> bool:
         # Memoize the authoritative grant row (decoded vocabulary + expiry)
         # per (item, user) for one request, so checking N delegated permissions
@@ -526,7 +526,7 @@ class StashManagerBase(StashManagerProtocol):
         user_id: int,
         permission: str,
         *,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> bool:
         """Return whether ``permission`` is inherited from a collection grant."""
         key = (
@@ -663,7 +663,7 @@ class StashManagerBase(StashManagerProtocol):
         permission: str,
         *,
         mutation: bool = False,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> None:
         if permission not in STASH_PERMISSIONS:
             raise StashValidationError("Unknown Stash permission")
@@ -739,7 +739,7 @@ class StashManagerBase(StashManagerProtocol):
         user_id: int,
         permissions: List[str],
         *,
-        request_cache: Optional[Dict[str, Any]] = None,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
     ) -> None:
         """Fail closed: a grantor may only delegate permissions they hold.
 

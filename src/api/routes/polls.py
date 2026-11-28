@@ -141,6 +141,11 @@ async def _load_poll_detail(*, poll_id: int, current_user: TokenInfo) -> dict:
     miss are byte-for-byte identical after the caller re-validates the model.
     """
     polls_module = api.get_polls()
+    if not polls_module:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Polls module not available"}},
+        )
     poll = polls_module.get_poll(poll_id, current_user.user_id)
     if not poll:
         raise PollNotFoundError("Poll not found")
@@ -155,6 +160,11 @@ async def _load_poll_detail(*, poll_id: int, current_user: TokenInfo) -> dict:
 async def _load_poll_results(*, poll_id: int, current_user: TokenInfo) -> dict:
     """Cold path for GET /polls/{id}/results."""
     polls_module = api.get_polls()
+    if not polls_module:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Polls module not available"}},
+        )
     results = polls_module.get_results(poll_id, current_user.user_id)
     return _results_to_response(results).model_dump(mode="json")
 

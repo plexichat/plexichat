@@ -289,7 +289,11 @@ class PasswordMixin:
         # sibling worker rotating the credential between the read and this
         # write used to be silently overwritten by the stale decision. Zero
         # matched rows means the snapshot went stale, so deny.
-        verified_hash = _row.get("password_hash") if isinstance(_row, dict) else _row[2]
+        verified_hash = (
+            _row.get("password_hash")
+            if isinstance(_row, dict)
+            else (_row[2] if _row is not None else None)
+        )
         if not self._rotate_admin_password_and_revoke_sessions(
             admin_id, new_hash, now, expected_hash=verified_hash
         ):

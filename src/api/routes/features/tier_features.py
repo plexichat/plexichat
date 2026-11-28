@@ -16,6 +16,7 @@ import re
 import utils.logger as logger
 
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.core.auth.models import AccountType
 from ..admin.utils import check_host_restriction, get_admin_from_token
 from ..admin._audit import log_admin_mutation
@@ -364,7 +365,7 @@ async def update_user_features(
     user_id: str,
     body: UpdateFeaturesRequest,
     current_user: TokenInfo = Depends(get_admin_access),
-    request: Request = None,
+    request: Request = MISSING_REQUEST,
 ) -> UserFeaturesResponse:
     """
     Update features for a specific user (admin only).

@@ -1,5 +1,5 @@
 import re
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, Optional, cast
 
 import utils.logger as logger
 
@@ -142,9 +142,10 @@ def row_to_notification(
             from src.utils.encryption import decrypt_data
 
             blob = row["content_preview_encrypted"]
+            version = _encrypted_blob_version(blob)
             key = (
-                decrypt_keys.get(_encrypted_blob_version(blob))
-                if decrypt_keys is not None
+                decrypt_keys.get(version)
+                if decrypt_keys is not None and version is not None
                 else None
             )
             content_preview = sanitize_notification_content(
@@ -278,8 +279,9 @@ def users_exist_bulk(db, user_ids, auth=None):
                 users = getter(chunk) or {}
             except Exception:
                 return None
+            fetched = cast(Dict[Any, Any], users)
             for uid in chunk:
-                found[uid] = users.get(uid) is not None
+                found[uid] = fetched.get(uid) is not None
         return found
 
     found = {}

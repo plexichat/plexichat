@@ -258,7 +258,7 @@ def batch_attachment_file_ids(messages, media_mod=None) -> None:
     if not callable(bulk_lookup):
         return
     try:
-        file_map = bulk_lookup(list(filenames)) or {}
+        file_map = cast(Dict[str, Any], bulk_lookup(list(filenames)) or {})
     except Exception as e:
         logger.debug(f"batch attachment file id lookup failed: {e}")
         return

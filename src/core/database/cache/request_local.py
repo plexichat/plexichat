@@ -29,7 +29,7 @@ import sys
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Hashable, Iterator, Optional
 
 # (created_at, value). The timestamp bounds staleness in scopes that outlive a
 # single request (notably WebSockets): a coalesced read is only reused for this
@@ -58,7 +58,7 @@ def channel_by_conversation_key(conversation_id: Any) -> str:
     return f"channel_by_conversation:{int(conversation_id)}"
 
 
-_FALLBACK_STORE: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+_FALLBACK_STORE: ContextVar[Optional[Dict[Hashable, Any]]] = ContextVar(
     "plexichat_cache_request_lookups", default=None
 )
 
@@ -83,7 +83,7 @@ def _request_context() -> Optional[Any]:
         return None
 
 
-def _store(create: bool) -> Optional[Dict[str, Any]]:
+def _store(create: bool) -> Optional[Dict[Hashable, Any]]:
     """Return the active request-local store, creating it when asked."""
     ctx = _request_context()
     if ctx is not None:
@@ -103,7 +103,7 @@ def _store(create: bool) -> Optional[Dict[str, Any]]:
     return _FALLBACK_STORE.get()
 
 
-def _remember(store: Dict[str, Any], key: str, entry: Any) -> None:
+def _remember(store: Dict[Hashable, Any], key: Hashable, entry: Any) -> None:
     """Store ``entry`` under ``key``, evicting the oldest keys past the cap.
 
     Re-inserting an existing key moves it to the end, so a key touched on a hot
@@ -119,7 +119,9 @@ def _remember(store: Dict[str, Any], key: str, entry: Any) -> None:
             store.pop(oldest, None)
 
 
-def coalesced_cache_get(key: str, *, loader: Optional[Callable[[], Any]] = None) -> Any:
+def coalesced_cache_get(
+    key: Hashable, *, loader: Optional[Callable[[], Any]] = None
+) -> Any:
     """Return a cache value, issuing at most one backing read per key/request.
 
     ``None`` (a cache miss) is memoised too: a second lookup of the same absent
@@ -148,9 +150,13 @@ def coalesced_cache_get(key: str, *, loader: Optional[Callable[[], Any]] = None)
     return value
 
 
-def _default_loader(key: str) -> Any:
+def _default_loader(key: Hashable) -> Any:
     from .operations import cache_get
 
+    # The shared cache is keyed by string; a structured (tuple) key is only
+    # usable with a caller-supplied loader, which the registry memo does.
+    if not isinstance(key, str):
+        raise TypeError("cache-backed lookups require a string key")
     return cache_get(key)
 
 
@@ -167,9 +173,7 @@ def invalidate_request_prefix(prefix: str) -> None:
     if store is not None:
         # A few hot paths store structured tuple keys; only string keys can
         # match a string prefix, so skip non-string entries instead of crashing.
-        for key in [
-            k for k in store if isinstance(k, str) and k.startswith(prefix)
-        ]:
+        for key in [k for k in store if isinstance(k, str) and k.startswith(prefix)]:
             store.pop(key, None)
 
 
@@ -181,13 +185,13 @@ def clear_request_cache() -> None:
 
 
 @contextmanager
-def request_cache_scope() -> Iterator[Dict[str, Any]]:
+def request_cache_scope() -> Iterator[Dict[Hashable, Any]]:
     """Open an explicit request-local coalescing scope (non-ASGI callers).
 
     Yields the fresh store so tests can introspect it; the previous ContextVar
     value is always restored on exit, including on exceptions.
     """
-    store: Dict[str, Any] = {}
+    store: Dict[Hashable, Any] = {}
     token = _FALLBACK_STORE.set(store)
     try:
         yield store

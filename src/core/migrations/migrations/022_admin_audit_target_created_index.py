@@ -1,5 +1,5 @@
 """
-Migration 015: composite target/created_at index for admin audit-log searches.
+Migration 022: composite target/created_at index for admin audit-log searches.
 
 The admin audit-log list and export endpoints filter by ``target_type`` and
 page newest-first::
@@ -46,7 +46,7 @@ def up(db):
             f"ON {require_identifier(table, 'table name')} "
             f"({', '.join(require_identifier(col, 'column name') for col in columns)})"
         )
-    logger.info("Migration 015: created %d admin audit index(es)", len(INDEXES))
+    logger.info("Migration 022: created %d admin audit index(es)", len(INDEXES))
 
 
 def down(db):

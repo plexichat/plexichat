@@ -573,16 +573,17 @@ class SumManagerBase(SumManagerProtocol):
                 # the full (viewer, server) identity; a different viewer or
                 # server never borrows the verdict and a revocation is seen
                 # on the next request.
-                member = (
-                    workbook.get("scope") == "server"
-                    and server_id is not None
-                    and bool(
+                sid = int(server_id) if server_id is not None else None
+                if workbook.get("scope") == "server" and sid is not None:
+                    server_key = sid
+                    member = bool(
                         coalesced_cache_get(
-                            f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{int(server_id)}",
-                            loader=lambda: bool(self._is_member(uid, int(server_id))),
+                            f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{server_key}",
+                            loader=lambda: bool(self._is_member(uid, server_key)),
                         )
                     )
-                )
+                else:
+                    member = False
             return bool(member)
 
         if not can_edit and is_server_member():

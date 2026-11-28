@@ -2,7 +2,7 @@
 Message status service - Business logic for delivery/read status.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.database import cached
 from ..models import MessageStatus, MessageStatusType
@@ -672,7 +672,9 @@ class MessageStatusService(BaseService):
                     bulk_ok = True
             else:
                 try:
-                    receipts_by_conv = bulk_flags(conversation_ids) or {}
+                    receipts_by_conv = cast(
+                        Dict[int, bool], bulk_flags(conversation_ids) or {}
+                    )
                     bulk_ok = True
                 except Exception as e:
                     logger.debug(f"batch read-receipt settings lookup failed: {e}")

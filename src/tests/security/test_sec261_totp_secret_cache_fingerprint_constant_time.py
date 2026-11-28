@@ -28,7 +28,10 @@ CT = frozenset({"compare_digest", "constant_time_compare"})
 
 def _fn(tree, name):
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+        ):
             return node
     return None
 
@@ -89,9 +92,7 @@ def test_fingerprint_binding_never_short_circuits():
     tree = ast.parse((ROOT / REL).read_text(encoding="utf-8"))
     function = _fn(tree, "decrypt_totp_secret")
     assert function is not None, "TOTP secret cache verifier disappeared"
-    assert _ct_calls(function), (
-        "fingerprint binding lost its constant-time comparison"
-    )
+    assert _ct_calls(function), "fingerprint binding lost its constant-time comparison"
     assert not _raw_fingerprint_comparisons(function), (
         "fingerprint binding reintroduced a raw ==/!= prefix oracle"
     )

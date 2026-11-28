@@ -89,7 +89,10 @@ def _scrub_privileged_frame_fields(data: Any, intents: Any) -> Any:
     """
     if not isinstance(data, dict):
         return data
-    fields = _PRIVILEGED_CONTENT_FIELDS_BY_EVENT.get(data.get("t"))
+    event_name = data.get("t")
+    if not isinstance(event_name, str):
+        return data
+    fields = _PRIVILEGED_CONTENT_FIELDS_BY_EVENT.get(event_name)
     if not fields:
         return data
     payload = data.get("d")

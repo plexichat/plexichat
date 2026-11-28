@@ -4,7 +4,7 @@ Session management - Manages gateway sessions and connections.
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional, Dict, List, Set, Any
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, cast
 import json
 import math
 import time
@@ -130,9 +130,11 @@ def _bounded_registry_members(client: Any, key: str) -> tuple:
             # Broker error: no trustworthy view of the set -> fail closed.
             return set(), False
         try:
-            next_cursor, batch = result
-            next_cursor = int(next_cursor)
-            batch_iter = iter(batch)
+            # ``callable()`` narrows the looked-up attribute to an untyped
+            # callable, so the SSCAN ``(cursor, members)`` pair is asserted here.
+            raw_cursor, raw_batch = cast(Tuple[Any, Iterable[Any]], result)
+            next_cursor = int(raw_cursor)
+            batch_iter = iter(raw_batch)
         except (TypeError, ValueError):
             # Not a real SSCAN implementation (e.g. a loose stub): keep the
             # legacy read rather than changing behaviour for that client.
@@ -706,7 +708,7 @@ def decode_shared_session(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(value, dict) or len(value) > MAX_SHARED_SESSION_KEYS:
         return None
     nodes = 0
-    stack = [(value, 1)]
+    stack: List[Tuple[Any, int]] = [(value, 1)]
     while stack:
         item, depth = stack.pop()
         nodes += 1
@@ -908,7 +910,7 @@ class SessionManager:
                 [expected, expected + 1, serialized, ttl],
             )
             try:
-                return int(result) == 1
+                return int(cast(Any, result)) == 1
             except (TypeError, ValueError):
                 return False
         # Minimal clients (single-node / test doubles) expose no script
@@ -966,7 +968,7 @@ class SessionManager:
         if callable(eval_lua):
             try:
                 result = eval_lua(_DELETE_SESSION_CAS_SCRIPT, [key], [expected])
-                applied = int(result) == 1
+                applied = int(cast(Any, result)) == 1
             except Exception as exc:
                 logger.debug(f"Valkey version-guarded session removal failed: {exc}")
                 return False
@@ -1174,7 +1176,7 @@ class SessionManager:
             # Reuse the bounded read-side prune: it inspects at most
             # MAX_CONNECTION_ORPHANS_PER_CHECK leases and leaves members past
             # that cap untouched for a later pass.
-            kept = self._valkey_prune_orphan_connections(user_id, members)
+            kept = self._valkey_prune_orphan_connections(user_id, set(members))
             room = max(0, MAX_GLOBAL_CONNECTIONS_PER_USER - reserve)
             if len(kept) > room:
                 drop = kept[: len(kept) - room]
@@ -1275,7 +1277,7 @@ class SessionManager:
         # lease belongs to another worker now, so this teardown must not claim
         # success and drop local ownership.
         try:
-            applied = int(result) == 1
+            applied = int(cast(Any, result)) == 1
         except (TypeError, ValueError):
             applied = False
         if not applied:
@@ -1359,7 +1361,8 @@ class SessionManager:
             orphan = True
             if sep and conn_id:
                 try:
-                    info = client.hgetall(f"conn:{conn_id}:info")
+                    info = cast(Dict[Any, Any], client.hgetall(f"conn:{conn_id}:info"))
+                    # Clients differ on whether hash keys are bytes or str.
                     raw_expiry = info.get("expires_at") or info.get(b"expires_at")
                     raw_owner = info.get("worker") or info.get(b"worker")
                     if raw_expiry is not None:

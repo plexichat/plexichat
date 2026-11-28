@@ -878,7 +878,7 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
         # or a failed batch read - keep the original per-id path.
         rows_by_id: Dict[int, Any] = {}
         batch_getter = getattr(self._repo, "get_batch_by_ids", None)
-        batch_rows = None
+        batch_rows: Any = None
         if callable(batch_getter):
             try:
                 batch_rows = batch_getter(message_ids)

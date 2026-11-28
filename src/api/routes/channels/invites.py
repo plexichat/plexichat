@@ -18,6 +18,7 @@ from src.utils.net import get_client_ip
 import src.api as api
 import src.core.events as events_mod
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.channels import (
     ChannelInviteCreateRequest,
     ChannelInviteResponse,
@@ -300,9 +301,11 @@ def _invite_issuer_authority_is_live(servers_mod, invite_code: str) -> bool:
         # return its own uniform 404; never short-circuit unknown codes here.
         return True
     try:
-        inviter_id = int(getattr(invite, "inviter_id", None))
-        server_id = int(getattr(invite, "server_id", None))
-        channel_id = int(getattr(invite, "channel_id", None))
+        # ``or 0`` keeps the coercion total: a missing attribute becomes 0 and
+        # is rejected by the positivity checks below instead of raising.
+        inviter_id = int(getattr(invite, "inviter_id", None) or 0)
+        server_id = int(getattr(invite, "server_id", None) or 0)
+        channel_id = int(getattr(invite, "channel_id", None) or 0)
     except (TypeError, ValueError):
         return False
     if inviter_id <= 0 or server_id <= 0 or channel_id <= 0:
@@ -577,7 +580,7 @@ class ChannelInvitesMixin(ChannelBase):
         self,
         invite_code: str,
         current_user: TokenInfo = Depends(get_current_user),
-        request: Request = None,  # type: ignore[assignment]
+        request: Request = MISSING_REQUEST,
     ) -> InviteInfoResponse:
         servers_mod = api.get_servers()
         if not servers_mod:
@@ -751,7 +754,7 @@ class ChannelInvitesMixin(ChannelBase):
         self,
         invite_code: str,
         current_user: TokenInfo = Depends(get_current_user),
-        request: Request = None,  # type: ignore[assignment]
+        request: Request = MISSING_REQUEST,
     ) -> InviteJoinResponse:
         servers_mod = api.get_servers()
         if not servers_mod:

@@ -2,7 +2,7 @@
 Typing indicator routes - Typing indicators for channels.
 """
 
-from typing import List
+from typing import Any, List, cast
 
 from src.core.security.hardening import parse_id
 
@@ -128,7 +128,7 @@ async def trigger_typing(
                         # of whether the caller can view it.
                         is_server_channel = True
                         try:
-                            channel_cid = int(backing["id"])
+                            channel_cid = int(cast(Any, backing)["id"])
                         except (KeyError, TypeError, ValueError):
                             channel_cid = cid
                         else:

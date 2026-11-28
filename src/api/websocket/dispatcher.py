@@ -2,7 +2,7 @@
 Gateway dispatcher - Dispatches events to connected clients.
 """
 
-from typing import Optional, List, Dict, Any, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING, cast
 import asyncio
 import threading
 
@@ -470,7 +470,10 @@ def _live_private_thread_members(channel_id: Optional[int]) -> Optional[set]:
     if not _private_thread_type(thread_type):
         return None
     try:
-        return {uid for uid in (get_members(channel_id) or []) if type(uid) is int}
+        # ``callable()`` narrows the looked-up attribute to an untyped
+        # callable, so the member ids it returns are asserted here.
+        members = cast(Iterable[Any], get_members(channel_id) or [])
+        return {uid for uid in members if type(uid) is int}
     except Exception as e:
         logger.debug(f"Live thread member re-auth failed for {channel_id}: {e}")
         return set()

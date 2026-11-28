@@ -59,6 +59,7 @@ def _shared_store(monkeypatch, failing=False):
     monkeypatch.setattr(vc, "get_client", lambda: object())
     monkeypatch.setattr(vc, "is_available", lambda: True)
     if failing:
+
         def boom(*_a, **_k):
             raise RuntimeError("broker down")
 
@@ -160,8 +161,6 @@ def test_shared_key_is_fail_closed_on_broker_error(monkeypatch):
             else default
         ),
     )
-    allowed, remaining = rl.check_rate_limit(
-        "websocket:handshake:198.51.100.10", 2, 60
-    )
+    allowed, remaining = rl.check_rate_limit("websocket:handshake:198.51.100.10", 2, 60)
     assert allowed is False
     assert remaining == 0

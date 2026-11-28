@@ -27,11 +27,14 @@ pytestmark = [pytest.mark.unit, pytest.mark.security]
 def _fake_boto3(*, reject_client=False):
     """Isolate S3Storage construction from boto3 / network."""
     if reject_client:
+
         def client(**kwargs):
             pytest.fail("boto3.client must not be called for an unsafe public URL")
     else:
+
         def client(**kwargs):
             return types.SimpleNamespace(head_bucket=lambda **kw: None)
+
     fake_boto3 = types.ModuleType("boto3")
     fake_boto3.client = client
     botocore = types.ModuleType("botocore")

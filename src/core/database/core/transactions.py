@@ -30,6 +30,10 @@ class _DatabaseTransactionProtocol(Protocol):
 
     def _release_conn(self) -> None: ...
 
+    def _end_transaction(self, conn: Any, *, abort: bool = False) -> None: ...
+
+    def _discard_transaction_connection(self, conn: Any) -> None: ...
+
 
 class DatabaseTransactionMixin:
     def _invalidate_query_cache(self) -> None:

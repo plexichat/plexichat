@@ -543,6 +543,14 @@ class SettingsManager(BaseManager):
                 if existing is not None:
                     setting_id = existing.get("id")
                     created_at = existing.get("created_at")
+                    if setting_id is None or created_at is None:
+                        # A matched row without its primary key or timestamp
+                        # cannot be updated or reported back; skip it rather
+                        # than issue an UPDATE that matches no row.
+                        logger.warning(
+                            f"Skipping user_settings row without id/created_at: {key!r}"
+                        )
+                        continue
                     self._db.execute(
                         "UPDATE user_settings SET value = ?, updated_at = ? WHERE id = ?",
                         (value, now, setting_id),

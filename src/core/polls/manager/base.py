@@ -196,6 +196,11 @@ class PollManagerBase(BaseManager):
     def _has_voted(self, user_id: SnowflakeID, poll_id: SnowflakeID) -> bool:
         raise NotImplementedError
 
+    def can_access_poll(self, poll_id: SnowflakeID, user_id: SnowflakeID) -> bool:
+        # Implemented by the reading mixin; the voting mixin re-runs the live
+        # access gate before serving a cached result.
+        raise NotImplementedError
+
     def _voter_count(self, poll_id: SnowflakeID) -> int:
         raise NotImplementedError
 

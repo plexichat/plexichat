@@ -4,7 +4,7 @@ import json
 import os
 import dataclasses
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set, Union, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Union, cast
 
 import utils.config as config
 import utils.logger as logger
@@ -170,7 +170,9 @@ class ValkeyClientBase:
         }
 
     @staticmethod
-    def _decode_mget(values: List[Optional[bytes]]) -> List[Optional[str]]:
+    def _decode_mget(
+        values: Sequence[Optional[Union[str, bytes]]],
+    ) -> List[Optional[str]]:
         result: List[Optional[str]] = []
         for v in values:
             if v is None:

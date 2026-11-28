@@ -11,7 +11,7 @@ and routing/intent metadata stay uniform across every producer.
 """
 
 import asyncio
-from typing import Any, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple, cast
 
 import utils.logger as logger
 
@@ -185,8 +185,13 @@ def _resolve_recipients(
             bulk_allowed = None
             if callable(get_viewers):
                 try:
+                    # ``callable()`` narrows the looked-up attribute to an
+                    # untyped callable, so the returned viewers are asserted.
                     bulk_allowed = set(
-                        get_viewers(list(members), server_id, channel_id)
+                        cast(
+                            Iterable[Any],
+                            get_viewers(list(members), server_id, channel_id),
+                        )
                     )
                 except Exception as bulk_error:
                     logger.debug(f"bulk channel-view resolution failed: {bulk_error}")

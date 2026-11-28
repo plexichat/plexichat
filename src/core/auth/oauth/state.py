@@ -474,7 +474,7 @@ class OAuthStateManager:
         if is_postgres and guarded:
             self._db.begin_transaction()
         try:
-            if is_postgres and guarded:
+            if is_postgres and guarded and principal is not None:
                 self._db.execute(
                     "SELECT pg_advisory_xact_lock(?, ?)",
                     _ip_advisory_lock_pair(principal),

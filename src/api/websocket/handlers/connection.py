@@ -406,11 +406,13 @@ class ConnectionHandler:
             bind_connection.auth_session_id = getattr(token_info, "session_id", None)
 
         if getattr(token_info, "token_type", "user") == "bot":
-            bot_id = getattr(token_info, "account_id", None)
+            bot_id_raw = getattr(token_info, "account_id", None)
             # Fail closed: a bot verdict without a distinct bot account must
             # never fall back to the owner's user_id.
+            if bot_id_raw is None:
+                return None
             try:
-                bot_id = int(bot_id)
+                bot_id = int(bot_id_raw)
             except (TypeError, ValueError):
                 return None
             if bot_id <= 0 or bot_id == token_info.user_id:

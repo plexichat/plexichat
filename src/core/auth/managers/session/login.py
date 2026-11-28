@@ -280,7 +280,7 @@ class LoginMixin(AuthManagerProtocol):
         self._ensure_failed_logins_table()
         if ip_address:
             ip_index = self._failure_ip_index(ip_address)
-            if self._ip_throttle_active(user_id, ip_index):
+            if ip_index is not None and self._ip_throttle_active(user_id, ip_index):
                 self.crypto.verify_password(password, self._dummy_password_hash)
                 logger.warning(
                     f"Login throttled for user {user_id} from blinded source IP"
