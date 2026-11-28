@@ -70,6 +70,86 @@ def reset_profile_bulk_l1_stats() -> None:
         _profile_bulk_l1_stats[key] = 0
 
 
+# --- Bounded decode of the peer-writable profile snapshot -------------------
+# ``user_profile:{uid}`` is written into the shared Valkey cache by whichever
+# worker resolved it and mirrored into this process's L1.  A stale, corrupt or
+# peer-poisoned entry therefore reaches EVERY worker with no shape bound: the
+# old reader fed a raw string straight to ``json.loads`` (and fed a decoded
+# dict straight into the profile snapshot) and installed the result as a
+# trusted profile used by authorization/serialization paths.  Decode under
+# hard byte/depth/node/string/key ceilings and fail closed (``None`` -> the
+# caller recomputes from the authoritative user rows) on any violation.
+MAX_CACHED_PROFILE_BYTES = 256 * 1024
+MAX_CACHED_PROFILE_DEPTH = 16
+MAX_CACHED_PROFILE_NODES = 4096
+MAX_CACHED_PROFILE_STRING_CHARS = 64 * 1024
+MAX_CACHED_PROFILE_KEY_CHARS = 256
+MAX_CACHED_PROFILE_KEYS = 128
+MAX_CACHED_PROFILE_SEQUENCE = 1024
+_VALID_PROFILE_SCALARS = (bool, int, float)
+
+
+def _profile_shape_ok(value: Any) -> bool:
+    """Iteratively verify a decoded profile's shape under the hard ceilings."""
+    nodes = 0
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_CACHED_PROFILE_NODES or depth > MAX_CACHED_PROFILE_DEPTH:
+            return False
+        if isinstance(item, dict):
+            if len(item) > MAX_CACHED_PROFILE_KEYS:
+                return False
+            for key, child in item.items():
+                if not isinstance(key, str) or len(key) > MAX_CACHED_PROFILE_KEY_CHARS:
+                    return False
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_CACHED_PROFILE_SEQUENCE:
+                return False
+            for child in item:
+                stack.append((child, depth + 1))
+        elif isinstance(item, str):
+            if len(item) > MAX_CACHED_PROFILE_STRING_CHARS:
+                return False
+        elif item is None or isinstance(item, _VALID_PROFILE_SCALARS):
+            continue
+        else:
+            # Not plain JSON data -- never reflect arbitrary objects.
+            return False
+    return True
+
+
+def decode_cached_profile(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded cached profile dict, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from Valkey (byte-checked before parse) or an
+    already-decoded mapping from the process-local L1.  Every refusal is a
+    cache miss: the caller recomputes the profile from authoritative rows.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except UnicodeEncodeError:
+            return None
+        if not encoded or len(encoded) > MAX_CACHED_PROFILE_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or "created_at" not in value:
+        return None
+    if not _profile_shape_ok(value):
+        return None
+    return value
+
+
 class ProfileMixin(AuthManagerProtocol):
     def update_user(
         self,
@@ -445,15 +525,14 @@ class ProfileMixin(AuthManagerProtocol):
         """
         if not value:
             return None
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except (TypeError, ValueError) as exc:
-                logger.debug(f"discarding unparsable cached profile: {exc}")
-                return None
-        if isinstance(value, dict) and "created_at" in value:
-            return cls._profile_snapshot(value)
-        return None
+        bounded = decode_cached_profile(value)
+        if bounded is None:
+            logger.debug("discarding unbounded or unparsable cached profile")
+            return None
+        # _profile_snapshot preserves the copy-on-read contract: every caller
+        # gets an independent instance whose nested badges/permissions cannot
+        # poison the cached profile seen by later readers.
+        return cls._profile_snapshot(bounded)
 
     def get_user_profiles_bulk(self, user_ids: List[int]) -> Dict[str, Any]:
         if not user_ids:
