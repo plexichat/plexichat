@@ -69,18 +69,16 @@ def commit_sha() -> str:
 
 
 def _make_blob_reader(commit: str):
-    def read(path: str) -> str:
-        proc = subprocess.run(
-            ["git", "show", f"{commit}:{path}"],
-            cwd=_ROOT,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        assert proc.returncode == 0, f"blob missing from {commit}: {path}"
-        return proc.stdout
+    """Return a reader for ``<commit>:<path>``, served from a shared cache.
 
-    return read
+    Each sweep reads about 1,200 committed files, and most of these guards
+    sweep once per test; ``git show`` per file is the sweep's whole process
+    cost. The reader batches a commit's tree once and hands the text back
+    afterwards (see ``src/tests/_conftest/committed_blobs.py``).
+    """
+    from src.tests._conftest.committed_blobs import reader as cached_reader
+
+    return cached_reader(commit, _ROOT)
 
 
 def _is_excluded(path: str) -> bool:

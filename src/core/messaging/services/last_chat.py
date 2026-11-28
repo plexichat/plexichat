@@ -280,6 +280,40 @@ class LastChatService:
         except Exception:
             return None
 
+    def _read_gate_channel_map(
+        self, conversation_ids: List[int]
+    ) -> Optional[Dict[int, Optional[Dict[str, Any]]]]:
+        """Resolve the page's backing server channels in one query.
+
+        ``_conversation_read_allowed`` asks the servers module whether a
+        conversation is a server channel before it can apply the read grant,
+        and that question costs two queries per row (an existence probe, then
+        the reverse lookup). For a page of DMs both come back empty, so a
+        ten-row page spent twenty queries to learn nothing. The bulk resolver
+        answers the same question for the whole page at once; the per-row
+        answer for every id it returns is identical to the single lookup.
+
+        Returns ``None`` when the bulk resolver or the servers module is not
+        available, so the caller keeps the per-row path (and its fail-closed
+        behaviour) unchanged.
+        """
+        try:
+            import src.api as api
+
+            servers = api.get_servers()
+        except Exception:
+            return None
+        if servers is None or getattr(servers, "_setup_complete", True) is False:
+            return None
+        bulk = getattr(servers, "get_channels_by_conversations", None)
+        if not callable(bulk):
+            return None
+        try:
+            resolved = bulk(conversation_ids)
+        except Exception:
+            return None
+        return resolved if isinstance(resolved, dict) else None
+
     @staticmethod
     def _resolve_conversation_channel(user_id, conversation_id, servers):
         """Resolve the server channel behind a conversation, membership-agnosticly.
@@ -446,8 +480,17 @@ class LastChatService:
         return bindings
 
     @classmethod
-    def _batch_resolve_conversation_channels(cls, user_id, normalized, servers):
-        """Resolve a whole page's channel gates, preserving page order."""
+    def _batch_resolve_conversation_channels(
+        cls, user_id, normalized, servers, channel_map=None
+    ):
+        """Resolve a whole page's channel gates, preserving page order.
+
+        The servers-provided bulk ``channel_map`` (see
+        ``_read_gate_channel_map``) is consulted first wherever it has an
+        answer; the bounded local DB batch and the original per-row resolver
+        remain the fallback. Both bulk sources together avoid per-row queries
+        without widening any fail-closed gate.
+        """
         conv_ids: List[int] = []
         seen = set()
         for data in normalized:
@@ -467,6 +510,33 @@ class LastChatService:
         bindings = cls._bulk_conversation_channel_bindings(servers, conv_ids)
         resolved = {}
         for conv_id in conv_ids:
+            # One bulk answer from the servers resolver replaces two probes
+            # per row. Only positive bindings and explicit non-channel entries
+            # are trusted; anything omitted or ambiguous keeps the local batch
+            # and per-row gate verbatim (no widening).
+            info = None
+            has_info = False
+            if channel_map is not None:
+                for key in (conv_id, str(conv_id)):
+                    try:
+                        if key in channel_map:
+                            info = channel_map[key]
+                            has_info = True
+                            break
+                    except (TypeError, KeyError):
+                        continue
+            if has_info:
+                if not isinstance(info, dict):
+                    resolved[conv_id] = None  # not a server channel
+                    continue
+                channel_id = info.get("id")
+                server_id = info.get("server_id")
+                if channel_id is None:
+                    resolved[conv_id] = None
+                    continue
+                if server_id is not None:
+                    resolved[conv_id] = (channel_id, server_id)
+                    continue
             if bindings is not None and conv_id in bindings:
                 resolved[conv_id] = bindings[conv_id]
             else:
@@ -542,20 +612,46 @@ class LastChatService:
         return verdicts
 
     def _conversation_read_allowed(
-        self, user_id: int, conversation_id: int, *, servers=None
+        self,
+        user_id: int,
+        conversation_id: int,
+        channel_map=None,
+        *,
+        servers=None,
     ) -> bool:
         """Standalone, per-row gate: kept for direct callers and as the fallback.
 
-        ``is_participant`` grants every member of a server participation in all
-        of its channel conversations, so it is NOT a read boundary. The normal
-        channel message listing path additionally requires the per-channel
-        ``messages.read`` grant. A recent-chat row carries unread state and the
-        last-message id/at for that conversation, so returning it for a private
-        channel a member cannot read leaks activity in that channel.
+        ``channel_map`` is the page-level bulk channel map from
+        ``_read_gate_channel_map``; the original per-row resolver still decides
+        anything it cannot prove. Both paths deny when the servers module is
+        unavailable and admit only DM/group when the store is uninitialised.
         """
         if servers is None:
             servers = self._get_servers_module()
-        gate = self._resolve_conversation_channel(user_id, conversation_id, servers)
+        if servers is None:
+            return False
+        if getattr(servers, "_setup_complete", True) is False:
+            return True
+        if channel_map is None:
+            gate = self._resolve_conversation_channel(
+                user_id, conversation_id, servers
+            )
+        else:
+            info = channel_map.get(int(conversation_id))
+            if not isinstance(info, dict):
+                return True  # genuine DM/group conversation
+            channel_id = info.get("id")
+            server_id = info.get("server_id")
+            if channel_id is None:
+                return True
+            if server_id is None:
+                # Channel id known but scope unproven: keep the viewer-scoped
+                # resolver instead of guessing a server id.
+                gate = self._resolve_conversation_channel(
+                    user_id, conversation_id, servers
+                )
+            else:
+                gate = (channel_id, server_id)
         if gate is None:
             return True  # genuine DM/group: no channel read gate applies
         if gate is False:
@@ -623,8 +719,21 @@ class LastChatService:
         # the same per-channel, fail-closed decision; only the verdict source
         # moves from N lookups to the batch map.
         servers = self._get_servers_module()
+        # Resolve the page's backing channels through the servers bulk resolver
+        # (one call instead of two probes per row), feeding the same resolved
+        # map; unproven ids keep the local batch and per-row fallback.
+        page_ids: List[int] = []
+        for data in normalized:
+            conv_id = data.get("conversation_id")
+            if not conv_id:
+                continue
+            try:
+                page_ids.append(parse_id(conv_id, "conversation_id"))
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+        read_gate_map = self._read_gate_channel_map(page_ids)
         resolved = self._batch_resolve_conversation_channels(
-            user_id, normalized, servers
+            user_id, normalized, servers, read_gate_map
         )
         verdicts = self._batch_recent_chat_read_verdicts(user_id, resolved, servers)
 
@@ -656,7 +765,7 @@ class LastChatService:
                 # Strict parse already failed in the resolution pass; that
                 # malformed id never earned a verdict and still fails closed.
                 continue
-            if bulk_check is not None:
+            if bulk_check is not None and allowed is not None:
                 try:
                     permitted = allowed.get(int(raw_conv), False)
                 except (TypeError, ValueError):

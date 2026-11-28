@@ -106,19 +106,17 @@ def commit_sha() -> str:
 BlobReader = Callable[[str], str]
 
 
-def _make_blob_reader(commit: str, cwd: Path = ROOT) -> BlobReader:
-    """Return a reader that fetches ``<commit>:<path>`` with ``git show``.
+def _make_blob_reader(commit: str, cwd: Path = ROOT):
+    """Return a reader for ``<commit>:<path>``, served from a shared cache.
 
-    ``cwd`` is injectable so the non-vacuity test can prove the reader returns
-    committed content from a throwaway repo whose working tree has diverged.
+    Each sweep reads about 1,200 committed files, and most of these guards
+    sweep once per test; ``git show`` per file is the sweep's whole process
+    cost. The reader batches a commit's tree once and hands the text back
+    afterwards (see ``src/tests/_conftest/committed_blobs.py``).
     """
+    from src.tests._conftest.committed_blobs import reader as cached_reader
 
-    def read(path: str) -> str:
-        proc = _git("show", f"{commit}:{path}", cwd=cwd)
-        assert proc.returncode == 0, f"blob missing from {commit}: {path}"
-        return proc.stdout
-
-    return read
+    return cached_reader(commit, cwd)
 
 
 _EXCLUDED_COMPONENTS = frozenset({"tests", "selftest", "__pycache__"})

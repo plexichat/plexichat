@@ -83,6 +83,17 @@ def get_channel_by_conversation(
     return _get_manager().get_channel_by_conversation(conversation_id)
 
 
+def get_channels_by_conversations(
+    conversation_ids: Any,
+) -> Dict[SnowflakeID, Optional[Dict[str, Any]]]:
+    """Bulk form of ``get_channel_by_conversation`` for page reads.
+
+    One ``IN`` query answers the whole page; ids with no backing channel map
+    to ``None``, exactly as the single lookup reports.
+    """
+    return _get_manager().get_channels_by_conversations(conversation_ids)
+
+
 def channel_exists(channel_id: SnowflakeID) -> bool:
     """Membership-agnostic existence probe.
 

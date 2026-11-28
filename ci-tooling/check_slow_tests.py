@@ -216,8 +216,10 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "seeds 105 shared workbooks one grant at a time: ~3s idle, 14.77s at 2.95x load (#2736)",
     ),
     "src.tests.unit.test_module_import_safety.TestModuleImportsBeforeLoggerSetup::test_every_production_module_imports": (
-        10.0,
-        "child-interpreter import of the whole tree: 2.7s idle, 7.7s at 2x oversubscription, 15.7s at 3x",
+        55.0,
+        "child-interpreter import of the whole tree: 2.7s idle, 7.7s at 2x "
+        "oversubscription, 15.7s at 3x, and 42.66s at 4x load in pipeline #2826 "
+        "as the production tree grew",
     ),
     "src.tests.unit.test_module_import_safety.TestModuleImportsBeforeConfigSetup::test_missing_config_fails_only_the_documented_way": (
         20.0,
@@ -322,76 +324,76 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
     # size rather than a regression. The budgets are the measured cost with
     # headroom; a sweep that doubles at rest still trips them.
     "src.tests.security.test_config_yaml_parse_structural_guard::test_scan_is_not_vacuous": (
-        100.0,
-        "YAML-parse sweep of the committed tree: 65.31s at 4x load (#2813)",
+        40.0,
+        "YAML-parse sweep of the committed tree: 30.23s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_config_yaml_parse_structural_guard::test_yaml_imports_are_exactly_the_documented_modules": (
-        60.0,
-        "second committed-tree sweep in the same module: 37.60s at 4x load (#2813)",
+        30.0,
+        "second committed-tree sweep in the same module: 19.37s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_plain_getlogger_sanitization_guard::test_detector_finds_exactly_the_documented_safe_sites": (
-        90.0,
-        "logger-interpolation sweep of src: 59.87s at 4x load (#2813)",
+        50.0,
+        "logger-interpolation sweep of src: 35.54s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_plain_getlogger_sanitization_guard::test_registry_covers_every_committed_plain_module_logger": (
-        80.0,
-        "registry sweep of every module logger: 52.27s at 4x load (#2813)",
+        35.0,
+        "registry sweep of every module logger: 26.01s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_plain_getlogger_sanitization_guard::test_no_unfiltered_user_controlled_log_interpolation": (
-        75.0,
-        "interpolation audit of the committed tree: 47.01s at 4x load (#2813)",
+        40.0,
+        "interpolation audit of the committed tree: 29.36s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_validator_anchor_control_char_structural_guard::test_committed_tree_sweep_detector_is_non_vacuous": (
-        90.0,
-        "control-char validator sweep of src: 57.22s at 4x load (#2813)",
+        35.0,
+        "control-char validator sweep of src: 25.67s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_validator_anchor_control_char_structural_guard::test_documented_loose_exceptions_are_exactly_the_sweep_findings": (
-        65.0,
-        "second validator sweep in the same module: 40.30s at 4x load (#2813)",
+        30.0,
+        "second validator sweep in the same module: 21.36s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_validator_anchor_control_char_structural_guard::test_no_new_loose_or_control_permissive_validator_in_committed_tree": (
-        55.0,
-        "third validator sweep in the same module: 34.38s at 4x load (#2813)",
+        25.0,
+        "third validator sweep in the same module: 18.47s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_controlled_fetch_site_structural_guard::test_registry_enumerates_every_controlled_fetch_site": (
-        85.0,
-        "controlled-fetch sweep of src: 54.45s at 4x load (#2813)",
+        30.0,
+        "controlled-fetch sweep of src: 21.16s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_controlled_fetch_site_structural_guard::test_sweep_detector_fires_on_the_real_documented_sites": (
-        65.0,
-        "second fetch sweep in the same module: 41.63s at 4x load (#2813)",
+        35.0,
+        "second fetch sweep in the same module: 26.76s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_controlled_fetch_site_structural_guard::test_allowlist_is_exactly_the_sweep_findings": (
-        50.0,
-        "third fetch sweep in the same module: 33.73s at 4x load (#2813)",
+        35.0,
+        "third fetch sweep in the same module: 26.11s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_controlled_fetch_site_structural_guard::test_no_new_unguarded_controlled_fetch_in_committed_tree": (
-        50.0,
-        "fourth fetch sweep in the same module: 31.34s at 4x load (#2813)",
+        20.0,
+        "fourth fetch sweep in the same module: 15.10s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_ip_canonicalization_structural_guard::test_no_new_raw_ip_blind_index_key_in_committed_tree": (
-        80.0,
-        "IP canonicalisation sweep of src: 52.19s at 4x load (#2813)",
+        55.0,
+        "IP canonicalisation sweep of src: 42.14s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_ip_canonicalization_structural_guard::test_committed_tree_sweep_detector_is_non_vacuous": (
-        70.0,
-        "second IP sweep in the same module: 45.19s at 4x load (#2813)",
+        45.0,
+        "second IP sweep in the same module: 31.94s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_ip_canonicalization_structural_guard::test_documented_raw_exceptions_are_exactly_the_sweep_findings": (
-        60.0,
-        "third IP sweep in the same module: 39.47s at 4x load (#2813)",
+        45.0,
+        "third IP sweep in the same module: 32.03s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_secret_literal_entropy_guard::test_tracked_src_tree_has_no_unallowlisted_secret_literals": (
         80.0,
         "entropy sweep of every tracked file under src: 50.60s at 4x load (#2813)",
     ),
     "src.tests.security.test_decompression_site_bounds_static_guard::test_every_decompression_site_is_registered": (
-        75.0,
-        "decompression-site sweep of src: 49.28s at 4x load (#2813)",
+        30.0,
+        "decompression-site sweep of src: 19.34s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_channel_alias_authz_gate_structural_guard::test_enumerated_gates_match_registry_exactly": (
-        75.0,
-        "channel-gate sweep of every route module: 46.84s at 4x load (#2813)",
+        45.0,
+        "channel-gate sweep of every route module: 31.77s at 4x load (#2826, after the shared blob cache)",
     ),
     "src.tests.security.test_security_verdict_cache_single_flight_guard::test_enumeration_is_non_vacuous": (
         70.0,
@@ -471,6 +473,23 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
     "src.tests.suite.test_sum_import_workbook_size_cap::test_ordinary_import_still_lands_after_the_guard": (
         20.0,
         "imports a normal workbook behind the same guard: 8.42s idle",
+    ),
+    # Three more whole-tree scans that the 5s ceiling caught only when pipeline
+    # #2826 ran at the 4x load factor: each walks src/, reads it and parses it,
+    # so its cost is the repository's size rather than a regression. Measured
+    # against the same reports the gate judged; a scan that doubles still trips
+    # the budget.
+    "src.tests.security.test_duplicate_aggregate_read_static_guard::test_no_unclassified_duplicate_aggregate_reads_in_source_tree": (
+        50.0,
+        "duplicate-aggregate-read sweep of src/: 37.64s at 4x load (#2826)",
+    ),
+    "src.tests.security.test_regex_anchor_security_guard::test_scan_is_not_vacuous": (
+        40.0,
+        "regex-anchor sweep of src/: 27.91s at 4x load (#2826)",
+    ),
+    "src.tests.security.test_sec100_http_timeout::test_transport_scan_is_not_vacuous": (
+        35.0,
+        "outbound-transport sweep of src/: 26.77s at 4x load (#2826)",
     ),
 }
 
