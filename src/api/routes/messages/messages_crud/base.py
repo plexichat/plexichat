@@ -694,7 +694,7 @@ class MessagesCRUDBase:
         user_id: int,
         servers_mod: Any,
         fail_closed: bool = False,
-        channel: Any = None,
+        channel: Optional[Any] = None,
     ) -> None:
         """Reject sends that violate the channel's slowmode interval.
 
@@ -732,9 +732,19 @@ class MessagesCRUDBase:
             return
 
         try:
-            if channel is not None:
-                retry_after = checker(user_id, channel_id, channel=channel)
-            else:
+            # Compatibility with managers whose checker predates the
+            # ``channel`` keyword: retry without it rather than treating a
+            # signature mismatch as an outage. Every other failure (including
+            # a failed retry) still follows the fail-open/fail-closed path.
+            try:
+                if channel is not None:
+                    retry_after = checker(user_id, channel_id, channel=channel)
+                else:
+                    retry_after = checker(user_id, channel_id)
+            except TypeError as e:
+                msg = str(e).lower()
+                if "unexpected keyword" not in msg or "channel" not in msg:
+                    raise
                 retry_after = checker(user_id, channel_id)
         except Exception as e:
             outcome = "failing closed" if fail_closed else "failing open"

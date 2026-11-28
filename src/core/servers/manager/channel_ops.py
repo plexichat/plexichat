@@ -146,7 +146,9 @@ class ChannelOpsMixin(ServerProtocol):
                 "Missing messages.send permission", "messages.send"
             )
 
-        retry_after = self.check_channel_slowmode(user_id, channel_id)
+        retry_after = self.check_channel_slowmode(
+            user_id, channel_id, channel=channel, permissions=permissions
+        )
         if retry_after:
             from src.core.ratelimit.exceptions import RateLimitError
 
@@ -171,7 +173,11 @@ class ChannelOpsMixin(ServerProtocol):
         )
 
     def check_channel_slowmode(
-        self, user_id: SnowflakeID, channel_id: SnowflakeID, channel=None
+        self,
+        user_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        channel: Optional[Any] = None,
+        permissions: Optional[Dict[str, bool]] = None,
     ) -> Optional[float]:
         """Return the seconds a user must wait before posting, or None.
 
@@ -180,46 +186,58 @@ class ChannelOpsMixin(ServerProtocol):
         when the channel has no slowmode, the user may bypass it, or the
         channel cannot be resolved (fails open, never blocks a send).
 
-        ``channel`` is the channel the send path already resolved. ``get_channel``
-        issues an uncached membership probe plus a view-permission check, so
-        resolving it a second time here is a duplicate round trip on every
-        send. Only the caller's object is reused, and only when its id is
-        provably the channel being posted to: a mismatched object is ignored
-        and the channel is resolved authoritatively, so a caller cannot hand in
-        a slowmode-free channel to dodge the interval or the authz probe.
+        ``channel`` and ``permissions`` are values the same request's send path
+        already resolved. Reusing them removes a duplicate ``get_channel``
+        (which issues an uncached ``SELECT 1 FROM srv_members`` membership probe
+        plus a channel-view check) and permission lookup on every message.
+
+        A supplied ``channel`` is only trusted when its id matches the channel
+        being posted to; a stale or mismatched object falls back to the
+        authoritative lookup so it can never narrow the membership/authz check
+        or carry a different slowmode interval. Only the caller's own object is
+        reused, never a substitute: a caller cannot hand in a slowmode-free
+        channel to dodge the interval or the authz probe. Nothing is cached
+        across requests, so there is no cross-user leak or cross-node stale
+        window.
         """
-        resolved = None
-        if channel is not None:
-            raw_id = (
-                channel.get("id")
-                if isinstance(channel, dict)
-                else getattr(channel, "id", None)
+        if channel is None:
+            supplied_id = None
+        elif isinstance(channel, dict):
+            supplied_id = channel.get("id")
+        else:
+            supplied_id = getattr(channel, "id", None)
+        try:
+            trusted = (
+                supplied_id is not None
+                and not isinstance(supplied_id, bool)
+                and int(supplied_id) == int(channel_id)
             )
-            if raw_id is not None and not isinstance(raw_id, bool):
-                try:
-                    if int(raw_id) == int(channel_id):
-                        resolved = channel
-                except (TypeError, ValueError):
-                    resolved = None
-        if resolved is None:
+        except (TypeError, ValueError):
+            trusted = False
+
+        if not trusted:
             try:
-                resolved = self.get_channel(channel_id, user_id)
+                channel = self.get_channel(channel_id, user_id)
             except Exception as e:
                 logger.debug(f"Slowmode channel lookup failed for {channel_id}: {e}")
                 return None
-        channel = resolved
 
         slowmode_seconds = getattr(channel, "slowmode_seconds", 0) or 0
         if slowmode_seconds <= 0:
             return None
 
-        permissions = {}
         server_id = getattr(channel, "server_id", None)
-        if server_id is not None:
-            try:
-                permissions = self.get_permissions(user_id, server_id, channel_id) or {}
-            except Exception as e:
-                logger.debug(f"Slowmode permission lookup failed for {channel_id}: {e}")
+        if permissions is None:
+            permissions = {}
+            if server_id is not None:
+                try:
+                    permissions = (
+                        self.get_permissions(user_id, server_id, channel_id) or {}
+                    )
+                except Exception as e:
+                    logger.debug(
+                        f"Slowmode permission lookup failed for {channel_id}: {e}"
+                    )
 
         for bypass in (
             "messages.bypass_slowmode",

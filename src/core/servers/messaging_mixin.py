@@ -30,7 +30,8 @@ class MessagingMixin:
         self,
         user_id: SnowflakeID,
         channel_id: SnowflakeID,
-        channel: Any = None,
+        channel: Optional[Any] = None,
+        permissions: Optional[Dict[str, bool]] = None,
     ) -> Optional[float]:
         """Return the seconds *user_id* must wait before posting, or None.
 
@@ -42,13 +43,23 @@ class MessagingMixin:
 
         ``channel`` is the already-resolved channel the REST send path
         carries. It is forwarded only when supplied so older two-argument
-        manager stubs keep working; the sub-manager validates its id.
+        manager stubs keep working; the sub-manager validates its id. The
+        same applies to ``permissions``: both are optional and both are
+        forwarded to the manager when the REST path provides them.
         """
-        if channel is not None:
+        if channel is None and permissions is None:
+            return self._manager.check_channel_slowmode(user_id, channel_id)
+        if permissions is None:
             return self._manager.check_channel_slowmode(
                 user_id, channel_id, channel=channel
             )
-        return self._manager.check_channel_slowmode(user_id, channel_id)
+        if channel is None:
+            return self._manager.check_channel_slowmode(
+                user_id, channel_id, permissions=permissions
+            )
+        return self._manager.check_channel_slowmode(
+            user_id, channel_id, channel=channel, permissions=permissions
+        )
 
     def get_channel_messages(
         self,
