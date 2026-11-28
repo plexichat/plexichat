@@ -426,6 +426,28 @@ def _query_reads_role_state(query: str) -> bool:
     return bool(_ROLE_STATE_TABLE_RE.search(query))
 
 
+# Trusted-device rows carry ``auth_devices.trusted``, the persistent
+# second-factor bypass read by ``DeviceMixin.is_trusted_device`` and
+# ``SessionLifecycleMixin._device_is_trusted_by_id`` through
+# ``Database.fetch_one`` (``SELECT trusted FROM auth_devices ...``). A
+# password login from a trusted fingerprint skips the TOTP challenge and
+# mints a fully authenticated session, so this boolean is a direct auth
+# verdict with no atomic re-check. ``untrust_device`` (and password reset,
+# email change and 2FA enable) commit ``trusted = 0`` from sibling workers
+# and cannot invalidate this Database instance's private query cache.
+# A cached ``trusted = 1`` row kept a lost/stolen device trusted here,
+# re-minting 2FA-skip sessions after the trust was revoked. Reads touching
+# the table are classified as auth state and bypass both lookup and fill.
+# Word-boundary matching fails closed: an over-match only disables a
+# short-lived cache; an under-match re-opens the 2FA-skip window.
+_DEVICE_TRUST_STATE_TABLE_RE = re.compile(r"\bauth_devices\b", re.IGNORECASE)
+
+
+def _query_reads_device_trust_state(query: str) -> bool:
+    """True when a SELECT reads trusted-device 2FA-bypass state."""
+    return bool(_DEVICE_TRUST_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1011,6 +1033,7 @@ class DatabaseExecutionMixin:
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
             or _query_reads_invite_state(query)
+            or _query_reads_device_trust_state(query)
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
         )
@@ -1094,6 +1117,7 @@ class DatabaseExecutionMixin:
             or _query_reads_2fa_challenge_state(query)
             or _query_reads_channel_override_state(query)
             or _query_reads_invite_state(query)
+            or _query_reads_device_trust_state(query)
             or _query_reads_member_role_state(query)
             or _query_reads_role_state(query)
         )
