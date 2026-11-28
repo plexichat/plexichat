@@ -225,10 +225,16 @@ class NodeIdLease:
         _register(self)
 
     def release(self) -> None:
-        """Release the claim so another worker can take the slot."""
+        """Release the claim so another worker can take the slot.
+
+        Local ownership is dropped only AFTER the authoritative broker call
+        completes. Dropping it first left this worker believing the slot was
+        free while Valkey still held the lease whenever the broker call
+        failed; a sibling could then claim the id while this worker kept
+        emitting snowflakes with it. On a broker error we stay active and
+        registered so the shared refresher keeps the lease alive (fail closed).
+        """
         self._stop.set()
-        self._active = False
-        _unregister(self)
         try:
             # Owner-validated release: check-and-delete must be one atomic
             # operation, otherwise a lease that expired and was reclaimed
@@ -241,7 +247,14 @@ class NodeIdLease:
             if self.client.get(self.key) == self.token:
                 self.client.delete(self.key)
         except Exception as exc:
+            # Broker state is unknown: keep local ownership so the slot is
+            # not treated as free and the refresher keeps renewing the lease.
             logger.debug("Could not release Snowflake node-id lease: %s", exc)
+            return
+        # Broker call completed: we no longer own the slot (deleted, or lost
+        # to a sibling). Only now is it safe to drop local ownership.
+        self._active = False
+        _unregister(self)
 
 
 def _default_start() -> int:
