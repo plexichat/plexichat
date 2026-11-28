@@ -299,7 +299,17 @@ def invalidate_server(server_id: int) -> int:
 
 
 def invalidate_server_channels(server_id: int) -> int:
-    """Invalidate the channel list cache for all users of a server."""
+    """Invalidate one server's channel-list caches, never its neighbours'.
+
+    The old ``channels:*:<sid>*`` glob used the id as a *substring*: a channel
+    write on server 1 also evicted every cached entry whose server id contained
+    ``1`` (10, 11, 100, ...). On a scaled fleet that turns a single write into
+    a fleet-wide re-fetch of a high-cardinality namespace. Anchor the server
+    id to a complete segment in the legacy tier, clear the real
+    ``server_channels:<sid>`` row key and the ``@cached(prefix="server_channels")``
+    row shape (server id is the second typed segment) that the old glob never
+    matched at all. The numeric-id guard is unchanged.
+    """
     sid = _glob_safe_id(server_id)
     if sid is None:
         logger.warning(
@@ -308,4 +318,11 @@ def invalidate_server_channels(server_id: int) -> int:
             server_id,
         )
         return 0
-    return invalidate_pattern(f"channels:*:{sid}*")
+    total = 0
+    # Legacy ``channels:<viewer>:<sid>:...`` tier: anchor on the sid segment.
+    total += invalidate_pattern(f"channels:*:{sid}:*")
+    # Real row key written by ServerManager.get_channels / the write paths.
+    total += invalidate_pattern(f"server_channels:{sid}")
+    # @cached row shape: server id is the second typed segment.
+    total += invalidate_pattern(f"server_channels:*:int:{sid}:*")
+    return total
