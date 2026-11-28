@@ -1040,12 +1040,13 @@ async def delete_server_icon(
         try:
             deleted = avatars.delete_server_icon(sid)
         except Exception as e:
+            # The detail (which can carry an absolute filesystem path from an
+            # OSError) stays in the server log above; clients get the same
+            # generic 500 message as the sibling handlers in this function.
             logger.error(f"Failed to delete icon for server {sid}: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500,
-                detail={
-                    "error": {"code": 500, "message": f"Deletion failed: {str(e)}"}
-                },
+                detail={"error": {"code": 500, "message": "Internal server error"}},
             )
 
         # Invalidate only this server's cached rows. The old

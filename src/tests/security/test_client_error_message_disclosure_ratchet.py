@@ -494,12 +494,6 @@ ALLOWED_DYNAMIC_ERROR_MESSAGES: dict[tuple[str, str, str, str], str] = {
         "str(e)",
     ): "line 115: validate_credential_input on challenge_token/code reports only the violation class; the code is never echoed.",
     (
-        "src/api/routes/avatars/routes.py",
-        "delete_server_icon",
-        "500",
-        'f"Deletion failed: {str(e)}"',
-    ): "line 934: 5xx only -- _sanitize_error_message replaces every 5xx body with 'Internal server error' before the client sees it.",
-    (
         "src/api/routes/channels/attachments.py",
         "_upload_attachment",
         "413",
