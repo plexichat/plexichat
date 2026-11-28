@@ -43,6 +43,18 @@ class MentionValidationMixin(NotificationProtocol):
         # missing row still marks the mention invalid, and the
         # cross-server / non-mentionable checks still run against the same row.
         roles_by_id: Dict[SnowflakeID, Optional[dict]] = {}
+
+        # Per-call memo of channel existence. Duplicate mentions of the
+        # same channel used to re-issue the identical
+        # ``SELECT 1 FROM srv_channels WHERE id = ?`` round trip for every
+        # mention. Resolve each distinct channel once per validation call
+        # and reuse the verdict. The memo holds only a public existence
+        # boolean, is local to this one call, and never crosses a request
+        # or worker boundary, so it adds no staleness window. Fail-closed
+        # semantics are unchanged: a missing channel still marks the
+        # mention invalid and the self-channel mass-mention gate still
+        # runs against the same id.
+        channels_exist: Dict[SnowflakeID, bool] = {}
         # Memo of the "role covers every *other* server member" verdict. The
         # mass-mention gate and the per-mention decision below must agree, so
         # the (single) anti-join query is shared through this memo.
@@ -314,9 +326,15 @@ class MentionValidationMixin(NotificationProtocol):
                             m.error = "Role is not mentionable"
 
             elif mention.mention_type == MentionType.CHANNEL:
-                if mention.target_id is None or not channel_exists(
-                    self._db, mention.target_id
-                ):
+                if mention.target_id is None:
+                    channel_ok = False
+                else:
+                    if mention.target_id not in channels_exist:
+                        channels_exist[mention.target_id] = channel_exists(
+                            self._db, mention.target_id
+                        )
+                    channel_ok = channels_exist[mention.target_id]
+                if not channel_ok:
                     m.valid = False
                     m.error = "Channel not found"
                 elif channel_id and mention.target_id == channel_id:
