@@ -769,23 +769,36 @@ class SessionManager:
         except Exception as e:
             logger.debug(f"Valkey session registration failed: {e}")
 
-    def _valkey_unregister_connection(self, user_id: int, connection_id: str) -> None:
-        """Unregister a connection from Valkey."""
+    def _valkey_unregister_connection(self, user_id: int, connection_id: str) -> bool:
+        """Unregister a connection from Valkey.
+
+        Returns ``True`` only when the authoritative shared records are gone (or
+        there was no shared tier to touch). Callers MUST drop local ``_connections``
+        / ``_user_connections`` ownership only on ``True``. A broker error leaves
+        ``conn:<id>:info`` and the user's global registry member live, where this
+        worker or a sibling could rehydrate/count an already-released socket.
+        Failing closed keeps local ownership so the unregister can be retried.
+        """
         if not valkey_available():
-            return
+            return True
 
         client = get_valkey_client()
         if not client:
-            return
+            return True
 
         try:
+            # Authoritative record first: if it cannot be deleted, leave the
+            # counter/registry untouched too so no partial shared teardown is
+            # mistaken for a successful release.
+            client.delete(f"conn:{connection_id}:info")
             client.decr("stats:total_connections")
             client.srem(
                 connection_registry_key(user_id), f"{self._worker_id}:{connection_id}"
             )
-            client.delete(f"conn:{connection_id}:info")
         except Exception as e:
             logger.debug(f"Valkey session unregistration failed: {e}")
+            return False
+        return True
 
     def _valkey_refresh_connection_lease(
         self, user_id: int, connection_id: str
@@ -911,19 +924,29 @@ class SessionManager:
         Returns:
             Removed connection or None
         """
-        connection = None
-        user_id = None
         with self._lock:
-            connection = self._connections.pop(connection_id, None)
-            if connection and connection.user_id:
-                user_id = connection.user_id
+            connection = self._connections.get(connection_id)
+            user_id = connection.user_id if connection else None
+
+        # The authoritative cross-worker teardown runs BEFORE local ownership
+        # is dropped. ``_valkey_unregister_connection`` returns False on a
+        # broker error; dropping the local maps then would leave Valkey holding
+        # a live conn record/count for a socket this worker reported as gone,
+        # letting a sibling rehydrate it. Keep the local entry on failure so a
+        # later release can retry (fail closed).
+        unregistered = True
+        if user_id and connection:
+            unregistered = self._valkey_unregister_connection(user_id, connection_id)
+        if not unregistered:
+            return None
+
+        with self._lock:
+            self._connections.pop(connection_id, None)
+            if user_id:
                 user_conns = self._user_connections.get(user_id, set())
                 user_conns.discard(connection_id)
                 if not user_conns:
                     self._user_connections.pop(user_id, None)
-        # Valkey I/O outside lock
-        if user_id and connection:
-            self._valkey_unregister_connection(user_id, connection_id)
         return connection
 
     def get_connection(self, connection_id: str) -> Optional[Connection]:
