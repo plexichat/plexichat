@@ -272,14 +272,18 @@ def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLRes
     from .config import _runtime_docs_config
 
     conf = _runtime_docs_config(request, get_docs_config())
+    # The spec URL is config-derived and is interpolated into an HTML
+    # attribute below. Escape it once here and use the escaped form for every
+    # insertion, matching the spec-status banner's own attribute handling.
+    escaped_openapi_url = _html.escape(openapi_url, quote=True)
     html = _redoc_base_html(
         openapi_url,
         f"{title} - Plexichat API Reference",
     )
+    widget = f'<redoc spec-url="{escaped_openapi_url}"></redoc>'
     html = html.replace(
         f'<redoc spec-url="{openapi_url}"></redoc>',
-        _build_spec_status_html(openapi_url)
-        + f'<redoc spec-url="{openapi_url}"></redoc>',
+        _build_spec_status_html(openapi_url) + widget,
         1,
     )
 
@@ -300,8 +304,8 @@ def render_redoc_page(request: Request, title: str, openapi_url: str) -> HTMLRes
         '<body class="plexi-openapi-page plexi-redoc-page"><a class="skip-link" href="#main-content">Skip to content</a>',
     )
     html = html.replace(
-        f'<redoc spec-url="{openapi_url}"></redoc>',
-        f'<div class="docs-layout">{sidebar_html}<main class="docs-main" id="main-content"><div class="docs-content">{shell_header}<div class="content-container"><redoc spec-url="{openapi_url}"></redoc>',
+        widget,
+        f'<div class="docs-layout">{sidebar_html}<main class="docs-main" id="main-content"><div class="docs-content">{shell_header}<div class="content-container">{widget}',
     )
     html = html.replace("</body>", f"</div>{footer_html}</div></main></div></body>")
     html = html.replace("</head>", f"<style>{build_brand_styles(conf)}</style></head>")
