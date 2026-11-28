@@ -7,7 +7,6 @@ import os
 import shutil
 import stat
 import tempfile
-from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization

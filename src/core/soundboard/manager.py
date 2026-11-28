@@ -24,11 +24,6 @@ from src.core.bounded_lru import BoundedLRU
 from src.core.security.hardening import clamp_finite_float
 from src.core.database import invalidate_pattern
 
-# Namespace of the cached HTTP sound-library pages. The core mutation
-# path evicts this namespace after a genuine metadata change, so the
-# shared prefix lives in one place (the API route imports this constant).
-SOUNDS_LIST_CACHE_PREFIX = "server_sounds_api"
-
 from .models import (
     Sound,
     SoundPermissions,
@@ -48,6 +43,10 @@ from .exceptions import (
     ServerNotFoundError,
 )
 
+# Namespace of the cached HTTP sound-library pages. The core mutation
+# path evicts this namespace after a genuine metadata change, so the
+# shared prefix lives in one place (the API route imports this constant).
+SOUNDS_LIST_CACHE_PREFIX = "server_sounds_api"
 
 # A playback (and the UI's ``can_play_sound`` probe) re-checks every sound's
 # allow/deny list and the caller's role set on every single call. Both inputs

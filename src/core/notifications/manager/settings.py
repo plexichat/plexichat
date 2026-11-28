@@ -9,6 +9,7 @@ from ..models import (
     NotificationLevel,
 )
 from .helpers import row_to_settings, row_to_channel_override
+from .protocol import NotificationProtocol
 
 
 # The notification-settings cache key joins two caller-influenced SnowflakeID
@@ -45,9 +46,6 @@ def _notification_settings_cache_key(
     """Single source of truth for per-(user, server) settings cache keys."""
     scope = "global" if server_id is None else _cache_key_segment(server_id)
     return f"notif_settings:{_cache_key_segment(user_id)}:{scope}"
-
-
-from .protocol import NotificationProtocol
 
 
 # The recipient list for these helpers comes from mention fan-out and is not

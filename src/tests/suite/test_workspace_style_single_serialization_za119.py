@@ -29,7 +29,6 @@ def test_workspace_style_uses_single_serialization():
         return real_dumps(*args, **kwargs)
 
     import src.core.suite.boundaries as boundaries
-    import src.core.suite.sum.manager_base as manager_base
 
     boundaries.json.dumps = counting_dumps
     try:

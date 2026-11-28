@@ -95,7 +95,7 @@ async def test_live_presence_fails_closed_on_raising_block_store(
     session_manager, mock_websocket
 ):
     """A wired but unavailable block authority withholds the frame."""
-    viewer = _connect(session_manager, mock_websocket, VIEWER)
+    _connect(session_manager, mock_websocket, VIEWER)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
     relationships = Mock()
     relationships.get_all_blocked_ids = Mock(side_effect=RuntimeError("store down"))
@@ -111,7 +111,7 @@ async def test_live_presence_falls_back_when_no_authority_wired(
     session_manager, mock_websocket
 ):
     """Deployments without the optional relationships module keep delivery."""
-    viewer = _connect(session_manager, mock_websocket, VIEWER)
+    _connect(session_manager, mock_websocket, VIEWER)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
 
     with patch("src.api.get_relationships", return_value=None):
@@ -123,7 +123,7 @@ async def test_live_presence_falls_back_when_no_authority_wired(
 @pytest.mark.asyncio
 async def test_other_scope_less_events_unaffected(session_manager, mock_websocket):
     """Only PRESENCE_UPDATE is re-checked; other badge/alert frames pass."""
-    viewer = _connect(session_manager, mock_websocket, VIEWER)
+    _connect(session_manager, mock_websocket, VIEWER)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
     relationships = Mock()
     relationships.get_all_blocked_ids = Mock(return_value=[VIEWER])

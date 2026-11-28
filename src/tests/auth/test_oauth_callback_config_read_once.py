@@ -7,8 +7,6 @@ request-invariant snapshot; the callback now reads it once and threads the
 snapshot through every gate. Every security decision consumes identical values.
 """
 
-import base64
-import json as _json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch

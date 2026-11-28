@@ -15,7 +15,6 @@ import asyncio
 import pytest
 from fastapi import HTTPException
 
-import src.api as api
 from src.api.middleware.authentication import TokenInfo
 from src.api.routes import polls as polls_route
 from src.api.routes.polls import close_poll, delete_poll

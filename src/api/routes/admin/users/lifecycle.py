@@ -28,7 +28,6 @@ from .admin_users import (
     _load_admin_hierarchy,
 )
 from .base import AdminUsersRouterProtocol
-from .._audit import log_admin_mutation
 import utils.logger as logger
 
 

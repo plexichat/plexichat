@@ -14,6 +14,11 @@ from .helpers import _error, parse_stash_id, resolve_manager as _manager
 
 from src.core.suite.stash.manager import StashPermissionError
 
+from .router import router
+from .serializers import (
+    _item_response,
+)
+
 
 def _by_id_error(exc: Exception) -> HTTPException:
     """One uniform 404 for a foreign id and a missing id on by-id routes.
@@ -28,12 +33,6 @@ def _by_id_error(exc: Exception) -> HTTPException:
         status_code=404,
         detail={"error": {"code": 404, "message": "Not found"}},
     )
-
-
-from .router import router
-from .serializers import (
-    _item_response,
-)
 
 
 @router.get(

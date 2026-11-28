@@ -597,7 +597,7 @@ class ProfileMixin(AuthManagerProtocol):
         missing_ids: List[int] = []
         shared_writes = []
 
-        from src.core.database import cache_get_many, cache_set, valkey_available
+        from src.core.database import cache_get_many, valkey_available
         from src.core.database.cache.base import mem_cache_get, mem_cache_set
 
         use_valkey = valkey_available()

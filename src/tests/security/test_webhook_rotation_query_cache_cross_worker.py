@@ -83,7 +83,6 @@ def test_sibling_signing_key_rotation_not_masked_by_warm_cache(
 
     # Rotate the signing key from a sibling worker (independent sqlite handle).
     from src.utils.encryption import generate_key_pair
-    import base64
 
     _, new_public = generate_key_pair()
     _remote_write(

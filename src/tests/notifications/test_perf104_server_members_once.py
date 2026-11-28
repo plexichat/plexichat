@@ -7,7 +7,6 @@ for the duration of that one call. These regressions use call-count and value
 assertions only -- no wall-clock timing.
 """
 
-import sys
 import types
 
 import pytest

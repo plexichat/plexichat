@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from fastapi import HTTPException
 
 from src.core.auth.models import TokenInfo
 

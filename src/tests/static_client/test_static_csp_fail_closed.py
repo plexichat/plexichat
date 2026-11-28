@@ -22,9 +22,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = [pytest.mark.security, pytest.mark.unit]
-
 from src.static_client.config import SecurityHeadersConfig
+
+pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 DEFAULT = SecurityHeadersConfig().content_security_policy
 

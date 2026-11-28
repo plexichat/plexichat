@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from src.core.media.exceptions import MediaError, ProxyError, ProxyFetchError
+from src.core.media.exceptions import ProxyError, ProxyFetchError
 from src.utils import encryption
 
 SECRET_URL = "https://media.example.test/signed/a.png?sig=SECRET&token=SECRET"

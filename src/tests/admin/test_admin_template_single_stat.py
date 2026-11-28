@@ -72,7 +72,6 @@ def test_admin_template_stats_template_once():
 
 def test_admin_template_size_cap_uses_the_same_single_stat(monkeypatch):
     """Value guard: the one stat still drives the regular-file gate and cap."""
-    real_stat = pathlib.Path.stat
     calls = []
 
     def fake_stat(self, *args, **kwargs):

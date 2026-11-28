@@ -9,7 +9,6 @@ caller's single-use code. Each value is now one bounded, glob-inert segment;
 decimal ids keep the legacy key shape.
 """
 
-import src.core.auth.totp as totp
 from src.core.auth.totp import TOTPReplayCache, _replay_cache_key, _replay_key_segment
 
 

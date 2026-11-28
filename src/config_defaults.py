@@ -4,7 +4,6 @@ Provides the baseline settings used when no configuration file is found.
 """
 
 import secrets
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 from src.runtime_paths import (

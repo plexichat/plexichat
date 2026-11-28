@@ -9,7 +9,6 @@ and key order.
 """
 
 import builtins
-from unittest.mock import patch
 
 from src.core.database.cache import serialization as s
 

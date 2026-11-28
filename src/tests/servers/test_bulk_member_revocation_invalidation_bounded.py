@@ -48,7 +48,8 @@ def test_delete_server_clears_shared_tiers_once_per_request(monkeypatch):
 
     patterns = []
     deleted = []
-    record_pattern = lambda pat: patterns.append(pat)
+    def record_pattern(pat):
+        patterns.append(pat)
     monkeypatch.setattr(dbmod, "cache_delete", lambda key: deleted.append(key))
     monkeypatch.setattr(dbmod, "invalidate_pattern", record_pattern)
     monkeypatch.setattr(server_ops_mod, "cache_delete", lambda key: deleted.append(key))

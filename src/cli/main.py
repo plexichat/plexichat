@@ -19,7 +19,6 @@ import re
 import secrets
 import argparse
 from difflib import get_close_matches
-from pathlib import Path
 from typing import NoReturn, Optional
 
 import yaml

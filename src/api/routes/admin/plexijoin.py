@@ -72,7 +72,7 @@ def _audit_connect_denial(request: Request) -> None:
             {"reason": "plexijoin_connect_denied"},
             status="failed",
         )
-    except Exception as exc:
+    except Exception:
         logger.warning("Failed to record PlexiJoin connect denial audit", exc_info=True)
 
 

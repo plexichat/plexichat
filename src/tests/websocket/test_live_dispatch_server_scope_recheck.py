@@ -100,7 +100,7 @@ async def test_live_channel_less_guild_frame_verified_denial_via_raising_lookup(
 ):
     """An authority that cannot answer falls back to the audience (the LIVE
     gate's documented policy), while a verified denial still withholds."""
-    viewer = _connection(session_manager, mock_websocket)
+    _connection(session_manager, mock_websocket)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
 
     servers = Mock()

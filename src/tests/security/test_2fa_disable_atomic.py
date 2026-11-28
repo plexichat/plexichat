@@ -17,7 +17,6 @@ from unittest.mock import patch
 import pyotp
 import pytest
 
-from src.core.applications.exceptions import TokenRevokedError
 from src.core.applications.oauth.flows import OAuth2Flow
 from src.core.applications.oauth.tokens import generate_client_secret
 from src.utils import encryption

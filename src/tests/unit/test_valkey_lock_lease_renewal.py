@@ -99,7 +99,7 @@ KEY = "test:lock:job"
 def test_renewal_extends_only_the_owners_own_lease():
     store = _SharedLeaseStore()
     first = _Worker(client=_FakeSyncClient(store))
-    second = _Worker(client=_FakeSyncClient(store))
+    _Worker(client=_FakeSyncClient(store))
 
     token = first.acquire_lock("job", timeout=1.0, lock_timeout=30_000)
     assert isinstance(token, str)

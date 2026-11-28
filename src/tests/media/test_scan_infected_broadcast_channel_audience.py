@@ -141,7 +141,6 @@ def test_scan_infected_fanout_excludes_hidden_member(wired):
 
 
 def test_scan_infected_fanout_fails_closed_without_permission_api(wired, monkeypatch):
-    servers = wired  # keep fixture alive
     fake_api = sys.modules["src.api"]
     fake_api.get_servers = lambda: SimpleNamespace(
         get_channel=lambda cid, uid: SimpleNamespace(server_id=SERVER_ID),

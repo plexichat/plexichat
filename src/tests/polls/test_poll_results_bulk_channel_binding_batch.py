@@ -8,7 +8,6 @@ bounded ``IN`` query per chunk; the verdict stays viewer-specific and any
 row the bulk map cannot prove keeps the fail-closed per-row resolver.
 """
 
-import sys
 import types
 
 import pytest

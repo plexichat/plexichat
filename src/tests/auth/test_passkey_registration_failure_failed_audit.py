@@ -22,7 +22,6 @@ import json
 import uuid
 from unittest.mock import Mock, patch
 
-import pytest
 
 from src.core.auth.models import AuditEventType
 

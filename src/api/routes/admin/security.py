@@ -1,5 +1,3 @@
-from src.core.security.expiry_bounds import validate_token_expiry
-
 """
 Admin security routes.
 """
@@ -29,6 +27,7 @@ from src.api.schemas.admin import (
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam, SuccessResponse
 from src.core.security.hardening import parse_id
+from src.core.security.expiry_bounds import validate_token_expiry
 from src.core.telemetry.scrubbing import redact_secrets
 from .utils import (
     check_host_restriction,

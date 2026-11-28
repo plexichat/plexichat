@@ -358,7 +358,6 @@ def _viewer_can_read_conversation(
         # runtime, so every conversation here is a DM/group.
         return True
 
-    get_channel = getattr(servers_mod, "get_channel", None)
     channel_exists = getattr(servers_mod, "channel_exists", None)
     reverse = getattr(servers_mod, "get_channel_by_conversation", None)
 

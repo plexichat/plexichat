@@ -23,7 +23,6 @@ from ..models import (
 )
 from ..exceptions import SearchIndexError, SearchBackendError
 from src.core.security.hardening import HardeningViolation
-from src.core.telemetry.scrubbing import redact_secrets
 from src.core.webhooks.url_safety import redact_url
 from src.utils.outbound import pinned_urlopen
 

@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 

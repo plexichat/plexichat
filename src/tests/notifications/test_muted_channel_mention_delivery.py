@@ -16,7 +16,6 @@ from src.core.notifications.models import (
     ChannelNotificationOverride,
     MentionType,
     NotificationLevel,
-    NotificationSettings,
 )
 
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.notifications]

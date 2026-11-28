@@ -103,7 +103,7 @@ def test_server_roster_hydrated_once_per_message(monkeypatch):
     )
 
     harness = _Harness(_mixed_mentions())
-    result = harness.create_notifications(
+    harness.create_notifications(
         message_id=1,
         author_id=AUTHOR_ID,
         conversation_id=2,

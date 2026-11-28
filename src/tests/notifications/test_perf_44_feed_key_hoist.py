@@ -90,7 +90,6 @@ def test_feed_keeps_per_row_integrity_check(
     notification_manager, auth_manager, messaging_manager, wired_send_path, fake_crypto
 ):
     """A tampered row fails its own tag check without affecting neighbours."""
-    from src.utils import encryption as enc
 
     owner = auth_manager.register(
         username="perf44iowner",

@@ -11,7 +11,6 @@ Scalar/attribute assertions only; no real Valkey and no sleeps.
 
 import json
 
-import src.core.database.cache.bounded as bounded_mod
 import src.core.database.cache.decorators as decorators
 import src.core.database.valkey_client.json as vjson
 from src.core.database.cache.base import _mem_cache

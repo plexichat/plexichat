@@ -14,7 +14,6 @@ Usage:
 """
 
 import asyncio
-import json
 import math
 import threading
 from typing import Any, Optional
@@ -27,7 +26,7 @@ from .session import SessionManager
 from .dispatcher import GatewayDispatcher
 from src.core.events.dedupe import CrossWorkerDedupe, cross_worker_dedupe
 from src.utils.system_alerts import record_system_alert as _record_system_alert
-from .boundaries import decode_cross_worker_envelope, decode_cross_worker_event
+from .boundaries import decode_cross_worker_event
 from src.core.security.hardening import HardeningViolation
 
 __all__ = [

@@ -70,7 +70,7 @@ def test_script_failure_leaves_no_partial_shared_state(monkeypatch):
     stub = _AtomicValkey()
     stub.fail_script = True
     mgr = _manager(monkeypatch, stub)
-    conn = _held_connection(mgr)
+    _held_connection(mgr)
 
     assert mgr.remove_connection(CONN_ID) is None
 

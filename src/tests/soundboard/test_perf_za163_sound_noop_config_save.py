@@ -75,7 +75,6 @@ def test_identical_sound_config_save_skips_write_and_eviction(monkeypatch):
     db = _CountingDB(_row())
     mgr, invalidations = _manager(monkeypatch, db)
 
-    warm = len(db.calls)
     writes = sum(1 for c in db.calls if c[0] == "execute")
 
     mgr.update_sound(

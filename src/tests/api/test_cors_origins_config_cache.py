@@ -8,7 +8,6 @@ policy. These tests pin that two requests through the gate produce exactly one
 config parse, and that an unchanged allowlist still gates the exact match.
 """
 
-import pytest
 
 import utils.config as config
 from src.api.config import get_api_config

@@ -21,7 +21,6 @@ import src.api as api
 from src.api.routes import artifacts_helpers as helpers
 from src.api.routes.artifacts.routes import crud
 from src.core.artifacts.capabilities import CapabilityInfo, CapabilityState
-from src.core.artifacts.models import ArtifactType
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.unit]
 

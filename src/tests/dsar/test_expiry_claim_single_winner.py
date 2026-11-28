@@ -16,7 +16,6 @@ Run with: pytest src/tests/dsar/test_expiry_claim_single_winner.py -q -n 0
 
 import time
 
-import pytest
 
 from src.core.dsar.harvester import DSARHarvester
 

@@ -73,7 +73,6 @@ class TestExportStorageEncryption:
 
     @staticmethod
     def _generator(monkeypatch, tmp_path, **overrides):
-        import os
         from unittest.mock import patch
 
         import utils.config as config

@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from fastapi import HTTPException
 
 import src.api as api
 from src.api.routes.channels.invites import ChannelInvitesMixin

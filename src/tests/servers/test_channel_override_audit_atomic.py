@@ -9,7 +9,6 @@ audit row -- a privilege/state inconsistency. The override write and its audit
 row must be committed atomically.
 """
 
-import sqlite3
 
 import pytest
 

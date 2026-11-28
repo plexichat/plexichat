@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import pytest
 from fastapi import HTTPException
 
 from src.api.schemas.admin import ForceLogoutRequest

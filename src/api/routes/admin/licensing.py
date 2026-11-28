@@ -490,7 +490,6 @@ async def apply_license(request: Request, body: Optional[LicenseKey] = None):
         }
 
     import base64
-    import json
 
     try:
         decoded = base64.b64decode(raw_key, validate=True)

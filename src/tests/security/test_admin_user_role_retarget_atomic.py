@@ -15,7 +15,6 @@ import asyncio
 import json
 import sqlite3
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest

@@ -18,7 +18,6 @@ import pytest
 
 import utils.logger as logger_mod
 from src.core.search.exceptions import SearchBackendError
-from src.core.search.indexer import meilisearch as ms_mod
 from src.core.search.indexer.meilisearch import MeilisearchIndexer
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]

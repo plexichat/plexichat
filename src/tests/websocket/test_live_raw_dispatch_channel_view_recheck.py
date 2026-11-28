@@ -112,7 +112,7 @@ async def test_live_raw_voice_frame_kept_when_view_intact(
 @pytest.mark.asyncio
 async def test_live_raw_scope_less_frame_unaffected(session_manager, mock_websocket):
     """Frames with no channel/conversation id keep their existing behaviour."""
-    viewer = _connect(session_manager, mock_websocket, VIEWER)
+    _connect(session_manager, mock_websocket, VIEWER)
     dispatcher = GatewayDispatcher(session_manager=session_manager)
 
     with (

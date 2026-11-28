@@ -6,6 +6,14 @@ from typing import Optional, List, Dict, Any
 from src.core.base import SnowflakeID
 from src.core.database import cached
 
+from ...channel_access_cache import get_channel_access_cache
+from ...permission_utils import (
+    calculate_base_permissions,
+    apply_channel_overrides,
+    has_permission as check_permission,
+)
+from .protocol import RoleHandlerProtocol
+
 # --- Bounded decode of the cross-worker permission cache -------------------
 # ``perms:{user}:{server}:{channel}`` is written into the shared Valkey cache
 # by whichever worker resolved it (``cache_set`` at the end of
@@ -204,14 +212,6 @@ def _read_prefixed_shared_permissions(
                 return decode_prefixed_permissions(raw)
     return decode_prefixed_permissions(cache_get(shared_key))
 
-
-from ...channel_access_cache import get_channel_access_cache
-from ...permission_utils import (
-    calculate_base_permissions,
-    apply_channel_overrides,
-    has_permission as check_permission,
-)
-from .protocol import RoleHandlerProtocol
 
 # Bulk override hydration must never bind an unbounded IN list: SQLite caps
 # variables per statement (~999) and a giant IN list also gives the planner a

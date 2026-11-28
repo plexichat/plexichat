@@ -114,7 +114,7 @@ def _queue(db):
 def test_claim_is_bounded_and_owner_tagged():
     db = _LeaseDB()
     worker = _queue(db)
-    rid = db.enqueue()
+    db.enqueue()
 
     claimed = worker.get_pending_retries()
     assert len(claimed) == 1

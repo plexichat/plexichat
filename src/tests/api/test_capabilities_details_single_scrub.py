@@ -68,7 +68,7 @@ def test_warm_response_also_serializes_once(monkeypatch):
 
 
 def test_single_scrub_output_matches_double_scrub_output(monkeypatch):
-    calls = _count_scrubs(monkeypatch)
+    _count_scrubs(monkeypatch)
 
     payload = caps._get_capabilities_payload()
     response = caps.bound_capabilities(payload)
