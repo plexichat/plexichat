@@ -1,3 +1,5 @@
+import hashlib
+
 from fastapi import HTTPException
 
 import src.api as api
@@ -30,6 +32,33 @@ def require_user_token(current_user) -> None:
         )
 
 
+
+# Bot-token cache keys are assembled by joining caller-influenced fragments
+# with ``:`` (and are later used to build SCAN-based invalidation globs). A
+# raw value containing the delimiter could forge additional key segments --
+# colliding with a *different* call's key -- and a value containing glob
+# metacharacters could widen an eviction. Render every fragment as exactly one
+# bounded, delimiter-free, glob-inert segment. Safe decimal ids pass through
+# unchanged so existing invalidation patterns keep matching.
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _cache_key_segment(value: object) -> str:
+    """Encode ``value`` as a single bounded, delimiter-free key segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
 def authenticated_cache_key(prefix: str):
     """Build a cache key that partitions entries by the *credential* used.
 
@@ -53,13 +82,17 @@ def authenticated_cache_key(prefix: str):
         if getattr(token, "token_type", None) != "bot":
             return generate_cache_key(prefix, *passthrough, **kwargs)
 
-        extras = [str(a) for a in passthrough if a is not token]
+        extras = [
+            _cache_key_segment(a) for a in passthrough if a is not token
+        ]
         extras.extend(
-            f"{k}={v}" for k, v in sorted(kwargs.items()) if k != "current_user"
+            f"{_cache_key_segment(k)}={_cache_key_segment(v)}"
+            for k, v in sorted(kwargs.items())
+            if k != "current_user"
         )
         key = (
-            f"{prefix}:bot:{getattr(token, 'account_id', '')}"
-            f":{getattr(token, 'user_id', '')}"
+            f"{prefix}:bot:{_cache_key_segment(getattr(token, 'account_id', ''))}"
+            f":{_cache_key_segment(getattr(token, 'user_id', ''))}"
         )
         return f"{key}:{':'.join(extras)}" if extras else key
 
