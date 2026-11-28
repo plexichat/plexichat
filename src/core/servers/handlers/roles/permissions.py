@@ -84,6 +84,126 @@ def _read_shared_permissions(cache_key: str) -> Optional[Dict[str, bool]]:
                 return decode_cached_permissions(raw)
     return decode_cached_permissions(cache_get(cache_key))
 
+# --- Bounded decode of the PREFIXED shared permission cache ---------------
+# ``srv_permission:perms:*`` is a second, independent peer-writable copy of the
+# SAME permission map held in the bare ``perms:*`` tier bounded above. It is
+# written by ``_cache_set`` on every worker and read back by the generic
+# ``cache_get`` (``get_json`` -> unbounded ``json.loads`` + ``reconstruct_object``).
+# ``get_permissions`` used to trust that read verbatim as an authoritative
+# permission map, so a stale or peer-poisoned value reached an authz decision
+# with no byte/shape bound. Decode this tier under hard byte/depth/node/key/
+# string/sequence ceilings and fail closed (``None`` -> recompute from rows).
+MAX_PREFIXED_PERMISSION_BYTES = 32 * 1024
+MAX_PREFIXED_PERMISSION_DEPTH = 8
+MAX_PREFIXED_PERMISSION_NODES = 1024
+MAX_PREFIXED_PERMISSION_KEYS = 256
+MAX_PREFIXED_PERMISSION_KEY_CHARS = 128
+MAX_PREFIXED_PERMISSION_STRING_CHARS = 4096
+MAX_PREFIXED_PERMISSION_ITEMS = 256
+
+
+def decode_prefixed_permissions(raw: Any) -> Optional[Dict[str, bool]]:
+    """Return a bounded prefixed-cache permission map, or ``None`` on violation.
+
+    The raw byte ceiling is applied BEFORE ``json.loads`` can allocate for the
+    text; the decoded tree is walked with bounded depth/nodes/key and string
+    widths so a small but hostile shape cannot pin hydration either. Only a
+    flat mapping of short string keys to genuine booleans is accepted -- a
+    truthy string/int can never be laundered into a grant. Never returns the
+    caller's object: the top-level mapping is a fresh copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if len(encoded) > MAX_PREFIXED_PERMISSION_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or len(value) > MAX_PREFIXED_PERMISSION_KEYS:
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if (
+            nodes > MAX_PREFIXED_PERMISSION_NODES
+            or depth > MAX_PREFIXED_PERMISSION_DEPTH
+        ):
+            return None
+        if isinstance(item, dict):
+            if len(item) > MAX_PREFIXED_PERMISSION_KEYS:
+                return None
+            for key, child in item.items():
+                if (
+                    not isinstance(key, str)
+                    or len(key) > MAX_PREFIXED_PERMISSION_KEY_CHARS
+                ):
+                    return None
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_PREFIXED_PERMISSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_PREFIXED_PERMISSION_ITEMS:
+                return None
+            for child in item:
+                if (
+                    isinstance(child, (str, bytes, bytearray))
+                    and len(child) > MAX_PREFIXED_PERMISSION_STRING_CHARS
+                ):
+                    return None
+                stack.append((child, depth + 1))
+        elif isinstance(item, (str, bytes, bytearray)):
+            if len(item) > MAX_PREFIXED_PERMISSION_STRING_CHARS:
+                return None
+    result: Dict[str, bool] = {}
+    for key, allowed in value.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > MAX_PREFIXED_PERMISSION_KEY_CHARS
+            or not isinstance(allowed, bool)
+        ):
+            return None
+        result[key] = allowed
+    return result
+
+
+def _read_prefixed_shared_permissions(
+    shared_key: str,
+) -> Optional[Dict[str, bool]]:
+    """Read one prefixed permission snapshot through the bounded decoder.
+
+    Prefer the raw GET so the byte ceiling is enforced before any JSON parse;
+    fall back to ``cache_get`` for minimal clients and for the process-local
+    memory tier, decoding the returned value under the same shape bounds. Any
+    error or violation is a miss and makes the caller recompute from rows.
+    """
+    from src.core.database import cache_get, get_valkey_client, valkey_available
+
+    if valkey_available():
+        client = get_valkey_client()
+        if client is not None and hasattr(client, "get"):
+            try:
+                raw = client.get(shared_key)
+            except Exception:
+                raw = None
+            if raw is not None:
+                return decode_prefixed_permissions(raw)
+    return decode_prefixed_permissions(cache_get(shared_key))
+
+
 from ...channel_access_cache import get_channel_access_cache
 from ...permission_utils import (
     calculate_base_permissions,
@@ -218,10 +338,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
         """Get all permissions for a user in a server/channel (cached in Valkey)."""
         cache_key = f"perms:{user_id}:{server_id}:{channel_id or 0}"
 
-        # 1. Try internal memory first
-        mem_cached = self.manager._cache_get(
-            self.manager._permission_cache_prefix, cache_key
-        )
+        # 1. Read the PREFIXED shared tier through a bounded decoder.
+        # ``srv_permission:perms:{user}:{server}:{channel}`` is a second,
+        # peer-writable copy of this authoritative permission map, written by
+        # ``_cache_set`` on every worker and read back by siblings through the
+        # generic ``cache_get`` -> ``get_json`` -> unbounded ``json.loads``
+        # path. That path used to be returned verbatim as an authz decision
+        # with no byte/shape bound at all. Decode under hard ceilings instead.
+        prefix = self.manager._permission_cache_prefix
+        shared_key = f"{prefix}{self.manager._permission_cache_key(prefix, cache_key)}"
+        mem_cached = _read_prefixed_shared_permissions(shared_key)
         if mem_cached is not None:
             return mem_cached
 
