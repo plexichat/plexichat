@@ -1,5 +1,6 @@
 import importlib
 import json
+import os
 import dataclasses
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Union, cast
@@ -95,6 +96,10 @@ class ValkeyClientBase:
         self._pubsub_handle: Any = None
         self._connected = False
         self._aconnected = False
+        # GLIDE handles belong to the process that created them. Keep
+        # the owner pid so a pre-fork singleton is never reused by a
+        # child process (its sockets/pool would be shared).
+        self._owner_pid = os.getpid()
 
         self.host = self.config.get("host", "localhost")
         try:
@@ -288,6 +293,23 @@ class ValkeyClientBase:
     def set_worker_id(self, worker_id: str) -> None:
         self.worker_id = worker_id
         logger.debug(f"GLIDE client worker ID set to: {worker_id}")
+
+    def detach_after_fork(self) -> None:
+        """Forget handles inherited across ``fork()`` without closing them.
+
+        A GLIDE handle owns sockets opened in the parent process. Calling
+        ``close()`` from a child would make the child operate on the
+        parent's socket, so the inherited references are only dropped
+        here. A later ``connect()``/``aconnect()`` opens this worker's
+        own handles. The owner pid is rebound so the singleton cannot
+        mistake this object for a still-valid parent handle.
+        """
+        self._client = None
+        self._aclient = None
+        self._pubsub_handle = None
+        self._connected = False
+        self._aconnected = False
+        self._owner_pid = os.getpid()
 
     def _ensure_connected(self):
         if not self.enabled:
