@@ -865,9 +865,10 @@ def _is_pattern(pattern: str) -> bool:
     Excel.
     """
     i = 0
-    while i < len(pattern):
+    pattern_len = len(pattern)
+    while i < pattern_len:
         char = pattern[i]
-        if char == "~" and i + 1 < len(pattern) and pattern[i + 1] in ("*", "?", "~"):
+        if char == "~" and i + 1 < pattern_len and pattern[i + 1] in ("*", "?", "~"):
             return True
         if char in ("*", "?"):
             return True
