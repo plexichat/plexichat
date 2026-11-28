@@ -16,6 +16,15 @@ from ..models import SignedUrl
 from ..exceptions import SigningError, SignatureExpiredError, SignatureInvalidError
 
 
+# A signed URL is a bearer credential. ``expires_in`` is a caller-supplied
+# signing input with no natural ceiling, so bound the effective lifetime
+# at mint time instead of trusting every caller (and every future one) to
+# pick a sane window. The attachment-serving route enforces the same
+# ceiling when *accepting* a signature; keeping it here also bounds native
+# S3 presigns, which never pass through that route at all.
+MAX_SIGNED_URL_EXPIRY_SECONDS = 24 * 60 * 60
+
+
 class UrlSigner:
     """URL signing with HMAC-SHA256 and expiration."""
 
@@ -31,7 +40,7 @@ class UrlSigner:
             raise SigningError("Secret key is required")
 
         self._secret_key = secret_key.encode("utf-8")
-        self._default_expiry = default_expiry
+        self._default_expiry = min(default_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
 
     def sign_url(
         self,
@@ -92,6 +101,10 @@ class UrlSigner:
     ) -> SignedUrl:
         """Compute a signed URL without the per-request coalescing layer."""
         expiry_seconds = expires_in or self._default_expiry
+        # Clamp only the upper edge: a negative (already-expired) value
+        # must keep producing an expired URL, never be widened.
+        if expiry_seconds > MAX_SIGNED_URL_EXPIRY_SECONDS:
+            expiry_seconds = MAX_SIGNED_URL_EXPIRY_SECONDS
         now_ms = int(time.time() * 1000)
         expires_at = now_ms + (expiry_seconds * 1000)
 
