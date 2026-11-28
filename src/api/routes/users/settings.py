@@ -15,6 +15,24 @@ from src.core.database import cached
 from src.core.database.cache.operations import invalidate_cached
 from .helpers import authenticated_cache_key, require_user_token
 
+# PATCH /@me/messaging-settings forwards every key returned by ``model_dump``
+# to ``update_user_message_settings(**update_data)``. Keep the writable field
+# set explicit at the boundary: a widened schema (``extra='allow'``) or a
+# direct handler call must not turn this PATCH into a mass-assignment primitive
+# (``is_admin``, ``role``, ``permissions``, ``user_id``, ...).
+_MESSAGING_SETTINGS_UPDATE_FIELDS = frozenset(
+    {
+        "read_receipts_enabled",
+        "typing_indicators_enabled",
+        "compact_messages_enabled",
+        "allow_dms_from",
+        "auto_create_dms",
+        "max_message_length",
+        "max_attachment_size",
+        "max_attachments_per_message",
+    }
+)
+
 
 class SettingsMixin:
     @cached(
@@ -68,6 +86,17 @@ class SettingsMixin:
 
         try:
             update_data = body.model_dump(exclude_unset=True)
+            unknown = set(update_data) - _MESSAGING_SETTINGS_UPDATE_FIELDS
+            if unknown:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": {
+                            "code": 400,
+                            "message": "Invalid messaging settings fields",
+                        }
+                    },
+                )
             settings = messaging.update_user_message_settings(
                 user_id=current_user.user_id, **update_data
             )
@@ -81,6 +110,8 @@ class SettingsMixin:
                 )
             )
             return MessagingSettingsResponse.model_validate(settings)
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(
                 f"Failed to update messaging settings for user {current_user.user_id}: {e}",
