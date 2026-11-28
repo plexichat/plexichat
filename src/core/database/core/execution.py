@@ -193,6 +193,23 @@ def _query_reads_auth_token_state(query: str) -> bool:
     return bool(_AUTH_TOKEN_STATE_TABLE_RE.search(query))
 
 
+# WebSocket gateway tickets are single-use bearer credentials delegated by an
+# auth session: ``_verify_ws_ticket`` (and its LifecycleMixin mirror) reads the
+# ``used`` flag from ``auth_ws_tickets`` and gates the gateway handshake on it.
+# The per-instance query cache has no cross-worker invalidation -- a sibling
+# worker consuming the ticket, or revoking the parent session on logout, cannot
+# clear this instance's cached ``used = 0`` row. A burned ticket, or a ticket
+# minted from a session that has since been logged out, would therefore stay
+# redeemable here until the short cache TTL expired. Reads touching this table
+# bypass both the lookup and the fill, like API-token revocation state.
+_WS_TICKET_STATE_TABLE_RE = re.compile(r"\bauth_ws_tickets\b", re.IGNORECASE)
+
+
+def _query_reads_ws_ticket_state(query: str) -> bool:
+    """True when a SELECT reads gateway-ticket single-use credential state."""
+    return bool(_WS_TICKET_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -766,6 +783,7 @@ class DatabaseExecutionMixin:
         cacheable = not (
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -836,6 +854,7 @@ class DatabaseExecutionMixin:
         cacheable = not (
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
