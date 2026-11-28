@@ -210,6 +210,25 @@ def _query_reads_ws_ticket_state(query: str) -> bool:
     return bool(_WS_TICKET_STATE_TABLE_RE.search(query))
 
 
+# OAuth access/refresh tokens carry the bearer credential and its revocation
+# state in ``app_oauth_tokens``. ``OAuth2Flow.verify_access_token`` uses the
+# row's ``revoked`` flag directly as the authentication verdict, while other
+# credential transitions (password change/reset, admin lock, client-secret
+# rotation, ``revoke_token``) commit ``revoked = 1`` from sibling workers. Those
+# writes cannot invalidate this instance's private query-result cache, so a
+# warm ``revoked = 0`` row kept a dead bearer authenticating until the short
+# TTL expired. Reads touching the table are classified as auth state and
+# bypass both the lookup and the fill. Word-boundary matching fails closed:
+# an over-match only disables a short-lived cache, an under-match would
+# re-open the revoked-token window.
+_OAUTH_TOKEN_STATE_TABLE_RE = re.compile(r"\bapp_oauth_tokens\b", re.IGNORECASE)
+
+
+def _query_reads_oauth_token_state(query: str) -> bool:
+    """True when a SELECT reads OAuth access/refresh token credential state."""
+    return bool(_OAUTH_TOKEN_STATE_TABLE_RE.search(query))
+
+
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -784,6 +803,7 @@ class DatabaseExecutionMixin:
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
             or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
         )
         cache_key = f"one:{query}:{params}"
 
@@ -855,6 +875,7 @@ class DatabaseExecutionMixin:
             _query_reads_webhook_credentials(query)
             or _query_reads_auth_token_state(query)
             or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
         )
         cache_key = f"all:{query}:{params}"
 
