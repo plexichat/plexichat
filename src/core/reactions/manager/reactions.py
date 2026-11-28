@@ -54,6 +54,43 @@ AND (SELECT COUNT(DISTINCT CASE WHEN rr.user_id = ? THEN rr.emoji END)
 """
 
 
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    ``ReactionOpsMixin`` is also reachable via the module-level
+    ``reactions.remove_all_reactions*`` helpers, so its ``user_id`` argument is
+    caller-controlled. A forged value would attribute a privileged bulk
+    removal to the wrong actor in the permanent, tamper-evident audit trail.
+    Prefer the identity the auth middleware bound to this request; retain the
+    explicit value only for non-request callers (workers, internal calls and
+    test doubles). This mirrors the pin/unpin and artifact-read sinks.
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
 def _audit_reaction_removal(
     action: str,
     actor_id: Any,
@@ -433,7 +470,7 @@ class ReactionOpsMixin(ReactionProtocol):
         # supplied by the caller.
         _audit_reaction_removal(
             "reactions.clear_all",
-            user_id,
+            _server_authoritative_actor(user_id),
             message_id,
             {
                 "removed": count,
@@ -505,7 +542,7 @@ class ReactionOpsMixin(ReactionProtocol):
         # server-authoritative actor and only validated/server-derived facts.
         _audit_reaction_removal(
             "reactions.remove_all_for_emoji",
-            user_id,
+            _server_authoritative_actor(user_id),
             message_id,
             {
                 "removed": count,
