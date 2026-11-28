@@ -369,11 +369,23 @@ async def get_channel_messages(
             }
         )
         author_cache = {}  # {str(user_id): {"username": str, "avatar_url": str, "badges": list}}
-        if auth and author_ids:
+        # These three enrichment reads are independent: each is keyed only by
+        # the message rows the already-authorized channel lookup returned (plus
+        # the verified viewer id for the poll map), and each fills a disjoint
+        # field. Resolving them together under asyncio.gather removes three
+        # serialized threadpool round trips from the message-list hot path.
+        # Every per-field fallback lives inside its own helper/coroutine and
+        # stays intact, as does the viewer id that scopes poll authz.
+        async def _resolve_authors() -> dict:
+            cache = {}
+            if not auth or not author_ids:
+                return cache
             try:
-                users = await run_in_threadpool(auth.get_user_profiles_bulk, author_ids)
-                # Ensure all keys in author_cache are strings for consistent lookup
-                author_cache = {
+                users = await run_in_threadpool(
+                    auth.get_user_profiles_bulk, author_ids
+                )
+                # Ensure all keys are strings for consistent lookup
+                cache = {
                     str(uid): {
                         "username": u["username"],
                         "avatar_url": u.get("avatar_url"),
@@ -383,15 +395,33 @@ async def get_channel_messages(
                 }
             except Exception as user_error:
                 logger.debug(f"message list author enrichment failed: {user_error}")
+            return cache
 
         # Get media module once (URL signing + attachment hydration below).
         media_mod = api.get_media()
 
-        # Resolve attachment file ids in one batched lookup so serialization
-        # never falls back to a per-attachment get_file_by_filename() query.
-        # Shared with the pins/search routes, which had the same N+1.
-        await run_in_threadpool(
-            batch_attachment_file_ids, messages, media_mod=media_mod
+        async def _resolve_attachment_file_ids() -> None:
+            # Resolve attachment file ids in one batched lookup so serialization
+            # never falls back to a per-attachment get_file_by_filename() query.
+            # Shared with the pins/search routes, which had the same N+1.
+            await run_in_threadpool(
+                batch_attachment_file_ids, messages, media_mod=media_mod
+            )
+
+        async def _resolve_poll_results():
+            # Resolve every poll on the page for this viewer in ONE bounded
+            # batch instead of one get_results() call per poll-bearing message.
+            return await run_in_threadpool(
+                batch_poll_results,
+                messages,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            )
+
+        author_cache, _, poll_results_map = await asyncio.gather(
+            _resolve_authors(),
+            _resolve_attachment_file_ids(),
+            _resolve_poll_results(),
         )
 
         # Fetch reactions for all messages in a single batch query (avoids N+1)
@@ -474,15 +504,9 @@ async def get_channel_messages(
             embeds_mod=api.get_embeds(),
         )
 
-        # Resolve every poll on the page for this viewer in ONE bounded batch
-        # instead of one get_results() call (and ~8 SQL round trips) per
-        # poll-bearing message during serialization.
-        poll_results_map = await run_in_threadpool(
-            batch_poll_results,
-            messages,
-            current_user.user_id,
-            polls_mod=api.get_polls(),
-        )
+        # Poll results were resolved together with the other page enrichment
+        # reads above (still viewer-scoped and unchanged); see the gather near
+        # the start of the enrichment block.
 
         result = []
         for m in messages:
