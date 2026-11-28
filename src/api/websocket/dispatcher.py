@@ -62,6 +62,12 @@ _CHANNEL_EXISTS_UNSET = object()
 #: ``None`` is a legitimate (scope-less) verdict, so it cannot double as unset.
 _REPLAY_SCOPE_UNSET = object()
 
+#: Fan-out-supplied PRESENCE_UPDATE block verdict. ``None`` means "no usable
+#: authority"; ``_PRESENCE_BLOCK_FAIL_CLOSED`` means the authority raised at
+#: delivery time and every recipient must be withheld (fail closed).
+_PRESENCE_BLOCK_UNSET = object()
+_PRESENCE_BLOCK_FAIL_CLOSED = object()
+
 
 # The LIVE fan-out gate re-checks EVERY recipient's current channel access
 # (``_live_dispatch_authorized``). For a server channel that re-check opens with
@@ -359,6 +365,55 @@ def _live_dm_blocked(recipient_id: Optional[int], actor_id: Optional[int]) -> bo
         return False
 
 
+def _frame_event_type_name(event: Optional[Event]) -> Optional[str]:
+    """Stable string event type of an Event (``None`` for raw frames)."""
+    if event is None:
+        return None
+    etype = getattr(event, "event_type", None)
+    return getattr(etype, "value", etype)
+
+
+def _live_presence_blocked_ids(actor_id: Optional[int]) -> Any:
+    """CURRENT block list of a PRESENCE_UPDATE actor at the delivery boundary.
+
+    ``PRESENCE_UPDATE`` is a scope-less fan-out: its audience was filtered for
+    blocks only when the snapshot was resolved, so a block established after
+    that snapshot still delivered the actor's private ``custom_status`` on an
+    open socket. Re-check the authoritative bulk ``get_all_blocked_ids`` view
+    here and let the per-recipient gate enforce it.
+
+    Returns ``None`` when there is no actor or no usable authority (the
+    surrounding LIVE fallback policy, including the existing pairwise
+    ``is_blocked_by_either`` gate, still applies); a ``frozenset`` of verified
+    blocked ids on success; and ``_PRESENCE_BLOCK_FAIL_CLOSED`` when a wired
+    authority raises, so every recipient is withheld rather than leaking a
+    private presence frame through an unavailable block store.
+    """
+    if not isinstance(actor_id, int) or isinstance(actor_id, bool):
+        return None
+    try:
+        import src.api as api
+
+        relationships = api.get_relationships() if api is not None else None
+    except Exception:
+        return None
+    if relationships is None:
+        return None
+    checker = getattr(relationships, "get_all_blocked_ids", None)
+    if not callable(checker):
+        return None
+    try:
+        blocked = checker(actor_id)
+    except Exception as e:
+        logger.debug(f"Live presence block re-check failed for user {actor_id}: {e}")
+        return _PRESENCE_BLOCK_FAIL_CLOSED
+    if not isinstance(blocked, (list, tuple, set, frozenset)):
+        # An unusable answer cannot vouch for the audience; defer to the
+        # pairwise two-way block gate instead of trusting malformed data.
+        return None
+    return frozenset(uid for uid in blocked if type(uid) is int)
+
+
 #: Sentinel for ``_live_dispatch_authorized(thread_members=...)``: the caller
 #: did not pre-resolve the private-thread roster, so the gate resolves it once
 #: for its own connection. Explicit ``None`` means "not a private thread".
@@ -644,6 +699,14 @@ class GatewayDispatcher:
                 live_actor_id = _coerce_envelope_scope_id(event.data.get(_actor_key))
                 if live_actor_id is not None:
                     break
+        # PRESENCE_UPDATE is a scope-less fan-out whose snapshot audience
+        # filtered blocks only at resolution time. Re-check the actor's CURRENT
+        # block list ONCE for the whole fan-out and hand the verdict to the
+        # per-recipient gate, so a just-blocked party is withheld on every open
+        # socket (fail closed when the wired authority raises).
+        presence_blocked = _PRESENCE_BLOCK_UNSET
+        if _frame_event_type_name(event) == "PRESENCE_UPDATE":
+            presence_blocked = _live_presence_blocked_ids(live_actor_id)
         # The membership-agnostic channel-existence probe is identical for
         # every recipient. Resolve it once for the whole fan-out instead of
         # once per connection; the viewer-specific get_channel() re-check
@@ -664,6 +727,7 @@ class GatewayDispatcher:
                 thread_members=live_thread_members,
                 event=event,
                 channel_exists_verdict=fanout_channel_exists,
+                presence_blocked=presence_blocked,
             ):
                 logger.debug(
                     f"Dropping live {event.event_type.value} for connection "
@@ -1244,6 +1308,7 @@ class GatewayDispatcher:
         thread_members: Any = _THREAD_MEMBERS_UNSET,
         event: Optional[Event] = None,
         channel_exists_verdict: Any = _CHANNEL_EXISTS_UNSET,
+        presence_blocked: Any = _PRESENCE_BLOCK_UNSET,
     ) -> bool:
         """Authoritative per-dispatch re-check for a LIVE connection.
 
@@ -1271,6 +1336,35 @@ class GatewayDispatcher:
         so a replaced authority cannot inherit another source's verdict;
         without a matching pair the gate probes as before.
         """
+        # PRESENCE_UPDATE is a scope-less fan-out whose snapshot audience was
+        # block-filtered only at resolution time. The bulk block verdict is
+        # resolved once per fan-out and enforced per recipient here: a verified
+        # block (or an unavailable authority, fail closed) withholds the
+        # actor's private presence frame from every open socket.
+        _skip_pairwise_block = False
+        _frame_type = _frame_event_type_name(event)
+        if _frame_type == "PRESENCE_UPDATE":
+            verdict = presence_blocked
+            if verdict is _PRESENCE_BLOCK_UNSET:
+                verdict = _live_presence_blocked_ids(actor_id)
+            if verdict is _PRESENCE_BLOCK_FAIL_CLOSED:
+                return False
+            if verdict is not None:
+                if (
+                    isinstance(user_id, int)
+                    and not isinstance(user_id, bool)
+                    and user_id in verdict
+                ):
+                    return False
+                # A conclusive bulk verdict decides this arm; do not consult
+                # the pairwise checker for the same frame.
+                _skip_pairwise_block = True
+        elif _frame_type == "NOTIFICATION_UPDATE":
+            # Badge/alert frames are not actor-private snapshots: unlike
+            # presence they carry no private payload gated on a live block
+            # relation, so the optional block authority is not consulted.
+            _skip_pairwise_block = True
+
         # A two-way block can be established after the producer resolved its
         # audience: the router and private-channel emitters filter blocks at
         # emit time, as do server-channel typing and presence targets. That
@@ -1282,7 +1376,7 @@ class GatewayDispatcher:
         # very top of this choke point so every frame carrying an actor is
         # covered. An unwired/raising source keeps the surrounding LIVE
         # fallback policy.
-        if _live_dm_blocked(user_id, actor_id):
+        if not _skip_pairwise_block and _live_dm_blocked(user_id, actor_id):
             return False
         if scope is None:
             return True
