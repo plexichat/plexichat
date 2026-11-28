@@ -90,13 +90,50 @@ def _field_policy(field):
     return scan(field.annotation)
 
 
+# ``_adapter`` runs for every (field, hostile-value) parameter combination.
+# The annotation comes from a static model field declaration and never changes
+# at runtime, so rebuilding ``Annotated[...]`` plus a ``TypeAdapter`` each time
+# only recompiles the same Pydantic core schema. Keep one adapter per field at
+# module scope instead.
+_ADAPTER_CACHE: dict = {}
+
+
 def _adapter(model, field_name):
-    field = model.model_fields[field_name]
-    metadata = tuple(field.metadata)
-    annotation = (
-        Annotated[field.annotation, *metadata] if metadata else field.annotation
-    )
-    return TypeAdapter(annotation)
+    key = (model, field_name)
+    adapter = _ADAPTER_CACHE.get(key)
+    if adapter is None:
+        field = model.model_fields[field_name]
+        metadata = tuple(field.metadata)
+        annotation = (
+            Annotated[field.annotation, *metadata] if metadata else field.annotation
+        )
+        adapter = TypeAdapter(annotation)
+        _ADAPTER_CACHE[key] = adapter
+    return adapter
+
+
+def test_adapter_is_a_reused_module_level_singleton(monkeypatch):
+    """The field schema is static, so _adapter builds each adapter only once."""
+    model, field_name = URL_FIELDS[0][1], URL_FIELDS[0][2]
+    key = (model, field_name)
+    _ADAPTER_CACHE.pop(key, None)
+
+    built = []
+    real_type_adapter = TypeAdapter
+
+    def counting_type_adapter(annotation):
+        built.append(annotation)
+        return real_type_adapter(annotation)
+
+    monkeypatch.setitem(_adapter.__globals__, "TypeAdapter", counting_type_adapter)
+    try:
+        first = _adapter(model, field_name)
+        assert len(built) == 1
+        second = _adapter(model, field_name)
+        assert second is first
+        assert len(built) == 1
+    finally:
+        _ADAPTER_CACHE.pop(key, None)
 
 
 def test_every_url_field_declares_the_url_policy():
