@@ -51,6 +51,12 @@ class PubSubMixin(ValkeyClientBase):
             self._subscription_lock = threading.Lock()
             # Observability: channels refused because the cap was reached.
             self._subscription_drops = 0
+            # Handle the tracked channels were applied to. A reconnect can
+            # hand back a different client while the registry still lists
+            # every channel; Valkey does not carry subscriptions across that
+            # boundary. Tracking the owner lets subscribe() re-apply the
+            # whole set instead of leaving the node deaf to old channels.
+            self._subscription_client: Any = None
 
     def _channel_set(self, channels: Any) -> set:
         return {self._prefixed_key(self._sanitize_key(c)) for c in channels}
@@ -88,6 +94,42 @@ class PubSubMixin(ValkeyClientBase):
                 len(new),
             )
         return accepted
+
+    def _refresh_if_client_changed(self, client: Any) -> None:
+        """Re-apply tracked channels if the client handle was replaced.
+
+        Pub/sub subscriptions are connection-scoped. A connection drop can
+        hand us a fresh handle without going through ``connect`` (GLIDE
+        recreates its own handle, and callers may swap it directly), so the
+        new client knows nothing about the channels still in our registry.
+        ``subscribe`` dedupes against that registry and would otherwise send
+        only the newly requested channel -- every previously tracked
+        invalidation channel stays unsubscribed and the scaled node is
+        permanently stale. Refresh the whole tracked set on the current
+        handle first. A failed refresh propagates (fail closed): no new
+        channel is accepted while the listener's state is unknown.
+        """
+        self._ensure_subscription_state()
+        with self._subscription_lock:
+            needs_refresh = (
+                bool(self._subscriptions)
+                and getattr(self, "_subscription_client", None) is not None
+                and self._subscription_client is not client
+            )
+        if needs_refresh:
+            self.resubscribe()
+
+    async def _arefresh_if_client_changed(self, aclient: Any) -> None:
+        """Async counterpart of :meth:`_refresh_if_client_changed`."""
+        self._ensure_subscription_state()
+        with self._subscription_lock:
+            needs_refresh = (
+                bool(self._subscriptions)
+                and getattr(self, "_subscription_client", None) is not None
+                and self._subscription_client is not aclient
+            )
+        if needs_refresh:
+            await self.aresubscribe()
 
     # --- reconnection hooks ---------------------------------------------
 
@@ -154,6 +196,9 @@ class PubSubMixin(ValkeyClientBase):
             return self._pubsub_handle
 
         self._ensure_subscription_state()
+        # Re-apply channels tracked under a previous handle before deduping
+        # the new request; see _refresh_if_client_changed.
+        self._refresh_if_client_changed(client)
         with self._subscription_lock:
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
@@ -170,6 +215,7 @@ class PubSubMixin(ValkeyClientBase):
         with self._subscription_lock:
             for c in accepted:
                 self._subscriptions[c] = None
+            self._subscription_client = client
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE: {accepted}")
         return self._pubsub_handle
@@ -181,6 +227,9 @@ class PubSubMixin(ValkeyClientBase):
             return self._pubsub_handle
 
         self._ensure_subscription_state()
+        # Re-apply channels tracked under a previous handle before deduping
+        # the new request; see _arefresh_if_client_changed.
+        await self._arefresh_if_client_changed(aclient)
         with self._subscription_lock:
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
@@ -195,6 +244,7 @@ class PubSubMixin(ValkeyClientBase):
         with self._subscription_lock:
             for c in accepted:
                 self._subscriptions[c] = None
+            self._subscription_client = aclient
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE (async): {accepted}")
         return self._pubsub_handle
@@ -288,9 +338,16 @@ class PubSubMixin(ValkeyClientBase):
         try:
             client.subscribe(set(channels))
         except Exception as e:
+            # Fail closed: a node that cannot re-establish its invalidation
+            # subscriptions must not report itself as listening, or callers
+            # assume cross-worker revocations still reach it.
+            with self._subscription_lock:
+                self._listening = False
             logger.error(f"GLIDE RESUBSCRIBE failed: {e}")
             raise ValkeyOperationError(f"RESUBSCRIBE failed: {e}")
-        self._listening = True
+        with self._subscription_lock:
+            self._listening = True
+            self._subscription_client = client
         logger.info("Pub/sub resubscribed to %d channel(s)", len(channels))
         return len(channels)
 
@@ -305,9 +362,13 @@ class PubSubMixin(ValkeyClientBase):
         try:
             await aclient.subscribe(set(channels))
         except Exception as e:
+            with self._subscription_lock:
+                self._listening = False
             logger.error(f"GLIDE RESUBSCRIBE (async) failed: {e}")
             raise ValkeyOperationError(f"RESUBSCRIBE failed: {e}")
-        self._listening = True
+        with self._subscription_lock:
+            self._listening = True
+            self._subscription_client = aclient
         logger.info("Pub/sub async resubscribed to %d channel(s)", len(channels))
         return len(channels)
 
