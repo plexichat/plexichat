@@ -280,10 +280,19 @@ class TypingMixin(PresenceManagerBase):
             user_id: ID of the user
 
         Returns:
-            List of channel IDs that were cleared
+            List of channel IDs that were cleared (empty when the
+            authoritative shared teardown failed)
         """
         channels = self.get_user_typing_channels(user_id)
 
+        # Authoritative shared teardown runs FIRST and gates every local
+        # drop. Sibling workers read live typing state from these Valkey
+        # sets, so swallowing a broker failure here used to leave this
+        # user rendered as a phantom typist on every other worker while
+        # this worker dropped its local write claims, deleted the backing
+        # rows and reported every channel cleared. Fail closed: on any
+        # broker error keep ALL local state and report zero channels
+        # cleared so the disconnect can be retried.
         if valkey_available():
             client = get_valkey_client()
             if client:
@@ -293,6 +302,7 @@ class TypingMixin(PresenceManagerBase):
                     client.delete(f"typing:user:{user_id}")
                 except Exception as e:
                     logger.debug(f"Valkey clear_all_typing failed: {e}")
+                    return []
 
         # Drop every claim for this user on disconnect so a reconnect burst
         # always re-establishes the backing DB rows.
