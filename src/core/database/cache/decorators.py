@@ -229,23 +229,49 @@ def clear_flight_for_key(key: str) -> None:
         _swr_meta.pop(key, None)
 
 
+def _clear_flights_for_pattern_locked(pattern: str) -> None:
+    """Drop in-flight/SWR refresh state for ``pattern``. Caller holds the lock."""
+    import fnmatch
+
+    for key in [k for k in _swr_meta if fnmatch.fnmatch(str(k), pattern)]:
+        _swr_meta.pop(key, None)
+        _async_inflight.pop(key, None)
+        _sync_inflight.pop(key, None)
+
+
+def bump_generation_and_clear_flights(pattern: str) -> None:
+    """Bump the generation and drop matching in-flight refreshes, not L1.
+
+    Callers issuing an authoritative shared delete call this *before* the
+    delete so a refresh captured earlier cannot write stale data back while
+    the delete runs. The local L1 eviction is deliberately separate and must
+    only happen once the shared delete is known to have succeeded: a cached
+    read rehydrates a local miss from the shared copy, so dropping L1 first
+    lets a failed broker delete resurrect a value the caller invalidated.
+    """
+    global _invalidation_generation
+    with _flight_lock:
+        _invalidation_generation += 1
+        _clear_flights_for_pattern_locked(pattern)
+
+
+def clear_local_pattern(pattern: str) -> int:
+    """Drop matching local L1 entries without bumping the generation."""
+    with _flight_lock:
+        return mem_cache_clear_pattern(pattern)
+
+
 def clear_local_and_bump(pattern: str) -> int:
     """Drop matching L1/SWR state and bump the generation atomically.
 
-    Used by ``invalidate_pattern`` so a namespace invalidation (e.g. a reaction
-    mutation) also clears the local stale copies and in-flight refreshes for
-    that namespace, under the same lock the write path uses.
+    Kept for the offline path (no shared tier to reconcile) and callers that
+    want both operations under one lock.
     """
-    import fnmatch
-
     global _invalidation_generation
     with _flight_lock:
         count = mem_cache_clear_pattern(pattern)
         _invalidation_generation += 1
-        for key in [k for k in _swr_meta if fnmatch.fnmatch(str(k), pattern)]:
-            _swr_meta.pop(key, None)
-            _async_inflight.pop(key, None)
-            _sync_inflight.pop(key, None)
+        _clear_flights_for_pattern_locked(pattern)
         return count
 
 

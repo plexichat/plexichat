@@ -20,8 +20,10 @@ from .base import (
 )
 from .serialization import ensure_serializable, reconstruct_object
 from .decorators import (
+    bump_generation_and_clear_flights,
     clear_flight_for_key,
     clear_local_and_bump,
+    clear_local_pattern,
     get_cache_stats,
 )
 
@@ -147,28 +149,41 @@ def cache_get_many(keys):
 
 
 def invalidate_pattern(pattern: str) -> int:
-    """Invalidate all cache keys matching a pattern."""
-    mem_count = clear_local_and_bump(pattern)
+    """Invalidate all cache keys matching a pattern.
 
+    The authoritative shared delete runs BEFORE local L1 entries are dropped.
+    A cached read rehydrates a local miss from Valkey, so clearing L1 first
+    left a failed broker delete with a still-live shared copy: the very next
+    read (here or on a sibling worker) resurrected a value the caller had
+    already asked to invalidate. The generation is bumped up front so a
+    refresh captured before the delete cannot write stale data back while it
+    runs; the local eviction happens only once the shared delete succeeds.
+    """
     client = get_client()
     if not client or not is_available():
-        return mem_count
+        # No shared tier to reconcile: local eviction stays unconditional.
+        return clear_local_and_bump(pattern)
+
+    bump_generation_and_clear_flights(pattern)
 
     try:
         keys = client.keys(pattern)
+        count = 0
         if keys:
-            count = 0
             for start in range(0, len(keys), _INVALIDATE_DELETE_BATCH):
                 count += int(
                     client.delete(*keys[start : start + _INVALIDATE_DELETE_BATCH])
                 )
-            logger.debug(
-                f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
-            )
-            return count + mem_count
-        return mem_count
     except ValkeyOperationError as e:
         stats = get_cache_stats()
         stats["errors"] += 1
         logger.warning(f"Cache INVALIDATE pattern failed for {pattern}: {e}")
-        return mem_count
+        # The shared copy is still live: keep local L1 so both tiers agree and
+        # a subsequent miss cannot rehydrate an invalidated value (fail closed).
+        return 0
+
+    mem_count = clear_local_pattern(pattern)
+    logger.debug(
+        f"Cache INVALIDATE pattern '{pattern}': {count} keys from Valkey, {mem_count} from Memory"
+    )
+    return count + mem_count
