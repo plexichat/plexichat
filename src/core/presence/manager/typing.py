@@ -116,7 +116,8 @@ class TypingMixin(PresenceManagerBase):
             channel_id: ID of the channel
 
         Returns:
-            True if successful
+            True only when the shared Valkey record was torn down;
+            False on a broker failure, with local state kept for retry.
         """
         if valkey_available():
             client = get_valkey_client()
@@ -126,6 +127,12 @@ class TypingMixin(PresenceManagerBase):
                     client.srem(f"typing:user:{user_id}", str(channel_id))
                 except Exception as e:
                     logger.debug(f"Valkey stop_typing failed: {e}")
+                    # The shared typing member is still live on sibling
+                    # workers. Gate EVERY local teardown on the authoritative
+                    # SREM: on a broker failure keep the backing row and the
+                    # local write claim so a later stop can retry, and report
+                    # no release (fail closed).
+                    return False
 
         self._db.execute(
             "DELETE FROM pres_typing WHERE user_id = ? AND channel_id = ?",
