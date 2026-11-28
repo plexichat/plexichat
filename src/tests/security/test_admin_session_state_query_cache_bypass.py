@@ -76,7 +76,7 @@ def _seed_session(db, token_hash=_TOKEN_HASH):
     db.execute(
         "INSERT INTO admin_sessions (id, admin_id, token, created_at, expires_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        (_ADMIN_ID, _ADMIN_ID, token_hash, 0, _NOW),
+        (_ADMIN_ID, _ADMIN_ID, token_hash, 0, _NOW + 1_000),
     )
 
 
