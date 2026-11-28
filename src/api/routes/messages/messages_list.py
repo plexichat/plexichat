@@ -48,6 +48,65 @@ def _channel_messages_not_found() -> HTTPException:
     )
 
 
+def _messages_channel_key(channel_id: SnowflakeID, user_id: SnowflakeID) -> str:
+    """Request-local memo key for a viewer's channel resolution."""
+    return f"channel_messages:channel:{int(channel_id)}:{int(user_id)}"
+
+
+def _messages_channel_exists_key(channel_id: SnowflakeID) -> str:
+    """Request-local memo key for a membership-agnostic existence probe."""
+    return f"channel_messages:exists:{int(channel_id)}"
+
+
+def _messages_reverse_key(channel_id: SnowflakeID) -> str:
+    """Request-local memo key for a conversation-id -> channel reverse lookup."""
+    return f"channel_messages:reverse:{int(channel_id)}"
+
+
+def _resolve_messages_channel(servers_mod: Any, channel_id: SnowflakeID, user_id: SnowflakeID) -> Any:
+    """Resolve ``get_channel`` at most once per request for message lists.
+
+    The live view gate is a FastAPI dependency, so it runs before the cached
+    message-page body. For a conversation-id URL the body re-runs the same gate
+    on its DM fallback, issuing ``get_channel`` a second time for the same
+    (channel, viewer) identity. Both steps now share a request-local memo, so
+    the second resolution is served from a per-request dict instead of another
+    channel-row GET, membership query and ``channels.view`` walk. ``None`` (a
+    denial or a DM) is memoised too; exceptions are never memoised and still
+    reach the gate's fail-closed mapping. The memo lives only for this request
+    and is keyed by full identity, so no verdict crosses a viewer boundary.
+    """
+    get_channel = getattr(servers_mod, "get_channel", None)
+    if not callable(get_channel):
+        return None
+    return coalesced_cache_get(
+        _messages_channel_key(channel_id, user_id),
+        loader=lambda: get_channel(channel_id, user_id),
+    )
+
+
+def _messages_channel_exists(servers_mod: Any, channel_id: SnowflakeID) -> Any:
+    """Resolve the membership-agnostic ``channel_exists`` probe once per request."""
+    channel_exists = getattr(servers_mod, "channel_exists", None)
+    if not callable(channel_exists):
+        return None
+    return coalesced_cache_get(
+        _messages_channel_exists_key(channel_id),
+        loader=lambda: bool(channel_exists(channel_id)),
+    )
+
+
+def _resolve_messages_channel_by_conversation(servers_mod: Any, channel_id: SnowflakeID) -> Any:
+    """Resolve ``get_channel_by_conversation`` once per request (alias probe)."""
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(reverse):
+        return None
+    return coalesced_cache_get(
+        _messages_reverse_key(channel_id),
+        loader=lambda: reverse(channel_id),
+    )
+
+
 def _require_channel_messages_view(
     cid: SnowflakeID, user_id: SnowflakeID, servers_mod: Any
 ) -> None:
@@ -60,6 +119,11 @@ def _require_channel_messages_view(
     granted to every server member -- independent of ``channels.view``. The URL
     id may also be the channel's linked *conversation* id, so gate both spellings
     membership-agnostically before any private page can be served.
+
+    The cached page body re-runs this gate on its DM fallback, so the channel
+    resolutions below are coalesced within the request. That removes the repeat
+    lookup without weakening the live decision: the gate still denies on every
+    request, and a failed lookup is never memoised as a grant.
     """
     if not servers_mod:
         # The backing-channel/alias lookup cannot be evaluated without the
@@ -73,16 +137,18 @@ def _require_channel_messages_view(
     channel_exists = getattr(servers_mod, "channel_exists", None)
     reverse = getattr(servers_mod, "get_channel_by_conversation", None)
 
-    # 1) cid used directly as a channel id.
+    # 1) cid used directly as a channel id. The resolution is coalesced with
+    # the cached body's re-check so a DM URL does not pay for the same channel
+    # row / membership / view walk twice in one request.
     if callable(get_channel):
         try:
-            if get_channel(cid, user_id) is not None:
+            if _resolve_messages_channel(servers_mod, cid, user_id) is not None:
                 return  # live view grant on the addressed channel
         except Exception:
             raise _channel_messages_not_found()
     if callable(channel_exists):
         try:
-            if channel_exists(cid):
+            if _messages_channel_exists(servers_mod, cid):
                 raise _channel_messages_not_found()
         except HTTPException:
             raise
@@ -94,7 +160,7 @@ def _require_channel_messages_view(
     # 2) cid used as the linked conversation id (server-channel alias).
     if callable(reverse):
         try:
-            channel_row = reverse(cid)
+            channel_row = _resolve_messages_channel_by_conversation(servers_mod, cid)
         except Exception:
             raise _channel_messages_not_found()
         if channel_row is not None:
@@ -104,7 +170,7 @@ def _require_channel_messages_view(
             if channel_id is None or not callable(get_channel):
                 raise _channel_messages_not_found()
             try:
-                if get_channel(int(channel_id), user_id) is None:
+                if _resolve_messages_channel(servers_mod, int(channel_id), user_id) is None:
                     raise _channel_messages_not_found()
             except HTTPException:
                 raise
