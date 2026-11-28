@@ -1,10 +1,39 @@
+import asyncio
+import random
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Optional
 
 import utils.logger as logger
 
 from .base import ValkeyClientBase, ValkeyOperationError
+
+# Full-jitter exponential backoff for a failed RESUBSCRIBE on the reconnect
+# hook. Without it every worker that reconnects after a broker outage re-issues
+# its RESUBSCRIBE calls on the same ticks, so the recovery itself amplifies the
+# outage. Full jitter (a uniform draw from [0, ceiling]) decorrelates the herd;
+# the exponential ramp keeps a single transient race fast while a long stall
+# stops a worker from hammering the broker at a constant rate. The ceiling
+# bounds the worst-case wait per worker and never changes the attempt count.
+_RESUBSCRIBE_BASE_DELAY_S = 0.005
+_RESUBSCRIBE_MAX_DELAY_S = 0.05
+
+
+def _resubscribe_delay(attempt: int, rng: Any = None) -> float:
+    """Full-jitter backoff seconds after attempt ``attempt`` (zero-based) failed.
+
+    The delay is drawn uniformly from ``[0, ceiling]`` where
+    ``ceiling = min(_RESUBSCRIBE_MAX_DELAY_S, _RESUBSCRIBE_BASE_DELAY_S *
+    2**attempt)``. ``rng`` is injectable so tests can assert the exact schedule
+    with a stub; production uses the module-level ``random``.
+    """
+    generator = rng if rng is not None else random
+    ceiling = min(
+        _RESUBSCRIBE_MAX_DELAY_S,
+        _RESUBSCRIBE_BASE_DELAY_S * (2 ** min(attempt, 32)),
+    )
+    return float(generator.uniform(0.0, ceiling))
 
 
 class PubSubMixin(ValkeyClientBase):
@@ -142,10 +171,20 @@ class PubSubMixin(ValkeyClientBase):
 
     # --- reconnection hooks ---------------------------------------------
 
-    def connect(self) -> bool:
-        """Connect, then restore subscriptions tracked before a connection drop."""
+    def connect(self, _sleep=None, _rng=None) -> bool:
+        """Connect, then restore subscriptions tracked before a connection drop.
+
+        ``_sleep`` and ``_rng`` are injectable so tests can drive the bounded
+        backoff with a stub clock and assert the exact schedule without real
+        sleeps. The retry count is unchanged (still ``_RESUBSCRIBE_ATTEMPTS``
+        calls); only the spacing between failed attempts is added. Fail-closed
+        behaviour lives in :meth:`resubscribe` and is untouched: a failed
+        restore still leaves ``_listening`` False.
+        """
         ok = super().connect()
         if ok and getattr(self, "_subscriptions", None):
+            sleep = _sleep if _sleep is not None else time.sleep
+            rng = _rng if _rng is not None else random
             last_error = None
             for _attempt in range(self._RESUBSCRIBE_ATTEMPTS):
                 try:
@@ -154,6 +193,11 @@ class PubSubMixin(ValkeyClientBase):
                     break
                 except Exception as e:
                     last_error = e
+                    if _attempt + 1 < self._RESUBSCRIBE_ATTEMPTS:
+                        # Space the retries with full-jitter exponential
+                        # backoff so reconnecting workers do not hammer the
+                        # broker in lockstep during an outage.
+                        sleep(_resubscribe_delay(_attempt, rng))
             if last_error is not None:
                 # A failed resubscribe must not mask a successful connection;
                 # surface it loudly so operators can see the degraded state.
@@ -162,10 +206,12 @@ class PubSubMixin(ValkeyClientBase):
                 )
         return ok
 
-    async def aconnect(self) -> bool:
-        """Async counterpart of :meth:`connect`."""
+    async def aconnect(self, _sleep=None, _rng=None) -> bool:
+        """Async counterpart of :meth:`connect` (same fail-closed rules)."""
         ok = await super().aconnect()
         if ok and getattr(self, "_subscriptions", None):
+            sleep = _sleep if _sleep is not None else asyncio.sleep
+            rng = _rng if _rng is not None else random
             last_error = None
             for _attempt in range(self._RESUBSCRIBE_ATTEMPTS):
                 try:
@@ -174,6 +220,8 @@ class PubSubMixin(ValkeyClientBase):
                     break
                 except Exception as e:
                     last_error = e
+                    if _attempt + 1 < self._RESUBSCRIBE_ATTEMPTS:
+                        await sleep(_resubscribe_delay(_attempt, rng))
             if last_error is not None:
                 logger.warning(
                     "Pub/sub async resubscribe after reconnect failed: %s",

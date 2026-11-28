@@ -71,6 +71,10 @@ def _prefix(name):
     return f"test:{name}"
 
 
+def _noop_sleep(_seconds):
+    """Stub clock: the backoff must never put the test tree to sleep."""
+
+
 def test_connect_retries_transient_resubscribe_failure(monkeypatch):
     from src.core.database.valkey_client.base import ValkeyClientBase
 
@@ -88,7 +92,7 @@ def test_connect_retries_transient_resubscribe_failure(monkeypatch):
 
     monkeypatch.setattr(ValkeyClientBase, "connect", _fake_connect)
 
-    assert pubsub.connect() is True
+    assert pubsub.connect(_sleep=_noop_sleep) is True
     # The bounded retry restored both tracked channels without any new
     # subscribe() call from the application.
     assert replacement.subscribe_calls == 2
@@ -116,7 +120,7 @@ def test_connect_persistent_resubscribe_failure_stays_fail_closed(monkeypatch):
 
     monkeypatch.setattr(ValkeyClientBase, "connect", _fake_connect)
 
-    assert pubsub.connect() is True
+    assert pubsub.connect(_sleep=_noop_sleep) is True
     assert replacement.subscribe_calls == pubsub._RESUBSCRIBE_ATTEMPTS
     assert replacement.subscriptions == set()
     assert pubsub.get_subscription_metrics()["listening"] is False
@@ -138,7 +142,10 @@ async def test_aconnect_retries_transient_resubscribe_failure(monkeypatch):
 
     monkeypatch.setattr(ValkeyClientBase, "aconnect", _fake_aconnect)
 
-    assert await pubsub.aconnect() is True
+    async def _noop_async_sleep(_seconds):
+        return None
+
+    assert await pubsub.aconnect(_sleep=_noop_async_sleep) is True
     assert replacement.subscribe_calls == 2
     assert replacement.subscriptions == {_prefix("a")}
     assert pubsub.get_subscription_metrics()["listening"] is True
