@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import random
 import secrets
+import threading
 import time
 from typing import Any, Optional, cast
 
@@ -80,6 +81,132 @@ def _retry_delay(attempt: int, rng: Any = None) -> float:
     # conversion (the ceiling is clamped long before this matters).
     ceiling = min(_MAX_BACKOFF_S, _INITIAL_BACKOFF_S * (2 ** min(attempt, 32)))
     return float(generator.uniform(0.0, ceiling))
+
+
+# Bounds for a lease held across a long-running critical section. Refresh
+# well inside the TTL (never at/after expiry) and cap the number of extensions
+# so a wedged holder cannot exclude every other worker indefinitely.
+_MIN_RENEW_INTERVAL_MS = 250
+_MAX_LEASE_RENEWALS = 12
+
+
+class LeaseLostError(RuntimeError):
+    """A held distributed lease was reclaimed or could not be refreshed."""
+
+
+class RenewingLease:
+    """A TTL lock kept alive while a long critical section runs.
+
+    ``renew_lock`` extends the lease only while this holder's token still owns
+    the key, so a stale holder can never bump a successor's TTL. Every refresh
+    is bounded: the TTL is clamped, the interval is a fraction of the TTL, and
+    the extension count is capped. A failed refresh marks the lease lost (fail
+    closed); ``tick()``/``check()`` then refuse to let the caller keep working
+    under a stale claim. ``release()`` deletes the key only while we still own
+    it (the broker compares the token before deleting).
+
+    A background refresher is optional so tests can drive ``tick()`` with an
+    injected clock and no threads or sleeps.
+    """
+
+    def __init__(self, client, key, token, lock_timeout, *,
+                 renew_interval_ms=None, clock=None,
+                 max_renewals=_MAX_LEASE_RENEWALS, heartbeat=True):
+        self.client = client
+        self.key = key
+        self.token = token
+        self.ttl_ms = _bounded_lock_ttl_ms(lock_timeout)
+        interval = renew_interval_ms
+        if interval is None:
+            interval = max(_MIN_RENEW_INTERVAL_MS, self.ttl_ms // 3)
+        self.interval_s = max(0.001, int(interval) / 1000.0)
+        self._clock = clock if clock is not None else time.monotonic
+        self._max_renewals = max(1, int(max_renewals))
+        self._renewals = 0
+        self._lost = False
+        self._stop = threading.Event()
+        self._thread = None
+        self._next_due = self._clock() + self.interval_s
+        if heartbeat:
+            self.start()
+
+    @property
+    def lost(self):
+        return self._lost
+
+    @property
+    def renewals(self):
+        return self._renewals
+
+    def renew(self):
+        """Extend the lease now, owner-validated and bounded. False = lost."""
+        if self._lost:
+            return False
+        if self._renewals >= self._max_renewals:
+            self._lost = True
+            return False
+        renewer = getattr(self.client, "renew_lock", None)
+        if not callable(renewer) or not self.token or self.ttl_ms == 0:
+            self._lost = True
+            return False
+        try:
+            ok = bool(renewer(self.key, self.token, self.ttl_ms))
+        except Exception as e:
+            logger.error(f"Failed to renew held lease for {self.key}: {e}")
+            ok = False
+        if not ok:
+            self._lost = True
+            return False
+        self._renewals += 1
+        return True
+
+    def tick(self):
+        """Renew once when due; return False as soon as the lease is lost."""
+        if self._lost:
+            return False
+        if self._clock() < self._next_due:
+            return True
+        if not self.renew():
+            return False
+        self._next_due = self._clock() + self.interval_s
+        return True
+
+    def check(self):
+        """Fail-closed hook: raise once the lease can no longer be trusted."""
+        if self._lost:
+            raise LeaseLostError(
+                f"distributed lease for {self.key!r} was lost or could not "
+                "be refreshed"
+            )
+
+    def start(self):
+        """Start the bounded background refresher (idempotent)."""
+        if self._thread is not None or self._lost:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="valkey-lock-lease", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(self.interval_s):
+            if not self.tick() or self._lost:
+                return
+
+    def release(self):
+        """Stop refreshing and release only while this token still owns it."""
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=self.interval_s + 1.0)
+        releaser = getattr(self.client, "release_lock", None)
+        if not callable(releaser):
+            return False
+        try:
+            return bool(releaser(self.key, self.token))
+        except Exception as e:
+            logger.error(f"Failed to release held lease for {self.key}: {e}")
+            return False
 
 
 class LockMixin(ValkeyClientBase):

@@ -13,6 +13,11 @@ from src.core.database import (
     get_valkey_client,
 )
 
+from src.core.database.valkey_client.lock import (
+    LeaseLostError,
+    RenewingLease,
+)
+
 from src.core.security.hardening import HardeningViolation
 
 from .base import PresenceManagerBase
@@ -162,12 +167,16 @@ class StatusMixin(PresenceManagerBase):
         don't have every worker sweeping (and racing each other's presence
         writes / the Valkey index) simultaneously. Exactly one worker performs
         the sweep; on single-node deployments the lock is free and the ghost
-        cleanup still happens. Returns the number of rows transitioned out of
-        a live status (0 when another worker holds the lock).
+        cleanup still happens. The lock's TTL is refreshed on a bounded
+        schedule while the sweep runs: a bare TTL could expire underneath a
+        slow sweep and let a second worker sweep the same rows. A failed
+        refresh fails closed (no further writes under a stale claim). Returns
+        the number of rows transitioned out of a live status (0 when another
+        worker holds the lock or the lease was lost).
         """
         lock_key = "presence:startup_sweep"
         client = get_valkey_client() if valkey_available() else None
-        lock_token = None
+        lease = None
 
         if client is not None:
             acquirer = getattr(client, "acquire_lock", None)
@@ -182,19 +191,29 @@ class StatusMixin(PresenceManagerBase):
                         "Presence startup sweep skipped: another worker is sweeping"
                     )
                     return 0
+                # Keep the 15s lease alive while the (potentially long) DB
+                # sweep runs. Clients without renew_lock keep the old path.
+                lease = RenewingLease(
+                    client,
+                    lock_key,
+                    lock_token,
+                    15000,
+                    heartbeat=callable(getattr(client, "renew_lock", None)),
+                )
 
         try:
-            return self._sweep_all_offline_locked()
+            count = self._sweep_all_offline_locked(lease=lease)
+            if lease is not None:
+                lease.check()
+            return count
+        except LeaseLostError as e:
+            logger.warning(f"Presence startup sweep aborted: {e}")
+            return 0
         finally:
-            if client is not None and lock_token:
-                releaser = getattr(client, "release_lock", None)
-                if callable(releaser):
-                    try:
-                        releaser(lock_key, lock_token)
-                    except Exception as e:
-                        logger.debug(f"Presence sweep lock release failed: {e}")
+            if lease is not None:
+                lease.release()
 
-    def _sweep_all_offline_locked(self) -> int:
+    def _sweep_all_offline_locked(self, lease=None) -> int:
         """Lock-held body of :meth:`sweep_all_offline`."""
         count = 0
         try:
@@ -209,6 +228,15 @@ class StatusMixin(PresenceManagerBase):
             count = getattr(result, "rowcount", 0) or 0
         except Exception as e:
             logger.warning(f"Presence startup sweep DB update failed: {e}")
+
+        if lease is not None:
+            try:
+                lease.check()
+            except LeaseLostError:
+                logger.warning(
+                    "Presence startup sweep lost its lease; skipping cache clear"
+                )
+                return count
 
         if valkey_available():
             client = get_valkey_client()
