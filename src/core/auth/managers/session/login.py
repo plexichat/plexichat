@@ -3,7 +3,7 @@
 import datetime
 import ipaddress
 from functools import lru_cache
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
@@ -78,6 +78,24 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
         # count used for account lockout. Fold all such sources onto the one
         # shared sentinel; parseable addresses remain distinct.
         return UNKNOWN_IP_PRINCIPAL
+
+
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot determine the
+    affected-row count. Neither means "the row was updated", so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale login-time rehash
+    overwrite a credential rotated between the verification read and the write.
+    ``bool`` is excluded explicitly because it is an ``int`` subclass but is
+    never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int)
+        and not isinstance(rowcount, bool)
+        and rowcount >= 1
+    )
 
 
 class LoginMixin(AuthManagerProtocol):
@@ -243,10 +261,27 @@ class LoginMixin(AuthManagerProtocol):
         # and Argon2 parameters. Best-effort: never fail a good login.
         try:
             if self.crypto.needs_rehash(row["password_hash"]):
-                self._db.execute(
-                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                    (self.crypto.hash_password(password), user_id),
+                # SECURITY: re-assert the exact hash proven correct above. The
+                # stored hash is only a snapshot read before verification; a
+                # sibling worker rotating the credential between that read and
+                # this write used to have its new hash overwritten with a hash
+                # of the OLD password, silently defeating the rotation. A CAS
+                # that matches no row, or a driver that cannot report an
+                # affirmative non-bool integer row count, denies the upgrade so
+                # no credential is clobbered.
+                cursor = self._db.execute(
+                    "UPDATE auth_users SET password_hash = ? "
+                    "WHERE id = ? AND password_hash = ?",
+                    (
+                        self.crypto.hash_password(password),
+                        user_id,
+                        row["password_hash"],
+                    ),
                 )
+                if not _conditional_update_consumed(cursor):
+                    logger.debug(
+                        "login password rehash denied: credential changed concurrently"
+                    )
         except Exception as exc:
             # Login proceeds with the verified stored hash; the skipped upgrade
             # is logged so a stale pepper does not go unnoticed.
