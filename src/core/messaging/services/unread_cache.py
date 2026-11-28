@@ -17,6 +17,8 @@ state transition (mark read / bulk ack / mark unread) invalidates the calling
 user's entries, and every message write invalidates the whole namespace.
 """
 
+import hashlib
+
 from typing import Dict, Optional
 
 from src.core.base import SnowflakeID
@@ -33,12 +35,40 @@ _PREFIX = "unreadagg"
 _TTL_SECONDS = 2
 
 
+# ``_all_key`` / ``_one_key`` join ids with ``:`` and ``invalidate_user``
+# turns an id into a glob. A non-numeric SnowflakeID string used to pass
+# through verbatim, so one value could inject extra segments (forging the
+# key of a different ``(user_id, conversation_id)`` tuple) or widen the
+# invalidation pattern with glob metacharacters. Escape every delimiter,
+# glob char and control char into a single inert segment and bound its
+# length with a digest. Decimal ids stay plain so existing keys/patterns
+# are unchanged.
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _escape_key_segment(value: str) -> str:
+    """Render ``value`` as one bounded, delimiter-free, glob-inert segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
 def _key(user_id: SnowflakeID) -> str:
-    """Stable, type-normalized user key (DB rows use ints, tokens often str)."""
+    """Stable, delimiter-safe id segment (DB rows use ints, tokens often str)."""
     try:
         return str(int(user_id))
     except (TypeError, ValueError):
-        return str(user_id)
+        return _escape_key_segment(str(user_id))
 
 
 def _all_key(user_id: SnowflakeID) -> str:
