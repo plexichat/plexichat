@@ -106,9 +106,19 @@ class ArtifactHandler:
         """
         if not connection.user_id or artifact is None:
             return False
-        if not capability_allows_artifact(
-            artifact.artifact_type, config.get("artifacts", {}) or {}
-        ):
+        # PERF-38: the capability verdict is a property of the artifact type
+        # and the global config, not of the viewer. A gateway fan-out resolves
+        # it once per event and stamps it on the checker instance; each
+        # per-viewer scope check then reuses that verdict instead of
+        # re-evaluating the capability for every recipient. Direct callers
+        # (subscribe / re-authorization / federation) leave it unset and keep
+        # the original per-call evaluation. A false verdict denies.
+        verdict = getattr(self, "_event_capability_verdict", None)
+        if verdict is None:
+            verdict = capability_allows_artifact(
+                artifact.artifact_type, config.get("artifacts", {}) or {}
+            )
+        if not verdict:
             return False
 
         server_id = artifact.server_id
