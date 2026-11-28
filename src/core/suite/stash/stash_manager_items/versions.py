@@ -1,5 +1,5 @@
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .._shared import (
     StashNotFoundError,
@@ -71,7 +71,22 @@ class ItemVersionMixin(StashManagerProtocol):
         self._audit("edit", "version", version_id, user_id, {"item_id": int(item_id)})
         if media_object_id is not None:
             self._index_item_text(int(item_id), media_object_id)
-        return self.get_version(user_id, item_id, version_id)
+        # ``item`` is a same-request prefetch: create_version already resolved
+        # and authorized this FULL row via ``_authorize`` before writing.
+        # Reusing it in get_version avoids a second SELECT of the identical
+        # stash_items row and a second run of the same live gate. The write
+        # changed current_version_id, media_object_id and updated_at, so
+        # project those from the values just written; every other field
+        # get_version reads (identity, scope, owner, grants) is untouched.
+        # get_version discards this prefetch unless it carries a genuine
+        # integer id matching item_id, so a stale/attacker-shaped row still
+        # falls back to the live-gated read.
+        projected = dict(row)
+        projected["current_version_id"] = version_id
+        if media_object_id is not None:
+            projected["media_object_id"] = media_object_id
+        projected["updated_at"] = now
+        return self.get_version(user_id, item_id, version_id, item=projected)
 
     def list_versions(
         self, user_id: int, item_id: int, limit: int = 50
@@ -92,14 +107,45 @@ class ItemVersionMixin(StashManagerProtocol):
         ]
 
     def get_version(
-        self, user_id: int, item_id: int, version_id: int
+        self,
+        user_id: int,
+        item_id: int,
+        version_id: int,
+        *,
+        item: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        item = self._db.fetch_one(
-            "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (int(item_id),)
-        )
-        if not item:
-            raise StashNotFoundError("Stash item not found")
-        self._authorize(item, user_id, "view_metadata")
+        # ``item`` is an optional same-request prefetch: create_version has
+        # already resolved and authorized the FULL row before writing.
+        # Reusing it here avoids a second SELECT of the identical row and a
+        # second run of the same live ``_authorize`` gate. A prefetch that
+        # does not belong to ``item_id`` (or is malformed) is discarded and
+        # the original live-gated read runs, so a stale or attacker-shaped
+        # row can never widen access.
+        prefetched = None
+        if item is not None:
+            try:
+                row_id = (
+                    item.get("id")
+                    if isinstance(item, dict)
+                    else getattr(item, "id", None)
+                )
+                # Only a genuine integer id from an authoritative row may
+                # attest identity: int() laundering ("05" -> 5, True -> 1)
+                # must not be accepted as a matching prefetch.
+                if type(row_id) is int and row_id == int(item_id):
+                    prefetched = item
+            except (TypeError, ValueError, AttributeError):
+                prefetched = None
+        if prefetched is not None:
+            resolved = prefetched
+        else:
+            resolved = self._db.fetch_one(
+                "SELECT * FROM stash_items WHERE id = ? AND deleted = 0",
+                (int(item_id),),
+            )
+            if not resolved:
+                raise StashNotFoundError("Stash item not found")
+            self._authorize(resolved, user_id, "view_metadata")
         row = self._db.fetch_one(
             "SELECT * FROM stash_versions WHERE id = ? AND item_id = ?",
             (int(version_id), int(item_id)),
@@ -107,7 +153,7 @@ class ItemVersionMixin(StashManagerProtocol):
         if not row:
             raise StashNotFoundError("Stash version not found")
         return self._version_dict(
-            row, include_storage=self._can_expose_storage(item, user_id)
+            row, include_storage=self._can_expose_storage(resolved, user_id)
         )
 
     @staticmethod
