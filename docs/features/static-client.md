@@ -144,7 +144,7 @@ The global defaults live in `src/config_defaults.py`; see [Rate limiting configu
 
 ## Background updates
 
-`service.py` starts a single `asyncio` task when `enabled` is true and the source is a GitLab release. It calls `manager.maybe_check()` in a worker thread and waits at least 15 seconds between checks (the configured `auto_update_check_interval_seconds`, default `3600`, is the floor). The initial install runs synchronously during startup so the first browser request is servable, and it also reissues `config.js` so template changes take effect even when no new install happens. The task is signalled and awaited during shutdown.
+`service.py` starts a single `asyncio` task when `enabled` is true and the source is a GitLab release. It calls `manager.maybe_check()` in a worker thread and waits at least 15 seconds between checks (`auto_update_check_interval_seconds`, default `3600`, sets the interval; 15 seconds is the hard floor). The initial install runs synchronously during startup so the first browser request is servable, and it also reissues `config.js` so template changes take effect even when no new install happens. The task is signalled and awaited during shutdown.
 
 ## Disable the feature
 
