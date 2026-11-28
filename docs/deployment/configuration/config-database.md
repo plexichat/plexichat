@@ -94,7 +94,8 @@ You can also set these values with environment variables or a
 `DATABASE_URL`:
 
 * `DATABASE_URL=postgres://user:password@host:5432/plexichat?sslmode=require`
-* `DATABASE_URL=sqlite:///var/lib/plexichat/plexichat.db`
+* `DATABASE_URL=sqlite:////var/lib/plexichat/plexichat.db` (four slashes are
+  required for an absolute path; `sqlite:///...` yields a relative path)
 * Individual overrides: `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`,
   `POSTGRES_PASSWORD`, `POSTGRES_DBNAME`, `POSTGRES_SSLMODE`
 
@@ -124,10 +125,12 @@ precedence.
 For production, use `require` or higher. Use `verify-full` with public CA
 certificates and `verify-ca` with self-signed certificates.
 
-Automatically applied keepalive settings:
+Automatically applied keepalive setting:
 
-* `keepalives=1`, `keepalives_idle=60`, `keepalives_interval=10`,
-  `keepalives_count=5`, `tcp_user_timeout=30000`
+* PostgreSQL connections set `tcp_keepalive=True` via pg8000. The driver
+  does not expose libpq's fine-grained `keepalives_idle`,
+  `keepalives_interval`, `keepalives_count`, or `tcp_user_timeout` knobs;
+  tune those at the OS or server level if needed.
 
 ## Connection pool
 
