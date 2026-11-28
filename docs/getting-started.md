@@ -189,7 +189,7 @@ curl -fsS http://127.0.0.1:8000/api/v1/users/@me \
   -H "Authorization: Bearer YOUR_SESSION_TOKEN"
 ```
 
-When 2FA is enabled, complete login by submitting the TOTP code to `/api/v1/auth/login/2fa`. Bot accounts authenticate with `Authorization: Bot YOUR_BOT_TOKEN` instead. Some deployments also require the `X-API-Access-Token` header; see [Authentication](api/authentication.md) and [API access tokens](deployment/configuration/config-api.md).
+When 2FA is enabled, complete login by submitting the TOTP code to `/api/v1/auth/2fa`. Bot accounts authenticate with `Authorization: Bot YOUR_BOT_TOKEN` instead. Some deployments also require the `X-API-Access-Token` header; see [Authentication](api/authentication.md) and [API access tokens](deployment/configuration/config-api.md).
 
 For real-time events, connect to the gateway, read `HELLO` (opcode `10`), reply with `IDENTIFY` (opcode `2`) and send heartbeats (opcode `1`):
 
