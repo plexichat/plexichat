@@ -14,6 +14,26 @@ from typing import Any
 from .helpers import _sync_password_to_auth_users, _verify_admin_password
 
 
+# Write-time admin hierarchy guard for the force-password-change UPDATE. The
+# public wrapper samples ``can_manage_admin`` before calling this helper, but
+# that is a separate, autocommitted read: a target promoted (or an actor
+# demoted) in the gap would still be rotated and have its sessions evicted.
+# Folding the same ``actor_pos > target_pos`` comparison into the UPDATE's
+# WHERE clause makes the write a compare-and-swap against the *current* role
+# positions, so a stale authorization matches zero rows. Fixed SQL text; the
+# ids are bound parameters.
+_HIERARCHY_WRITE_GUARD = (
+    " AND (SELECT COALESCE(MAX(r.position), 0) "
+    "FROM admin_roles r "
+    "JOIN admin_role_assignments a ON r.id = a.role_id "
+    "WHERE a.admin_id = ?) > "
+    "(SELECT COALESCE(MAX(r.position), 0) "
+    "FROM admin_roles r "
+    "JOIN admin_role_assignments a ON r.id = a.role_id "
+    "WHERE a.admin_id = ?)"
+)
+
+
 # Static password-policy denylist. Built once at import time instead of on
 # every change-password request: the list never changes and allocating it in
 # the hot path is avoidable work. The policy *thresholds* remain config-driven
@@ -403,10 +423,27 @@ def force_password_change_target(
             )
             return False, "Audit log failed"
 
-    db.execute(
-        "UPDATE admin_users SET force_password_change = 1 WHERE id = ?",
-        (target_id,),
+    # Re-assert the hierarchy *as the write executes*. The pre-check in the
+    # public wrapper used a cached position snapshot; without this guard a
+    # target promoted in that window would still be rotated by an actor who no
+    # longer outranks it. A lost race is a refusal, not a silent success.
+    cursor = db.execute(
+        "UPDATE admin_users SET force_password_change = 1 "
+        "WHERE id = ?" + _HIERARCHY_WRITE_GUARD,
+        (target_id, acting_admin_id, target_id),
     )
+    rowcount = getattr(cursor, "rowcount", None)
+    if isinstance(rowcount, int) and rowcount <= 0:
+        if rollback_supported:
+            try:
+                db.rollback()
+            except Exception:  # pragma: no cover - best effort cleanup
+                pass
+        return (
+            False,
+            "Insufficient role position to force this admin's password change "
+            "(hierarchy changed concurrently)",
+        )
 
     # Transactional path: emit the audit under the same transaction
     # and rollback on any failure so the UPDATE and the audit row
