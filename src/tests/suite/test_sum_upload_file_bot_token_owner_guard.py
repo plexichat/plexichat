@@ -60,7 +60,7 @@ class _FakeManager:
     def __init__(self):
         self.replacements = []
 
-    def upload_file(self, user_id, workbook_id, data, base_revision=None):
+    def upload_file(self, user_id, workbook_id, data, base_revision=None, body=None):
         if int(user_id) != _OWNER_ID:
             raise SumPermissionError("not the workbook owner")
         self.replacements.append((int(user_id), int(workbook_id), bytes(data)))
@@ -90,12 +90,32 @@ def _body():
     return SumWorkbookUploadRequest(content=_REPLACEMENT, base_revision=0)
 
 
+class _FakeRequest:
+    """Minimal request double exposing only ``body()`` (no ``stream``).
+
+    The route reads the raw body incrementally via ``read_body_capped``; the
+    no-``stream`` fallback returns ``body()`` verbatim, which is all the test
+    needs to drive the real handler.
+    """
+
+    def __init__(self, body_bytes):
+        self._body_bytes = body_bytes
+        self.headers = {}
+
+    async def body(self):
+        return self._body_bytes
+
+
+def _request(body_model):
+    return _FakeRequest(body_model.model_dump_json().encode("utf-8"))
+
+
 def test_owner_user_token_can_replace_file(manager):
     """Non-vacuous: the human owner genuinely lands a file replacement."""
     result = _call(
         files_route.upload_file,
         workbook_id=str(_WORKBOOK_ID),
-        body=_body(),
+        request=_request(_body()),
         current_user=_token(_OWNER_ID),
     )
     assert result.revision == 1
@@ -110,7 +130,7 @@ def test_other_user_cannot_replace_owner_file(manager):
         _call(
             files_route.upload_file,
             workbook_id=str(_WORKBOOK_ID),
-            body=_body(),
+            request=_request(_body()),
             current_user=_token(_OWNER_ID + 1),
         )
     assert manager.replacements == []
@@ -123,7 +143,7 @@ def test_bot_token_cannot_replace_owner_file(manager):
         _call(
             files_route.upload_file,
             workbook_id=str(_WORKBOOK_ID),
-            body=_body(),
+            request=_request(_body()),
             current_user=bot,
         )
     assert exc.value.status_code == 403

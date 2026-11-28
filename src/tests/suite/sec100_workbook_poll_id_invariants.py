@@ -140,8 +140,13 @@ class _AuthorizationProbe:
         self._member = is_member
         self._servers = _ServersProbe(can_manage)
 
-    def _grant_permissions(self, workbook_id, user_id):
+    def _grant_permissions(self, workbook_id, user_id, *, request_cache=None):
         return self._grants
+
+    @staticmethod
+    def _is_workbook_owner(workbook, user_id):
+        owner_id = workbook.get("owner_id")
+        return type(owner_id) is int and owner_id == int(user_id)
 
     def _is_member(self, user_id, server_id):
         return self._member
