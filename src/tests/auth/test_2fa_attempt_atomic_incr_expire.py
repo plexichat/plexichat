@@ -30,7 +30,7 @@ from src.core.database.valkey_client import ValkeyOperationError
 
 pytestmark = pytest.mark.unit
 
-KEY = "ratelimit:auth_2fa_attempts:999"
+KEY = "counter:auth_2fa_attempts:999"
 
 
 class FakeValkey:

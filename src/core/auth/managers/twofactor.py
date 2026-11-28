@@ -246,7 +246,10 @@ class TwoFactorMixin(AuthManagerProtocol):
 
         client = get_client()
         if client and is_available():
-            full_key = f"ratelimit:auth_2fa_attempts:{user_id}"
+            # Distinct counter namespace: the token-bucket store prunes
+            # ``ratelimit:*`` in bulk; a 2FA budget under that glob would
+            # be evicted by unrelated bucket traffic on another node.
+            full_key = f"counter:auth_2fa_attempts:{user_id}"
             try:
                 # Atomic INCR + first-hit EXPIRE: the TTL is installed by the
                 # server in the same operation that creates the counter, so

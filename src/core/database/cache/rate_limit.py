@@ -47,12 +47,20 @@ return current
 # online brute force of invite codes with no code change to the invite route.
 _FAIL_CLOSED_KEY_PREFIXES = ("invites:redeem-guess:",)
 
+# ``ratelimit:`` is owned exclusively by the token-bucket store
+# (``src.core.ratelimit.storage.valkey``). That store bulk-SCANs and
+# bulk-DELETEs the whole ``ratelimit:*`` glob for its key cap and reset_all.
+# These counters (invite / admin / token-verify / 2FA guess budgets) must live
+# in a DIFFERENT top-level namespace or unrelated bucket traffic on any node
+# can silently reset a security budget. ``counter:`` does not match that glob.
+_COUNTER_KEY_PREFIX = "counter:"
+
 
 def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, int]:
     """Check if a rate limit has been exceeded.
 
     Args:
-        key: Rate limit key (e.g., "ratelimit:user:123:messages").
+        key: Rate limit key (e.g., "counter:user:123:messages").
         limit: Maximum number of requests allowed.
         window_seconds: Time window in seconds.
 
@@ -74,7 +82,7 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     client = get_client()
     if not client or not is_available():
         global _mem_rate_limits
-        full_key = f"ratelimit:{key}"
+        full_key = f"{_COUNTER_KEY_PREFIX}{key}"
         now = time.time()
 
         with _mem_rate_limits_lock:
@@ -109,7 +117,7 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
             _mem_rate_limits[full_key] = timestamps
             return False, 0
 
-    full_key = f"ratelimit:{key}"
+    full_key = f"{_COUNTER_KEY_PREFIX}{key}"
 
     try:
         current = int(
@@ -155,8 +163,8 @@ def reset_rate_limit(key: str) -> bool:
     """
     global _mem_rate_limits
     with _mem_rate_limits_lock:
-        _mem_rate_limits.pop(f"ratelimit:{key}", None)
-    return cache_delete(f"ratelimit:{key}")
+        _mem_rate_limits.pop(f"{_COUNTER_KEY_PREFIX}{key}", None)
+    return cache_delete(f"{_COUNTER_KEY_PREFIX}{key}")
 
 
 def reset_rate_limit_prefix(prefix: str) -> int:
@@ -168,7 +176,7 @@ def reset_rate_limit_prefix(prefix: str) -> int:
     namespace instead.
 
     Args:
-        prefix: Key prefix, without the ``ratelimit:`` storage prefix.
+        prefix: Key prefix, without the ``counter:`` storage prefix.
 
     Returns:
         Number of in-process counters dropped.
@@ -176,7 +184,7 @@ def reset_rate_limit_prefix(prefix: str) -> int:
     from src.core.database.cache.operations import invalidate_pattern
 
     global _mem_rate_limits
-    storage_prefix = f"ratelimit:{prefix}"
+    storage_prefix = f"{_COUNTER_KEY_PREFIX}{prefix}"
     removed = 0
     with _mem_rate_limits_lock:
         stale = [k for k in _mem_rate_limits if k.startswith(storage_prefix)]
