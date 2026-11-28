@@ -892,102 +892,125 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                 if row is not None:
                     rows_by_id[int(mid)] = row
 
-        for message_id in message_ids:
-            try:
-                msg_row = rows_by_id.get(int(message_id))
-                if not msg_row:
-                    failed_ids.append(message_id)
-                    continue
-
-                if scope is not None and int(msg_row["conversation_id"]) not in scope:
-                    failed_ids.append(message_id)
-                    continue
-
-                # Participation (and even a seeded OWNER role) is not proof of
-                # channels.view. The URL-id gate can be addressed by the
-                # conversation alias, so re-check the live view grant on the
-                # channel backing this message's conversation here as well.
-                msg_conv = int(msg_row["conversation_id"])
-                if msg_conv not in view_cache:
-                    view_cache[msg_conv] = _can_view_conversation_messages(
-                        user_id, msg_conv
-                    )
-                if not view_cache[msg_conv]:
-                    failed_ids.append(message_id)
-                    continue
-
-                # Same strict authorship gate as delete_message; a
-                # coercible author row must not grant bulk deletion.
-                can_delete = _is_genuine_author(msg_row["author_id"], user_id)
-                if can_delete:
-                    if msg_conv not in participant_cache:
-                        participant_cache[msg_conv] = bool(
-                            self._participant_svc.is_participant(
-                                msg_row["conversation_id"], user_id
-                            )
-                        )
-                    if not participant_cache[msg_conv]:
-                        # A removed author keeps no bulk-delete handle either;
-                        # mirror delete_message and report the id as failed.
+        # PERF: the per-row repository deletes used to commit individually (SQLite
+        # runs with isolation_level=None). A batch of N messages therefore paid N
+        # fsync/commit boundaries. Hold the entire batch in ONE transaction: the
+        # DB skips a statement-level commit while in_transaction is set, so the
+        # per-row soft_delete/hard_delete calls below no longer commit. Every
+        # authorization verdict, failed-id bookkeeping, cleanup and caller order
+        # stays inside the loop unchanged. DB doubles without transaction control
+        # keep the legacy autocommit path.
+        supports_txn = (
+            hasattr(self._repo, "begin_transaction")
+            and hasattr(self._repo, "commit")
+            and hasattr(self._repo, "rollback")
+        )
+        if supports_txn:
+            self._repo.begin_transaction()
+        try:
+            for message_id in message_ids:
+                try:
+                    msg_row = rows_by_id.get(int(message_id))
+                    if not msg_row:
                         failed_ids.append(message_id)
                         continue
-                if not can_delete:
-                    if msg_conv not in role_cache:
-                        role_cache[msg_conv] = self._participant_svc.get_participant(
-                            msg_row["conversation_id"], user_id
+
+                    if scope is not None and int(msg_row["conversation_id"]) not in scope:
+                        failed_ids.append(message_id)
+                        continue
+
+                    # Participation (and even a seeded OWNER role) is not proof of
+                    # channels.view. The URL-id gate can be addressed by the
+                    # conversation alias, so re-check the live view grant on the
+                    # channel backing this message's conversation here as well.
+                    msg_conv = int(msg_row["conversation_id"])
+                    if msg_conv not in view_cache:
+                        view_cache[msg_conv] = _can_view_conversation_messages(
+                            user_id, msg_conv
                         )
-                    participant = role_cache[msg_conv]
-                    if participant and participant.role in [
-                        ParticipantRole.OWNER,
-                        ParticipantRole.ADMIN,
-                    ]:
-                        can_delete = True
-                if not can_delete:
-                    if msg_conv not in moderator_cache:
-                        moderator_cache[msg_conv] = bool(
-                            _is_server_message_moderator(
-                                user_id, msg_row["conversation_id"]
+                    if not view_cache[msg_conv]:
+                        failed_ids.append(message_id)
+                        continue
+
+                    # Same strict authorship gate as delete_message; a
+                    # coercible author row must not grant bulk deletion.
+                    can_delete = _is_genuine_author(msg_row["author_id"], user_id)
+                    if can_delete:
+                        if msg_conv not in participant_cache:
+                            participant_cache[msg_conv] = bool(
+                                self._participant_svc.is_participant(
+                                    msg_row["conversation_id"], user_id
+                                )
                             )
+                        if not participant_cache[msg_conv]:
+                            # A removed author keeps no bulk-delete handle either;
+                            # mirror delete_message and report the id as failed.
+                            failed_ids.append(message_id)
+                            continue
+                    if not can_delete:
+                        if msg_conv not in role_cache:
+                            role_cache[msg_conv] = self._participant_svc.get_participant(
+                                msg_row["conversation_id"], user_id
+                            )
+                        participant = role_cache[msg_conv]
+                        if participant and participant.role in [
+                            ParticipantRole.OWNER,
+                            ParticipantRole.ADMIN,
+                        ]:
+                            can_delete = True
+                    if not can_delete:
+                        if msg_conv not in moderator_cache:
+                            moderator_cache[msg_conv] = bool(
+                                _is_server_message_moderator(
+                                    user_id, msg_row["conversation_id"]
+                                )
+                            )
+                        if moderator_cache[msg_conv]:
+                            can_delete = True
+
+                    if not can_delete:
+                        failed_ids.append(message_id)
+                        continue
+
+                    if hard_delete:
+                        self._repo.hard_delete(message_id)
+                    else:
+                        self._repo.soft_delete(message_id, now)
+
+                    # Cleanup parity with single delete_message: soft-deleted
+                    # messages must leave the search index and the per-conversation
+                    # recent-messages cache too, or they stay searchable and can
+                    # be resurrected from cache until TTL.
+                    try:
+                        search_remove_from_index(message_id)
+                    except Exception as e:
+                        logger.debug(
+                            f"Failed to remove message {message_id} from search index: {e}"
                         )
-                    if moderator_cache[msg_conv]:
-                        can_delete = True
 
-                if not can_delete:
-                    failed_ids.append(message_id)
-                    continue
+                    cache_delete(f"msg:obj:{message_id}")
 
-                if hard_delete:
-                    self._repo.hard_delete(message_id)
-                else:
-                    self._repo.soft_delete(message_id, now)
+                    try:
+                        client = get_client()
+                        if client:
+                            client.delete(f"recent_messages:{msg_row['conversation_id']}")
+                    except Exception as cache_error:
+                        logger.debug(f"recent message cache evict failed: {cache_error}")
 
-                # Cleanup parity with single delete_message: soft-deleted
-                # messages must leave the search index and the per-conversation
-                # recent-messages cache too, or they stay searchable and can
-                # be resurrected from cache until TTL.
-                try:
-                    search_remove_from_index(message_id)
+                    self._cleanup_thread_links(message_id)
+
+                    success_count += 1
+                    deleted_ids.append(message_id)
                 except Exception as e:
-                    logger.debug(
-                        f"Failed to remove message {message_id} from search index: {e}"
-                    )
+                    logger.error(f"Failed to delete message {message_id}: {e}")
+                    failed_ids.append(message_id)
 
-                cache_delete(f"msg:obj:{message_id}")
-
-                try:
-                    client = get_client()
-                    if client:
-                        client.delete(f"recent_messages:{msg_row['conversation_id']}")
-                except Exception as cache_error:
-                    logger.debug(f"recent message cache evict failed: {cache_error}")
-
-                self._cleanup_thread_links(message_id)
-
-                success_count += 1
-                deleted_ids.append(message_id)
-            except Exception as e:
-                logger.error(f"Failed to delete message {message_id}: {e}")
-                failed_ids.append(message_id)
+            if supports_txn:
+                self._repo.commit()
+        except Exception:
+            if supports_txn:
+                self._repo.rollback()
+            raise
 
         if success_count:
             _invalidate_unread_after_delete()
