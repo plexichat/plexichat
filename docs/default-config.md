@@ -739,7 +739,7 @@ artifacts:
     - conf
     max_file_size_mb: 50
   whiteboard:
-    enabled: false
+    enabled: true
     licensed_feature: artifacts_whiteboard
     max_participants: 50
     persist_ops: true
