@@ -106,7 +106,15 @@ class _ValkeySharedEpochStore:
         self._clock = clock or time.monotonic
         self._ttl = float(ttl_seconds)
         self._mirror: "OrderedDict[Tuple[int, Optional[int]], Tuple[Tuple[int, int], float]]" = OrderedDict()
-        self._lock = threading.Lock()
+        # Monotonic high-water per scope. A shared counter can move backwards
+        # on a stale replica read or a Valkey restart/FLUSHDB. The only guard
+        # used to live in one consumer's bounded LRU (``_shared_seen``): once
+        # that scope was evicted the regression flowed straight into the
+        # combined decision version, so a worker could treat stale permissions
+        # as fresh. Clamp at the source instead -- never hand out an epoch
+        # below one this worker has already observed.
+        self._high_water: "OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]]" = OrderedDict()
+        self._lock = threading.RLock()
 
     def _client(self) -> Any:
         try:
@@ -134,6 +142,35 @@ class _ValkeySharedEpochStore:
             while len(self._mirror) > _SHARED_EPOCH_MIRROR_MAX_ENTRIES:
                 self._mirror.popitem(last=False)
 
+    def _observe(
+        self,
+        scope: Tuple[int, Optional[int]],
+        value: Tuple[int, int],
+        *,
+        advance: bool = False,
+    ) -> Tuple[int, int]:
+        """Clamp an observed counter to the per-scope high-water mark.
+
+        Caller holds ``self._lock``. ``advance`` is used on the bump path so a
+        backend that rewound (stale replica / FLUSHDB) still yields a strictly
+        newer epoch instead of freezing the version at the old high-water.
+        """
+        prev = self._high_water.get(scope, (0, 0))
+        s, u = value
+        if advance:
+            s = max(s, prev[0] + 1)
+            if u:
+                u = max(u, prev[1] + 1)
+        else:
+            s = max(s, prev[0])
+            u = max(u, prev[1])
+        clamped = (s, u)
+        self._high_water[scope] = clamped
+        self._high_water.move_to_end(scope)
+        while len(self._high_water) > _SHARED_EPOCH_MIRROR_MAX_ENTRIES:
+            self._high_water.popitem(last=False)
+        return clamped
+
     def bump(self, sid: int, uid: Optional[int]) -> Tuple[int, int]:
         """Atomically advance the shared counters and return the new values."""
         client = self._client()
@@ -144,6 +181,8 @@ class _ValkeySharedEpochStore:
             server_key, user_key = self._keys(scope[0], scope[1])
             s = int(client.incr(server_key))
             u = int(client.incr(user_key)) if user_key is not None else 0
+            with self._lock:
+                s, u = self._observe(scope, (s, u), advance=True)
             self._remember(scope, (s, u))
             return (s, u)
         except Exception:
@@ -166,6 +205,8 @@ class _ValkeySharedEpochStore:
             server_key, user_key = self._keys(scope[0], scope[1])
             s = int(client.get(server_key) or 0)
             u = int(client.get(user_key) or 0) if user_key is not None else 0
+            with self._lock:
+                s, u = self._observe(scope, (s, u))
             self._remember(scope, (s, u))
             return (s, u)
         except Exception:
