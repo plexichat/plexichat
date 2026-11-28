@@ -443,11 +443,14 @@ class AuthenticationMiddleware:
                 if sec_fetch_site == "cross-site":
                     csrf_ok = False
                 elif sec_fetch_site == "same-origin":
-                    # Only an EXACT same-origin request is safe to trust on the
-                    # browser-set fetch-metadata signal alone: a cross-origin
-                    # page cannot make its own request carry this value, and
-                    # the header cannot be overwritten by web content.
-                    csrf_ok = True
+                    # Fetch metadata is a browser hint, not proof of origin.
+                    # It is absent for non-browser clients and can be supplied
+                    # by a header-rewriting proxy or server-side caller, so a
+                    # conflicting, attacker-controlled Origin/Referer must not
+                    # be waived by a claimed ``same-origin`` value. Reuse the
+                    # exact-match allowlist check: it returns True when neither
+                    # header is present, preserving genuine same-origin callers.
+                    csrf_ok = self._origin_allowed(request)
                 else:
                     # ``same-site`` is NOT a CSRF boundary: any sibling
                     # subdomain under the same registrable domain (a shared
