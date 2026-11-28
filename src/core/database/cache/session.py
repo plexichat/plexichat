@@ -42,6 +42,61 @@ def _glob_safe_id(value: Any) -> Optional[str]:
         return None
 
 
+# The ``user_sessions:<uid>`` SET is a cache-invalidation index, not a
+# durable session store: payloads live under ``session:<sid>`` with their own
+# TTL. Before this bound, every ``cache_session`` issued an ``SADD`` with no
+# cap and no expiry, and the only removal was an explicit
+# ``invalidate_session(sid, user_id)``. A payload that expired via TTL, was
+# evicted under memory pressure, or was registered by a worker that later
+# crashed therefore left a permanent member. Across worker churn the SET grew
+# without bound and made "does this user have cached sessions?" (and the count
+# returned by ``invalidate_user_sessions``) false-positive.
+_MAX_USER_SESSION_INDEX_MEMBERS = 64
+_USER_SESSION_INDEX_TTL_FACTOR = 2
+
+
+def _live_user_session_ids(client: Any, user_id: int) -> list:
+    """Return index members whose ``session:<sid>`` payload is still live.
+
+    Stale members (expired/evicted payloads, or entries written by a worker
+    that has since crashed) are removed from the index as a side effect, so
+    the index cannot grow forever and cannot report sessions that no longer
+    exist. Best effort: a Valkey error leaves the index untouched.
+    """
+    key = f"user_sessions:{user_id}"
+    try:
+        members = sorted(client.smembers(key))
+        if not members:
+            return []
+        live = [sid for sid in members if client.exists(f"session:{sid}")]
+        stale = [sid for sid in members if sid not in set(live)]
+        if stale:
+            client.srem(key, *stale)
+        return live
+    except ValkeyOperationError as e:
+        logger.debug(f"Could not prune session index for user {user_id}: {e}")
+        return []
+
+
+def _bound_user_session_index(client: Any, user_id: int, reserve: int = 1) -> None:
+    """Drop stale and surplus index members before a new one is added.
+
+    ``reserve`` slots are left free for the caller's incoming member. The cap
+    bounds Valkey memory even when a user's sessions are all still live;
+    losing an index entry only disables bulk invalidation of that one
+    session -- its payload still expires on its own TTL and
+    ``invalidate_session`` still works by id.
+    """
+    live = _live_user_session_ids(client, user_id)
+    limit = max(0, _MAX_USER_SESSION_INDEX_MEMBERS - reserve)
+    if len(live) > limit:
+        drop = live[: len(live) - limit]
+        try:
+            client.srem(f"user_sessions:{user_id}", *drop)
+        except ValkeyOperationError as e:
+            logger.debug(f"Could not cap session index for user {user_id}: {e}")
+
+
 def cache_session(
     session_id: str, user_id: int, data: Dict[str, Any], ttl: Optional[int] = None
 ) -> bool:
@@ -74,7 +129,24 @@ def cache_session(
         invalidate_request_key(session_key)
         client = get_client()
         if client and is_available():
+            # Bound the shared invalidation index before recording this
+            # session: expired/evicted payloads and entries registered by
+            # a worker that has since crashed must not accumulate forever.
+            _bound_user_session_index(client, user_id)
             client.sadd(f"user_sessions:{user_id}", session_id)
+            # Safety net for a user who never logs in again: once no
+            # session payload can still be alive, let the whole index
+            # expire. Refreshed on every write, so an active user keeps
+            # their live index.
+            try:
+                client.expire(
+                    f"user_sessions:{user_id}",
+                    int(max(1, session_ttl)) * _USER_SESSION_INDEX_TTL_FACTOR,
+                )
+            except ValkeyOperationError as e:
+                logger.debug(
+                    f"Could not set session index TTL for user {user_id}: {e}"
+                )
         logger.debug(f"Session cached: {session_id} for user {user_id}")
         return stored
     except ValkeyOperationError as e:
@@ -119,7 +191,11 @@ def invalidate_user_sessions(user_id: int) -> int:
 
     if client and is_available():
         try:
-            session_ids = list(client.smembers(f"user_sessions:{user_id}"))
+            # Only live payloads count as cached sessions; stale index
+            # members (TTL expiry / eviction / crashed worker) are pruned
+            # first so the returned count is not a false "has sessions"
+            # verdict.
+            session_ids = _live_user_session_ids(client, user_id)
             if session_ids:
                 keys_to_delete = [f"session:{sid}" for sid in session_ids]
                 keys_to_delete.append(f"user_sessions:{user_id}")
