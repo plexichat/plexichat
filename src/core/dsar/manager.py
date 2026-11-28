@@ -1,12 +1,20 @@
 import os
+import re
 import time
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 
+import utils.config as config
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, safe_join
 from src.utils.encryption import generate_snowflake_id
 from .config import auto_approve_after_hours, export_quotas, get_dsar_config
 from .privacy import assert_export_ready
-from .security import bound_export_data, validate_export_id
+from .security import (
+    InvalidExportInput,
+    bound_export_data,
+    validate_export_id,
+)
 
 
 # Hard upper bound for the admin listing endpoint. Mirrors the ``le=200``
@@ -264,6 +272,46 @@ class DSARManager:
         )
         return dict(request) if request else None
 
+    def _download_export_path_is_safe(self, request: Dict[str, Any]) -> bool:
+        """Confine a stored export path before the download route opens it.
+
+        ``dsar_requests.storage_path`` comes from a table shared with other
+        workers, so it is untrusted input. The expiry and erasure cleanup
+        paths already confine and id-bind the same value before deleting it;
+        the download getter feeds it to the storage backend's
+        ``retrieve_stream`` (which opens the file). Apply the identical
+        realpath + relative_to and id-binding rule on read: a tampered row, a
+        planted symlink or a ``..`` traversal must never turn a download into
+        a read of an arbitrary host file or of another subject's export.
+        """
+        storage_path = request.get("storage_path")
+        if not storage_path:
+            return False
+        storage_path = str(storage_path)
+        default_local = str(
+            Path.home() / ".plexichat" / "data" / "exports" / "dsar"
+        )
+        try:
+            export_root = Path(
+                config.get("dsar", {}).get("local_path", default_local)
+            ).expanduser().resolve()
+            # realpath/resolve comparison rejects ".." traversal, symlink
+            # escapes and absolute paths pointing outside the export store.
+            safe_join(str(export_root), storage_path)
+        except (OSError, ValueError, RuntimeError, HardeningViolation):
+            return False
+
+        # Mirror the cleanup rule: an object named dsar_<id>.<ext> must belong
+        # to this row's own request, never a guessed subject's export.
+        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
+        if match:
+            try:
+                if int(match.group(1)) != validate_export_id(request.get("id")):
+                    return False
+            except (InvalidExportInput, ValueError, TypeError):
+                return False
+        return True
+
     def get_export_file(
         self, request_id: int, user_id: int
     ) -> Optional[Dict[str, Any]]:
@@ -301,6 +349,11 @@ class DSARManager:
         # partial download leaves the export 'ready' and re-downloadable
         # instead of becoming a permanently unrecoverable 400.
         if not request.get("storage_path"):
+            return None
+        # Confine the untrusted stored path on read with the same realpath +
+        # relative_to and id-binding rule the cleanup sweep applies before
+        # deleting it (DSARHarvester._expired_export_path_is_safe).
+        if not self._download_export_path_is_safe(request):
             return None
         backend = request.get("storage_backend", "local")
         # Local-path existence can only be checked for the local
