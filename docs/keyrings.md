@@ -1,136 +1,168 @@
 # Keyrings and KEK management
 
-Plexichat encrypts sensitive data at rest with three encrypted keyrings. Each keyring is encrypted with a Key Encryption Key (KEK). The KEK never leaves the vault; the keyring files contain only AES-GCM ciphertext.
+Plexichat encrypts sensitive data at rest in three JSON keyring files under `~/.plexichat/data/`. Each file contains only AES-256-GCM ciphertext: the Key Encryption Key (KEK) that wraps its contents is resolved at runtime and is never written into the keyring. If the KEK cannot decrypt a keyring, Plexichat fails closed instead of falling back to a different key.
 
 ## What is stored
 
-Plexichat stores three keyrings in `~/.plexichat/data/`:
-
-| File | Purpose | Default KEK env var |
+| File | Default KEK env var | Contents |
 | --- | --- | --- |
-| `system_keyring.json` | Admin TOTP, API tokens, and other system material | `PLEXICHAT_SYSTEM_KEY` |
-| `message_keyring.json` | Encrypted message-at-rest keys | `PLEXICHAT_MESSAGE_KEY` |
-| `file_keyring.json` | Avatars, attachments, and other media keys | `PLEXICHAT_MEDIA_KEY` |
+| `system_keyring.json` | `PLEXICHAT_SYSTEM_KEY` | Data keys, the blind-index root key, and versioned password peppers |
+| `message_keyring.json` | `PLEXICHAT_MESSAGE_KEY` | Data keys used for message encryption at rest |
+| `file_keyring.json` | `PLEXICHAT_MEDIA_KEY` | Data keys used for media/attachment encryption at rest |
 
-The keyring implementation is in `src/utils/encryption/core/keyring.py` and the default KEK selection is in `src/utils/encryption/core/keyring.py`.
+The filename-to-env-var mapping is `Keyring._default_kek_env_var()` in `src/utils/encryption/core/keyring.py`; any filename other than the message or file keyring uses the system KEK. You can override it per `Keyring` instance with the `kek_env_var` argument.
 
-If the KEK changes without re-encrypting the keyring, the application fails closed rather than decrypting with the wrong key.
+The on-disk format is a small JSON object with a base64-encoded 12-byte `nonce` and a base64-encoded AES-GCM `payload`. The decrypted payload holds `current_version`, `rotated_at`, `current_key_source`, a `keys` map of version to base64 key, and (where present) `pepper_keys` and `blind_index_root_key`. Only key material is encrypted this way; the KEK itself is not part of the file.
 
-## KEK source order
+## How the KEK is resolved
 
-The vault resolves the KEK in the following order (`src/utils/encryption/vault.py`):
+`HardwareVault.get_kek()` in `src/utils/encryption/vault/hardware_vault.py` resolves the KEK for a keyring in this order:
 
-1. **Dedicated environment variable** — `PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, or `PLEXICHAT_MEDIA_KEY`.
-2. **HSM (PKCS#11)** — When `encryption.hsm.enabled` is `true` and the library, slot, and PIN are configured.
-3. **TPM 2.0** — When `tpm2-pytss` is installed and a TPM is present.
-4. **Machine-local fallback file** — `~/.plexichat/data/.machine_key` (or a per-keyring file such as `.message_key` when the dedicated env var path is used). The fallback is acceptable only for development or recovery.
+1. **Dedicated environment variable** (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, or `PLEXICHAT_MEDIA_KEY`). Values are decoded as hex first, then Base64 (`src/utils/encryption/vault/env_keys.py`), and must decode to 32, 48, or 64 bytes. 48- and 64-byte material is reduced to a 32-byte AES-256 KEK with HKDF-SHA256. Weak, patterned, passphrase-like, or compressible keys are rejected outside CI/selftest (`src/utils/encryption/kek_validation.py`). Replace the placeholder values in `.env.example` with real random key material, for example:
 
-In production, use dedicated environment variables or hardware-backed KEKs. The machine-local fallback is not suitable for production.
+   ```bash
+   python -c "import os; print(os.urandom(32).hex())"  # 64 hex chars = 32 bytes
+   ```
 
-### Environment variables
+2. **HSM (PKCS#11)** when `encryption.hsm.enabled` is `true` and a token/library is available.
+3. **TPM 2.0** when a TPM is available (`encryption.tpm.enabled` defaults to `true`).
+4. **Machine-local fallback file** `~/.plexichat/data/.machine_key`. When a dedicated env var is explicitly set, the corresponding per-keyring file is used instead (`.message_key` for `PLEXICHAT_MESSAGE_KEY`, `.media_key` for `PLEXICHAT_MEDIA_KEY`). The key is generated with `os.urandom(32)`, written atomically with mode `0600`, and guarded against symlink swaps; if it cannot be persisted, startup fails rather than generating an ephemeral key (`src/utils/encryption/vault/machine_key.py`).
 
-*   `PLEXICHAT_SYSTEM_KEY` — 32-byte key as 64-character hex or Base64. The vault tries hex first, then Base64 (`src/utils/encryption/vault.py`).
-*   `PLEXICHAT_MESSAGE_KEY` — Dedicated KEK for `message_keyring.json`.
-*   `PLEXICHAT_MEDIA_KEY` — Dedicated KEK for `file_keyring.json`.
+The machine-local fallback is intended for development and recovery. In production, use a dedicated env var or a hardware-backed KEK.
 
-Each variable must decode to exactly 32 bytes. The vault logs the variable name, never the value.
-
-## Startup behavior
-
-The server validates keyrings during startup so a KEK mismatch is visible immediately. The keyring loader tries the dedicated KEK first and, for non-system keyrings, falls back to `PLEXICHAT_SYSTEM_KEY` only as a recovery path for pre-migration keyrings (`src/utils/encryption/core/keyring.py`). After migration, each keyring validates with its dedicated KEK.
-
-When `authentication.encryption.require_secure_source` is enabled and the runtime falls back to the machine-local file, startup fails. This prevents the server from booting with a weaker root of trust than the deployment expects.
-
-You can inspect the current KEK source at runtime:
+You can inspect the resolved source at runtime (run from the repository root):
 
 ```python
 from src.utils.encryption.vault import HardwareVault
 
 vault = HardwareVault(kek_env_var="PLEXICHAT_MESSAGE_KEY")
-print(vault.get_source())           # "env", "hsm", "tpm", or "local"
-print(vault.is_using_secure_source())  # True when source is env, hsm, or tpm
+print(vault.get_source())              # "env", "hsm", "tpm", or "local"
+print(vault.is_using_secure_source())  # True for env, hsm, or tpm
+print(vault.is_using_hardware_source())  # True for hsm or tpm
 ```
 
-The source detection logic is in `src/utils/encryption/vault.py` and `src/utils/encryption/core/keyring.py`.
+`get_source()` triggers KEK resolution, so it may create a machine-local key file if no other source is configured.
 
-## Migration workflow
+## Startup policy and source enforcement
 
-Use the built-in migration mode in `main.py` when you change KEKs or move from a shared KEK to dedicated KEKs:
+`authentication.encryption.require_secure_source` defaults to `true` (`src/config_defaults_authentication.py`). During startup, `setup_utilities()` in `src/bootstrap/utilities.py` calls `vault.is_using_secure_source()` and raises `RuntimeError` in production if the only source is the machine-local fallback. CI/selftest runs and the explicit `PLEXICHAT_ALLOW_INSECURE_SECRETS=true` override bypass this check; neither is appropriate for a real deployment.
 
-```bash
-# Validate all keyrings with current KEKs
-python main.py migrate-kek --kek-validate --kek-all
+`authentication.encryption.hardware_root_of_trust` adds an optional stricter policy:
 
-# Migrate the system keyring in place (same env var, re-encrypt)
-python main.py migrate-kek --kek-keyring system_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_SYSTEM_KEY
+* `mode` defaults to `any_secure`; `require`, `required`, `hardware`, `tpm`, and `hsm` require a hardware-rooted KEK.
+* `require_hardware` defaults to `false`; when `true`, only HSM/TPM satisfy the policy.
+* `allow_env_fallback` defaults to `true` and controls env-sourced KEKs under a hardware policy.
 
-# Split the message keyring from the shared system KEK to its dedicated KEK
-python main.py migrate-kek --kek-keyring message_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY
+When a hardware policy is in force, the vault refuses the machine-local fallback (`require_hardware_source("local")` in `src/utils/encryption/vault/config.py`) and, for the system KEK, ignores an env value unless HSM/TPM is available.
 
-# Split the file keyring from the shared system KEK to its dedicated KEK
-python main.py migrate-kek --kek-keyring file_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MEDIA_KEY
+## Key generation, rotation, and envelopes
 
-# Dry run without writing
-python main.py migrate-kek --kek-keyring message_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY --kek-dry-run
-
-# Roll back a migration
-python main.py migrate-kek --kek-rollback --kek-keyring message_keyring.json
-```
-
-Follow this sequence:
-
-1.  Back up the keyring files, or rely on the daily restic `backup` container snapshot. Run `docker exec plexichat-backup-1 /scripts/backup.sh run` immediately before you migrate.
-2.  Validate the current KEK and the target KEK.
-3.  Re-encrypt the keyring under the new KEK.
-4.  Run `python main.py migrate-kek --kek-validate --kek-all`.
-5.  Restart the application and confirm that the new keyring loads without errors.
-
-If validation fails, restore the backup before you retry. Don't overwrite a working keyring to test whether it works.
-
-## Key rotation
-
-Each keyring supports multiple key versions for rotation. Use the keyring API to rotate the data-encryption key without changing the KEK:
+When a keyring is empty, `Keyring.get_key()` generates an AES-256 data key, stores it as version 1, and records `current_key_source = "generated"` plus the current timestamp. `Keyring.rotate()` generates a new 256-bit key, makes it current, and keeps every earlier version so data encrypted under old versions remains readable:
 
 ```python
 from pathlib import Path
 from src.utils.encryption.core.keyring import Keyring
 
 keyring = Keyring(Path.home() / ".plexichat" / "data" / "message_keyring.json")
-new_version = keyring.rotate()  # Generates a new 256-bit key
+new_version = keyring.rotate()
 print(f"Rotated to version {new_version}")
 ```
 
-The rotation logic is in `src/utils/encryption/core/keyring.py`. The current version and all previous versions remain readable for decrypting existing data. Wrap and unwrap helpers use the `ENC:{version}:{base64(nonce||ct||tag)}` envelope (`src/utils/encryption/core/keyring.py`).
+Routine rotation is driven by `encryption.key_rotation_days` (default `180`); `RotationMixin.rotate_keys()` in `src/utils/encryption/core/rotation.py` rotates once the interval has elapsed. To rotate immediately:
 
-## Recovery
+```python
+from src.utils.encryption import rotate_keys
 
-When the server fails to decrypt a keyring, the most common causes are:
+rotate_keys(force=True)
+```
 
-*   The wrong KEK is loaded in the environment.
-*   The keyring was rotated on another host.
-*   A deployment was rolled back without restoring the matching keyring files.
+`Keyring.wrap()` / `Keyring.unwrap()` store small key blobs in the `ENC:{version}:{base64(nonce||ciphertext||tag)}` envelope; `unwrap()` resolves the key version recorded in the value.
 
-To recover:
+Rotation and writes are serialized with a thread lock plus a cross-platform file lock on the sibling `<keyring-name>.lock` file (`fcntl.flock` on POSIX, `msvcrt` on Windows). The lock file is opened in binary append mode and acquired with a bounded 30-second retry (`src/utils/encryption/core/keyring.py`, `src/utils/encryption/core/file_lock.py`). Writes go to a unique temporary file in the same directory, are chmodded to `0600`, and are moved into place with `os.replace()`.
 
-1.  Stop the service.
-2.  Restore the last known good keyring backup to `~/.plexichat/data/`.
-3.  Confirm the expected KEK environment variables on the host.
-4.  Run `python main.py migrate-kek --kek-validate --kek-all`.
-5.  Restart only after validation succeeds.
+## Password peppers
 
-The keyring loader logs a critical message with the expected file paths when decryption fails (`src/utils/encryption/core/keyring.py`) and invalidates cached keys.
+The default password pepper is a 32-byte secret generated once with a CSPRNG and stored in `system_keyring.json` under `pepper_keys`, encrypted at rest by the system KEK. It is applied as `HMAC-SHA256(pepper, password)` before Argon2id and is never stored next to the hash; the hash envelope is `$plexichat$pepper-v1$pid=<id>$<argon2-phc>` (`src/utils/encryption/pepper.py`).
 
-## Logging
+`encryption.password_pepper` defaults to `enabled: true`, `current_id: v1`, and `peppers: {"v1": {"source": "keyring"}}`. Available sources are `keyring` (default), `hsm` (the HMAC runs inside the token with a non-extractable key), `env`, `file`, and `kek-derived`. To rotate a pepper, add a new id to `peppers`, set `current_id` to it, and keep the old id listed so existing hashes still verify; a successful login with a stale pepper is transparently rehashed. For HSM peppers, the PIN is resolved from `pin_env`, then `pin_file`, then `pin` (with `${VAR}` expansion); a literal PIN logs a warning. See the [security guide](security.md) and [configuration reference](configuration.md).
 
-When a keyring mismatch occurs, Plexichat writes the failure to `latest.log` and to the dated session log in `~/.plexichat/logs/`. This gives you a short-path view of the current failure and an archive trail for later review.
+## KEK migration and keyring recovery
 
-## Related configuration
+Changing or splitting a KEK requires re-encrypting the keyring under the new KEK. Use the built-in `migrate-kek` subcommand (delegates to `src/utils/encryption/kek_migration/`):
+
+```bash
+# Validate all keyrings against their configured KEKs
+python main.py migrate-kek --kek-validate --kek-all
+
+# Split the message keyring from a shared system KEK to its dedicated KEK
+python main.py migrate-kek --kek-keyring message_keyring.json \
+  --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY
+
+# Re-encrypt every keyring under one new KEK
+python main.py migrate-kek --kek-all --kek-new-env PLEXICHAT_NEW_KEK
+
+# Check a migration without writing; roll back if needed
+python main.py migrate-kek --kek-keyring message_keyring.json \
+  --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY --kek-dry-run
+python main.py migrate-kek --kek-rollback --kek-keyring message_keyring.json
+```
+
+The equivalent module CLI is `python -m src.utils.encryption.kek_migration` with `--keyring`, `--old-kek-env`, `--new-kek-env`, `--all`, `--validate`, `--rollback`, `--force`, and `--dry-run`. Keyring arguments must be plain filenames inside `~/.plexichat/data`; paths and symlinks escaping that directory are rejected. A migration validates with the old KEK, writes a timestamped backup, re-encrypts with a fresh nonce under the new KEK, atomically replaces the file, post-validates, and removes the backup on success. Validation-only mode skips keyrings whose KEK env var is unset. See the [KEK migration module](../src/utils/encryption/kek_migration/README.md).
+
+There is also an automatic forward migration: if a non-system keyring decrypts only with the `PLEXICHAT_SYSTEM_KEY` fallback, `Keyring` tries to rewrap it under its dedicated KEK on load and on save. If that dedicated KEK is unavailable, reads continue from decrypted memory but writes are refused until migration succeeds (`needs_kek_migration`). This keeps the fallback window explicit instead of silently persisting under an ambiguous key.
+
+Safe migration sequence:
+
+1. Back up the keyring files (see below), then run `--kek-dry-run`.
+2. Validate the old and new KEKs and confirm both decode to 32/48/64 bytes.
+3. Re-encrypt with the migration command.
+4. Run `python main.py migrate-kek --kek-validate --kek-all`.
+5. Restart the application and confirm the keyrings load without errors. If validation fails, restore the backup before retrying.
+
+## Backup and restore
+
+The `backup` container takes a scheduled restic snapshot (`BACKUP_SCHEDULE`, default `0 2 * * *`) that includes the `~/.plexichat` volume, so keyrings and `.machine_key` are captured. KEKs supplied as environment variables are **not** in the snapshot and must be stored separately in a secrets manager or password manager.
+
+```bash
+# Trigger an immediate snapshot and list existing ones
+docker exec plexichat-backup-1 /scripts/backup.sh run
+docker exec plexichat-backup-1 /scripts/backup.sh list
+
+# Restore the plexichat home directory from the latest snapshot
+docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore \
+  --include /plexichat-home
+```
+
+To recover from a KEK mismatch or corrupted keyring:
+
+1. Stop the service.
+2. Restore the keyring files (and `.machine_key` if relevant) to `~/.plexichat/data/`.
+3. Confirm the expected `PLEXICHAT_*_KEY` values on the host.
+4. Run `python main.py migrate-kek --kek-validate --kek-all`.
+5. Restart only after validation succeeds.
+
+Full restore-on-a-fresh-host steps are in the [disaster recovery guide](deployment/disaster-recovery.md); hardening options are in the [hardened deployment guide](deployment/hardened.md) and the [admin security guide](admin/security.md).
+
+## Failure behavior and logging
+
+When a keyring cannot be decrypted, `Keyring` logs a critical message naming the expected file paths, invalidates the application cache, clears its in-memory keys, and raises `KeyringDecryptionError`. The server does not continue with empty keys. Common causes are a changed or missing KEK, a keyring rotated on another host, or a rollback that did not restore the matching keyring files. Logged diagnostics identify the KEK variable name or keyring path, never the key value.
+
+## Configuration reference
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `encryption.hsm.enabled` | `false` | Enable HSM (PKCS#11) support. |
-| `encryption.hsm.library_path` | `/usr/lib/softhsm/libsofthsm2.so` | Path to the PKCS#11 library. |
-| `encryption.hsm.slot_id` | `0` | HSM slot ID. |
-| `encryption.hsm.key_label` | `plexichat_kek` | Label of the key object in the HSM. |
-| `encryption.key_rotation_days` | `180` | Recommended interval for data-key rotation. |
-| `authentication.encryption.require_secure_source` | `false` | When `true`, the server refuses to start with a machine-local KEK. |
+| `encryption.key_rotation_days` | `180` | Interval for routine data-key rotation. |
+| `encryption.password_pepper.enabled` | `true` | Enable the server-side password pepper. |
+| `encryption.password_pepper.current_id` | `v1` | Pepper id used for new password hashes. |
+| `encryption.hsm.enabled` | `false` | Enable PKCS#11 HSM support. |
+| `encryption.hsm.library_path` | `/usr/lib/softhsm/libsofthsm2.so` | PKCS#11 library path. |
+| `encryption.hsm.slot_id` | `0` | HSM slot id. |
+| `encryption.hsm.key_label` | `plexichat_kek` | Label of the KEK object in the HSM. |
+| `encryption.hsm.pin_env` | `PLEXICHAT_HSM_PIN` | Env var holding the HSM PIN (preferred over a literal `pin`). |
+| `encryption.tpm.enabled` | `true` | Allow TPM 2.0 as a KEK source. |
+| `encryption.tpm.label` | `PLEXICHAT_KEK_V2` | TPM KDF label; change it to rotate a TPM-derived KEK. |
+| `encryption.tpm.salt` | `plexichat:tpm-kek:v2` | TPM KDF salt. |
+| `authentication.encryption.require_secure_source` | `true` | Refuse to start in production on a machine-local KEK. |
+| `authentication.encryption.hardware_root_of_trust.mode` | `any_secure` | Set to a hardware mode to require HSM/TPM. |
+| `authentication.encryption.hardware_root_of_trust.require_hardware` | `false` | Require a hardware-rooted KEK. |
+| `authentication.encryption.kek_validation.enabled` | `true` | Reject weak KEK material (7.0 bits/byte target). |
