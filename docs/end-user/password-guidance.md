@@ -1,109 +1,164 @@
 # Password guidance
 
-Your password is the first line of defense for your Plexichat account. This guide explains how Plexichat validates passwords and how to create a strong password.
+Your password is the main barrier between your Plexichat account and anyone who knows your username. This guide describes the rules the server enforces, how to check the rules on your own server, and what to do if you think your account has been compromised.
 
-## Why password security matters
+Server administrators can change the password policy. The defaults below are the ones a fresh Plexichat installation uses; the settings reported by your server are authoritative.
 
-Attackers use automated tools to try common passwords and leaked credentials.
+## Quick reference
 
-Common methods:
+| Setting | Server default |
+| --- | --- |
+| Minimum length | 12 characters |
+| Maximum length | 128 characters (1024-character hard ceiling) |
+| Uppercase letter (`A-Z`) | Required |
+| Lowercase letter (`a-z`) | Required |
+| Digit (`0-9`) | Required |
+| Special character | Required |
+| Common-password rejection | Enabled, 10,000-entry bundled list |
 
-- Brute force — trying many combinations.
-- Dictionary attacks — trying common words and leaked passwords.
-- Credential stuffing — reusing passwords leaked from other breaches.
-- Rainbow tables — precomputed hash reversals (mitigated by Argon2id hashing).
+## Why this matters
 
-Weak passwords use short length, common words (`password`, `123456`), predictable patterns (`Password123!`), or appear in breach databases.
+Automated attacks do not guess one password at a time. Common approaches are:
 
-## How Plexichat protects your password
+- **Brute force** — trying many candidate strings.
+- **Dictionary and leaked-password attacks** — trying words and credentials exposed in other breaches.
+- **Credential stuffing** — replaying a password you used on another service.
 
-- **Argon2id hashing.** Passwords are hashed with Argon2id. The database never stores plaintext. The server also uses a dummy hash to equalize timing when a username does not exist.
-- **Rate limiting and lockout.** Failed logins are throttled per user and IP. Repeated failures from distinct IPs can lock the account for a configured duration.
-- **Breach list check.** Passwords are checked against a bundled common-password list.
+Length is what makes these attacks expensive. A short password with symbols is easier to crack than a long one without them.
 
-## Password requirements
+## How Plexichat protects stored passwords
 
-Plexichat validates passwords in `src/core/auth/passwords.py` through `validate_password()` and `get_password_config()`. Requirements come from `authentication.password` in server config. Defaults are:
+- **Argon2id hashing.** The server stores a salted Argon2id hash, never the password itself. Cost parameters are configurable; the built-in defaults are a time cost of `3`, a memory cost of `65536` KiB, and parallelism of `2`.
+- **Constant-time handling of unknown accounts.** When a username or reset email does not exist, the server verifies against a precomputed dummy hash so the response time does not reveal which accounts exist.
+- **Failed-login controls.** The relevant server defaults are `max_failed_attempts: 5`, `failed_login_window_minutes: 15`, `lockout_min_distinct_ips: 2`, and `lockout_duration_minutes: 15`.
+- **No account-state hints.** Locked, disabled, and unverified accounts return the same generic `Invalid credentials` response as a wrong password.
+- **A bundled common-password list.** Known weak passwords are rejected at validation time, and the check fails closed: if the list cannot be read, the candidate password is rejected rather than accepted without the check.
 
-- Minimum length: 12 characters
-- Maximum length: 128 characters
-- Must contain at least one uppercase letter (`A-Z`)
-- Must contain at least one lowercase letter (`a-z`)
-- Must contain at least one digit (`0-9`)
-- Must contain at least one special character (`!@#$%^&*(),.?":{}|<>_-+=[]\;'/`~` and similar)
-- Must not be in the bundled common-password list (case-insensitive). The list is at `src/core/auth/data/common-passwords.txt` and contains 10,000 entries. The check uses `casefold()` matching and is enabled by default (`reject_common_passwords: true`).
+## The enforced rules
 
-The validator returns a `PasswordValidation` with `valid`, `score`, and `issues`. Score is 0 to 5:
+`validate_password()` in `src/core/auth/passwords.py` returns a `PasswordValidation` object with `valid`, `score`, and `issues`.
 
-- +1 for meeting minimum length
-- +1 for each of uppercase, lowercase, digit, special
-- +1 for length >= 16
-- +1 for length >= 20
-- Capped at 5
+**Length.** A password must be at least 12 characters and at most 128 characters by default. There is an absolute ceiling of 1024 characters that configuration cannot exceed.
 
-Server administrators can change any of these settings. If your server has different limits, the error messages from the validator are authoritative.
+**Character classes.** With default settings, the password must contain at least one uppercase letter, one lowercase letter, one digit, and one special character. The special characters accepted are those matched by:
 
-What Plexichat does not enforce:
+```text
+[!@#$%^&*(),.?":{}|<>_\-+=\[\]\\;'/`~]
+```
 
-- No check that the password contains your username or email.
-- No check for simple variations of common passwords beyond the exact list match.
+Any one of these satisfies the requirement.
 
-Example error messages:
+**Common passwords.** The bundled file `src/core/auth/data/common-passwords.txt` contains 10,000 entries. The comparison is case-insensitive and also normalizes Unicode compatibility characters (fullwidth letters and similar lookalikes) before matching, so a visual variant of a listed password does not pass.
+
+**Score.** The `score` field runs from 0 to 5. Meeting the minimum length adds one point; each enabled character-class requirement that is met adds one; a length of at least 16 adds one; a length of at least 20 adds one. The total is capped at 5. If your server disables one of the character-class requirements, that requirement no longer contributes a point.
+
+Typical messages in `issues` are:
 
 - `Password must be at least 12 characters`
 - `Password must be at most 128 characters`
 - `Password must contain at least one uppercase letter`
+- `Password must contain at least one lowercase letter`
+- `Password must contain at least one digit`
+- `Password must contain at least one special character`
 - `Password is too common; choose a less predictable password`
 
-## Create a strong password
+The exact thresholds in these messages reflect your server's configuration.
 
-### Use length
+## Check your server's rules
 
-Length is the most important factor. A longer password or passphrase is harder to crack than a short complex one. Plexichat gives extra score points at 16 and 20 characters.
+The public endpoint `GET /api/v1/auth/password-requirements` reports the active policy. Replace the host with your server's address:
 
-### Use a passphrase
+```bash
+curl -sS https://chat.example.com/api/v1/auth/password-requirements | python3 -m json.tool
+```
 
-A passphrase is a sequence of unrelated words you choose. It is easier to remember and more secure when long enough. Do not reuse published examples such as `correct-horse-battery-staple`, song lyrics, or quotes. Create your own random words.
+A default server responds with:
 
-### Avoid reuse and sharing
+```json
+{
+  "min_length": 12,
+  "max_length": 128,
+  "require_uppercase": true,
+  "require_lowercase": true,
+  "require_digit": true,
+  "require_special": true,
+  "age_gate_enabled": false,
+  "age_verification_type": "boolean",
+  "minimum_age": 13,
+  "docs_enabled": false
+}
+```
 
-Use a unique password for Plexichat. Reusing a password means one breach compromises multiple accounts. Do not share passwords. Use your password manager's sharing feature if you must share access.
+The `age_gate_*`, `minimum_age`, and `docs_enabled` fields describe registration and documentation settings, not password strength.
 
-### Use a password manager
+## Choose a strong password
 
-A password manager can generate random passwords, store them in an encrypted vault, and autofill them. Plexichat does not endorse a specific manager. Choose one that meets your security needs.
+- **Prefer length.** A long passphrase beats a short string of random symbols. Aim for 16 characters or more; the validator rewards 16 and 20 characters.
+- **Make it yours.** Pick unrelated words and arrange them in a way that is memorable to you but not a published example, song lyric, or quotation.
+- **Never reuse it.** If another service is breached, a reused password gives an attacker your Plexichat account too.
+- **Use a password manager.** A manager can generate unique random passwords, store them in an encrypted vault, and fill them in automatically. Plexichat does not endorse a particular one.
+- **Do not share passwords.** If someone else needs access, ask your administrator about the right permissions instead.
 
-## Change your password
+## Change or reset your password
 
-- `change_password(user_id, old_password, new_password)` requires your current password.
-- `request_password_reset(email)` sends a reset email if email is configured.
-- `reset_password(token, new_password)` completes the reset with the token from email.
+- Changing your password requires your current password. The server verifies it before accepting the new one, and the new password goes through the same validation.
+- To reset a forgotten password, request a reset email, then follow the link and enter a new password. The request endpoint returns the same success response whether or not the email is registered, so it does not disclose account existence.
+- A new password that fails validation is rejected with a weak-password error listing the `issues`.
 
-All password changes go through `validate_password()`. A weak new password is rejected with `WeakPasswordError`.
+At the HTTP level the reset flow is:
 
-## Two-factor authentication
+```bash
+curl -sS -X POST https://chat.example.com/api/v1/auth/password-reset/request \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com"}'
 
-Even with a strong password, enable two-factor authentication (2FA). See [Two-factor authentication](./two-factor-authentication.md).
+curl -sS -X POST https://chat.example.com/api/v1/auth/password-reset/confirm \
+  -H 'Content-Type: application/json' \
+  -d '{"token":"<token from the email>","new_password":"<your new password>"}'
+```
 
-Plexichat supports TOTP authenticator apps (6-digit codes, 30-second interval). You also receive backup codes in `XXXX-XXXX` format.
+Changing or resetting your password clears your stored two-factor backup codes. Generate new codes afterwards, or you will lose that recovery method.
 
-## Check for compromise
+## Add a second factor
 
-- Check if your email appears in known breaches at [Have I Been Pwned](https://haveibeenpwned.com/). Do not enter your Plexichat password on third-party sites.
-- Many password managers alert you when a service you use is breached.
+A strong password is only one layer. Plexichat supports TOTP authenticator apps with 6-digit codes on a 30-second interval, plus ten single-use backup codes in `XXXX-XXXX` format. See [Two-factor authentication](./two-factor-authentication.md). Passkeys are another option where the server has enabled them: [Passkeys](./passkeys.md).
+
+## Review active sessions
+
+If you want to see where you are signed in, use the session endpoints. Send them with your authenticated session cookie, or with `Authorization: Bearer <token>` when your client uses bearer mode:
+
+```bash
+TOKEN="<your access token>"
+
+# List active sessions
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  https://chat.example.com/api/v1/auth/sessions
+
+# Revoke one session
+curl -sS -X DELETE -H "Authorization: Bearer $TOKEN" \
+  https://chat.example.com/api/v1/auth/sessions/<session_id>
+
+# Revoke every session
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  https://chat.example.com/api/v1/auth/sessions/revoke-all
+```
 
 ## If you suspect compromise
 
-1. Change your Plexichat password immediately, and change it on any other service where you reused it.
-2. Review active sessions at `GET /api/v1/auth/sessions` and revoke unknown sessions with `DELETE /api/v1/auth/sessions/{session_id}` or `POST /api/v1/auth/sessions/revoke-all`.
-3. Enable 2FA if it is not already enabled.
-4. Review recent messages, connections, and settings for unauthorized changes.
-5. Report suspicious activity to your server administrator.
+1. Change your Plexichat password now, and change it anywhere else you reused it.
+2. List your sessions and revoke any you do not recognize.
+3. Enable two-factor authentication if it is not already on, and regenerate backup codes after the password change.
+4. Check recent messages, channels, and settings for changes you did not make.
+5. Tell your server administrator so they can investigate.
 
-## Additional resources
+If you were signed out for security reasons, see [Security logout](./security-logout.md).
 
-- [NIST SP 800-63B: Digital Identity Guidelines](https://pages.nist.gov/800-63-3/sp800-63b.html)
-- [CISA: Use Strong Passwords](https://www.cisa.gov/secure-our-world/use-strong-passwords)
-- [Have I Been Pwned](https://haveibeenpwned.com/)
+## Related documentation
 
-*Based on NIST SP 800-63B guidelines and Plexichat defaults as of 2026.*
+- [End-user documentation](./index.md)
+- [Getting started](./getting-started.md)
+- [Permissions](./permissions.md)
+- [Server configuration](../configuration.md)
+- [Authentication API reference](../api/authentication.md)
+- [NIST SP 800-63B](https://pages.nist.gov/800-63-3/sp800-63b.html)
+- [Have I Been Pwned](https://haveibeenpwned.com/) — check whether your email appeared in a breach. Never enter your Plexichat password on a third-party site.
