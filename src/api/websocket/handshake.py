@@ -30,6 +30,11 @@ from collections import deque
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from src.core.auth.rate_limit_ip_principal import (
+    UNKNOWN_IP_PRINCIPAL,
+    canonical_rate_limit_ip,
+)
+
 
 #: WebSocket close code used to reject a handshake policy violation.
 HANDSHAKE_REJECT_CLOSE_CODE = 1008  # policy violation
@@ -259,12 +264,21 @@ def reset_handshake_state() -> None:
 
 
 def _peer_key(websocket: Any) -> str:
-    """Best-effort client IP for flood keying; unknown peers share a bucket."""
+    """Canonical client-IP principal for the handshake flood bucket.
+
+    The peer address may come from a trusted proxy's X-Forwarded-For, so one
+    caller controls its textual spelling. Route it through the shared rate-
+    limit principal: every spelling of one host (IPv4-mapped form, IPv6 zero
+    compression / case, zone id, surrounding whitespace) maps to one bucket,
+    while unparseable caller-controlled text folds onto UNKNOWN_IP_PRINCIPAL
+    instead of minting a fresh flood budget (or a fresh tracked-peer entry) on
+    every rotation. Distinct valid addresses still get distinct buckets.
+    """
     client = getattr(websocket, "client", None)
     host = getattr(client, "host", None)
-    if isinstance(host, str) and host:
-        return host
-    return "unknown"
+    if not isinstance(host, str):
+        return UNKNOWN_IP_PRINCIPAL
+    return canonical_rate_limit_ip(host)
 
 
 def validate_handshake(websocket: Any, is_selftest: bool = False) -> None:
