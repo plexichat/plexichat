@@ -26,6 +26,7 @@ MEMBERS = [10, 11, 12]
 class _DB:
     def begin_transaction(self):
         import contextlib
+
         return contextlib.nullcontext(self)
 
     def rollback(self):

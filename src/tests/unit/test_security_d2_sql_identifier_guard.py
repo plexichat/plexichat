@@ -128,6 +128,10 @@ FIXED_DDL_IDENTIFIER_SITES: dict[tuple[str, str], str] = {
         "name",
     ): "index name from the literal INDEXES catalogue",
     (
+        "src/core/migrations/migrations/020_scheduled_retry_columns.py",
+        "definition",
+    ): "column type from the internal COLUMNS catalogue",
+    (
         "src/core/migrations/migrations/007_hot_lookup_composite_indexes.py",
         "columns",
     ): "column list from the literal INDEXES catalogue",

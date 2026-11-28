@@ -195,10 +195,12 @@ class DeletionLog:
         # SECURITY: resolved before any read/write so a missing key can be
         # reported (not silently minted) when the chain already holds evidence.
         self._key_error: Optional[str] = None
+        # The key resolver may mint the sidecar on a fresh chain; its
+        # directory must exist before that first exclusive create.
+        self._ensure_dir()
         self._chain_keys, self._current_key_id = self._resolve_keys(
             chain_key, chain_key_id, chain_keys, cfg
         )
-        self._ensure_dir()
 
     # ------------------------------------------------------------------ #
     # Key management                                                      #

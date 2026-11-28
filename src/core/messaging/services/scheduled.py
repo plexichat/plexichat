@@ -578,14 +578,11 @@ class ScheduledMessageService:
             try:
                 # Claim before doing any external work: the conditional UPDATE
                 # is what stops two workers (two nodes, or a restart) from
-                # double-sending. ``_claim_for_dispatch`` is the single-winner
-                # decision for still-'pending' rows with a strict affected-row
-                # guard; ``_claim_due`` additionally covers retry-eligible
-                # failed rows whose backoff has elapsed. Both fail closed when
-                # the driver cannot report a row count.
-                claimed = self._claim_for_dispatch(scheduled_id) or self._claim_due(
-                    scheduled_id
-                )
+                # double-sending. ``_claim_due`` is the single-winner decision:
+                # it covers both still-'pending' rows and retry-eligible failed
+                # rows whose backoff has elapsed, and fails closed when the
+                # driver cannot report a row count.
+                claimed = self._claim_due(scheduled_id)
                 if not claimed:
                     logger.debug(
                         f"Scheduled message {scheduled_id} claimed by another "

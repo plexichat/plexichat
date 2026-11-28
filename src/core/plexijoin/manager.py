@@ -12,7 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.admin.logging import AdminLogEntry
-from src.core.security.hardening import HardeningViolation
+from src.core.security.hardening import HardeningViolation, require_identifier
 from src.core.webhooks.url_safety import redact_url
 
 from .validation import (
@@ -892,7 +892,9 @@ class PlexiJoinManager:
         direction = bound_direction(direction)
         message_count = bound_message_count(message_count)
         now_ms = int(time.time() * 1000)
-        column = "messages_in" if direction == "inbound" else "messages_out"
+        column = require_identifier(
+            "messages_in" if direction == "inbound" else "messages_out", "column"
+        )
 
         for start in range(0, len(ids), _TRAFFIC_BATCH_SIZE):
             chunk = ids[start : start + _TRAFFIC_BATCH_SIZE]

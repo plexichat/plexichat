@@ -9,6 +9,10 @@
     {
       "fingerprint": "2f539e1306feb039",
       "reason": "Test helper in test_admin_migration_session_authority_after_demotion.py compiles and execs a single function definition lifted from the module under test; the source is a literal in the same file, visible at authoring time. This is test scaffolding, not execution of untrusted data. Reviewed 2026-11-21 during the CI-guard enforcement audit."
+    },
+    {
+      "fingerprint": "b66c0fa3745261a0",
+      "reason": "test_export_formats_hashlib_hoist.py evaluates the single return expression it parsed from the repository's own dsar export source, to pin the digest bytes. The AST is built from a tracked file at test time, never from request data. Reviewed 2026-11-28 while clearing the security-guard backlog."
     }
   ]
 }

@@ -282,6 +282,11 @@ def _is_sensitive_key(key: Any) -> bool:
     # redaction verbatim -- redacting them would break chain verification.
     if lowered in _NON_SECRET_HASH_KEYS:
         return False
+    # ``key_id`` names the public identifier of a rotated key, never the key
+    # bytes (those live under a separate name and stay redacted). Audit rows
+    # must carry the id or a rotation cannot be traced.
+    if lowered == "key_id":
+        return False
     # Derived secret material keeps its sensitivity even when the stem is an
     # ordinary word (``request_nonce``, ``user_hash``, ``data_encrypted``).
     if lowered.endswith(_SENSITIVE_SUFFIXES):

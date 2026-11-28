@@ -44,7 +44,7 @@ docker compose up -d
 docker compose logs -f backend    # wait for "Application startup complete"
 ```
 
-`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
+`BACKEND_VERSION` and `CLIENT_VERSION` must be pinned release tags following semantic versioning, e.g. `1.0.0a239` for the backend and `1.0.0a147` for the client: floating tags such as `latest` or `dev` are refused unless you explicitly opt in with `ALLOW_UNPINNED_IMAGES=1` for audited, non-production use. Never commit `.env` to version control. See [Docker quick start](deployment/docker/quick-start.md) and [Docker overview](deployment/docker/index.md).
 
 ### Option C — Run from source (development)
 

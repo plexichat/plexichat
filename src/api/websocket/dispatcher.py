@@ -401,6 +401,13 @@ def _live_presence_blocked_ids(actor_id: Optional[int]) -> Any:
         return None
     if relationships is None:
         return None
+    if getattr(relationships, "_setup_complete", True) is False:
+        # Present but uninitialised: the optional relationships store is not
+        # wired in this runtime, so there is no authoritative block list to
+        # consult. That is "no usable authority" (the pairwise gate still
+        # applies), not an unavailable store -- failing closed here would
+        # withhold every presence frame in a deployment without the module.
+        return None
     checker = getattr(relationships, "get_all_blocked_ids", None)
     if not callable(checker):
         return None
@@ -1692,18 +1699,18 @@ class GatewayDispatcher:
             # Event routing fields is essential: the reaction and read-receipt
             # routes do exactly that, and their private frames were previously
             # recorded unscoped (so RESUME replayed them without any re-check).
+            if replay_scope is not _REPLAY_SCOPE_UNSET:
+                # A fan-out supplies the viewer-independent verdict directly;
+                # derive it here only when neither caller supplied one.
+                scope = replay_scope
+            elif authz_scope is _AUTHZ_SCOPE_UNSET:
+                scope = _event_replay_scope(event)
+            else:
+                scope = authz_scope
             self._session_manager.record_event(
                 connection.session_id,
                 payload,
-                authz_scope=(
-                    _event_replay_scope(event)
-                    if authz_scope is _AUTHZ_SCOPE_UNSET
-                    else (
-                        replay_scope
-                        if replay_scope is not _REPLAY_SCOPE_UNSET
-                        else authz_scope
-                    )
-                ),
+                authz_scope=scope,
             )
 
         return payload

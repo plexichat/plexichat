@@ -485,27 +485,22 @@ class LastChatService:
 
     @classmethod
     def _batch_resolve_conversation_channels(
-        cls, user_id, normalized, servers, channel_map=None
+        cls, user_id, conversation_ids, servers, channel_map=None
     ):
         """Resolve a whole page's channel gates, preserving page order.
 
-        The servers-provided bulk ``channel_map`` (see
-        ``_read_gate_channel_map``) is consulted first wherever it has an
-        answer; the bounded local DB batch and the original per-row resolver
-        remain the fallback. Both bulk sources together avoid per-row queries
-        without widening any fail-closed gate.
+        ``conversation_ids`` are the page's raw values already strict-parsed
+        once by :meth:`get_recent_chats`; ``None`` marks a malformed id that
+        must stay out of every lookup. The servers-provided bulk
+        ``channel_map`` (see ``_read_gate_channel_map``) is consulted first
+        wherever it has an answer; the bounded local DB batch and the original
+        per-row resolver remain the fallback. Both bulk sources together avoid
+        per-row queries without widening any fail-closed gate.
         """
         conv_ids: List[int] = []
         seen = set()
-        for data in normalized:
-            raw_conv = data.get("conversation_id")
-            if not raw_conv:
-                continue
-            try:
-                conv_id = parse_id(raw_conv, "conversation_id")
-            except (HardeningViolation, TypeError, ValueError):
-                continue
-            if conv_id in seen:
+        for conv_id in conversation_ids:
+            if conv_id is None or conv_id in seen:
                 continue
             seen.add(conv_id)
             conv_ids.append(conv_id)
@@ -721,40 +716,28 @@ class LastChatService:
         # the same per-channel, fail-closed decision; only the verdict source
         # moves from N lookups to the batch map.
         servers = self._get_servers_module()
-        # Resolve the page's backing channels through the servers bulk resolver
-        # (one call instead of two probes per row), feeding the same resolved
-        # map; unproven ids keep the local batch and per-row fallback.
+        # Strict-parse each raw conversation id ONCE for the whole request.
+        # The parsed value feeds channel resolution, the read gate and the
+        # emission pass below; repeating the parse in each of them paid the
+        # pure snowflake check two extra times per row on every page.
+        parsed_ids: List[Optional[int]] = []
         page_ids: List[int] = []
         for data in normalized:
-            conv_id = data.get("conversation_id")
-            if not conv_id:
-                continue
-            try:
-                page_ids.append(parse_id(conv_id, "conversation_id"))
-            except (HardeningViolation, TypeError, ValueError):
-                continue
+            raw_conv = data.get("conversation_id")
+            conv_id = None
+            if raw_conv:
+                try:
+                    conv_id = parse_id(raw_conv, "conversation_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    conv_id = None
+            parsed_ids.append(conv_id)
+            if conv_id is not None:
+                page_ids.append(conv_id)
         read_gate_map = self._read_gate_channel_map(page_ids)
         resolved = self._batch_resolve_conversation_channels(
-            user_id, normalized, servers, read_gate_map
+            user_id, parsed_ids, servers, read_gate_map
         )
         verdicts = self._batch_recent_chat_read_verdicts(user_id, resolved, servers)
-
-        # Strict-parse each raw conversation id ONCE and carry the result into
-        # the emission pass below. The old path parsed every id twice (once to
-        # resolve its channel, once to re-key the verdict map), paying the pure
-        # snowflake check twice per row on every page. The batched channel
-        # bindings above already yield the same strict-int-keyed ``resolved``
-        # map, so the parsed id is reused here instead of parsing a third time.
-        parsed_ids = []
-        for data in normalized:
-            raw_conv = data.get("conversation_id")
-            if not raw_conv:
-                parsed_ids.append(None)
-                continue
-            try:
-                parsed_ids.append(parse_id(raw_conv, "conversation_id"))
-            except (HardeningViolation, TypeError, ValueError):
-                parsed_ids.append(None)
 
         results = []
         for data, conv_id in zip(normalized, parsed_ids):

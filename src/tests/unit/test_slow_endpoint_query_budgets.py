@@ -189,7 +189,11 @@ async def _run_search(messages):
         # Driving the helper's undecorated cold path keeps cache hits from
         # hiding the batched enrichment queries under test.
         result = await _search_messages_cached.__wrapped__(  # pyright: ignore[reportFunctionMemberAccess]
-            conv_id=12345, content="content", limit=100, current_user=_user()
+            conv_id=12345,
+            content="content",
+            limit=100,
+            current_user=_user(),
+            generation=0,
         )
     return result, auth, media, embeds, messaging
 
@@ -331,7 +335,13 @@ async def test_invite_info_caches_server_name_but_not_live_invite_fields():
     servers = _CountingInviteServers()
     user = _user()
 
-    with patch.object(api, "get_servers", return_value=servers):
+    with (
+        patch.object(api, "get_servers", return_value=servers),
+        # The live inviter-state gate needs a database handle and is exercised
+        # elsewhere; these tests measure the invite/server-name read budget.
+        patch.object(api, "get_db", return_value=object()),
+        patch("src.core.servers.handlers.members.invites.verify_invite_creator_active"),
+    ):
         first = await ChannelInvitesMixin()._get_invite_info("CODE1234", user)
         # The invite row is live data: it must be re-read on every request.
         servers.invite.uses = 2
@@ -357,13 +367,21 @@ async def test_invite_name_cache_is_keyed_by_viewer_and_never_stores_denials():
             return None
 
     denied = _NoAccess()
-    with patch.object(api, "get_servers", return_value=denied):
+    with (
+        patch.object(api, "get_servers", return_value=denied),
+        patch.object(api, "get_db", return_value=object()),
+        patch("src.core.servers.handlers.members.invites.verify_invite_creator_active"),
+    ):
         first = await ChannelInvitesMixin()._get_invite_info("CODE1234", _user(1))
         second = await ChannelInvitesMixin()._get_invite_info("CODE1234", _user(1))
     assert first.server_name is None and second.server_name is None
     assert denied.get_server_calls == 2  # a denial is never memoized
 
-    with patch.object(api, "get_servers", return_value=servers):
+    with (
+        patch.object(api, "get_servers", return_value=servers),
+        patch.object(api, "get_db", return_value=object()),
+        patch("src.core.servers.handlers.members.invites.verify_invite_creator_active"),
+    ):
         allowed = await ChannelInvitesMixin()._get_invite_info("CODE1234", _user(2))
         again = await ChannelInvitesMixin()._get_invite_info("CODE1234", _user(2))
     assert allowed.server_name == again.server_name == "cached server"

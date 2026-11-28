@@ -117,22 +117,40 @@ def _strip_internal_keys(data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in data.items() if k not in _INTERNAL_PROFILE_KEYS}
 
 
-def _is_internal_address(address: Any) -> bool:
-    """True for an address no public profile link should ever target.
+#: Literal ranges the ``ipaddress`` predicates miss on current Python
+#: releases: RFC 6598 CGNAT and the deprecated IPv6 site-local block. These
+#: links are only opened by a viewer's browser, so this is a network-free
+#: literal check -- no DNS resolution happens here.
+_INTERNAL_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fec0::/10"),
+)
 
-    The raw ``ipaddress`` predicates are not enough: on current Python releases
-    they miss deprecated IPv6 site-local (fec0::/10), RFC 6598 CGNAT
-    (100.64.0.0/10) and its IPv4-mapped form, all of which the central SSRF
-    gate refuses. Delegate the range policy to that gate so this stored-link
-    guard cannot drift from every outbound boundary. This is a network-free,
-    purely literal check — no DNS resolution happens here.
-    """
+
+def _is_internal_address(address: Any) -> bool:
+    """True for an address no public profile link should ever target."""
     try:
-        from src.utils.security import URLValidator
-    except Exception:
-        # Fail closed: without the central policy the address cannot be vetted.
+        parsed: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(
+            address if isinstance(address, str) else str(address)
+        )
+    except ValueError:
+        # Not a literal address: the caller treats this as a hostname.
         return True
-    return URLValidator().is_private_ip(str(address))
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    if (
+        parsed.is_private
+        or parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_reserved
+        or parsed.is_multicast
+        or parsed.is_unspecified
+    ):
+        return True
+    return any(
+        parsed.version == network.version and parsed in network
+        for network in _INTERNAL_NETWORKS
+    )
 
 
 def _host_is_internal(hostname: str) -> bool:

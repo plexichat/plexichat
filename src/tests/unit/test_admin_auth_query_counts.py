@@ -76,6 +76,10 @@ def test_disable_otp_reads_admin_row_once():
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
             return_value=True,
         ),
+        patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
+            return_value=True,
+        ),
         patch("src.core.auth.totp.hash_backup_codes", return_value=["h"]),
         patch("src.core.admin.auth.otp_setup_mixin.pyotp.TOTP") as totp,
     ):
@@ -140,6 +144,11 @@ def test_change_password_reads_admin_row_once():
         patch(
             "src.core.admin.auth.password_mixin._sync_password_to_auth_users"
         ) as sync,
+        # This test counts admin row reads, not password-guess budgeting.
+        patch(
+            "src.core.admin.auth.password_mixin._check_admin_password_budget",
+            return_value=True,
+        ),
     ):
         ok, _msg = auth.change_password(1, "current", "NewValid123!")
 

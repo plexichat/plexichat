@@ -2,6 +2,8 @@
 
 Plexichat is a real-time messaging platform built around a REST API and a WebSocket gateway. This portal is the narrative documentation for the backend: installation, configuration, deployment, API route-group guides, gateway guides, and reference material. For exact request and response schemas, use the generated OpenAPI documentation.
 
+Current server version: **1.0.0a239** — see [Versioning and updates](deployment/versioning.md) for the release scheme.
+
 ## Documentation surfaces
 
 | Surface | Default path | Config key | What it gives you |

@@ -49,6 +49,8 @@ def _wire(monkeypatch, artifact, permitted_servers):
     servers.require_permission.side_effect = _require_permission
     monkeypatch.setattr(ha.api, "get_db", lambda: object())
     monkeypatch.setattr(ha, "get_artifact", lambda db, aid: artifact)
+    # Re-authorization reads only the gate scope (existence/owner/server/type).
+    monkeypatch.setattr(ha, "get_artifact_gate_scope", lambda db, aid: artifact)
     monkeypatch.setattr(ha, "capability_allows_artifact", lambda *a, **k: True)
     monkeypatch.setattr(ha.api, "get_servers", lambda: servers)
     monkeypatch.setattr(ha.api, "get_messaging", lambda: None)

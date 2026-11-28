@@ -35,7 +35,7 @@ The committed directory contains versions `000` through `015`:
 | `012` | [`012_admin_audit_stats_covering_index.py`](../src/core/migrations/migrations/012_admin_audit_stats_covering_index.py) | Covering `admin_audit_log(created_at, status, action)` index. | Yes |
 | `013` | [`013_message_status_receipt_index.py`](../src/core/migrations/migrations/013_message_status_receipt_index.py) | Composite `msg_message_status(message_id, timestamp)` index. | Yes |
 | `014` | [`014_webhook_listing_indexes.py`](../src/core/migrations/migrations/014_webhook_listing_indexes.py) | Two composite `webhook_webhooks` listing indexes. | Yes |
-| `015` | [`015_admin_audit_target_created_index.py`](../src/core/migrations/migrations/015_admin_audit_target_created_index.py) | Composite `admin_audit_log(target_type, created_at)` index. | Yes |
+| `022` | [`022_admin_audit_target_created_index.py`](../src/core/migrations/migrations/022_admin_audit_target_created_index.py) | Composite `admin_audit_log(target_type, created_at)` index. | Yes |
 
 ## 3. What each migration does
 
@@ -80,7 +80,7 @@ Versions `006` through `015` add composite indexes. They all use `CREATE INDEX I
 | `012` | `idx_admin_audit_created_status_action` |
 | `013` | `idx_msg_status_message_timestamp` |
 | `014` | `idx_webhook_channel_created`, `idx_webhook_server_created` |
-| `015` | `idx_admin_audit_target_created` |
+| `022` | `idx_admin_audit_target_created` |
 
 Migrations `008`–`015` pass every index, table and column identifier through `require_identifier()` from [`src/core/security/hardening/identifiers.py`](../src/core/security/hardening/identifiers.py) before interpolating it into DDL. These indexes mirror the authoritative definitions in the domain schemas, so fresh installs and upgraded databases converge on the same shape; the motivation for each is documented in the corresponding migration module docstring.
 

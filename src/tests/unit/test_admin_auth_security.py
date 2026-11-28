@@ -116,6 +116,11 @@ class TestAdminAuthSecurity:
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
             return_value=True,
         )
+        # This test covers the backup-code consume path, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
+            return_value=True,
+        )
         fake_totp = MagicMock()
         fake_totp.verify.return_value = False
         mocker.patch(
@@ -208,6 +213,11 @@ class TestAdminAuthSecurity:
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
             return_value=True,
         )
+        # This test covers the secret round trip, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
+            return_value=True,
+        )
         fake_totp = MagicMock()
         fake_totp.verify.return_value = True
         mocker.patch(
@@ -259,6 +269,11 @@ class TestAdminAuthSecurity:
         )
         mocker.patch(
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
+            return_value=True,
+        )
+        # This test covers the AAD mismatch guard, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
             return_value=True,
         )
 

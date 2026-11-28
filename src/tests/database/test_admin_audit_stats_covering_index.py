@@ -87,6 +87,7 @@ def _load_migration():
 class _Db:
     def begin_transaction(self):
         import contextlib
+
         return contextlib.nullcontext(self)
 
     def rollback(self):

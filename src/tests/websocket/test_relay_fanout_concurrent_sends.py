@@ -178,7 +178,9 @@ async def test_dispatch_event_derives_replay_scope_once_per_fanout(
 
     # Isolate the dispatcher from unrelated authorization/module boundaries:
     # this test only measures scope derivation, not channel membership.
-    dispatcher._live_dispatch_authorized = lambda user_id, scope: True
+    # Accept the gate's full fan-out signature (actor + private-thread and
+    # channel-existence hints); this test only measures scope derivation.
+    dispatcher._live_dispatch_authorized = lambda *args, **kwargs: True
     dispatcher._send_to_connection = AsyncMock(return_value=True)
 
     event = Event(

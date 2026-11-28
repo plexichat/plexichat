@@ -105,15 +105,17 @@ def test_stamped_payload_matches_uncached_shape(client):
     assert parsed["scope"] == [10, None]
     assert parsed["id"].startswith("worker-a:")
 
-    # A repeat reuses the template but still mints a fresh id; every other
-    # field is byte-identical to the first publication.
-    em._publish_cross_worker(
-        _event({"user_id": 5, "nested": {"ids": [7, 8]}}), [1, 2, 3]
-    )
+    # A repeat reuses the template but stamps the fresh publication onto it:
+    # a new id and the second event's own creation time. Every template-derived
+    # field stays byte-identical to the first publication.
+    repeat = _event({"user_id": 5, "nested": {"ids": [7, 8]}})
+    em._publish_cross_worker(repeat, [1, 2, 3])
     parsed2 = json.loads(client.published[-1][1])
     assert parsed2["id"] != parsed["id"]
-    assert {k: v for k, v in parsed2.items() if k != "id"} == {
-        k: v for k, v in parsed.items() if k != "id"
+    assert parsed2["ts"] == repeat.timestamp
+    stamp_fields = ("id", "ts")
+    assert {k: v for k, v in parsed2.items() if k not in stamp_fields} == {
+        k: v for k, v in parsed.items() if k not in stamp_fields
     }
 
 

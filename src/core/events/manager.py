@@ -470,7 +470,10 @@ class EventManager:
                 or order > MAX_ORDER_VALUE
             ):
                 order = _event_timestamp()
-            payload = payload.replace(_ORDER_JSON, json.dumps(order), 1)
+            # ``order`` is a validated non-negative int, whose JSON form is
+            # exactly ``str(order)``; skip a redundant serialization per
+            # publication on this hot path.
+            payload = payload.replace(_ORDER_JSON, str(order), 1)
         except (TypeError, ValueError) as e:
             logger.warning(
                 "Cross-worker publish skipped for %s: payload not serializable (%s)",

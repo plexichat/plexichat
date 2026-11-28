@@ -7,6 +7,8 @@ full-retry-on-any-chunk-failure contract using an in-process fake GLIDE handle
 (no live Valkey, no sleeps).
 """
 
+import threading
+
 import pytest
 
 from src.core.database.valkey_client import ValkeyClient, ValkeyOperationError
@@ -59,6 +61,7 @@ def _sync_client(handle):
     client._aclient = None
     client._aconnected = False
     client.key_prefix = "pc:"
+    client._handle_lock = threading.RLock()
     return client
 
 
@@ -70,6 +73,7 @@ def _async_client(handle):
     client._aclient = handle
     client._aconnected = True
     client.key_prefix = "pc:"
+    client._handle_lock = threading.RLock()
     return client
 
 

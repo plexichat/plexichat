@@ -77,7 +77,11 @@ PUBLISHED_CLAIMS: list[tuple[str, str, str]] = [
         rf"version: ({VERSION_TAG})",
         "config API sample",
     ),
-    ("docs/index.md", rf"Version scheme `({VERSION_TAG})`", "docs landing page"),
+    (
+        "docs/index.md",
+        rf"Current server version: \*\*({VERSION_TAG})\*\*",
+        "docs landing page",
+    ),
     (
         "docs/features/static-client.md",
         rf"├── ({VERSION_TAG})/",

@@ -41,6 +41,13 @@ def test_ws_presence_update_is_published_to_sibling_workers(monkeypatch):
         "_build_presence_event_data",
         lambda uid, status, custom, emoji: {"user_id": str(uid), "status": status},
     )
+    # This test covers the cross-worker publication, not the live re-auth of a
+    # snapshot audience (covered by the presence delivery suites).
+    monkeypatch.setattr(
+        presence_route,
+        "_presence_recipients_live_authorized",
+        lambda uid, targets: list(targets),
+    )
 
     # Fresh, DB-free event manager: explicit user_ids bypass router lookups.
     prev_manager = events_pkg._manager

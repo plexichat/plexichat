@@ -36,12 +36,14 @@ async def _cap_channel_update_body(request: Request) -> None:
 
 def _channel_detail_channel_key(channel_id: int, user_id: int) -> str:
     """Request-local memo key for a single-channel detail resolution."""
-    return f"channel_detail:channel:{int(channel_id)}:{int(user_id)}"
+    return (
+        f"channel_detail:channel:{require_channel_snowflake(channel_id)}:{int(user_id)}"
+    )
 
 
 def _channel_detail_exists_key(channel_id: int) -> str:
     """Request-local memo key for a channel-existence probe."""
-    return f"channel_detail:exists:{int(channel_id)}"
+    return f"channel_detail:exists:{require_channel_snowflake(channel_id)}"
 
 
 def _channel_detail_exists(servers_mod, channel_id: int) -> bool:

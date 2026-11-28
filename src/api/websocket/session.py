@@ -613,7 +613,11 @@ MAX_SHARED_SESSION_NODES = 200_000
 MAX_SHARED_SESSION_KEYS = 2_000
 MAX_SHARED_SESSION_ITEMS = 20_000
 MAX_SHARED_SESSION_KEY_CHARS = 256
-MAX_SHARED_SESSION_STRING_CHARS = MAX_REPLAY_EVENT_BYTES
+# A single value may be as large as the whole snapshot budget. Capping it at
+# the per-replay-event ceiling made the decoder reject the entire session for
+# one oversized replay frame, defeating the per-event filter that
+# ``Session.__post_init__`` applies (the event is dropped, the session lives).
+MAX_SHARED_SESSION_STRING_CHARS = MAX_SESSION_REPLAY_BYTES
 
 
 # MULTI-NODE: ``gateway:session:<id>`` is written and read by every worker.

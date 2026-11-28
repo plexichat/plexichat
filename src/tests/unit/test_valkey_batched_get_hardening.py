@@ -15,6 +15,7 @@ These tests pin four properties:
 """
 
 import json
+import threading
 
 import pytest
 
@@ -59,6 +60,7 @@ def _client(handle):
     client._aconnected = False
     client._client = handle
     client.key_prefix = "pc:"
+    client._handle_lock = threading.RLock()
     return client
 
 
@@ -141,6 +143,7 @@ async def test_amget_and_amget_json_single_round_trip_and_fail_closed():
     aclient._aclient = handle
     aclient._aconnected = True
     aclient.key_prefix = "pc:"
+    aclient._handle_lock = threading.RLock()
 
     assert await aclient.amget(["a", "missing"]) == ["1", None]
     assert await aclient.amget_json(["j", "missing"]) == {"j": {"ok": True}}
@@ -150,8 +153,21 @@ async def test_amget_and_amget_json_single_round_trip_and_fail_closed():
     handle.fail = True
     with pytest.raises(ValkeyOperationError):
         await aclient.amget(["a"])
+
+    # That broker error invalidated ``aclient``; exercise the bulk JSON arm's
+    # own fail-closed path from a fresh, connected handle.
+    second_handle = CountingMgetAsyncClient()
+    second_handle.fail = True
+    second = object.__new__(ValkeyClient)
+    second.enabled = True
+    second._client = None
+    second._connected = False
+    second._aclient = second_handle
+    second._aconnected = True
+    second.key_prefix = "pc:"
+    second._handle_lock = threading.RLock()
     with pytest.raises(ValkeyOperationError):
-        await aclient.amget_json(["j"])
+        await second.amget_json(["j"])
 
 
 # ---------------------------------------------------------------------------

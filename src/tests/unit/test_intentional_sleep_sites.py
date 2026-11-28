@@ -472,6 +472,42 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         3,
         "yield to the loop so queued fan-out tasks run, and pace the async batch",
     ),
+    "auth/test_bot_token_revocation_closes_gateway_sockets.py": (
+        1,
+        "yield to the loop so the scheduled revocation close runs",
+    ),
+    "auth/test_email_change_closes_gateway_sockets.py": (
+        1,
+        "yield to the loop so the scheduled socket close runs",
+    ),
+    "auth/test_passkey_revoke_closes_gateway_sockets.py": (
+        1,
+        "yield to the loop so the scheduled revocation close runs",
+    ),
+    "events/test_voice_disconnect_live_delivery_scope.py": (
+        1,
+        "yield to the loop so the queued fan-out tasks run before assertions",
+    ),
+    "servers/test_core_roster_read_single_flight.py": (
+        1,
+        "hold the leader inside the loader so every follower is provably waiting",
+    ),
+    "servers/test_user_servers_cache_single_flight.py": (
+        1,
+        "hold the leader inside the loader so every follower is provably waiting",
+    ),
+    "unit/test_admin_position_cache_single_flight.py": (
+        2,
+        "poll until the loader is entered, then hold it a window so followers queue",
+    ),
+    "unit/test_channel_create_live_delivery_scope.py": (
+        1,
+        "yield to the loop so the queued channel-create fan-out runs",
+    ),
+    "websocket/test_live_delete_actor_block_recheck.py": (
+        1,
+        "yield to the loop so the scheduled broadcast task runs to completion",
+    ),
 }
 
 

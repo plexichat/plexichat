@@ -615,24 +615,11 @@ class PasswordMixin(AuthManagerProtocol):
         # A reset revokes every session: close live gateway sockets server-side
         # so the old credential cannot keep using an already-authenticated one.
         close_user_gateway_connections(rec["user_id"], "Password reset")
-        # SECURITY: the close above is worker-local. Publish a cross-worker
-        # revocation bound to the exact sessions just revoked so sibling
-        # workers close their own sockets server-side; without it a socket
-        # authenticated under the reset credential stays live on every other
-        # worker. Best-effort: the DB transition has already committed.
-        try:
-            from src.core.events.gateway_emit import emit_security_alert
-
-            emit_security_alert(
-                rec["user_id"],
-                "session_revoked",
-                detail={"revoke": True, "session_ids": revoked_ids},
-            )
-        except Exception as exc:
-            logger.debug(f"password reset revocation alert failed: {exc}")
         # The local close above only reaches sockets in this worker. Publish a
         # bounded revocation so every sibling worker closes its own matching
         # sockets server-side, exactly as an intentional password change does.
+        # One chunked event (not a second unbounded summary) keeps a reset of
+        # hundreds of sessions inside the shared-bus size bound.
         _emit_password_reset_revocation(rec["user_id"], revoked_ids)
         invalidate_pattern(f"user_data:{rec['user_id']}*")
         invalidate_pattern(f"user_api:{rec['user_id']}*")

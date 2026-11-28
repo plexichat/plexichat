@@ -66,6 +66,10 @@ async def test_invite_info_validates_inviter_only_once():
     with (
         patch.object(invites_mod, "require_target_user_id", _spy),
         patch.object(api, "get_servers", return_value=_Servers()),
+        # The live inviter-state gate needs a database handle and is covered
+        # by its own suite; this test counts the inviter-id validation.
+        patch.object(api, "get_db", return_value=object()),
+        patch("src.core.servers.handlers.members.invites.verify_invite_creator_active"),
     ):
         resp = await ChannelInvitesMixin()._get_invite_info("CODE1234", _user())
 

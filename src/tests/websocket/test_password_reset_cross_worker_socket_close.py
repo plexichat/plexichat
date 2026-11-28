@@ -82,6 +82,9 @@ def _node_a(monkeypatch, bus, owned_ids):
     )
     obj = object.__new__(_PasswordMixin)
     obj._db = SimpleNamespace(
+        begin_transaction=lambda: None,
+        commit=lambda: None,
+        rollback=lambda: None,
         execute=lambda sql, params: SimpleNamespace(rowcount=1),
         fetch_all=lambda sql, params: [{"id": i} for i in owned_ids],
         fetch_one=lambda sql, params: {

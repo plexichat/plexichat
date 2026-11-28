@@ -79,6 +79,9 @@ class TestPepperedAdminLogin:
         import src.utils.encryption as encryption
 
         monkeypatch.setattr(mixin, "_check_rate_limit", lambda *a, **k: (True, 0))
+        # This test covers credential acceptance, not the account-scoped
+        # password-guess budget (exercised by its own suites).
+        monkeypatch.setattr(mixin, "_check_admin_password_budget", lambda *a, **k: True)
         monkeypatch.setattr(
             mixin.config,
             "get",

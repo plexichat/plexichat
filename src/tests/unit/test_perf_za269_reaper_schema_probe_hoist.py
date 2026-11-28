@@ -151,8 +151,9 @@ def test_batch_of_three_pays_exactly_one_probe(monkeypatch):
     reaper = _make_reaper(db, monkeypatch)
     reaper.harvest()
     assert db.probes == 1
-    assert len(reaper._log.events) == 3
-    assert all(ev[1] == "PURGED" for ev in reaper._log.events)
+    # Audit-first adds a PURGE_STARTED row per account; count completions.
+    purged = [ev for ev in reaper._log.events if ev[1] == "PURGED"]
+    assert len(purged) == 3
     assert len(db.both_predicate_deletes()) == 3
 
 
@@ -177,7 +178,7 @@ def test_failed_hoisted_probe_falls_back_per_account(monkeypatch):
     reaper = _make_reaper(db, monkeypatch)
     reaper.harvest()
     assert db.probes == 3
-    assert len(reaper._log.events) == 2
+    assert len([ev for ev in reaper._log.events if ev[1] == "PURGED"]) == 2
 
 
 def test_direct_purge_user_still_probes_per_call(monkeypatch):
@@ -186,4 +187,4 @@ def test_direct_purge_user_still_probes_per_call(monkeypatch):
     reaper.purge_user(44, "direct")
     assert db.probes == 1
     assert len(db.both_predicate_deletes()) == 0
-    assert [ev[1] for ev in reaper._log.events] == ["PURGED"]
+    assert [ev[1] for ev in reaper._log.events if ev[1] == "PURGED"] == ["PURGED"]

@@ -82,7 +82,7 @@ def test_changed_config_value_resolves_fresh():
         helper.cache_clear()
 
 
-def test_runtime_docs_urls_unchanged_with_cached_prefix():
+def test_runtime_docs_urls_are_pinned_to_config_not_request():
     helper = docs_config._cached_api_prefix
     helper.cache_clear()
     try:
@@ -90,7 +90,12 @@ def test_runtime_docs_urls_unchanged_with_cached_prefix():
             conf = docs_config._runtime_docs_config(
                 _request(), docs_config.DocsConfig()
             )
-        assert conf.base_url == "https://docs.example.com/custom/v3"
-        assert conf.websocket_url == "wss://docs.example.com/gateway"
+        # The request host and the configured API prefix are not allowed to
+        # select a delivered URL: both stay at the configured canonical
+        # origin (the Host header is attacker-controlled).
+        default = docs_config.DocsConfig()
+        assert conf.base_url == default.base_url
+        assert conf.websocket_url == default.websocket_url
+        assert "docs.example.com" not in conf.base_url
     finally:
         helper.cache_clear()

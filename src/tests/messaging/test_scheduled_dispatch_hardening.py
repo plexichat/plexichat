@@ -111,7 +111,9 @@ class TestScheduledDispatchHardening:
         results = svc.dispatch_due_messages(messaging)
         assert results == [], "lost claim must not be reported as processed"
         assert messaging.sent == [], "duplicate send after losing the claim"
-        claims = [q for q, _ in db.executed if "status = 'dispatching'" in q]
+        # Select the claim, not the stale-claim recovery sweep that also
+        # mentions the 'dispatching' state.
+        claims = [q for q, _ in db.executed if "SET status = 'dispatching'" in q]
         assert claims and "WHERE id = ? AND (" in claims[0]
         assert "status = 'pending'" in claims[0]
 

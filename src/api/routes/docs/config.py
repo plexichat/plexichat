@@ -325,8 +325,10 @@ _MAX_HOST_CHARS = 255
 _FALLBACK_HOST = "localhost"
 
 
-def _safe_request_host(request: Request) -> str:
+def _safe_request_host(request: Optional[Request]) -> str:
     """Return a Host header value that is safe to embed into generated HTML."""
+    if request is None:
+        return _FALLBACK_HOST
     host = request.headers.get("host", "")
     if (
         not isinstance(host, str)
@@ -383,7 +385,7 @@ def _docs_api_prefix() -> Any:
 # APIConfig on every request. That helper, the sanitized-host derivation and
 # their call sites are all retained below; the derived URLs are deliberately
 # discarded in favor of the pinned configured origin.
-def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
+def _runtime_docs_config(request: Optional[Request], conf: DocsConfig) -> DocsConfig:
     """Return docs config with URLs pinned to the configured canonical origin.
 
     ``request`` is retained for call-site compatibility. FIX's memoized API
@@ -392,6 +394,13 @@ def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
     delivered link or of a docs HTML cache entry.
     """
     api_prefix = _docs_api_prefix()
+
+    # The derived values below exist only to preserve the legacy call shape;
+    # they are discarded in favour of the configured canonical origin. An
+    # internal render has no request, so there is nothing to derive.
+    if request is None:
+        del api_prefix
+        return conf
 
     host = _safe_request_host(request)
     scheme = request.url.scheme or "http"

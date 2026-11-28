@@ -26,6 +26,7 @@ ADMIN_ID = 4242
 class _DB:
     def begin_transaction(self):
         import contextlib
+
         return contextlib.nullcontext(self)
 
     def rollback(self):

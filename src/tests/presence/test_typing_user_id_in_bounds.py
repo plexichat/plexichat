@@ -7,6 +7,8 @@ Every statement must stay at or below the 500-id budget, while a hit in any
 chunk still appears in the result (identical union of rows).
 """
 
+import time
+
 import pytest
 
 from src.core.presence.manager import typing as typing_mod
@@ -18,8 +20,12 @@ from src.core.presence.manager.typing import (
 pytestmark = [pytest.mark.unit, pytest.mark.presence]
 
 CHANNEL = 42
-STARTED = 1000
-EXPIRES = 2000
+STARTED = int(time.time() * 1000)
+# Live lease: the ghost-prune pass legitimately drops expired rows, so a
+# fixed 1970-era timestamp would exercise pruning instead of chunking. The
+# lease must outlast the whole suite (module import precedes the run), not
+# just this test, or a slow/parallel run prunes the rows mid-assertion.
+EXPIRES = STARTED + 3_600_000
 N_USERS = _TYPING_ID_CHUNK_SIZE * 2 + 37  # deliberately spans three chunks
 
 

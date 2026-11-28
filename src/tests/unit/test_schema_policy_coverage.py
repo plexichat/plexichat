@@ -51,6 +51,7 @@ STRUCTURED_TEXT_FIELDS = frozenset(
         "challenge_token",
         "checksum",
         "code_verifier",
+        "confirm_password",
         "custom_emoji",
         "device_fingerprint",
         "device_name",

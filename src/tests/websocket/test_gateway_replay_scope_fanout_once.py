@@ -41,7 +41,9 @@ def _connections(n):
         conn = MagicMock()
         conn.connection_id = f"c{i}"
         conn.intents = int(ALL_INTENTS)
-        conn.user_id = None  # gate short-circuits: no external authority lookups
+        # A live authenticated socket always has a user id; the LIVE gate
+        # rejects a missing one (fail closed), so model a real connection.
+        conn.user_id = i
         conn.is_selftest = True
         conn.is_authenticated = True
         conn.session_id = f"s{i}"
