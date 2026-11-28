@@ -13,6 +13,16 @@ from src.core.security.hardening import HardeningViolation
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     def __init__(self):
         self.executed = []
 

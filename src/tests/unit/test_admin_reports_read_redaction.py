@@ -58,6 +58,16 @@ def _row():
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     """DB double returning one pre-populated report row."""
 
     def __init__(self, row):

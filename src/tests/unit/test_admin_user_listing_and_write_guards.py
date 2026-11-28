@@ -37,6 +37,16 @@ class _Cursor:
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     """DB double that records queries and reports a controllable rowcount."""
 
     def __init__(

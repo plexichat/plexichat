@@ -21,7 +21,21 @@ from src.core.media.chunked import (
 )
 
 
+class _Cursor:
+    rowcount = 1
+
+
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     def fetch_one(self, *args, **kwargs):
         return None
 
@@ -29,7 +43,9 @@ class _DB:
         return []
 
     def execute(self, *args, **kwargs):
-        return None
+        # Single-use redemption is a compare-and-set: report the winning
+        # affected-row count a real driver returns.
+        return _Cursor()
 
 
 @pytest.fixture

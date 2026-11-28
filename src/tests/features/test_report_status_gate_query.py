@@ -24,6 +24,16 @@ ADMIN_ID = 4242
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     def __init__(self):
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row

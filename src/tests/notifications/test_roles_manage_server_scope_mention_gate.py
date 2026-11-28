@@ -29,6 +29,16 @@ PROTECTED_ROLE_ID = 50  # role["mentionable"] is False
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     """Minimal DB stub returning the non-mentionable role row."""
 
     def __init__(self, roles):

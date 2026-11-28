@@ -29,6 +29,16 @@ ROLE_BASE = 500
 
 
 class _DB:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     """Minimal DB stub: role rows only, no mass-mention coverage data."""
 
     def __init__(self, roles):

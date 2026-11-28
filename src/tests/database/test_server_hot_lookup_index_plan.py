@@ -88,6 +88,16 @@ def _load_migration():
 
 
 class _Db:
+    def begin_transaction(self):
+        import contextlib
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
     """Minimal db facade: the migration only calls ``execute``."""
 
     def __init__(self, conn):
