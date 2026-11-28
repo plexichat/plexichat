@@ -583,8 +583,17 @@ class TwoFactorMixin(AuthManagerProtocol):
                 ),
             )
             if not _conditional_update_consumed(cursor):
-                # The same code was consumed concurrently, or the driver could
-                # not report an affected-row count; treat as a failure.
+                # The backup code was verified as a currently-valid secret
+                # above (verify_backup_code compares in constant time), but
+                # the conditional consume lost: the same code was already
+                # burned by a concurrent redemption, or the driver could not
+                # report an affected-row count. That is an authenticated
+                # replay of a single-use credential -- the first redemption
+                # minted a live session that must not survive the leak.
+                # Revoke the derived session family just as the challenge
+                # replay branches above do. This branch is only reachable
+                # after verification, so a guessed/wrong code never revokes.
+                self._revoke_sessions_on_challenge_replay(int(row["user_id"]))
                 self._db.execute(
                     "UPDATE auth_2fa_challenges SET attempts = attempts + 1 WHERE id = ?",
                     (row["id"],),
