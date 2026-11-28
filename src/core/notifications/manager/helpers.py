@@ -52,15 +52,64 @@ def sanitize_notification_content(content: Optional[str]) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
-def row_to_notification(row: Dict[str, Any]) -> Notification:
+def _encrypted_blob_version(blob: Any) -> Optional[int]:
+    """Extract the key version from an ``ENC:<version>:<payload>`` blob."""
+    try:
+        return int(str(blob).split(":", 2)[1])
+    except (AttributeError, IndexError, ValueError):
+        return None
+
+
+def prepare_notification_decrypt_keys(rows) -> Dict[int, bytes]:
+    """Resolve the keyring keys needed for a page of notification rows once.
+
+    ``row_to_notification`` used to call ``decrypt_data`` with no explicit key
+    for every encrypted row. That walks back to ``keyring.get_key(version)``
+    on each row -- a thread + file lock acquisition, a keyring lookup and a
+    fresh AES-GCM construction repeated N times for a feed page whose rows
+    share one key version. Resolve each distinct version present in the page
+    here and hand the keys to the per-row serializer. Every row still runs its
+    own AES-GCM tag verification with its own nonce and ``notification:<id>``
+    AAD, so a tampered ciphertext is still rejected independently.
+    """
+    versions = set()
+    for row in rows:
+        blob = row.get("content_preview_encrypted")
+        if blob:
+            version = _encrypted_blob_version(blob)
+            if version is not None:
+                versions.add(version)
+    if not versions:
+        return {}
+
+    from src.utils.encryption import get_decryption_key
+
+    keys: Dict[int, bytes] = {}
+    for version in versions:
+        key = get_decryption_key(version)
+        if key is not None:
+            keys[version] = key
+    return keys
+
+
+def row_to_notification(
+    row: Dict[str, Any], decrypt_keys: Optional[Dict[int, bytes]] = None
+) -> Notification:
     content_preview = sanitize_notification_content(row.get("content_preview"))
     if row.get("content_preview_encrypted"):
         try:
             from src.utils.encryption import decrypt_data
 
+            blob = row["content_preview_encrypted"]
+            key = (
+                decrypt_keys.get(_encrypted_blob_version(blob))
+                if decrypt_keys is not None
+                else None
+            )
             content_preview = sanitize_notification_content(
                 decrypt_data(
-                    row["content_preview_encrypted"],
+                    blob,
+                    key=key,
                     context=f"notification:{row['id']}",
                 )
             )

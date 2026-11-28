@@ -4,7 +4,7 @@ from src.core.base import SnowflakeID
 from src.core.events.types import EventType
 from ..models import Notification, NotificationFeed
 from ..exceptions import NotificationNotFoundError
-from .helpers import row_to_notification
+from .helpers import row_to_notification, prepare_notification_decrypt_keys
 
 
 from .protocol import NotificationProtocol
@@ -69,7 +69,10 @@ class FeedMixin(NotificationProtocol):
         params.append(limit)
 
         rows = self._db.fetch_all(query, tuple(params))
-        return [row_to_notification(row) for row in rows]
+        # Resolve the keyring key(s) once for the whole page instead of
+        # once per encrypted row (see prepare_notification_decrypt_keys).
+        decrypt_keys = prepare_notification_decrypt_keys(rows)
+        return [row_to_notification(row, decrypt_keys) for row in rows]
 
     def get_notification_feed(
         self,
@@ -105,7 +108,8 @@ class FeedMixin(NotificationProtocol):
         if has_more:
             rows = rows[:limit]
 
-        notifications = [row_to_notification(row) for row in rows]
+        decrypt_keys = prepare_notification_decrypt_keys(rows)
+        notifications = [row_to_notification(row, decrypt_keys) for row in rows]
 
         # TOTAL/unread are USER-SCOPED, never page-scoped: computing them
         # via window functions inside the paginated SELECT made them change

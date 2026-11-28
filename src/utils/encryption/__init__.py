@@ -327,6 +327,22 @@ def decrypt_data(
     return _get_manager().decrypt_data(encrypted_data, key, context)
 
 
+def get_decryption_key(version: Optional[int] = None) -> Optional[bytes]:
+    """Return the keyring key for ``version`` without performing a decrypt.
+
+    Batch readers resolve the key once per request and pass it to
+    :func:`decrypt_data` instead of paying the keyring thread+file lock,
+    keyring lookup and AES-GCM setup on every row. ``None`` is returned
+    when no key is available (the caller then falls back to the normal
+    decrypt path, which raises the usual integrity error).
+    """
+    try:
+        _, key = _get_manager().keyring.get_key(version)
+        return key
+    except Exception:
+        return None
+
+
 def blind_index(data: str, scope: str) -> str:
     """
     Generate a keyed hash for searching encrypted fields.
@@ -586,6 +602,7 @@ __all__ = [
     "password_pepper_id",
     "encrypt_data",
     "decrypt_data",
+    "get_decryption_key",
     "generate_key_pair",
     "sign_data",
     "verify_signature",
