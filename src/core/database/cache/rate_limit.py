@@ -17,7 +17,7 @@ from ..valkey_client import (
     is_available,
     ValkeyOperationError,
 )
-from .operations import cache_delete
+from .operations import cache_delete, invalidate_pattern
 
 # Global map for in-memory rate limiting when Valkey is unavailable. It is an
 # OrderedDict so a hard entry cap can evict the least-recently-used key: the
@@ -152,6 +152,39 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
         return False, 0
 
 
+
+# Broker deletes are chunked so one reset cannot build a giant DEL command and
+# block the shared backend, mirroring cache operations._INVALIDATE_DELETE_BATCH.
+_COUNTER_DELETE_BATCH = 500
+
+
+def _shared_counter_teardown(pattern: str, *, exact: bool = False) -> bool:
+    """Drop rate-limit counter keys from the authoritative shared tier.
+
+    Returns ``True`` when the shared record is gone (or there was no shared
+    tier to reconcile). A broker error returns ``False`` so callers keep their
+    local counter state instead of reporting a reset the shared store never
+    saw -- the same fail-closed ordering as session/connection/lease release
+    and namespace cache invalidation.
+    """
+    client = get_client()
+    if not client or not is_available():
+        # No authoritative tier: fall back to the generic local cache tier.
+        if exact:
+            cache_delete(pattern)
+        else:
+            invalidate_pattern(pattern)
+        return True
+    try:
+        keys = [pattern] if exact else list(client.keys(pattern) or [])
+        for start in range(0, len(keys), _COUNTER_DELETE_BATCH):
+            client.delete(*keys[start : start + _COUNTER_DELETE_BATCH])
+    except ValkeyOperationError as e:
+        logger.warning(f"Rate limit counter teardown failed for {pattern}: {e}")
+        return False
+    return True
+
+
 def reset_rate_limit(key: str) -> bool:
     """Reset a rate limit counter.
 
@@ -160,11 +193,22 @@ def reset_rate_limit(key: str) -> bool:
 
     Returns:
         True if reset successfully.
+
+    The authoritative shared delete runs BEFORE local counter ownership is
+    dropped. ``check_rate_limit`` reads the shared counter whenever Valkey is
+    available, so popping ``_mem_rate_limits`` first left a failed broker
+    delete with the shared counter still live while this worker had already
+    reported the reset done and forgotten its local state. Local eviction is
+    now conditional on shared teardown success (fail closed), mirroring the
+    session/connection/lease and namespace-cache release paths.
     """
     global _mem_rate_limits
+    full_key = f"{_COUNTER_KEY_PREFIX}{key}"
+    if not _shared_counter_teardown(full_key, exact=True):
+        return False
     with _mem_rate_limits_lock:
-        _mem_rate_limits.pop(f"{_COUNTER_KEY_PREFIX}{key}", None)
-    return cache_delete(f"{_COUNTER_KEY_PREFIX}{key}")
+        _mem_rate_limits.pop(full_key, None)
+    return True
 
 
 def reset_rate_limit_prefix(prefix: str) -> int:
@@ -179,17 +223,20 @@ def reset_rate_limit_prefix(prefix: str) -> int:
         prefix: Key prefix, without the ``counter:`` storage prefix.
 
     Returns:
-        Number of in-process counters dropped.
-    """
-    from src.core.database.cache.operations import invalidate_pattern
+        Number of in-process counters dropped (``0`` when the authoritative
+        shared teardown failed, so a caller never reports a release the
+        shared store did not see).
 
+    The shared ``counter:*`` keys are deleted first; local counters are
+    evicted only once that teardown succeeds. A broker failure leaves both
+    the shared counter and the local counter live so the reset can be retried.
+    """
     global _mem_rate_limits
     storage_prefix = f"{_COUNTER_KEY_PREFIX}{prefix}"
-    removed = 0
+    if not _shared_counter_teardown(f"{storage_prefix}*"):
+        return 0
     with _mem_rate_limits_lock:
         stale = [k for k in _mem_rate_limits if k.startswith(storage_prefix)]
         for stale_key in stale:
             _mem_rate_limits.pop(stale_key, None)
-        removed = len(stale)
-    invalidate_pattern(f"{storage_prefix}*")
-    return removed
+    return len(stale)
