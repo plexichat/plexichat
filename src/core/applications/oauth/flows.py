@@ -47,6 +47,25 @@ from .tokens import (
 )
 
 
+def _single_winner_consumed(cursor) -> Optional[bool]:
+    """Affirmative proof that a single-winner conditional UPDATE claimed a row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot say how many
+    rows a write affected; that is NOT proof of a win. Treating it as one lets
+    a second caller mint a fresh credential from an already-consumed token.
+    Only a genuine integer ``>= 1`` counts as a win; ``0`` is a definite lost
+    race; anything else (including ``None``/``-1``/``bool``) fails closed.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    if not isinstance(rowcount, int) or isinstance(rowcount, bool):
+        return None
+    if rowcount >= 1:
+        return True
+    if rowcount == 0:
+        return False
+    return None
+
+
 class OAuth2Flow:
     """Handles OAuth2 authorization flows."""
 
@@ -500,12 +519,12 @@ class OAuth2Flow:
         # SECURITY: fail closed. If the driver does not expose rowcount we
         # cannot prove the single-use guard fired, so the exchange MUST
         # fail rather than risk double-spending the code.
-        rowcount = getattr(cursor, "rowcount", None)
-        if rowcount is None:
+        consumed = _single_winner_consumed(cursor)
+        if consumed is None:
             raise InvalidGrantError(
                 "Authorization code could not be atomically consumed"
             )
-        if rowcount == 0:
+        if consumed is False:
             raise InvalidGrantError("Authorization code already used")
 
         scopes = json.loads(code_record["scopes"])
@@ -595,10 +614,10 @@ class OAuth2Flow:
             "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
             (parsed["id"],),
         )
-        rowcount = getattr(cursor, "rowcount", None)
-        if rowcount is None:
+        consumed = _single_winner_consumed(cursor)
+        if consumed is None:
             raise InvalidGrantError("Refresh token could not be atomically consumed")
-        if rowcount == 0:
+        if consumed is False:
             raise InvalidGrantError("Refresh token already used")
 
         scopes = json.loads(token_record["scopes"])
