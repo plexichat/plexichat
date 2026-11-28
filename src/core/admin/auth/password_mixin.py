@@ -11,7 +11,11 @@ import utils.logger as logger
 from typing import Any
 
 
-from .helpers import _sync_password_to_auth_users, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _sync_password_to_auth_users,
+    _verify_admin_password,
+)
 
 
 # Write-time admin hierarchy guard for the force-password-change UPDATE. The
@@ -162,6 +166,16 @@ class PasswordMixin:
         self, admin_id: int, current_password: str, new_password: str
     ) -> Tuple[bool, str]:
         """Change admin password with policy validation."""
+        # This self-service route re-verifies the current password from an
+        # already authenticated admin session, bypassing the per-IP login
+        # limiter. Charge the same account-scoped, fail-closed budget as
+        # login / step-up reauth / backup-code regeneration BEFORE any
+        # Argon2 work, or a caller holding a stolen session gets an
+        # unlimited online password oracle. Deny uniformly with a wrong
+        # password so the budget stays unobservable.
+        if not _check_admin_password_budget(admin_id):
+            return False, "Incorrect current password"
+
         valid, _row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
