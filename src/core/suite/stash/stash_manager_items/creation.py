@@ -93,13 +93,44 @@ class ItemCreationMixin(StashManagerProtocol):
             self._index_item_text(item_id, media_object_id)
         return self.get_item(user_id, item_id)
 
-    def get_item(self, user_id: int, item_id: int) -> Dict[str, Any]:
-        row = self._db.fetch_one(
-            "SELECT * FROM stash_items WHERE id = ? AND deleted = 0", (int(item_id),)
+    def get_item(
+        self, user_id: int, item_id: int, *, item: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        # ``item`` is an optional same-request prefetch: restore_item has
+        # already resolved and authorized the FULL row (owner / server
+        # manager) before flipping ``deleted`` back to 0. Reusing it here
+        # avoids a second SELECT of the identical stash_items row and a
+        # second run of the same live ``_authorize`` gate. A prefetch that
+        # does not belong to ``item_id`` (or is malformed / int-laundered)
+        # is discarded and the original live-gated read runs, so a stale or
+        # attacker-shaped row can never widen access.
+        prefetched = None
+        if item is not None:
+            try:
+                row_id = (
+                    item.get("id")
+                    if isinstance(item, dict)
+                    else getattr(item, "id", None)
+                )
+                # Only a genuine integer id from an authoritative row may
+                # attest identity: int() laundering ("05" -> 5, True -> 1)
+                # must not be accepted as a matching prefetch.
+                if type(row_id) is int and row_id == int(item_id):
+                    prefetched = item
+            except (TypeError, ValueError, AttributeError):
+                prefetched = None
+        row = (
+            prefetched
+            if prefetched is not None
+            else self._db.fetch_one(
+                "SELECT * FROM stash_items WHERE id = ? AND deleted = 0",
+                (int(item_id),),
+            )
         )
         if not row:
             raise StashNotFoundError("Stash item not found")
-        self._authorize(row, user_id, "view_metadata")
+        if prefetched is None:
+            self._authorize(row, user_id, "view_metadata")
         item = self._row_to_item(
             row, include_storage=self._can_expose_storage(row, user_id)
         )

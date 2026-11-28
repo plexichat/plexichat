@@ -188,4 +188,14 @@ class ItemMutationMixin(StashManagerProtocol):
             (now, int(item_id)),
         )
         self._audit("restore", "item", int(item_id), user_id)
-        return self.get_item(user_id, item_id)
+        # Reuse the row we just loaded and authorized for restore: it is the
+        # exact row get_item() would re-read after this write. Project the
+        # fields the write changed (``deleted`` back to 0 and ``updated_at``)
+        # from the values just written; every other field get_item() reads is
+        # untouched. get_item() accepts this prefetch only on a genuine
+        # integer id matching item_id, so a stale or laundered row ("05",
+        # True) still falls back to the live-gated read.
+        projected = dict(row)
+        projected["deleted"] = 0
+        projected["updated_at"] = now
+        return self.get_item(user_id, item_id, item=projected)
