@@ -37,7 +37,13 @@ class InsertQuery(TableQuery):
         The ordered key tuple is part of the shape so distinct dict key orders
         compile to their own (cached) statement text; values are never cached.
         """
-        columns = list(self.data.keys())
+        # One .items() pass keeps each column paired with its value and
+        # preserves dict order; the ordered names still form the shape key.
+        columns: list[str] = []
+        values: list[Any] = []
+        for column, value in self.data.items():
+            columns.append(column)
+            values.append(value)
         validated_columns = tuple(self._validate_identifiers_list(columns, "column"))
 
         if self.schema_registry:
@@ -57,7 +63,7 @@ class InsertQuery(TableQuery):
             return sql
 
         sql = compiled_sql(shape, compile_sql)
-        params = [Parameter(self.data[col]) for col in columns]
+        params = [Parameter(value) for value in values]
         return sql, params
 
     def validate(self, model: Type[T]) -> "InsertQuery":
