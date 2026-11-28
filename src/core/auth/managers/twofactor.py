@@ -707,10 +707,27 @@ class TwoFactorMixin(AuthManagerProtocol):
         )
         if not ok:
             raise TwoFactorInvalidError("Invalid code")
-        self._db.execute(
-            "UPDATE auth_users SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL WHERE id = ?",
-            (user_id,),
+        # SECURITY: CAS the disable against the exact credentials that were
+        # verified above. The SELECT and the code check operate on a snapshot
+        # of ``password_hash`` and ``totp_secret_encrypted``; a concurrent
+        # password change or 2FA re-enrolment between that read and this write
+        # would otherwise let a code for the OLD secret (or the OLD password)
+        # disable 2FA on the account's CURRENT credentials. Re-stating both
+        # values in the WHERE makes the authorization decision atomic with the
+        # write: zero matched rows means the snapshot went stale, so deny.
+        cursor = self._db.execute(
+            "UPDATE auth_users "
+            "SET totp_enabled = 0, totp_secret_encrypted = NULL, backup_codes_hash = NULL "
+            "WHERE id = ? AND totp_enabled = 1 "
+            "AND totp_secret_encrypted = ? AND password_hash = ?",
+            (
+                user_id,
+                user["totp_secret_encrypted"],
+                user["password_hash"],
+            ),
         )
+        if not _conditional_update_consumed(cursor):
+            raise AuthError("2FA credentials changed concurrently; retry")
         invalidate_pattern("user_data:*")
         # F8: emit audit log entry for 2FA disable; policy: revoke other
         # sessions or at least re-challenge. We emit audit and revoke all
