@@ -338,7 +338,10 @@ class ChannelAccessCache:
         Old-version entries become unreachable immediately; they are pruned
         lazily by TTL/LRU, so this stays O(1) on the hot mutation path. The
         per-scope epoch registries are hard-capped LRUs: one entry per live
-        scope, not one per scope ever mutated.
+        scope, not one per scope ever mutated. A decision computed before this
+        bump but filed afterwards carries the pre-bump version (captured by the
+        caller and passed to ``put``), so it lands under a key this bump has
+        already retired and cannot resurrect a revoked grant.
         """
         sid = int(server_id)
         with self._lock:
@@ -446,9 +449,25 @@ class ChannelAccessCache:
         channel_id: int,
         permission: str,
         decision: bool,
+        version: Optional[Tuple[int, int]] = None,
     ) -> None:
-        """Store an authoritative boolean decision under the current version."""
-        version = self.version(server_id, user_id)
+        """Store an authoritative boolean decision under a decision version.
+
+        ``version`` must be the one captured when the authoritative resolution
+        began (see ``RolePermissionMixin.has_permission``). When supplied, the
+        entry is filed under THAT version instead of a freshly derived one, so
+        a role-override rewrite, role change or kick that commits while the
+        decision is being computed bumps the epoch and leaves this entry
+        permanently unreachable. Re-deriving the version here would instead
+        file a PRE-revocation ALLOW under the NEW epoch, where it would be
+        replayed for the full decision TTL -- a stale grant that survives the
+        mutation even though the mutation invalidated the namespace. Omitting
+        ``version`` keeps the legacy behaviour for isolated cache callers.
+        """
+        if version is None:
+            version = self.version(server_id, user_id)
+        else:
+            version = (int(version[0]), int(version[1]))
         key = (int(user_id), int(channel_id), str(permission), version)
         stored = bool(decision)
         expiry = self._clock() + self._ttl

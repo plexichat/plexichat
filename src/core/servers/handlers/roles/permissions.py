@@ -401,6 +401,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
             return self._compute_has_permission(user_id, server_id, permission, None)
 
         cache = get_channel_access_cache()
+        # Capture the decision identity BEFORE the (slow, DB-backed) resolver
+        # runs. ``put`` files the result under this exact version: when a
+        # channel override is rewritten, a role changes or a member is kicked
+        # while the resolution is in flight, the mutation's epoch bump retires
+        # the captured key, so a pre-revocation ALLOW cannot be replayed under
+        # the new epoch for the rest of the decision TTL.
+        try:
+            version = cache.version(int(server_id), int(user_id))
+        except Exception:
+            version = None  # cache unusable: skip filing, never guess a version
         try:
             cached = cache.get(
                 int(server_id), int(user_id), int(channel_id), permission
@@ -414,10 +424,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
         decision = bool(
             self._compute_has_permission(user_id, server_id, permission, channel_id)
         )
-        try:
-            cache.put(
-                int(server_id), int(user_id), int(channel_id), permission, decision
-            )
-        except Exception:
-            pass
+        if version is not None:
+            try:
+                cache.put(
+                    int(server_id),
+                    int(user_id),
+                    int(channel_id),
+                    permission,
+                    decision,
+                    version=version,
+                )
+            except Exception:
+                pass
         return decision
