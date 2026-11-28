@@ -87,13 +87,27 @@ def load_active_webhook_owner_ids(db: Any, creator_ids: Any) -> set:
     original per-row reads (which fail closed on the same error). No state is
     cached between calls.
     """
-    keys = []
+    # PERF: ``key not in keys`` rescanned a growing list once per input id --
+    # O(n**2) on a wide delivery batch even when every creator id is distinct
+    # (the batch caller already passes a set). One first-position map built in
+    # a single pass gives O(1) membership: the recorded index is the FIRST
+    # position of a repeated key, so ``keys`` keeps the exact old first-
+    # occurrence order and the 500-id chunks / IN-list params are unchanged.
+    keys: List[Any] = []
+    seen: Dict[Any, int] = {}
     for value in creator_ids:
         try:
             key = int(value)
         except (TypeError, ValueError):
             key = value
-        if key not in keys:
+        try:
+            is_new = key not in seen
+        except TypeError:
+            # Unhashable legacy ids keep the old exact-membership behaviour;
+            # normal int/str ids never take this rare path.
+            is_new = key not in keys
+        if is_new:
+            seen[key] = len(keys)
             keys.append(key)
     active = set()
     for start in range(0, len(keys), 500):
