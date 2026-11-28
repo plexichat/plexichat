@@ -568,6 +568,21 @@ class LifecycleMixin(AuthManagerProtocol):
         ):
             raise TokenInvalidError("Ticket session no longer valid")
 
+        # A gateway ticket is a short-lived bearer DERIVED from the auth
+        # session it names. The live session verifier, ``refresh_session`` and
+        # ``rotate_session_id`` all apply the absolute lifetime ceiling from
+        # ``created_at``; without the same gate here a ticket minted just
+        # before the ceiling can be exchanged after it, laundering a dead
+        # credential into a live gateway socket. Keep this check before the
+        # single-use consume below so a rejected parent does not burn the
+        # ticket for its legitimate holder.
+        if absolute_session_expired(
+            srow.get("created_at"),
+            self._config.get("sessions", {}).get("absolute_timeout_hours"),
+            self._get_timestamp(),
+        ):
+            raise TokenInvalidError("Ticket session lifetime exceeded")
+
         # Mirror TicketMixin's live-owner-state gate: a gateway ticket is a
         # bearer DELEGATED by its owner auth session, so the owner's live
         # account state must gate it here too. The admin status-toggle writes
