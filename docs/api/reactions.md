@@ -419,7 +419,7 @@ Errors use the standard shape:
 { "error": { "code": 404, "message": "Message not found" } }
 ```
 
-Validation errors raised before the handler (for example a `limit` outside `1`–`100`) use the framework's `422` response. See [Errors](../errors.md) for the full catalogue.
+Validation errors raised before the handler (for example a `limit` outside `1`–`100`) are normalized to `400` with the message `Request validation failed` by the shared error handler; they never return `422`. See [Errors](../errors.md) for the full catalogue.
 
 ## Related endpoints
 
