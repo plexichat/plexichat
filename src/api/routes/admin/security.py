@@ -1,3 +1,5 @@
+from src.core.security.expiry_bounds import validate_token_expiry
+
 """
 Admin security routes.
 """
@@ -456,7 +458,7 @@ async def create_access_token(request: Request, body: AccessTokenCreateRequest):
             admin_id,
             secrets.token_urlsafe(32),
             description=body.description,
-            expires_at=body.expires_at,
+            expires_at=validate_token_expiry(body.expires_at),
             scope_mode=body.scope_mode,
         )
     except ValueError as exc:
@@ -563,7 +565,7 @@ async def update_access_token(
             admin_id,
             name=body.name,
             description=body.description,
-            expires_at=body.expires_at,
+            expires_at=validate_token_expiry(body.expires_at),
             clear_expiry=body.clear_expiry,
             scope_mode=body.scope_mode,
         )
