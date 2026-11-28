@@ -560,17 +560,28 @@ class SessionManager:
         except Exception as exc:
             logger.debug(f"Valkey session persistence failed: {exc}")
 
-    def _delete_shared_session(self, session_id: str) -> None:
-        """Drop a session's cross-worker record (best effort, no lock held)."""
+    def _delete_shared_session(self, session_id: str) -> bool:
+        """Drop a session's cross-worker record (no lock held).
+
+        Returns ``True`` only when the shared record is gone (or there was
+        no shared tier to delete from). Callers MUST drop local ``_sessions``
+        ownership only on ``True``. After a broker error the record may still
+        be live in Valkey, where this worker (via ``get_session``) or a sibling
+        worker could rehydrate a session already retired locally -- a
+        local/broker divergence. Failing closed keeps the local entry so the
+        delete can be retried by a later release.
+        """
         if not valkey_available():
-            return
+            return True
         client = get_valkey_client()
         if not client:
-            return
+            return True
         try:
             client.delete(self._session_key(session_id))
         except Exception as exc:
             logger.debug(f"Valkey session removal failed: {exc}")
+            return False
+        return True
 
     def _evict_sessions_if_needed(self) -> None:
         """Keep the local session map under ``_max_local_sessions``.
@@ -601,27 +612,38 @@ class SessionManager:
                     )
                 )
             ]
-            evicted = []
+            # Select targets but do NOT drop local ownership yet: the
+            # authoritative shared record must be deleted first (fail closed).
+            targets = []
             for sid in stale:
-                if len(self._sessions) <= self._max_local_sessions:
+                if len(self._sessions) - len(targets) <= self._max_local_sessions:
                     break
-                self._sessions.pop(sid, None)
-                evicted.append(sid)
+                sess = self._sessions.get(sid)
+                if sess is not None:
+                    targets.append((sid, sess))
             # Still over the cap: shed the coldest sessions regardless of
             # resumability. Bounded memory wins over an unlikely late RESUME.
-            while len(self._sessions) > self._max_local_sessions:
-                victim = min(
-                    self._sessions,
-                    key=lambda sid: self._sessions[sid].last_activity,
-                )
-                self._sessions.pop(victim, None)
-                evicted.append(victim)
-        for sid in evicted:
-            self._delete_shared_session(sid)
+            chosen = {sid for sid, _ in targets}
+            while len(self._sessions) - len(targets) > self._max_local_sessions:
+                cold = [sid for sid in self._sessions if sid not in chosen]
+                if not cold:
+                    break
+                victim = min(cold, key=lambda sid: self._sessions[sid].last_activity)
+                targets.append((victim, self._sessions[victim]))
+                chosen.add(victim)
+        evicted = 0
+        for sid, sess in targets:
+            if not self._delete_shared_session(sid):
+                continue
+            with self._lock:
+                if self._sessions.get(sid) is not sess:
+                    continue
+                self._sessions.pop(sid, None)
+            evicted += 1
         if evicted:
             logger.warning(
                 f"Session map at cap ({self._max_local_sessions}); evicted "
-                f"{len(evicted)} stale/idle sessions"
+                f"{evicted} stale/idle sessions"
             )
 
     def _session_creation_valid(
@@ -1002,10 +1024,17 @@ class SessionManager:
         return shared
 
     def remove_session(self, session_id: str) -> Optional[Session]:
-        """Remove a local and shared session."""
+        """Remove a local and shared session.
+
+        The authoritative cross-worker record is deleted BEFORE local
+        ownership is dropped. A failed delete leaves the local entry intact,
+        so a still-live Valkey record cannot resurrect a session that this
+        worker just reported as removed.
+        """
+        if not self._delete_shared_session(session_id):
+            return None
         with self._lock:
             session = self._sessions.pop(session_id, None)
-        self._delete_shared_session(session_id)
         return session
 
     def can_resume_session(self, session_id: str, user_id: int) -> bool:
@@ -1276,15 +1305,18 @@ class SessionManager:
                     if session.connection_id not in self._connections:
                         stale_ids.append(session_id)
 
-            for session_id in stale_ids:
-                self._sessions.pop(session_id, None)
-
-        # Drop the shared copies too, outside the lock, so a sibling worker
-        # cannot rehydrate a session just declared stale here.
+        # Delete the shared copy first, then drop local ownership only on
+        # success. A failed broker delete must not tell callers the session
+        # is gone while Valkey still lets a sibling rehydrate it.
+        removed = 0
         for session_id in stale_ids:
-            self._delete_shared_session(session_id)
+            if not self._delete_shared_session(session_id):
+                continue
+            with self._lock:
+                self._sessions.pop(session_id, None)
+            removed += 1
 
-        return len(stale_ids)
+        return removed
 
     def clear_all_global_sessions(self) -> None:
         """Clear all connections belonging to this worker from Valkey (on shutdown)."""
