@@ -180,7 +180,7 @@ Plexichat loads a YAML or JSON file, deep-merges it over built-in defaults, reso
 | Auto-detected, project | `<project_root>/config/config.yaml` |
 | Docker `backend` | `PLEXICHAT_CONFIG=/app/config/docker-config.yaml` (host path `./config/docker-config.yaml`) |
 
-At startup the server also creates `~/.plexichat/data`, `logs`, `media`, `temp`, and `config`. In Docker those live in the `plexichat_home` volume at `/home/plexichat/.plexichat`. The `config/config.yaml` file checked into the repository is a minimal artifacts example, not a complete default file; generate a full file with `python main.py create-config`.
+At startup the server also creates `~/.plexichat/data`, `logs`, `media`, `temp`, and `config`. In Docker those live in the `plexichat_home` volume at `/home/plexichat/.plexichat`. The root `config.yaml` file checked into the repository is a minimal artifacts example, not a complete default file; generate a full file with `python main.py create-config`.
 
 A minimal production-oriented file looks like this:
 
