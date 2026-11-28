@@ -54,6 +54,24 @@ def _parse_approved_by(raw) -> List[int]:
     return ids
 
 
+def _safe_text(value):
+    """Normalise a stored free-text approval column before it reaches a client.
+
+    ``action_type``, ``target_type``, ``action_details``, ``status`` and
+    ``rejection_reason`` in ``admin_approvals`` (and ``comment`` in
+    ``admin_approval_comments``) are admin-supplied free text. The write path
+    already strips control characters from ``target_type`` before it reaches
+    the single-line audit sink, but the read paths returned those same stored
+    columns verbatim. A C0/C1, line-separator or bidi character can therefore
+    forge a row in an admin client or split a downstream parser. Normalise at
+    the single read boundary used by both the dict-row and tuple-row branches.
+    ``None`` is preserved so the response shape does not change.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
+
+
 def _serialize_approval_row(row) -> dict:
     """Serialize an ``admin_approvals`` row, stringifying snowflake ids.
 
@@ -74,16 +92,16 @@ def _serialize_approval_row(row) -> dict:
     return {
         "id": str(get("id", 0)),
         "requested_by": str(requested_by) if requested_by is not None else None,
-        "action_type": get("action_type", 2),
-        "target_type": get("target_type", 3),
+        "action_type": _safe_text(get("action_type", 2)),
+        "target_type": _safe_text(get("target_type", 3)),
         "target_id": str(target_id) if target_id is not None else None,
-        "action_details": get("action_details", 5),
-        "status": get("status", 6),
+        "action_details": _safe_text(get("action_details", 5)),
+        "status": _safe_text(get("status", 6)),
         "required_approvals": get("required_approvals", 7),
         "current_approvals": get("current_approvals", 8),
         "approved_by": get("approved_by", 9),
         "rejected_by": str(rejected_by) if rejected_by is not None else None,
-        "rejection_reason": get("rejection_reason", 11),
+        "rejection_reason": _safe_text(get("rejection_reason", 11)),
         "expires_at": get("expires_at", 12),
         "created_at": get("created_at", 13),
         "updated_at": get("updated_at", 14),
@@ -1012,7 +1030,7 @@ async def get_approval_comments(
             {
                 "id": str(c["id"]),
                 "admin_id": str(c["admin_id"]) if c["admin_id"] is not None else None,
-                "comment": c["comment"],
+                "comment": _safe_text(c["comment"]),
                 "created_at": c["created_at"],
             }
             for c in comments
