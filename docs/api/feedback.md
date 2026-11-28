@@ -1,34 +1,74 @@
 # Feedback API
 
-Submit and check the status of user feedback. You use the feedback endpoints
-to send product feedback and to query rate limits and availability.
+Submit product feedback and inspect the feedback system's availability and your
+rate-limit state. This page documents the two routes implemented in
+`src/api/routes/feedback.py`; the generated OpenAPI schemas are linked from the
+[REST API reference](index.md).
 
-All endpoints in this document are relative to `https://api.plexichat.com`.
-For local development, use `http://localhost:8000`.
+## Conventions
 
-You must authenticate with `Authorization: Bearer <token>` for all feedback
-endpoints.
+**Base URL.** Every path below is relative to the API prefix
+(`api.api_prefix`, default `/api/v1`), which `src/api/app.py` mounts around the
+whole API router. Production: `https://api.plexichat.com/api/v1`. Local
+development: `http://localhost:8000/api/v1`.
+
+**Authentication.** Both endpoints require mandatory authentication through
+`get_current_user` (`src/api/middleware/authentication.py`):
+
+```
+Authorization: Bearer <session-token>
+```
+
+No permission scope is checked beyond holding a valid session. Both handlers
+call `require_user_token` (`src/api/routes/users/helpers.py`), so **bot tokens
+are rejected with `403`** — use a user session token. See
+[Authentication](authentication.md) for how to obtain one.
+
+**Errors.** All errors use the standard envelope
+(`src/api/middleware/error_handling.py`):
+
+```json
+{"error": {"code": 400, "message": "Request validation failed"}}
+```
+
+Request-validation failures are normalized to `400`, never `422`. See
+[Error handling](../errors.md).
+
+## Endpoints
+
+| Method | Path | Summary |
+| --- | --- | --- |
+| `POST` | `/api/v1/feedback` | Submit a feedback entry. |
+| `GET` | `/api/v1/feedback/status` | Read availability and your rate-limit counters. |
 
 ## Submit feedback
-
-Submits feedback for the authenticated user.
 
 ```
 POST /api/v1/feedback
 ```
 
-The request is rate-limited per user. If the feedback system is disabled,
-the endpoint returns `503`.
+Creates a feedback entry for the authenticated user and returns `200 OK` with a
+`FeedbackResponse`.
 
-### Request body
+### Request body (`FeedbackCreate`)
 
-| Field | Type | Required | Description |
+| Field | Type | Required | Constraints |
 | --- | --- | --- | --- |
-| `content` | string | Yes | Feedback content, 10–2000 characters. |
-| `category` | string | No | Category, max 50 characters. |
-| `rating` | integer | No | Rating from `1` to `5`. |
+| `content` | string | Yes | 10–2000 characters. LF (`\n`) and tab (`\t`) are allowed; other control characters and invisible/bidi formatting code points are rejected. |
+| `category` | string or null | No | At most 50 characters, must match `^[a-z0-9_-]+$` and be one of the known categories below. |
+| `rating` | integer or null | No | `1`–`5` inclusive. |
 
-#### Example request
+Known categories, from `KNOWN_FEEDBACK_CATEGORIES` in
+`src/api/routes/feedback.py`:
+
+`bug`, `feature`, `idea`, `suggestion`, `question`, `complaint`, `support`,
+`general`, `other`, `feedback`.
+
+The closed set is enforced by the route as well as by the schema: a value such
+as `ui` or `feature_request` matches the pattern but is **not** accepted and
+returns `400`. Omit `category` to leave it unset.
+
+### Example request
 
 ```bash
 curl -X POST https://api.plexichat.com/api/v1/feedback \
@@ -36,55 +76,68 @@ curl -X POST https://api.plexichat.com/api/v1/feedback \
   -H "Content-Type: application/json" \
   -d '{
     "content": "The new thread UI is much easier to use. Thanks!",
-    "category": "ui",
+    "category": "feature",
     "rating": 5
   }'
 ```
 
 ### Response
 
-`200 OK`
+`200 OK`, with a `FeedbackResponse`:
 
 ```json
 {
-  "id": 42,
+  "id": "1234567890123456789",
   "message": "Thank you for your feedback!"
 }
 ```
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `id` | integer | ID of the created feedback entry. |
-| `message` | string | Success message. |
+| `id` | string | Snowflake ID of the new entry. `SnowflakeID` is built from an integer internally but always serializes as a decimal string (`src/api/schemas/common.py`). |
+| `message` | string | Always `Thank you for your feedback!` on success. |
 
 ### Errors
 
-| Status | Description |
-| --- | --- |
-| `400` | Invalid content, category, or rating. |
-| `401` | Not authenticated. |
-| `429` | Too many feedback submissions. Try again later. |
-| `500` | Failed to submit feedback. |
-| `503` | Feedback system is disabled or not initialized. |
+| Status | `error.message` | When |
+| --- | --- | --- |
+| `400` | `Request validation failed`, `Invalid feedback category`, or `Invalid feedback content` | Schema validation failed, the category is unknown or malformed, or content is too long or contains disallowed characters. |
+| `401` | Authentication error message | Missing, invalid, or expired session token. |
+| `403` | `A user token is required for this endpoint` | The credential is a bot token. |
+| `429` | `Too many feedback submissions. Please try again later.` | The per-user rate limit was exceeded. |
+| `500` | `Internal server error` | Storage failed or an unexpected error occurred (5xx messages are sanitized). |
+| `503` | `Feedback submission is currently disabled`, `Feedback system not initialized`, or `Feedback module not available` | Feedback is disabled in configuration, the core module has not been set up, or it could not be imported. |
 
-### Guidance
+Example rate-limit error:
 
-*   Keep feedback concise and focused on your experience.
-*   Do not include secrets, tokens, or private logs in the feedback body.
-*   Use the status endpoint to check whether you can submit before you show
-    the feedback form.
+```json
+{
+  "error": {
+    "code": 429,
+    "message": "Too many feedback submissions. Please try again later."
+  }
+}
+```
 
 ## Get feedback status
-
-Returns the feedback system's availability and your current rate limit state.
 
 ```
 GET /api/v1/feedback/status
 ```
 
+Returns the current feedback configuration and the authenticated user's rate
+limit counters. It takes no query parameters and no request body.
+
+### Example request
+
+```bash
+curl -X GET https://api.plexichat.com/api/v1/feedback/status \
+  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
+```
+
 ### Response
 
-`200 OK`
+`200 OK`, with a `FeedbackStatusResponse`:
 
 ```json
 {
@@ -99,36 +152,36 @@ GET /api/v1/feedback/status
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `enabled` | boolean | Whether the feedback system is enabled. |
-| `submissions_this_hour` | integer | Submissions you sent in the last hour. |
-| `submissions_today` | integer | Submissions you sent in the last 24 hours. |
-| `max_per_hour` | integer | Maximum submissions allowed per hour. |
-| `max_per_day` | integer | Maximum submissions allowed per day. |
-| `can_submit` | boolean | Whether you can currently submit feedback. |
+| `enabled` | boolean | Configured value of `feedback.enabled` (default `true`). |
+| `submissions_this_hour` | integer | Entries counted in the user's hourly `POST /feedback` bucket. |
+| `submissions_today` | integer | Entries counted in the user's daily `POST /feedback` bucket. |
+| `max_per_hour` | integer | Configured `feedback.rate_limit.max_per_hour` (default `5`). |
+| `max_per_day` | integer | Configured `feedback.rate_limit.max_per_day` (default `20`). |
+| `can_submit` | boolean | `true` only when both counters are below their configured maxima. |
 
-Defaults are `5` per hour and `20` per day, configurable on the server.
-
-### Example request
-
-```bash
-curl -X GET https://api.plexichat.com/api/v1/feedback/status \
-  -H "Authorization: Bearer YOUR_SESSION_TOKEN"
-```
+`can_submit` reflects the rate-limit counters only; it does **not** account for
+`enabled`. Hide the feedback form when `enabled` is `false` or `can_submit` is
+`false`.
 
 ### Errors
 
-| Status | Description |
-| --- | --- |
-| `401` | Not authenticated. |
-| `500` | Internal server error. |
+| Status | `error.message` | When |
+| --- | --- | --- |
+| `401` | Authentication error message | Missing, invalid, or expired session token. |
+| `403` | `A user token is required for this endpoint` | The credential is a bot token. |
+| `500` | `Internal server error` | The status lookup failed. |
 
-## Rate limiting
+## Rate limits
 
-Feedback submissions are rate-limited with two buckets:
+`POST /feedback` is rate limited per user through `src/core/ratelimit`, using
+the route key `POST /feedback`. The limiter uses a fixed one-hour window with a
+daily cap; the defaults are **5 submissions per hour** and **20 per day**
+(`src/core/ratelimit/config.py`, `src/config_defaults.py`). The status endpoint
+reports the values configured under `feedback.rate_limit.max_per_hour` and
+`feedback.rate_limit.max_per_day`, which default to `5` and `20`.
 
-*   Hourly bucket: configurable via `feedback.rate_limit.max_per_hour`
-*   Daily bucket: configurable via `feedback.rate_limit.max_per_day`
-
-If you exceed either bucket, `POST /feedback` returns `429`. Check
-`GET /feedback/status` to disable the submit button when `can_submit` is
-`false` or `enabled` is `false`.
+Exceeding either limit returns `429`. The counters returned by
+`GET /feedback/status` come from the same buckets that the submit route
+charges, so a client can disable the submit button before hitting the limit.
+See [Rate limits](../rate-limits.md) for the global layers that apply to all
+API requests.
