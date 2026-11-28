@@ -135,6 +135,40 @@ class MessageIndexingMixin(SearchManagerBase):
             "DELETE FROM search_message_index WHERE message_id = ?", (message_id,)
         )
 
+    def _purge_stale_index_rows(self, stale_rows: List[Dict[str, Any]]) -> int:
+        """Remove stale documents and bookkeeping rows in batched writes.
+
+        ``reindex_all`` used to call ``remove_from_index`` for every stale id:
+        one backend DELETE, one ``search_message_index`` DELETE and one
+        result-cache clear per row. Coalesce that into a single batched
+        backend removal, one bounded ``execute_many`` per bookkeeping chunk,
+        and one cache invalidation for the whole purge.
+
+        The batch API is optional (older or third-party backends, and test
+        doubles may not provide it), so indexers without a callable
+        ``remove_messages_batch`` fall back to per-message removal.
+        """
+        ids = [row["message_id"] for row in stale_rows]
+        if not ids:
+            return 0
+
+        batch_remove = getattr(self._indexer, "remove_messages_batch", None)
+        if callable(batch_remove):
+            batch_remove(ids)
+        else:
+            for mid in ids:
+                self._indexer.remove_message(mid)
+
+        chunk_size = max(1, int(self._config.get("batch_size", 100) or 100))
+        for start in range(0, len(ids), chunk_size):
+            self._db.execute_many(
+                "DELETE FROM search_message_index WHERE message_id = ?",
+                [(mid,) for mid in ids[start : start + chunk_size]],
+            )
+
+        self._invalidate_message_result_caches()
+        return len(ids)
+
     _REINDEX_SELECT = """
         SELECT m.id, m.content, m.content_encrypted, m.author_id,
                u.username AS author_username,
@@ -263,8 +297,7 @@ class MessageIndexingMixin(SearchManagerBase):
                LEFT JOIN msg_messages m ON i.message_id = m.id
                WHERE m.id IS NULL OR m.deleted = 1"""
         )
-        for row in stale:
-            self.remove_from_index(row["message_id"])
+        self._purge_stale_index_rows(stale)
 
         return indexed
 

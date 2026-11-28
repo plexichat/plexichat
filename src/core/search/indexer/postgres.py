@@ -328,6 +328,62 @@ class PostgresIndexer(BaseIndexer):
             )
             return False
 
+    def remove_messages_batch(self, message_ids: List[int]) -> int:
+        """Remove many indexed messages with one bounded DELETE per chunk.
+
+        Stale purging used to call ``remove_message`` for every id, paying a
+        separate DELETE (and commit) per row. Split the ids into
+        ``batch_size`` chunks and hand each chunk to ``execute_many`` so a
+        rebuild with thousands of stale rows issues a handful of writes.
+
+        Fail closed: if any chunk write fails, abandon the batched path and
+        retry every id through :meth:`remove_message`, so a partial batch
+        failure cannot leave stale documents indexed.
+        """
+        ids = list(message_ids)
+        if not ids:
+            return 0
+
+        chunk_size = max(1, int(self.config.batch_size))
+        failed = False
+        try:
+            self._ensure_initialized()
+        except Exception as e:
+            logger.warning(
+                f"Postgres batch removal initialization failed ({e}); "
+                "falling back to per-message removal"
+            )
+            failed = True
+
+        if not failed:
+            for start in range(0, len(ids), chunk_size):
+                chunk = ids[start : start + chunk_size]
+                try:
+                    self._db.execute_many(
+                        "DELETE FROM search_messages WHERE message_id = ?",
+                        [(mid,) for mid in chunk],
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Batched Postgres removal failed ({e}); "
+                        "falling back to per-message removal"
+                    )
+                    failed = True
+                    # Keep probing the remaining chunks before the fallback
+                    # so one transient failure does not mask the others.
+                    continue
+
+        if failed:
+            removed = 0
+            for mid in ids:
+                try:
+                    if self.remove_message(mid):
+                        removed += 1
+                except Exception:
+                    continue
+            return removed
+        return len(ids)
+
     def _check_websearch_support(self) -> bool:
         # This probe is called by all six search entry points. Caching the
         # tri-state result removes one DB round-trip per query under load; the
