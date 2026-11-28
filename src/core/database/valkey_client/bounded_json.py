@@ -90,3 +90,34 @@ def decode_bounded_json(raw: Any) -> Optional[Any]:
         # Unexpected Python object from the shared tier: refuse it.
         return None
     return value
+
+
+
+def encode_bounded_json(
+    value: Any,
+    *,
+    cls: Optional[type] = None,
+    separators: Optional[tuple] = None,
+) -> Optional[str]:
+    """Serialize a value for the peer-writable tier under the write ceiling.
+
+    ``decode_bounded_json`` bounds what this worker will READ from the shared
+    tier, but the matching WRITE side used to serialize and store any caller-
+    or peer-controlled value with no limit at all. A single worker could
+    publish a huge blob (JSON document, pickled-style state, item list) that
+    every sibling then had to fetch and reject, while it occupied the shared
+    store. This is the write-side twin: serialize with the same encoder and
+    separators the reader expects and refuse text over the byte ceiling.
+
+    ``None`` is the fail-closed sentinel -- callers must not issue the shared
+    write. In-bounds values serialize exactly as before, so normal behavior
+    is preserved.
+    """
+    text = json.dumps(
+        value,
+        separators=separators if separators is not None else (",", ":"),
+        cls=cls,
+    )
+    if len(text.encode("utf-8")) > MAX_SHARED_JSON_BYTES:
+        return None
+    return text

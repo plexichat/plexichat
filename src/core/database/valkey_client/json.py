@@ -4,7 +4,7 @@ from typing import Dict, List, Optional, Union
 import utils.logger as logger
 
 from .base import ValkeyClientBase, EnhancedJSONEncoder, ValkeyOperationError
-from .bounded_json import decode_bounded_json
+from .bounded_json import decode_bounded_json, encode_bounded_json
 
 JsonSerializable = Union[dict, list, str, int, float, bool, None, object]
 
@@ -16,21 +16,38 @@ class JSONMixin(ValkeyClientBase):
         self, key: str, value: JsonSerializable, ttl: Optional[int] = None
     ) -> bool:
         try:
-            json_str = json.dumps(value, separators=(",", ":"), cls=EnhancedJSONEncoder)
-            return self.set(key, json_str, ttl)
+            # WRITE-side ceiling: never publish a value the peer-readable
+            # tier could not hand back under its own bounds. Fail closed
+            # before the shared SET is issued.
+            json_str = encode_bounded_json(
+                value, cls=EnhancedJSONEncoder, separators=(",", ":")
+            )
         except (TypeError, ValueError) as e:
             logger.error(f"JSON serialization failed for {key}: {e}")
             raise ValkeyOperationError(f"JSON serialization failed: {e}")
+        if json_str is None:
+            logger.warning(f"Refused oversized shared JSON write for {key}")
+            raise ValkeyOperationError(
+                f"JSON value for {key} exceeds shared size bound"
+            )
+        return self.set(key, json_str, ttl)
 
     async def aset_json(
         self, key: str, value: JsonSerializable, ttl: Optional[int] = None
     ) -> bool:
         try:
-            json_str = json.dumps(value, separators=(",", ":"), cls=EnhancedJSONEncoder)
-            return await self.aset(key, json_str, ttl)
+            json_str = encode_bounded_json(
+                value, cls=EnhancedJSONEncoder, separators=(",", ":")
+            )
         except (TypeError, ValueError) as e:
             logger.error(f"JSON serialization (async) failed for {key}: {e}")
             raise ValkeyOperationError(f"JSON serialization failed: {e}")
+        if json_str is None:
+            logger.warning(f"Refused oversized shared JSON write (async) for {key}")
+            raise ValkeyOperationError(
+                f"JSON value for {key} exceeds shared size bound"
+            )
+        return await self.aset(key, json_str, ttl)
 
     def get_json(self, key: str) -> Optional[JsonSerializable]:
         value = self.get(key)
