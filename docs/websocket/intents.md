@@ -16,7 +16,7 @@ Authoritative committed source: `src/core/events/types.py` (`GatewayIntent`,
 |----------|-------|--------|
 | `DEFAULT_INTENTS` | `3178237` | `GatewayIntent.default_intents()` — bits `0, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 20, 21` |
 | `ALL_INTENTS` / `ALLOWED_INTENTS` | `4194303` | `GatewayIntent.all_intents()` — every declared bit, `(1 << 22) - 1` |
-| `PRIVILEGED_INTENTS` | `33026` | `GatewayIntent.privileged_intents()` — `1<<1 | 1<<8 | 1<<15` |
+| `PRIVILEGED_INTENTS` | `33026` | `GatewayIntent.privileged_intents()` — `1<<1 \| 1<<8 \| 1<<15` |
 | `0` | `0` | Valid mask; withholds every event that has an intent gate |
 
 `IDENTIFY` uses `DEFAULT_INTENTS` when the `intents` field is omitted. The
