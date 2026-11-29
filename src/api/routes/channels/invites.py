@@ -11,7 +11,6 @@ from fastapi import HTTPException, Depends, Request
 from starlette.concurrency import run_in_threadpool
 
 from src.core.database import check_rate_limit
-from src.core.auth.ip_canonical import canonicalize_ip_address
 from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 from src.utils.net import get_client_ip
 
@@ -191,8 +190,7 @@ def _invite_redeem_guess_key(user_id, ip_address: Optional[str]) -> str:
     including it would give every candidate its own fresh budget (no
     protection) and write the secret into the rate-limit store.
     """
-    lower_level = canonicalize_ip_address(ip_address)
-    canonical = canonical_rate_limit_ip(lower_level)
+    canonical = canonical_rate_limit_ip(ip_address)
     if not canonical:
         canonical = "unknown"
     else:

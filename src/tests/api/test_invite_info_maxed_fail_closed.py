@@ -63,7 +63,17 @@ class _Servers:
 
 
 async def _info(invite):
-    with patch.object(api, "get_servers", return_value=_Servers(invite)):
+    # The preview route re-checks the issuer's live account state. These
+    # synthetic invites have no backing DB row, so stub that gate to an
+    # active creator rather than weakening the route's fail-closed behaviour.
+    with (
+        patch.object(api, "get_servers", return_value=_Servers(invite)),
+        patch.object(api, "get_db", return_value=object()),
+        patch(
+            "src.core.servers.handlers.members.invites.verify_invite_creator_active",
+            return_value=None,
+        ),
+    ):
         return await ChannelInvitesMixin()._get_invite_info("MAXED123", _user())
 
 

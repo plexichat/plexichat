@@ -120,7 +120,16 @@ async def test_f6_exhausted_invite_join_returns_uniform_404():
                 current_uses=5,
             )
 
-    with patch.object(api, "get_servers", return_value=FakeServers()):
+    # The shared guess budget fails closed when no limiter store is wired up;
+    # a 429 here would mask the invite-state mapping under test. Stub the
+    # budget to allow so the exhausted-code 404 is actually exercised.
+    with (
+        patch.object(api, "get_servers", return_value=FakeServers()),
+        patch(
+            "src.api.routes.channels.invites.check_rate_limit",
+            return_value=(True, 10),
+        ),
+    ):
         with pytest.raises(HTTPException) as ei:
             await mixin._join_server_via_invite("EXHAUST1", _user())
 
