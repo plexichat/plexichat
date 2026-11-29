@@ -22,7 +22,7 @@ except ImportError:
 import utils.config as config
 import utils.logger as logger
 
-from src.core.telemetry.scrubbing import redact_secrets
+from src.core.telemetry.scrubbing import REDACTED, redact_secrets
 
 #: HMAC key custody: the key is the chain's trust anchor. An unkeyed
 #: SHA-256 digest is recomputable from public file data by any writer,
@@ -758,22 +758,38 @@ class DSARLog:
                     metadata = entry.get("metadata")
                     if isinstance(metadata, dict) and "integrity_hash" in metadata:
                         stored_integrity = metadata["integrity_hash"]
-                        payload = {
-                            k: v for k, v in metadata.items() if k != "integrity_hash"
-                        }
-                        expected_integrity = self._integrity_hash(payload)
-                        if not (
+                        # Older writers scrubbed the metadata a second time in
+                        # ``log_event`` while ``_hash`` keys were still treated
+                        # as sensitive, persisting ``[REDACTED]`` in place of
+                        # the self-verifying digest. Those rows are not broken:
+                        # their HMAC chain checksum was authenticated above.
+                        # Treat the sentinel as a legacy "self-hash unavailable"
+                        # marker rather than a chain break. New writers never
+                        # emit it (``integrity_hash`` is exempt from redaction),
+                        # so rows carrying a real digest are still checked.
+                        legacy_redacted = (
                             isinstance(stored_integrity, str)
-                            and hmac.compare_digest(
-                                stored_integrity, expected_integrity
-                            )
-                        ):
-                            return (
-                                False,
-                                count,
-                                f"Chain broken at line {line_num}: "
-                                "metadata integrity_hash mismatch",
-                            )
+                            and stored_integrity == REDACTED
+                        )
+                        if not legacy_redacted:
+                            payload = {
+                                k: v
+                                for k, v in metadata.items()
+                                if k != "integrity_hash"
+                            }
+                            expected_integrity = self._integrity_hash(payload)
+                            if not (
+                                isinstance(stored_integrity, str)
+                                and hmac.compare_digest(
+                                    stored_integrity, expected_integrity
+                                )
+                            ):
+                                return (
+                                    False,
+                                    count,
+                                    f"Chain broken at line {line_num}: "
+                                    "metadata integrity_hash mismatch",
+                                )
 
                     expected_prev_hash = stored_checksum
                     count += 1

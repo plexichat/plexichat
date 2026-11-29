@@ -142,3 +142,29 @@ class TestAuditIntegrityHashVerified:
         log = DSARLog(file_path=str(path))
         log.log_deletion_event(7, 123, "local", "dsar/x.json", True)
         assert log.verify_chain() == (True, 1, None)
+
+    def test_legacy_redacted_integrity_hash_does_not_break_chain(self, tmp_path):
+        from src.core.dsar.audit_log import DSARLog
+        from src.core.telemetry.scrubbing import REDACTED
+
+        path = tmp_path / "audit.jsonl"
+        log = DSARLog(file_path=str(path))
+        log.log_deletion_event(7, 123, "local", "dsar/x.json", True)
+
+        # Historical writers ran the metadata through redaction twice; while
+        # ``_hash`` keys were still sensitive this replaced the digest with
+        # ``[REDACTED]``. The HMAC chain checksum remains authentic, so the
+        # row must verify instead of halting the DSAR harvester at boot.
+        entry = json.loads(path.read_text().splitlines()[0])
+        entry["metadata"]["integrity_hash"] = REDACTED
+        entry.pop("checksum")
+        content = json.dumps(entry, sort_keys=True)
+        key = log._chain_keys[entry["key_id"]]
+        entry["checksum"] = hmac.new(
+            str(key).encode("utf-8"),
+            (entry["prev_hash"] + content).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        path.write_text(json.dumps(entry) + "\n")
+
+        assert log.verify_chain() == (True, 1, None)
