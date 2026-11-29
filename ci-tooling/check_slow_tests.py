@@ -179,6 +179,10 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         10.0,
         "cookie-issuer sweep of src: 4.93s idle, 13.71s at 2.42x load (#2879)",
     ),
+    "src.tests.security.test_token_audience_binding_structural_guard::test_registry_covers_every_committed_candidate": (
+        10.0,
+        "token-audience sweep of the committed tree: 7.80s idle, 12.14s at 2.34x load (#2882)",
+    ),
     # Builds the real app (its own lifespan, middleware stack and routes) for
     # one assertion: 6.67s setup + 5.49s call idle, 25.09s in #2691 where two
     # pipelines shared the box. The budget covers standing the app up rather
