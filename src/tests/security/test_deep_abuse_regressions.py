@@ -70,6 +70,11 @@ def _patch_runtime(monkeypatch: pytest.MonkeyPatch, manager: RateLimitManager) -
         return {} if default is None else default
 
     monkeypatch.setattr(rl_middleware.config, "get", fake_config)
+    # The bypass secret comes from the version-keyed policy snapshot, not a
+    # fresh config read: in shuffled order an earlier file had already warmed
+    # it with the real config (no secret), so the injected value was ignored.
+    # Pin the accessor this module actually calls.
+    monkeypatch.setattr(rl_middleware, "get_rate_limit_bypass_secret", lambda: "s3cr3t")
     monkeypatch.setattr(rl_middleware, "cached_is_self_test", lambda request: False)
     monkeypatch.setattr(
         core_middleware,
