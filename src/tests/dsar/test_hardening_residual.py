@@ -13,6 +13,7 @@ Covers three fail-open paths that let a non-compliant export through:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 
 import pytest
@@ -117,12 +118,16 @@ class TestAuditIntegrityHashVerified:
 
         entry = json.loads(path.read_text().splitlines()[0])
         # Attacker flips the recorded artifact checksum but keeps the chain
-        # checksum valid by recomputing the unkeyed SHA-256 themselves.
+        # checksum valid by recomputing it with the (compromised) chain key,
+        # so verification must fall through to the per-record metadata hash.
         entry["metadata"]["artifact_sha256"] = "b" * 64
         entry.pop("checksum")
         content = json.dumps(entry, sort_keys=True)
-        entry["checksum"] = hashlib.sha256(
-            ("0" * 64 + content).encode("utf-8")
+        key = log._chain_keys[entry["key_id"]]
+        entry["checksum"] = hmac.new(
+            str(key).encode("utf-8"),
+            ("0" * 64 + content).encode("utf-8"),
+            hashlib.sha256,
         ).hexdigest()
         path.write_text(json.dumps(entry) + "\n")
 

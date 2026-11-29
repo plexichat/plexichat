@@ -14,10 +14,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 import src.api as api
-from src.api.routes.features import reports as reports_route
 from src.api.routes.features.reports import (
     ReportStatusUpdateRequest,
     update_report_status,
@@ -78,14 +77,21 @@ class _ScopeDB:
 def _wire_db(monkeypatch):
     holder: dict[str, _ScopeDB] = {}
     monkeypatch.setattr(api, "get_db", lambda: holder["db"])
-    # The admin host perimeter is a separate in-handler guard with its own
-    # suite. Neutralise it so this direct call isolates the ``reports.action``
-    # role gate (and the still-enforced admin-membership gate).
-    monkeypatch.setattr(
-        reports_route, "check_host_restriction", lambda *args, **kwargs: None
-    )
     clear_session_roles()
     return holder
+
+
+def _request() -> Request:
+    """Loopback request: the route enforces the admin host perimeter."""
+    return Request(
+        {
+            "type": "http",
+            "method": "PATCH",
+            "path": "/reports/7/status",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
 
 
 def _call(db: _ScopeDB, status="resolved"):
@@ -94,6 +100,7 @@ def _call(db: _ScopeDB, status="resolved"):
             REPORT_ID,
             ReportStatusUpdateRequest(status=status),
             _admin(),
+            _request(),
         )
     )
 
@@ -129,8 +136,8 @@ def test_admin_with_reports_action_scope_can_update(_wire_db):
     result = _call(db)
 
     assert result["status"] == "resolved"
-    assert len(db.updates) == 1
-    assert "UPDATE reports" in db.updates[0]
+    report_updates = [sql for sql in db.updates if "UPDATE reports" in sql]
+    assert len(report_updates) == 1
 
 
 def test_non_admin_is_still_denied_before_any_write(_wire_db):

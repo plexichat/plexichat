@@ -113,6 +113,7 @@ from src.tests._conftest.module_registry import (
 )
 from src.tests._conftest.misc_fixtures import (
     _FakeRateLimitClock as _FakeRateLimitClock,
+    _production_licensing_baseline as _production_licensing_baseline,
     email_sender as email_sender,
     memory_storage as memory_storage,
     mocker as mocker,

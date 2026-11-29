@@ -16,7 +16,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from src.api.routes.features import reports as reports_route
 from src.api.routes.features.reports import (
@@ -132,11 +132,24 @@ def _make_db() -> _DB:
     return db
 
 
+def _request() -> Request:
+    """Loopback request: the route enforces the admin host perimeter."""
+    return Request(
+        {
+            "type": "http",
+            "method": "PATCH",
+            "path": "/reports/1/status",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+
+
 def _call(db, monkeypatch, status: str):
     monkeypatch.setattr(reports_route.api, "get_db", lambda: db)
     body = ReportStatusUpdateRequest(status=status)
     current_user = SimpleNamespace(user_id=ADMIN_ID)
-    return asyncio.run(update_report_status(1, body, current_user))
+    return asyncio.run(update_report_status(1, body, current_user, _request()))
 
 
 def _row(db):
@@ -200,7 +213,7 @@ def test_unknown_report_returns_404(monkeypatch):
     current_user = SimpleNamespace(user_id=ADMIN_ID)
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(update_report_status(999, body, current_user))
+        asyncio.run(update_report_status(999, body, current_user, _request()))
 
     assert exc.value.status_code == 404
 
@@ -228,7 +241,7 @@ def test_valid_priority_update_is_stored(monkeypatch):
     body = ReportStatusUpdateRequest(status="investigating", priority="critical")
     current_user = SimpleNamespace(user_id=ADMIN_ID)
 
-    result = asyncio.run(update_report_status(1, body, current_user))
+    result = asyncio.run(update_report_status(1, body, current_user, _request()))
 
     assert result["status"] == "investigating"
     assert _row(db)["priority"] == "critical"

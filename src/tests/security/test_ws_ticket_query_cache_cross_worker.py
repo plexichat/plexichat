@@ -38,10 +38,9 @@ from src.core.database.core.execution import (
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 _TICKET_ID = 983_001
-# A plain id is enough here: these probes only exercise the ticket's single-use
-# flag. The ``test_user`` fixture would drag in auth.setup(), which needs a
-# fully initialized auth_users schema/pepper unrelated to the query cache.
-_USER_ID = 1
+# The isolated fixture schema is only the ticket table; any stable subject id
+# exercises the cache path (no auth_users row is needed here).
+_TICKET_USER = 1
 _TICKET_SQL = "SELECT * FROM auth_ws_tickets WHERE id = ?"
 _TICKET_PARAMS = (_TICKET_ID,)
 _CACHE_KEY = f"one:{_TICKET_SQL}:{_TICKET_PARAMS}"
@@ -50,15 +49,24 @@ _CACHE_KEY = f"one:{_TICKET_SQL}:{_TICKET_PARAMS}"
 @pytest.fixture
 def db(tmp_path):
     Database.reset()
+    # Carry the suite's throwaway password pepper across the isolated config
+    # reset: auth setup hashes a dummy password and fails closed without one.
+    pepper = config.get("encryption", {}).get("password_pepper")
     config.setup(
         config_path=str(tmp_path / "config.yaml"),
         default_config={
             "database": {
                 "type": "sqlite",
                 "path": str(tmp_path / "ws_ticket_query_cache.db"),
-            }
+            },
+            "encryption": {"password_pepper": pepper},
         },
     )
+    # The pepper store is a process-wide singleton; reload it against the
+    # isolated config so auth setup can hash its dummy password.
+    from src.utils.encryption.pepper import reset_pepper_store
+
+    reset_pepper_store()
     Database.reset()
     instance = Database()
     instance.connect()
@@ -179,7 +187,7 @@ def test_warm_used_zero_row_cannot_mask_sibling_consumption(db):
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
         "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID, _USER_ID),
+        (_TICKET_ID, _TICKET_USER),
     )
     _force_stale(
         db,
@@ -233,7 +241,7 @@ def test_ws_ticket_read_does_not_populate_query_cache(db):
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
         "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID, _USER_ID),
+        (_TICKET_ID, _TICKET_USER),
     )
     with db._query_cache_lock:
         db._query_cache.clear()

@@ -785,6 +785,9 @@ async def upload_server_icon(
 
     Requires server ownership or MANAGE_SERVER permission.
     """
+    # The upload budget is keyed by ``current_user.user_id``; a bot token
+    # carries its owner's id, so reject it before spending the owner's budget.
+    require_user_token(current_user)
     avatars = api.get_avatars()
     servers = api.get_servers()
     sid: Optional[int] = None

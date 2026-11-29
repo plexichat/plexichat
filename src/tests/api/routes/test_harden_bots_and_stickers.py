@@ -127,7 +127,11 @@ class TestServerScopedBotListingAuthorization:
         assert len(result) == 1
         assert result[0].reason == "please approve"
         assert result[0].review_reason == "internal moderator note"
-        assert calls["requests"] == [{"server_id": 10, "status": None}]
+        # The route also forwards bounded pagination defaults to the manager.
+        assert len(calls["requests"]) == 1
+        request_call = calls["requests"][0]
+        assert request_call["server_id"] == 10
+        assert request_call["status"] is None
 
     @pytest.mark.asyncio
     async def test_different_server_still_requires_its_own_permission(

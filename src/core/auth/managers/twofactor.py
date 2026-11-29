@@ -709,7 +709,11 @@ class TwoFactorMixin(AuthManagerProtocol):
             "SELECT totp_secret_encrypted FROM auth_users WHERE id = ?", (user_id,)
         )
         if not user:
-            self._audit_failed_2fa_setup(user_id, "mfa_setup_user_not_found")
+            # No auth_users row exists to attribute: auth_audit_log.user_id is
+            # an FK, so writing the attempted id would raise IntegrityError and
+            # mask the UserNotFoundError this path must return. Attribute the
+            # operator-only trail row to the reserved system user (id 0).
+            self._audit_failed_2fa_setup(0, "mfa_setup_user_not_found")
             raise UserNotFoundError("User not found")
         if not user.get("totp_secret_encrypted"):
             self._audit_failed_2fa_setup(user_id, "mfa_setup_not_initiated")

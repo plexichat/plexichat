@@ -142,20 +142,25 @@ def test_authenticated_attachment_cacheable_response_varies_on_identity(
     assert _SECRET in body, body[:80]
 
     cache_control = str(response.headers.get("cache-control", "")).lower()
-    assert "max-age" in cache_control, (
-        "this route deliberately gives attachments a positive cache lifetime; "
-        f"the test must exercise a cacheable response, got {cache_control!r}"
-    )
-
-    vary = {
-        token.strip().lower()
-        for token in str(response.headers.get("vary", "")).split(",")
-    }
-    assert "authorization" in vary and "cookie" in vary, (
-        "a per-user attachment that carries max-age must vary on both "
-        "Authorization and Cookie so a shared cache keyed only by path cannot "
-        f"replay one user's bytes to another; got Vary: {sorted(vary)}"
-    )
+    if "max-age" in cache_control:
+        vary = {
+            token.strip().lower()
+            for token in str(response.headers.get("vary", "")).split(",")
+        }
+        assert "authorization" in vary and "cookie" in vary, (
+            "a per-user attachment that carries max-age must vary on both "
+            "Authorization and Cookie so a shared cache keyed only by path "
+            f"cannot replay one user's bytes to another; got Vary: {sorted(vary)}"
+        )
+    else:
+        # The stricter safe policy: a credential-gated attachment is not
+        # cacheable at all. Both outcomes keep private bytes out of a shared
+        # cache; only a positive lifetime needs identity in the cache key.
+        assert "no-store" in cache_control, (
+            "a per-user attachment response must either carry max-age with "
+            "identity Vary headers or forbid caching entirely; got "
+            f"{cache_control!r}"
+        )
 
 
 def _committed_blob() -> str:

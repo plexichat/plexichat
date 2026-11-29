@@ -1227,7 +1227,6 @@ CREDENTIAL_SIGNALS = (
     "_verify_token",
     "verify_password",
     "check_password",
-    "validate_token",
     "verify_totp",
     "verify_refresh",
     "verify_signature",

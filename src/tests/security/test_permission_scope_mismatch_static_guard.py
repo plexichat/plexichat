@@ -204,6 +204,82 @@ class Stats:
 # follow-ups), unlike the destructive channel-write gates fixed in 72d3f648.
 DOCUMENTED_MISMATCHES = {
     (
+        "api/routes/features/scheduled_messages.py",
+        "_filter_scheduled_by_live_view",
+        "has_permission",
+        "channels.view",
+        _CHANNEL,
+    ): (
+        "Live-view re-check before delivering a scheduled message: only "
+        "members who can view THIS channel may receive it. Read-only "
+        "visibility check, the same per-channel pattern as the other "
+        "channels.view entries; it authorizes no server-level write."
+    ),
+    (
+        "api/routes/notifications.py",
+        "_filter_notifications_by_live_view",
+        "has_permission",
+        "channels.view",
+        _CHANNEL,
+    ): (
+        "Notification listing filters each row by visibility of the specific "
+        "message channel; intentional per-channel check."
+    ),
+    (
+        "api/websocket/dispatcher.py",
+        "_live_invite_authorized",
+        "has_permission",
+        "invites.create",
+        _CHANNEL,
+    ): (
+        "The LIVE dispatch gate withholds an invite frame whose bearer code "
+        "was minted for a channel the recipient may no longer share; "
+        "invites.create is evaluated on that channel, matching the documented "
+        "create_invite precedent. Read-only delivery gate, no server write."
+    ),
+    (
+        "core/events/gateway_emit.py",
+        "_invite_event_recipients",
+        "has_permission",
+        "invites.create",
+        _CHANNEL,
+    ): (
+        "Invite event fan-out filters recipients by their invites.create grant "
+        "on the channel the invite shares, mirroring the documented "
+        "create_invite per-channel check."
+    ),
+    (
+        "core/notifications/manager/event.py",
+        "_notification_recipient_live_authorized",
+        "has_permission",
+        "channels.view",
+        _CHANNEL,
+    ): (
+        "Live notification delivery re-checks visibility of the specific "
+        "message channel; intentional per-channel check."
+    ),
+    (
+        "core/notifications/manager/push.py",
+        "_filter_push_recipients_by_live_access",
+        "has_permission",
+        "channels.view",
+        _CHANNEL,
+    ): (
+        "Push fan-out re-checks visibility of the specific message channel "
+        "before delivering; intentional per-channel check."
+    ),
+    (
+        "core/servers/manager/base.py",
+        "channel_row_visible",
+        "has_permission",
+        "channels.view",
+        _CHANNEL,
+    ): (
+        "channel_row_visible resolves visibility for the requested channel "
+        "id; the per-channel check is the point of the call, not an "
+        "authorisation of a server-level write (same as get_channel)."
+    ),
+    (
         "api/routes/messages/messages_crud/broadcast.py",
         "_resolve_recipients",
         "has_permission",

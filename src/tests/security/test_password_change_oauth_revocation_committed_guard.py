@@ -22,16 +22,21 @@ _TARGET = "src/core/auth/managers/password.py"
 
 # Distinctive blocks that only exist in the repaired blob.
 _CHANGE_CALL = (
-    "        # Retire OAuth grants BEFORE the hash write so a failed revoke aborts\n"
-    "        # the change rather than leaving a stale bearer credential live.\n"
-    "        self._revoke_oauth_tokens(user_id)\n"
+    "            # Retire OAuth grants BEFORE the hash write so a failed revoke\n"
+    "            # aborts the change instead of leaving a stale bearer credential\n"
+    "            # live; the shared transaction makes that revoke atomic with the\n"
+    "            # credential write.\n"
+    "            self._revoke_oauth_tokens(user_id)\n"
 )
 _RESET_CALL = (
-    "        # The reset is a credential transition: consume every live OAuth grant\n"
-    "        # before the hash write (fail closed if the revoke cannot be written).\n"
-    '        self._revoke_oauth_tokens(rec["user_id"])\n'
+    "            # The reset is a credential transition: consume every live OAuth grant\n"
+    "            # before the hash write (fail closed if the revoke cannot be written).\n"
+    '            self._revoke_oauth_tokens(rec["user_id"])\n'
 )
-_HELPER_SQL = '"UPDATE app_oauth_tokens SET revoked = 1 "\n            "WHERE user_id = ? AND revoked = 0",'
+_HELPER_SQL = (
+    '            "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? '
+    'AND revoked = 0",'
+)
 _HELPER_DEF = "    def _revoke_oauth_tokens(self, user_id: int) -> None:"
 
 # Synthetic reverts: each must be caught by the production evaluator.
@@ -39,7 +44,8 @@ _REVERTS = (
     (
         "no-helper-sql",
         _HELPER_SQL,
-        '"UPDATE app_oauth_tokens SET revoked = 0 "\n            "WHERE user_id = ? AND revoked = 0",',
+        '            "UPDATE app_oauth_tokens SET revoked = 0 WHERE user_id = ? '
+        'AND revoked = 0",',
     ),
     ("no-change-call", _CHANGE_CALL, "        pass  # oauth revoke removed\n"),
     ("no-reset-call", _RESET_CALL, "        pass  # oauth revoke removed\n"),

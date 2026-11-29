@@ -62,6 +62,11 @@ OPEN_ROUTES: set[tuple[str, str]] = {
 SCOPED_ROUTES: set[tuple[str, str]] = {
     ("src/api/routes/admin/auth.py", "POST /logout"),
     ("src/api/routes/admin/auth.py", "POST /verify-otp"),
+    # Sweep D reports these as PUBLIC only because ``validate_token_expiry``
+    # shares the ``validate_token`` credential-signal prefix with a real
+    # credential check. The handlers themselves call
+    # ``require_admin_permission`` and require a password step-up, so a wrong
+    # principal must be refused (asserted below).
     (
         "src/api/routes/applications.py",
         "POST /interactions/{interaction_token}/callback",
@@ -282,6 +287,31 @@ def test_admin_logout_cannot_revoke_another_principal(
         "/api/v1/users/@me", headers={"Authorization": f"Bearer {token}"}
     )
     assert still_valid.status_code == 200, still_valid.text
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "body"),
+    [
+        ("POST", "/api/v1/admin/security/access-tokens", {"name": "new-token"}),
+        (
+            "PATCH",
+            "/api/v1/admin/security/access-tokens/1",
+            {"name": "renamed-token"},
+        ),
+    ],
+)
+def test_admin_access_token_mutations_reject_an_unauthenticated_caller(
+    test_client, method: str, url: str, body: dict
+) -> None:
+    """Creating or updating an access token is admin-scoped and step-up gated.
+
+    Without the ``admin.security.tokens`` scope (and the password challenge on
+    mint/update) an anonymous caller must never reach the token store. When the
+    admin UI is disabled the routes are absent (404); when enabled the auth
+    gate answers 401/403. Both are refusals, never a success.
+    """
+    response = test_client.request(method, url, json=body)
+    assert _denied(response.status_code), response.text
 
 
 # ---------------------------------------------------------------------------

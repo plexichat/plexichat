@@ -306,7 +306,7 @@ async def test_artifact_type_filter_enforces_its_capability(monkeypatch):
 
     seen = []
 
-    def _gate(artifact_type):
+    def _gate(artifact_type, *, cache=None):
         seen.append(artifact_type)
         if artifact_type != ArtifactType.UPLOAD:
             raise HTTPException(status_code=403, detail="capability disabled")

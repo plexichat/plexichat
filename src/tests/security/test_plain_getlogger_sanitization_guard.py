@@ -489,6 +489,14 @@ DOCUMENTED_LOGGERS: tuple[DocumentedLogger, ...] = (
         "src/core/migrations/migrations/015_session_user_revoked_index.py",
         _R_MIGRATIONS,
     ),
+    _s(
+        "src/core/migrations/migrations/021_sum_operations_actor_bound_idempotency.py",
+        _R_MIGRATIONS,
+    ),
+    _s(
+        "src/core/migrations/migrations/022_admin_audit_target_created_index.py",
+        _R_MIGRATIONS,
+    ),
     _s("src/core/migrations/runner.py", _R_MIGRATIONS),
     _s("src/core/migrations/tracker.py", _R_MIGRATIONS),
     _s("src/core/migrations/validator.py", _R_MIGRATIONS),

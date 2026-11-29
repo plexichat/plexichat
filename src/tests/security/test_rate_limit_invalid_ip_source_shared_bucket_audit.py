@@ -21,8 +21,10 @@ Run with::
 
 from __future__ import annotations
 
+import ast
 import ipaddress
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -48,11 +50,34 @@ HOSTILE_B = "attacker-chosen-source-B"
 ROUTE = "POST /auth/password-reset/request"
 ROUTE_PATH = "/api/v1/auth/password-reset/request"
 
-# Marker pinned in the committed tree by test_pin_present_in_committed_tree.
-_FOLD_INVALID_MARKER = (
-    '        # non-IP into the single shared "invalid-ip" floor.\n'
-    "        return INVALID_IP_PRINCIPAL\n"
-)
+
+def _folds_invalid_ip(source: str) -> bool:
+    """Whether a ``ValueError`` handler returns the shared invalid-ip floor.
+
+    Pins the behaviour rather than a comment: the handler body may gain
+    explanation without weakening the fold, and a reverted ``return candidate``
+    is still detected.
+    """
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for handler in node.handlers:
+            if not (
+                isinstance(handler.type, ast.Name) and handler.type.id == "ValueError"
+            ):
+                continue
+            for stmt in handler.body:
+                if (
+                    isinstance(stmt, ast.Return)
+                    and isinstance(stmt.value, ast.Name)
+                    and stmt.value.id == "INVALID_IP_PRINCIPAL"
+                ):
+                    return True
+    return False
 
 
 def _manager() -> RateLimitManager:
@@ -194,7 +219,7 @@ def test_pin_present_in_committed_tree() -> None:
     assert sha.returncode == 0, sha.stderr
     blob = _git("show", f"{sha.stdout.strip()}:{_TARGET}")
     assert blob.returncode == 0, blob.stderr
-    assert _FOLD_INVALID_MARKER in blob.stdout, (
+    assert _folds_invalid_ip(blob.stdout), (
         "committed principals.py does not fold unparseable IPs into the shared "
         "invalid-ip principal; a malformed source can mint a fresh "
         "brute-force bucket"
@@ -210,4 +235,4 @@ def test_pin_non_vacuous() -> None:
         "        # verbatim; none of the checks above are weakened.\n"
         "        return candidate\n"
     )
-    assert _FOLD_INVALID_MARKER not in reverted
+    assert not _folds_invalid_ip(reverted)

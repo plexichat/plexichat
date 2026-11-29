@@ -11,7 +11,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from src.api.routes.features import reports as reports_route
 from src.api.routes.features.reports import (
@@ -21,20 +21,6 @@ from src.api.routes.features.reports import (
 from src.core.admin.request_roles import clear_session_roles
 
 ADMIN_ID = 4242
-
-
-@pytest.fixture(autouse=True)
-def _bypass_host_gate(monkeypatch):
-    """Keep these single-query gate tests focused on the gate itself.
-
-    ``update_report_status`` now stacks the admin host perimeter ahead of the
-    gate query. That guard is exercised by its own suite; patching it here lets
-    a direct handler call reach the 403-before-validation / 404-after-validation
-    ordering under test without needing a fully populated ASGI request.
-    """
-    monkeypatch.setattr(
-        reports_route, "check_host_restriction", lambda *args, **kwargs: None
-    )
 
 
 class _DB:
@@ -117,12 +103,26 @@ def _db(*, with_action_scope=True):
     return db
 
 
+def _request() -> Request:
+    """Loopback request: the route enforces the admin host perimeter."""
+    return Request(
+        {
+            "type": "http",
+            "method": "PATCH",
+            "path": "/reports/1/status",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+
+
 def _call(db, user_id, status="investigating"):
     return asyncio.run(
         update_report_status(
             1,
             ReportStatusUpdateRequest(status=status),
             SimpleNamespace(user_id=user_id),
+            _request(),
         )
     )
 

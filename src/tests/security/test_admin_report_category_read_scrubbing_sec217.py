@@ -107,5 +107,5 @@ def test_both_report_serializers_use_the_read_time_guard():
         moderation._user_report_to_response,
     ):
         source = inspect.getsource(fn)
-        assert "category=_safe_label(redact_secrets(report.category))" in source
-        assert "action_taken=redact_secrets(report.action_taken)" in source
+        assert '"category": _safe_label(redact_secrets(report.category))' in source
+        assert '"action_taken": redact_secrets(report.action_taken)' in source

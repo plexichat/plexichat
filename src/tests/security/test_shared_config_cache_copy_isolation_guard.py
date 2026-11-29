@@ -515,9 +515,7 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
         "serializes or enqueues it; per-connection sequence fields are built "
         "on separate envelopes"
     ),
-    ("src/core/features/__init__.py", "_tier_config_version"): (
-        "tuple version token"
-    ),
+    ("src/core/features/__init__.py", "_tier_config_version"): ("tuple version token"),
     ("src/core/servers/manager/member_presence_cache.py", "get_cached_is_member"): (
         "bool verdict (non-bool entries are rejected as a miss)"
     ),

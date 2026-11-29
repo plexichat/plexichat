@@ -9,6 +9,38 @@ from unittest.mock import Mock
 # =============================================================================
 
 
+@pytest.fixture(autouse=True)
+def _production_licensing_baseline():
+    """Mirror the app bootstrap: licensing is configured before routes run.
+
+    The real server calls ``licensing.setup()`` during ``setup_utilities()``.
+    Route-level unit tests invoke handlers directly and never run that
+    bootstrap, so ``check_host_restriction`` (and the credential paths that
+    consult licensing) hit ``_ensure_setup()`` and raise. Pin the same
+    deterministic free-tier baseline the API fixtures install, without the
+    file/env I/O of ``setup()``, and restore the previous module state so
+    licensing-specific tests still control their own setup.
+    """
+    import src.utils.common_utils.utils.licensing as licensing
+
+    before = (
+        licensing._setup_called,
+        licensing._free_tier_mode,
+        licensing._license_manager,
+    )
+    licensing._setup_called = True
+    licensing._free_tier_mode = True
+    licensing._license_manager = None
+    try:
+        yield
+    finally:
+        (
+            licensing._setup_called,
+            licensing._free_tier_mode,
+            licensing._license_manager,
+        ) = before
+
+
 @pytest.fixture
 def email_sender():
     """Mock email sender."""

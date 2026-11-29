@@ -247,7 +247,9 @@ class TestAuthorizedAppsOutput:
         with patch.object(
             bots_route.applications,
             "get_user_authorized_apps",
-            side_effect=lambda uid: app_manager.get_user_authorized_apps(uid),
+            side_effect=lambda uid, *, limit=None, offset=None: (
+                app_manager.get_user_authorized_apps(uid)
+            ),
         ):
             result = asyncio.run(
                 bots_route.list_authorized_apps(current_user=_Tok(test_user.id))

@@ -38,7 +38,8 @@ def _connection():
     conn.executescript(
         """
         CREATE TABLE auth_users (
-            id INTEGER PRIMARY KEY, password_hash TEXT, backup_codes_hash TEXT);
+            id INTEGER PRIMARY KEY, password_hash TEXT, backup_codes_hash TEXT,
+            username TEXT);
         CREATE TABLE auth_sessions (
             id INTEGER PRIMARY KEY, user_id INTEGER, revoked INTEGER);
         CREATE TABLE auth_devices (
@@ -46,10 +47,21 @@ def _connection():
             trusted INTEGER, trusted_at INTEGER);
         CREATE TABLE auth_email_tokens (
             id INTEGER PRIMARY KEY, user_id INTEGER, token_type TEXT, used INTEGER);
+        CREATE TABLE app_oauth_tokens (
+            id INTEGER PRIMARY KEY, user_id INTEGER, revoked INTEGER);
+        CREATE TABLE app_oauth_codes (
+            id INTEGER PRIMARY KEY, user_id INTEGER, used INTEGER);
+        CREATE TABLE admin_sessions (
+            id INTEGER PRIMARY KEY, admin_id INTEGER);
+        CREATE TABLE admin_users (
+            id INTEGER PRIMARY KEY, username TEXT);
+        CREATE TABLE auth_2fa_challenges (
+            id INTEGER PRIMARY KEY, user_id INTEGER, used INTEGER);
         """
     )
     conn.execute(
-        "INSERT INTO auth_users VALUES (?, ?, ?)", (_USER_ID, _OLD_HASH, _OLD_CODES)
+        "INSERT INTO auth_users VALUES (?, ?, ?, ?)",
+        (_USER_ID, _OLD_HASH, _OLD_CODES, "user149"),
     )
     conn.execute("INSERT INTO auth_sessions VALUES (1, ?, 0)", (_USER_ID,))
     conn.execute("INSERT INTO auth_devices VALUES (1, ?, 1, 123)", (_USER_ID,))
@@ -89,6 +101,18 @@ class _RacingDB:
 
     def execute(self, sql, params=()):
         return self.conn.execute(sql, params)
+
+    # change_password wraps the OAuth revokes, the CAS write and every
+    # session/device/token revoke in one transaction; wire the real sqlite
+    # handle so the rollback path is exercised, not stubbed.
+    def begin_transaction(self):
+        self.conn.execute("BEGIN")
+
+    def commit(self):
+        self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
 
 
 class _Crypto:

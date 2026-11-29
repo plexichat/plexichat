@@ -90,7 +90,7 @@ ONE_TIME_SURFACES = (
     (
         "src/core/auth/managers/twofactor.py",
         "TwoFactorMixin.complete_2fa",
-        None,
+        ("src/core/auth/managers/twofactor.py", "_conditional_update_consumed"),
         "2FA challenge and backup code consumed by conditional CAS",
     ),
     (
@@ -157,13 +157,13 @@ ONE_TIME_SURFACES = (
     (
         "src/core/applications/oauth/flows.py",
         "OAuth2Flow.exchange_code",
-        None,
+        ("src/core/applications/oauth/flows.py", "_single_winner_consumed"),
         "OAuth authorization code consumed by UPDATE used=0 + rowcount",
     ),
     (
         "src/core/applications/oauth/flows.py",
         "OAuth2Flow.refresh_token",
-        None,
+        ("src/core/applications/oauth/flows.py", "_single_winner_consumed"),
         "refresh token rotated via UPDATE revoked=0 + rowcount",
     ),
     (
@@ -642,6 +642,20 @@ def _surface_offender(
     signals = _atomic_signals(function, module_strings)
     if not signals and helper is not None:
         signals = _atomic_signals(helper, helper_strings)
+    if (
+        not signals
+        and helper is not None
+        and any(
+            _is_cas_update(text) for text in _strings_in_scope(function, module_strings)
+        )
+        and _has_rowcount_check(list(_own_nodes(helper)))
+    ):
+        # The validator holds the conditional UPDATE while a pinned helper
+        # proves the driver returned a genuine affected-row count. Neither
+        # half is sufficient on its own: a CAS with a discarded result is not
+        # single-winner, and a rowcount check without a conditional predicate
+        # cannot distinguish the losers.
+        signals = {"delegated-conditional-update+rowcount"}
     if not signals:
         return f"{relative}:{qualified_name}: no atomic single-winner consume ({note})"
     return None

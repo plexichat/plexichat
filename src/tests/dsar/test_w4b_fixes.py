@@ -22,6 +22,29 @@ def dsar_setup(db):
 
 
 @pytest.fixture
+def dsar_export_root(tmp_path, monkeypatch):
+    """Point the DSAR export store at this test's temp dir.
+
+    Artifact cleanup and download confine a stored path to the configured
+    export root and bind ``dsar_<id>.*`` names to their request, so fixtures
+    must mint real in-store paths instead of bare temp files.
+    """
+    import utils.config as config
+
+    root = tmp_path / "exports" / "dsar"
+    root.mkdir(parents=True)
+    real_get = config.get
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            {"local_path": str(root)} if key == "dsar" else real_get(key, default)
+        ),
+    )
+    return root
+
+
+@pytest.fixture
 def seeded_user(dsar_setup, auth_manager, pii_gen):
     from unittest.mock import patch
     from src.utils import encryption
@@ -182,7 +205,9 @@ class TestL2Redaction:
 
 
 class TestM3CancelRace:
-    def test_cancelled_request_not_resurrected_by_harvester(self, dsar_setup):
+    def test_cancelled_request_not_resurrected_by_harvester(
+        self, dsar_setup, seeded_user
+    ):
         from src.core.dsar.harvester import DSARHarvester
 
         db = dsar_setup
@@ -190,7 +215,7 @@ class TestM3CancelRace:
         db.execute(
             "INSERT INTO dsar_requests (id, user_id, status, requested_at, format)"
             " VALUES (?, ?, 'cancelled', ?, 'json')",
-            (req_id, 42, int(time.time())),
+            (req_id, seeded_user.id, int(time.time())),
         )
 
         harvester = DSARHarvester(db)
@@ -201,19 +226,23 @@ class TestM3CancelRace:
         row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = ?", (req_id,))
         assert row["status"] == "cancelled"
 
-    def test_cancel_during_generation_deletes_artifact(self, dsar_setup, tmp_path):
+    def test_cancel_during_generation_deletes_artifact(
+        self, dsar_setup, dsar_export_root, seeded_user
+    ):
         """Completion must be conditional; cancelled rows lose the artifact."""
         import src.core.dsar.harvester as hv
         from src.core.dsar.harvester import DSARHarvester
 
         db = dsar_setup
-        artifact = tmp_path / "artifact.json"
-        artifact.write_text('{"pii": true}')
         req_id = int(time.time_ns() % 10**12) + 1
+        rel_path = f"dsar/2026/11/dsar_{req_id}.json"
+        artifact = dsar_export_root / rel_path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text('{"pii": true}')
         db.execute(
             "INSERT INTO dsar_requests (id, user_id, status, requested_at, format)"
             " VALUES (?, ?, 'approved', ?, 'json')",
-            (req_id, 42, int(time.time())),
+            (req_id, seeded_user.id, int(time.time())),
         )
 
         deleted = []
@@ -230,7 +259,7 @@ class TestM3CancelRace:
                     "UPDATE dsar_requests SET status = 'cancelled' WHERE id = ?",
                     (request_id,),
                 )
-                return str(artifact), "cs", artifact.stat().st_size
+                return rel_path, "cs", artifact.stat().st_size
 
             def delete(self, path):
                 deleted.append(path)
@@ -251,23 +280,27 @@ class TestM3CancelRace:
         row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = ?", (req_id,))
         # Cancelled mid-generation: must NOT be resurrected to 'ready'.
         assert row["status"] != "ready"
-        assert deleted == [str(artifact)]
+        assert deleted == [rel_path]
 
 
 class TestM4ExpiredFileDeletion:
-    def test_cleanup_expired_deletes_files(self, dsar_setup, tmp_path):
+    def test_cleanup_expired_deletes_files(
+        self, dsar_setup, dsar_export_root, seeded_user
+    ):
         from src.core.dsar.harvester import DSARHarvester
 
         db = dsar_setup
-        f = tmp_path / "expired.json"
-        f.write_text('{"pii": true}')
         req_id = int(time.time_ns() % 10**12) + 2
+        rel_path = f"dsar/2026/11/dsar_{req_id}.json"
+        f = dsar_export_root / rel_path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{"pii": true}')
         past = int(time.time()) - 100
         db.execute(
             "INSERT INTO dsar_requests (id, user_id, status, requested_at,"
             " completed_at, expires_at, format, storage_backend, storage_path)"
             " VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'local', ?)",
-            (req_id, 42, past, past, past - 10, str(f)),
+            (req_id, seeded_user.id, past, past, past - 10, rel_path),
         )
 
         DSARHarvester(db)._cleanup_expired()

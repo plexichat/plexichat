@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from src.api.middleware.authentication import TokenInfo, get_current_user
 from src.api.request_guards import MISSING_REQUEST
 from src.api.routes.admin._audit import log_admin_mutation
+from src.api.routes.users.helpers import require_user_token
 from src.core.artifacts.export.security import (
     UnsafeExportInput,
     bound_export_text,
@@ -117,6 +118,9 @@ async def _export_artifact_impl(
     ``Content-Disposition: attachment`` header so browsers offer a real file
     download (rather than a base64-encoded JSON envelope).
     """
+    # The export budget is keyed by ``current_user.user_id``; a bot token
+    # carries its owner's id, so reject it before spending the owner's budget.
+    require_user_token(current_user)
     try:
         aid = parse_artifact_id(artifact_id)
 
