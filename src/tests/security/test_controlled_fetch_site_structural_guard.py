@@ -258,7 +258,7 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         (
             "resolve_remote_target",
             "pinned_request_target",
-            "httpx.Client",
+            "_get_http_client",
             "client.post",
         ),
         "Remote instance URL is admin-approved but can originate in an inbound "
@@ -270,7 +270,12 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "src/core/artifacts/transcription/provider.py",
         "_pinned_azure_get",
         "pinned",
-        ("pinned_request_target", "httpx.get", "extensions"),
+        (
+            "pinned_request_target",
+            "httpx.Client(",
+            "follow_redirects=False",
+            "extensions",
+        ),
         "Recording URLs are persisted from user content; parts are validated "
         "and pinned_request_target connects to the approved IP with SNI/Host "
         "preserved, so no second DNS lookup can be rebound.",
@@ -863,6 +868,20 @@ def test_documented_fetch_sites_retain_their_evidence(commit_sha):
             assert any(marker in body for body in bodies), (
                 f"{site.label}: evidence {marker!r} missing from {site.rel_path}::{site.func}"
             )
+
+
+def test_federation_pooled_client_retains_no_proxy_no_redirect(commit_sha):
+    """The signed POST's client construction now lives in a pooled helper.
+
+    ``_post_with_retry`` delegates client creation to ``_get_http_client``, so
+    that helper must keep the flags that stop httpx from honouring proxy env
+    vars or auto-following redirects away from the SSRF-pinned address.
+    """
+    reader = _make_blob_reader(commit_sha)
+    tree = ast.parse(reader("src/core/artifacts/federation.py"))
+    helper = ast.unparse(_find_functions(tree, "_get_http_client")[0])
+    for marker in ("httpx.Client(", "trust_env=False", "follow_redirects=False"):
+        assert marker in helper, f"pooled federation client lost its control: {marker}"
 
 
 def test_caller_side_ssrf_gates_are_still_present(commit_sha):

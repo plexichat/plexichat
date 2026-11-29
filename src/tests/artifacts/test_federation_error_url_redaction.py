@@ -10,6 +10,8 @@ routed through the shared ``redact_url`` helper.
 
 from __future__ import annotations
 
+import threading
+
 import httpx
 import pytest
 
@@ -83,6 +85,13 @@ def _run(monkeypatch, client, shared_key="k"):
     transport = object.__new__(fed.HttpFederationTransport)
     transport._timeout = 1.0
     transport._max_retries = 0
+    # The transport now lazily builds one pooled httpx.Client under a lock and
+    # retires it on transport errors. A bare __new__ stub must carry that lazy
+    # state or _get_http_client/_drop_http_client raise AttributeError before
+    # the failure branch ever logs (and redacts) the remote URL.
+    transport._http_client = None
+    transport._http_client_lock = threading.Lock()
+    transport._client_constructions = 0
     transport._post_with_retry(RAW_URL, shared_key, {"artifact_id": 1}, "/hook")
     return rec
 
