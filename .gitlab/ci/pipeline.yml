@@ -132,8 +132,8 @@ variables:
 cache:
   - key:
       files:
-        - requirements.txt
-        - requirements-dev.txt
+        - requirements/base.txt
+        - requirements/dev.txt
     paths:
       - .venv/
       - .cache/pip
@@ -189,7 +189,7 @@ cache:
         python -m venv .venv
         source .venv/bin/activate
         pip install --upgrade pip
-        pip install --require-hashes -r requirements.txt
+        pip install --require-hashes -r requirements/base.txt
       fi
     # common_utils is bundled directly in the repository at src/utils/common_utils/
   after_script:
@@ -216,7 +216,7 @@ lint:pre-commit:
   cache:
     - key:
         files:
-          - requirements.txt
+          - requirements/base.txt
       paths:
         - .venv/
         - .cache/pip
@@ -224,7 +224,7 @@ lint:pre-commit:
     - key:
         files:
           - .pre-commit-config.yaml
-          - requirements.txt
+          - requirements/base.txt
         prefix: precommit-tools-${CI_COMMIT_REF_SLUG}
       paths:
         - .cache/pre-commit
@@ -256,11 +256,11 @@ lint:pre-commit:
         python -m venv .venv
         source .venv/bin/activate
         pip install --upgrade pip
-        pip install --require-hashes -r requirements.txt
+        pip install --require-hashes -r requirements/base.txt
       fi
-    # pytest is not shipped (requirements.txt only) but pyright type-checks
+    # pytest is not shipped (requirements/base.txt only) but pyright type-checks
     # src/utils/common_utils/tests, which import it. Pinned to the
-    # requirements-dev.txt version so lint sees the same API as the suite.
+    # requirements/dev.txt version so lint sees the same API as the suite.
     - pip install ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
   script:
     # A package that .gitignore hides cannot be committed, and nothing else
@@ -399,8 +399,8 @@ security:dependency_scanning:
       - no_updates_canceling
   script:
     - pip install pip-audit
-    - pip-audit -r requirements.txt --format json > pip-audit-report.json
-    - pip-audit -r requirements.txt
+    - pip-audit -r requirements/base.txt --format json > pip-audit-report.json
+    - pip-audit -r requirements/base.txt
     # License gate: fails on a new copyleft dependency or one whose license
     # cannot be resolved. Reviewed exceptions live in ALLOWED_COPYLEFT in
     # ci-tooling/license_audit.py and are documented in THIRD_PARTY_NOTICES.md.
@@ -439,7 +439,7 @@ security:dependency_scanning:
 # Independent second opinion on top of the license_audit.py step inside
 # security:dependency_scanning: the `pip-licenses` tool dumps every installed
 # distribution's license, and ci-tooling/check_pip_licenses.py gates the
-# pinned runtime tree in requirements.txt against the same permissive-only
+# pinned runtime tree in requirements/base.txt against the same permissive-only
 # policy (PERMISSIVE / ALLOWED_* in license_audit.py — shared, not duplicated).
 # Anything installed but not pinned there (pip-audit, safety, pip-licenses
 # itself, …) is tooling, not shipped code, and is out of scope.
@@ -563,7 +563,7 @@ test:pytest:
     # and live in requirements-dev.in, so the runtime lock no longer carries
     # them. The dev lock is a superset of the runtime tree, so installing it
     # here is safe on top of a cached .venv.
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     # CI_NODE_INDEX is 1-based on this runner: pipeline #2517, the first run of
     # this split, uploaded test-results-1.xml and test-results-2.xml. Every
     # consumer below works in 0-based shard numbers, converted once here, so
@@ -716,7 +716,7 @@ test:formula_parity:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q
       src/tests/suite/test_sum_formula_parity.py
@@ -739,7 +739,7 @@ test:security_surface:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=30
       src/tests/auth
@@ -795,7 +795,7 @@ test:shuffled_order:
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=20
       --shuffle-seed "$SHUFFLE_SEED"
@@ -817,7 +817,7 @@ test:shuffled_order_serial:
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     # ``-n0`` overrides pytest.ini's default ``-n auto``: the whole point of
     # this job is to run every file in ONE process so a leak from one file is
     # visible to all the later ones.
@@ -850,7 +850,7 @@ test:timing_under_load:
     # Busy-loop burners per CPU; >1 deliberately oversubscribes the scheduler.
     PLEXICHAT_LOAD_PER_CPU: "2"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     - |
       set -eu
       cpus=$(nproc)
@@ -931,7 +931,7 @@ test:database_backends:
     VALKEY_HOST: valkey
     VALKEY_PORT: "6379"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
     # ``-m`` overrides pytest.ini's addopts deselect so the
     # ``production_simulation`` cases (which are exactly the multi-worker
     # ones) run here. ``slow``/``performance`` stay out: they are duration
@@ -1622,8 +1622,8 @@ validate_master_and_tag:
   cache:
     - key:
         files:
-          - requirements.txt
-          - requirements-dev.txt
+          - requirements/base.txt
+          - requirements/dev.txt
       paths:
         - .venv/
         - .cache/pip
