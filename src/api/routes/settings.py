@@ -472,11 +472,19 @@ async def set_setting(
                     channel_id=cid,
                     server_id=sid,
                 )
-                # Persist so GET /_focused_channel returns the same value.
-                setting = settings_module.set_server_setting(
-                    current_user.user_id, key, body.value
-                )
-                _invalidate_user_settings_cache(current_user, keys=[key])
+                # Persist so GET /_focused_channel returns the same value. A
+                # repeated identical focus update already refreshed the
+                # transient Valkey state above but changed no stored setting:
+                # skip the row rewrite and the settings-cache eviction so the
+                # next GET does not rebuild both read caches for no change.
+                existing = settings_module.get_one(current_user.user_id, key)
+                if existing is not None and existing.value == body.value:
+                    setting = existing
+                else:
+                    setting = settings_module.set_server_setting(
+                        current_user.user_id, key, body.value
+                    )
+                    _invalidate_user_settings_cache(current_user, keys=[key])
                 return SettingResponse(
                     key=setting.key,
                     value=setting.value,

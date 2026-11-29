@@ -168,3 +168,93 @@ def test_changed_put_still_writes_and_invalidates(monkeypatch):
     assert invalidate_all.call_count == 1
     assert invalidate_features.call_count == 1
     assert resp.value == "light"
+
+
+def test_identical_focused_channel_put_skips_cache_invalidation(monkeypatch):
+    """An unchanged focus PUT refreshes Valkey but not the settings caches.
+
+    ``_focused_channel`` takes a dedicated write branch that lacked the no-op
+    short-circuit used by generic keys, so every repeated focus frame rewrote
+    the row and evicted both cached settings reads, forcing a full rebuild.
+    """
+    tok = _token(79)
+    value = '{"channel_id": 42, "server_id": 7}'
+    stored = SimpleNamespace(
+        key="_focused_channel",
+        value=value,
+        created_at=1,
+        updated_at=2,
+    )
+    settings = MagicMock()
+    settings.get_one.return_value = stored
+    presence = MagicMock()
+
+    with (
+        patch("src.api.routes.settings.api.get_settings", return_value=settings),
+        patch("src.api.routes.settings.api.get_presence", return_value=presence),
+        patch(
+            "src.api.routes.settings._invalidate_user_settings_cache"
+        ) as invalidate,
+    ):
+        resp = asyncio.run(
+            settings_route.set_setting(
+                key="_focused_channel",
+                body=SimpleNamespace(value=value),
+                current_user=tok,
+            )
+        )
+
+    # The transient focus TTL is still refreshed on every frame.
+    presence.set_focused_channel.assert_called_once_with(
+        tok.user_id, channel_id=42, server_id=7
+    )
+    # Nothing stored changed, so no row rewrite and no cached-GET eviction.
+    settings.set_server_setting.assert_not_called()
+    invalidate.assert_not_called()
+    assert resp.key == "_focused_channel"
+    assert resp.value == value
+    assert resp.created_at == 1
+    assert resp.updated_at == 2
+
+
+def test_changed_focused_channel_put_still_writes_and_invalidates(monkeypatch):
+    """A real focus change still writes once and invalidates the read cache."""
+    tok = _token(80)
+    stored = SimpleNamespace(
+        key="_focused_channel",
+        value='{"channel_id": 1, "server_id": 2}',
+        created_at=1,
+        updated_at=2,
+    )
+    new_value = '{"channel_id": 42, "server_id": 7}'
+    written = SimpleNamespace(
+        key="_focused_channel",
+        value=new_value,
+        created_at=1,
+        updated_at=3,
+    )
+    settings = MagicMock()
+    settings.get_one.return_value = stored
+    settings.set_server_setting.return_value = written
+    presence = MagicMock()
+
+    with (
+        patch("src.api.routes.settings.api.get_settings", return_value=settings),
+        patch("src.api.routes.settings.api.get_presence", return_value=presence),
+        patch(
+            "src.api.routes.settings._invalidate_user_settings_cache"
+        ) as invalidate,
+    ):
+        resp = asyncio.run(
+            settings_route.set_setting(
+                key="_focused_channel",
+                body=SimpleNamespace(value=new_value),
+                current_user=tok,
+            )
+        )
+
+    settings.set_server_setting.assert_called_once_with(
+        tok.user_id, "_focused_channel", new_value
+    )
+    invalidate.assert_called_once_with(tok, keys=["_focused_channel"])
+    assert resp.value == new_value
