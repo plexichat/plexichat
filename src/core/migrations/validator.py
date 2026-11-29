@@ -286,6 +286,18 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
     warn_stale_pycache(migrations_dir)
 
     migrations = []
+    # The version prefix is the key migrations_history uses for BOTH the
+    # applied-state record and the checksum baseline. Two files claiming one
+    # number are therefore not cosmetic: on a shared database only one can
+    # ever be recorded, and the other is either silently skipped forever or
+    # wedges the next startup with "BLOCKED: checksum mismatch". The CI gate
+    # (ci-tooling/check_migration_versions.py) rejects this in a single tree,
+    # but it cannot see a rolling/blue-green deploy where two nodes carry
+    # different files for the same version. Reject it here as well so every
+    # node fails closed at discovery instead of applying an ambiguous set.
+    # Group by the numeric value so differing zero-padding (015_ vs 15_)
+    # cannot slip through as two distinct string versions.
+    by_version: Dict[int, List[str]] = {}
 
     for filename in os.listdir(migrations_dir):
         if filename.endswith(".py") and filename != "__init__.py":
@@ -305,8 +317,24 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
             if file_path is None:
                 logger.warning(f"Skipping unsafe migration filename: {filename}")
                 continue
+            by_version.setdefault(int(version), []).append(filename)
             migrations.append((version, file_path))
             logger.debug(f"Discovered migration: {version} -> {filename}")
+
+    collisions = {
+        version: names
+        for version, names in by_version.items()
+        if len(names) > 1
+    }
+    if collisions:
+        details = "; ".join(
+            f"{version:03d}: {', '.join(sorted(names))}"
+            for version, names in sorted(collisions.items())
+        )
+        raise ValueError(
+            "Duplicate migration versions are not allowed: each version must "
+            f"be owned by exactly one migration file ({details})"
+        )
 
     # Sort by version number
     migrations.sort(key=lambda x: int(x[0]))
