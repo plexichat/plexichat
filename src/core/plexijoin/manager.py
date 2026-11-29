@@ -6,6 +6,7 @@ Handles outbound joins, inbound requests, traffic tracking, and health checks.
 
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -161,6 +162,18 @@ def validate_remote_url(remote_url: str) -> None:
     again and a rebinding host can answer differently the second time.
     """
     resolve_remote_target(remote_url)
+
+
+def _tls_verify() -> Any:
+    """Trust bundle for outbound federation TLS.
+
+    ``httpx``'s default lives in ``certifi`` and is not affected by
+    ``SSL_CERT_FILE``; ``trust_env=False`` additionally discards proxy and CA
+    settings. Deployments (and the self-test's throwaway CA) publish private
+    CAs through ``SSL_CERT_FILE``, so honour it explicitly while still
+    verifying the remote certificate against that bundle.
+    """
+    return os.environ.get("SSL_CERT_FILE") or True
 
 
 def _pinned_target(
@@ -569,7 +582,10 @@ class PlexiJoinManager:
 
         try:
             async with httpx.AsyncClient(
-                timeout=10.0, trust_env=False, follow_redirects=False
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
             ) as client:
                 # Connect to the address the validator approved, not the
                 # hostname: a rebinding remote must not be able to answer with
@@ -997,7 +1013,10 @@ class PlexiJoinManager:
         )
         try:
             async with httpx.AsyncClient(
-                timeout=10.0, trust_env=False, follow_redirects=False
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
             ) as client:
                 response = await client.post(
                     request_url,

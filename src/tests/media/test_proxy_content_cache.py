@@ -8,11 +8,16 @@ DNS/SSRF validation still runs before any fetch, errors and oversized content
 are never cached, and size/content-type rejection is unchanged.
 """
 
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from src.core.media.exceptions import ProxyCacheError, ProxyFetchError
+from src.core.media.exceptions import (
+    ProxyCacheError,
+    ProxyFetchError,
+    StorageReadError,
+)
 from src.core.media.security.proxy import ExternalProxy
 
 _PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 120
@@ -257,3 +262,43 @@ class TestCacheBounds:
         cache.put("big", b"x" * 51, size=51)
         assert cache.get("big") is None
         assert cache.stats()["not_cached"] == 1
+
+
+def test_unreadable_cache_blob_is_evicted_and_refetched(db, tmp_path):
+    """A cached blob that cannot be decrypted is a miss, not a client error.
+
+    Entries outlive a system-key rotation in the persistent cache. Serving a
+    400 for them turns an optimisation failure into a broken endpoint; the
+    proxy must drop the unusable entry and fetch the source again.
+    """
+    proxy = _make_proxy(db, tmp_path)
+    proxy._assert_safe_url_structure = Mock()
+    stale = SimpleNamespace(
+        storage_path="proxy_cache/stale.png",
+        content_type="image/png",
+        cache_control="",
+        remaining_ttl=None,
+    )
+    fresh = SimpleNamespace(
+        storage_path="proxy_cache/fresh.png",
+        content_type="image/png",
+        cache_control="",
+        remaining_ttl=None,
+    )
+    proxy._fetch_validated = Mock(side_effect=[stale, fresh])
+    proxy._storage.retrieve = Mock(
+        side_effect=[StorageReadError("decryption failed", "encrypted"), _PNG]
+    )
+    proxy.invalidate = Mock(return_value=True)
+
+    with patch.object(
+        proxy._url_validator,
+        "validate_url_for_request",
+        return_value=("example.com", "93.184.216.34"),
+    ):
+        data, content_type = proxy.get_content(_URL)
+
+    assert (data, content_type) == (_PNG, "image/png")
+    proxy.invalidate.assert_called_once_with(_URL)
+    assert proxy._fetch_validated.call_count == 2
+    assert proxy._fetch_validated.call_args.kwargs["force_refresh"] is True

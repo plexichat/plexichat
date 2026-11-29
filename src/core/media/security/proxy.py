@@ -26,7 +26,12 @@ import utils.logger as logger
 from src.utils.security import URLValidator, bracket_ip_literal
 
 from ..models import ProxiedContent
-from ..exceptions import ProxyError, ProxyFetchError, ProxyCacheError
+from ..exceptions import (
+    ProxyError,
+    ProxyFetchError,
+    ProxyCacheError,
+    StorageReadError,
+)
 from .._proxy_cache import ProxyContentCache
 
 
@@ -355,7 +360,23 @@ class ExternalProxy:
             raise ProxyFetchError(str(e), url)
 
         proxied = self._fetch_validated(url, hostname, resolved_ip)
-        data = self._storage.retrieve(proxied.storage_path)
+        try:
+            data = self._storage.retrieve(proxied.storage_path)
+        except StorageReadError as exc:
+            # The persistent cache is an optimisation, so a blob that can no
+            # longer be read (for example an entry written before a system-key
+            # rotation) is a miss, not a client error. Drop the unusable entry
+            # and fetch the source again once.
+            logger.warning(
+                "proxy cache read failed for %s; evicting and refetching: %s",
+                url,
+                exc,
+            )
+            self.invalidate(url)
+            proxied = self._fetch_validated(
+                url, hostname, resolved_ip, force_refresh=True
+            )
+            data = self._storage.retrieve(proxied.storage_path)
 
         # Only fully-validated, size-capped content reaches this point. Honour
         # the upstream Cache-Control policy and cache the final bytes so the

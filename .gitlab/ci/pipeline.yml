@@ -1185,6 +1185,17 @@ test:self_test:
     - if: $CI_COMMIT_TAG
       when: never
     - when: on_success
+  services:
+    # Credential-bearing routes (token verification, invite guesses, admin
+    # budgets) are fail-closed without a shared limiter. The self-test mints
+    # and refreshes real sessions, so it needs the same Valkey every worker
+    # uses in production rather than the in-process fallback.
+    - name: valkey/valkey:8-alpine
+      alias: valkey
+  variables:
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     # Every run is licensed. Protected branches (master, etc.) set a real
@@ -1246,6 +1257,8 @@ test:self_test_postgres:
         # Throwaway service container credentials, not a real secret.
         POSTGRES_PASSWORD: postgres  # pragma: allowlist secret
         POSTGRES_DB: test_db
+    - name: valkey/valkey:8-alpine
+      alias: valkey
   variables:
     # ``sslmode=disable`` because the service container has no TLS listener;
     # the default ``prefer`` would spend a failed handshake on every
@@ -1253,6 +1266,9 @@ test:self_test_postgres:
     # The same throwaway service credentials as the ``services`` block above,
     # not a real secret.
     DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/test_db?sslmode=disable"  # pragma: allowlist secret
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     # Same licensing as `test:self_test`: a usable CI key is kept, anything

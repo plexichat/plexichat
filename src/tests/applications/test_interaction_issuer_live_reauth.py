@@ -26,6 +26,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.security]
 _INTERACTION_ID = 9401001
 _APP_ID = 9401002
 _ISSUER = 9401003
+
+
 class _IssuerDB:
     """DB stub: real token hash from the generator, configurable issuer row."""
 

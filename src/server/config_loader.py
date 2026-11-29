@@ -346,6 +346,15 @@ def _apply_env_overrides() -> None:
         valkey_config["enabled"] = _as_bool(valkey_enabled)
         valkey_changed = True
 
+    # The documented ``VALKEY_HOST`` override was never applied here: the
+    # default value is a ``${VALKEY_HOST:-localhost}`` placeholder, so a
+    # service container aliased as ``valkey`` kept being reached at
+    # localhost. CI and Docker Compose both rely on this variable.
+    valkey_host = os.getenv("VALKEY_HOST")
+    if valkey_host:
+        valkey_config["host"] = valkey_host
+        valkey_changed = True
+
     valkey_changed |= _apply_int(
         valkey_config,
         "port",
