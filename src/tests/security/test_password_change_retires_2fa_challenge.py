@@ -86,9 +86,11 @@ def test_change_password_retires_outstanding_2fa_challenge(
     # unrelated breakage of this account's 2FA setup.
     fresh = _new_challenge(auth_manager, user.id)
     assert _used(db, fresh.id) == 0
-    result = auth_manager.complete_2fa(
-        fresh.token, _fresh_code(secret, seconds_ahead=35)
-    )
+    # Pin pyotp's clock for the mint-and-verify pair: an unpinned 35s offset
+    # could straddle two time steps and be rejected as "Invalid code" late in
+    # a long suite run.
+    with frozen_totp_time():
+        result = auth_manager.complete_2fa(fresh.token, pyotp.TOTP(secret).now())
     assert result.status.value == "success"
 
 
@@ -119,7 +121,6 @@ def test_reset_password_retires_outstanding_2fa_challenge(
 
     fresh = _new_challenge(auth_manager, user.id)
     assert _used(db, fresh.id) == 0
-    result = auth_manager.complete_2fa(
-        fresh.token, _fresh_code(secret, seconds_ahead=35)
-    )
+    with frozen_totp_time():
+        result = auth_manager.complete_2fa(fresh.token, pyotp.TOTP(secret).now())
     assert result.status.value == "success"
