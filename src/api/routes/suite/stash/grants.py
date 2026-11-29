@@ -271,7 +271,14 @@ async def redeem_download_ticket(
         # lookup. Wrong guesses consume the same budget as real attempts; the
         # shared counter is keyed on the authoritative canonical client IP (and
         # secondarily the validated user) and fails closed on limiter faults.
-        _enforce_download_ticket_redeem_guess_limit(current_user.user_id, request)
+        # The budget belongs to an HTTP request's authoritative client identity.
+        # A direct/embedded caller has no Request (MISSING_REQUEST is a typed
+        # None), so there is no source to charge: it proceeds to the ticket
+        # lookup and every refusal keeps the documented uniform body instead of
+        # becoming a 429. FastAPI always injects a real Request for HTTP traffic,
+        # so the guess budget stays live on the only attacker-reachable path.
+        if request is not None:
+            _enforce_download_ticket_redeem_guess_limit(current_user.user_id, request)
         # Claim the one-time ticket FIRST with the atomic ``redeemed_at IS NULL``
         # CAS, so exactly one concurrent redemption becomes the single winner
         # BEFORE the expensive side effect (minting a signed download grant)
