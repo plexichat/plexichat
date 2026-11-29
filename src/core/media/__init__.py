@@ -825,3 +825,19 @@ def cleanup_expired_upload_sessions() -> int:
     them again.
     """
     return _get_chunked_manager().cleanup_expired()
+
+
+def cleanup_expired_proxy_cache() -> int:
+    """Delete expired external-proxy cache rows and their stored blobs.
+
+    ``ExternalProxy.cleanup_expired`` existed from the proxy's introduction but
+    was never invoked: every distinct proxied URL added a permanent row to
+    ``media_proxy_cache`` plus a blob on disk, so the table and storage grew
+    without bound even though entries carried a TTL. The periodic media sweep
+    calls this so expired entries are reaped independently of request traffic.
+    A disabled proxy has nothing to clean.
+    """
+    proxy = getattr(_get_manager(), "_proxy", None)
+    if proxy is None:
+        return 0
+    return proxy.cleanup_expired()

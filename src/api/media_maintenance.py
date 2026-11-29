@@ -6,6 +6,9 @@ Two TTL sweeps that must not depend on request traffic:
 * Expired chunked-upload sessions (and their temp files) - previously
   only reaped when a request happened to touch the session, so abandoned
   uploads consumed temp storage until a client came back.
+* Expired media-proxy cache rows (and their stored blobs) - the proxy's
+  ``cleanup_expired`` was never called, so the table and its blobs grew
+  without bound despite every entry carrying a TTL.
 * Webhook retry-queue cleanup piggybacks on the delivery worker cycle
   (see WebhookDeliveryJob.run_once); it is deliberately NOT duplicated
   here to avoid two workers racing the same table.
@@ -35,6 +38,22 @@ async def _sweep_once(loop: asyncio.AbstractEventLoop) -> None:
         )
         if cleaned:
             logger.info(f"Chunked-upload sweep removed {cleaned} expired session(s)")
+
+    # The media proxy persists one row + blob per distinct remote URL. Without
+    # this sweep those entries never leave even after their TTL expires, so the
+    # table and cache storage grow without bound. Reuse the same bounded cadence
+    # as the upload-session sweep; a disabled proxy returns 0 immediately.
+    if media is not None and hasattr(media, "cleanup_expired_proxy_cache"):
+        try:
+            cleaned = await loop.run_in_executor(
+                None, media.cleanup_expired_proxy_cache
+            )
+            if cleaned:
+                logger.info(
+                    f"Media-proxy cache sweep removed {cleaned} expired entry(ies)"
+                )
+        except Exception as e:
+            logger.debug(f"Media-proxy cache sweep failed: {e}")
 
     # DM-spam event retention: the events table only feeds 24h statistics,
     # so rows older than the retention horizon are dead weight that grew
