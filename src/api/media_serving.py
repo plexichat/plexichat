@@ -10,7 +10,7 @@ import io
 import json
 import time
 import unicodedata
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import FastAPI, Request, HTTPException, status, Response
 from fastapi.responses import StreamingResponse
@@ -285,7 +285,7 @@ def register_attachment_route(app: FastAPI) -> None:
     # and SecurityHeadersMiddleware, so a handler cannot widen it.
 
     _attachment_path = "/api/v1/media/attachments/{filename:path}"
-    _attachment_responses = {
+    _attachment_responses: dict[int | str, dict[str, Any]] = {
         200: {
             "content": {"application/octet-stream": {}},
             "description": "The attachment file content",
