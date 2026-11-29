@@ -1,7 +1,6 @@
 import re
 import time
 from collections import OrderedDict
-from functools import lru_cache
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import utils.logger as logger
@@ -14,14 +13,6 @@ from .statements import get_prepared_statement
 from .types import DbConnection, DbCursor
 
 _QUERY_CACHE_MAX = 100
-
-# Query classification (mutability + read-cache eligibility) is a pure function
-# of the SQL text, yet the hot path re-ran every predicate -- including a regex
-# substitution over the whole statement and ~26 table-name regex searches --
-# on *every* execute()/fetch_one()/fetch_all() call, even for the identical SQL
-# issued thousands of times. Bound the memo so a hostile stream of distinct
-# statement texts cannot make it an unbounded map.
-_QUERY_CLASSIFICATION_CACHE_SIZE = 1024
 
 # SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999. Leave headroom so a
 # batched IN(...) lookup can never trip that limit even when the statement
@@ -150,7 +141,6 @@ def _has_multiple_statements(query: str) -> bool:
     return sum(1 for part in neutralized.split(";") if part.strip()) > 1
 
 
-@lru_cache(maxsize=_QUERY_CLASSIFICATION_CACHE_SIZE)
 def _query_mutates_data(query: str) -> bool:
     """True when ``query`` may mutate table data and must clear the query cache.
 
@@ -937,50 +927,6 @@ def _query_reads_media_user_block_state(query: str) -> bool:
     return bool(_MEDIA_USER_BLOCK_STATE_TABLE_RE.search(query))
 
 
-@lru_cache(maxsize=_QUERY_CLASSIFICATION_CACHE_SIZE)
-def _query_is_cacheable(query: str) -> bool:
-    """Whether a read may be served from the per-instance query-result cache.
-
-    Every predicate below is a regex search over the SQL text, so the verdict
-    is pure in ``query``. ``fetch_one``/``fetch_all`` used to recompute this
-    whole chain on *every* call -- including cache hits and the identical hot
-    statement issued thousands of times -- paying for ~26 full-string regex
-    scans each time. A bounded memo collapses that to one dict lookup per
-    distinct statement while keeping the checks byte-for-byte identical.
-
-    Keep this fail-closed: a newly added auth/credential table predicate must
-    be added here (as before) so its reads bypass the cache too.
-    """
-    return not (
-        _query_reads_auth_state(query)
-        or _query_reads_webhook_credentials(query)
-        or _query_reads_auth_token_state(query)
-        or _query_reads_ws_ticket_state(query)
-        or _query_reads_oauth_token_state(query)
-        or _query_reads_auth_session_state(query)
-        or _query_reads_admin_session_state(query)
-        or _query_reads_bot_token_state(query)
-        or _query_reads_api_token_scope_state(query)
-        or _query_reads_ban_state(query)
-        or _query_reads_passkey_credential_state(query)
-        or _query_reads_passkey_challenge_state(query)
-        or _query_reads_member_state(query)
-        or _query_reads_2fa_challenge_state(query)
-        or _query_reads_channel_override_state(query)
-        or _query_reads_invite_state(query)
-        or _query_reads_member_role_state(query)
-        or _query_reads_role_state(query)
-        or _query_reads_device_trust_state(query)
-        or _query_reads_auth_user_state(query)
-        or _query_reads_feature_state(query)
-        or _query_reads_ip_blocklist_state(query)
-        or _query_reads_admin_role_state(query)
-        or _query_reads_admin_role_assignment_state(query)
-        or _query_reads_media_user_block_state(query)
-        or _query_reads_stash_grant_state(query)
-    )
-
-
 def _convert_ddl_fragment(fragment: str) -> str:
     """Apply the PostgreSQL type rewrites to one literal-free SQL fragment."""
     converted = re.sub(r"\bINTEGER\b", "BIGINT", fragment, flags=re.IGNORECASE)
@@ -1247,7 +1193,15 @@ class DatabaseExecutionMixin:
             with self._query_cache_lock:
                 self._query_cache.clear()
 
-        upper_query = query.strip().upper()
+        # Classify the statement from its text with leading SQL comments
+        # stripped. A comment-prefixed SELECT (``-- note\nSELECT ...`` or
+        # ``/* lead */ SELECT ...``) previously failed the prefix check below,
+        # so execute() handed its still-checked-out connection back to the pool
+        # while the returned cursor was live. A sibling worker could then claim
+        # that connection and reset the statement underneath fetchone()/fetchall()
+        # (IndexError or rows from the wrong query). Reuse the same comment-aware
+        # helper the cache-invalidation classifier already uses.
+        upper_query = _strip_leading_sql_comments(query).upper()
         # Statement preparation (comment stripping, placeholder conversion,
         # PG type rewrites) is pure and depends only on the SQL text. Cache the
         # result so repeated hot queries pay for it once, not per request.
@@ -1561,10 +1515,35 @@ class DatabaseExecutionMixin:
         # API token revocation state has the same cross-worker hazard.
         # Session revocation and API-token scope state have it too.
         # The consolidated _AUTH_STATE_TABLES matcher and every per-table
-        # *_STATE helper in `_query_is_cacheable` fail closed independently.
-        # Pure classification of the SQL text is memoized (bounded): the
-        # identical hot statement no longer re-runs every predicate per call.
-        cacheable = _query_is_cacheable(query)
+        # *_STATE helper below fail closed independently: honour both.
+        cacheable = not (
+            _query_reads_auth_state(query)
+            or _query_reads_webhook_credentials(query)
+            or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
+            or _query_reads_bot_token_state(query)
+            or _query_reads_api_token_scope_state(query)
+            or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
+            or _query_reads_member_state(query)
+            or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
+            or _query_reads_device_trust_state(query)
+            or _query_reads_auth_user_state(query)
+            or _query_reads_feature_state(query)
+            or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
+            or _query_reads_stash_grant_state(query)
+        )
 
         cache_key = f"one:{query}:{params}"
 
@@ -1637,9 +1616,35 @@ class DatabaseExecutionMixin:
         # See fetch_one: webhook, API-token and session revocation reads are
         # never cached, so a peer worker's revoke/rotation cannot be masked.
         # The consolidated _AUTH_STATE_TABLES matcher and every per-table
-        # *_STATE helper in `_query_is_cacheable` fail closed independently.
-        # See fetch_one: classification is pure in the SQL text and memoized.
-        cacheable = _query_is_cacheable(query)
+        # *_STATE helper below fail closed independently: honour both.
+        cacheable = not (
+            _query_reads_auth_state(query)
+            or _query_reads_webhook_credentials(query)
+            or _query_reads_auth_token_state(query)
+            or _query_reads_ws_ticket_state(query)
+            or _query_reads_oauth_token_state(query)
+            or _query_reads_auth_session_state(query)
+            or _query_reads_admin_session_state(query)
+            or _query_reads_bot_token_state(query)
+            or _query_reads_api_token_scope_state(query)
+            or _query_reads_ban_state(query)
+            or _query_reads_passkey_credential_state(query)
+            or _query_reads_passkey_challenge_state(query)
+            or _query_reads_member_state(query)
+            or _query_reads_2fa_challenge_state(query)
+            or _query_reads_channel_override_state(query)
+            or _query_reads_invite_state(query)
+            or _query_reads_member_role_state(query)
+            or _query_reads_role_state(query)
+            or _query_reads_device_trust_state(query)
+            or _query_reads_auth_user_state(query)
+            or _query_reads_feature_state(query)
+            or _query_reads_ip_blocklist_state(query)
+            or _query_reads_admin_role_state(query)
+            or _query_reads_admin_role_assignment_state(query)
+            or _query_reads_media_user_block_state(query)
+            or _query_reads_stash_grant_state(query)
+        )
 
         cache_key = f"all:{query}:{params}"
 
