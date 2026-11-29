@@ -137,11 +137,14 @@ def test_non_resolving_variants_cannot_touch_victim_counter(
 ):
     """Variants that do not resolve must not create per-account buckets.
 
-    Plus-addressing, a case-flipped username and a unicode/fullwidth username
+    Plus-addressing, an unknown username and a unicode/fullwidth username
     all fail to resolve to the victim, so they are refused via the per-IP
     budget and never increment the victim's password-failure counter. An
     attacker therefore cannot use them to probe the victim's password through
     a different throttle key (nor reset the victim's counter with them).
+    Case variants of the *username* are deliberately not used here: the login
+    lookup matches registration's case-insensitive rule, so those variants
+    resolve to the victim and correctly spend its per-account budget instead.
     """
     mgr = auth_manager._get_manager()
     monkeypatch.setitem(mgr._config["security"], "credential_stuffing_ip_limit", 100000)
@@ -152,7 +155,7 @@ def test_non_resolving_variants_cannot_touch_victim_counter(
     email = f"{username}@example.com"
     non_resolving = [
         email.replace("@", "+attacker@"),  # plus-addressing -> different index
-        username.upper(),  # username lookup is case-sensitive
+        f"{username}-attacker",  # an unknown account name -> no row
         email.replace("example", "\uff45xample"),  # fullwidth unicode of the address
     ]
     for spelling in non_resolving:

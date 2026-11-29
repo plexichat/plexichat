@@ -80,25 +80,16 @@ class VerificationMixin(AuthManagerProtocol):
         rate_limit = security_cfg.get("token_verify_rate_limit")
         if rate_limit and ip_address and not is_selftest:
             from src.core.database.cache import check_rate_limit
-            from src.core.ratelimit.manager.principals import (
-                INVALID_IP_PRINCIPAL,
-                normalise_ip_address,
-            )
 
             # The resolver hands back the raw forwarding-header spelling; it
             # does not canonicalize. Interpolating it verbatim let one source
             # rotate equivalent spellings of its address (IPv4-mapped IPv6,
             # expanded/upper-case IPv6, scope ids) into fresh guessing buckets.
-            # Fold every spelling onto one canonical principal and collapse
-            # malformed sources onto the shared invalid bucket. Both merge
-            # sides canonicalize the rate-limit principal; apply both
-            # normalizers so neither side's fix is lost.
-            principal = canonical_rate_limit_ip(
-                ip_address
-            )  # SECURITY: canonical IP principal
-            principal = normalise_ip_address(principal) or INVALID_IP_PRINCIPAL
+            # canonical_rate_limit_ip folds every spelling of one host onto a
+            # single principal and folds malformed sources onto the shared
+            # sentinel, so one caller cannot mint a fresh bucket per request.
             allowed, _ = check_rate_limit(
-                key=f"token_verify:{principal}",
+                key=f"token_verify:{canonical_rate_limit_ip(ip_address)}",
                 limit=int(rate_limit),
                 window_seconds=60,
             )

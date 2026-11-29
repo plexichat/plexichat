@@ -16,7 +16,6 @@ from ...exceptions import (
 )
 from ...models import AccountType, AuditEventType, AuthResult, AuthStatus, User
 from ...permissions import permissions_from_json
-from ...rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
 from ..protocol import AuthManagerProtocol
 
 
@@ -49,8 +48,8 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
     failure budgets, and to inflate ``COUNT(DISTINCT ip_index)`` past
     ``lockout_min_distinct_ips`` and lock an arbitrary account from one host.
     Canonicalising here makes every spelling share one budget. Unparseable
-    values fold onto the single shared invalid/unknown-IP principal floor
-    instead of being passed through verbatim: raw text is not an authoritative
+    values fold onto the single shared invalid-IP principal floor instead of
+    being passed through verbatim: raw text is not an authoritative
     source address, and a caller-influenced malformed source would otherwise
     select a fresh failure bucket on every guess, multiplying both the global
     credential-stuffing budget and the per-(user, IP) budget and inflating the
@@ -75,20 +74,16 @@ def _canonical_source_ip(ip_address: Optional[str]) -> Optional[str]:
             canonical = canonical.split("%", 1)[0]
         return canonical
     except ValueError:
-        # Fail closed: the shared canonicalizer keeps unparseable text for
-        # attribution, but a security key must never inherit it. A malformed
-        # source is not an authoritative principal: returning raw text let one
-        # caller rotate junk XFF spellings (or control chars) into fresh
-        # failure-budget blind indexes and inflate the distinct-IP count used
-        # for account lockout. Reuse the rate limiter's invalid/unknown-IP
-        # principal so every malformed source lands in ONE bucket; rotating
-        # garbage cannot mint a fresh guess budget.
+        # Fail closed: unparseable text is not an authoritative source
+        # address. Returning it verbatim let one caller rotate junk XFF
+        # spellings (or control chars) into fresh failure-budget blind
+        # indexes and inflate the distinct-IP count used for account
+        # lockout. Reuse the rate limiter's invalid-IP principal so every
+        # malformed source lands in ONE bucket; rotating garbage cannot mint
+        # a fresh guess budget.
         from src.core.ratelimit.manager.principals import INVALID_IP_PRINCIPAL
 
-        # The auth-layer and rate-limit layer name the same shared bucket.
-        # Prefer the auth-layer principal, falling back to the rate-limit
-        # sentinel if it is unset, so both fixes select one stable key.
-        return INVALID_IP_PRINCIPAL or UNKNOWN_IP_PRINCIPAL
+        return INVALID_IP_PRINCIPAL
 
 
 def _conditional_update_consumed(cursor: Any) -> bool:
