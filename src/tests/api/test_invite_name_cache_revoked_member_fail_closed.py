@@ -23,6 +23,7 @@ from src.api.routes.channels.invites import (
     get_invite_metadata_cache,
 )
 from src.core.auth.models import AccountType, TokenInfo
+from src.core.servers.handlers.members import invites as member_invites_mod
 
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.asyncio]
 
@@ -82,6 +83,26 @@ def _clean_invite_cache():
     get_invite_metadata_cache().clear()
     yield
     get_invite_metadata_cache().clear()
+
+
+@pytest.fixture(autouse=True)
+def _live_creator_gate():
+    """Keep the preview's separate live-creator gate out of these probes.
+
+    ``_get_invite_info`` re-runs ``verify_invite_creator_active`` against
+    ``api.get_db()`` before resolving the membership-gated server name. This
+    module exercises only the name cache's revocation behaviour: neither a
+    real database nor the creator-state gate is under test. Stub both so the
+    preview reaches the name path with an active creator -- the production
+    gate (and its fail-closed denial) stays untouched.
+    """
+    with (
+        patch.object(api, "get_db", return_value=object()),
+        patch.object(
+            member_invites_mod, "verify_invite_creator_active", return_value=None
+        ),
+    ):
+        yield
 
 
 async def _info(servers: _Servers, user: TokenInfo | None = None):

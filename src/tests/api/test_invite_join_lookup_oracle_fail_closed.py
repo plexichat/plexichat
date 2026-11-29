@@ -22,11 +22,28 @@ import pytest
 from fastapi import HTTPException
 
 import src.api as api
+from src.api.routes.channels import invites as invites_mod
 from src.api.routes.channels.invites import ChannelInvitesMixin
 from src.core.auth.models import AccountType, TokenInfo
 from src.core.servers import exceptions as srv
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+
+@pytest.fixture(autouse=True)
+def _redeem_budget_available():
+    """Isolate the shared guess budget from these manager-level probes.
+
+    These calls carry no external ``Request`` and are not an online guessing
+    surface. The production limiter fails closed when its shared store is
+    unavailable (which is the case in unit tests), so without a stub every
+    attempt answers 429 before core redemption runs and the uniform-denial
+    mapping under test is never reached. Stub the limiter as healthy here --
+    exactly as the other invite-route regressions do -- so the routes' own
+    fail-closed behaviour is exercised, not a limiter backend outage.
+    """
+    with patch.object(invites_mod, "check_rate_limit", return_value=(True, 9)):
+        yield
 
 
 def _user(user_id: int = 111) -> TokenInfo:
