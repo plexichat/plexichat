@@ -6,7 +6,7 @@ import zlib
 from typing import Any, Dict, List, Optional
 
 from ..models import Attachment
-from .base import BaseRepository
+from .base import BaseRepository, as_signed_int4
 from src.core.base import SnowflakeID
 from src.utils.encryption import decrypt_data
 
@@ -94,7 +94,7 @@ class AttachmentRepository(BaseRepository[Attachment]):
         """
         return (
             _ATTACHMENT_QUOTA_LOCK_NAMESPACE,
-            zlib.crc32(str(message_id).encode("utf-8")),
+            as_signed_int4(zlib.crc32(str(message_id).encode("utf-8"))),
         )
 
     def create_within_quota(

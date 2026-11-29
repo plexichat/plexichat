@@ -6,7 +6,7 @@ import zlib
 from typing import Any, Dict, List, Optional
 
 from ..models import Participant, ParticipantRole
-from .base import BaseRepository
+from .base import BaseRepository, as_signed_int4
 from src.core.base import SnowflakeID
 
 # Bound bulk read-position writes so one request cannot create a giant
@@ -72,7 +72,7 @@ class ParticipantRepository(BaseRepository[Participant]):
         """
         return (
             _PARTICIPANT_QUOTA_LOCK_NAMESPACE,
-            zlib.crc32(str(conversation_id).encode("utf-8")),
+            as_signed_int4(zlib.crc32(str(conversation_id).encode("utf-8"))),
         )
 
     def create_within_quota(

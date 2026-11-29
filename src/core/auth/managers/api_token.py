@@ -50,7 +50,7 @@ WHERE (
     SELECT COUNT(*) FROM auth_api_access_tokens
     WHERE created_by = ? AND revoked = 0
       AND (expires_at IS NULL OR expires_at > ?)
-      AND id != COALESCE(?, -1)
+      AND id != COALESCE(CAST(? AS BIGINT), -1)
 ) < ?
 """
 

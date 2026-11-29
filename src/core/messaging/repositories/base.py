@@ -8,6 +8,23 @@ import json
 
 T = TypeVar("T")
 
+_INT4_SPAN = 1 << 32
+_INT4_MAX = (1 << 31) - 1
+
+
+def as_signed_int4(value: int) -> int:
+    """Reinterpret an unsigned 32-bit hash as PostgreSQL's signed ``int4``.
+
+    ``pg_advisory_xact_lock(int4, int4)`` rejects values above 2**31-1, while
+    ``zlib.crc32`` returns 0..2**32-1. Passing the raw hash raised "value ...
+    is out of range for type integer" for roughly half of all ids, so a
+    conversation could not gain a second participant (and a message could not
+    gain a second attachment). Folding the same 32 bits into the signed range
+    is a bijection: distinct hashes still never collide, and every worker
+    derives the same lock key.
+    """
+    return value - _INT4_SPAN if value > _INT4_MAX else value
+
 
 class BaseRepository(ABC, Generic[T]):
     """Base class for all repositories."""
