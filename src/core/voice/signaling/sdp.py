@@ -625,12 +625,17 @@ def parse_sdp(sdp: str) -> Dict[str, Any]:
     return parser.parse(sdp)
 
 
-def validate_sdp(sdp: str, sdp_type: SDPType) -> None:
-    """Parse and validate an SDP string."""
+def validate_sdp(sdp: str, sdp_type: SDPType) -> Dict[str, Any]:
+    """Parse and validate an SDP string, returning the parsed structure.
+
+    Callers that also need to inspect parsed media sections can reuse this
+    result instead of parsing the very same payload a second time.
+    """
     parser = SDPParser()
     parsed = parser.parse(sdp)
     validator = SDPValidator()
     validator.validate(parsed, sdp_type)
+    return parsed
 
 
 def create_sdp_message(

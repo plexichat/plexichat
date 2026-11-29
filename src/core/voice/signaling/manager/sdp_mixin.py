@@ -118,7 +118,7 @@ class SDPMixin:
 
         try:
             parsed_type = SDPType(sdp_type)
-            validate_sdp(sdp, parsed_type)
+            parsed_sdp = validate_sdp(sdp, parsed_type)
         except Exception as e:
             raise SDPError(f"Invalid SDP: {e}")
 
@@ -129,7 +129,7 @@ class SDPMixin:
         # offer that publishes a video/screen track from a user without
         # voice.speak in the channel's server.
         try:
-            offered_media = parse_sdp(sdp).get("media", [])
+            offered_media = parsed_sdp.get("media", [])
             if any(
                 str(media.get("type", "")).lower() == "video" for media in offered_media
             ):
