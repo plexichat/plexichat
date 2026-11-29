@@ -12,12 +12,16 @@ handling of zero/unknown/boolean row counts.
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 pytestmark = [pytest.mark.auth, pytest.mark.security]
 
 _CLAIM_SQL = "UPDATE auth_api_access_tokens SET revoked = 1"
 _NO_OVERRIDE = object()
+_PEER_SUCCESSOR_ID = 987654321001
+_PEER_SUCCESSOR_NAME = "sec201-peer-successor"
 
 
 class _CursorProxy:
@@ -31,6 +35,45 @@ class _CursorProxy:
         return getattr(self._inner, name)
 
 
+def _peer_worker_wins(db, token_id):
+    """Commit a competing rotation from a separate SQLite connection.
+
+    The rotation under test holds a transaction open while its claim is
+    intercepted. Replaying the peer on that same connection would make the
+    peer's successor disappear along with our rollback, so the test would be
+    vacuous. A real competitor has its own connection: its committed row must
+    survive our loser's rollback.
+    """
+    peer = sqlite3.connect(db.config["path"], timeout=30)
+    try:
+        peer.execute("PRAGMA busy_timeout=30000")
+        peer.execute(
+            "UPDATE auth_api_access_tokens SET revoked = 1 "
+            "WHERE id = ? AND revoked = 0",
+            (token_id,),
+        )
+        peer.execute(
+            "INSERT INTO auth_api_access_tokens "
+            "(id, name, description, token_index, token_encrypted, "
+            "created_by, created_at, expires_at, scope_mode) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _PEER_SUCCESSOR_ID,
+                _PEER_SUCCESSOR_NAME,
+                None,
+                "sec201-peer-blind-index",
+                "sec201-peer-secret",
+                9,
+                1,
+                None,
+                "none",
+            ),
+        )
+        peer.commit()
+    finally:
+        peer.close()
+
+
 def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE, peer_wins=False):
     real_execute = db.execute
     seen = {"n": 0}
@@ -41,28 +84,7 @@ def _intercept_claim(monkeypatch, db, *, rowcount=_NO_OVERRIDE, peer_wins=False)
             if peer_wins and seen["n"] == 1:
                 # A peer worker wins: it revokes the exact row and mints its own
                 # successor before our guarded claim lands.
-                real_execute(
-                    "UPDATE auth_api_access_tokens SET revoked = 1 "
-                    "WHERE id = ? AND revoked = 0",
-                    (params[2],),
-                )
-                real_execute(
-                    "INSERT INTO auth_api_access_tokens "
-                    "(id, name, description, token_index, token_encrypted, "
-                    "created_by, created_at, expires_at, scope_mode) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        987654321001,
-                        "sec201-peer-successor",
-                        None,
-                        "sec201-peer-blind-index",
-                        "sec201-peer-secret",
-                        9,
-                        1,
-                        None,
-                        "none",
-                    ),
-                )
+                _peer_worker_wins(db, params[2])
             cursor = real_execute(sql, params)
             if rowcount is not _NO_OVERRIDE:
                 return _CursorProxy(cursor, rowcount)
@@ -91,7 +113,7 @@ def test_rotation_losing_race_is_denied_without_orphan_successor(
     assert rotated is None, "the loser must be denied, not handed an orphan"
     assert mgr_db.fetch_all(
         "SELECT id FROM auth_api_access_tokens WHERE name = ?",
-        ("sec201-peer-successor",),
+        (_PEER_SUCCESSOR_NAME,),
     ), "the winning peer's successor must exist (non-vacuity)"
     assert (
         mgr_db.fetch_all("SELECT id FROM auth_api_access_tokens WHERE created_by = 2")

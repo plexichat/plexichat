@@ -51,6 +51,8 @@ class _GapDB:
             "expires_at": None,
             "scope_mode": "none",
             "revoked": 0,
+            "token_index": "11-verified-index",
+            "token_encrypted": "11-verified-ciphertext",
         }
 
     def begin_transaction(self):
@@ -93,11 +95,21 @@ class _RotationManager(ApiTokenMixin):
         )
         return {}
 
-    def revoke_api_access_token(self, token_id, rotated_by):
+    def revoke_api_access_token(self, token_id, rotated_by, expected=None):
+        # Rotation must hand the revoke the snapshot it verified; the revoke
+        # then re-asserts those values so a stale claim matches no row.
+        assert expected is not None, "rotation must claim a verified snapshot"
         self._db.execute(
             "UPDATE auth_api_access_tokens SET revoked = 1, revoked_at = ?, revoked_by = ? "
-            "WHERE id = ? AND revoked = 0",
-            (1700000000, rotated_by, token_id),
+            "WHERE id = ? AND revoked = 0 AND token_index = ? "
+            "AND COALESCE(token_encrypted, '') = COALESCE(?, '')",
+            (
+                1700000000,
+                rotated_by,
+                token_id,
+                expected["token_index"],
+                expected["token_encrypted"],
+            ),
         )
         return True
 
