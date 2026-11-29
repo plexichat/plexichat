@@ -35,7 +35,7 @@ class _Service(StashManagerBase):
     def _grant_permissions(self, item_id, user_id, permission, *, request_cache=None):
         return False
 
-    def _collection_granted(self, item, user_id, permission):
+    def _collection_granted(self, item, user_id, permission, *, request_cache=None):
         return False
 
     def _can_administer_server(self, user_id, server_id):

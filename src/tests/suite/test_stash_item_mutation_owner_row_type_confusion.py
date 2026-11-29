@@ -34,7 +34,7 @@ class _Service(ItemMutationMixin):
     def _audit(self, *args, **kwargs):
         pass
 
-    def get_item(self, user_id, item_id):
+    def get_item(self, user_id, item_id, *, item=None):
         return {"id": str(item_id)}
 
 
