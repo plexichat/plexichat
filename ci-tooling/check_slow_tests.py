@@ -169,8 +169,15 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "second AST sweep of the production tree in the same module: 8.79s idle, 26.00s at 5.7x load (#2691)",
     ),
     "src.tests.unit.test_sec100_ci_guard::test_real_tree_has_no_unallowlisted_findings": (
-        12.0,
-        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691)",
+        18.0,
+        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879)",
+    ),
+    # Same shape: a full AST sweep of src that runs while the other shard runs
+    # its own sweeps. 4.93s idle, 13.71s in #2879 at a 2.42 load factor, where
+    # the flat 5s budget allowed 12.1s.
+    "src.tests.security.test_cookie_issuance_attributes_committed_tree_guard::test_no_production_cookie_issuer_sets_domain": (
+        10.0,
+        "cookie-issuer sweep of src: 4.93s idle, 13.71s at 2.42x load (#2879)",
     ),
     # Builds the real app (its own lifespan, middleware stack and routes) for
     # one assertion: 6.67s setup + 5.49s call idle, 25.09s in #2691 where two

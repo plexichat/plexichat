@@ -130,6 +130,7 @@ from src.tests._conftest.logger_isolation import (
     _global_singleton_guard as _global_singleton_guard,
 )
 from src.tests._conftest.hooks import (
+    pytest_addoption as pytest_addoption,
     pytest_configure as pytest_configure,
     pytest_collection_modifyitems as pytest_collection_modifyitems,
     pytest_sessionfinish as pytest_sessionfinish,

@@ -129,6 +129,17 @@ def _item_file_key(item):
     return str(item.fspath)
 
 
+def pytest_addoption(parser):
+    """Register the seeded whole-file shuffle used by the order gate."""
+    parser.addoption(
+        "--shuffle-seed",
+        action="store",
+        type=int,
+        default=None,
+        help="Shuffle whole test files deterministically with this seed.",
+    )
+
+
 def shuffle_test_order(items, seed):
     """Reorder ``items`` by shuffling whole files, deterministically by ``seed``.
 
