@@ -21,6 +21,7 @@ import pytest
 from fastapi import HTTPException
 
 import src.api as api
+from src.api.routes.features import tier_features
 from src.api.routes.features.tier_features import get_user_features
 from src.core.admin.request_roles import clear_session_roles
 from src.core.auth.models import AccountType, TokenInfo
@@ -107,14 +108,13 @@ class _Features:
 def _wire(monkeypatch):
     holder: dict[str, Any] = {}
     monkeypatch.setattr(api, "get_db", lambda: holder.get("db"))
-    monkeypatch.setattr(
-        "src.api.routes.features.tier_features._user_exists", lambda uid: True
-    )
+    # Patch through the module object rather than dotted strings: pytest's
+    # string resolution walks ``src.api.routes`` attributes, which a sibling
+    # route-isolation shim can leave without its ``features`` submodule even
+    # though that submodule is cached in sys.modules.
+    monkeypatch.setattr(tier_features, "_user_exists", lambda uid: True)
     features = _Features()
-    monkeypatch.setattr(
-        "src.api.routes.features.tier_features._get_features_module",
-        lambda: features,
-    )
+    monkeypatch.setattr(tier_features, "_get_features_module", lambda: features)
     holder["features"] = features
     clear_session_roles()
     return holder

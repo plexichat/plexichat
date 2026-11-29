@@ -22,6 +22,7 @@ import pytest
 from fastapi import HTTPException
 
 import src.api as api
+from src.api.routes.features import tier_features
 from src.api.routes.features.tier_features import (
     get_available_badges,
     get_available_tiers,
@@ -115,10 +116,11 @@ def _wire(monkeypatch):
         reads.append("features")
         return _features()
 
-    monkeypatch.setattr(
-        "src.api.routes.features.tier_features._get_features_module",
-        _features_module,
-    )
+    # Patch through the module object rather than a dotted string: pytest's
+    # string resolution walks ``src.api.routes`` attributes, which a sibling
+    # route-isolation shim can leave without its ``features`` submodule even
+    # though that submodule is cached in sys.modules.
+    monkeypatch.setattr(tier_features, "_get_features_module", _features_module)
     holder["reads"] = reads
     clear_session_roles()
     return holder
