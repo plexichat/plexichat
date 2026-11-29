@@ -228,6 +228,14 @@ _EXPECTED_UID_MUTATIONS = {
     ("security.py", "force_logout", "log_admin_mutation"),
     ("security.py", "admin_lock_user", "log_admin_mutation"),
     ("security.py", "admin_unlock_user", "log_admin_mutation"),
+    # Benign audit sinks on the gated force-purge handler: the denial audit
+    # row and the success audit row both carry the target id, but neither
+    # grants privilege. They are pinned (not exempted), so a new audit-sink
+    # call on an ungated handler still fails the sweep. Pinning them does not
+    # relax the gate assertion above -- force_purge_account must still issue
+    # all three hierarchy calls on its own execution path.
+    ("lifecycle.py", "admin_force_purge_account", "_audit_force_purge_denial"),
+    ("lifecycle.py", "admin_force_purge_account", "log_admin_mutation"),
     # Benign audit-sink call on a reviewed-ungated handler: records the
     # force-username-change mutation but grants no privilege.
     ("lifecycle.py", "admin_force_username_change", "log_admin_mutation"),

@@ -21,8 +21,17 @@ pytestmark = [pytest.mark.security, pytest.mark.unit]
 class _DB:
     def __init__(self):
         self.executed = []
+        self.purged_users = set()
 
     def fetch_one(self, sql, params=()):
+        normalized = " ".join(sql.split())
+        if normalized == "SELECT id FROM auth_users WHERE id = ?":
+            # The reaper's final DELETE is the post-condition checked by
+            # REAPER_PURGE_POSTCONDITION_GUARD. A real reaper removes the row;
+            # the double must model that, otherwise force_purge correctly
+            # fails closed and leaves the account for a later reaper retry.
+            user_id = int(params[0]) if params else None
+            return None if user_id in self.purged_users else {"id": user_id}
         return {"username": "target-user", "deletion_status": "frozen"}
 
     def execute(self, sql, params=()):
@@ -53,11 +62,13 @@ class _Reaper:
     instances = []
 
     def __init__(self, db, auth):
+        self.db = db
         self.purged = []
         type(self).instances.append(self)
 
     def purge_user(self, user_id, username):
         self.purged.append((user_id, username))
+        self.db.purged_users.add(user_id)
 
 
 @pytest.fixture

@@ -23,6 +23,7 @@ from fastapi import HTTPException, Request
 import src.api as api
 import src.core.admin as admin_core
 from src.api.routes.admin import moderation
+from src.api.routes.admin.users import admin_users
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
@@ -191,16 +192,23 @@ class TestBlockUserHierarchyRace:
         assert db.is_blocked(TARGET_ID) is False
 
     def test_without_cas_guard_the_stale_ban_would_land(self, monkeypatch):
-        """Pre-fix behaviour: disable the CAS and the same race bans a superior.
+        """Pre-fix behaviour: disable every CAS and the same race bans a superior.
 
         This is the non-vacuity proof for the race test above -- the promotion
-        is real and the only thing stopping the stale grant is the CAS write.
+        is real and the only thing stopping the stale grant is a write-time
+        CAS. ``block_user`` issues two of them: the module-local one folded
+        into ``_ensure_can_target_admin`` and the one imported from
+        ``admin_users`` at the write. Stub both; a single stub would leave the
+        second guard to refuse with 409 and hide the proof.
         """
         db = _RaceDB()
         core = _Core()
         _patch(monkeypatch, db, core)
         monkeypatch.setattr(
             moderation, "_assert_admin_target_hierarchy_at_write", lambda *a: None
+        )
+        monkeypatch.setattr(
+            admin_users, "_assert_hierarchy_at_write", lambda *a: None
         )
 
         asyncio.run(moderation.block_user(_body(str(TARGET_ID)), _request()))

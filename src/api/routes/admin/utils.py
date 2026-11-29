@@ -499,19 +499,17 @@ def _coerce_bound_id(value):
 
 
 def _approval_gate_denial(
-    action_type: str,
-    message: Optional[str] = None,
-    *,
-    status_code: int = 403,
+    action_type: str, message: Optional[str] = None
 ) -> HTTPException:
-    """Return the uniform denial for every approval-gate failure.
+    """Return the one uniform denial for every approval-gate failure.
 
-    Missing/expired approvals, stale or concurrently consumed claims and
-    invalid bindings all exit through this helper with a fixed structured
-    ``error`` body. Database failures use the same helper with
-    ``status_code=503`` and the shared "Database not available" message, so
-    they match the ``db is None`` path above. In every case the underlying
-    exception is never exposed to the client -- only this controlled body.
+    Missing/expired approvals, stale or concurrently consumed claims, invalid
+    bindings and database failures -- a missing DB handle, a failed gate
+    SELECT or a failed atomic consume -- all exit through this helper with the
+    same status code and the same fixed structured ``error`` body. Where the
+    database failed must not be visible to the client: a different status or
+    message for the consume path is an oracle for backend state. The raw
+    driver exception is logged server-side only and never exposed here.
     """
     if message is None:
         message = (
@@ -519,8 +517,8 @@ def _approval_gate_denial(
             "(POST /approvals/request) before it can be executed"
         )
     return HTTPException(
-        status_code=status_code,
-        detail={"error": {"code": status_code, "message": message}},
+        status_code=403,
+        detail={"error": {"code": 403, "message": message}},
     )
 
 
@@ -558,8 +556,8 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
         single-admin bypass applied.
 
     Raises:
-        HTTPException 403 if no matching approved request exists.
-        HTTPException 503 if the database is unavailable.
+        HTTPException 403 for every denial: no matching approved request,
+        an invalid binding, a lost consume race, or any database failure.
     """
     target_id = None
     acting_admin_id = None
@@ -576,10 +574,7 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
 
     db = api_mod.get_db()
     if db is None:
-        raise HTTPException(
-            status_code=503,
-            detail={"error": {"code": 503, "message": "Database not available"}},
-        )
+        raise _approval_gate_denial(action_type)
 
     admin_config = config.get("admin_ui", {})
     approval_config = admin_config.get("approval_workflows", {})
@@ -665,10 +660,10 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
     # the destructive action. The fresh timestamp drives both ``updated_at``
     # and the re-stated expiry predicate.
     # SECURITY: a DB failure while consuming the approval must surface the
-    # same uniform 503 error shape as every other database-unavailable path
-    # in this gate (see the ``db is None`` check above), and the raw driver
-    # exception must never escape into the response. Letting it through
-    # produced a different status/code than the gate's structured error body.
+    # same uniform 403 denial as every other gate failure (missing approval,
+    # lost race, invalid binding, failed SELECT), and the raw driver exception
+    # must never escape into the response. A different status/code leaking
+    # out of the consume path would reveal where the database failed.
     consume_now_ms = int(time.time() * 1000)
     try:
         cursor = db.execute(
@@ -696,13 +691,11 @@ def require_approved_request(action_type: str, target_context=None) -> Optional[
         # database cannot complete the claim, the destructive action must be
         # denied. The DB error is logged server-side only (it may carry SQL,
         # bind values or filesystem paths); the client gets the same fixed,
-        # structured 503 "Database not available" body as the ``db is None``
-        # path above, never an unhandled 500 whose shape or message depends on
-        # the backend exception.
+        # structured denial as every other gate failure, never an unhandled
+        # 500 or a DB-unavailable 503 whose shape or message depends on where
+        # the backend broke.
         logger.error(f"Approval gate could not consume approval {approval_id}: {e}")
-        raise _approval_gate_denial(
-            action_type, "Database not available", status_code=503
-        ) from None
+        raise _approval_gate_denial(action_type) from None
 
     if getattr(cursor, "rowcount", 0) <= 0:
         logger.warning(

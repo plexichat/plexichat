@@ -2,8 +2,10 @@
 
 A driver error while atomically consuming the approval used to escape
 ``require_approved_request`` as a raw exception, so a DB failure produced a
-different status/code than the gate's ``{"error": {...}}`` contract (and a
-different status than the 503 used for every other DB-unavailable path).
+different status/code than the gate's ``{"error": {...}}`` contract. Every
+gate denial -- missing approval, lost race, invalid binding or database
+failure -- now shares one status and one fixed structured body, so where the
+backend failed is not visible to the client.
 """
 
 import pytest
@@ -33,8 +35,14 @@ def test_consume_db_failure_raises_uniform_503(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         admin_utils.require_approved_request("migrations.run")
 
-    # Exactly the shape/status used by the ``db is None`` DB-unavailable path.
-    assert exc.value.status_code == 503
+    # Exactly the shape/status used by every other approval-gate denial.
+    assert exc.value.status_code == 403
     assert exc.value.detail == {
-        "error": {"code": 503, "message": "Database not available"}
+        "error": {
+            "code": 403,
+            "message": (
+                "Action 'migrations.run' requires an approved request "
+                "(POST /approvals/request) before it can be executed"
+            ),
+        }
     }

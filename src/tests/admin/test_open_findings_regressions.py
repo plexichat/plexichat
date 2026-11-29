@@ -132,8 +132,15 @@ def test_admin_login_otp_claim_is_conditional(monkeypatch):
     result = mixin.verify_otp(1, "123456", "challenge")
 
     assert result.success is False
-    # The claim itself must carry the single-use guard...
-    claim_sql = db.execute.call_args.args[0]
-    assert "otp_last_used_code IS NULL OR otp_last_used_code <> ?" in claim_sql
+    # The claim itself must carry the single-use guard. A lost claim also
+    # revokes the admin's session family, so that revoke is now the *last*
+    # execute call -- find the claim among all calls instead of pinning
+    # ``call_args`` to a particular statement.
+    claim_sqls = [
+        call.args[0]
+        for call in db.execute.call_args_list
+        if "otp_last_used_code IS NULL OR otp_last_used_code <> ?" in call.args[0]
+    ]
+    assert len(claim_sqls) == 1, "the single-use claim must be issued exactly once"
     # ...and a lost claim must not hand out a session.
     mixin.create_session.assert_not_called()
