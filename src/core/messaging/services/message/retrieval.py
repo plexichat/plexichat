@@ -247,11 +247,12 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         number of distinct conversations -- not with the number of rows.
 
         Only messages the caller may view are returned: a row fails the gate
-        for the same reasons ``get_message`` returns ``None`` (missing row or
-        no longer a participant). The result is keyed by message id, and ids
-        with no row / no access are simply absent, so callers never receive a
-        message they did not ask for. The bound (500) is applied to every IN
-        list built here.
+        for the same reasons ``get_message`` returns ``None`` (missing row, no
+        longer a participant, or no live ``messages.read`` grant on a backing
+        server channel). The result is keyed by message id, and ids with no
+        row / no access are simply absent, so callers never receive a message
+        they did not ask for. The bound (500) is applied to every IN list built
+        here.
         """
         unique_ids: List[SnowflakeID] = []
         seen = set()
@@ -282,6 +283,7 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
         # is itself cached, so distinct conversations cost one check each
         # rather than one per message.
         participant_cache: Dict[SnowflakeID, bool] = {}
+        read_cache: Dict[SnowflakeID, bool] = {}
         accessible: List[Dict[str, Any]] = []
         for row in rows:
             conv_id = row.get("conversation_id")
@@ -298,7 +300,24 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
                     # Fail closed: an error resolving access must never reveal
                     # a message to a caller who may not view it.
                     participant_cache[conv_id] = False
-            if participant_cache[conv_id]:
+            if not participant_cache[conv_id]:
+                continue
+            # Participation in a server channel is granted to every server
+            # member and is NOT a live ``messages.read`` grant on that channel.
+            # get_message enforces the authoritative backing-channel gate on
+            # both its cached and DB paths, but this bulk entry point did not:
+            # a member denied reads on a private channel could receive its
+            # content here (e.g. through poll-result enrichment), and a warm
+            # msg:obj cache entry could outlive a revocation. Mirror that gate
+            # here, once per conversation; an unproven verdict drops the rows
+            # instead of leaking them, matching the bulk "absent" oracle.
+            if conv_id not in read_cache:
+                try:
+                    _require_live_channel_read_access(user_id, conv_id)
+                    read_cache[conv_id] = True
+                except Exception:
+                    read_cache[conv_id] = False
+            if read_cache[conv_id]:
                 accessible.append(row)
         if not accessible:
             return {}
