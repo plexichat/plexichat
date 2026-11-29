@@ -67,7 +67,12 @@ def test_repeated_messages_compile_pattern_once():
 def test_warm_cache_skips_deliberate_compile_cost():
     svc, uf = _service(), _filter(1, CUSTOM_WORDS)
     real_compile = re.compile
-    delay = 0.002
+    # The injected cost must sit well above scheduler noise: at 2ms a loaded
+    # CI box measured ten warm messages at 2.15ms and failed on the queue, not
+    # on a recompile. 25ms keeps the comparison qualitative (warm work is
+    # orders of magnitude below one compile) without turning this into a
+    # wall-clock benchmark.
+    delay = 0.025
 
     def slow_compile(*args, **kwargs):
         time.sleep(delay)

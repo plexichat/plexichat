@@ -24,6 +24,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.api.routes import federation as mod
+from src.api.routes.admin import plexijoin as admin_plexijoin
 from src.core.artifacts.federation import _sign_payload
 
 SCOPE = "admin.plexijoin.manage"
@@ -133,12 +134,11 @@ def _patch_admin(monkeypatch):
     manager.get_status_summary.return_value = {}
     manager.get_traffic_data.return_value = []
 
-    monkeypatch.setattr("src.api.routes.admin.plexijoin.check_host_restriction", host)
+    monkeypatch.setattr(admin_plexijoin, "check_host_restriction", host)
+    monkeypatch.setattr(admin_plexijoin, "require_admin_permission", permission)
     monkeypatch.setattr(
-        "src.api.routes.admin.plexijoin.require_admin_permission", permission
-    )
-    monkeypatch.setattr(
-        "src.api.routes.admin.plexijoin._get_plexijoin_manager",
+        admin_plexijoin,
+        "_get_plexijoin_manager",
         lambda request, **kwargs: manager,
     )
     return gate_calls

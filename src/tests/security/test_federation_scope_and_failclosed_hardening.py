@@ -25,6 +25,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 from src.api.routes import federation as mod
+from src.api.routes.admin import utils as admin_utils
 
 
 SCOPE = "admin.plexijoin.manage"
@@ -44,7 +45,8 @@ def _patch_join_auth(monkeypatch, *, permitted: bool):
     calls: list[tuple[int, str]] = []
 
     monkeypatch.setattr(
-        "src.api.routes.admin.utils.check_host_restriction",
+        admin_utils,
+        "check_host_restriction",
         lambda request, require_admin_ui=False: None,
     )
     monkeypatch.setattr("src.api.get_db", lambda: _AdminDB())
