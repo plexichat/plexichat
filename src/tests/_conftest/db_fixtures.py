@@ -180,6 +180,23 @@ def _isolate_process_globals():
                 ):
                     setattr(api, name, None)
 
+        # The servers module also keeps a single process-wide manager bound to
+        # whichever database was current when setup() ran.  Unlike the api
+        # globals above it was never reset, so a test that wired it left every
+        # later test in the worker holding a manager over a deleted temp DB.
+        # Messaging's channel-alias read/view gates consult that manager to
+        # decide whether a conversation backs a server channel; on a stale
+        # manager the reverse lookup raises "no such table: srv_channels" and
+        # the gates fail closed even for genuine DMs.  Reset it here so each
+        # test starts with an uninitialised store, where the gates correctly
+        # fall back to the participation-only path.  Only touch it when the
+        # module is already imported, so tests that never wire it pay nothing.
+        servers = sys.modules.get("src.core.servers")
+        if servers is not None:
+            with contextlib.suppress(Exception):
+                servers._manager = None
+                servers._setup_complete = False
+
         # Suite domain managers. Only reset the modules that are already
         # imported so the ~10k tests that never touch the suite pay nothing.
         for module_name in ("src.core.suite.sum", "src.core.suite.stash"):
