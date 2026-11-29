@@ -5,6 +5,7 @@ Tests cover SQLite connectivity, CRUD operations, error handling,
 logging integration, and the new helper methods.
 """
 
+import logging
 import os
 import shutil
 import sqlite3
@@ -51,26 +52,47 @@ def db_config(setup_module):
             pass
 
     default_config = {"database": {"type": "sqlite", "path": db_path}}
-    config.setup(config_path=config_path, default_config=default_config)
 
-    # ``Database`` is a process-wide singleton whose ``__init__`` runs only
-    # once, so without a reset the engine would stay bound to whichever
-    # config the FIRST test in the process used. Drop it so this test's
-    # ``Database()`` re-initialises against the fresh config above (also
-    # closes the previous instance's pool + monitor thread, so no leak).
-    Database.reset()
+    # The module-scoped fixture above configures AppLogger once for the whole
+    # file. Under xdist ``--dist worksteal`` a worker may run tests from other
+    # files between two tests of this module, and any of them that calls
+    # ``utils.logger.setup()`` rebinds the process-global logger instance and
+    # handlers to its own log directory. The database's log calls still
+    # succeed in that case, but they land in the *other* file's sink while
+    # this file's ``latest.log`` stays empty -- the "captured empty log
+    # output" failure mode. Re-establish the scoped logger for every test so
+    # the sink beneath ``temp_dir/logs/latest.log`` is the live one for the
+    # whole test body. Keep propagation on so the ``caplog`` tests (whose
+    # handler is attached to the root logger) also see the records.
+    with isolated_logger(log_dir=str(temp_dir / "logs"), level="DEBUG"):
+        app_logger = logging.getLogger("AppLogger")
+        previous_propagate = app_logger.propagate
+        app_logger.propagate = True
+        try:
+            config.setup(config_path=config_path, default_config=default_config)
 
-    yield config_path, temp_dir
+            # ``Database`` is a process-wide singleton whose ``__init__`` runs
+            # only once, so without a reset the engine would stay bound to
+            # whichever config the FIRST test in the process used. Drop it so
+            # this test's ``Database()`` re-initialises against the fresh
+            # config above (also closes the previous instance's pool + monitor
+            # thread, so no leak).
+            Database.reset()
 
-    # Close this test's pool + monitor thread deterministically before the
-    # files are removed. This used to be ``gc.collect()`` followed by a
-    # 100 ms sleep to let a collection close "lingering connections"; a full
-    # collection over this process's object graph measured ~460 ms, twice
-    # per test. ``Database.reset()`` is the deterministic equivalent: it
-    # stops the monitor, closes pooled/thread-local connections *and* the
-    # ones the monitor knows other threads still hold, so nothing the test
-    # opened survives into the next test.
-    Database.reset()
+            yield config_path, temp_dir
+
+            # Close this test's pool + monitor thread deterministically before
+            # the files are removed. This used to be ``gc.collect()`` followed
+            # by a 100 ms sleep to let a collection close "lingering
+            # connections"; a full collection over this process's object graph
+            # measured ~460 ms, twice per test. ``Database.reset()`` is the
+            # deterministic equivalent: it stops the monitor, closes
+            # pooled/thread-local connections *and* the ones the monitor knows
+            # other threads still hold, so nothing the test opened survives
+            # into the next test.
+            Database.reset()
+        finally:
+            app_logger.propagate = previous_propagate
 
     # Cleanup after test
     for path in [db_path, str(temp_dir / "other.db")]:
@@ -1162,8 +1184,9 @@ def test_connection_lifecycle_logging(db_config, caplog):
     """Test that connection lifecycle events are properly logged."""
     import logging
 
-    # Set logger to capture DEBUG level
-    caplog.set_level(logging.DEBUG)
+    # Capture the application logger explicitly: caplog's handler lives on the
+    # root logger, so pin the level on the emitting logger as well.
+    caplog.set_level(logging.DEBUG, logger="AppLogger")
 
     db = Database()
 
@@ -1349,8 +1372,9 @@ def test_pool_exhaustion_handling(db_config, caplog):
 
     from src.core.database.engines.pool import ConnectionPool
 
-    # Set logger to capture DEBUG level
-    caplog.set_level(logging.DEBUG)
+    # Capture the application logger explicitly: caplog's handler lives on the
+    # root logger, so pin the level on the emitting logger as well.
+    caplog.set_level(logging.DEBUG, logger="AppLogger")
 
     # Configure database for PostgreSQL
     pg_config = {
@@ -1450,8 +1474,9 @@ def test_connect_timeout_handling(db_config, caplog):
 
     from src.core.database.engines.pool import ConnectionPool
 
-    # Set logger to capture DEBUG level
-    caplog.set_level(logging.DEBUG)
+    # Capture the application logger explicitly: caplog's handler lives on the
+    # root logger, so pin the level on the emitting logger as well.
+    caplog.set_level(logging.DEBUG, logger="AppLogger")
 
     # Configure database for PostgreSQL with specific timeout
     pg_config = {
