@@ -674,12 +674,23 @@ class SelfTestRunner:
             ):
                 self._stabilize_thread(test_path)
             self.endpoints.test_endpoint(method, test_path, route, use_other)
-            # Rotating the acting admin's own password revokes its sessions, so
-            # every later admin request in this run would answer 401 (the loop
-            # keeps using the same bearer). The self-test rotates to the value
-            # it already holds (see data/bodies.py), so a single re-login
-            # restores a live token instead of poisoning the rest of the suite.
-            if test_path.endswith("/admin/auth/change-password"):
+            # Two auth mutations legitimately revoke the bearer this loop keeps
+            # using, so the main session must be restored before the remaining
+            # endpoints run:
+            #   * changing the acting admin's password revokes its sessions
+            #     (the suite rotates to the value it already holds, see
+            #     data/bodies.py);
+            #   * untrusting a device revokes every session minted from it, and
+            #     setup deliberately logs the main session in from the seeded
+            #     test device so the device endpoints have a real fingerprint.
+            # Re-login restores one live token instead of cascading 401s through
+            # the rest of the suite. The server-side revocations are correct and
+            # are deliberately left intact. No authorization check is bypassed:
+            # the replacement credential is obtained through the real login
+            # ceremony with the same test password.
+            if test_path.endswith(
+                ("/admin/auth/change-password", "/auth/devices/untrust")
+            ):
                 from src.core.selftest.services.approval_ceremony import (
                     ensure_user_session as _ensure_session,
                 )
@@ -689,8 +700,8 @@ class SelfTestRunner:
                 )
                 if not _ensure_session(self.ctx, self.ctx.session, _main_username):
                     logger.warning(
-                        "Session not re-established after %s; later admin "
-                        "requests will report 401",
+                        "Session not re-established after %s; later requests "
+                        "will report 401",
                         test_path,
                     )
 
