@@ -45,9 +45,19 @@ _NAMESPACE_GATE = (
 )
 
 # A wholly unavailable shared store must deny for fail-closed namespaces too,
-# instead of splitting their budget into one dict per worker process.
+# instead of splitting their budget into one dict per worker process. The sole
+# permitted local fallback is the account-scoped admin PASSWORD budget on a
+# deployment that never configured a shared limiter (a fresh install must still
+# let an admin authenticate). Pinning the full gate, including the narrow
+# exception check, prevents that exception from widening into other namespaces.
 _UNAVAILABLE_GATE = (
-    "        if _require_fail_closed() or key.startswith(_FAIL_CLOSED_KEY_PREFIXES):\n"
+    "        if _require_fail_closed() or (\n"
+    "            key.startswith(_FAIL_CLOSED_KEY_PREFIXES)\n"
+    "            and not (\n"
+    "                _shared_limiter_disabled()\n"
+    "                and key.startswith(_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES)\n"
+    "            )\n"
+    "        ):\n"
 )
 
 
@@ -90,7 +100,9 @@ _PINS: tuple[Pin, ...] = (
         why=(
             "a wholly unavailable shared store must deny for bearer-credential "
             "namespaces; the per-process dict fallback would multiply each "
-            "budget by the worker count"
+            "budget by the worker count. The only exception is the admin "
+            "password account budget on deployments with no shared limiter "
+            "configured at all, so a fresh install can still authenticate"
         ),
     ),
 )
