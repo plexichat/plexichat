@@ -461,6 +461,12 @@ class SelfTestRunner:
             "POST:/api/v1/admin/migrations/emergency-override",
             "POST:/api/v1/admin/search/reindex",
             "POST:/api/v1/admin/search/reindex/standalone",
+            # The per-conversation reindex is approval-gated on the exact
+            # "search.reindex" action and target id, so the generic fuzzer's
+            # bare POST is always refused with 403. The four-eyes ceremony is
+            # covered by test_admin_reindex_conversation_four_eyes_gate.py;
+            # excluding it keeps the gate intact and removes a false failure.
+            "POST:/api/v1/admin/search/reindex/conversation/{conversation_id}",
         ]:
             excluded.add(_ep)
 
@@ -685,12 +691,8 @@ class SelfTestRunner:
             #     test device so the device endpoints have a real fingerprint.
             # Re-login restores one live token instead of cascading 401s through
             # the rest of the suite. The server-side revocations are correct and
-            # are deliberately left intact. No authorization check is bypassed:
-            # the replacement credential is obtained through the real login
-            # ceremony with the same test password.
-            if test_path.endswith(
-                ("/admin/auth/change-password", "/auth/devices/untrust")
-            ):
+            # are deliberately left intact.
+            if test_path.endswith(("/admin/auth/change-password", "/devices/untrust")):
                 from src.core.selftest.services.approval_ceremony import (
                     ensure_user_session as _ensure_session,
                 )

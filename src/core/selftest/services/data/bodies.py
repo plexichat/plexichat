@@ -199,6 +199,27 @@ class MinimalBodyMixin(DataGeneratorBase):
                 body["platform"] = "web"
                 body["token"] = secrets.token_urlsafe(32)
 
+            # POST /telemetry/response-times deliberately takes its body through
+            # a dependency (``Depends(_no_submission)``) so the raw frame can be
+            # size-bounded before decoding. FastAPI therefore publishes no
+            # requestBody for it in OpenAPI, and schema-driven generation sends
+            # ``{}`` -> 400 "Invalid request body". Supply the documented
+            # minimal submission explicitly so the real validation/recording
+            # path is exercised instead of reporting a false failure.
+            if "/telemetry/response-times" in path and method == "POST":
+                body = {
+                    "entries": [
+                        {
+                            "endpoint": "/api/v1/health",
+                            "method": "GET",
+                            "response_time_ms": 1.0,
+                            "status_code": 200,
+                            "db_queries": 0,
+                            "db_time_ms": 0.0,
+                        }
+                    ]
+                }
+
             if "reports/enhanced" in path and method == "POST":
                 # Filed by the OTHER user (see test_endpoint session switch)
                 # against the admin-owned reference message.

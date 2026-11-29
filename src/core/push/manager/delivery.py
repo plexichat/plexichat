@@ -451,23 +451,26 @@ class DeliveryMixin(PushManagerBase):
         # not pay two serialized threadpool round trips. Each read keeps its
         # own fallback: an empty token list still short-circuits, and a
         # failed/missing preference still fails closed below.
-        async def _mobile_push_allowed() -> bool:
-            if not self._notifications:
-                return True
-            try:
-                settings = await asyncio.to_thread(
-                    self._notifications.get_notification_settings,
-                    user_id,
-                    _notification_server_id(data),
-                )
-                return bool(settings.mobile_push)
-            except Exception as e:
-                # FAIL CLOSED: same gate as the synchronous path. A failed
-                # preference lookup must suppress, never grant, device push.
-                logger.warning(
-                    f"Push settings lookup failed; suppressing push (fail closed): {e}"
-                )
-                return False
+        async def _mobile_push_allowed() -> int:
+            # Same positive-guard shape as the synchronous path: the settings
+            # check only exists when the notifications module is wired.
+            if self._notifications:
+                try:
+                    settings = await asyncio.to_thread(
+                        self._notifications.get_notification_settings,
+                        user_id,
+                        _notification_server_id(data),
+                    )
+                    return 1 if settings.mobile_push else 0
+                except Exception as e:
+                    # FAIL CLOSED: same gate as the synchronous path. A failed
+                    # preference lookup must suppress, never grant, device push.
+                    logger.warning(
+                        f"Push settings lookup failed; suppressing push "
+                        f"(fail closed): {e}"
+                    )
+                    return 0
+            return 1
 
         tokens, mobile_push_allowed = await asyncio.gather(
             asyncio.to_thread(self._lookup_user_tokens, user_id),

@@ -647,6 +647,33 @@ class CoreMixin(EndpointTesterBase):
                 except Exception as _refresh_e:
                     logger.debug(f"Refresh token adoption note: {_refresh_e}")
 
+            # Untrusting a device retires every session created from that
+            # fingerprint. The auto-loop deliberately probes the seeded
+            # selftest device (services/data/bodies.py points both trust and
+            # untrust at ``test_device_fingerprint``), so a successful
+            # POST /devices/untrust kills the runner's own bearer and every
+            # later endpoint would report a false 401. A real client watches
+            # for that invalidation and logs in again; do the same through
+            # the shared helper. This only obtains a fresh credential with
+            # the known test account -- the server's revocation gate is left
+            # exactly as strict as it was.
+            if success and method == "POST" and url_path.endswith("/devices/untrust"):
+                try:
+                    from ..approval_ceremony import ensure_user_session
+
+                    if active_session is self.ctx.session:
+                        _uname = self.ctx.config.get("test_user", {}).get(
+                            "username", "selftest_admin"
+                        )
+                    elif active_session is getattr(self.ctx, "other_session", None):
+                        _uname = getattr(self.ctx, "_setup_other_username", "")
+                    else:
+                        _uname = ""
+                    if _uname:
+                        ensure_user_session(self.ctx, active_session, _uname)
+                except Exception as _untrust_reauth_e:
+                    logger.debug(f"Device-untrust re-auth note: {_untrust_reauth_e}")
+
             # Capture webhook ID from auto-loop POST /webhooks so subsequent
             # PATCH /webhooks/{id} and POST execute tests use the right ID.
             # Always capture (even if setup left a stale value) so the latest
