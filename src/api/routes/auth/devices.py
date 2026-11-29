@@ -100,9 +100,13 @@ async def list_devices(
             current_user.user_id, limit=limit, offset=offset, before_id=before_id
         )
     except HardeningViolation as exc:
+        # CWE-209: keep the exception detail in the server log only. A client
+        # gets a stable, generic message; the reason for the rejection is never
+        # interpolated into the response body.
+        logger.warning("Rejected device list request: %s", exc)
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": str(exc)}},
+            detail={"error": {"code": 400, "message": "Invalid device list cursor"}},
         ) from exc
     return [
         DeviceResponse(

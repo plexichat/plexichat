@@ -49,8 +49,18 @@ def test_webhook_token_absent_from_validation_error_log(
 
     url = f"/api/v1/webhooks/{webhook.id}/{CANARY}"
 
-    with caplog.at_level(logging.WARNING, logger="AppLogger"):
-        response = test_client.post(url, json={"content": "x" * 5000})
+    # Pin propagation so caplog (whose handler is on the root logger) really
+    # observes the handler's warning; otherwise the non-vacuity check below
+    # could pass with an empty log simply because a prior test left
+    # ``AppLogger.propagate`` disabled.
+    app_logger = logging.getLogger("AppLogger")
+    previous_propagate = app_logger.propagate
+    app_logger.propagate = True
+    try:
+        with caplog.at_level(logging.WARNING, logger="AppLogger"):
+            response = test_client.post(url, json={"content": "x" * 5000})
+    finally:
+        app_logger.propagate = previous_propagate
 
     # The malformed body must actually be rejected, otherwise the test is
     # vacuous: no validation-error handler runs and nothing is logged.

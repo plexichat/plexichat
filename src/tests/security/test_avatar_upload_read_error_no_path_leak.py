@@ -8,6 +8,7 @@ caller -- a CWE-209 path disclosure.  The detail belongs in the server log
 only; clients get a stable, actionable message and the original 400 code.
 """
 
+import importlib
 from io import BytesIO
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -24,9 +25,12 @@ def test_upload_avatar_read_error_does_not_leak_path(
     test_client, test_user_with_token, monkeypatch
 ):
     token = test_user_with_token["token"]
-    monkeypatch.setattr(
-        "src.api.routes.avatars.routes.read_upload_capped", _raise_os_error
-    )
+    # Resolve the module object directly: a dotted monkeypatch target walks
+    # ``src.api.routes`` attributes, which other suites legitimately reload and
+    # can leave without an ``avatars`` attribute even though the module is
+    # importable (see the companion sec255 test's importlib pattern).
+    avatars_routes = importlib.import_module("src.api.routes.avatars.routes")
+    monkeypatch.setattr(avatars_routes, "read_upload_capped", _raise_os_error)
 
     resp = test_client.post(
         "/api/v1/avatars/users/@me",
