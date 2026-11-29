@@ -251,6 +251,11 @@ lint:pre-commit:
     - when: on_success
   variables:
     PRE_COMMIT_HOME: "$CI_PROJECT_DIR/.cache/pre-commit"
+    # Use the distro node instead of letting pyright-python bootstrap a
+    # nodeenv per invocation. When pre-commit splits a large file list into
+    # several pyright runs, concurrent nodeenv installs raced and the losing
+    # hook failed with "nodeenv failed" even though typechecking was clean.
+    PYRIGHT_PYTHON_GLOBAL_NODE: "1"
     NODE_OPTIONS: "--max-old-space-size=2048"
     UV_THREADPOOL_SIZE: "4"
   cache:
@@ -284,7 +289,7 @@ lint:pre-commit:
     # every install ("package cache file is corrupted"); discard the restored
     # lists and let apt_install refresh them.
     - rm -rf /var/lib/apt/lists/*
-    - apt_install git libatomic1
+    - apt_install git libatomic1 nodejs
     # A failed earlier pipeline can leave a full pip cache behind; it is
     # redundant with the hashed locks and is the first thing worth reclaiming.
     - rm -rf .cache/pip nodejs
