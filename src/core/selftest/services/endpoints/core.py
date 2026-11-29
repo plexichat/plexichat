@@ -24,6 +24,44 @@ _IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"
 class CoreMixin(EndpointTesterBase):
     """Executes single-endpoint HTTP tests."""
 
+    def _refresh_admin_login(self) -> None:
+        """Sign the admin in again so the shared guess budget starts clean.
+
+        Password-confirmation endpoints (token mint/rotate, 2FA lifecycle,
+        force-logout, password change) all charge the same account-scoped
+        5-per-15-minutes budget. A real operator performs those actions
+        between separate logins; the auto-loop hits every one of them inside
+        a minute, so without a fresh login the sixth confirmation is denied
+        with 429 even though each password was correct. A successful login is
+        the documented budget reset, so re-login before each confirmation
+        rather than weakening the limiter.
+        """
+        username = self.ctx.config.get("test_user", {}).get(
+            "username", "selftest_admin"
+        )
+        password = self.ctx._test_password
+        if not username or not password:
+            return
+        self.ctx.session.headers.pop("Authorization", None)
+        try:
+            resp = self.ctx.session.post(
+                f"{self.ctx.base_url}/api/v1/auth/login",
+                json={"username": username, "password": password},
+                headers={"X-Plexichat-Token-Mode": "bearer"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                logger.warning(
+                    f"Budget-reset login for '{username}' -> {resp.status_code}"
+                )
+                return
+            token = resp.json().get("token") or resp.json().get("access_token")
+            if token:
+                self.ctx.session.headers["Authorization"] = f"Bearer {token}"
+                self.ctx.token = token
+        except Exception as exc:
+            logger.warning(f"Budget-reset login failed: {exc}")
+
     def test_endpoint(
         self,
         method: str,
@@ -86,6 +124,31 @@ class CoreMixin(EndpointTesterBase):
         # page so the endpoint is exercised instead of rejected with 400.
         if path.endswith("/storage/files") and method == "GET":
             query_params.pop("before_id", None)
+
+        # ``/auth/devices`` has the same either-or contract: the keyset cursor
+        # and an offset page cannot be combined, and the generic loop fills
+        # both. Keep the offset page so the endpoint is exercised instead of
+        # rejected with the documented 400.
+        if path.endswith("/auth/devices") and method == "GET":
+            query_params.pop("before_id", None)
+
+        # Every endpoint whose JSON body carries ``confirm_password`` spends
+        # one slot of the per-admin, 5-per-15-minute password budget. Sign in
+        # again first (the documented reset) so the auto-loop's back-to-back
+        # confirmations do not collide with each other.
+        if method == "POST" and session is None:
+            _json_schema = (
+                route_details.get("request_body", {})
+                .get("content", {})
+                .get("application/json", {})
+                .get("schema", {})
+            )
+            _props = _json_schema.get("properties") or {}
+            if any(
+                field in _props
+                for field in ("confirm_password", "current_password", "password")
+            ):
+                self._refresh_admin_login()
 
         # Relationship POST (send friend request) should use OTHER session
         # since setup sends the request from other_user -> admin user

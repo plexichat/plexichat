@@ -33,6 +33,11 @@ def ensure_user_session(ctx, session, username: str) -> bool:
     except Exception as e:
         logger.warning(f"Session probe exception for '{username}': {e}")
     try:
+        # The dead bearer is still on the session. Sending it to the public
+        # login route makes the auth middleware reject the request as a
+        # revoked token before the handler ever sees the credentials, so the
+        # re-login that exists to recover a rotated session could never run.
+        previous_auth = session.headers.pop("Authorization", None)
         resp = session.post(
             f"{ctx.base_url}/api/v1/auth/login",
             json={"username": username, "password": ctx._test_password},
@@ -40,6 +45,8 @@ def ensure_user_session(ctx, session, username: str) -> bool:
             headers={"X-Plexichat-Token-Mode": "bearer"},
             timeout=10,
         )
+        if resp.status_code != 200 and previous_auth:
+            session.headers["Authorization"] = previous_auth
         if resp.status_code != 200:
             logger.warning(
                 f"Re-login for '{username}' -> {resp.status_code}: {resp.text[:200]}"

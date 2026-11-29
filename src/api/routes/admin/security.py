@@ -130,6 +130,20 @@ def _require_admin_reauth(admin_id: int, confirm_password: str | None) -> None:
     if not valid:
         raise _deny()
 
+    # A successful confirmation proves possession of the credential, exactly
+    # like a successful login, so it must refund the slot it just spent.
+    # Wrong guesses remain counted, so the guessing budget is unchanged; but
+    # an operator who performs several distinct confirmations in one session
+    # (rotate a token, change 2FA, revoke sessions) is not throttled out of
+    # the fifth one. Best effort: the confirmed mutation must not fail
+    # because the counter store is briefly unavailable.
+    try:
+        from src.core.database import reset_rate_limit
+
+        reset_rate_limit(f"admin_login_account:{int(admin_id)}")
+    except Exception:
+        pass
+
 
 def _audit_access_token_scope_denial(
     request: Request, action: str, reason: str

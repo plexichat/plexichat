@@ -10,13 +10,17 @@ from ._lazy import _get_auth_manager
 
 
 def get_devices(
-    user_id: int, limit: int | None = None, offset: int = 0
+    user_id: int,
+    limit: int | None = None,
+    offset: int = 0,
+    *,
+    before_id: str | None = None,
 ) -> List[Device]:
     """Get one bounded page of known devices for a user."""
     return (
         _get_auth_manager()
         .get_instance()
-        .get_devices(user_id, limit=limit, offset=offset)
+        .get_devices(user_id, limit=limit, offset=offset, before_id=before_id)
     )
 
 

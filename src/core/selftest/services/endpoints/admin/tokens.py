@@ -48,13 +48,17 @@ class TokenMixin(AdminMixinBase):
                 )
             return ok
 
-        # --- Rotate (empty body: value generated server-side) ---
+        # --- Rotate (token value generated server-side; password step-up) ---
+        # Rotation mints a fresh bearer secret, so the route requires the
+        # acting admin's password as a step-up. The token value itself is
+        # still never caller-supplied.
+        self._refresh_admin_login()
         logger.info(
             f"Testing POST /api/v1/admin/security/access-tokens/{token_id}/rotate..."
         )
         resp = session.post(
             f"{base}/api/v1/admin/security/access-tokens/{token_id}/rotate",
-            json={},
+            json={"confirm_password": self.ctx._test_password},
             timeout=5,
         )
         if not _record(

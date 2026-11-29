@@ -124,6 +124,12 @@ class MemberMixin:
         """Unban a user from a server."""
         return self._manager.unban_member(user_id, server_id, banned_user_id)
 
-    def get_bans(self, user_id: SnowflakeID, server_id: SnowflakeID) -> List[Ban]:
-        """Get all bans for a server."""
-        return self._manager.get_bans(user_id, server_id)
+    def get_bans(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Ban]:
+        """Get one bounded page of bans for a server."""
+        return self._manager.get_bans(user_id, server_id, limit=limit, offset=offset)

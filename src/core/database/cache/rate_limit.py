@@ -105,6 +105,28 @@ _FAIL_CLOSED_KEY_PREFIXES += ("token_verify:",)
 _FAIL_CLOSED_KEY_PREFIXES += ("websocket:handshake:",)
 
 
+def _shared_limiter_disabled() -> bool:
+    """Whether the deployment has no shared limiter configured at all.
+
+    A disabled Valkey is not an outage: no shared store was ever part of the
+    deployment, so the documented single-instance, in-process counter is the
+    normal backing for every limiter. Without this distinction a fresh install
+    (and the self-test, which deliberately boots without external services)
+    denied its own admin password change and login because the account budget
+    was registered fail-closed, leaving no admin able to authenticate.
+
+    A configured-but-unreachable store still fails closed: there the shared
+    answer is required and its absence is a fault.
+    """
+    try:
+        import utils.config as _config
+
+        section = _config.get("valkey") or _config.get("redis") or {}
+        return not bool(section.get("enabled", False))
+    except Exception:
+        return False
+
+
 def _require_fail_closed() -> bool:
     """Whether production requires limiter faults to deny.
 
@@ -156,7 +178,9 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
 
     client = get_client()
     if not client or not is_available():
-        if _require_fail_closed() or key.startswith(_FAIL_CLOSED_KEY_PREFIXES):
+        if _require_fail_closed() or (
+            not _shared_limiter_disabled() and key.startswith(_FAIL_CLOSED_KEY_PREFIXES)
+        ):
             # A shared limiter that cannot answer must deny for bearer-credential
             # budgets, and for every budget when the deployment-wide hard switch
             # is set. The in-process dict would give each worker its own full

@@ -72,6 +72,51 @@ def test_unavailable_shared_store_denies_instead_of_per_process_budget(monkeypat
     assert (allowed, remaining) == (False, 0)
 
 
+def test_disabled_shared_limiter_uses_local_fallback_for_fail_closed_key(monkeypatch):
+    """A deployment that never configured Valkey keeps its admin budget local.
+
+    Disabled is not an outage: the self-test (and a fresh single-process
+    install) has no shared tier by design. Denying there locked the admin out
+    of login and password change instead of falling back to the documented
+    in-process counter.
+    """
+    monkeypatch.setattr(rl, "get_client", lambda: None, raising=False)
+    monkeypatch.setattr(rl, "is_available", lambda: False, raising=False)
+
+    import utils.config as config
+
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda section, default=None: (
+            {"enabled": False} if section in ("valkey", "redis") else default
+        ),
+    )
+    rl._mem_rate_limits.clear()
+
+    allowed, remaining = rl.check_rate_limit("admin_login_account:42", 5, 900)
+    assert (allowed, remaining) == (True, 4)
+
+
+def test_disabled_shared_limiter_still_denies_under_hard_switch(monkeypatch):
+    """The production hard switch still refuses a per-process budget."""
+    monkeypatch.setenv("PLEXICHAT_REQUIRE_FAIL_CLOSED", "1")
+    monkeypatch.setattr(rl, "get_client", lambda: None, raising=False)
+    monkeypatch.setattr(rl, "is_available", lambda: False, raising=False)
+
+    import utils.config as config
+
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda section, default=None: (
+            {"enabled": False} if section in ("valkey", "redis") else default
+        ),
+    )
+
+    assert rl.check_rate_limit("admin_login_account:42", 5, 900) == (False, 0)
+
+
 def test_legacy_dev_fallback_still_allows_without_the_switch(monkeypatch):
     """Without the production switch the documented single-instance fallback stays."""
     monkeypatch.setattr(rl, "get_client", lambda: None, raising=False)
