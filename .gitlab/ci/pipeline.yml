@@ -157,6 +157,12 @@ cache:
     name: python:3.14.8-slim-trixie
     pull_policy: if-not-present
   interruptible: true
+  # The shared runner is nearly full (df shows ~3G free of 79G), and each
+  # job that builds a fresh venv needs ~0.7G. Letting ten of them install at
+  # once exhausted the disk and every job died in before_script; serialise
+  # the base environment build so one install has room to finish. Once its
+  # .venv cache exists the later jobs restore instead of reinstalling.
+  resource_group: python-base
   variables:
     # The committed-tree guards pin security *fix commits* by sha and assert
     # `git merge-base --is-ancestor <sha> HEAD`. Those pins sit up to ~600
@@ -169,6 +175,10 @@ cache:
   before_script:
     - . ci-tooling/apt-cache.sh
     - df -h / || true
+    # A truncated apt index from an earlier out-of-space job makes apt refuse
+    # every install ("package cache file is corrupted"); discard the restored
+    # lists and let apt_install refresh them.
+    - rm -rf /var/lib/apt/lists/*
     - apt_install git libatomic1
     # A failed earlier pipeline can leave a full pip cache behind; it is
     # redundant with the hashed locks and is the first thing worth reclaiming.
@@ -243,6 +253,10 @@ lint:pre-commit:
   before_script:
     - . ci-tooling/apt-cache.sh
     - df -h / || true
+    # A truncated apt index from an earlier out-of-space job makes apt refuse
+    # every install ("package cache file is corrupted"); discard the restored
+    # lists and let apt_install refresh them.
+    - rm -rf /var/lib/apt/lists/*
     - apt_install git libatomic1
     # A failed earlier pipeline can leave a full pip cache behind; it is
     # redundant with the hashed locks and is the first thing worth reclaiming.
