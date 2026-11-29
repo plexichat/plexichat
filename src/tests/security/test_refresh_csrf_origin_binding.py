@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.api.middleware import policy_cache
 from src.utils import encryption
 
 
@@ -103,6 +104,12 @@ class TestRefreshCsrfHelper:
     def _allowed(self, headers, cors=("http://testserver",)):
         from src.api.routes.auth.sessions import _cookie_csrf_allowed
 
+        # The CORS allowlist is version-cached: a preceding harness can leave a
+        # snapshot built from a different allowlist behind. Drop it so the
+        # patched allowlist below is the one the gate actually reads. This only
+        # restores the case's legitimate allowlist setup; the exact-match
+        # deny assertions stay unchanged and no CSRF control is widened.
+        policy_cache.clear_static_policy_cache()
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
                 "utils.config.get",
