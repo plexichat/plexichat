@@ -386,6 +386,10 @@ _R_KEK = (
     "names and local keyring paths, not attacker-controlled request data."
 )
 _R_SYSTEM_ALERTS = "Internal alert counters and exception text only."
+_R_STASH_CLEANUP = (
+    "Stash cleanup fallback diagnostic: constant text only (the media module "
+    "is absent), so no request, user or DB value reaches this sink."
+)
 _R_STASH_SHARE_LINKS = (
     "Share-link routes (46fbabb77): the plain module logger emits only a "
     "constant diagnostic with the local IP-resolution exception text (``exc``); "
@@ -422,6 +426,7 @@ DOCUMENTED_LOGGERS: tuple[DocumentedLogger, ...] = (
     _s("src/api/routes/applications.py", _R_API),
     _s("src/api/routes/bots.py", _R_API),
     _s("src/api/routes/suite/stash/share_links.py", _R_STASH_SHARE_LINKS),
+    _s("src/core/suite/stash/cleanup.py", _R_STASH_CLEANUP, var="_fallback_logger"),
     _s("src/core/admin/notes.py", _R_ADMIN_NOTES),
     _s("src/core/base.py", _R_CORE_BASE),
     _f(
