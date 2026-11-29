@@ -336,6 +336,43 @@ class TestShareLinkDownloadRoute:
     existing download-ticket redeem flow, so a link granting ``download``
     actually lets a recipient fetch bytes."""
 
+    @pytest.fixture(autouse=True)
+    def _isolated_share_link_budgets(self, monkeypatch):
+        """Give the credential budgets a working, isolated shared counter.
+
+        Both the share-link verify gate and the download-ticket redeem gate
+        are fail-closed namespaces: with no Valkey backend in the test
+        process ``check_rate_limit`` denies every attempt, so these route
+        tests would see 429 rather than the download behaviour under test.
+        Install a per-test in-process shared-store double and let the real
+        limiter (real limits, real key derivation, real fail-closed logic)
+        run against it. Nothing is disabled or relaxed: a test that actually
+        exhausts the budget still gets 429.
+        """
+        from src.core.database.cache import rate_limit as rate_limit_mod
+
+        class _Counters:
+            def __init__(self):
+                self.values = {}
+
+            def eval_lua(self, script, keys, args):
+                key = keys[0]
+                self.values[key] = self.values.get(key, 0) + 1
+                return self.values[key]
+
+            def keys(self, pattern):
+                prefix = pattern[:-1] if pattern.endswith("*") else pattern
+                return [k for k in self.values if k.startswith(prefix)]
+
+            def delete(self, *keys):
+                for key in keys:
+                    self.values.pop(key, None)
+
+        counters = _Counters()
+        monkeypatch.setattr(rate_limit_mod, "get_client", lambda: counters)
+        monkeypatch.setattr(rate_limit_mod, "is_available", lambda: True)
+        yield
+
     def _create_link(self, test_client, token, item_id, **kwargs):
         resp = test_client.post(
             f"/api/v1/suite/stash/items/{item_id}/share-links",

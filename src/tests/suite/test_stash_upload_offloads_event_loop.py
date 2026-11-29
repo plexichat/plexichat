@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from fastapi import Request
 
 from src.api.routes.suite.stash import uploads as uploads_route
 from src.api.schemas.stash import StashFileUploadRequest
@@ -49,6 +50,24 @@ def test_stash_upload_runs_media_upload_off_event_loop_thread():
         content=base64.b64encode(b"hello").decode("ascii"),
         content_type="text/plain",
     )
+    # The route takes a streaming ``Request`` (so it can cap the HTTP body
+    # before buffering base64); hand it a real one carrying the serialized
+    # model instead of the bare Pydantic object.
+    raw_body = body.model_dump_json().encode("utf-8")
+
+    async def receive():
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/suite/stash/upload",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        },
+        receive,
+    )
     current_user = SimpleNamespace(user_id=7)
 
     with patch.object(uploads_route.api, "get_media", return_value=FakeMedia()):
@@ -56,7 +75,7 @@ def test_stash_upload_runs_media_upload_off_event_loop_thread():
             with patch.object(
                 uploads_route, "_item_response", side_effect=lambda item: item
             ):
-                result = asyncio.run(uploads_route.upload_file(body, current_user))
+                result = asyncio.run(uploads_route.upload_file(request, current_user))
 
     assert observed, "media.upload_file was never called"
     assert observed["thread"] is not loop_thread, (
