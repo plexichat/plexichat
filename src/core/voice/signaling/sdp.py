@@ -300,7 +300,7 @@ class SDPValidator:
         self._validate_origin(parsed_sdp)
         self._validate_ice_credentials(parsed_sdp)
         self._validate_fingerprint(parsed_sdp)
-        self._validate_candidates(parsed_sdp)
+        self._validate_candidates(parsed_sdp, sdp_type)
         self._validate_crypto(parsed_sdp)
         self._validate_media(parsed_sdp, sdp_type)
 
@@ -404,8 +404,20 @@ class SDPValidator:
                     reason="Offer must include audio or video",
                 )
 
-    def _validate_candidates(self, parsed_sdp: Dict[str, Any]) -> None:
-        """Validate embedded ICE candidates in SDP attributes."""
+    def _validate_candidates(
+        self, parsed_sdp: Dict[str, Any], sdp_type: SDPType
+    ) -> None:
+        """Validate embedded ICE candidates in *remote* SDP attributes.
+
+        Candidate addresses are attacker-controlled only in an offer. An
+        answer is produced by this server's own SFU: aiortc legitimately
+        gathers a ``0.0.0.0`` host candidate before ICE chooses a real
+        interface, and the remote-candidate policy correctly blocks that
+        address. Validating our own answer against that policy rejected the
+        handshake after the media plane had already negotiated it.
+        """
+        if sdp_type != SDPType.OFFER:
+            return
         from .ice import ICECandidateError, ICECandidateParser, ICECandidateValidator
 
         parser = ICECandidateParser()
