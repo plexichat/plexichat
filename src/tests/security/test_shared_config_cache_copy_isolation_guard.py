@@ -508,6 +508,21 @@ _SAFE_BYREF_SITES: Dict[Tuple[str, str], str] = {
     ("src/core/tls/chain_validation.py", "validate_certificate_file"): (
         "frozen ValidatedChain dataclass"
     ),
+    ("src/api/routes/admin/ui.py", "admin_chart_js"): "bytes JS bundle",
+    ("src/api/routes/admin/ui.py", "admin_favicon"): "bytes icon",
+    ("src/api/websocket/connection.py", "_scrub_privileged_frame_fields"): (
+        "scrubbed frame is treated as immutable by the send path, which only "
+        "serializes or enqueues it; per-connection sequence fields are built "
+        "on separate envelopes"
+    ),
+    ("src/core/features/__init__.py", "_tier_config_version"): (
+        "tuple version token"
+    ),
+    ("src/core/servers/manager/member_presence_cache.py", "get_cached_is_member"): (
+        "bool verdict (non-bool entries are rejected as a miss)"
+    ),
+    ("src/core/webhooks/delivery.py", "_post_accepts_content"): "bool verdict",
+    ("src/static_client/fetcher.py", "read_current_version"): "str version",
     # Stable metadata / report data whose live security gate is re-evaluated
     # outside the cache, so mutating the returned object cannot widen a gate.
     ("src/api/media_serving.py", "_load_servable_metadata"): (

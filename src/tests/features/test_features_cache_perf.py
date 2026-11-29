@@ -3,8 +3,14 @@
 ``get_user_tier``/``has_feature``/``get_rate_limit_multiplier`` all resolve a
 user's features through ``get_user_features``. That DB read used to run on every
 call even for an unchanged user. Verify the short-TTL cache collapses repeated
-reads and that every mutation path invalidates it (so permissions never go
-stale), while time-bound grants stay uncached so expiry remains authoritative.
+full-row reads and that every mutation path invalidates it (so permissions never
+go stale), while time-bound grants stay uncached so expiry remains authoritative.
+
+A warm hit still performs one narrow ``expires_at`` probe: a permanent grant can
+be given an expiry by a peer worker without evicting this worker's memo, so the
+authoritative expiry must be re-read at use time.  The probe never re-reads the
+full verdict, which is why repeated lookups cost one row read plus one expiry
+read rather than one row read per lookup.
 """
 
 import time
@@ -43,7 +49,9 @@ class TestUserFeaturesCache:
         # the memoized instance and mutate shared tier/flag/badge state.
         assert first == second
         assert first is not second
-        assert len(calls) == 1
+        # One cold full-row SELECT, then only the authoritative expiry probe
+        # on the warm hit -- the cached verdict itself is never re-read.
+        assert len(calls) == 2
 
     def test_write_invalidates_cached_tier(self, db, test_user):
         features.setup(db)

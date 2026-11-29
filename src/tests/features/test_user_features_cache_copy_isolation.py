@@ -12,6 +12,12 @@ Tests here are deliberately behavioural: they mutate a returned object and
 assert a *later decision* stays pristine.  Replacing ``_copy_user_features``
 with an identity function makes all of them fail, so they cannot pass
 vacuously.
+
+Read counts include the authoritative expiry recheck performed on every warm
+hit: the memo only caches a permanent grant (``expires_at is None``), and a peer
+worker can set/shorten that expiry without evicting this worker's memo.  The
+recheck is a narrow ``expires_at`` probe, never a re-read of the full verdict,
+so the memo itself is still reused rather than rebuilt.
 """
 
 import pytest
@@ -100,7 +106,9 @@ def test_cold_read_cannot_poison_the_memo_or_later_decisions(
     later = features.get_user_features(1)
     assert later == memo
     assert later is not first
-    assert db.reads == 1  # the later read is still a cache hit
+    # One cold row read plus one authoritative-expiry probe for each of the
+    # four warm uses above (tier, badges, tier-limits->tier, final lookup).
+    assert db.reads == 5
 
 
 def test_warm_read_cannot_poison_later_decisions(isolated_features_cache):
@@ -121,7 +129,9 @@ def test_warm_read_cannot_poison_later_decisions(isolated_features_cache):
     assert again.rate_limit_tier == "standard"
     assert again.badges == ["staff"]
     assert again is not warm
-    assert db.reads == 1
+    # Cold row read + four authoritative-expiry probes on the warm uses
+    # (warm lookup, tier, badges, final lookup); the memo is never rebuilt.
+    assert db.reads == 5
 
 
 def test_caller_cannot_grant_a_feature_flag_through_the_cached_object(
