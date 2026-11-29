@@ -1585,18 +1585,6 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
             "ai_configured": bool(current.get("ai")),
         },
     )
-    log_admin_mutation(
-        request,
-        admin_id,
-        "config.update",
-        "config",
-        None,
-        {
-            "config_key": "automod",
-            "enabled": body.enabled,
-            "ai_keys_changed": sorted(body.ai) if body.ai else [],
-        },
-    )
     try:
         from src.core import automod
         from fastapi.concurrency import run_in_threadpool

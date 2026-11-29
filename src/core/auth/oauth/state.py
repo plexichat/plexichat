@@ -27,7 +27,6 @@ from typing import Optional, Dict, Any, Tuple
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
-from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
 
 from ..tokens import is_expired
 
@@ -134,9 +133,12 @@ def _state_ip_principal(ip_address: Optional[str]) -> Optional[str]:
     single key so the advisory check, the advisory lock, the row write and the
     guarded COUNT all charge the same pending-state budget.
     """
-    if not ip_address:
-        return None
-    return canonical_rate_limit_ip(ip_address)
+    # Use the exact key the row itself is stored under. Canonicalising twice
+    # (once through the bucket normalizer, again through the rate-limit
+    # principal, which maps the sentinel itself to "unknown") would store and
+    # count different keys, so rotated junk spellings would each get a fresh
+    # budget instead of sharing the invalid-ip floor.
+    return _state_ip_bucket(ip_address)
 
 
 @dataclass

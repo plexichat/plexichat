@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from src.core.applications.exceptions import BotRequestError
+from src.core.applications.exceptions import BotRequestError, PermissionDeniedError
 
 pytestmark = pytest.mark.unit
 
@@ -94,7 +94,7 @@ def test_concurrent_reviews_consume_single_use_request_once(
                 approve=True,
             )
             results.append("approved")
-        except BotRequestError:
+        except (BotRequestError, PermissionDeniedError):
             results.append("rejected")
         except Exception as exc:
             errors.append(exc)
@@ -119,7 +119,9 @@ def test_concurrent_reviews_consume_single_use_request_once(
 def test_review_uses_conditional_single_writer_transition():
     """Ratchet: the pending->reviewed transition must be a guarded UPDATE."""
     source = _SOURCE.read_text(encoding="utf-8")
-    marker = 'updated_at = ? WHERE id = ? AND status = \'pending\'"""'
-    assert marker in source, (
+    assert '"UPDATE app_bot_requests SET status = ?, reviewed_by = ?, "' in source, (
         "review_bot_request reverted to an unguarded status transition"
+    )
+    assert "WHERE id = ? AND {_BOT_REVIEW_AUTHORITY_GUARD_SQL}" in source, (
+        "the conditional transition lost its live authority predicate"
     )

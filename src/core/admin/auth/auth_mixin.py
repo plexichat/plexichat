@@ -49,18 +49,15 @@ def _stored_hash_is_argon2(password_hash: Any) -> bool:
 # of the time of the wrong-password path, giving an unauthenticated caller a
 # username/budget enumeration oracle. Mirrors the user-login dummy-hash path in
 # ``src/core/auth/managers/base.py``.
-_DUMMY_ADMIN_PASSWORD_HASH: str | None = None
+# Structurally valid Argon2id PHC with an unusable digest. A constant avoids
+# building the ballast at runtime, which would depend on the pepper store: a
+# missing/unconfigured pepper would silently skip the burn and reopen the
+# timing oracle this deny path exists to close.
+_DUMMY_ADMIN_PASSWORD_HASH = "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
 
 
 def _dummy_admin_password_hash() -> str:
-    """Return a lazily built, non-matching Argon2 hash for timing ballast."""
-    global _DUMMY_ADMIN_PASSWORD_HASH
-    if _DUMMY_ADMIN_PASSWORD_HASH is None:
-        import src.utils.encryption as encryption
-
-        _DUMMY_ADMIN_PASSWORD_HASH = encryption.hash_password(
-            "plexichat-admin-timing-equalizer-dummy-false-password-9f2c7e"
-        )
+    """Return the fixed, non-matching Argon2 hash used for timing ballast."""
     return _DUMMY_ADMIN_PASSWORD_HASH
 
 
@@ -175,14 +172,8 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         if not row:
             # Equalize timing with the found-user path: an unknown admin
             # username must be indistinguishable from a known one with a
-            # wrong password. Passing an empty hash to verify_password is the
-            # established timing-ballast path -- it still runs a real Argon2id
-            # verification (against the hasher's dummy hash) before failing,
-            # and returns the exact same error shape as a wrong password.
-            encryption.verify_password(password, "")
-            # Also burn a dedicated, best-effort non-matching hash so the
-            # denial path has the same Argon2 cost even when the hasher's own
-            # dummy-hash fallback is unavailable.
+            # wrong password. Burn exactly one real Argon2id verification
+            # (against a fixed non-matching hash) before failing.
             _burn_dummy_admin_password_verify(password)
             return AdminLoginResult(success=False, error="Invalid credentials")
 
@@ -196,8 +187,6 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
             password_hash = row[1]
             totp_enabled = bool(row[4]) if len(row) > 4 else False
             must_setup_otp = bool(row[5]) if len(row) > 5 else False
-
-        import src.utils.encryption as encryption
 
         # Passwords stored outside Argon2 are legacy credentials and are not
         # accepted. This prevents a leaked unsalted digest from becoming a

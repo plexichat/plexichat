@@ -49,7 +49,12 @@ def _drive_refresh(headers):
     request = StarletteRequest(_scope(headers))
     fake_auth = MagicMock()
     fake_auth.refresh_session.return_value = "rotated-token"
-    fake_auth.verify_token.return_value = SimpleNamespace(user_id=1, expires_at=None)
+    fake_auth.verify_token.return_value = SimpleNamespace(
+        user_id=1,
+        expires_at=None,
+        account_locked=False,
+        deletion_status="active",
+    )
     fake_auth.get_user.return_value = SimpleNamespace(
         id=1,
         username="victim",

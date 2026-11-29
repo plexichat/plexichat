@@ -26,6 +26,7 @@ cannot silently revert it.
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -245,7 +246,10 @@ def _evaluate_sources(flows: str, password: str, users: str) -> tuple[bool, str]
         if method is None or "_revoke_oauth_codes" not in method:
             return False, f"{name} does not revoke outstanding codes"
     lock = _function(users, "lock_user")
-    if lock is None or "app_oauth_codes" not in lock:
+    if (
+        lock is None
+        or "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ?" not in lock
+    ):
         return False, "lock_user does not revoke outstanding codes"
     return True, "all three transition/validation guards present"
 
@@ -269,9 +273,10 @@ def test_pin_is_falsifiable(commit_sha: str) -> None:
     password = _committed(commit_sha, _PASSWORD_PATH)
     users = _committed(commit_sha, _USERS_PATH)
 
-    reverted_flows = flows.replace(
-        '        _require_code_owner_active(self._db, code_record["user_id"])\n',
+    reverted_flows = re.sub(
+        r'(?m)^[ \t]*_require_code_owner_active\(self\._db, code_record\["user_id"\]\)\n',
         "",
+        flows,
     )
     assert reverted_flows != flows, "owner-gate revert fixture no longer matches source"
     ok, _ = _evaluate_sources(reverted_flows, password, users)

@@ -108,7 +108,10 @@ def _emit_password_reset_revocation(user_id: int, session_ids: List[int]) -> Non
         for start in range(0, len(ids), _MAX_PASSWORD_RESET_REVOCATION_SESSIONS):
             emit_security_alert(
                 user_id,
-                "password_change",
+                # A gateway only closes its own sockets for the recognised
+                # cross-worker revocation action; a password_change hint is
+                # client-facing and leaves sibling sockets authenticated.
+                "session_revoked",
                 detail={
                     "revoke": True,
                     "session_ids": ids[
