@@ -69,9 +69,7 @@ def test_rotated_malformed_sources_share_one_failure_bucket():
         "garbage\x01",
         "x" * 5000,
     )
-    assert {_canonical_source_ip(ip) for ip in junk_sources} == {
-        INVALID_IP_PRINCIPAL
-    }
+    assert {_canonical_source_ip(ip) for ip in junk_sources} == {INVALID_IP_PRINCIPAL}
     assert {_failure_ip_index(ip) for ip in junk_sources} == {
         f"ip_address:{INVALID_IP_PRINCIPAL}"
     }

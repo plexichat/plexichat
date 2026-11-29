@@ -24,7 +24,6 @@ import src.api.websocket as ws_module
 from src.api.routes import reactions as reactions_routes
 from src.core import threads
 from src.core.events import gateway_emit
-from src.core.events.types import EventType
 
 pytestmark = pytest.mark.unit
 

@@ -156,6 +156,7 @@ def test_stale_owner_ack_cannot_lose_reclaimed_job():
     assert sibling.mark_success(rid, 200) is True
     assert db.rows[rid]["status"] == "delivered"
 
+
 class _SchemaDB(_LeaseDB):
     """DB double for a database whose schema already has the claim columns."""
 
@@ -212,4 +213,3 @@ def test_missing_claim_columns_are_added_once():
     assert len(altered) == 2
     worker.get_pending_retries()
     assert len(altered) == 2
-

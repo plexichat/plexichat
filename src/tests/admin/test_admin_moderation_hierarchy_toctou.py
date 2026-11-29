@@ -207,9 +207,7 @@ class TestBlockUserHierarchyRace:
         monkeypatch.setattr(
             moderation, "_assert_admin_target_hierarchy_at_write", lambda *a: None
         )
-        monkeypatch.setattr(
-            admin_users, "_assert_hierarchy_at_write", lambda *a: None
-        )
+        monkeypatch.setattr(admin_users, "_assert_hierarchy_at_write", lambda *a: None)
 
         asyncio.run(moderation.block_user(_body(str(TARGET_ID)), _request()))
 
