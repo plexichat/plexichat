@@ -1,5 +1,6 @@
 """Room, transport, and producer/consumer operations for mediasoup WebSocket."""
 
+import hashlib
 from typing import Any, Dict, Optional
 
 import utils.logger as logger
@@ -14,7 +15,6 @@ from ..base import (
 )
 from ...exceptions import SFUConnectionError
 from .core import MediasoupWSAdapterCore
-from .identity import _stable_peer_id
 
 
 class RoomsMixin(MediasoupWSAdapterCore):
@@ -445,17 +445,17 @@ class RoomsMixin(MediasoupWSAdapterCore):
 
     async def health_check(self) -> bool:
         """Check if the mediasoup server is healthy by attempting a connection."""
-        # CORRECTNESS FIX: ``secrets.token_hex(4)`` was being used to
-        # generate ``test_room``/``test_peer`` — random strings that
-        # change on every call, so each health-check opened a brand
-        # new room in mediasoup-demo and the operator had no way to
-        # correlate results across runs. We now derive BOTH values
-        # deterministically from a deployment-scoped secret so the
-        # same physical SFU gets the same probe identity, and falls
-        # back to a constant when the secret is missing (dev mode).
-        static_purpose = b"plexichat.mediasoup_ws.health_check"
-        test_room = _stable_peer_id(static_purpose + b".room")
-        test_peer = _stable_peer_id(static_purpose + b".peer")
+        # ``secrets.token_hex(4)`` opened a brand-new mediasoup room on every
+        # probe, so results could not be correlated across runs. Derive a
+        # stable identity from the SFU endpoint instead of the deployment
+        # signing secret: a health check must work before (or without) that
+        # secret is configured, and it authenticates nothing, so it must not
+        # fail closed on a missing production secret.
+        probe = hashlib.sha256(
+            f"{self._ws_url}|plexichat.mediasoup_ws.health_check".encode("utf-8")
+        ).hexdigest()
+        test_room = probe[:32]
+        test_peer = probe[32:64]
 
         try:
             connection = await self._connect(test_room, test_peer)
