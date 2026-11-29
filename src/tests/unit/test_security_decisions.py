@@ -89,11 +89,13 @@ def test_rank_ceiling_blocks_privilege_escalation():
 
 def test_rank_equal_to_the_bar_is_allowed():
     moderator = principal(permissions=frozenset({"roles.manage"}), rank=10)
-    assert Policy.decide(
+    decision = Policy.decide(
         Capability.MANAGE_ROLES,
         moderator,
         Resource(kind="role", required_rank=10),
     )
+    assert decision
+    assert decision.code == Policy.ALLOWED
 
 
 def test_unauthenticated_principal_is_refused_before_permissions():
