@@ -458,7 +458,11 @@ class _AsyncCapPruneLease(_CapPruneLease):
 
 
 class _NoopCapPruneLease:
-    """Legacy client with no lock surface: single-process, no leadership."""
+    """Client without the full owner-token lease surface: no leadership.
+
+    Local enforcement still runs under this no-op lease, so capping the
+    keyspace is never skipped just because a client cannot elect a leader.
+    """
 
     def renew(self):
         return True
@@ -477,9 +481,19 @@ class _NoopCapPruneLease:
 
 
 def _acquire_cap_prune_lease(client):
-    """Return the leader lease for this tick, or None when not the leader."""
+    """Return the leader lease for this tick, or None when not the leader.
+
+    A leadership lease is only sound when the client can also prove it still
+    owns the key: taking ``ratelimit:cap-prune`` without ``renew_lock`` leaves
+    no way to detect an expired/stolen lease before deleting shared keys.
+    Clients without the full owner-token surface (in-process shims and legacy
+    clients) keep the original single-process behaviour -- enforce the cap
+    locally under a no-op lease instead of skipping the sweep altogether.
+    """
     acquire = getattr(client, "acquire_lock", None)
-    if not callable(acquire):
+    renew = getattr(client, "renew_lock", None)
+    release = getattr(client, "release_lock", None)
+    if not (callable(acquire) and callable(renew) and callable(release)):
         return _NoopCapPruneLease()
     try:
         token = acquire(
@@ -496,15 +510,17 @@ def _acquire_cap_prune_lease(client):
         return None
     return _CapPruneLease(
         token,
-        lambda tok, ttl: client.renew_lock(_CAP_PRUNE_LEASE_KEY, tok, ttl),
-        lambda tok: client.release_lock(_CAP_PRUNE_LEASE_KEY, tok),
+        lambda tok, ttl: renew(_CAP_PRUNE_LEASE_KEY, tok, ttl),
+        lambda tok: release(_CAP_PRUNE_LEASE_KEY, tok),
     )
 
 
 async def _acap_prune_lease(client):
     """Awaitable twin of :func:`_acquire_cap_prune_lease`."""
     acquire = getattr(client, "aacquire_lock", None)
-    if not callable(acquire):
+    renew = getattr(client, "arenew_lock", None)
+    release = getattr(client, "arelease_lock", None)
+    if not (callable(acquire) and callable(renew) and callable(release)):
         return _NoopCapPruneLease()
     try:
         # ``callable()`` narrows the looked-up attribute to an untyped
@@ -526,8 +542,8 @@ async def _acap_prune_lease(client):
         return None
     return _AsyncCapPruneLease(
         token,
-        lambda tok, ttl: client.arenew_lock(_CAP_PRUNE_LEASE_KEY, tok, ttl),
-        lambda tok: client.arelease_lock(_CAP_PRUNE_LEASE_KEY, tok),
+        lambda tok, ttl: renew(_CAP_PRUNE_LEASE_KEY, tok, ttl),
+        lambda tok: release(_CAP_PRUNE_LEASE_KEY, tok),
     )
 
 
