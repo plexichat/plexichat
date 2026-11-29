@@ -564,14 +564,6 @@ class OAuth2Flow:
         if code_record["redirect_uri"] != redirect_uri:
             raise InvalidGrantError("Redirect URI mismatch")
 
-        # Enforce the application's live disabled state at consumption too.
-        # Retire-on-disable only burns codes that existed at the transition,
-        # so a code minted afterwards (or written by an older worker) would
-        # otherwise still become a fresh grant. Placed AFTER the code's own
-        # single-use/expiry checks so an already-burned code keeps its
-        # original InvalidGrantError, and before any token is minted.
-        _require_app_backing_bot_active(self._db, application_id)
-
         # Re-read the owner's live account state from the authoritative DB
         # before consuming the code. The code row itself carries no account
         # state, and a status-toggle disable/lock leaves it untouched, so this
@@ -610,6 +602,15 @@ class OAuth2Flow:
         if code_record["used"]:
             self.revoke_user_tokens(application_id, code_record["user_id"])
             raise InvalidGrantError("Authorization code already used")
+
+        # Enforce the application's live disabled state at consumption too.
+        # Retire-on-disable only burns codes that existed at the transition,
+        # so a code minted afterwards (or written by an older worker) would
+        # otherwise still become a fresh grant. Placed AFTER the code's own
+        # single-use check so an already-burned code keeps its original
+        # InvalidGrantError, and before any token is minted. The authoritative
+        # verdict is re-derived under the held transaction below.
+        _require_app_backing_bot_active(self._db, application_id)
 
         # SECURITY: consuming the authorization code and minting its grant is
         # ONE credential transition. SQLite runs with isolation_level=None, so

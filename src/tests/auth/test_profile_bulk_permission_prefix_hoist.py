@@ -45,6 +45,17 @@ class _StubDB:
     def execute(self, sql, params=None):
         self.executed.append((str(sql), params))
 
+    # update_user now wraps the authoritative write and its credential side
+    # effects in one transaction; this stub only records SQL.
+    def begin_transaction(self):
+        pass
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
 
 class _StubUser:
     account_type = None

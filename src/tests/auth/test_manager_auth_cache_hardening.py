@@ -119,6 +119,11 @@ class _FakeDB:
     def fetch_one(self, *args, **kwargs):
         return {"owner_id": 1}
 
+    def fetch_all(self, *args, **kwargs):
+        # Bot state writes resolve the bot's OAuth applications to revoke
+        # their grants; this double has no application rows.
+        return []
+
     def execute(self, *args, **kwargs):
         return _FakeCursor()
 

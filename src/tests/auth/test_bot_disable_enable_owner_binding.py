@@ -51,6 +51,11 @@ class _DB:
             return {"owner_id": self.owner_value}
         return None
 
+    def fetch_all(self, query, params=None):
+        # disable_bot/enable_bot resolve the bot's OAuth applications to revoke
+        # their tokens; this double has no such rows.
+        return []
+
     def execute(self, query, params=None):
         passed_owner = params[-1] if params else None
         matches = _sqlite_int(self.owner_value) == _sqlite_int(passed_owner)

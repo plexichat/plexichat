@@ -19,6 +19,7 @@ import pytest
 import src.core.database as db_pkg
 from src.core.auth.managers.profile import ProfileMixin
 from src.core.database import invalidate_pattern
+from src.core.database.cache import operations as cache_operations
 
 pytestmark = [pytest.mark.unit]
 
@@ -90,10 +91,18 @@ def test_shared_cache_entry_is_not_poisoned_by_caller_mutation():
         shared[key] = value
         return True
 
+    def _cache_set_many(items, ttl=None):
+        # The resolver batches cold shared-cache writes through cache_set_many
+        # instead of one cache_set per id; mirror that into the fake store.
+        for key, value in items:
+            shared[key] = value
+        return True
+
     with (
         patch.object(db_pkg, "valkey_available", return_value=True),
         patch.object(db_pkg, "cache_get_many", side_effect=lambda keys: {}),
         patch.object(db_pkg, "cache_set", side_effect=_cache_set),
+        patch.object(cache_operations, "cache_set_many", side_effect=_cache_set_many),
     ):
         first = mixin.get_user_profiles_bulk([UID])
         profile = first[str(UID)]
