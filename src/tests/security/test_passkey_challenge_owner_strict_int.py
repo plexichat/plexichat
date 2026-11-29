@@ -25,7 +25,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 _CHALLENGE_ID = "zb225-foreign-owner-challenge"
-_NOW_MS = int(time.time() * 1000)
 
 
 class _ChallengeRowDB:
@@ -43,7 +42,10 @@ class _ChallengeRowDB:
                 "user_id": self.owner_id,
                 "challenge_type": "registration",
                 "challenge": b"\x00\x01",
-                "expires_at": _NOW_MS + 300_000,
+                # Computed per fetch: a module-level timestamp expires while
+                # the full suite is still running (collection happens minutes
+                # before this file executes under xdist).
+                "expires_at": int(time.time() * 1000) + 300_000,
                 "device_name": None,
                 "used": 0,
             }
