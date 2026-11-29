@@ -96,6 +96,12 @@ class _GapDB:
 
 def _wire(monkeypatch):
     monkeypatch.setattr("src.core.database.invalidate_pattern", lambda _p: None)
+    # change_password charges the account-scoped password budget before it
+    # verifies the credential. Keep that security gate in place; grant the
+    # budget in the double so the rotation under test is actually reached.
+    monkeypatch.setattr(
+        "src.core.database.check_rate_limit", lambda *_a, **_k: (True, 5)
+    )
     monkeypatch.setattr("src.utils.encryption.hash_password", lambda _pw: NEW)
     monkeypatch.setattr("src.utils.encryption.verify_password", lambda _pw, _h: True)
 

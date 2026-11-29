@@ -116,6 +116,19 @@ class _Harness(TwoFactorMixin):
     def _log_audit(self, *args, **kwargs):
         return None
 
+    # disable_2fa folds the OAuth-code/token revokes and trusted-device
+    # invalidation into the same credential transition as the CAS write. This
+    # harness exercises the CAS only, so record those revokes as no-ops here
+    # rather than letting them fall through to the protocol's raising stubs.
+    def _revoke_oauth_codes(self, user_id):
+        return None
+
+    def _revoke_oauth_tokens(self, user_id):
+        return None
+
+    def _invalidate_trusted_devices(self, user_id):
+        return None
+
 
 def _run_disable(rotate):
     conn = _connection()

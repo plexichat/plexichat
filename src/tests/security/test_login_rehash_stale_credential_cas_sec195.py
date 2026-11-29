@@ -73,7 +73,8 @@ class _RacingDB:
             self.rotate
             and not self.rotated
             and isinstance(sql, str)
-            and "FROM auth_users WHERE username" in sql
+            and "FROM auth_users" in sql
+            and "username" in sql
         ):
             # Rotation lands AFTER login's verification snapshot and BEFORE its
             # rehash UPDATE. Hand back the stale row, like a real raced SELECT.
