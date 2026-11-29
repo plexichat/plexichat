@@ -300,13 +300,48 @@ def mem_cache_delete(key: str) -> bool:
         return False
 
 
+# Glob metacharacters understood by fnmatch. Everything before the first one
+# is a literal prefix that every matching key must start with.
+_GLOB_METACHARS = frozenset("*?[")
+
+
+def _literal_glob_prefix(pattern: str) -> Tuple[str, bool]:
+    """Return ``(literal_prefix, has_metachars)`` for a glob ``pattern``."""
+    for index, char in enumerate(pattern):
+        if char in _GLOB_METACHARS:
+            return pattern[:index], True
+    return pattern, False
+
+
 def mem_cache_clear_pattern(pattern: str) -> int:
-    """Clear in-memory cache entries matching a pattern."""
+    """Clear in-memory cache entries matching a pattern.
+
+    The message-send hot path invalidates several empty namespaces per write
+    while the cache fills with long-lived ``msg:obj:{id}`` entries. A plain
+    ``fnmatch`` pass over *every* key made each send O(total cached messages),
+    so steady sends degraded as a conversation grew. A glob can only match a
+    key carrying its literal prefix, so reject the common no-match case before
+    paying for the regex compile+match, and use an O(1) exact lookup when the
+    pattern has no metacharacters at all. The matched set is unchanged.
+    """
     global _mem_cache_total_bytes
     import fnmatch
+    import os
 
+    literal, has_metachars = _literal_glob_prefix(str(pattern))
     with _mem_cache_lock:
-        keys = [k for k in _mem_cache.keys() if fnmatch.fnmatch(str(k), pattern)]
+        if not has_metachars:
+            # fnmatch with no metacharacters matches only the exact string.
+            if literal not in _mem_cache:
+                return 0
+            keys = [literal]
+        else:
+            # Mirror fnmatch's case normalization so the precheck can never
+            # reject a key the full scan would have matched (e.g. on Windows).
+            prefix = os.path.normcase(literal)
+            if not any(os.path.normcase(str(k)).startswith(prefix) for k in _mem_cache):
+                return 0
+            keys = [k for k in _mem_cache if fnmatch.fnmatch(str(k), pattern)]
         for k in keys:
             _mem_cache.pop(k, None)
             _mem_cache_total_bytes -= _mem_cache_sizes.pop(k, 0)
