@@ -55,6 +55,19 @@ class _FakeDB:
         self._lock = threading.Lock()
         self._validation_barrier = threading.Barrier(2, timeout=5)
         self._validation_reads = 0
+        self.in_transaction = False
+
+    def begin_transaction(self) -> None:
+        with self._lock:
+            self.in_transaction = True
+
+    def commit(self) -> None:
+        with self._lock:
+            self.in_transaction = False
+
+    def rollback(self) -> None:
+        with self._lock:
+            self.in_transaction = False
 
     def fetch_one(self, sql: str, params: tuple) -> dict:
         with self._lock:

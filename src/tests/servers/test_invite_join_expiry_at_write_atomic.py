@@ -71,6 +71,19 @@ class _FakeDB:
         self.consumed = False
         self.guard_now: int | None = None
         self._lock = threading.Lock()
+        self.in_transaction = False
+
+    def begin_transaction(self) -> None:
+        with self._lock:
+            self.in_transaction = True
+
+    def commit(self) -> None:
+        with self._lock:
+            self.in_transaction = False
+
+    def rollback(self) -> None:
+        with self._lock:
+            self.in_transaction = False
 
     def fetch_one(self, sql: str, params: tuple) -> dict | None:
         with self._lock:

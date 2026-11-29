@@ -145,7 +145,7 @@ def _invite_config() -> dict:
         return {}
 
 
-def _verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
+def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
     """Deny an invite whose creator account is missing, locked or deleted.
 
     An invite code is a bearer credential minted by its ``inviter_id``. The
@@ -212,7 +212,7 @@ def _verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
             return
         # Without the owner's live state we cannot prove the credential is
         # still entitled to be used: fail closed.
-        logger.warning(f"Invite creator state lookup failed for {creator_id}: {exc}")
+        logger.warning(f"Invite creator state lookup failed for {inviter_id}: {exc}")
         _deny()
 
     if not owner:
@@ -233,15 +233,6 @@ def _verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
         _deny()
     if str(deletion_status or "active").lower() not in ("active", "none", ""):
         _deny()
-
-
-def verify_invite_creator_active(db: Any, inviter_id: Any, code: str) -> None:
-    """Public spelling of the shared issuer-state guard.
-
-    Both spellings delegate to the same implementation so there is exactly one
-    authoritative re-read/revocation per redemption.
-    """
-    _verify_invite_creator_active(db, inviter_id, code)
 
 
 class MemberInviteMixin:
