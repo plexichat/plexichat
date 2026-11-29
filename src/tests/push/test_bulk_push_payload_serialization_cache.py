@@ -13,6 +13,7 @@ import json
 import pytest
 
 import src.core.push.manager.delivery as delivery
+from src.core.push.manager.base import PUSH_TOKEN_BLIND_INDEX_SCOPE
 from src.core.push.manager.delivery import (
     MAX_PUSH_DATA_VALUE_BYTES,
     DeliveryMixin,
@@ -77,6 +78,13 @@ def reset_cache():
 
 
 def _count_dumps(monkeypatch):
+    # Derive the push-token scope key before installing the counting patch:
+    # its first derivation lazily persists the encryption keyring via
+    # json.dumps, which is unrelated to push payload size accounting. Without
+    # this warm-up a fresh process records one extra encode and the test fails
+    # even though the bounded-data cache still serialises each shared value
+    # exactly once.
+    delivery.blind_index_scope_key(PUSH_TOKEN_BLIND_INDEX_SCOPE)
     real = delivery.json.dumps
     calls = []
 
