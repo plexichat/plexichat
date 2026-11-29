@@ -882,10 +882,33 @@ class LifecycleMixin(AuthManagerProtocol):
         # immediately by replacing token_hash; client storage must be updated
         # atomically (caller sets both bearer and cookie to the new token).
         new_token, new_hash = create_session_token(parsed["id"])
-        self._db.execute(
-            "UPDATE auth_sessions SET token_hash = ?, expires_at = ?, last_activity = ? WHERE id = ?",
-            (new_hash, new_expires, now, parsed["id"]),
+        # Cross-worker CAS. ``refresh_replay_guard`` is a process-local LRU:
+        # each worker has its OWN guard, so two workers refreshing the SAME
+        # still-current token both pass ``contains()`` and ``consume()``. The
+        # only state shared between workers is ``auth_sessions.token_hash``,
+        # so the rotation write itself must be conditional on the hash this
+        # caller just validated. Without it both workers mint a different new
+        # credential (a lost update) and whichever wrote first is silently
+        # invalidated in the database. Fail closed on an unreported rowcount,
+        # matching the single-use ticket/one-time-credential paths.
+        cursor = self._db.execute(
+            "UPDATE auth_sessions SET token_hash = ?, expires_at = ?, last_activity = ? "
+            "WHERE id = ? AND token_hash = ?",
+            (
+                new_hash,
+                new_expires,
+                now,
+                parsed["id"],
+                row["token_hash"],
+            ),
         )
+        rotate_rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rotate_rowcount, int) or rotate_rowcount < 1:
+            # Another worker rotated this token between our read and our write.
+            # Treat it as a replay and revoke the compromised session so no
+            # further credential can be minted from it.
+            self._revoke_for_refresh_replay(parsed["id"], row)
+            return None
         # The atomic consume() above already recorded the pre-rotation token,
         # so a later replay is detectable even though its hash no longer
         # matches the live session row.
