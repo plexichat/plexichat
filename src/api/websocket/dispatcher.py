@@ -69,6 +69,27 @@ _PRESENCE_BLOCK_UNSET = object()
 _PRESENCE_BLOCK_FAIL_CLOSED = object()
 
 
+# Owner-scoped fan-out used to issue one blocking ``HGET conn:<id>:info worker``
+# per recipient (see ``_connection_owner_is_local``). A 200-socket event paid
+# 200 sequential broker round trips before the first frame was sent. Resolve
+# every recipient's owner in ONE script invocation instead; KEYS are prefixed
+# by ValkeyClient.eval_lua exactly as the single-key hget path expects. A
+# missing hash yields a false value, which the caller maps to the existing
+# at-least-once "unknown owner -> deliver locally" fallback.
+_CONNECTION_OWNERS_LUA = """
+local owners = {}
+for i, key in ipairs(KEYS) do
+    local worker = redis.call('HGET', key, 'worker')
+    if worker then
+        owners[i] = worker
+    else
+        owners[i] = false
+    end
+end
+return owners
+"""
+
+
 # The LIVE fan-out gate re-checks EVERY recipient's current channel access
 # (``_live_dispatch_authorized``). For a server channel that re-check opens with
 # ``channel_exists(channel_id)`` -- a membership-agnostic ``SELECT 1`` whose
@@ -682,6 +703,74 @@ class GatewayDispatcher:
             return True
         return owner == local_worker
 
+    def _filter_connections_owned_locally(self, connections: List[Any]) -> List[Any]:
+        """Restrict a fan-out to sockets THIS worker owns, in one broker trip.
+
+        ``dispatch_event`` used to call :meth:`_connection_owner_is_local` for
+        every recipient, which serialized one Valkey ``HGET`` per socket. The
+        owner hash is independent of the viewer, so one Lua script reads all
+        ``conn:<id>:info`` hashes in a single round trip and preserves exactly
+        the same verdicts: a known sibling owner is dropped, an unknown owner
+        (missing hash, broker error, missing authority) falls back to local
+        delivery so an event is never silently lost.
+
+        Clients without scripting (test doubles, minimal brokers) and any
+        malformed script reply fall back to the original per-connection path.
+        """
+        if not connections:
+            return connections
+        local_worker = getattr(self._session_manager, "worker_id", None)
+        if not local_worker:
+            return connections
+        try:
+            from src.core.database import get_valkey_client, valkey_available
+
+            if not valkey_available():
+                return connections
+            client = get_valkey_client()
+            if client is None:
+                return connections
+        except Exception:
+            return connections
+
+        eval_lua = getattr(client, "eval_lua", None)
+        if not callable(eval_lua):
+            return [c for c in connections if self._connection_owner_is_local(c)]
+
+        connection_ids = [
+            getattr(conn, "connection_id", None) for conn in connections
+        ]
+        if not all(connection_ids):
+            # Unidentifiable sockets keep the single-key fallback (which also
+            # treats a missing id as locally owned).
+            return [c for c in connections if self._connection_owner_is_local(c)]
+
+        owners = None
+        try:
+            owners = eval_lua(
+                _CONNECTION_OWNERS_LUA,
+                [f"conn:{cid}:info" for cid in connection_ids],
+            )
+        except Exception as e:
+            logger.debug(f"Batch connection-owner lookup failed: {e}")
+
+        if not isinstance(owners, (list, tuple)) or len(owners) != len(connections):
+            return [c for c in connections if self._connection_owner_is_local(c)]
+
+        def _normalize(value: Any) -> Optional[str]:
+            if isinstance(value, bytes):
+                try:
+                    value = value.decode("utf-8", "replace")
+                except Exception:
+                    return None
+            return value if isinstance(value, str) and value else None
+
+        return [
+            conn
+            for conn, owner in zip(connections, owners)
+            if (_normalize(owner) or local_worker) == local_worker
+        ]
+
     async def dispatch_event(
         self,
         event: Event,
@@ -712,9 +801,7 @@ class GatewayDispatcher:
         # says THIS worker owns it; a sibling-owned socket is delivered by
         # the owning worker's bus replay instead. An unknown owner falls back
         # to local delivery (at-least-once, never a silent loss).
-        connections = [
-            conn for conn in connections if self._connection_owner_is_local(conn)
-        ]
+        connections = self._filter_connections_owned_locally(connections)
 
         # Use DEBUG level for dispatch events to reduce log noise
         logger.debug(
