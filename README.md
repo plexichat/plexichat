@@ -120,7 +120,7 @@ Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/aut
 2. You must include a `code_challenge` (43–128 characters, `A-Za-z0-9-._~`). Requests without it return `400`.
 3. Complete the flow at `POST /api/v1/auth/oauth/{provider}/callback` with the matching `code_verifier`.
 
-Supported providers are `google`, `github`, and `microsoft`. The `redirect_uri` must be on the allow-list.
+Supported providers are `google`, `github`, `microsoft`, and `gitlab`. The `redirect_uri` must be on the allow-list.
 
 ### Presence
 

@@ -165,3 +165,45 @@ def test_every_doc_link_resolves():
                     problems.append(f"{relative_doc}:{lineno}: broken link to {target}")
 
     assert not problems, "broken doc links:\n" + "\n".join(problems)
+
+
+@pytest.mark.unit
+def test_readme_oauth_provider_list_matches_code():
+    """The README's supported-provider sentence must name every configured provider.
+
+    ``src/api/routes/auth/oauth_config.py`` is the source of truth. When a
+    provider is added there (GitLab was), the hand-maintained README sentence
+    silently goes stale; pin the two together so that drift is caught here.
+    """
+    import ast
+
+    config_src = (PROJECT_ROOT / "src/api/routes/auth/oauth_config.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(config_src)
+    configured = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "OAUTH_PROVIDERS"
+            for t in node.targets
+        ):
+            configured = {
+                key.value
+                for key in node.value.keys
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            }
+            break
+    assert configured, "OAUTH_PROVIDERS table not found in oauth_config.py"
+
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    line = next(
+        (text for text in readme.splitlines() if "Supported providers are" in text),
+        None,
+    )
+    assert line, "README no longer has a 'Supported providers are' sentence"
+    segment = line.split("Supported providers are", 1)[1].split(".", 1)[0]
+    documented = set(re.findall(r"`([^`]+)`", segment))
+    assert documented == configured, (
+        f"README documents providers {sorted(documented)} but code supports "
+        f"{sorted(configured)}"
+    )
