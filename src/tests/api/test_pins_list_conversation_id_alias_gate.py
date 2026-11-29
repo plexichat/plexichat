@@ -53,6 +53,13 @@ def restricted_channel_env(
         deny={"channels.view": True},
     )
     assert server_manager.get_channel(channel.id, member.id) is None
+    # Wire the API providers BEFORE pinning: pin_message's backing-channel
+    # view gate resolves the servers module through api.get_servers() and
+    # fails closed when it is unwired. The fixture's own manager is the
+    # authoritative store for these rows, so expose it up front rather than
+    # relying on a module singleton another test may have left unset.
+    monkeypatch.setattr(api_module, "_messaging", messaging_manager)
+    monkeypatch.setattr(api_module, "_servers", server_manager)
     msg = messaging_manager.send_message(
         owner.id, channel.conversation_id, "private pin"
     )
@@ -62,8 +69,6 @@ def restricted_channel_env(
     assert (
         server_manager.get_channel_by_conversation(channel.conversation_id) is not None
     )
-    monkeypatch.setattr(api_module, "_messaging", messaging_manager)
-    monkeypatch.setattr(api_module, "_servers", server_manager)
     return {"owner": owner, "member": member, "channel": channel, "message": msg}
 
 
