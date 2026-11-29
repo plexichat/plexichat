@@ -139,22 +139,54 @@ class WebhookRetryQueue:
         self._owner_id = secrets.token_hex(16)
         self._claim_columns_ready = False
 
+    def _has_claim_column(self, column: str) -> bool:
+        """Whether ``webhook_retry_queue`` already has *column* on this dialect."""
+        checker = getattr(self._db, "column_exists", None)
+        if callable(checker):
+            try:
+                return bool(checker("webhook_retry_queue", column))
+            except Exception:
+                return False
+        fetch_all = getattr(self._db, "fetch_all", None)
+        if not callable(fetch_all):
+            return False
+        try:
+            if getattr(self._db, "type", None) == "postgres":
+                rows = fetch_all(
+                    "SELECT column_name AS name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' "
+                    "AND table_name = 'webhook_retry_queue'"
+                )
+            else:
+                rows = fetch_all("PRAGMA table_info(webhook_retry_queue)")
+        except Exception:
+            return False
+        return column in {row["name"] for row in rows}
+
     def _ensure_claim_columns(self) -> None:
         """Create the owner/lease columns if an older DB lacks them.
 
-        Self-healing like the push delivery claim store: fresh databases
-        declare these columns in the schema (duplicate-column errors are
-        ignored here), while long-lived deployments get them on first use.
+        Fresh databases declare both columns in the schema. Probing first
+        avoids issuing ``ALTER TABLE ... ADD COLUMN`` for columns that are
+        already present: the database layer logs those duplicate-column
+        failures at ERROR level even though they are caught here, which made
+        every retry-dispatcher startup emit spurious errors. Long-lived
+        deployments that predate the columns still self-heal on first use.
         """
         if self._claim_columns_ready:
             return
-        for ddl in (
-            "ALTER TABLE webhook_retry_queue ADD COLUMN claimed_by TEXT",
-            "ALTER TABLE webhook_retry_queue ADD COLUMN lease_expires_at INTEGER",
+        for column, definition in (
+            ("claimed_by", "TEXT"),
+            ("lease_expires_at", "INTEGER"),
         ):
+            if self._has_claim_column(column):
+                continue
             try:
-                self._db.execute(ddl)
+                self._db.execute(
+                    f"ALTER TABLE webhook_retry_queue ADD COLUMN {column} {definition}"
+                )
             except Exception:
+                # Another process may have added it concurrently; safe to ignore.
                 pass
         self._claim_columns_ready = True
 

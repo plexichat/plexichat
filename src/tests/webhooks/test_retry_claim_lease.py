@@ -155,3 +155,61 @@ def test_stale_owner_ack_cannot_lose_reclaimed_job():
     # The rightful owner can still ack it.
     assert sibling.mark_success(rid, 200) is True
     assert db.rows[rid]["status"] == "delivered"
+
+class _SchemaDB(_LeaseDB):
+    """DB double for a database whose schema already has the claim columns."""
+
+    def __init__(self, now=1_000_000):
+        super().__init__(now=now)
+        self.alter_statements = []
+
+    def column_exists(self, table, column):
+        assert table == "webhook_retry_queue"
+        return column in ("claimed_by", "lease_expires_at")
+
+    def execute(self, sql, params=()):
+        if " ".join(sql.split()).lower().startswith("alter table"):
+            self.alter_statements.append(" ".join(sql.split()))
+            return _Result()
+        return super().execute(sql, params)
+
+
+def test_existing_claim_columns_are_not_added_twice():
+    """No duplicate-column DDL when the fresh schema already has the columns.
+
+    The claim path used to issue both ALTERs on every startup; each failed
+    with ``duplicate column name`` and was logged at ERROR by the database
+    layer even though the exception was swallowed. Probing first keeps that
+    query from running at all while the single atomic claim still works.
+    """
+    db = _SchemaDB()
+    worker = _queue(db)
+    db.enqueue()
+
+    claimed = worker.get_pending_retries()
+
+    assert db.alter_statements == []
+    assert len(claimed) == 1
+    assert claimed[0]["claimed_by"] == worker._owner_id
+
+
+def test_missing_claim_columns_are_added_once():
+    """Old databases still self-heal, and the schema probe is done only once."""
+    db = _LeaseDB()
+    altered = []
+    original_execute = db.execute
+
+    def execute(sql, params=()):
+        if " ".join(sql.split()).lower().startswith("alter table"):
+            altered.append(" ".join(sql.split()))
+        return original_execute(sql, params)
+
+    db.execute = execute
+    worker = _queue(db)
+    db.enqueue()
+
+    worker.get_pending_retries()
+    assert len(altered) == 2
+    worker.get_pending_retries()
+    assert len(altered) == 2
+
