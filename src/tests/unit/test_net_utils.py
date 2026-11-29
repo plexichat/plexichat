@@ -1,9 +1,19 @@
 """Targeted tests for ``src.utils.net`` — trusted-proxy matching and client-IP extraction."""
 
+import copy
+
 import pytest
 
 import utils.config as config
 from src.utils.net import _ip_matches_trusted, get_client_ip
+
+
+@pytest.fixture(autouse=True)
+def _restore_api_config():
+    """``config.set("api", ...)`` replaces the whole section; restore it."""
+    before = copy.deepcopy(config.get("api", {}))
+    yield
+    config.set("api", before)
 
 
 # ---------------------------------------------------------------------------

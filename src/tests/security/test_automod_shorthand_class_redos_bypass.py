@@ -34,14 +34,17 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[1] + "/src")
-import utils.logger as log
-
-for _name in ("debug", "info", "warning", "error", "critical"):
-    setattr(log, _name, lambda *a, **k: None)
 
 from src.core.automod.models import ActionType, Rule, RuleAction, RuleType
 from src.core.automod.rules import regex as regex_module
 from src.core.automod.rules.regex import RegexRule
+
+# The child never calls logger.setup(); silence the module's sink here rather
+# than mutating the shared logger module in the test process.
+import utils.logger as logger
+
+for _name in ("debug", "info", "warning", "error", "critical"):
+    setattr(logger, _name, lambda *a, **k: None)
 
 # Model a deployment without google-re2: the stdlib fallback is the engine
 # that RE2-shy patterns (backreferences, lookarounds) actually run on.

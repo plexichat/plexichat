@@ -80,12 +80,7 @@ USER plexichat
 EXPOSE 8000
 EXPOSE 30000-30100/udp
 
-# Match the generous backend healthcheck budget in docker-compose.yml. N
-# workers warming together contend for DB/Valkey; the old 15s/5s/10s/3 probe
-# marked healthy replicas unhealthy on one slow response. This image-level
-# probe is the fallback for deployments that don't override it in compose, so
-# it must carry the same scaled-out budget as the canonical compose file.
-HEALTHCHECK --interval=20s --timeout=10s --start-period=20s --retries=5 \
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -sf http://localhost:8000/api/v1/ready
 
 CMD ["python", "main.py"]

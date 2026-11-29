@@ -52,7 +52,11 @@ def test_logger_reports_helpful_error_before_setup(monkeypatch):
     # Clear the flag on the module whose ``info`` function actually reads it,
     # so the precondition cannot be defeated by an already-configured proxy.
     real_logger = importlib.import_module("src.utils.common_utils.utils.logger")
-    monkeypatch.setattr(real_logger, "_setup_called", False)
+    # The same file can be imported under two module names (``utils.logger``
+    # and ``src.utils.common_utils.utils.logger``); its functions then read
+    # the globals of whichever module object defined them. Patch that exact
+    # namespace so the precondition cannot be defeated by the alias.
+    monkeypatch.setitem(real_logger.info.__globals__, "_setup_called", False)
     with pytest.raises(RuntimeError, match="Logger not configured"):
         real_logger.info("This should fail")
 

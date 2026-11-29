@@ -19,13 +19,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
-import src.utils.common_utils.utils.logger as _clog
-
 from src.core.migrations import manager as manager_module
 from src.core.migrations.manager import MigrationManager
-
-for _name in ("debug", "info", "warning", "error", "critical"):
-    setattr(_clog, _name, lambda *a, **k: None)
 
 pytestmark = [pytest.mark.unit, pytest.mark.migrations]
 

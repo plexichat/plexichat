@@ -11,6 +11,8 @@ These tests pin the fail-closed gate: bot credentials are rejected before any
 admin lookup, while a genuine user token still resolves and is scope-checked.
 """
 
+import importlib
+
 import pytest
 
 import src.api.routes.join as join_module
@@ -55,8 +57,15 @@ def env(monkeypatch):
 
     monkeypatch.setattr(join_module, "_get_db", lambda: db, raising=False)
     monkeypatch.setattr("src.api.get_db", lambda: db)
+    # Import the module object rather than asking pytest to resolve the dotted
+    # string through parent packages: a test that removes the admin package
+    # attribute while leaving the module in sys.modules makes that lookup fail
+    # with "'module' object at src.api.routes.admin has no attribute 'admin'"
+    # instead of patching the real function.
+    admin_utils = importlib.import_module("src.api.routes.admin.utils")
     monkeypatch.setattr(
-        "src.api.routes.admin.utils.check_host_restriction",
+        admin_utils,
+        "check_host_restriction",
         lambda request, require_admin_ui=False: None,
     )
 

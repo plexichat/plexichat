@@ -836,19 +836,6 @@ class PresenceHandler:
                     channel_id=channel_id,
                 )
 
-            # Cross-node fan-out: the local dispatcher reaches only sockets
-            # attached to THIS process. Route through EventManager.dispatch()
-            # when the shared broker is available so a viewer connected to a
-            # sibling worker sees the typing indicator too; the dispatcher is
-            # a critical subscriber, so local delivery still happens exactly
-            # once (no duplicate). Single-node / standalone scaffolding keeps
-            # the historical direct-dispatch path.
-            from src.core import events as events_module
-            from src.core.database import valkey_available
-
-            if events_module.is_setup() and valkey_available():
-                events_module.dispatch(event, user_ids=list(recipients))
-            else:
-                await dispatcher.dispatch_event(event, recipients)
+            await dispatcher.dispatch_event(event, recipients)
         except Exception as e:
             logger.debug(f"Failed to dispatch typing event: {e}")

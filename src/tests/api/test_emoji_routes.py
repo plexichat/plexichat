@@ -35,14 +35,17 @@ class TestEmojiCacheInvalidation:
 
     def test_invalidate_emoji_cache_clears_server_list_only(self, monkeypatch):
         """List cache invalidation runs without an emoji ID."""
-        from src.api.routes.emojis import _invalidate_emoji_cache
+        # Resolve the module object once. A string target is re-resolved by
+        # pytest through the parent package, and another test that drops
+        # ``src.api.routes.emojis`` from the package namespace (while it stays
+        # in sys.modules) makes that lookup fail with a misleading
+        # "no attribute 'emojis'" error.
+        from src.api.routes import emojis as emoji_routes
 
         invalidated = []
-        monkeypatch.setattr(
-            "src.api.routes.emojis.invalidate_pattern", invalidated.append
-        )
+        monkeypatch.setattr(emoji_routes, "invalidate_pattern", invalidated.append)
 
-        _invalidate_emoji_cache(server_id=123, emoji_id=None)
+        emoji_routes._invalidate_emoji_cache(server_id=123, emoji_id=None)
 
         # Exactly one invalidation: the server list pattern. It must match the
         # keys actually produced by the read path (which carry :sid:), not the
@@ -52,14 +55,12 @@ class TestEmojiCacheInvalidation:
 
     def test_invalidate_emoji_cache_clears_server_list_and_detail(self, monkeypatch):
         """List and detail cache invalidation with an emoji ID."""
-        from src.api.routes.emojis import _invalidate_emoji_cache
+        from src.api.routes import emojis as emoji_routes
 
         invalidated = []
-        monkeypatch.setattr(
-            "src.api.routes.emojis.invalidate_pattern", invalidated.append
-        )
+        monkeypatch.setattr(emoji_routes, "invalidate_pattern", invalidated.append)
 
-        _invalidate_emoji_cache(server_id=123, emoji_id=456)
+        emoji_routes._invalidate_emoji_cache(server_id=123, emoji_id=456)
 
         # One invalidation for the server list plus one for the detail.
         assert len(invalidated) == 2
