@@ -322,9 +322,7 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
             logger.debug(f"Discovered migration: {version} -> {filename}")
 
     collisions = {
-        version: names
-        for version, names in by_version.items()
-        if len(names) > 1
+        version: names for version, names in by_version.items() if len(names) > 1
     }
     if collisions:
         details = "; ".join(

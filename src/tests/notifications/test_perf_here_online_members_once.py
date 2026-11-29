@@ -108,8 +108,7 @@ def test_online_roster_read_once_for_repeated_here_mentions(_online_spy):
     assert len(creator.bulk_calls) == 1
     assert sorted(creator.bulk_calls[0]["user_ids"]) == sorted(ONLINE)
     assert all(
-        t == MentionType.HERE
-        for t in creator.bulk_calls[0]["mention_types"].values()
+        t == MentionType.HERE for t in creator.bulk_calls[0]["mention_types"].values()
     )
 
 

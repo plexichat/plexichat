@@ -184,8 +184,7 @@ def test_readme_oauth_provider_list_matches_code():
     configured = set()
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "OAUTH_PROVIDERS"
-            for t in node.targets
+            isinstance(t, ast.Name) and t.id == "OAUTH_PROVIDERS" for t in node.targets
         ):
             configured = {
                 key.value

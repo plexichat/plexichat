@@ -529,7 +529,9 @@ class BookmarkService:
                     # original per-row gate instead of guessing a verdict.
                     return None
                 for raw_channel_id, perms in resolved.items():
-                    channel_id = BookmarkService._strict_conversation_key(raw_channel_id)
+                    channel_id = BookmarkService._strict_conversation_key(
+                        raw_channel_id
+                    )
                     if channel_id is None or not isinstance(perms, dict):
                         continue
                     verdicts[channel_id] = bool(perms.get("messages.read", False))
@@ -591,6 +593,7 @@ class BookmarkService:
                         channel_key = self._strict_conversation_key(channel_id)
                         if (
                             bulk_verdicts is not None
+                            and channel_key is not None
                             and channel_key in bulk_verdicts
                         ):
                             # One bulk answer replaces one permission walk per

@@ -159,9 +159,7 @@ def test_read_verdict_query_count_is_flat_as_page_grows():
     # Before: one messages.read lookup per distinct conversation (3, 40).
     # After: one bounded bulk call regardless of page size.
     assert counts[3] == counts[40] == 1, counts
-    assert set(servers.batch_calls[0][2]) == {
-        CHANNEL_BASE + i for i in range(40)
-    }
+    assert set(servers.batch_calls[0][2]) == {CHANNEL_BASE + i for i in range(40)}
 
 
 def test_bulk_path_does_not_fall_back_to_per_channel_lookups():

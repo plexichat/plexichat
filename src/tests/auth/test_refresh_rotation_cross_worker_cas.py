@@ -53,9 +53,7 @@ def test_two_workers_cannot_both_rotate_same_refresh_token(db, auth_manager, pii
     sid = int(old_token.split(".", 1)[0])
 
     # Snapshot the live row as worker B sees it BEFORE worker A rotates.
-    stale_row = dict(
-        db.fetch_one("SELECT * FROM auth_sessions WHERE id = ?", (sid,))
-    )
+    stale_row = dict(db.fetch_one("SELECT * FROM auth_sessions WHERE id = ?", (sid,)))
     assert stale_row and stale_row["token_hash"] == tokens.hash_token(
         old_token.split(".", 1)[1]
     )
@@ -84,7 +82,9 @@ def test_two_workers_cannot_both_rotate_same_refresh_token(db, auth_manager, pii
     # B must not hand out a second usable credential; the session is revoked
     # as a replay and the DB still holds only worker A's token hash.
     assert b_token is None
-    row = db.fetch_one("SELECT revoked, token_hash FROM auth_sessions WHERE id = ?", (sid,))
+    row = db.fetch_one(
+        "SELECT revoked, token_hash FROM auth_sessions WHERE id = ?", (sid,)
+    )
     assert row is not None
     assert int(row["revoked"]) == 1
     assert row["token_hash"] == tokens.hash_token(a_token.split(".", 1)[1])

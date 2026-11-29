@@ -192,9 +192,7 @@ def test_identical_focused_channel_put_skips_cache_invalidation(monkeypatch):
     with (
         patch("src.api.routes.settings.api.get_settings", return_value=settings),
         patch("src.api.routes.settings.api.get_presence", return_value=presence),
-        patch(
-            "src.api.routes.settings._invalidate_user_settings_cache"
-        ) as invalidate,
+        patch("src.api.routes.settings._invalidate_user_settings_cache") as invalidate,
     ):
         resp = asyncio.run(
             settings_route.set_setting(
@@ -241,9 +239,7 @@ def test_changed_focused_channel_put_still_writes_and_invalidates(monkeypatch):
     with (
         patch("src.api.routes.settings.api.get_settings", return_value=settings),
         patch("src.api.routes.settings.api.get_presence", return_value=presence),
-        patch(
-            "src.api.routes.settings._invalidate_user_settings_cache"
-        ) as invalidate,
+        patch("src.api.routes.settings._invalidate_user_settings_cache") as invalidate,
     ):
         resp = asyncio.run(
             settings_route.set_setting(

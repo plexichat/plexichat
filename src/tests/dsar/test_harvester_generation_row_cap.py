@@ -91,6 +91,5 @@ def test_harvester_caps_rows_before_serialization(monkeypatch):
 
     assert calls["cap"] == 1, "harvester must cap collected data exactly once"
     assert calls["serialized_rows"] == 2, (
-        "the serializer must only see capped rows, got "
-        f"{calls['serialized_rows']}"
+        f"the serializer must only see capped rows, got {calls['serialized_rows']}"
     )
