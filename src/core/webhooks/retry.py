@@ -12,7 +12,7 @@ Provides reliable webhook delivery with:
 import json
 import secrets
 from collections import OrderedDict
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable, cast
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
@@ -150,15 +150,20 @@ class WebhookRetryQueue:
         fetch_all = getattr(self._db, "fetch_all", None)
         if not callable(fetch_all):
             return False
+        # ``fetch_all`` is duck-typed off the DB object. ``callable()`` narrows
+        # the ``Any`` branch to ``(...) -> object``, but the real DB layer
+        # returns a list of row dicts. Restore that precise signature so the
+        # row iteration below is checked, without changing runtime behaviour.
+        get_rows = cast(Callable[..., List[Dict[str, Any]]], fetch_all)
         try:
             if getattr(self._db, "type", None) == "postgres":
-                rows = fetch_all(
+                rows = get_rows(
                     "SELECT column_name AS name FROM information_schema.columns "
                     "WHERE table_schema = 'public' "
                     "AND table_name = 'webhook_retry_queue'"
                 )
             else:
-                rows = fetch_all("PRAGMA table_info(webhook_retry_queue)")
+                rows = get_rows("PRAGMA table_info(webhook_retry_queue)")
         except Exception:
             return False
         return column in {row["name"] for row in rows}
