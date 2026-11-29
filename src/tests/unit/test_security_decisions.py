@@ -39,6 +39,9 @@ def test_star_wildcard_grants_everything():
         Capability.BAN_MEMBERS, principal(permissions=frozenset({"*"})), RESOURCE
     )
     assert decision
+    # Truthiness only pins ``allowed``; the auditable grant code must be the
+    # ALLOWED code too, as the other grant tests in this module assert.
+    assert decision.code == Policy.ALLOWED
 
 
 def test_family_wildcard_grants_its_family_only():
