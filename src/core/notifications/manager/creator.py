@@ -179,6 +179,22 @@ class NotificationCreatorMixin(NotificationProtocol):
                 server_members_by_id[sid] = get_server_members(self._db, sid)
             return server_members_by_id[sid]
 
+        # Same shape for ``@here``: the fan-out used to call
+        # ``get_online_server_members`` once per @here mention, so a message
+        # carrying several @here tokens paid for the identical presence scan N
+        # times. The online roster is fixed for a fan-out (presence store and
+        # server id do not change mid-call), so resolve it once per server id.
+        # This only decides where the single roster read happens; every
+        # per-recipient decision below is unchanged.
+        online_members_by_id: Dict[SnowflakeID, List[SnowflakeID]] = {}
+
+        def _online_members(sid: SnowflakeID) -> List[SnowflakeID]:
+            if sid not in online_members_by_id:
+                online_members_by_id[sid] = get_online_members(
+                    self._presence, self._db, sid
+                )
+            return online_members_by_id[sid]
+
         # A message can mention the same role more than once. The fan-out used
         # to re-run ``get_role`` and ``role_covers_all_members`` for every ROLE
         # mention; the latter issues two full ``srv_members`` count scans (total
@@ -325,9 +341,7 @@ class NotificationCreatorMixin(NotificationProtocol):
 
             elif mention.mention_type == MentionType.HERE:
                 if server_id:
-                    online_members = get_online_members(
-                        self._presence, self._db, server_id
-                    )
+                    online_members = _online_members(server_id)
                     for member_id in online_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
