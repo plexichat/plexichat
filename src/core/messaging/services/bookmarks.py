@@ -23,6 +23,8 @@ _INT4_SPAN = 1 << 32
 # Bind lists well below SQLite's 999-variable ceiling; the page cap is 200,
 # but the bulk resolver is also reachable from direct service callers.
 _BOOKMARK_CHANNEL_BINDING_CHUNK = 500
+# Same ceiling for the viewer-scoped ``messages.read`` verdict batch below.
+_BOOKMARK_READ_VERDICT_CHUNK = 500
 
 
 def _as_signed_int4(value: int) -> int:
@@ -470,6 +472,69 @@ class BookmarkService:
         except Exception:
             return False
 
+    @staticmethod
+    def _batch_messages_read_verdicts(servers, user_id: int, bindings: Dict[int, Any]):
+        """Pre-resolve the page's ``messages.read`` verdicts per server.
+
+        ``_server_channel_read_allowed`` used to be called once for every
+        distinct conversation on the page. Each call walks the caller's base
+        permissions, roles and channel overrides just to answer one boolean,
+        so a 200-row page spanning 200 channels paid 200 near-identical
+        authorisation resolves. The servers role handler already exposes a
+        set-based equivalent (``get_permissions_batch``) -- the same bulk source
+        ``last_chat`` uses for its recent-chat read gate -- which resolves the
+        whole page with one bounded call per server and applies the identical
+        live grant.
+
+        ``bindings`` maps a strict-int conversation id to ``None`` (DM/group),
+        ``False`` (fail closed) or ``(channel_id, server_id)``. Only proven
+        tuples enter the batch; strict snowflake parsing keeps malformed ids
+        out of the bind list. Verdicts are keyed by strict-int channel id, and
+        any channel the batch did not prove is absent so the caller keeps the
+        authoritative per-channel check (which is itself fail closed). A
+        missing/failing bulk resolver returns ``None`` so callers retain the
+        original per-row path for alternate servers modules and store outages.
+        """
+        if servers is None:
+            return None
+        role_handler = getattr(servers, "role_handler", None)
+        batch = getattr(role_handler, "get_permissions_batch", None)
+        if not callable(batch):
+            return None
+
+        by_server: Dict[int, set] = {}
+        for gate in bindings.values():
+            if not isinstance(gate, tuple) or len(gate) != 2:
+                continue
+            channel_id = BookmarkService._strict_conversation_key(gate[0])
+            server_id = BookmarkService._strict_conversation_key(gate[1])
+            if channel_id is None or server_id is None:
+                continue
+            by_server.setdefault(server_id, set()).add(channel_id)
+        if not by_server:
+            return {}
+
+        verdicts: Dict[int, bool] = {}
+        for server_id, channel_ids in by_server.items():
+            ordered = sorted(channel_ids)
+            for start in range(0, len(ordered), _BOOKMARK_READ_VERDICT_CHUNK):
+                chunk = ordered[start : start + _BOOKMARK_READ_VERDICT_CHUNK]
+                try:
+                    resolved = batch(user_id, server_id, chunk) or {}
+                except Exception as exc:
+                    logger.debug(f"bookmark read verdict batch failed: {exc}")
+                    return None
+                if not isinstance(resolved, dict):
+                    # An unrecognised bulk result is unproven: keep the
+                    # original per-row gate instead of guessing a verdict.
+                    return None
+                for raw_channel_id, perms in resolved.items():
+                    channel_id = BookmarkService._strict_conversation_key(raw_channel_id)
+                    if channel_id is None or not isinstance(perms, dict):
+                        continue
+                    verdicts[channel_id] = bool(perms.get("messages.read", False))
+        return verdicts
+
     def _read_verdicts(
         self, user_id: int, conversation_ids: List[Any]
     ) -> Dict[int, bool]:
@@ -479,13 +544,14 @@ class BookmarkService:
         be re-read with one ``channel_exists`` plus one
         ``get_channel_by_conversation`` query per distinct conversation. Those
         reads are now folded into one bounded ``IN`` query per chunk, while the
-        verdict itself stays viewer-specific: ``has_permission`` is evaluated
-        per proven channel for this ``user_id`` only. A conversation the bulk
-        read could not prove (channel-id form, malformed row, failed/unwired
-        store) keeps the original fail-closed per-row resolver. Every verdict
-        is stored by strict-int conversation id, preserving page order, and an
-        unresolved verdict is ``False`` so the row is dropped rather than
-        trusted.
+        viewer-specific verdict is pre-resolved in one bounded
+        ``get_permissions_batch`` call per server (see
+        :meth:`_batch_messages_read_verdicts`) instead of one ``has_permission``
+        walk per proven channel. A conversation the bulk binding read could not
+        prove (channel-id form, malformed row, failed/unwired store) keeps the
+        original fail-closed per-row resolver. Every verdict is stored by
+        strict-int conversation id, preserving page order, and an unresolved
+        verdict is ``False`` so the row is dropped rather than trusted.
         """
         keys: List[int] = []
         seen = set()
@@ -506,6 +572,11 @@ class BookmarkService:
             servers = None
 
         bindings = self._bulk_conversation_channel_bindings(servers, keys)
+        bulk_verdicts = (
+            self._batch_messages_read_verdicts(servers, user_id, bindings)
+            if bindings is not None
+            else None
+        )
         verdicts: Dict[int, bool] = {}
         for key in keys:
             try:
@@ -517,9 +588,19 @@ class BookmarkService:
                         verdicts[key] = False  # fail closed
                     else:
                         channel_id, server_id = gate
-                        verdicts[key] = self._server_channel_read_allowed(
-                            servers, user_id, server_id, channel_id
-                        )
+                        channel_key = self._strict_conversation_key(channel_id)
+                        if (
+                            bulk_verdicts is not None
+                            and channel_key in bulk_verdicts
+                        ):
+                            # One bulk answer replaces one permission walk per
+                            # channel; an unproven channel keeps the original
+                            # authoritative check below (both fail closed).
+                            verdicts[key] = bulk_verdicts[channel_key]
+                        else:
+                            verdicts[key] = self._server_channel_read_allowed(
+                                servers, user_id, server_id, channel_id
+                            )
                 else:
                     verdicts[key] = bool(self._conversation_read_allowed(user_id, key))
             except Exception as verdict_error:
