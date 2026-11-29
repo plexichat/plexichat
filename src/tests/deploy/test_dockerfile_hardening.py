@@ -31,6 +31,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = REPO_ROOT / "docker" / "Dockerfile"
 DOCKERIGNORE = REPO_ROOT / "docker" / ".dockerignore"
@@ -114,6 +116,61 @@ def test_healthchecks_present() -> None:
     healthcheck = _read(HEALTHCHECK_SCRIPT)
     assert "pgrep" in healthcheck, (
         "backup healthcheck must confirm the cron loop is actually alive"
+    )
+
+
+def _duration_seconds(value: str) -> int:
+    """Parse a Docker/Compose duration such as ``20s``/``5m`` into seconds."""
+    # Keep the parse local and scalar so a malformed value fails this test,
+    # not startup.
+    parts = re.findall(r"(\d+(?:\.\d+)?)([smh])", str(value), re.IGNORECASE)
+    assert parts, f"unparseable duration: {value!r}"
+    factors = {"s": 1, "m": 60, "h": 3600}
+    return int(sum(float(n) * factors[u.lower()] for n, u in parts))
+
+
+def test_image_healthcheck_matches_scaled_compose_budget() -> None:
+    """The image-level probe must not flap scaled replicas under load.
+
+    ``docker compose`` overrides the image HEALTHCHECK with the generous
+    backend budget (20s/10s/20s/5) so N warming workers are not marked
+    unhealthy on one slow response. Deployments that do not use that override
+    (a bare ``docker run``, or a separate orchestrator compose) fall back to the
+    image's own probe. If it still carries the old aggressive 15s/5s/10s/3
+    budget, those replicas flap and get restarted/dropped from the fleet, so
+    the tuned budget must be baked into the image as well as the compose file.
+    """
+    dockerfile = _read(DOCKERFILE)
+    match = re.search(
+        r"(?ms)^HEALTHCHECK\s+(.*?)\\\s*\n\s*CMD\s+([^\n]+)$", dockerfile
+    )
+    assert match, "backend Dockerfile needs a multi-line HEALTHCHECK ... CMD"
+    opts, command = match.group(1), match.group(2)
+    assert "/api/v1/ready" in command, (
+        "image healthcheck must probe the same readiness endpoint as compose"
+    )
+
+    compose = yaml.safe_load(_read(COMPOSE))
+    probe = compose["services"]["backend"]["healthcheck"]
+    durations = {
+        "interval": probe["interval"],
+        "timeout": probe["timeout"],
+        "start-period": probe["start_period"],
+    }
+    for flag, expected in durations.items():
+        found = re.search(rf"--{re.escape(flag)}=(\S+)", opts)
+        assert found, f"image HEALTHCHECK is missing --{flag}"
+        actual = _duration_seconds(found.group(1))
+        minimum = _duration_seconds(expected)
+        assert actual >= minimum, (
+            f"image HEALTHCHECK --{flag}={found.group(1)} is more aggressive "
+            f"than the scaled compose budget ({minimum}s); a bare `docker run` "
+            "would flap healthy replicas under load"
+        )
+    retries = re.search(r"--retries=(\d+)", opts)
+    assert retries, "image HEALTHCHECK is missing --retries"
+    assert int(retries.group(1)) >= int(probe["retries"]), (
+        "image HEALTHCHECK retries are below the scaled compose budget"
     )
 
 
