@@ -104,6 +104,16 @@ _FAIL_CLOSED_KEY_PREFIXES += ("token_verify:",)
 # --scale backend=N.
 _FAIL_CLOSED_KEY_PREFIXES += ("websocket:handshake:",)
 
+# A deployment that never configured a shared store may use the documented
+# single-instance in-process counter, but that exception is deliberately
+# limited to the admin PASSWORD account budget: without it a fresh install
+# cannot authenticate at all. Every other bearer-credential budget (invite /
+# ticket guesses, admin 2FA, token verification, websocket handshakes) must
+# keep its fail-closed guarantee even with no shared store -- a per-process
+# dict would multiply those budgets by the worker count, and the global
+# fail-open override would remove the bound entirely.
+_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES = ("admin_login_account:",)
+
 
 def _shared_limiter_disabled() -> bool:
     """Whether the deployment has no shared limiter configured at all.
@@ -179,7 +189,11 @@ def check_rate_limit(key: str, limit: int, window_seconds: int) -> Tuple[bool, i
     client = get_client()
     if not client or not is_available():
         if _require_fail_closed() or (
-            not _shared_limiter_disabled() and key.startswith(_FAIL_CLOSED_KEY_PREFIXES)
+            key.startswith(_FAIL_CLOSED_KEY_PREFIXES)
+            and not (
+                _shared_limiter_disabled()
+                and key.startswith(_DISABLED_LIMITER_LOCAL_FALLBACK_PREFIXES)
+            )
         ):
             # A shared limiter that cannot answer must deny for bearer-credential
             # budgets, and for every budget when the deployment-wide hard switch
