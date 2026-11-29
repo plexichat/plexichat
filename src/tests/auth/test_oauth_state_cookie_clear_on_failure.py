@@ -14,6 +14,8 @@ response headers, not on the (discarded) injected Response object.
 
 import pytest
 
+from src.api.routes.auth import oauth as oauth_mod
+
 pytestmark = pytest.mark.auth
 
 _STATE_COOKIE = "plexichat_oauth_state"
@@ -49,7 +51,10 @@ def _delete_header(response):
 
 
 def test_cookie_mismatch_failure_clears_state_cookie(test_client, monkeypatch):
-    monkeypatch.setattr("src.api.routes.auth.oauth.config_util.get", _oauth_config)
+    # Patch the imported module object: a string target would depend on the
+    # ``auth`` submodule having been attached to ``src.api.routes`` by another
+    # test at collection time.
+    monkeypatch.setattr(oauth_mod.config_util, "get", _oauth_config)
 
     init = _login_init(test_client)
     assert init.status_code == 200, init.text
@@ -78,7 +83,10 @@ def test_cookie_mismatch_failure_clears_state_cookie(test_client, monkeypatch):
 
 
 def test_invalid_state_failure_clears_state_cookie(test_client, monkeypatch):
-    monkeypatch.setattr("src.api.routes.auth.oauth.config_util.get", _oauth_config)
+    # Patch the imported module object: a string target would depend on the
+    # ``auth`` submodule having been attached to ``src.api.routes`` by another
+    # test at collection time.
+    monkeypatch.setattr(oauth_mod.config_util, "get", _oauth_config)
 
     assert _login_init(test_client).status_code == 200
 

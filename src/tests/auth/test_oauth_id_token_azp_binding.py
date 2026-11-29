@@ -63,8 +63,15 @@ def _validate(claims):
 
 def _validate_with_empty_config(claims):
     """Direct path: oauth_config={} -> audience falls back to client_id and the
-    built-in google issuer allow-list applies; no live config is read."""
-    _validate_id_token_claims(_header(), claims, PROVIDER, CLIENT_ID, {})
+    built-in google issuer allow-list applies; no live config is read.
+
+    This targets the claim-binding layer, so the signature gate is patched out
+    exactly as in ``_validate`` (the transport/signature gate has its own
+    regressions). The fifth positional parameter is ``id_token``, so a token
+    string is passed and the empty snapshot is threaded as ``oauth_config``.
+    """
+    with patch.object(oauth_mod, "_verify_id_token_signature", lambda *a, **k: None):
+        _validate_id_token_claims(_header(), claims, PROVIDER, CLIENT_ID, "a.b.c", {})
 
 
 @pytest.mark.auth

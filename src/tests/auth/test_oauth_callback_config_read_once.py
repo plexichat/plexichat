@@ -116,4 +116,11 @@ def test_claim_gate_uses_passed_snapshot_without_rereading_config(monkeypatch):
             "issuers": ["https://accounts.google.com"],
         }
     }
-    _validate_id_token_claims(header, claims, "google", "client-id", snapshot)
+    # The signature gate is exercised by its own regressions and would read the
+    # pinned JWKS config; patch it out so this asserts only that a threaded
+    # snapshot is consumed instead of re-reading the ``oauth`` config. Pass the
+    # token string positionally and the snapshot as ``oauth_config``.
+    with patch.object(oauth_mod, "_verify_id_token_signature", lambda *a, **k: None):
+        _validate_id_token_claims(
+            header, claims, "google", "client-id", "a.b.c", snapshot
+        )
