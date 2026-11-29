@@ -141,6 +141,15 @@ def test_float_or_text_owner_id_does_not_become_genuine(malformed_owner):
         _permission_cache_prefix = "perm:"
         _server_owner_cache_prefix = "srv_owner:"
 
+        def _permission_cache_key(self, prefix, key):
+            if (
+                prefix == self._permission_cache_prefix
+                and isinstance(key, tuple)
+                and len(key) == 3
+            ):
+                return f"perms:{int(key[0])}:{int(key[1])}:{int(key[2])}"
+            return key
+
         def _cache_get(self, prefix, key):
             return None
 

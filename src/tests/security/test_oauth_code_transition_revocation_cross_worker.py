@@ -227,8 +227,11 @@ def _evaluate_sources(flows: str, password: str, users: str) -> tuple[bool, str]
         if needle not in helper:
             return False, f"owner-state helper does not read {needle}"
     exchange = _function(flows, "exchange_code")
-    if exchange is None or "_require_code_owner_active" not in exchange:
-        return False, "exchange_code never checks the code owner's live state"
+    if exchange is None or exchange.count("_require_code_owner_active") < 2:
+        return False, (
+            "exchange_code must re-check the code owner's live state both "
+            "before consumption and under the held transaction"
+        )
     verify_idx = exchange.find("verify_token_hash")
     owner_idx = exchange.find("_require_code_owner_active")
     if verify_idx < 0 or owner_idx < verify_idx:
@@ -269,7 +272,6 @@ def test_pin_is_falsifiable(commit_sha: str) -> None:
     reverted_flows = flows.replace(
         '        _require_code_owner_active(self._db, code_record["user_id"])\n',
         "",
-        1,
     )
     assert reverted_flows != flows, "owner-gate revert fixture no longer matches source"
     ok, _ = _evaluate_sources(reverted_flows, password, users)

@@ -33,7 +33,16 @@ def _service(owner_id, deleted):
     )
     svc.get_conversation = lambda cid, uid: conv  # caller is a participant
     svc._get_timestamp = lambda: 0
-    svc._repo = SimpleNamespace(soft_delete=lambda cid, now: deleted.append((cid, now)))
+
+    def _soft_delete_if_owner(cid, now, uid):
+        deleted.append((cid, now))
+        return 1
+
+    svc._repo = SimpleNamespace(
+        soft_delete=lambda cid, now: deleted.append((cid, now)),
+        # The group path binds the delete to the authoritative owner predicate.
+        soft_delete_if_owner=_soft_delete_if_owner,
+    )
     return svc
 
 

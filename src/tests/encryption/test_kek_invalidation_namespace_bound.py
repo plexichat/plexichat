@@ -10,6 +10,8 @@ coordination state -- whenever one worker sees a KEK mismatch mid-rotation.
 import fnmatch
 from pathlib import Path
 
+import pytest
+
 from src.core.database.cache import invalidate_pattern, operations as cache_ops
 from src.utils.encryption.core import keyring as keyring_module
 
@@ -80,15 +82,16 @@ def test_kek_change_invalidation_is_namespace_bounded(monkeypatch):
     }
 
 
-def test_bare_glob_would_wipe_shared_state(monkeypatch):
-    """Pin the hazard the bounded helper replaces."""
+def test_bare_glob_is_refused_before_wiping_shared_state(monkeypatch):
+    """A KEK mismatch must never delete the whole shared keyspace."""
     client = _MemoryValkey(list(_SHARED_STATE) + list(_CACHE_KEYS))
     _bind(monkeypatch, client)
 
-    removed = invalidate_pattern("*")
+    with pytest.raises(cache_ops.UnsafeCachePatternError):
+        invalidate_pattern("*")
 
-    assert removed == len(_SHARED_STATE) + len(_CACHE_KEYS)
-    assert client.store == {}
+    assert set(client.store) == set(_SHARED_STATE) | set(_CACHE_KEYS)
+    assert client.keys_calls == [], "a rejected glob must not SCAN the keyspace"
 
 
 def test_decryption_failure_path_uses_bounded_helper():

@@ -14,7 +14,6 @@ the sink without the explicit fix.
 """
 
 import uuid
-from unittest.mock import Mock
 
 import boto3
 import pytest
@@ -29,30 +28,33 @@ CANARY = "CANARY_SEC114_S3_" + uuid.uuid4().hex
 ENDPOINT = f"https://svc:{CANARY}@minio:9000"
 
 
-def test_connection_log_redacts_endpoint_userinfo(monkeypatch):
+def test_connection_rejects_endpoint_userinfo_before_logging(monkeypatch):
     captured = []
 
     def _capture(msg, *args, **kwargs):
         captured.append(msg % args if args else str(msg))
 
-    monkeypatch.setattr(s3_mod.logger, "info", _capture)
-    monkeypatch.setattr(boto3, "client", lambda **_kw: Mock())
+    def _no_client(**_kw):
+        pytest.fail("a credential-bearing endpoint must be refused before connecting")
 
-    s3_mod.S3Storage(
-        bucket="avatars",
-        access_key="AKIAEXAMPLE",
-        secret_key="unrelated-value",
-        endpoint_url=ENDPOINT,
-    )
+    monkeypatch.setattr(s3_mod.logger, "info", _capture)
+    monkeypatch.setattr(boto3, "client", _no_client)
+
+    # The endpoint is now rejected at construction rather than logged
+    # redacted, so the credential can never reach a log sink or a client.
+    with pytest.raises(s3_mod.StorageError):
+        s3_mod.S3Storage(
+            bucket="avatars",
+            access_key="AKIAEXAMPLE",
+            secret_key="unrelated-value",
+            endpoint_url=ENDPOINT,
+        )
 
     # Non-vacuous: this credential is NOT masked by the generic sink.
     assert CANARY in logger_mod.sanitize_log_message(ENDPOINT), (
         "canary is masked by the generic sink; test would be vacuous"
     )
-    assert captured, "expected a connection-success log line"
     rendered = "\n".join(captured)
-    assert "Connected to S3 storage" in rendered, rendered
     assert CANARY not in rendered, "raw endpoint password leaked into log: " + rendered
     assert "svc:" not in rendered, "userinfo survived redaction: " + rendered
-    assert "https://minio:9000" in rendered, rendered
     assert redact_url(ENDPOINT) == "https://minio:9000"

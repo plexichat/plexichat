@@ -142,6 +142,10 @@ def test_valid_ids_still_reach_the_core_manager():
     servers = Mock()
     servers.get_bans.return_value = []
     with patch("src.api.get_servers", return_value=servers):
-        result = asyncio.run(bans_routes.get_server_bans("123", 200, 0, _token()))
+        result = asyncio.run(
+            bans_routes.get_server_bans(
+                "123", current_user=_token(), limit=200, offset=0
+            )
+        )
     assert result == []
     servers.get_bans.assert_called_once_with(42, 123, limit=200, offset=0)

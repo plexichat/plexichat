@@ -42,6 +42,13 @@ def _fake_module(monkeypatch, content):
 
     monkeypatch.setattr(scheduled_module, "ScheduledMessageService", _ScheduledSvc)
     monkeypatch.setattr(scheduled_module.api, "get_db", lambda: object())
+    # The live channels.view gate has its own suite; this test pins the
+    # read-time redaction of the row body.
+    monkeypatch.setattr(
+        scheduled_module,
+        "_filter_scheduled_by_live_view",
+        lambda rows, user_id: rows,
+    )
     return scheduled_module
 
 
