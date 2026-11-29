@@ -436,52 +436,58 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                 and ratchet_encryption_licensed()
                 and msg_row.get("conversation_id")
             ):
+                conversation_id_int = int(msg_row["conversation_id"])
+                previous_interval = None
                 try:
-                    conversation_id_int = int(msg_row["conversation_id"])
-                    previous_interval = None
-                    try:
-                        previous_interval = self._ratchet_manager.get_active_interval(
-                            conversation_id_int
-                        )
-                    except Exception:
-                        previous_interval = None
-
-                    ratchet_result = self._ratchet_manager.encrypt(
-                        conversation_id=conversation_id_int,
-                        message_id=message_id,
-                        plaintext=final_content.encode("utf-8"),
-                        now=now,
+                    previous_interval = self._ratchet_manager.get_active_interval(
+                        conversation_id_int
                     )
-                    final_content = ratchet_result.envelope
-
-                    # Editing an out-of-interval message silently opens a new
-                    # interval (closing the previously active one). Clients
-                    # caching the active key MUST be told, exactly like the
-                    # send/delete paths, or their next decryption fails.
-                    if previous_interval is not None and int(
-                        ratchet_result.interval_id
-                    ) != int(previous_interval.interval_id):
-                        try:
-                            from src.utils.encryption.channel_ratchet import (
-                                notify_ratchet_update,
-                            )
-
-                            notify_ratchet_update(
-                                conversation_id=conversation_id_int,
-                                update_data={
-                                    "reason": "rotation",
-                                    "new_interval_id": int(ratchet_result.interval_id),
-                                    "at_message_id": int(message_id),
-                                    "edited_message_id": int(message_id),
-                                    "at": int(now),
-                                },
-                            )
-                        except Exception as e:
-                            logger.debug(
-                                f"Ratchet rotation broadcast scheduling failed: {e}"
-                            )
                 except Exception:
-                    final_content = encrypt_message(final_content, message_id)
+                    previous_interval = None
+
+                # SECURITY: fail closed if the ratchet cannot encrypt. The old
+                # code caught every exception here and silently re-encrypted the
+                # edited content with ``encrypt_message`` (the legacy per-message
+                # keyring). That key is shared by every message, is never rotated
+                # by ratchet split-on-delete, and is held by any device that once
+                # loaded the message keyring -- so a ratchet failure downgraded an
+                # edit to a scheme that stale devices can still decrypt. The send
+                # path has no such fallback; edits must match it and abort rather
+                # than downgrade. Notification failures stay best-effort below.
+                ratchet_result = self._ratchet_manager.encrypt(
+                    conversation_id=conversation_id_int,
+                    message_id=message_id,
+                    plaintext=final_content.encode("utf-8"),
+                    now=now,
+                )
+                final_content = ratchet_result.envelope
+
+                # Editing an out-of-interval message silently opens a new
+                # interval (closing the previously active one). Clients
+                # caching the active key MUST be told, exactly like the
+                # send/delete paths, or their next decryption fails.
+                if previous_interval is not None and int(
+                    ratchet_result.interval_id
+                ) != int(previous_interval.interval_id):
+                    try:
+                        from src.utils.encryption.channel_ratchet import (
+                            notify_ratchet_update,
+                        )
+
+                        notify_ratchet_update(
+                            conversation_id=conversation_id_int,
+                            update_data={
+                                "reason": "rotation",
+                                "new_interval_id": int(ratchet_result.interval_id),
+                                "at_message_id": int(message_id),
+                                "edited_message_id": int(message_id),
+                                "at": int(now),
+                            },
+                        )
+                    except Exception as e:
+                        logger.debug(
+                            f"Ratchet rotation broadcast scheduling failed: {e}"
+                        )
             else:
                 final_content = encrypt_message(final_content, message_id)
 
