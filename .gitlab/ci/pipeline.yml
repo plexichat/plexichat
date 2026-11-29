@@ -160,12 +160,6 @@ cache:
     name: python:3.14.8-slim-trixie
     pull_policy: if-not-present
   interruptible: true
-  # The shared runner is nearly full (df shows ~3G free of 79G), and each
-  # job that builds a fresh venv needs ~0.7G. Letting ten of them install at
-  # once exhausted the disk and every job died in before_script; serialise
-  # the base environment build so one install has room to finish. Once its
-  # .venv cache exists the later jobs restore instead of reinstalling.
-  resource_group: python-base
   variables:
     # The committed-tree guards pin security *fix commits* by sha and assert
     # `git merge-base --is-ancestor <sha> HEAD`. Those pins sit up to ~600
@@ -323,7 +317,10 @@ lint:pre-commit:
     # pytest is not shipped (requirements/base.txt only) but pyright type-checks
     # src/utils/common_utils/tests, which import it. Pinned to the
     # requirements/dev.txt version so lint sees the same API as the suite.
-    - pip install --no-cache-dir ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
+    -       pip install --no-cache-dir ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
+    # pyright-python reads this at hook time; export it here as well so a
+    # manually invoked `pyright` in this job also uses the distro node.
+    - export PYRIGHT_PYTHON_GLOBAL_NODE=1
   script:
     # A package that .gitignore hides cannot be committed, and nothing else
     # notices: its tests pass locally, where the files exist on disk, and CI
