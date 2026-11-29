@@ -41,19 +41,38 @@ def mock_websocket():
 @pytest.fixture
 def websocket_manager(auth_manager, presence_manager, server_manager):
     """Setup WebSocket components."""
+    import src.api.websocket as ws
     from src.api.websocket import setup, get_session_manager, get_dispatcher
 
-    setup(
-        auth_module=auth_manager,
-        presence_module=presence_manager,
-        servers_module=server_manager,
-        heartbeat_interval_ms=45000,
+    # ``setup`` overwrites process-wide module globals. Snapshot them and
+    # restore on teardown so a wired dispatcher/session manager from one test
+    # cannot leak into later suites in the same process.
+    global_names = (
+        "_session_manager",
+        "_dispatcher",
+        "_auth_module",
+        "_events_module",
+        "_presence_module",
+        "_servers_module",
+        "_setup_complete",
     )
+    originals = {name: getattr(ws, name) for name in global_names}
 
-    return {
-        "session_manager": get_session_manager(),
-        "dispatcher": get_dispatcher(),
-    }
+    try:
+        setup(
+            auth_module=auth_manager,
+            presence_module=presence_manager,
+            servers_module=server_manager,
+            heartbeat_interval_ms=45000,
+        )
+
+        yield {
+            "session_manager": get_session_manager(),
+            "dispatcher": get_dispatcher(),
+        }
+    finally:
+        for name, value in originals.items():
+            setattr(ws, name, value)
 
 
 class TestWebSocketPerformance:
