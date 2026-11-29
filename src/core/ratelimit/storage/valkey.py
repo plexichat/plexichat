@@ -251,12 +251,6 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
         local hourly_limit = tonumber(ARGV[6]) or 0
         local daily_limit = tonumber(ARGV[7]) or 0
         local effective_limit = tonumber(ARGV[8]) or capacity
-        -- SECURITY (multi-node): the shared hourly/daily quota deadlines
-        -- must never move backwards. last_update is the bucket's monotonic
-        -- high-water clock; deriving the deadlines from it stops a lagging
-        -- worker from shortening the shared window and handing a later
-        -- worker an early quota reset.
-        local quota_now = math.max(now, last_update)
 
         local state = {}
         local tokens = capacity
@@ -274,6 +268,17 @@ _TOKEN_BUCKET_WITH_SECONDARY_LUA = """
                 end
             end
         end
+
+        -- SECURITY (multi-node): the shared hourly/daily quota deadlines
+        -- must never move backwards. Derive them from last_update, the
+        -- bucket's monotonic high-water clock loaded above from shared state,
+        -- not from this worker's wall clock: a lagging worker would shorten
+        -- the shared window and hand a later worker an early quota reset.
+        -- This line MUST stay below the `local last_update = now` declaration
+        -- and the read of state.last_update: in Lua a local is not in scope
+        -- before its declaration, so placing it earlier reads a nil global and
+        -- math.max raises -- failing every fused check closed on a real server.
+        local quota_now = math.max(now, last_update)
 
         local elapsed = math.max(0, now - last_update)
         tokens = math.min(capacity, tokens + (elapsed * refill_rate))
