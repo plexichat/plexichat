@@ -23,9 +23,10 @@ def _row_value(row: Any, column: str = "id") -> Any:
     if row is None:
         return None
     if isinstance(row, dict):
-        if column in row:
-            return row[column]
-        return next(iter(row.values()), None)
+        # Never fall back to "any first value": an error envelope like
+        # ``{"error": {...}}`` then became the id and raised a confusing
+        # ``int(dict)`` TypeError instead of reporting the failed request.
+        return row.get(column)
     if isinstance(row, (list, tuple)):
         return row[0] if row else None
     return row

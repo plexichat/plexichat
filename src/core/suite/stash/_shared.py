@@ -48,7 +48,12 @@ GRANT_ISSUER_ACTIVE_SQL = (
 # Fail closed on a missing, locked, frozen or malformed subject row. Unqualified
 # ``subject_id`` binds to the outer grant row in each caller.
 GRANT_SUBJECT_ACTIVE_SQL = (
-    "EXISTS (SELECT 1 FROM auth_users su WHERE su.id = subject_id "
+    # ``stash_grants.subject_id`` is TEXT (it also stores non-user subjects)
+    # while ``auth_users.id`` is BIGINT. PostgreSQL refuses the bare
+    # ``bigint = text`` comparison that SQLite silently coerces, so compare
+    # on text explicitly; collection grants keep a BIGINT and cast the same
+    # way.
+    "EXISTS (SELECT 1 FROM auth_users su WHERE CAST(su.id AS TEXT) = CAST(subject_id AS TEXT) "
     "AND COALESCE(su.account_locked, 0) = 0 "
     "AND LOWER(COALESCE(su.deletion_status, 'active')) IN ('active', 'none', ''))"
 )

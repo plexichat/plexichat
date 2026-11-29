@@ -1304,6 +1304,16 @@ test:purge_residue:
   needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_BRANCH
+  services:
+    # The purge check logs in and creates a server, so its bearer-token
+    # verification is fail-closed without a shared limiter like every other
+    # credential-bearing route.
+    - name: valkey/valkey:8-alpine
+      alias: valkey
+  variables:
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     - python main.py --port 8100 self-test --purge-residue
