@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -127,7 +128,14 @@ def test_authenticated_attachment_get_pins_nosniff():
         patch("src.api.get_media", return_value=media),
         patch("src.api.get_db", return_value=db),
     ):
-        response = asyncio.run(endpoint("serve.png", _request()))
+        # A validly signed GET carries a bounded, millisecond ``exp``. The
+        # serving gate fails closed on a signature with no in-window expiry, so
+        # the fixture must supply one to actually reach the nosniff assertions.
+        request = _request()
+        request.url.query = (
+            f"fid=1&exp={int(time.time() * 1000) + 3_600_000}&sig=testsig"
+        )
+        response = asyncio.run(endpoint("serve.png", request))
 
     assert isinstance(response, StreamingResponse)
     assert response.headers["x-content-type-options"] == "nosniff"
