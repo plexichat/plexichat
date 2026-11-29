@@ -10,6 +10,7 @@ row (uniform 404 semantics), and still honours an active creator's code.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import pytest
@@ -36,6 +37,16 @@ class _DB:
     def __init__(self, row: dict, state: dict | None):
         self.row = dict(row)
         self.state = state
+        self.in_transaction = False
+
+    def begin_transaction(self) -> None:
+        self.in_transaction = True
+
+    def commit(self) -> None:
+        self.in_transaction = False
+
+    def rollback(self) -> None:
+        self.in_transaction = False
 
     def fetch_one(self, sql: str, params: tuple) -> dict | None:
         if "auth_users" in sql:
@@ -66,7 +77,9 @@ class _Mixin(MemberInviteMixin):
 def _row() -> dict:
     return dict(
         id=1,
-        code="SEC18CODE",
+        # The table stores a one-way digest; use_invite hashes the presented
+        # code before every lookup, so the fake row must carry the digest.
+        code=hashlib.sha256(b"SEC18CODE").hexdigest(),
         server_id=500,
         channel_id=700,
         inviter_id=900,

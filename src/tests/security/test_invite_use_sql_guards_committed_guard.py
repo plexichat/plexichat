@@ -245,12 +245,12 @@ def test_invite_use_sql_guards_pinned_at_head(commit_sha: str) -> None:
 _REVERTS: tuple[tuple[str, str, str], ...] = (
     (
         "no-revoked-predicate",
-        "               WHERE code = ?\n"
-        "                 AND revoked = 0\n"
-        "                 AND (expires_at IS NULL OR expires_at > ?)",
-        "               WHERE code = ?\n"
-        "                 AND 1 = 1\n"
-        "                 AND (expires_at IS NULL OR expires_at > ?)",
+        "                   WHERE code = ?\n"
+        "                     AND revoked = 0\n"
+        "                     AND (expires_at IS NULL OR expires_at > ?)",
+        "                   WHERE code = ?\n"
+        "                     AND 1 = 1\n"
+        "                     AND (expires_at IS NULL OR expires_at > ?)",
     ),
     (
         "no-expiry-write-predicate",
@@ -269,14 +269,14 @@ _REVERTS: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "no-write-time-clock-reread",
-        "        now = self.manager._get_timestamp()\n"
-        "        update_cursor = self.db.execute(\n",
-        "        update_cursor = self.db.execute(\n",
+        "            now = self.manager._get_timestamp()\n"
+        "            update_cursor = self.db.execute(\n",
+        "            update_cursor = self.db.execute(\n",
     ),
     (
         "no-rowcount-guard",
-        '        if getattr(update_cursor, "rowcount", 0) == 0:\n',
-        "        if False:\n",
+        "            if update_rowcount == 0:\n",
+        "            if False:\n",
     ),
     (
         "no-failclosed-refresh",

@@ -48,13 +48,31 @@ _INVITE_ENTROPY_FLOOR_CLAMP = (
 )
 
 # Anchor 2: the guess-limit call must run before format validation AND before
-# use_invite in the redeem route, so even a malformed code spends a slot.
-# Pinning the three consecutive lines catches a dropped call, a reorder (e.g.
-# moving validation ahead of the budget check), or a second unguarded
-# redemption site that a stale staged file could introduce.
+# use_invite in the redeem route, so even a malformed code spends a slot. The
+# refactored route now re-checks the issuer's live authority between validation
+# and redemption; pin the whole block so the budget call still precedes both,
+# while keeping the authority gate that a stale staged file could drop.
 _INVITE_REDEEM_GUESS_BEFORE_USE = (
     "                _enforce_invite_redeem_guess_limit(current_user.user_id, request)\n"
     "                invite_code = require_invite_code(invite_code)\n"
+    "\n"
+    "                # Bind this bearer credential to the issuer's live authority.\n"
+    "                # Without the recheck a code minted while the issuer held\n"
+    "                # ``invites.create`` stays cashable after that grant (or the\n"
+    "                # issuer's membership/role) is revoked. Fail closed with the\n"
+    "                # same static 404 every other unusable invite state uses, so\n"
+    "                # the recheck adds no code-validity oracle. Unknown codes are\n"
+    "                # deferred to the core so the budget above still guards them.\n"
+    "                if not _invite_issuer_authority_is_live(servers_mod, invite_code):\n"
+    "                    raise HTTPException(\n"
+    "                        status_code=404,\n"
+    "                        detail={\n"
+    '                            "error": {\n'
+    '                                "code": 404,\n'
+    '                                "message": "Invite not found or expired",\n'
+    "                            }\n"
+    "                        },\n"
+    "                    )\n"
     "                result = servers_mod.use_invite(current_user.user_id, invite_code)"
 )
 
@@ -98,7 +116,9 @@ INVITE_PINS: tuple[InvitePin, ...] = (
             "the redeem route must spend a guess against the canonical-IP+user "
             "limiter BEFORE format validation and use_invite; otherwise wrong "
             "or malformed guesses are free and the shared budget never "
-            "throttles an online brute force"
+            "throttles an online brute force. The pinned block also keeps the "
+            "issuer live-authority recheck ahead of redemption: the guess "
+            "budget still precedes it, and a stale copy cannot drop the gate"
         ),
     ),
 )
