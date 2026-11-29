@@ -107,7 +107,11 @@ ots:push_proofs:
   allow_failure: true
 
 variables:
-  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  # The runner's disk filled during installation (pip wrote a download cache
+  # beside the venv, roughly doubling each job's footprint). Install without a
+  # persistent pip cache and keep only the venv between jobs; the locks are
+  # hashed, so a cache hit is a speed optimisation, not a correctness one.
+  PIP_NO_CACHE_DIR: "1"
   # No repository-wide PIP_INDEX_URL / PIP_TRUSTED_HOST here on purpose.
   #
   # A committed plaintext-HTTP package index applies to *every* job, so an
@@ -136,7 +140,6 @@ cache:
         - requirements/dev.txt
     paths:
       - .venv/
-      - .cache/pip
     policy: pull-push
   # apt's own roots cannot be cached directly, so the helper in
   # ci-tooling/apt-cache.sh copies these into /var before installing.
@@ -165,7 +168,11 @@ cache:
     GIT_DEPTH: "0"
   before_script:
     - . ci-tooling/apt-cache.sh
+    - df -h / || true
     - apt_install git libatomic1
+    # A failed earlier pipeline can leave a full pip cache behind; it is
+    # redundant with the hashed locks and is the first thing worth reclaiming.
+    - rm -rf .cache/pip
     - |
       # Refuse a plaintext HTTP package index unless the operator has
       # explicitly opted in; otherwise the build could be hijacked by an
@@ -188,8 +195,8 @@ cache:
         echo "Creating new virtual environment"
         python -m venv .venv
         source .venv/bin/activate
-        pip install --upgrade pip
-        pip install --require-hashes -r requirements/base.txt
+        pip install --no-cache-dir --upgrade pip
+        pip install --no-cache-dir --require-hashes -r requirements/base.txt
       fi
     # common_utils is bundled directly in the repository at src/utils/common_utils/
   after_script:
@@ -235,7 +242,11 @@ lint:pre-commit:
       policy: pull-push
   before_script:
     - . ci-tooling/apt-cache.sh
-    - apt_install git libatomic1 nodejs
+    - df -h / || true
+    - apt_install git libatomic1
+    # A failed earlier pipeline can leave a full pip cache behind; it is
+    # redundant with the hashed locks and is the first thing worth reclaiming.
+    - rm -rf .cache/pip nodejs
     - |
       # Same fail-closed package-index guard as .python_base (Agent 55 F23).
       case "${PIP_INDEX_URL:-}" in
@@ -255,13 +266,13 @@ lint:pre-commit:
         echo "Creating new virtual environment"
         python -m venv .venv
         source .venv/bin/activate
-        pip install --upgrade pip
-        pip install --require-hashes -r requirements/base.txt
+        pip install --no-cache-dir --upgrade pip
+        pip install --no-cache-dir --require-hashes -r requirements/base.txt
       fi
     # pytest is not shipped (requirements/base.txt only) but pyright type-checks
     # src/utils/common_utils/tests, which import it. Pinned to the
     # requirements/dev.txt version so lint sees the same API as the suite.
-    - pip install ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
+    - pip install --no-cache-dir ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
   script:
     # A package that .gitignore hides cannot be committed, and nothing else
     # notices: its tests pass locally, where the files exist on disk, and CI
@@ -398,7 +409,7 @@ security:dependency_scanning:
       - no_updates_running
       - no_updates_canceling
   script:
-    - pip install pip-audit
+    - pip install --no-cache-dir pip-audit
     - pip-audit -r requirements/base.txt --format json > pip-audit-report.json
     - pip-audit -r requirements/base.txt
     # License gate: fails on a new copyleft dependency or one whose license
@@ -457,7 +468,7 @@ pip-licenses:
     # Floor-pinned (not hashed): audit tooling follows the same precedent as
     # `pip install pip-audit safety` in .python_base — latest 4.x+ keeps the
     # stable --format=json schema (Name/Version/License) this gate parses.
-    - pip install "pip-licenses>=4.3"
+    - pip install --no-cache-dir "pip-licenses>=4.3"
     - pip-licenses --format=json --output-file=pip-licenses.json
     - pip-licenses --format=plain-vertical
     - python ci-tooling/check_pip_licenses.py pip-licenses.json
@@ -563,7 +574,7 @@ test:pytest:
     # and live in requirements-dev.in, so the runtime lock no longer carries
     # them. The dev lock is a superset of the runtime tree, so installing it
     # here is safe on top of a cached .venv.
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # CI_NODE_INDEX is 1-based on this runner: pipeline #2517, the first run of
     # this split, uploaded test-results-1.xml and test-results-2.xml. Every
     # consumer below works in 0-based shard numbers, converted once here, so
@@ -716,7 +727,7 @@ test:formula_parity:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q
       src/tests/suite/test_sum_formula_parity.py
@@ -739,7 +750,7 @@ test:security_surface:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=30
       src/tests/auth
@@ -795,7 +806,7 @@ test:shuffled_order:
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=20
       --shuffle-seed "$SHUFFLE_SEED"
@@ -817,7 +828,7 @@ test:shuffled_order_serial:
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # ``-n0`` overrides pytest.ini's default ``-n auto``: the whole point of
     # this job is to run every file in ONE process so a leak from one file is
     # visible to all the later ones.
@@ -850,7 +861,7 @@ test:timing_under_load:
     # Busy-loop burners per CPU; >1 deliberately oversubscribes the scheduler.
     PLEXICHAT_LOAD_PER_CPU: "2"
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - |
       set -eu
       cpus=$(nproc)
@@ -931,7 +942,7 @@ test:database_backends:
     VALKEY_HOST: valkey
     VALKEY_PORT: "6379"
   script:
-    - pip install --require-hashes -r requirements/dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # ``-m`` overrides pytest.ini's addopts deselect so the
     # ``production_simulation`` cases (which are exactly the multi-worker
     # ones) run here. ``slow``/``performance`` stay out: they are duration
