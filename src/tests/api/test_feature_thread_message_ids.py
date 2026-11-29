@@ -182,9 +182,19 @@ async def test_scheduled_message_routes_stringify_ids(monkeypatch):
         def list_scheduled_messages(self, user_id, conv_id=None, status=None, limit=50):
             return [dict(row)]
 
+    class _DMServers:
+        """No backing server channel: rows stay author-scoped at read time."""
+
+        def get_channel_by_conversation(self, conversation_id):
+            return None
+
+        def has_permission(self, user_id, server_id, permission, channel_id):
+            return True
+
     monkeypatch.setattr(scheduled_module, "ScheduledMessageService", _ScheduledSvc)
     monkeypatch.setattr(scheduled_module.api, "get_db", lambda: object())
     monkeypatch.setattr(scheduled_module.api, "get_messaging", lambda: None)
+    monkeypatch.setattr(scheduled_module.api, "get_servers", lambda: _DMServers())
 
     body = scheduled_module.ScheduledMessageRequest(
         conversation_id=str(BIG), content="later", scheduled_at=1700000000003

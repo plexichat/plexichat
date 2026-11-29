@@ -37,6 +37,10 @@ class _DB:
     def execute(self, sql, params=(), auto_commit=True):
         pass
 
+    def execute_many(self, sql, params=(), auto_commit=True):
+        # create_poll writes its validated options in one batch.
+        pass
+
     def commit(self):
         pass
 

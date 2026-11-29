@@ -93,7 +93,11 @@ class TestPollResponseIds:
         import src.api.routes.polls as polls_module
 
         class _Polls:
-            def get_voters(self, poll_id, user_id):
+            def get_voters(self, poll_id, user_id, limit=None, offset=0):
+                # The voters route bounds and pages this attacker-growable
+                # roster; accept those forwarded params so the double matches
+                # the live route signature. Called directly (no DI), so the
+                # values are FastAPI Query defaults rather than ints here.
                 return [BIG, BIG + 1]
 
         monkeypatch.setattr(polls_module.api, "get_polls", lambda: _Polls())

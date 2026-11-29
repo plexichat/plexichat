@@ -103,7 +103,8 @@ class _Manager(VotingMixin):
     def _emit_poll_update(self, poll, actor_id, action):
         self.emitted.append((poll.id, actor_id, action))
 
-    def get_results(self, poll_id, user_id):
+    def get_results(self, poll_id, user_id, poll=None):
+        # change_vote passes its already-authorized poll row as a prefetch.
         return SimpleNamespace(poll_id=poll_id, user_id=user_id)
 
 
