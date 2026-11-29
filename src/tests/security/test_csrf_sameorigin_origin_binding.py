@@ -15,13 +15,22 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.api.middleware import policy_cache
+
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 
 def _run(extra_headers, method="POST", path="/api/v1/foo"):
     from src.api.middleware.authentication import AuthenticationMiddleware
 
-    headers = [(b"host", b"testserver"), (b"cookie", b"plexichat_token=abc123")]
+    # Every cookie-authenticated mutation must carry the custom marker: fetch
+    # metadata may only DENY, never GRANT. Supplying it here makes the cases
+    # below exercise the Origin/Referer binding rather than the marker gate.
+    headers = [
+        (b"host", b"testserver"),
+        (b"cookie", b"plexichat_token=abc123"),
+        (b"x-plexichat-request", b"1"),
+    ]
     headers.extend(extra_headers)
     scope = {
         "type": "http",
@@ -46,10 +55,19 @@ def _run(extra_headers, method="POST", path="/api/v1/foo"):
     fake_auth = MagicMock()
     fake_auth.verify_token.return_value = SimpleNamespace(user_id=7)
     fake_auth.is_api_access_token_required.return_value = False
+    # Host ``testserver`` is the allowlisted origin these cases present; the
+    # CORS allowlist is version-cached, so drop the snapshot before patching.
+    policy_cache.clear_static_policy_cache()
     with (
         patch("src.api.is_self_test_request", return_value=False),
         patch("src.api.get_auth", return_value=fake_auth),
         patch("src.api.get_db", return_value=None),
+        patch(
+            "utils.config.get",
+            lambda key, *a, **k: (
+                {"cors_origins": ["http://testserver"]} if key == "api" else {}
+            ),
+        ),
     ):
         asyncio.run(AuthenticationMiddleware(inner)(scope, receive, send))
     return scope, fake_auth

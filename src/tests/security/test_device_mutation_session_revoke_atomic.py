@@ -22,7 +22,10 @@ from src.utils import encryption
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 REVOKE_SQL = "UPDATE auth_sessions SET revoked = 1 WHERE device_id = ? AND user_id = ?"
-UNTRUST_SQL = "UPDATE auth_sessions SET revoked = 1 WHERE device_id IN"
+# The owner-bound untrust write is
+# ``UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND device_id IN ...``.
+# Match that exact prefix so the injection only arms on the write under test.
+UNTRUST_SQL = "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ? AND device_id IN"
 
 
 class _InjectedFailure(RuntimeError):
