@@ -173,6 +173,10 @@ cache:
     # instead of clone depth, so every Python job fetches all of it.
     GIT_DEPTH: "0"
   before_script:
+    # The cached apt lists were truncated by an out-of-space run and apt
+    # refuses to install from them; drop the cached copy before the helper
+    # restores it. Re-downloading the index is cheap next to a broken job.
+    - rm -rf .cache/apt/lists
     - . ci-tooling/apt-cache.sh
     - df -h / || true
     # A truncated apt index from an earlier out-of-space job makes apt refuse
@@ -251,6 +255,10 @@ lint:pre-commit:
         - .cache/apt
       policy: pull-push
   before_script:
+    # The cached apt lists were truncated by an out-of-space run and apt
+    # refuses to install from them; drop the cached copy before the helper
+    # restores it. Re-downloading the index is cheap next to a broken job.
+    - rm -rf .cache/apt/lists
     - . ci-tooling/apt-cache.sh
     - df -h / || true
     # A truncated apt index from an earlier out-of-space job makes apt refuse
