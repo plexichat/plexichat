@@ -130,7 +130,7 @@ artifacts:
 
 ### Suite apps
 
-`plexiscribe`, `plexiscript`, `plexistash`, and `plexisum` each expose `enabled` and `licensed_feature`. The document and code editors additionally expose size and participant limits; PlexiScript declares `allowed_languages`, `allowed_extensions`, and a `blocked_extensions` deny-list. The whiteboard block exposes `enabled`, `licensed_feature`, `max_participants`, `persist_ops`, `op_rate_per_sec`, and `native_format_version`. Suite work apps share the bounds validators in `src/core/suite/boundaries.py`; see the [Suite overview](../suite/README.md).
+`plexiscribe`, `plexiscript`, `plexistash`, and `plexisum` each expose `enabled` and `licensed_feature`. The document and code editors additionally expose size and participant limits; PlexiScript declares `allowed_languages`, `allowed_extensions`, and a `blocked_extensions` deny-list. The whiteboard block exposes `enabled`, `licensed_feature`, `max_participants`, `persist_ops`, `op_rate_per_sec`, and `native_format_version`. Suite work apps share the bounds validators in `src/core/suite/boundaries.py`; see the [Suite overview](../suite/).
 
 ### Voice and transcription
 
@@ -389,6 +389,6 @@ manager.delete(artifact.id)
 - [Feature overview](../features.md) — all Plexichat features.
 - [Voice API](../api/voice.md) and [voice configuration](../deployment/configuration/config-voice.md).
 - [Permissions](../end-user/permissions.md) and [admin RBAC](../admin/rbac.md).
-- [Suite overview](../suite/README.md) — workbooks and vaults.
+- [Suite overview](../suite/) — workbooks and vaults.
 - [Gateway opcodes](../websocket/opcodes.md) and [Gateway intents](../websocket/intents.md).
 - [Artifacts module reference](../../src/core/artifacts/README.md) and [transcription reference](../../src/core/artifacts/transcription/README.md).

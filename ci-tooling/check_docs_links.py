@@ -94,6 +94,20 @@ def check_page(
         target = (
             url[len(prefix) + 1 :] if prefix and url.startswith(prefix + "/") else url
         )
+        # A repository reference (``../../src/api/polls.py``, ``../README.md``,
+        # a Dockerfile, ``.env.example``) is not a docs page: the docs router
+        # serves markdown pages only, and the source path is linked by the
+        # repository browser, where it does resolve. Only enforce links whose
+        # target lives inside docs/; a docs page that points at a repository
+        # file is a deliberate citation, not a broken cross-reference.
+        target_path = target.split("#", 1)[0].split("?", 1)[0]
+        if target_path and not target_path.startswith("/"):
+            docs_root = (REPO_ROOT / "docs").resolve()
+            candidate = (path.parent / target_path).resolve()
+            try:
+                candidate.relative_to(docs_root)
+            except ValueError:
+                continue
         resolved = resolve_doc_link(target, routes, source_dir)
         if resolved is None:
             failures.append(

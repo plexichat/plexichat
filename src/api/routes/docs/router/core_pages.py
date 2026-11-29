@@ -69,6 +69,45 @@ class CorePagesMixin:
             "/default-config",
         )
 
+    async def docs_database(self, request: Request):
+        return await self._serve_page(
+            request, self._doc_path("database.md"), "Database", "/database"
+        )
+
+    async def docs_bots(self, request: Request):
+        return await self._serve_page(
+            request, self._doc_path("bots/index.md"), "Bot Development", "/bots"
+        )
+
+    async def docs_suite(self, request: Request):
+        return await self._serve_page(
+            request, self._doc_path("suite/README.md"), "PlexiSuite", "/suite"
+        )
+
+    async def docs_building_a_client(self, request: Request):
+        return await self._serve_page(
+            request,
+            self._doc_path("client-development/building-a-client.md"),
+            "Building a Client",
+            "/client-development/building-a-client",
+        )
+
+    async def docs_feature_route_hardening(self, request: Request):
+        return await self._serve_page(
+            request,
+            self._doc_path("feature-route-hardening.md"),
+            "Feature Route Hardening",
+            "/feature-route-hardening",
+        )
+
+    async def docs_claim_matrix(self, request: Request):
+        return await self._serve_page(
+            request,
+            self._doc_path("claim-matrix.md"),
+            "Claim Matrix",
+            "/claim-matrix",
+        )
+
     async def docs_errors(self, request: Request):
         return await self._serve_page(
             request, self._doc_path("errors.md"), "Errors", "/errors"

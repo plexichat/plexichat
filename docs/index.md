@@ -73,7 +73,7 @@ These defaults live in `src/config_defaults.py` and are mounted by `src/api/app.
 
 ### PlexiSuite and feature areas
 
-- [PlexiSuite](suite/README.md) — what the core platform owns, what each suite app owns, and the Stash and Sum domains.
+- [PlexiSuite](suite/) — what the core platform owns, what each suite app owns, and the Stash and Sum domains.
 - [Artifacts](features/artifacts.md) and [static client](features/static-client.md).
 
 ### Data and reference

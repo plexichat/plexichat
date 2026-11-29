@@ -203,7 +203,7 @@ Two patterns are supported:
 1. **TLS at the edge** (default and recommended). Keep the backend unpublishable to the internet and set `api.trust_x_forwarded_for` / `api.trusted_proxies` to your proxy addresses.
 2. **TLS at the backend**. Set `tls.enabled: true` with `tls.cert_path` and `tls.key_path` if you terminate TLS in the application itself.
 
-For a concrete, hardened baseline — real certificates, strict origins/CORS, an admin allowlist, required ClamAV scanning, least-privilege credentials, and audit settings — use the [hardened deployment profile](hardened.md) and its reference [Nginx configuration](hardened/nginx.hardened.conf). Review [Security best practices](../security.md) as well.
+For a concrete, hardened baseline — real certificates, strict origins/CORS, an admin allowlist, required ClamAV scanning, least-privilege credentials, and audit settings — use the [hardened deployment profile](hardened.md) and its reference `hardened/nginx.hardened.conf`. Review [Security best practices](../security.md) as well.
 
 ## Startup warm-up
 
