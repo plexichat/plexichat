@@ -218,20 +218,31 @@ class MessageIndexingMixin(SearchManagerBase):
                   AND (i.message_id IS NULL
                        OR m.updated_at > COALESCE(i.source_updated_at, 0))"""
 
+        # Seek by monotonic ``m.id`` instead of walking an OFFSET. Both modes
+        # filter on ``search_message_index`` rows that THIS loop updates: the
+        # incremental WHERE marks a row clean as soon as it is indexed, so the
+        # candidate set shrinks underneath an OFFSET cursor and page N silently
+        # skips rows the previous page just made clean. OFFSET also walks and
+        # discards every earlier row on each page, turning a full reindex into
+        # O(n^2) work. A keyset seek visits each candidate exactly once in O(n)
+        # and is stable across that shrinking predicate.
+        reindex_select = self._REINDEX_SELECT + " " + where
+        seek_clause = " AND m.id > ? ORDER BY m.id ASC LIMIT ?"
+
         indexed = 0
         pages = 0
-        offset = 0
+        last_id = 0
         while True:
             if should_cancel is not None and should_cancel():
                 raise ReindexCancelled()
 
             page = self._db.fetch_all(
-                self._REINDEX_SELECT + " " + where + " LIMIT ? OFFSET ?",
-                (page_size, offset),
+                reindex_select + seek_clause,
+                (last_id, page_size),
             )
             if not page:
                 break
-            offset += len(page)
+            last_id = int(page[-1]["id"])
 
             # Decrypt the page, hand it to the indexer in one batch, then
             # let both go out of scope. The plaintext lives only here.
