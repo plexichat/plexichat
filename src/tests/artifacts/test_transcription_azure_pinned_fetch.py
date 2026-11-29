@@ -61,21 +61,30 @@ def test_pinned_get_connects_to_approved_ip_with_host_and_sni():
             "validate_url_for_request",
             return_value=(PUBLIC_HOST, APPROVED_IP),
         ),
-        patch("httpx.get", return_value=sentinel) as mocked,
+        patch("httpx.Client") as mock_client_cls,
     ):
+        client = mock_client_cls.return_value.__enter__.return_value
+        client.request.return_value = sentinel
         result = _pinned_azure_get(
             PUBLIC_URL, headers={"Ocp-Apim-Subscription-Key": "k"}, timeout=7
         )
 
     assert result is sentinel
-    args, kwargs = mocked.call_args
-    request_url = args[0]
+    # The pinned connection must use the caller's timeout and must neither
+    # inherit proxy/trust-env settings nor follow redirects (both could
+    # re-resolve the host and defeat the pinning gate).
+    ctor_kwargs = mock_client_cls.call_args.kwargs
+    assert ctor_kwargs["timeout"] == 7
+    assert ctor_kwargs["trust_env"] is False
+    assert ctor_kwargs["follow_redirects"] is False
+    args, kwargs = client.request.call_args
+    assert args[0] == "GET"
+    request_url = args[1]
     assert APPROVED_IP in request_url
     assert PUBLIC_HOST not in request_url
     assert kwargs["headers"]["Host"] == PUBLIC_HOST
     assert kwargs["headers"]["Ocp-Apim-Subscription-Key"] == "k"
     assert kwargs["extensions"] == {"sni_hostname": PUBLIC_HOST}
-    assert kwargs["timeout"] == 7
 
 
 def test_pinned_get_refuses_when_dns_check_fails():
@@ -86,7 +95,7 @@ def test_pinned_get_refuses_when_dns_check_fails():
             "validate_url_for_request",
             side_effect=ValueError("resolves to a forbidden address"),
         ),
-        patch("httpx.get") as mocked,
+        patch("httpx.Client.request") as mocked,
     ):
         with pytest.raises(ValueError):
             _pinned_azure_get(PUBLIC_URL)
