@@ -271,29 +271,32 @@ def _parse_byte_range(range_header: Optional[str], size: int) -> tuple[int, int,
 
 
 def register_attachment_route(app: FastAPI) -> None:
-    """Register the attachment-serving endpoint on ``app``."""
+    """Register the attachment-serving endpoint on ``app``.
+
+    GET and HEAD are registered as two separate routes with explicit, distinct
+    operation IDs. FastAPI derives one ``operation_id`` per route (not per
+    method), so a single ``methods=["GET", "HEAD"]`` route emitted two schema
+    operations sharing one ID and produced ``UserWarning: Duplicate Operation
+    ID ...`` on every OpenAPI generation.
+    """
     # CORS is deliberately not assembled here. A signed URL is a bearer
     # credential and the body it unlocks is secret/one-time data; the
     # configured origin allowlist is applied centrally by CORSMiddleware
     # and SecurityHeadersMiddleware, so a handler cannot widen it.
 
-    @app.api_route(
-        "/api/v1/media/attachments/{filename:path}",
-        methods=["GET", "HEAD"],
-        summary="Serve attachment",
-        tags=["Media"],
-        responses={
-            200: {
-                "content": {"application/octet-stream": {}},
-                "description": "The attachment file content",
-            },
-            307: {"description": "Redirect to S3 storage"},
-            401: {"model": ErrorResponse, "description": "Not authenticated"},
-            403: {"model": ErrorResponse, "description": "Access denied"},
-            404: {"model": ErrorResponse, "description": "File not found"},
-            500: {"model": ErrorResponse, "description": "Internal server error"},
+    _attachment_path = "/api/v1/media/attachments/{filename:path}"
+    _attachment_responses = {
+        200: {
+            "content": {"application/octet-stream": {}},
+            "description": "The attachment file content",
         },
-    )
+        307: {"description": "Redirect to S3 storage"},
+        401: {"model": ErrorResponse, "description": "Not authenticated"},
+        403: {"model": ErrorResponse, "description": "Access denied"},
+        404: {"model": ErrorResponse, "description": "File not found"},
+        500: {"model": ErrorResponse, "description": "Internal server error"},
+    }
+
     async def serve_attachment(filename: str, request: Request):
         """Serve uploaded attachment files. Handles local and S3 storage with redirect optimization."""
         import src.api as api_module
@@ -757,3 +760,25 @@ def register_attachment_route(app: FastAPI) -> None:
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Internal server error"}},
             )
+
+    # Both routes point at the same handler, so the HEAD branch inside it still
+    # returns the exact same header-only response as before. The only change is
+    # that each method now owns its own OpenAPI operation ID.
+    app.add_api_route(
+        _attachment_path,
+        serve_attachment,
+        methods=["GET"],
+        operation_id="serve_attachment",
+        summary="Serve attachment",
+        tags=["Media"],
+        responses=_attachment_responses,
+    )
+    app.add_api_route(
+        _attachment_path,
+        serve_attachment,
+        methods=["HEAD"],
+        operation_id="serve_attachment_head",
+        summary="Serve attachment",
+        tags=["Media"],
+        responses=_attachment_responses,
+    )
