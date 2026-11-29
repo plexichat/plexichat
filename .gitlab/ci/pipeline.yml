@@ -135,6 +135,9 @@ variables:
 
 cache:
   - key:
+      # Bumped after a half-installed .venv was archived from an out-of-space
+      # job and restored by every later job, which then skipped its install.
+      prefix: venv-base-v2
       files:
         - requirements/base.txt
         - requirements/dev.txt
@@ -202,11 +205,16 @@ cache:
           ;;
       esac
     - |
-      if [ -d ".venv" ]; then
+      # A job that died mid-install can still upload its half-built .venv to
+      # the cache; trusting the directory alone then made every later job
+      # skip the install and fail on a missing module (yaml, pytest). Probe an
+      # import from the runtime lock and rebuild when the venv is unusable.
+      if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import yaml" >/dev/null 2>&1; then
         echo "Using cached virtual environment"
         source .venv/bin/activate
       else
         echo "Creating new virtual environment"
+        rm -rf .venv
         python -m venv .venv
         source .venv/bin/activate
         pip install --no-cache-dir --upgrade pip
@@ -281,11 +289,16 @@ lint:pre-commit:
           ;;
       esac
     - |
-      if [ -d ".venv" ]; then
+      # A job that died mid-install can still upload its half-built .venv to
+      # the cache; trusting the directory alone then made every later job
+      # skip the install and fail on a missing module (yaml, pytest). Probe an
+      # import from the runtime lock and rebuild when the venv is unusable.
+      if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import yaml" >/dev/null 2>&1; then
         echo "Using cached virtual environment"
         source .venv/bin/activate
       else
         echo "Creating new virtual environment"
+        rm -rf .venv
         python -m venv .venv
         source .venv/bin/activate
         pip install --no-cache-dir --upgrade pip
