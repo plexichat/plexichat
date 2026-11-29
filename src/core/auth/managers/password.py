@@ -414,6 +414,11 @@ class PasswordMixin(AuthManagerProtocol):
             "WHERE user_id = ? AND token_type = 'reset_password' AND used = 0",
             (user["id"],),
         )
+        # Timestamps are milliseconds (see ``_get_timestamp``); a bare
+        # ``+ 3600`` here would expire tokens ~3.6 seconds after issue. Derive
+        # both columns from one clock read so the recorded lifetime is exactly
+        # one hour instead of drifting by the millisecond between calls.
+        issued_at = self._get_timestamp()
         self._db.execute(
             "INSERT INTO auth_email_tokens (id, user_id, token_hash, token_type, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
             (
@@ -421,10 +426,8 @@ class PasswordMixin(AuthManagerProtocol):
                 user["id"],
                 token_hash,
                 "reset_password",
-                self._get_timestamp(),
-                # Timestamps are milliseconds (see ``_get_timestamp``); a bare
-                # ``+ 3600`` here would expire tokens ~3.6 seconds after issue.
-                self._get_timestamp() + 3600 * 1000,
+                issued_at,
+                issued_at + 3600 * 1000,
             ),
         )
         # L8: deliver a deep link (the client pre-fills ?token=) instead of a
