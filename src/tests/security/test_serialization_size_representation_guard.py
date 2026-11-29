@@ -236,17 +236,22 @@ def _find_measurements(source: str, path: str) -> list[Measurement]:
         for child in ast.iter_child_nodes(parent)
     }
 
-    # Track simple ``s = json.dumps(...)`` bindings for the two-step idiom.
-    stored: dict[str, list[ast.Call]] = {}
+    # Track simple ``s = json.dumps(...)`` bindings for the two-step idiom,
+    # scoped to the enclosing function. A module-wide map would let a
+    # serializer assigned to ``text`` in one function be misattributed to an
+    # unrelated ``len(text.encode())`` on raw text in another (e.g. the bounded
+    # Valkey reader), inventing a measurement site that does not exist.
+    stored: dict[tuple[str, str], list[ast.Call]] = {}
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Assign)
             and isinstance(node.value, ast.Call)
             and _is_serializer(node.value)
         ):
+            owner = _enclosing_function(node, parents)
             for target in node.targets:
                 if isinstance(target, ast.Name):
-                    stored.setdefault(target.id, []).append(node.value)
+                    stored.setdefault((owner, target.id), []).append(node.value)
 
     found: list[Measurement] = []
     for node in ast.walk(tree):
@@ -274,7 +279,9 @@ def _find_measurements(source: str, path: str) -> list[Measurement]:
         ):
             inner = inner.func.value
         if isinstance(inner, ast.Name):
-            candidates.extend(stored.get(inner.id, []))
+            candidates.extend(
+                stored.get((_enclosing_function(node, parents), inner.id), [])
+            )
 
         for call in candidates:
             found.append(
@@ -439,6 +446,37 @@ SITE_REGISTRY: dict[tuple[str, str, str], Site] = {
         "artifact_repo_json_dumps",
         "693f4c2a fix: the measured _json_dumps string IS the persisted op-log string.",
     ),
+    # -- bounded shared-tier / cross-worker write ceilings (default form)
+    (
+        "src/core/database/valkey_client/bounded_json.py",
+        "encode_bounded_json",
+        "json.dumps(value, separators=separators if separators is not None else (',', ':'), cls=cls)",
+    ): Site(
+        (
+            ("cls", "cls"),
+            ("separators", "separators if separators is not None else (',', ':')"),
+        ),
+        "self",
+        "The measured json.dumps text is the exact string written to the peer-writable shared Valkey tier; the caller-supplied separators and cls are forwarded verbatim to that write.",
+    ),
+    (
+        "src/core/events/manager.py",
+        "_bounded_cross_worker_data",
+        "json.dumps(data)",
+    ): Site(
+        (),
+        "self",
+        "Cross-worker size gate measures the default json.dumps form used when the bounded data is embedded in the envelope template; no separate persist representation exists.",
+    ),
+    (
+        "src/core/events/manager.py",
+        "_bounded_cross_worker_data",
+        "json.dumps(summary)",
+    ): Site(
+        (),
+        "self",
+        "The truncation summary is measured with the same default form it has in the cross-worker envelope; the loop drops keys until that measured form fits the byte ceiling.",
+    ),
     # -- documented compact-canonical / pretty sinks (same form on both sides)
     (
         "src/core/push/manager/delivery.py",
@@ -454,15 +492,13 @@ SITE_REGISTRY: dict[tuple[str, str, str], Site] = {
         "self",
         "APNs data value is measured as the exact default json.dumps string that is placed in the payload.",
     ),
-    (
-        "src/core/webhooks/delivery.py",
-        "_payload_serialized_size",
-        "json.dumps(payload, sort_keys=True, separators=(',', ':'))",
-    ): Site(
-        (("separators", "compact"), ("sort_keys", "True")),
-        "webhook_canonical",
-        "Compact canonical webhook bytes (sort_keys + compact separators) are what canonical_payload_bytes signs and sends.",
-    ),
+    # PERF 9c0414af8 moved the webhook size gate's ``len()`` behind
+    # ``_payload_canonical_bytes``, which caches the canonical bytes for the
+    # wire body. No ``len(json.dumps(...))`` site remains in
+    # ``_payload_serialized_size``, so the sweep no longer registers one. The
+    # compact-canonical form itself is pinned by ``canonical_payload_bytes``
+    # and the delivery-serialization runtime tests; PERSIST_FORMS keeps the
+    # sink pin for any future measurement added back in front of it.
     (
         "src/core/dsar/privacy.py",
         "_export_serialized_size",

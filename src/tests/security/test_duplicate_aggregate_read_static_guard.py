@@ -299,6 +299,10 @@ FOLD_FUNCTIONS = (
 #     INSERT count both filter app_applications by owner.
 #   * purge_user_notifications -- notif_notifications counted before and after
 #     the DELETE to report how many rows were purged.
+#   * register_command -- the fast-fail quota COUNT before the guarded INSERT
+#     and the authoritative re-count after a lost insert race both scope
+#     app_commands by application (guild or global). The aliases differ only so
+#     the error path cannot confuse the stale pre-check with the real count.
 # Entry = (rel_path, owning function, shared read key). Both reads must also be
 # plain COUNT(*) so a future concrete-metric duplicate in these functions is
 # still flagged rather than silently allowlisted.
@@ -312,6 +316,20 @@ _KNOWN_LEGITIMATE_COUNTS = {
         "core/erasure.py",
         "purge_user_notifications",
         (frozenset({"notif_notifications"}), (), ()),
+    ),
+    (
+        "core/applications/commands/registry.py",
+        "register_command",
+        (frozenset({"app_commands"}), ("application_id = ? and server_id = ?",), ()),
+    ),
+    (
+        "core/applications/commands/registry.py",
+        "register_command",
+        (
+            frozenset({"app_commands"}),
+            ("application_id = ? and server_id is null",),
+            (),
+        ),
     ),
 }
 

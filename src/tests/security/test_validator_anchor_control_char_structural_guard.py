@@ -607,6 +607,23 @@ DOCUMENTED_VALIDATORS: tuple[ValidatorSite, ...] = (
         "audience or authz decision.",
     ),
     ValidatorSite(
+        "ICE relay hostname label",
+        "src/core/voice/signaling/ice.py",
+        "_is_valid_hostname",
+        "relay candidate address / ICE validation",
+        "documented-loose",
+        ("_HOSTNAME_PATTERN", "match("),
+        "PERF-136 hoisted the anchored DNS-label regex to the immutable "
+        "module-level _HOSTNAME_PATTERN, so the bare match + $ now surfaces to "
+        "the sweep. The address reaches this validator only from "
+        "ICECandidateParser.parse(), which strips the candidate and rejects "
+        "every control byte via _has_control_chars() before grammar matching; "
+        "the strict ASCII label class also excludes NUL/control bytes. A "
+        "trailing newline cannot reach the match and the value never drives a "
+        "filesystem, DB, audience or authz decision. The exact pattern stays "
+        "pinned by the PERF-136 runtime tests.",
+    ),
+    ValidatorSite(
         "pepper hash envelope",
         "src/utils/encryption/pepper.py",
         "parse_envelope",
