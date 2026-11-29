@@ -34,7 +34,9 @@ def _user(user_id: int, username: str) -> SimpleNamespace:
 
 
 def _install(monkeypatch, *, bans, users, get_users_bulk=None):
-    servers_mod = SimpleNamespace(get_bans=lambda actor, sid: bans)
+    # The route forwards its bounded limit/offset page to the core manager;
+    # the double accepts (and ignores) those keyword arguments.
+    servers_mod = SimpleNamespace(get_bans=lambda actor, sid, **kwargs: bans)
     auth_mod = SimpleNamespace(
         get_users_bulk=get_users_bulk
         or (lambda ids: {uid: users[uid] for uid in ids if uid in users})

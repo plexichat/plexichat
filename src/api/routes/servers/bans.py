@@ -32,13 +32,17 @@ router = APIRouter()
 )
 async def get_server_bans(
     server_id: str,
+    # Keep the authenticated actor second: this handler is also invoked
+    # directly (tests and internal callers) as
+    # ``get_server_bans(server_id, current_user)``. FastAPI resolves every
+    # default by name, so the ordering does not affect dependency injection.
+    current_user: TokenInfo = Depends(get_current_user),
     # SECURITY: srv_bans is attacker-growable (one row per ban) and this
     # route loaded/serialized the entire list (plus a bulk user lookup
     # over every banned id) on every request. Bound both the page size
     # and how deep a caller may page. Internal no-limit callers are intact.
     limit: int = Query(200, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1_000_000),
-    current_user: TokenInfo = Depends(get_current_user),
 ) -> List[BanResponse]:
     # A bot token carries its owner's user_id; reject it before any identity-
     # based ban-list lookup so a bot cannot read its owner's moderation data.
