@@ -23,7 +23,7 @@ from .privacy import (
     assert_export_subject_active,
     ExportSubjectInactiveError,
 )
-from .security import InvalidExportInput, validate_export_id
+from .security import InvalidExportInput, bound_export_data, validate_export_id
 
 
 def _export_subject_is_active(db, user_id) -> bool:
@@ -578,6 +578,14 @@ class DSARHarvester:
             effective_config = get_dsar_config(self._config)
             collector = DataCollector(self._db, config=effective_config)
             data = collector.collect_all(user_id)
+            # Cap each collected category BEFORE any serialization. The
+            # harvester is the primary generation path; without this cap an
+            # oversized collection is fully pretty-printed to build the quota
+            # gate's envelope bytes only to be rejected afterwards. Manual
+            # generation already does this -- keep both paths in lockstep.
+            # Truncation marks the export incomplete so ``assert_export_ready``
+            # still fails closed and no artifact is written.
+            bound_export_data(data)
             # Bound generation and fail closed on partial collection. An
             # over-quota or incomplete export leaves the row 'failed'.
             # One full serialization for both the quota size gate and the
