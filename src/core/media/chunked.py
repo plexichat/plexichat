@@ -737,12 +737,19 @@ class ChunkedUploadManager:
             except Exception:
                 received = set()
 
-        # SECURITY: enforce the per-chunk size cap so a malicious client cannot
-        # declare a small total_size but stream unbounded data into the temp
-        # file, bypassing upload limits entirely.
+        # SECURITY: every chunk must carry exactly its expected byte length:
+        # ``min(chunk_size, total_size - offset)`` (the last chunk may be
+        # shorter than chunk_size). Rejecting only *oversized* chunks left a
+        # partial-upload hole: a client could send a single byte for every
+        # chunk index, still reach ``uploaded_chunks == total_chunks``, and
+        # have the session marked COMPLETED. Completion then reads the whole
+        # pre-allocated temp file, padding the missing bytes with zeros and
+        # accepting a file the client never actually uploaded. Enforcing the
+        # exact length here keeps completion honest and lets a client retry a
+        # rejected chunk with the full payload.
         offset = chunk_index * session.chunk_size
         max_len = min(session.chunk_size, session.total_size - offset)
-        if len(chunk_data) > max_len:
+        if len(chunk_data) != max_len:
             return ChunkUploadResult(
                 success=False,
                 session_id=session_id,
@@ -751,7 +758,7 @@ class ChunkedUploadManager:
                 total_chunks=session.total_chunks,
                 progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
                 is_complete=False,
-                error=f"Chunk size {len(chunk_data)} exceeds maximum of {max_len} bytes",
+                error=f"Chunk size {len(chunk_data)} does not match expected {max_len} bytes",
             )
 
         # Write chunk to temp file
@@ -877,7 +884,9 @@ class ChunkedUploadManager:
 
         # SECURITY: cap this chunk at its allowed length (chunk size, bounded
         # by the remaining bytes of the declared total) so oversized streams
-        # cannot bypass per-file size limits.
+        # cannot bypass per-file size limits, and require the FULL expected
+        # length so an under-length stream cannot mark a session COMPLETED and
+        # accept a zero-padded partial upload (same invariant as upload_chunk).
         offset = chunk_index * session.chunk_size
         max_len = min(session.chunk_size, session.total_size - offset)
         exceeded = False
@@ -929,7 +938,7 @@ class ChunkedUploadManager:
                 error=f"Write failed: {e}",
             )
 
-        if exceeded or bytes_written > max_len:
+        if exceeded or bytes_written != max_len:
             return ChunkUploadResult(
                 success=False,
                 session_id=session_id,
@@ -938,7 +947,7 @@ class ChunkedUploadManager:
                 total_chunks=session.total_chunks,
                 progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
                 is_complete=False,
-                error=f"Chunk exceeds maximum of {max_len} bytes",
+                error=f"Chunk size {bytes_written} does not match expected {max_len} bytes",
             )
 
         if chunk_checksum:

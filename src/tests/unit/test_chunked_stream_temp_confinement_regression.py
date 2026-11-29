@@ -60,8 +60,10 @@ def _session(temp_path):
         user_id=1,
         filename="chunk.bin",
         content_type="application/octet-stream",
-        total_size=100,
-        chunk_size=100,
+        # Match the 2-byte payload used by the "still accepts" test below: a
+        # chunk must now carry its full expected length to be recorded.
+        total_size=2,
+        chunk_size=2,
         total_chunks=1,
         uploaded_chunks=0,
         uploaded_bytes=0,
