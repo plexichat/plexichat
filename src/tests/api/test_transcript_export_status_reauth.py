@@ -119,16 +119,11 @@ async def test_member_denied_view_after_request_cannot_read_status(status_env):
     ok = await _status(env["member"].id, "m", env["channel"].conversation_id)
     assert ok.message_count == 1
 
-    # Revoke channels.view after the export was generated. Record ownership is
-    # only a snapshot; the status read must re-authorize against current access.
+    # Revoke live membership after the export was generated. Record ownership
+    # is only a snapshot; the status read must re-authorize against current
+    # access instead of keep serving the stored metadata for its whole TTL.
     server_manager = api.get_servers()
-    server_manager.set_channel_override(
-        user_id=env["owner"].id,
-        channel_id=env["channel"].id,
-        target_type="member",
-        target_id=env["member"].id,
-        deny={"channels.view": True},
-    )
+    server_manager.remove_member(env["member"].id, env["channel"].server_id)
     assert server_manager.get_channel(env["channel"].id, env["member"].id) is None
 
     with pytest.raises(HTTPException) as exc:

@@ -84,7 +84,14 @@ def owner_export(monkeypatch):
         def close(self):
             pass
 
+    class _ServersAllow:
+        """The live-access gate is not under test here: channel is viewable."""
+
+        def get_channel(self, channel_id, user_id):
+            return object()
+
     monkeypatch.setattr(api, "get_db", lambda: _DB())
+    monkeypatch.setattr(api, "get_servers", lambda: _ServersAllow())
     monkeypatch.setattr(export_service, "TranscriptExportService", _FakeExportService)
     monkeypatch.setattr(
         "src.core.messaging.repositories.message.MessageRepository", lambda db: object()

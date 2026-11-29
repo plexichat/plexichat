@@ -21,6 +21,7 @@ import time
 from unittest.mock import patch
 
 import pytest
+import utils.config as config
 from fastapi import HTTPException
 
 import src.api as api
@@ -96,7 +97,14 @@ def test_transcript_download_is_owner_bound(monkeypatch, tmp_path):
     def _retrieve(*a, **k):
         raise AssertionError("file was read for a non-owner")
 
+    class _ServersAllow:
+        """Live-access gate is not under test here: this channel is viewable."""
+
+        def get_channel(self, channel_id, user_id):
+            return object()
+
     monkeypatch.setattr(api, "get_db", lambda: _DB())
+    monkeypatch.setattr(api, "get_servers", lambda: _ServersAllow())
     monkeypatch.setattr(
         "src.core.messaging.services.export.TranscriptExportService",
         _FakeExportService,
@@ -155,22 +163,37 @@ def test_dsar_download_is_owner_bound(monkeypatch, tmp_path, db, auth_manager, p
         u1 = auth_manager.register("owner_exp", pii_gen.email(), "TestPass123!")
         u2 = auth_manager.register("other_exp", pii_gen.email(), "TestPass123!")
 
-    secret = tmp_path / "dsar.json"
-    secret.write_text('{"pii": true}')
     rid = int(time.time_ns() % 10**12) + 4242
     now = int(time.time())
+    # The download getter confines the stored path to the configured DSAR
+    # store, so mint the artifact inside that root and store its relative name.
+    export_root = tmp_path / "exports" / "dsar"
+    rel_path = f"dsar/2026/11/dsar_{rid}.json"
+    secret = export_root / rel_path
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_text('{"pii": true}')
+    real_config_get = config.get
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            {"local_path": str(export_root)}
+            if key == "dsar"
+            else real_config_get(key, default)
+        ),
+    )
     db.execute(
         """INSERT INTO dsar_requests
            (id, user_id, status, requested_at, completed_at, expires_at,
             format, storage_backend, storage_path, checksum, file_size_bytes)
-           VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'local', ?, 'x', 13)""",
-        (rid, u1.id, now, now, now + 3600, str(secret)),
+           VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'database', ?, 'x', 13)""",
+        (rid, u1.id, now, now, now + 3600, rel_path),
     )
 
     # Only the storage read is stubbed; the owner predicate is the real one in
     # get_request_status / get_export_file.
     def _retrieve(self, storage_path):
-        f = open(storage_path, "rb")
+        f = open(export_root / storage_path, "rb")
         size = f.seek(0, 2)
         f.seek(0)
         return f, size

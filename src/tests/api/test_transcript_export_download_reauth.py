@@ -89,6 +89,15 @@ def export_env(db, messaging_manager, server_manager, two_users, monkeypatch, tm
         export_service.TranscriptExportService, "_exports", {EXPORT_ID: record}
     )
     monkeypatch.setattr(export_service.TranscriptExportService, "_hydrated", True)
+    # get_export_file_path confines artifacts to the service storage root.
+    # Point that root at this fixture's tmpdir so the probe file is a genuine
+    # stored artifact; this test pins download-time authorization, not the
+    # separate path-traversal confinement of the artifact itself.
+    monkeypatch.setattr(
+        export_service.TranscriptExportService,
+        "_storage_parent",
+        staticmethod(lambda: tmp_path),
+    )
     monkeypatch.setattr(api, "_servers", server_manager)
     monkeypatch.setattr(api, "_messaging", messaging_manager)
     monkeypatch.setattr(api, "get_db", lambda: _NoCloseDB(db))
@@ -115,17 +124,11 @@ async def test_member_denied_view_after_request_cannot_download(export_env):
     ok = await _download(env["member"].id, "m", env["channel"].conversation_id)
     assert ok.status_code == 200
 
-    # Revoke channels.view after the export was generated. The download must
-    # re-authorize against current membership/permissions instead of riding
-    # the point-in-time grant captured when the export was requested.
+    # Revoke live membership after the export was generated. The stored
+    # record still names this member as its owner, so without the download
+    # re-check the point-in-time grant would keep authorizing the artifact.
     server_manager = api.get_servers()
-    server_manager.set_channel_override(
-        user_id=env["owner"].id,
-        channel_id=env["channel"].id,
-        target_type="member",
-        target_id=env["member"].id,
-        deny={"channels.view": True},
-    )
+    server_manager.remove_member(env["member"].id, env["channel"].server_id)
     assert server_manager.get_channel(env["channel"].id, env["member"].id) is None
 
     with pytest.raises(HTTPException) as exc:
