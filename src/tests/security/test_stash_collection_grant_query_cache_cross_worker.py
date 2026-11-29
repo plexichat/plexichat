@@ -63,6 +63,20 @@ def db(tmp_path):
     Database.reset()
     instance = Database()
     instance.connect()
+    # _collection_grant_permissions appends GRANT_ISSUER_ACTIVE_SQL and
+    # GRANT_SUBJECT_ACTIVE_SQL, which re-check the issuer and the grantee in
+    # auth_users. The isolated fixture only needs the columns those subqueries
+    # read; live rows keep the collection grant authoritative.
+    instance.execute(
+        "CREATE TABLE auth_users ("
+        "id INTEGER PRIMARY KEY, account_locked INTEGER DEFAULT 0, "
+        "deletion_status TEXT DEFAULT 'active')"
+    )
+    instance.execute(
+        "INSERT INTO auth_users (id, account_locked, deletion_status) "
+        "VALUES (?, 0, 'active'), (?, 0, 'active')",
+        (1, int(_SUBJECT_ID)),
+    )
     instance.execute(
         "CREATE TABLE stash_collection_grants ("
         "id INTEGER PRIMARY KEY, collection_id INTEGER NOT NULL, "
@@ -155,7 +169,7 @@ def test_sibling_revoke_is_not_masked_by_warm_query_cache(db):
 
 def test_revoked_collection_grant_denies_inherited_access_despite_warm_cache(db):
     mgr = _probe(db)
-    item = {"collection_id": _COLLECTION_ID}
+    item = {"id": _COLLECTION_ID, "collection_id": _COLLECTION_ID}
     assert mgr._collection_granted(item, 982002, "edit") is True
 
     warm = db.fetch_all(_GRANT_SQL, _GRANT_PARAMS)

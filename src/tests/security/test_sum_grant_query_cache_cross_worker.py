@@ -60,6 +60,18 @@ def db(tmp_path):
     Database.reset()
     instance = Database()
     instance.connect()
+    # _grant_permissions appends GRANT_ISSUER_ACTIVE_SQL, which re-checks the
+    # grant issuer in auth_users. The isolated fixture only needs the columns
+    # that subquery reads; a live issuer row keeps the grant authoritative.
+    instance.execute(
+        "CREATE TABLE auth_users ("
+        "id INTEGER PRIMARY KEY, account_locked INTEGER DEFAULT 0, "
+        "deletion_status TEXT DEFAULT 'active')"
+    )
+    instance.execute(
+        "INSERT INTO auth_users (id, account_locked, deletion_status) "
+        "VALUES (1, 0, 'active')"
+    )
     instance.execute(
         "CREATE TABLE sum_grants ("
         "id INTEGER PRIMARY KEY, workbook_id INTEGER NOT NULL, "

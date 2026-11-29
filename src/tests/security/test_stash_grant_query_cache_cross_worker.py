@@ -37,7 +37,29 @@ _SUBJECT_ID = "981002"
 _GRANT_ID = 981_003
 
 
+def _ensure_active_user(db, user_id, username):
+    """Seed a live auth_users row for a grant issuer/subject.
+
+    GRANT_ISSUER_ACTIVE_SQL / GRANT_SUBJECT_ACTIVE_SQL re-check both the
+    issuer and the grantee in auth_users, so the probe needs authoritative
+    active rows for those ids. The shared ``db`` fixture supplies the full
+    migrated schema (including the NOT NULL password_hash/permissions
+    columns) but no row for the probe's ids.
+    """
+    db.execute(
+        "INSERT INTO auth_users "
+        "(id, username, password_hash, permissions, created_at, updated_at, "
+        "account_locked, deletion_status) "
+        "VALUES (?, ?, 'probe-hash', '[]', 0, 0, 0, 'active') "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "account_locked = 0, deletion_status = 'active'",
+        (int(user_id), username),
+    )
+
+
 def _seed(db):
+    _ensure_active_user(db, 1, "stash_grant_probe_issuer")
+    _ensure_active_user(db, int(_SUBJECT_ID), "stash_grant_probe_subject")
     db.execute("DELETE FROM stash_grants WHERE item_id = ?", (_ITEM_ID,))
     db.execute("DELETE FROM stash_items WHERE id = ?", (_ITEM_ID,))
     db.execute(

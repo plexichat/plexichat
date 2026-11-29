@@ -38,6 +38,10 @@ from src.core.database.core.execution import (
 pytestmark = [pytest.mark.unit, pytest.mark.security, pytest.mark.auth]
 
 _TICKET_ID = 983_001
+# A plain id is enough here: these probes only exercise the ticket's single-use
+# flag. The ``test_user`` fixture would drag in auth.setup(), which needs a
+# fully initialized auth_users schema/pepper unrelated to the query cache.
+_USER_ID = 1
 _TICKET_SQL = "SELECT * FROM auth_ws_tickets WHERE id = ?"
 _TICKET_PARAMS = (_TICKET_ID,)
 _CACHE_KEY = f"one:{_TICKET_SQL}:{_TICKET_PARAMS}"
@@ -164,7 +168,7 @@ def test_sibling_consumption_is_not_masked_by_warm_query_cache(db):
     )
 
 
-def test_warm_used_zero_row_cannot_mask_sibling_consumption(db, test_user):
+def test_warm_used_zero_row_cannot_mask_sibling_consumption(db):
     db.execute(
         "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
@@ -175,7 +179,7 @@ def test_warm_used_zero_row_cannot_mask_sibling_consumption(db, test_user):
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
         "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID, test_user.id),
+        (_TICKET_ID, _USER_ID),
     )
     _force_stale(
         db,
@@ -218,7 +222,7 @@ def test_auth_state_ticket_read_does_not_populate_query_cache(db):
         )
 
 
-def test_ws_ticket_read_does_not_populate_query_cache(db, test_user):
+def test_ws_ticket_read_does_not_populate_query_cache(db):
     db.execute(
         "CREATE TABLE IF NOT EXISTS auth_ws_tickets ("
         "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, session_id INTEGER, "
@@ -229,7 +233,7 @@ def test_ws_ticket_read_does_not_populate_query_cache(db, test_user):
         "INSERT OR REPLACE INTO auth_ws_tickets "
         "(id, user_id, session_id, ticket_hash, created_at, expires_at, used) "
         "VALUES (?, ?, 2, 'ticket-hash', 0, 9999999999999, 0)",
-        (_TICKET_ID, test_user.id),
+        (_TICKET_ID, _USER_ID),
     )
     with db._query_cache_lock:
         db._query_cache.clear()
