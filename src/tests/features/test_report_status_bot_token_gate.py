@@ -25,6 +25,12 @@ def test_bot_token_rejected_before_database_access(monkeypatch):
         raise AssertionError("database must not be touched for a bot credential")
 
     monkeypatch.setattr(reports_route.api, "get_db", no_db)
+    # The host perimeter is an independent in-handler guard; keep this test
+    # scoped to the human-token requirement (and its "before database access"
+    # guarantee) by neutralising it for this direct handler invocation.
+    monkeypatch.setattr(
+        reports_route, "check_host_restriction", lambda *args, **kwargs: None
+    )
 
     bot_owner = SimpleNamespace(user_id=4242, token_type="bot")
     with pytest.raises(HTTPException) as exc:

@@ -89,6 +89,13 @@ def _admin() -> Any:
 def _wire_db(monkeypatch):
     holder: dict[str, _ScopeDB] = {}
     monkeypatch.setattr(api, "get_db", lambda: holder["db"])
+    # This suite isolates the audit sink and the human-token/scope gate. The
+    # admin host perimeter is a separate in-handler guard; neutralise it here
+    # so a direct handler call with a bare request reaches the code under test
+    # (the same approach every other admin-route unit test uses).
+    monkeypatch.setattr(
+        reports_route, "check_host_restriction", lambda *args, **kwargs: None
+    )
     clear_session_roles()
     return holder
 

@@ -76,7 +76,16 @@ def _patch_sleeping_checker(monkeypatch, unsafe=()):
         await asyncio.sleep(_LATENCY)
         return url not in unsafe
 
-    monkeypatch.setattr("src.api.routes.features.reports._is_safe_url_async", _check)
+    # Patch the globals of the exact function under test. A dotted string
+    # target is resolved by walking ``src.api.routes``'s attributes at call
+    # time; other tests in the full suite replace/reload that package (see the
+    # automod SSRF import-isolation test), so the string form can resolve to a
+    # stale package without a ``features`` attribute. The function's own
+    # globals are what the handler reads, so patch that dict directly -- it
+    # stays correct even if the module object is reloaded or re-imported.
+    monkeypatch.setitem(
+        submit_enhanced_report.__globals__, "_is_safe_url_async", _check
+    )
     return calls
 
 

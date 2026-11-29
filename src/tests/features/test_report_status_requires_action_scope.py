@@ -17,6 +17,7 @@ import pytest
 from fastapi import HTTPException
 
 import src.api as api
+from src.api.routes.features import reports as reports_route
 from src.api.routes.features.reports import (
     ReportStatusUpdateRequest,
     update_report_status,
@@ -77,6 +78,12 @@ class _ScopeDB:
 def _wire_db(monkeypatch):
     holder: dict[str, _ScopeDB] = {}
     monkeypatch.setattr(api, "get_db", lambda: holder["db"])
+    # The admin host perimeter is a separate in-handler guard with its own
+    # suite. Neutralise it so this direct call isolates the ``reports.action``
+    # role gate (and the still-enforced admin-membership gate).
+    monkeypatch.setattr(
+        reports_route, "check_host_restriction", lambda *args, **kwargs: None
+    )
     clear_session_roles()
     return holder
 

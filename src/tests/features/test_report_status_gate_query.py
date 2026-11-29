@@ -23,6 +23,20 @@ from src.core.admin.request_roles import clear_session_roles
 ADMIN_ID = 4242
 
 
+@pytest.fixture(autouse=True)
+def _bypass_host_gate(monkeypatch):
+    """Keep these single-query gate tests focused on the gate itself.
+
+    ``update_report_status`` now stacks the admin host perimeter ahead of the
+    gate query. That guard is exercised by its own suite; patching it here lets
+    a direct handler call reach the 403-before-validation / 404-after-validation
+    ordering under test without needing a fully populated ASGI request.
+    """
+    monkeypatch.setattr(
+        reports_route, "check_host_restriction", lambda *args, **kwargs: None
+    )
+
+
 class _DB:
     def begin_transaction(self):
         import contextlib
