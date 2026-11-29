@@ -67,6 +67,16 @@ _REPORT_TEXT_FIELDS = (
     "message_content",
     "admin_notes",
     "resolution",
+    # The enhanced pipeline stores evidence links as JSON in
+    # ``reports.evidence_ids``. Submission rejects credentials in a URL
+    # authority but a token in a query string survives validation; the
+    # detail read already redacts these columns, while this moderator list
+    # served the same rows verbatim. Apply the same read-time guard here so a
+    # pasted credential in a legacy row cannot reach any reports.read admin.
+    # ``evidence_urls`` is included for parity with the detail read and the
+    # legacy message/user report tables.
+    "evidence_ids",
+    "evidence_urls",
 )
 
 # Free-text columns on the legacy message/user report rows served by the
