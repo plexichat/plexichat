@@ -22,6 +22,7 @@ import src.api as api
 import src.api.websocket as ws_module
 from src.api.routes import reactions as routes
 from src.core.database.cache.request_local import request_cache_scope
+from src.core.events import gateway_emit
 
 pytestmark = pytest.mark.unit
 
@@ -122,6 +123,17 @@ async def test_post_write_event_reuses_the_gate_resolution(monkeypatch):
     monkeypatch.setattr(ws_module, "is_setup", lambda: True)
     monkeypatch.setattr(ws_module, "get_dispatcher", lambda: recorder)
 
+    # The event helper delegates its audience to the shared resolver. Stub only
+    # that boundary: this test measures the conversation-id memo, not the
+    # channel-view / block audience walk (pinned in its own suite).
+    resolver_calls = []
+
+    def _resolve(channel_id, *, actor_id=None, **kwargs):
+        resolver_calls.append((channel_id, actor_id))
+        return [OTHER_USER]  # the resolver excludes the actor itself
+
+    monkeypatch.setattr(gateway_emit, "resolve_channel_event_recipients", _resolve)
+
     with request_cache_scope():
         # Gate side of the request.
         routes._resolve_reaction_conversation_id(reactions, USER, MESSAGE)
@@ -129,7 +141,9 @@ async def test_post_write_event_reuses_the_gate_resolution(monkeypatch):
         await routes._dispatch_reaction_event("add", USER, MESSAGE, CHANNEL, "👍")
 
     assert reactions.calls == [(MESSAGE,)]
+    assert resolver_calls == [(CHANNEL, USER)]
     assert len(recorder.dispatched) == 1
+    assert recorder.dispatched[0][1] == [OTHER_USER]
 
 
 def test_before_and_after_call_counts():
