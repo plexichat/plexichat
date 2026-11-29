@@ -399,6 +399,17 @@ BULK_OPS: tuple[BulkOp, ...] = (
         "connection user_id, and the downstream handler deletes temporary "
         "memberships with WHERE user_id = ? AND is_temporary = 1.",
     ),
+    BulkOp(
+        "mark channels read bulk",
+        "src/core/notifications/manager/feed.py",
+        "mark_channels_read_bulk",
+        "self_scoped",
+        ("WHERE user_id = ?", "notif_notifications"),
+        "Batched notification ACK: both the grouped read and the read=1 UPDATE "
+        "are bounded by the caller's user_id and the requested channel ids, so "
+        "one viewer can never mark another user's notifications read. Counter "
+        "decrements and update events follow the same scoped rows.",
+    ),
     # -- callers are gated ---------------------------------------------------
     BulkOp(
         "set feature settings bulk",
@@ -885,16 +896,40 @@ BULK_OPS: tuple[BulkOp, ...] = (
         "the per-role form, and any anomaly returns an empty map so the caller "
         "falls back to the authoritative scalar helper. No state is changed.",
     ),
+    # -- read-only set-based helpers registered after the bulk campaign ------
     BulkOp(
-        "poll results bulk hydration",
-        "src/core/polls/manager/reading.py",
-        "get_results_bulk",
+        "users exist bulk",
+        "src/core/notifications/manager/helpers.py",
+        "users_exist_bulk",
         "allowlist",
-        ("get_messages_by_ids", "_can_view_poll_message_obj"),
-        "Read-only batched hydration for one viewer: the whole chunk goes "
-        "through a participant-gated message lookup and the same live "
-        "channel-view gate, inaccessible polls map to None, and lookup failures "
-        "fail closed for the chunk. No durable write is performed.",
+        ("auth_users", "get_users_bulk"),
+        "Read-only batched existence check over caller-supplied ids: the ids are "
+        "deduplicated and chunked, the same auth_users table/ bulk resolver as "
+        "the scalar helper is used, and any backend failure returns None so the "
+        "caller falls back to the exact per-user check. No state is mutated and "
+        "no existence verdict is guessed.",
+    ),
+    BulkOp(
+        "connections bulk read",
+        "src/core/plexijoin/manager.py",
+        "get_connections_bulk",
+        "allowlist",
+        ("plexijoin_connections", "bound_id"),
+        "Read-only bounded IN lookup of federation connections: every requested "
+        "id is bound/validated and rows outside the requested set are discarded "
+        "fail-closed, so the fan-out cannot be widened; a failed chunk "
+        "contributes no connections. No durable state is changed.",
+    ),
+    BulkOp(
+        "user tokens bulk read",
+        "src/core/push/manager/tokens.py",
+        "get_user_tokens_bulk",
+        "allowlist",
+        ("push_tokens", "by_user"),
+        "Read-only chunked device-token lookup keyed strictly to the requested "
+        "user ids: rows whose owner is outside that set are skipped, so no "
+        "recipient can pick up another user's credentials. Decryption and "
+        "failure semantics match the scalar path and no state is mutated.",
     ),
 )
 

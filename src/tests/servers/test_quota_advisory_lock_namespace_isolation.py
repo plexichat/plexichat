@@ -126,11 +126,19 @@ _SHARED_LOCK_PATHS = {
         "core/servers/manager/scheduled_event_ops.py",  # delete_event re-check
         "core/servers/handlers/roles/crud.py",  # update_role / delete_role
         "core/servers/handlers/roles/assignments.py",  # role grants / revokes
+        # Permission-based check-then-write sites added after the guard: they
+        # re-run the gate under the same RBAC namespace so a role change cannot
+        # race their write. Register them here rather than letting the
+        # "every lock is registered" sweep fail closed on a new call site.
+        "core/servers/handlers/members/crud.py",  # member mutation re-check
+        "core/servers/handlers/roles/overrides.py",  # role override re-check
     },
     143: {
         "core/servers/manager/server_ops.py",  # update_server re-check
         "core/servers/handlers/roles/crud.py",  # update_role / delete_role
         "core/servers/handlers/roles/assignments.py",  # role grants / revokes
+        "core/servers/handlers/channel_handler.py",  # channel update/delete re-check
+        "core/servers/handlers/roles/overrides.py",  # role override re-check
     },
 }
 
@@ -188,6 +196,55 @@ def _const_ints(tree, name):
     return values
 
 
+def _namedtuple_fields(tree, name):
+    """Field names of a NamedTuple class, in declaration order."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == name:
+            return [
+                stmt.target.id
+                for stmt in node.body
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            ]
+    return []
+
+
+def _namespace_from_attr(tree, expr):
+    """Resolve ``guard.lock_ns`` when ``guard`` is built from a NamedTuple.
+
+    The sticker pack quotas used to assign ``lock_ns = 121`` / ``= 122`` to a
+    function-local variable, which :func:`_const_ints` resolved. A later
+    refactor groups the SQL, params, namespace and key into a ``_QuotaGuard``
+    namedtuple and the lock site now reads ``quota.lock_ns``. Without this
+    resolution the 121/122 bands vanish from the sweep entirely, so a future
+    collision with soundboard (120), reaction (103) or another quota would pass
+    the distinctness check silently. Resolve the attribute back to the values
+    passed to the constructor (positional by field order, or by keyword).
+    """
+    base = expr.value
+    if not isinstance(base, ast.Name):
+        return set()
+    values = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if not any(isinstance(t, ast.Name) and t.id == base.id for t in targets):
+            continue
+        call = node.value
+        if not isinstance(call, ast.Call):
+            continue
+        cls_name = call.func.id if isinstance(call.func, ast.Name) else None
+        fields = _namedtuple_fields(tree, cls_name) if cls_name else []
+        if expr.attr in fields:
+            idx = fields.index(expr.attr)
+            if idx < len(call.args):
+                values |= _namespace_from_expr(tree, call.args[idx])
+        for kw in call.keywords:
+            if kw.arg == expr.attr:
+                values |= _namespace_from_expr(tree, kw.value)
+    return values
+
+
 def _namespace_from_expr(tree, expr):
     """Return the set of first-key values an expression can produce."""
     if isinstance(expr, ast.Constant) and isinstance(expr.value, int):
@@ -199,6 +256,8 @@ def _namespace_from_expr(tree, expr):
             return {left.value, left.value + 1}
     if isinstance(expr, ast.Name):
         return _const_ints(tree, expr.id)
+    if isinstance(expr, ast.Attribute):
+        return _namespace_from_attr(tree, expr)
     return set()
 
 
