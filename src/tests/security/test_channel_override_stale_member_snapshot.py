@@ -57,6 +57,17 @@ def recorded(monkeypatch):
         def execute(self, *a, **k):
             return None
 
+        def begin_transaction(self):
+            import contextlib
+
+            return contextlib.nullcontext(self)
+
+        def rollback(self):
+            pass
+
+        def commit(self):
+            pass
+
     class _Manager:
         def _permission_cache_key(self, prefix, key):
             if (

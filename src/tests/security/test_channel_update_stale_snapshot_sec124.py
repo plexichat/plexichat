@@ -32,6 +32,17 @@ class _Db:
     def execute(self, *a, **k):
         return None
 
+    def begin_transaction(self):
+        import contextlib
+
+        return contextlib.nullcontext(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
 
 class _Manager:
     _channel_cache_prefix = "srv_channel:"
