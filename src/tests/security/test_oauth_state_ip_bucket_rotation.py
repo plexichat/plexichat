@@ -167,7 +167,7 @@ def test_genuinely_distinct_ip_keeps_its_own_bucket(monkeypatch) -> None:
 
 
 def test_malformed_ip_sources_share_one_invalid_bucket() -> None:
-    from src.core.ratelimit.manager.principals import INVALID_IP_PRINCIPAL
+    from src.core.auth.rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
 
     db = _DB()
     manager = _manager(db)
@@ -179,4 +179,4 @@ def test_malformed_ip_sources_share_one_invalid_bucket() -> None:
     assert succeeded == CAP, (
         f"rotated malformed sources minted {succeeded} independent buckets"
     )
-    assert set(db.stored_ips()) == {INVALID_IP_PRINCIPAL}, db.stored_ips()
+    assert set(db.stored_ips()) == {UNKNOWN_IP_PRINCIPAL}, db.stored_ips()

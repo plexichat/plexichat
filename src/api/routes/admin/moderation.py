@@ -1568,7 +1568,7 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
     # automated moderation runs and which AI backend receives moderated
     # content).  It used to discard the token-authenticated admin id and
     # leave no row in the dual file/DB audit log, so neither the actor nor
-    # the changed fields were recoverable.  ``config.modify`` is one of the
+    # the changed fields were recoverable.  ``config.update`` is one of the
     # privileged action identifiers that forces the DB audit sink even
     # when an operator disabled DB logging.  Only server-derived, bounded
     # values are recorded: caller-supplied URLs and API keys are never
@@ -1576,13 +1576,13 @@ async def update_automod_config(body: AutomodConfigUpdateRequest, request: Reque
     log_admin_mutation(
         request,
         admin_id,
-        "config.modify",
+        "config.update",
         "config",
         None,
         {
-            "area": "automod",
-            "enabled": bool(current.get("enabled", True)),
-            "ai_configured": bool(current.get("ai")),
+            "config_key": "automod",
+            "enabled": body.enabled,
+            "ai_keys_changed": sorted(body.ai) if body.ai else [],
         },
     )
     try:

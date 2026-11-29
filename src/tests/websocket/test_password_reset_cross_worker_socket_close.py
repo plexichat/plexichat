@@ -136,7 +136,7 @@ def test_password_reset_publishes_bounded_revocation_event(monkeypatch):
     assert all(e["t"] == "SECURITY_ALERT" for e in bus.envelopes)
     assert all(e["u"] == [42] for e in bus.envelopes)
     assert all(e["d"]["user_id"] == "42" for e in bus.envelopes)
-    assert all(e["d"]["action"] == "password_change" for e in bus.envelopes)
+    assert all(e["d"]["action"] == "session_revoked" for e in bus.envelopes)
     assert all(e["d"]["detail"]["revoke"] is True for e in bus.envelopes)
     sizes = [len(e["d"]["detail"]["session_ids"]) for e in bus.envelopes]
     assert sizes and max(sizes) <= password_mod._MAX_PASSWORD_RESET_REVOCATION_SESSIONS

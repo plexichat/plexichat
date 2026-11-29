@@ -78,7 +78,7 @@ def _state_ip_bucket(ip_address: Optional[str]) -> Optional[str]:
     case, IPv4-mapped forms, zone ids) and get a fresh ``max_states_per_ip``
     budget for every spelling. Fold every source through the shared principal
     normalizer instead, and collapse anything unusable onto
-    ``INVALID_IP_PRINCIPAL`` so malformed input cannot select a caller-chosen
+    ``UNKNOWN_IP_PRINCIPAL`` so malformed input cannot select a caller-chosen
     bucket either.
 
     A genuinely absent IP (``None``) keeps the historic "no IP, no cap, NULL
@@ -92,6 +92,7 @@ def _state_ip_bucket(ip_address: Optional[str]) -> Optional[str]:
     """
     # Imported lazily: src.core.ratelimit.__init__ reads app config at import
     # time, which is not set up when this module is imported by the auth stack.
+    from src.core.auth.rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
     from src.core.ratelimit.manager.principals import (
         INVALID_IP_PRINCIPAL,
         normalise_ip_address,
@@ -99,7 +100,10 @@ def _state_ip_bucket(ip_address: Optional[str]) -> Optional[str]:
 
     if ip_address is None:
         return None
-    return normalise_ip_address(ip_address) or INVALID_IP_PRINCIPAL
+    normalised = normalise_ip_address(ip_address)
+    if normalised in (None, INVALID_IP_PRINCIPAL):
+        return UNKNOWN_IP_PRINCIPAL
+    return normalised
 
 
 def _ip_advisory_lock_pair(ip_address: str) -> Tuple[int, int]:
@@ -137,7 +141,7 @@ def _state_ip_principal(ip_address: Optional[str]) -> Optional[str]:
     # (once through the bucket normalizer, again through the rate-limit
     # principal, which maps the sentinel itself to "unknown") would store and
     # count different keys, so rotated junk spellings would each get a fresh
-    # budget instead of sharing the invalid-ip floor.
+    #     budget instead of sharing the shared unknown-IP floor.
     return _state_ip_bucket(ip_address)
 
 

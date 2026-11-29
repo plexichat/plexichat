@@ -86,11 +86,11 @@ def test_automod_config_write_audits_server_actor(monkeypatch):
     args, _kwargs = seen[0]
     assert args[0].__class__.__name__ == "_Req"
     assert args[1] == _ADMIN_ID
-    assert args[2] == "config.modify"
+    assert args[2] == "config.update"
     assert args[3] == "config"
     details = args[5]
-    assert details["area"] == "automod"
+    assert details["config_key"] == "automod"
     assert details["enabled"] is False
-    assert details["ai_configured"] is True
+    assert details["ai_keys_changed"] == ["custom"]
     assert "s3cr3t-audit-probe" not in repr(details)
     assert "https://mod.example/moderate" not in repr(details)
