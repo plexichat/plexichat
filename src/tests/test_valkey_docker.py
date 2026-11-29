@@ -289,7 +289,7 @@ class TestRealValkeyCacheLayer:
 
         # The Lua script sets the TTL on the first INCR; without it the
         # counter would persist and rate-limit the caller forever.
-        ttl = valkey_client.ttl("ratelimit:docker:window")
+        ttl = valkey_client.ttl("counter:docker:window")
         assert 0 < ttl <= 45
 
     def test_presence_and_session_helpers(self, valkey_client):
