@@ -29,14 +29,32 @@ def test_app(
     from src.api.app import create_app
     import src.api as api
 
+    # These are process-wide module globals. Restore them on teardown so a
+    # wired messaging/auth module does not leak into later suites: the gateway
+    # dispatcher's live auth gate reads ``api.get_messaging()`` and would
+    # otherwise reject every recipient of a channel-scoped frame once an API
+    # test has run in the same process.
+    global_names = (
+        "_auth",
+        "_messaging",
+        "_servers",
+        "_presence",
+        "_relationships",
+    )
+    originals = {name: getattr(api, name) for name in global_names}
+
     api._auth = auth_manager
     api._messaging = messaging_manager
     api._servers = server_manager
     api._presence = presence_manager
     api._relationships = rel_manager
 
-    app = create_app()
-    return app
+    try:
+        app = create_app()
+        yield app
+    finally:
+        for name, value in originals.items():
+            setattr(api, name, value)
 
 
 @pytest.fixture
