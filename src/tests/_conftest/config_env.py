@@ -3,11 +3,25 @@
 import os
 import tempfile
 
-import utils.config as config
-import utils.logger as logger
-import utils.version as version
-from src.core.auth import passwords as _auth_passwords
-from src.core.database import Database
+# Isolate the real home/keyring tree BEFORE importing any application module.
+# Several modules capture ``Path.home() / ".plexichat" / "data"`` in a
+# module-level constant at import time -- notably
+# channel_ratchet.manager._DEFAULT_RATCHET_KEYRING_PATH. Importing them while
+# HOME still points at the real account freezes the production keyring path,
+# so every fixture that builds a MessagingManager (and other config-driven
+# DSAR/audit defaults that read Path.home() directly) would try to decrypt the
+# stale ~/.plexichat/data/message_keyring.json. This conftest-only shim keeps
+# the real keyring out of the test process; production keyring handling is
+# unchanged.
+_test_home_dir = tempfile.mkdtemp()
+os.environ["HOME"] = _test_home_dir
+os.environ["USERPROFILE"] = _test_home_dir
+
+import utils.config as config  # noqa: E402
+import utils.logger as logger  # noqa: E402
+import utils.version as version  # noqa: E402
+from src.core.auth import passwords as _auth_passwords  # noqa: E402
+from src.core.database import Database  # noqa: E402
 
 # Notification fan-out (send-path mention notifications) runs on a background
 # consumer in production. Under pytest it must complete inline so tests can
@@ -18,15 +32,6 @@ os.environ.setdefault("PLEXICHAT_SYNC_NOTIFICATION_DISPATCH", "1")
 # DEFAULT_TEST_CONFIG below). Created up front so the dict literal can use
 # it; the real ~/.plexichat keyring is never touched by tests.
 _test_pepper_dir = tempfile.mkdtemp()
-
-# DSAR audit log default path is ``~/.plexichat/data/...`` (shared, persists
-# across runs). A leftover jsonl with no key sidecar makes every config-driven
-# ``dsar_setup`` fail closed ("sidecar is missing for a non-empty chain").
-# ``config.get`` does not traverse dotted paths, so the DSAR code always reads
-# ``Path.home()``; point HOME at a throwaway dir so that default is isolated.
-_test_home_dir = tempfile.mkdtemp()
-os.environ["HOME"] = _test_home_dir
-os.environ["USERPROFILE"] = _test_home_dir
 
 
 DEFAULT_TEST_CONFIG = {
