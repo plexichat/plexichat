@@ -26,15 +26,17 @@ pytestmark = [pytest.mark.unit, pytest.mark.security]
 _INTERACTION_ID = 9401001
 _APP_ID = 9401002
 _ISSUER = 9401003
-_NOW_MS = int(time.time() * 1000)
-
-
 class _IssuerDB:
     """DB stub: real token hash from the generator, configurable issuer row."""
 
     def __init__(self, issuer_row, token_hash):
         self._issuer_row = issuer_row
         self._token_hash = token_hash
+        # Stamp the row per test, not at import time. xdist imports every
+        # module during collection, and a long shard can execute this file
+        # many minutes later; an import-time timestamp then makes the token
+        # look expired and every assertion fails for the wrong reason.
+        self._created_at_ms = int(time.time() * 1000)
 
     def fetch_one(self, sql, params=()):
         text = " ".join(str(sql).lower().split())
@@ -52,7 +54,7 @@ class _IssuerDB:
                 "message_id": None,
                 "locale": None,
                 "server_locale": None,
-                "created_at": _NOW_MS,
+                "created_at": self._created_at_ms,
                 "responded": 0,
                 "response_payload_encrypted": None,
             }

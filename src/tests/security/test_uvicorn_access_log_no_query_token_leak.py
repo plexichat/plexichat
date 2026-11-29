@@ -41,9 +41,16 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
 
 def test_committed_tree_disables_uvicorn_access_log() -> None:
     """The committed uvicorn.Config must turn off the unsanitized access log."""
+    # CI checks out a detached commit, not a local ``dev`` branch, so the
+    # branch ref does not exist there. The pipeline commit itself is the tree
+    # under test; prefer the branch when present and fall back to HEAD.
+    ref = _REF
     sha = _git("rev-parse", "--verify", _REF)
-    assert sha.returncode == 0, f"cannot resolve {_REF}: {sha.stderr.strip()}"
-    blob = _git("show", f"{_REF}:{_LIFECYCLE}")
+    if sha.returncode != 0:
+        ref = "HEAD"
+        sha = _git("rev-parse", "--verify", ref)
+    assert sha.returncode == 0, f"cannot resolve {ref}: {sha.stderr.strip()}"
+    blob = _git("show", f"{ref}:{_LIFECYCLE}")
     assert blob.returncode == 0, (
         f"cannot read committed {_LIFECYCLE}: {blob.stderr.strip()}"
     )
