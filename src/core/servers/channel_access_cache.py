@@ -253,6 +253,12 @@ class ChannelAccessCache:
         self._shared_seen: OrderedDict[Tuple[int, Optional[int]], Tuple[int, int]] = (
             OrderedDict()
         )
+        # Highest combined version any scope of a server has observed. A
+        # server-wide bump must dominate EVERY user's clamped version for that
+        # server, not just the last local epoch: a per-user bump can raise one
+        # user's ``_shared_seen`` above it, and bumping only ``_epoch_seq`` by
+        # one would then leave that user's warm decisions/role rows reachable.
+        self._server_high_water: "OrderedDict[int, Tuple[int, int]]" = OrderedDict()
         self._entries: "OrderedDict[_Key, bool]" = OrderedDict()
         self._expires: Dict[_Key, float] = {}
         # Min-heap of (expiry, sequence, key) ordering decisions by deadline.
@@ -310,6 +316,16 @@ class ChannelAccessCache:
         self._shared_seen.move_to_end(scope)
         while len(self._shared_seen) > self._max_epoch_entries:
             self._shared_seen.popitem(last=False)
+        # Per-server high-water across all user scopes. A bump of any scope
+        # (server-wide or one member) must be able to advance past the largest
+        # version already served for that server, so a later server-wide bump
+        # cannot be clamped back to a user's older high-water key.
+        prev = self._server_high_water.get(scope[0], (0, 0))
+        if s > prev[0] or u > prev[1]:
+            self._server_high_water[scope[0]] = (max(s, prev[0]), max(u, prev[1]))
+            self._server_high_water.move_to_end(scope[0])
+            while len(self._server_high_water) > self._max_epoch_entries:
+                self._server_high_water.popitem(last=False)
 
     def version(self, server_id: int, user_id: int) -> Tuple[int, int]:
         """Current ``(server_epoch, user_epoch)`` for this scope.
@@ -349,6 +365,14 @@ class ChannelAccessCache:
         """
         sid = int(server_id)
         with self._lock:
+            # A server-wide bump retires EVERY user's decisions, including
+            # users whose own scope previously saw a larger clamped version
+            # (after a per-user bump). Advance the process high-water past the
+            # per-server maximum first; incrementing by one alone could leave
+            # that user's version unchanged and its cached rows/decisions warm
+            # after the revocation.
+            hw = self._server_high_water.get(sid, (0, 0))
+            self._epoch_seq = max(self._epoch_seq, hw[0], hw[1])
             # Draw a FRESH process-wide epoch. Incrementing before any LRU
             # eviction guarantees the high-water mark seen by evicted scopes is
             # strictly greater than the epoch that was just dropped.

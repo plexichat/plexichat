@@ -69,8 +69,22 @@ class TestCoreRoleAssignmentRosterEviction:
 
     def test_remove_role_evicts_http_roster_at_core_boundary(self):
         handler = object.__new__(RoleAssignmentMixin)
+
+        # ``remove_role`` re-derives the owner and role position from the
+        # authoritative rows under its advisory lock before deleting. Supply
+        # those rows in the double, matching the role/owner below, so the
+        # mutation reaches its invalidation boundary instead of tripping over
+        # a missing DB method.
+        def _fresh_row(sql, params):
+            if "FROM srv_roles" in sql:
+                return {"position": 1}
+            if "FROM srv_servers" in sql:
+                return {"owner_id": 1}
+            return None
+
         handler.db = SimpleNamespace(
             type="sqlite",
+            fetch_one=_fresh_row,
             begin_transaction=lambda: None,
             execute=lambda *a, **k: None,
             commit=lambda: None,

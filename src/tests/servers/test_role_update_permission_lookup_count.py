@@ -67,10 +67,15 @@ def test_update_role_resolves_editor_permissions_once(_permission_lookup_counter
     # grantability gate may not trigger a second lookup after the hierarchy
     # decision already resolved the same (user, server, channel=None) key.
     assert gate_counts["grantable"] == gate_counts["decision"]
-    # Total calls for the update: one from the cached require_permission gate
-    # plus exactly one shared lookup for the two invariant gates. Before the
-    # fix this was 3 (require_permission + two duplicate lookups).
-    assert len(calls) == 2
+    # Total calls for the update:
+    #   1. the cached require_permission gate (through has_permission);
+    #   2. the single shared lookup feeding BOTH invariant gates;
+    #   3. a fresh authoritative re-derivation under the 142 -> 143 advisory
+    #      locks, so a revocation landing in the check->write gap is observed
+    #      before the privileged UPDATE commits.
+    # A duplicated pre-lock gate lookup (the original bug) would add a fourth
+    # call and desynchronise the gate counters asserted above.
+    assert len(calls) == 3
     assert calls[0][:2] == (owner.id, server.id)
     assert calls[-1][:2] == (owner.id, server.id)
     assert calls[-1][2] is None

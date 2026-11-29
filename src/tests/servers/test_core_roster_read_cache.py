@@ -244,16 +244,24 @@ def test_mutation_invalidation_refreshes_cached_roster(cached_env):
 
 def test_all_roster_mutations_reach_the_invalidation_helper():
     """Every mutation that can change a cached page invalidates it."""
-    # Field/role edits drop the roster namespace directly.
+    # Field edits drop the roster namespace directly; the core role-assignment
+    # paths funnel through the shared eviction helper. Accept either route so
+    # the guard tracks the real wiring, but pin the helper itself to reach the
+    # roster tier below so the indirection cannot quietly become a no-op.
     for handler in (
         member_crud.MemberCrudMixin.update_member,
         role_assignments.RoleAssignmentMixin.assign_role,
         role_assignments.RoleAssignmentMixin.remove_role,
         role_assignments.RoleAssignmentMixin.assign_roles_from_whitelist,
     ):
-        assert "_invalidate_roster_caches" in inspect.getsource(handler), (
-            f"{handler.__qualname__} does not invalidate the cached roster"
-        )
+        src = inspect.getsource(handler)
+        assert (
+            "_invalidate_roster_caches" in src
+            or "_invalidate_member_role_change_caches" in src
+        ), f"{handler.__qualname__} does not invalidate the cached roster"
+    assert "_invalidate_roster_caches" in inspect.getsource(
+        role_assignments.RoleAssignmentMixin._invalidate_member_role_change_caches
+    )
     # Membership lifecycle mutations funnel through the shared helper, which
     # is itself pinned to clear the roster namespace below.
     for handler in (

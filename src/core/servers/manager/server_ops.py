@@ -705,10 +705,11 @@ class ServerOpsMixin(ServerProtocol):
         # ``{owner}:{server}:`` probe written at creation), so drop the whole
         # server-scoped namespace, not just the ``perms:`` sub-tier.
         invalidate_pattern(f"srv_permission:*:{server_id}:*")
-        self._invalidate_roster_caches(server_id)
-        # These server-wide list tiers used to be evicted once per member by
-        # the funnel above; clear each exactly once here instead.
-        invalidate_pattern("server_members_api:*")
+        # ``_invalidate_server_permission_caches`` above already drops the
+        # per-viewer roster pages and the ``server_members_api`` list for the
+        # whole server; clearing either again here would repeat the identical
+        # shared-tier invalidation in this bulk request. The two channel-list
+        # tiers are NOT part of that helper, so clear each exactly once here.
         invalidate_pattern("server_channels:*")
         invalidate_pattern("server_channels_api:*")
         invalidate_member_count_cache()

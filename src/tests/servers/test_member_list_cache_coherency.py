@@ -145,7 +145,17 @@ class TestRosterInvalidationOnEveryMutation:
         from src.core.servers.handlers.members import crud as crud_mod
 
         handler = object.__new__(crud_mod.MemberCrudMixin)
-        handler.db = SimpleNamespace(execute=lambda *a, **k: None)
+        # ``update_member`` wraps the authoritative verdict re-derivation and
+        # the single UPDATE in the same begin/commit/rollback transaction a
+        # real database connection provides. Mirror that contract here so the
+        # test exercises the invalidation boundary rather than dying in the
+        # double's missing transaction methods.
+        handler.db = SimpleNamespace(
+            execute=lambda *a, **k: None,
+            begin_transaction=lambda: None,
+            commit=lambda: None,
+            rollback=lambda: None,
+        )
         handler.manager = MagicMock()
         handler.manager._get_timestamp.return_value = 1
         member = SimpleNamespace(
