@@ -3,9 +3,10 @@
 - A negative ``limit`` must not turn the member listing into an unbounded
   SELECT (SQLite treats ``LIMIT -1`` as *unlimited*).
 - A server moderator with ``threads.manage`` but who is NOT a member of a
-  private thread must not be able to strip that thread's membership. Private
-  thread audiences are inviolate to non-members, and ``add_member`` already
-  requires caller membership for the same reason.
+  private thread must not be able to strip that thread's membership.
+  ``can_manage_thread`` intentionally grants the moderator administration
+  authority over the thread without membership, but the audience itself is
+  inviolate: ``add_member``/``remove_member`` still require caller membership.
 """
 
 import pytest
@@ -59,7 +60,7 @@ class TestPrivateThreadMemberRemovalAuthz:
             thread_type=ThreadType.PRIVATE,
         )
         threads.add_member(owner.id, thread.id, member.id)
-        assert threads.can_manage_thread(moderator.id, thread.id) is False
+        assert threads.can_manage_thread(moderator.id, thread.id) is True
         assert threads._is_member(moderator.id, thread.id) is False
 
         with pytest.raises(ThreadAccessDeniedError):

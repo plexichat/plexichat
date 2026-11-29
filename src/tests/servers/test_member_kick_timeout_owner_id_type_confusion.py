@@ -47,7 +47,14 @@ def _handler(owner_id):
         _get_timestamp=lambda: 1000,
         _log_audit=lambda *a, **k: None,
     )
-    db = SimpleNamespace(execute=lambda sql, params: executed.append((sql, params)))
+    # The timeout write now runs in one transaction; the double must model the
+    # transaction control so a legitimate timeout reaches the write.
+    db = SimpleNamespace(
+        execute=lambda sql, params: executed.append((sql, params)),
+        begin_transaction=lambda: None,
+        commit=lambda: None,
+        rollback=lambda: None,
+    )
     return SimpleNamespace(
         manager=manager, db=db, get_member=get_member, executed=executed
     )
