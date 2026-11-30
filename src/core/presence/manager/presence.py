@@ -369,8 +369,23 @@ class PresenceMixin(PresenceManagerBase):
             if channel_id is None:
                 client.delete(key)
             else:
-                client.hset(key, "channel_id", str(channel_id))
-                client.hset(key, "server_id", str(server_id or 0))
+                # The two fields describe ONE focus transition. Writing them as
+                # two separate HSET round trips let a sibling worker read (or
+                # write) a torn (channel_id, server_id) pair: another worker's
+                # competing focus update could interleave between them, leaving
+                # a channel id from one update paired with a server id from
+                # another. A concurrent channel_id=None clear could also land
+                # between the two HSETs and be undone by the second one. Bundle
+                # both fields into a single atomic HSET so readers on every node
+                # see either the whole old focus or the whole new one, and the
+                # last writer wins as a unit.
+                client.hmset(
+                    key,
+                    {
+                        "channel_id": str(channel_id),
+                        "server_id": str(server_id or 0),
+                    },
+                )
                 client.expire(key, 3600)
 
             cache_delete(f"presence:{user_id}")
