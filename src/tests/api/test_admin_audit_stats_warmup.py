@@ -50,11 +50,15 @@ class CountingDB:
 
     def fetch_one(self, query, params=None):
         self.fetch_one_calls += 1
-        if "total_today" in query:
-            return {name: self.count for name in route._AUDIT_STATS_COLUMNS}
         if self.work:
             # Deterministic stand-in for a slow COUNT scan (no wall-clock sleep).
+            # This runs for every query, including the single aggregate the
+            # production builder issues: returning the canned "total_today" row
+            # early skipped the work, so the cold build measured ~0.1ms and the
+            # cold/warm ratio was pure scheduler noise.
             sum(i * i for i in range(self.work))
+        if "total_today" in query:
+            return {name: self.count for name in route._AUDIT_STATS_COLUMNS}
         return {"count": self.count}
 
 
