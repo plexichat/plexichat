@@ -1152,6 +1152,10 @@ class WebhookDeliveryJob:
         self._config = config
         self._is_running = False
         self._thread: Optional[threading.Thread] = None
+        # ONE queue for the worker's lifetime: rebuilding it per cycle reset
+        # WebhookRetryQueue._last_cleanup and defeated the hourly sweep
+        # throttle (see run_once).
+        self._retry_queue: Optional[Any] = None
 
     def _interval_seconds(self) -> Optional[int]:
         webhook_cfg = self._config or {}
@@ -1215,9 +1219,19 @@ class WebhookDeliveryJob:
 
     def run_once(self) -> Dict[str, int]:
         """Run one delivery cycle; returns delivery stats."""
-        from src.core.webhooks.retry import WebhookRetryQueue
+        # Retain ONE queue across cycles. A fresh queue per tick reset
+        # ``_last_cleanup`` to 0, so the self-throttled cleanup sweep ran on
+        # every 30-second cycle instead of once per CLEANUP_INTERVAL_MS (1h):
+        # three full-table statements (DELETE + two UPDATEs) over
+        # ``webhook_retry_queue`` each time. Reusing the instance keeps that
+        # throttle effective and also keeps the per-worker claim token and
+        # column-probe cache stable. The worker drives cycles from a single
+        # daemon thread, so no queue state is shared across callers.
+        if self._retry_queue is None:
+            from src.core.webhooks.retry import WebhookRetryQueue
 
-        retry_queue = WebhookRetryQueue(self._db)
+            self._retry_queue = WebhookRetryQueue(self._db)
+        retry_queue = self._retry_queue
         # Re-sign stale/missing delivery signatures with a FRESH timestamp
         # so retried deliveries (auto backoff past the 5-minute replay
         # window, or manual dead-letter retries) are not rejected as

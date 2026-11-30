@@ -3,23 +3,18 @@ Webhook schemas - Request/response models for webhook endpoints.
 """
 
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict
 from .policy_types import UIText
 from .url_types import HttpUrl
 
 from .common import SnowflakeID
-from src.core.security.hardening import require_http_url
 
-
-def _validate_avatar_url(value: Optional[str]) -> Optional[str]:
-    if value is None:
-        return value
-    from urllib.parse import urlparse
-
-    parsed = urlparse(value)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("avatar_url must be an absolute http(s) URL")
-    return value
+# ``avatar_url`` is annotated as ``HttpUrl`` (url_types.validate_http_url):
+# that single boundary check already enforces an absolute http(s) URL with a
+# host, no embedded credentials, no control characters and no backslash in the
+# authority. A second validator here would re-run urlparse/require_http_url on
+# the same value for every create, update and execute request, so the URL is
+# now parsed exactly once.
 
 
 class WebhookCreateRequest(BaseModel):
@@ -36,11 +31,6 @@ class WebhookCreateRequest(BaseModel):
         False,
         description="When true, executions without a valid Ed25519 signature are rejected even with a valid token",
     )
-
-    @field_validator("avatar_url")
-    @classmethod
-    def _avatar(cls, value):
-        return _validate_avatar_url(value)
 
 
 class WebhookUpdateRequest(BaseModel):
@@ -59,11 +49,6 @@ class WebhookUpdateRequest(BaseModel):
         None,
         description="When true, executions without a valid Ed25519 signature are rejected even with a valid token",
     )
-
-    @field_validator("avatar_url")
-    @classmethod
-    def _avatar(cls, value):
-        return _validate_avatar_url(value)
 
 
 class WebhookResponse(BaseModel):
@@ -102,11 +87,6 @@ class WebhookExecuteRequest(BaseModel):
         None, max_length=10, description="Rich embeds"
     )
     thread_id: Optional[SnowflakeID] = Field(None, description="Thread ID to post to")
-
-    @field_validator("avatar_url")
-    @classmethod
-    def _execute_avatar(cls, value):
-        return require_http_url(value, "avatar_url") if value is not None else None
 
 
 class WebhookMessageResponse(BaseModel):

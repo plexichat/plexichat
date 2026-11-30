@@ -385,7 +385,8 @@ class WebhookRetryQueue:
             """UPDATE webhook_retry_queue
                SET status = 'delivered', response_status = ?, attempt_count = attempt_count + 1,
                    delivered_at = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
-               WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+               WHERE id = ? AND status = 'delivering'
+                 AND (claimed_by IS NULL OR claimed_by = ?)""",
             (response_status, now, now, retry_id, self._owner_id),
         )
         changed = int(getattr(result, "rowcount", 0) or 0)
@@ -487,7 +488,8 @@ class WebhookRetryQueue:
                 """UPDATE webhook_retry_queue
                    SET status = 'dead_letter', response_status = ?, last_error = ?,
                        attempt_count = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
-                   WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+                   WHERE id = ? AND status = 'delivering'
+                     AND (claimed_by IS NULL OR claimed_by = ?)""",
                 (response_status, error, new_attempt, now, retry_id, self._owner_id),
             )
             logger.warning(
@@ -505,7 +507,8 @@ class WebhookRetryQueue:
                SET status = 'retrying', response_status = ?, last_error = ?,
                    attempt_count = ?, next_retry_at = ?, updated_at = ?,
                    claimed_by = NULL, lease_expires_at = NULL
-               WHERE id = ? AND (claimed_by IS NULL OR claimed_by = ?)""",
+               WHERE id = ? AND status = 'delivering'
+                 AND (claimed_by IS NULL OR claimed_by = ?)""",
             (
                 response_status,
                 error,
