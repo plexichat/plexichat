@@ -187,9 +187,22 @@ def _can_view_poll_message_obj(messaging, msg, user_id: SnowflakeID) -> bool:
     conversation. Keeping it here means batching cannot widen access relative
     to the single-message ``get_results`` path.
     """
+    # A soft-deleted backing message is gone from every normal message surface
+    # (reactions' ``_get_message`` selects only ``deleted = 0`` rows), and its
+    # poll is deleted with it from the caller's point of view. Deleting a
+    # message leaves the participant/server-grant rows intact, so without an
+    # explicit liveness check a deleted message's poll keeps serving its
+    # question, options and vote counts and keeps accepting new votes. Deny
+    # before any view/channel grant is considered, in both the single-message
+    # and the batched path (they share this function). Test doubles that omit
+    # the field are treated as live, preserving the historical behaviour.
     if isinstance(msg, dict):
+        if msg.get("deleted"):
+            return False
         conversation_id = msg.get("conversation_id")
     else:
+        if getattr(msg, "deleted", False):
+            return False
         conversation_id = getattr(msg, "conversation_id", None)
     # No conversation id means a DM/group (or a minimal test double); the
     # participation check above is the only boundary that exists there.
