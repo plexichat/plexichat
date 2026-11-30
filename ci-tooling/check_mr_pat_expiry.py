@@ -48,9 +48,16 @@ def _min_days() -> int:
 
 def _expires_at(token: str) -> str | None:
     url = f"{_api_base()}/personal_access_tokens/self"
+    # The API base is CI configuration, never request data, and the opener is
+    # restricted to http(s) below. Building it explicitly avoids the bare
+    # urlopen call that accepts file:/ and custom schemes.
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        print(f"FATAL: CI_API_V4_URL is not http(s): {url!r}", file=sys.stderr)
+        raise SystemExit(1)
     request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": token})
+    opener = urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         print(
