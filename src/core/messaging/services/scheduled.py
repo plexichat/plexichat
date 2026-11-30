@@ -496,7 +496,9 @@ class ScheduledMessageService:
             (cutoff,),
         )
 
-    def _claim_due(self, scheduled_id: SnowflakeID) -> bool:
+    def _claim_due(
+        self, scheduled_id: SnowflakeID, *, claim_stamp: Optional[int] = None
+    ) -> bool:
         """Atomically claim a due row before sending it.
 
         The guarded UPDATE is the compare-and-swap: a worker wins the row only
@@ -506,8 +508,12 @@ class ScheduledMessageService:
         closed instead of duplicating the send. A driver that cannot report an
         affected-row count is likewise NOT a winner (the same strict guard the
         single-use token layers use), otherwise every node would post.
+
+        ``claim_stamp`` is the exact ``updated_at`` value written by this claim.
+        The caller threads it into the completion writes so a worker whose
+        lease lapsed cannot ack/re-fail a row a sibling has re-claimed.
         """
-        now = self._get_timestamp()
+        now = self._get_timestamp() if claim_stamp is None else claim_stamp
         cursor = self._db.execute(
             "UPDATE msg_scheduled SET status = 'dispatching', updated_at = ? "
             "WHERE id = ? AND (status = 'pending' OR "
@@ -523,15 +529,29 @@ class ScheduledMessageService:
         )
 
     def mark_dispatched(
-        self, scheduled_id: SnowflakeID, message_id: SnowflakeID
+        self,
+        scheduled_id: SnowflakeID,
+        message_id: SnowflakeID,
+        *,
+        claim_stamp: Optional[int] = None,
     ) -> None:
-        """Mark an already-claimed scheduled message as dispatched."""
+        """Mark an already-claimed scheduled message as dispatched.
+
+        When ``claim_stamp`` is given, the write is a compare-and-swap on the
+        value this worker wrote when it claimed the row. A worker that held a
+        now-expired lease must not flip a row that a sibling re-claimed and is
+        still dispatching.
+        """
         now = self._get_timestamp()
-        self._db.execute(
+        query = (
             "UPDATE msg_scheduled SET status = 'dispatched', message_id = ?, "
-            "updated_at = ? WHERE id = ? AND status = 'dispatching'",
-            (message_id, now, scheduled_id),
+            "updated_at = ? WHERE id = ? AND status = 'dispatching'"
         )
+        params: list = [message_id, now, scheduled_id]
+        if claim_stamp is not None:
+            query += " AND updated_at = ?"
+            params.append(claim_stamp)
+        self._db.execute(query, tuple(params))
 
     def dispatch_due_messages(self, messaging_module=None) -> List[Dict[str, Any]]:
         """
@@ -581,8 +601,11 @@ class ScheduledMessageService:
                 # double-sending. ``_claim_due`` is the single-winner decision:
                 # it covers both still-'pending' rows and retry-eligible failed
                 # rows whose backoff has elapsed, and fails closed when the
-                # driver cannot report a row count.
-                claimed = self._claim_due(scheduled_id)
+                # driver cannot report a row count. The stamp written by the
+                # claim is threaded into the completion writes below so a late
+                # ack from an expired lease cannot overwrite a re-claimed row.
+                claim_stamp = self._get_timestamp()
+                claimed = self._claim_due(scheduled_id, claim_stamp=claim_stamp)
                 if not claimed:
                     logger.debug(
                         f"Scheduled message {scheduled_id} claimed by another "
