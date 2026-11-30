@@ -33,6 +33,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -86,12 +88,8 @@ def commit_sha() -> str:
 
 
 def _make_blob_reader(commit: str):
-    def read(path: str) -> str:
-        proc = _git("show", f"{commit}:{path}")
-        assert proc.returncode == 0, f"blob missing from {commit}: {path}"
-        return proc.stdout
-
-    return read
+    """Shared batch reader: one ``git cat-file`` for the whole tree."""
+    return committed_reader(commit, ROOT)
 
 
 def _is_excluded(path: str) -> bool:

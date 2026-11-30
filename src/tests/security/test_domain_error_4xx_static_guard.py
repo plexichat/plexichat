@@ -45,6 +45,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 pytestmark = [pytest.mark.security, pytest.mark.unit]
@@ -158,11 +160,8 @@ def commit_sha() -> str:
 
 
 def _committed_source(commit: str, path: str) -> str:
-    proc = _git("show", f"{commit}:{path}")
-    assert proc.returncode == 0, (
-        f"cannot read committed blob {path}: {proc.stderr.strip()}"
-    )
-    return proc.stdout
+    """Read from the committed tree through the shared batch reader."""
+    return committed_reader(commit, _REPO_ROOT)(path)
 
 
 def _call_name(node: ast.AST) -> str | None:

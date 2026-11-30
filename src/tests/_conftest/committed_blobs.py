@@ -71,7 +71,10 @@ def _warm(commit: str, cwd: Path) -> None:
         return
     _WARMED.add(repo)
 
-    paths = _listed_paths(commit, cwd)
+    # The structural guards sweep production code; warming every test blob
+    # doubles the decoded bytes for content no sweep reads. Non-``src`` reads
+    # still work: they miss this cache and fall back to ``git show``.
+    paths = [p for p in _listed_paths(commit, cwd) if p.startswith("src/")]
     if not paths:
         return
     request = "".join(f"{commit}:{path}\n" for path in paths).encode("utf-8")

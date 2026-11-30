@@ -69,6 +69,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 pytestmark = [pytest.mark.unit, pytest.mark.security]
 
 REPO = Path(__file__).resolve().parents[3]
@@ -97,10 +99,14 @@ def _git(*args: str) -> str:
     ).stdout
 
 
-@lru_cache(maxsize=None)
 def _committed(path: str) -> str:
-    """Read a path from the pinned HEAD commit (never the working tree)."""
-    return _git("show", f"{_head()}:{path}")
+    """Read a path from the pinned HEAD commit (never the working tree).
+
+    Uses the process-wide batch reader: the tree is fetched once with a single
+    ``git cat-file --batch`` and shared with the other structural guards, so a
+    sweep no longer pays one ``git show`` subprocess per file.
+    """
+    return committed_reader(_head(), REPO)(path)
 
 
 @lru_cache(maxsize=1)

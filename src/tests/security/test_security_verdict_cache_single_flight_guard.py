@@ -43,6 +43,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 # Committed-tree sweep: ~5.5k HEAD blobs per test (20-30s here, and slower on
 # a shared runner), so the suite-wide per-test timeout is too tight.
 pytestmark = [
@@ -177,13 +179,15 @@ def _committed_sources(commit: str) -> list[Source]:
     proc = _git("ls-tree", "-r", "--name-only", "HEAD", "--", _SOURCE_ROOT)
     assert proc.returncode == 0, f"cannot list HEAD tree: {proc.stderr.strip()}"
     sources: list[Source] = []
+    read = committed_reader(commit, _REPO_ROOT)
     for path in proc.stdout.splitlines():
         if not path.endswith(".py") or path.startswith(_TEST_PREFIX):
             continue
-        blob = _git("show", f"{commit}:{path}")
-        if blob.returncode != 0:
+        try:
+            source = read(path)
+        except AssertionError:
             continue
-        sources.append(Source(path=path, text=blob.stdout))
+        sources.append(Source(path=path, text=source))
     return sources
 
 

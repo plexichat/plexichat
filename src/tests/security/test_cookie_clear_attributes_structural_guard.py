@@ -48,6 +48,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 # Committed-tree sweep: ~5.5k HEAD blobs per test (20-30s here, and slower on
 # a shared runner), so the suite-wide per-test timeout is too tight.
 pytestmark = [
@@ -94,12 +96,8 @@ def commit_sha() -> str:
 
 
 def _make_blob_reader(commit: str):
-    def read(path: str) -> str:
-        proc = _git("show", f"{commit}:{path}")
-        assert proc.returncode == 0, f"blob missing from {commit}: {path}"
-        return proc.stdout
-
-    return read
+    """Shared batch reader: one ``git cat-file`` for the whole tree."""
+    return committed_reader(commit, ROOT)
 
 
 _EXCLUDED_COMPONENTS = frozenset({"tests", "selftest"})

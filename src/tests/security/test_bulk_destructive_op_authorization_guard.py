@@ -47,6 +47,8 @@ from pathlib import Path
 
 import pytest
 
+from src.tests._conftest.committed_blobs import reader as committed_reader
+
 pytestmark = [pytest.mark.security, pytest.mark.unit]
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -77,13 +79,14 @@ def commit_sha() -> str:
 
 
 def _make_blob_reader(commit: str):
-    @lru_cache(maxsize=None)
-    def read(path: str) -> str:
-        proc = _git("show", f"{commit}:{path}")
-        assert proc.returncode == 0, f"blob missing from {commit}: {path}"
-        return proc.stdout
+    """Return the shared batch reader for the commit's tree.
 
-    return read
+    A per-file ``git show`` cost ~9ms, so discovering an unregistered bulk
+    operation across the manager/service tree spent most of its wall clock in
+    subprocesses. The shared reader fetches the whole tree once with
+    ``git cat-file --batch`` and other guards reuse it.
+    """
+    return committed_reader(commit, ROOT)
 
 
 @lru_cache(maxsize=None)
