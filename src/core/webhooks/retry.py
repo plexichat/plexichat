@@ -373,11 +373,16 @@ class WebhookRetryQueue:
         }
 
     def mark_success(self, retry_id: int, response_status: int) -> bool:
-        """Owner-guarded ack: only the claiming worker can mark success.
+        """Owner-guarded ack for rows that can still transition to delivered.
 
         A row whose lease expired and was reclaimed by a sibling carries
         that sibling's owner token, so a late ack from the original
         worker is ignored and the delivery is not lost (at-least-once).
+        Unclaimed ``pending``/``retrying`` rows are not a stale ack from a
+        competing worker: they have no owner to disagree with, and the
+        retry/dead-letter repair paths ack them directly. ``delivered`` and
+        ``dead_letter`` are terminal here, so a late failure cannot
+        resurrect them.
         """
         self._ensure_claim_columns()
         now = self._get_timestamp()
@@ -385,7 +390,8 @@ class WebhookRetryQueue:
             """UPDATE webhook_retry_queue
                SET status = 'delivered', response_status = ?, attempt_count = attempt_count + 1,
                    delivered_at = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
-               WHERE id = ? AND status = 'delivering'
+               WHERE id = ?
+                 AND status IN ('pending', 'retrying', 'delivering')
                  AND (claimed_by IS NULL OR claimed_by = ?)""",
             (response_status, now, now, retry_id, self._owner_id),
         )
@@ -488,7 +494,8 @@ class WebhookRetryQueue:
                 """UPDATE webhook_retry_queue
                    SET status = 'dead_letter', response_status = ?, last_error = ?,
                        attempt_count = ?, updated_at = ?, claimed_by = NULL, lease_expires_at = NULL
-                   WHERE id = ? AND status = 'delivering'
+                   WHERE id = ?
+                     AND status IN ('pending', 'retrying', 'delivering')
                      AND (claimed_by IS NULL OR claimed_by = ?)""",
                 (response_status, error, new_attempt, now, retry_id, self._owner_id),
             )
@@ -507,7 +514,8 @@ class WebhookRetryQueue:
                SET status = 'retrying', response_status = ?, last_error = ?,
                    attempt_count = ?, next_retry_at = ?, updated_at = ?,
                    claimed_by = NULL, lease_expires_at = NULL
-               WHERE id = ? AND status = 'delivering'
+               WHERE id = ?
+                 AND status IN ('pending', 'retrying', 'delivering')
                  AND (claimed_by IS NULL OR claimed_by = ?)""",
             (
                 response_status,

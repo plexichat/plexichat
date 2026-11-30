@@ -22,6 +22,8 @@ import pytest
 
 import src.core.database as database_module
 
+from src.tests._conftest.waiting import wait_until_async
+
 pytestmark = pytest.mark.unit
 
 
@@ -134,9 +136,11 @@ def test_rest_typing_is_published_to_sibling_workers(monkeypatch):
 
     async def _run():
         result = await trigger_typing("500", token)
-        # Let the fire-and-forget dispatch task complete.
-        for _ in range(5):
-            await asyncio.sleep(0)
+        # The route dispatches through a fire-and-forget task; wait for the
+        # observable effect instead of guessing how many loop turns it needs.
+        await wait_until_async(
+            lambda: received and client.publish.call_count == 1, timeout=2.0
+        )
         return result
 
     try:

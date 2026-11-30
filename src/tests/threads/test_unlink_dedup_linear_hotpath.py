@@ -39,9 +39,11 @@ def _run(n, duplicate_every=None):
         links.append({"id": i + 1, "thread_id": tid})
     db = _FakeDB(links)
     mgr = ThreadManager(db)
-    start = time.perf_counter()
+    # CPU time, not wall clock: this is a pure in-process dedup benchmark, so
+    # preemption by the other xdist workers is not part of what it measures.
+    start = time.process_time()
     removed = mgr.unlink_deleted_message(999)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     return removed, elapsed, db
 
 
