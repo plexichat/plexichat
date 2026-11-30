@@ -261,7 +261,21 @@ async def trigger_typing(
                             server_id=event_server_id,
                             channel_id=cid,
                         )
-                        await dispatcher.dispatch_event(event, user_ids)
+                        # Cross-node fan-out: a direct dispatcher call reaches
+                        # only sockets on this process and never publishes to
+                        # the cross-worker Valkey channel, so a viewer on a
+                        # sibling node misses the typing indicator. Route via
+                        # EventManager.dispatch() when the broker is available
+                        # (the dispatcher is a critical subscriber, so local
+                        # delivery is still exactly once); single-node setups
+                        # keep the direct path.
+                        from src.core import events as events_module
+                        from src.core.database import valkey_available
+
+                        if events_module.is_setup() and valkey_available():
+                            events_module.dispatch(event, user_ids=list(user_ids))
+                        else:
+                            await dispatcher.dispatch_event(event, user_ids)
                 except Exception as e:
                     logger.debug(f"Failed to dispatch typing event: {e}")
 
