@@ -16,6 +16,7 @@ out of scope here; the transport-level default lives in
 """
 
 import ast
+import functools
 import os
 from pathlib import Path
 
@@ -75,8 +76,16 @@ def _root_name(node):
     return node.id if isinstance(node, ast.Name) else None
 
 
+@functools.lru_cache(maxsize=1)
 def _transport():
-    """Yield ``(relative_path, line_no, call)`` for direct HTTP calls."""
+    """Return ``(relative_path, line_no, call)`` for direct HTTP calls.
+
+    The whole ``src`` tree is parsed once and the result cached: several test
+    functions consume this list, and re-parsing thousands of files per call
+    dominated the test's wall clock (and tripped the slow-test gate). The AST
+    nodes are immutable for the process lifetime, so a single parse is safe.
+    """
+    calls = []
     for path in _python_files(SRC):
         if os.sep + "tests" in str(path):
             continue
@@ -98,7 +107,8 @@ def _transport():
                     continue
             else:
                 continue
-            yield str(path.relative_to(ROOT)), node.lineno, node
+            calls.append((str(path.relative_to(ROOT)), node.lineno, node))
+    return tuple(calls)
 
 
 def _has_timeout(call: ast.Call) -> bool:

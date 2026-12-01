@@ -26,6 +26,7 @@ over the tree, so a guard that never fires cannot pass vacuously.
 from __future__ import annotations
 
 import ast
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -393,6 +394,7 @@ def _scan_source(src: str, relpath: str) -> list[Finding]:
     return sorted(unique, key=lambda f: (f.relpath, f.line, f.kind))
 
 
+@functools.lru_cache(maxsize=1)
 def _scan_routes() -> list[Finding]:
     findings: list[Finding] = []
     for path in sorted(ROUTES.rglob("*.py")):
