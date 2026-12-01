@@ -86,7 +86,12 @@ def test_feature_stats_resolve_all_schema_names_in_one_probe():
         "dm_spam_filters",
         "thread_threads",
     } <= probed
-    assert {"msg_scheduled", "scheduled_messages", "msg_forwarded", "forwarded_messages"} <= probed
+    assert {
+        "msg_scheduled",
+        "scheduled_messages",
+        "msg_forwarded",
+        "forwarded_messages",
+    } <= probed
     # One batched aggregate + one bounded grouped report read.
     assert len(db.fetch_calls) == 2, db.fetch_calls
     assert set(_FEATURE_COUNT_COLUMNS) <= set(stats)
@@ -94,7 +99,12 @@ def test_feature_stats_resolve_all_schema_names_in_one_probe():
 
 def test_bot_stats_resolve_all_schema_names_in_one_probe():
     db = _BulkProbeDB(
-        {"app_applications", "app_approved_bots", "app_bot_requests", "app_installations"}
+        {
+            "app_applications",
+            "app_approved_bots",
+            "app_bot_requests",
+            "app_installations",
+        }
     )
     stats = _Stats(db).get_admin_bot_stats()
 
