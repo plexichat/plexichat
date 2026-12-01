@@ -26,21 +26,37 @@ class UnreadMixin(NotificationProtocol):
         now = self._get_timestamp()
 
         existing = self._db.fetch_one(
-            "SELECT id, unread_count, mention_count FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
+            "SELECT id FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
             (user_id, conversation_id),
         )
 
+        mention_delta = 1 if is_mention else 0
         if existing:
-            new_unread = existing["unread_count"] + 1
-            new_mention = existing["mention_count"] + (1 if is_mention else 0)
+            # Increment in SQL, never from a value fetched earlier. The old
+            # read-modify-write computed the new totals in Python from a stale
+            # SELECT and wrote them back absolutely: under --scale backend=N
+            # two workers bumping the same (user, conversation) row could read
+            # the same snapshot and the second UPDATE silently overwrote the
+            # first worker's increment (a lost update on the shared badge).
+            # ``col = col + N`` is atomic on the row, matching the bulk fan-out
+            # path (_bump_unread_counts_bulk). Scope the write by user AND
+            # conversation so a row reassigned between the read and the write
+            # is a no-op.
             self._db.execute(
-                "UPDATE notif_unread SET unread_count = ?, mention_count = ?, updated_at = ? WHERE id = ?",
-                (new_unread, new_mention, now, existing["id"]),
+                "UPDATE notif_unread SET unread_count = unread_count + 1, "
+                "mention_count = mention_count + ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ? AND conversation_id = ?",
+                (mention_delta, now, existing["id"], user_id, conversation_id),
             )
         else:
             unread_id = self._generate_id()
+            # INSERT OR IGNORE (translated to ON CONFLICT DO NOTHING on
+            # Postgres) closes the check-then-insert race: if another worker
+            # created the row after our SELECT, its increment stands rather
+            # than a duplicate row or an IntegrityError. Same rule as the
+            # bulk path -- a rare undercount is safe, a cross-user write is not.
             self._db.execute(
-                """INSERT INTO notif_unread
+                """INSERT OR IGNORE INTO notif_unread
                    (id, user_id, conversation_id, server_id, channel_id, unread_count, mention_count, updated_at)
                    VALUES (?, ?, ?, ?, ?, 1, ?, ?)""",
                 (
@@ -49,7 +65,7 @@ class UnreadMixin(NotificationProtocol):
                     conversation_id,
                     server_id,
                     channel_id,
-                    1 if is_mention else 0,
+                    mention_delta,
                     now,
                 ),
             )
