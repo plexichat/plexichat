@@ -101,6 +101,15 @@ def test_changed_notification_preferences_still_persist_and_evict(
     notification_manager.update_notification_settings(
         uid, level=NotificationLevel.ONLY_MENTIONS, suppress_everyone=False
     )
+    # updated_at has millisecond resolution, so a second write in the same
+    # millisecond legitimately leaves it unchanged. Pin the row to an older
+    # value first: the update under test must then move it forward, and the
+    # assertion no longer depends on scheduler timing.
+    db.execute(
+        "UPDATE notif_settings SET updated_at = ? "
+        "WHERE user_id = ? AND server_id IS NULL",
+        (0, uid),
+    )
 
     before = db.fetch_one(
         f"SELECT {_COLS} FROM notif_settings WHERE user_id = ? AND server_id IS NULL",

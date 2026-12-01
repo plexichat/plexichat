@@ -169,8 +169,13 @@ def _explicit_admin_allowed_hosts():
         if not path:
             return None
         now = time.monotonic()
+        # The ceiling may only shortcut the stat for the *same* file. A test
+        # (or a config reload) that swaps ``config_path`` within the window
+        # used to be served the previous file's allowlist, denying requests
+        # the new config permits until the ceiling elapsed.
         within_ceiling = (
             _explicit_hosts_cache["key"] is not None
+            and _explicit_hosts_cache["key"][0] == str(path)
             and (now - _explicit_hosts_cache["checked_at"])
             < _EXPLICIT_HOSTS_STAT_MAX_AGE_SECONDS
         )

@@ -99,6 +99,23 @@ def test_config_change_observed_after_ceiling(tmp_path, monkeypatch):
     ]
 
 
+def test_switched_config_path_is_not_served_from_ceiling(tmp_path, monkeypatch):
+    """A different config file inside the ceiling must be parsed, not masked.
+
+    The ceiling exists to skip the stat for the same file. Serving it across a
+    ``config_path`` swap leaked one file's allowlist into requests evaluated
+    against another (shuffled order caught this through a test config).
+    """
+    _setup(tmp_path, monkeypatch, ["198.51.100.0/24"])
+    assert admin_utils._explicit_admin_allowed_hosts() == ["198.51.100.0/24"]
+
+    other = tmp_path / "other"
+    other.mkdir()
+    path = _setup(other, monkeypatch, ["127.0.0.1"])
+    assert path.exists()
+    assert admin_utils._explicit_admin_allowed_hosts() == ["127.0.0.1"]
+
+
 def test_explicit_invalidate_forces_immediate_reread(tmp_path, monkeypatch):
     """Admin config-reload callers can drop the cached verdict immediately."""
     path = _setup(tmp_path, monkeypatch, ["198.51.100.0/24"])
