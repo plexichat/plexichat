@@ -83,10 +83,11 @@ def _present_tables(db: Any, tables) -> Dict[str, bool]:
     probed and a missing table still reads as absent.
     """
     names = tuple(tables)
-    bulk = getattr(db, "existing_tables", None)
+    bulk: Any = getattr(db, "existing_tables", None)
     if callable(bulk):
         try:
-            found = set(bulk(names) or ())
+            resolved: Any = bulk(names)
+            found = set(resolved or ())
             return {name: name in found for name in names}
         except Exception:  # pragma: no cover - fall back to the legacy probe
             pass

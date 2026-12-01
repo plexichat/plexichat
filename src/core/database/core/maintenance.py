@@ -312,7 +312,7 @@ class DatabaseMaintenanceMixin:
         so an unavailable optimization never changes what a caller sees.
         """
         names = tuple(dict.fromkeys(str(name) for name in table_names))
-        valid = [name for name in names if re.match(r"^[a-zA-Z0-9_]+$", name)]
+        valid = [name for name in names if re.fullmatch(r"[a-zA-Z0-9_]+", name)]
         if not valid:
             return set()
 
