@@ -70,6 +70,29 @@ class AdminBotStats:
     recent_requests: int = 0
 
 
+def _present_tables(db: Any, tables) -> Dict[str, bool]:
+    """Resolve a set of table-existence flags with at most one metadata read.
+
+    The dashboard's cold build probes a dozen tables across its three
+    aggregation helpers. ``Database.table_exists()`` issues one metadata query
+    per name, so those probes alone cost a dozen round trips on every recompute
+    (the summary TTL is only two seconds). The real Database exposes
+    ``existing_tables()``, which resolves the whole set in one ``IN`` query.
+    Duck-typed doubles that only implement ``table_exists()`` keep the original
+    per-table behaviour, so this is a pure batching change: the same names are
+    probed and a missing table still reads as absent.
+    """
+    names = tuple(tables)
+    bulk = getattr(db, "existing_tables", None)
+    if callable(bulk):
+        try:
+            found = set(bulk(names) or ())
+            return {name: name in found for name in names}
+        except Exception:  # pragma: no cover - fall back to the legacy probe
+            pass
+    return {name: bool(db.table_exists(name)) for name in names}
+
+
 class AdminMixin(ApplicationManagerProtocol):
     def _count_rows(self, table: str, where: str = "", params: tuple = ()) -> int:
         if not self._db.table_exists(table):
@@ -128,7 +151,7 @@ class AdminMixin(ApplicationManagerProtocol):
             "app_bot_requests",
             "app_installations",
         )
-        present = {table: self._db.table_exists(table) for table in tables}
+        present = _present_tables(self._db, tables)
 
         def _count_via_derived_tables() -> Dict[str, int]:
             """DEV batched fallback: one derived-table join per counter."""
@@ -297,24 +320,6 @@ class AdminMixin(ApplicationManagerProtocol):
         missing table contributes a literal ``0`` column, so partial schemas
         and the two legacy alias tables still behave exactly as before.
         """
-        # Legacy alias tables: first present wins, matching _count_rows_any.
-        scheduled_table = next(
-            (
-                table
-                for table in ("msg_scheduled", "scheduled_messages")
-                if self._db.table_exists(table)
-            ),
-            None,
-        )
-        forwarded_table = next(
-            (
-                table
-                for table in ("msg_forwarded", "forwarded_messages")
-                if self._db.table_exists(table)
-            ),
-            None,
-        )
-
         core_tables = (
             "user_bookmarks",
             "msg_messages",
@@ -325,7 +330,22 @@ class AdminMixin(ApplicationManagerProtocol):
             "dm_spam_filters",
             "thread_threads",
         )
-        present = {table: self._db.table_exists(table) for table in core_tables}
+        # Both core and legacy-alias probes share one metadata read. The
+        # "first present wins" alias order is unchanged below.
+        legacy_aliases = (
+            "msg_scheduled",
+            "scheduled_messages",
+            "msg_forwarded",
+            "forwarded_messages",
+        )
+        present = _present_tables(self._db, (*core_tables, *legacy_aliases))
+
+        scheduled_table = next(
+            (t for t in ("msg_scheduled", "scheduled_messages") if present[t]), None
+        )
+        forwarded_table = next(
+            (t for t in ("msg_forwarded", "forwarded_messages") if present[t]), None
+        )
 
         projections: List[str] = []
         joins: List[str] = []

@@ -1,5 +1,5 @@
 import re
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, Sequence
 
 import utils.logger as logger
 
@@ -297,6 +297,52 @@ class DatabaseMaintenanceMixin:
                 (table_name,),
             )
             return row is not None
+
+    def existing_tables(
+        self: _DatabaseMaintenanceProtocol, table_names: Sequence[str]
+    ) -> set:
+        """Resolve which of ``table_names`` exist in a single metadata query.
+
+        ``table_exists()`` is necessarily one round trip per name. Admin
+        dashboards probe a dozen tables on every cold summary build (the
+        summary TTL is two seconds), so batch those probes into one bounded
+        ``IN`` read. Names are validated with the same identifier rule as
+        ``table_exists()``; invalid names are simply absent from the result.
+        A metadata-query failure falls back to the original per-table probes
+        so an unavailable optimization never changes what a caller sees.
+        """
+        names = tuple(dict.fromkeys(str(name) for name in table_names))
+        valid = [name for name in names if re.match(r"^[a-zA-Z0-9_]+$", name)]
+        if not valid:
+            return set()
+
+        placeholders = ", ".join("?" for _ in valid)
+        if self.type == "postgres":
+            query = (
+                "SELECT table_name FROM information_schema.tables "
+                f"WHERE table_name IN ({placeholders})"
+            )
+        else:
+            query = (
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                f"AND name IN ({placeholders})"
+            )
+        try:
+            rows = self.fetch_all(query, tuple(valid)) or ()
+        except Exception:
+            return {name for name in valid if self.table_exists(name)}
+
+        found = set()
+        for row in rows:
+            if isinstance(row, dict):
+                value = row.get("name") or row.get("table_name")
+            elif isinstance(row, (tuple, list)):
+                value = row[0] if row else None
+            else:
+                value = None
+            if value in valid:
+                found.add(value)
+        return found
 
     def column_exists(
         self: _DatabaseMaintenanceProtocol, table_name: str, column_name: str
