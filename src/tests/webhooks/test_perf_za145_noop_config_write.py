@@ -85,6 +85,17 @@ def test_genuine_webhook_config_change_still_writes(base_server_setup):
     wh = _make_webhook(setup)
 
     original = mgr._db
+    # updated_at has millisecond resolution: pin the row to an older value so
+    # a genuine write must move it, without depending on two calls landing in
+    # different milliseconds.
+    original.execute(
+        "UPDATE webhook_webhooks SET updated_at = ? WHERE id = ?", (0, wh.id)
+    )
+    before = original.fetch_one(
+        "SELECT updated_at FROM webhook_webhooks WHERE id = ?", (wh.id,)
+    )
+    assert before is not None
+
     counting = _CountingDB(original)
     mgr._db = counting
     try:
@@ -100,7 +111,7 @@ def test_genuine_webhook_config_change_still_writes(base_server_setup):
     assert len(counting.updates) == 1, counting.updates
     assert updated.name != wh.name
     assert updated.require_signed_deliveries is True
-    assert updated.updated_at > wh.updated_at
+    assert updated.updated_at > before["updated_at"]
 
 
 def test_identical_resave_still_rechecks_authority(base_server_setup):
