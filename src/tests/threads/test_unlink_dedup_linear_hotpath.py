@@ -30,6 +30,14 @@ class _FakeDB:
         self.executed.append((sql, params))
 
 
+N = 10_000
+# 4x the links must not cost more than ~10x the time: set-based dedup is linear
+# (about 4x, measured ~5x here) while the old ``not in list`` chain is quadratic
+# and costs about 16x. The gap between 10x and 16x is the signal.
+MAX_RATIO = 10.0
+REPEATS = 3
+
+
 def _run(n, duplicate_every=None):
     links = []
     for i in range(n):
@@ -56,10 +64,33 @@ def test_distinct_thread_ids_are_all_recounted_once():
     assert [p[0] for p in recount_updates] == [10, 20, 30, 40, 50]
 
 
+def _cost(n: int) -> float:
+    """Best-of-three CPU cost, so one GC pause cannot decide the verdict."""
+    best = float("inf")
+    for _ in range(REPEATS):
+        start = time.process_time()
+        _run(n)
+        best = min(best, time.process_time() - start)
+    return best
+
+
 def test_unlink_dedup_scales_linearly_at_10k():
-    removed, elapsed, db = _run(10_000)
-    assert removed == 10_000
-    print(f"\nUNLINK_10K_ELAPSED={elapsed:.4f}s")
-    # Linear dedup is a few milliseconds. The old ``not in list`` chain needs
-    # ~50M comparisons and is orders of magnitude slower.
-    assert elapsed < 0.5
+    # Non-vacuity: every link must be counted as removed, so an early bail-out
+    # cannot pass this test by accident.
+    removed, _elapsed, _db = _run(N)
+    assert removed == N
+
+    small = _cost(N)
+    large = _cost(4 * N)
+    ratio = large / max(small, 1e-6)
+    print(f"\nUNLINK_10K={small:.4f}s UNLINK_40K={large:.4f}s ratio={ratio:.1f}x")
+    # A ratio, not an absolute budget. ``process_time`` counts every thread in
+    # the process, so in the single-process shuffled run the background workers
+    # left behind by earlier files add their CPU to this measurement: the same
+    # linear dedup that takes ~0.05s alone measured 0.74s and failed a 0.5s
+    # ceiling. Both sizes now carry the same ambient noise, and the quadratic
+    # ``not in list`` chain (16x for 4x the links) still cannot pass.
+    assert ratio < MAX_RATIO, (
+        f"unlink dedup scaled {ratio:.1f}x for 4x the links "
+        f"({small:.4f}s -> {large:.4f}s); list membership is O(n^2)"
+    )

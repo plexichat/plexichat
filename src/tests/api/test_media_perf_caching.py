@@ -39,10 +39,19 @@ def test_proxy_policy_is_cached_and_tracks_config_edits():
     assert instance is not None
     original_media = instance.config.get("media")
     media_routes._proxy_policy_snapshot.invalidate()
+    # ``rebuilds`` is a lifetime counter and ``invalidate()`` deliberately
+    # leaves it alone, so assert the two rebuilds this test causes relative to
+    # wherever the counter stood on entry. Absolute equality here only held
+    # when the file ran first: in the single-process shuffled suite earlier
+    # files had already rebuilt the snapshot and the count was off by one.
+    rebuilds_before = media_routes._proxy_policy_snapshot.stats()["rebuilds"]
     try:
         assert media_routes._proxy_rate_limit_params() == (120, 60)
         assert media_routes._proxy_rate_limit_params() == (120, 60)
-        assert media_routes._proxy_policy_snapshot.stats()["rebuilds"] == 1
+        assert (
+            media_routes._proxy_policy_snapshot.stats()["rebuilds"]
+            == rebuilds_before + 1
+        )
 
         # An in-place config edit (the pattern used by tests/admin reloads)
         # changes the version token and must be observed on the next access.
@@ -54,7 +63,10 @@ def test_proxy_policy_is_cached_and_tracks_config_edits():
         instance.config["media"] = media_cfg
         _invalidate_config_cache(instance)
         assert media_routes._proxy_rate_limit_params() == (7, 9)
-        assert media_routes._proxy_policy_snapshot.stats()["rebuilds"] == 2
+        assert (
+            media_routes._proxy_policy_snapshot.stats()["rebuilds"]
+            == rebuilds_before + 2
+        )
     finally:
         if original_media is None:
             instance.config.pop("media", None)
@@ -67,6 +79,10 @@ def test_proxy_policy_is_cached_and_tracks_config_edits():
 def test_proxy_url_verdict_is_memoised_by_exact_url():
     cache = media_routes._proxy_url_verdict_cache
     cache.clear()
+    # ``clear()`` drops entries but keeps the hit/miss counters by design, and
+    # this process serves every test file in the single-process shuffled run.
+    # Zero them so the hit count below measures this test, not the whole run.
+    cache.reset_stats()
     try:
         with patch("urllib.parse.urlparse", wraps=urllib.parse.urlparse) as parse:
             assert media_routes._is_allowed_proxy_url("https://example.com/a.png")
@@ -135,6 +151,8 @@ def test_cors_headers_only_allowlist_origins_never_reflect_attacker():
 def test_response_metadata_is_memoised_and_sanitised():
     cache = media_serving._media_response_meta_cache
     cache.clear()
+    # Same reason as the verdict cache above: keep the counters about this test.
+    cache.reset_stats()
     try:
         with patch.object(
             media_serving,

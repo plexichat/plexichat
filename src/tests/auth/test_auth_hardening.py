@@ -595,9 +595,19 @@ def non_utc_host(monkeypatch):
 
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
-    yield
-    # monkeypatch restores TZ afterwards; re-sync the C library clock.
-    time.tzset()
+    try:
+        yield
+    finally:
+        # Undo the environment change *before* re-syncing the C library clock.
+        # It used to call ``tzset()`` here while ``TZ`` still said New York --
+        # monkeypatch only restores it later, at teardown -- so the process
+        # stayed on UTC-5 for every later test. ``pyotp.TOTP.now()`` formats
+        # naive local time as if it were UTC, so a leaked non-UTC zone makes
+        # every generated code five hours off from the window ``verify()``
+        # checks against ``time.time()``: the next file's 2FA confirm failed
+        # with "Invalid code" only in the single-process shuffled run.
+        monkeypatch.undo()
+        time.tzset()
 
 
 class TestFrozenAccountDeletionNotice:
