@@ -11,7 +11,7 @@ from ..repositories.message import MessageRepository
 from ..exceptions import MessageNotFoundError, ConversationAccessDeniedError
 from .participant import ParticipantService
 from src.core.base import SnowflakeID
-from src.utils.encryption import encrypt_data, decrypt_data
+from src.utils.encryption import decrypt_data, encrypt_data, generate_snowflake_id
 import utils.logger as logger
 
 
@@ -158,7 +158,13 @@ class EditHistoryService(BaseService):
             stored_old_content = old_content
 
         now = int(time.time() * 1000)
-        edit_id = self._generate_id()
+        # Use the process-wide generator, not this instance's counter. The edit
+        # path constructs an ``EditHistoryService`` per edit, so every call
+        # starts with sequence 0; two edits landing in the same millisecond
+        # then minted the same id and the second INSERT failed on the primary
+        # key (duplicate ``msg_edit_history.id``). The shared generator reserves
+        # disjoint sequence runs across instances and threads.
+        edit_id = generate_snowflake_id()
 
         self._repo.create(
             edit_id=edit_id,
