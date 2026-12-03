@@ -502,6 +502,29 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         35.0,
         "outbound-transport sweep of src/: 26.77s at 4x load (#2826)",
     ),
+    # Four tests that the flat 5s ceiling caught by a hair when shard 1 ran as a
+    # *retry* (#2932): the retried job was alone on the box, so its load samples
+    # justified no allowance and every budget was the registered one. Each is
+    # 5.02-5.08s there against 0.05-0.5s on an idle developer box -- the shared
+    # runner's cost, not the test's work -- and the same suite passed at higher
+    # load factors before the wedge. Budgets carry that measured cost; a test
+    # that doubles still trips them.
+    "src.tests.security.test_api_security.TestAPIRouteSecurity::test_api_validates_file_uploads": (
+        8.0,
+        "5.08s at load factor 1 on the shared runner (#2932), 0.1s locally",
+    ),
+    "src.tests.unit.test_appcore_boundaries_regressions.TestFullApplicationRoundTrip::test_valid_payload_is_unchanged": (
+        8.0,
+        "5.07s at load factor 1 on the shared runner (#2932), 0.5s locally",
+    ),
+    "src.tests.unit.test_harden_wave_area.TestWebPushEndpoint::test_https_endpoint_is_delivered": (
+        8.0,
+        "5.04s at load factor 1 on the shared runner (#2932), 0.1s locally",
+    ),
+    "src.tests.unit.test_ssrf_handrolled_ip_gates_regression::test_public_targets_remain_allowed_by_both_gates[https://example.com/report.json]": (
+        8.0,
+        "5.02s at load factor 1 on the shared runner (#2932), 0.1s locally",
+    ),
 }
 
 
