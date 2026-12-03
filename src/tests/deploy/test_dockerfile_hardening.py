@@ -18,6 +18,8 @@ Covered:
 6. Base images are version-pinned and the libbrotli1 CVE fix plus base-image
    security upgrades are applied.
 7. Backup/Janus third-party images and the supercronic build are pinned.
+8. Every ``.dockerignore`` in the tree sits at a build context root the CI
+   config actually builds from, which is the only place Docker reads it.
 
 Note on the backup image: it intentionally has no ``USER`` directive. Its
 entrypoint writes ``/etc/crontab`` and the named volumes it populates
@@ -28,7 +30,9 @@ enforced only for the internet-facing backend image.
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 from pathlib import Path
 
 import yaml
@@ -291,3 +295,152 @@ def test_backup_and_janus_third_party_pins() -> None:
         "Janus dev gateway must use a pinned released tag"
     )
     assert ":latest" not in janus, "Janus compose must not float on :latest"
+
+
+# Where the ignore files have to live is derived from the CI config rather than
+# restated here: each ``docker build`` names a context (its last positional
+# argument) and optionally a Dockerfile (``-f``), and Docker reads exactly
+# ``<context>/.dockerignore``. An ignore file committed *next to* a Dockerfile
+# in a subdirectory is therefore never read when the context is the repository
+# root -- ``docker/.dockerignore`` with ``-f docker/Dockerfile .`` shipped
+# .venv, .git and any stray .env through ``COPY . /app`` into every a24x image
+# before 1.0.0a240 moved it back to the root.
+CI_PIPELINE = REPO_ROOT / ".gitlab" / "ci" / "pipeline.yml"
+
+# ``docker build`` flags whose value is the following argument (or follows
+# ``=``). Positional arguments are what remain, and the last one is the
+# context; ``$CACHE_FROM`` and friends are skipped because they start with
+# ``$``.
+_DOCKER_BUILD_VALUE_FLAGS = frozenset(
+    {
+        "-f",
+        "--file",
+        "-t",
+        "--tag",
+        "--build-arg",
+        "--label",
+        "--cache-from",
+        "--target",
+        "--platform",
+        "--progress",
+        "--network",
+        "--add-host",
+        "--secret",
+        "--ssh",
+        "--output",
+        "-o",
+        "--iidfile",
+        "--metadata-file",
+        "--shm-size",
+        "--ulimit",
+        "--cgroup-parent",
+        "--isolation",
+        "--memory",
+        "-m",
+        "--cpu-shares",
+        "--cpu-quota",
+        "--cpuset-cpus",
+        "--build-context",
+    }
+)
+
+
+def _ci_docker_builds() -> list[tuple[Path, Path]]:
+    """Return ``(context, Dockerfile)`` for every build the CI config runs."""
+    # Join shell line continuations so each build is one logical line.
+    text = re.sub(r"\\\n\s*", " ", _read(CI_PIPELINE))
+    builds: list[tuple[Path, Path]] = []
+    for line in text.splitlines():
+        # A comment that happens to mention ``docker build`` names no build:
+        # the pipeline explains its budget entries in prose right next to the
+        # jobs, and reading one as a command invents a context called "while".
+        if line.lstrip().startswith("#") or "docker build" not in line:
+            continue
+        for fragment in line.split("docker build")[1:]:
+            tokens = shlex.split(fragment)
+            dockerfile: str | None = None
+            positional: list[str] = []
+            index = 0
+            while index < len(tokens):
+                token = tokens[index]
+                if token in ("&&", "||", ";", "|"):
+                    break
+                if token in _DOCKER_BUILD_VALUE_FLAGS:
+                    assert index + 1 < len(tokens), (
+                        f"{token} is missing its value: {line.strip()}"
+                    )
+                    if token in ("-f", "--file"):
+                        dockerfile = tokens[index + 1]
+                    index += 2
+                    continue
+                flag, separator, value = token.partition("=")
+                if separator and flag in _DOCKER_BUILD_VALUE_FLAGS:
+                    if flag in ("-f", "--file"):
+                        dockerfile = value
+                    index += 1
+                    continue
+                if not token.startswith(("-", "$")):
+                    positional.append(token)
+                index += 1
+            assert positional, f"docker build without a context: {line.strip()}"
+            context = (REPO_ROOT / positional[-1]).resolve()
+            resolved = (
+                (REPO_ROOT / dockerfile).resolve()
+                if dockerfile
+                else context / "Dockerfile"
+            )
+            builds.append((context, resolved))
+    return builds
+
+
+def _ignore_files_in_tree() -> list[Path]:
+    """Every committed ``.dockerignore``, skipping vendored/metadata trees."""
+    ignored = {".git", ".venv", "node_modules", "__pycache__", ".mypy_cache"}
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = [name for name in dirnames if name not in ignored]
+        if ".dockerignore" in filenames:
+            found.append(Path(dirpath, ".dockerignore").resolve())
+    return sorted(found)
+
+
+def test_every_ignore_file_sits_at_a_ci_build_context_root() -> None:
+    """A ``.dockerignore`` outside every build context is silently inert.
+
+    Docker reads one ignore file per build, ``<context>/.dockerignore``; it
+    does not look for one next to a ``-f`` Dockerfile elsewhere in the tree.
+    So an ignore file that no build context owns is not a hardening measure --
+    it is a comment, and the build ships whatever it was supposed to exclude.
+    This guard resolves each CI build's context and Dockerfile and requires
+    every committed ignore file to sit at one of those roots.
+    """
+    builds = _ci_docker_builds()
+    assert len(builds) >= 2, (
+        "expected the backend and backup builds in the CI config; parsing found "
+        f"{len(builds)}: the guard would otherwise pass vacuously"
+    )
+    contexts: set[Path] = set()
+    for context, dockerfile in builds:
+        assert context.is_dir(), f"docker build context does not exist: {context}"
+        assert dockerfile.is_file(), (
+            f"docker build cannot find its Dockerfile: {dockerfile}"
+        )
+        assert dockerfile.is_relative_to(REPO_ROOT), (
+            f"Dockerfile outside the repository: {dockerfile}"
+        )
+        contexts.add(context)
+
+    ignores = _ignore_files_in_tree()
+    assert ignores, "the backend build context must carry a .dockerignore"
+    known = sorted(str(context.relative_to(REPO_ROOT)) or "." for context in contexts)
+    for ignore in ignores:
+        assert ignore.parent in contexts, (
+            f"{ignore.relative_to(REPO_ROOT)} is never read: Docker only reads "
+            f"<context>/.dockerignore, and the CI build contexts are {known}. "
+            "Move it to the context root or add the build that reads it."
+        )
+    # The root context is the one that copies the whole tree into the image, so
+    # it must not be the one without exclusions.
+    assert (REPO_ROOT / ".dockerignore").resolve() in ignores, (
+        "the repository-root build context needs a .dockerignore"
+    )
