@@ -156,9 +156,16 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         25.0,
         "second full-tree AST sweep in the same class: 15.25s idle, 50.94s at 5.7x load (#2691)",
     ),
+    # The a24x audit of #2935 (green) found six of these sweeps running past
+    # their own budget and passing only because the runner's 2.81 load factor
+    # widened the ceiling. That is the gate reading the box, not a regression,
+    # but it leaves no margin: on a quieter run the factor drops and the same
+    # sweep is judged against a budget it already exceeds. Each budget below is
+    # the loaded cost #2935 measured with headroom.
     "src.tests.unit.test_security_d2_outbound_sinks.TestStaticSinkAudit::test_sink_discovery_is_not_vacuous": (
-        25.0,
-        "third full-tree AST sweep in the same class: 16.38s idle, 39.02s at 5.7x load (#2691)",
+        45.0,
+        "third full-tree AST sweep in the same class: 16.38s idle, 39.02s at 5.7x "
+        "load (#2691), 37.56s at a 2.81 load factor (#2935)",
     ),
     "src.tests.unit.test_sec3_outbound_gate::test_every_direct_outbound_call_has_a_bounded_timeout": (
         15.0,
@@ -169,19 +176,21 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "second AST sweep of the production tree in the same module: 8.79s idle, 26.00s at 5.7x load (#2691)",
     ),
     "src.tests.unit.test_sec100_ci_guard::test_real_tree_has_no_unallowlisted_findings": (
-        20.0,
-        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879), 51.89s at a 2.83 load factor where both shards sweep the same tree (#2918)",
+        55.0,
+        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879), 51.89s at a 2.83 load factor where both shards sweep the same tree (#2918), 36.23s at 2.81 (#2935)",
     ),
     # Same shape: a full AST sweep of src that runs while the other shard runs
     # its own sweeps. 4.93s idle, 13.71s in #2879 at a 2.42 load factor, where
     # the flat 5s budget allowed 12.1s.
     "src.tests.security.test_cookie_issuance_attributes_committed_tree_guard::test_no_production_cookie_issuer_sets_domain": (
-        10.0,
-        "cookie-issuer sweep of src: 4.93s idle, 13.71s at 2.42x load (#2879)",
+        25.0,
+        "cookie-issuer sweep of src: 4.93s idle, 13.71s at 2.42x load (#2879), "
+        "21.11s at a 2.81 load factor (#2935)",
     ),
     "src.tests.security.test_token_audience_binding_structural_guard::test_registry_covers_every_committed_candidate": (
-        10.0,
-        "token-audience sweep of the committed tree: 7.80s idle, 12.14s at 2.34x load (#2882)",
+        15.0,
+        "token-audience sweep of the committed tree: 7.80s idle, 12.14s at 2.34x "
+        "load (#2882), 9.02s at 2.81 (#2935) -- within a tenth of the old budget",
     ),
     # Builds the real app (its own lifespan, middleware stack and routes) for
     # one assertion: 6.67s setup + 5.49s call idle, 25.09s in #2691 where two
@@ -233,13 +242,14 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "as the production tree grew",
     ),
     "src.tests.unit.test_module_import_safety.TestModuleImportsBeforeConfigSetup::test_missing_config_fails_only_the_documented_way": (
-        20.0,
+        28.0,
         "child-interpreter import of the whole tree: 1.9s idle, 3.9s at 2x "
         "oversubscription, 6.9s at 3x, 19.9s in pipeline #2082 while the client "
         "repository's e2e job shared the box -- a single-threaded cold import is "
         "hit harder by a neighbouring CPU-bound pipeline than its loadavg (1.84 "
-        "on 4 cores) suggests, so this budget carries the shared-box measurement "
-        "rather than the idle cost multiplied by the load factor",
+        "on 4 cores) suggests, and 22.63s at a 2.81 load factor (#2935), so this "
+        "budget carries the shared-box measurement rather than the idle cost "
+        "multiplied by the load factor",
     ),
     "src.tests.api.test_openapi_snowflake_ids::test_the_document_covers_the_api": (
         20.0,
@@ -259,14 +269,15 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
     # sweeps they are past the budget at that load; the ceiling is for the
     # suite's own concurrency, and a sweep that doubles at rest still trips it.
     "src.tests.security.test_audit_failopen::test_real_repository_manager_writes_all_resolve_the_caller": (
-        10.0,
+        25.0,
         "sweeps every manager in src/core: 1.42s idle, 5.12s at -n 4 on the runner "
-        "(#2060), 14.4s at 3x oversubscription",
+        "(#2060), 14.4s at 3x oversubscription, 18.69s at a 2.81 load factor (#2935)",
     ),
     "src.tests.security.test_audit_failopen::test_real_repository_has_no_facade_probe_grants": (
-        10.0,
+        25.0,
         "sweeps every module under src for facade probes: 1.25s idle, 5.06s at -n 4 "
-        "on the runner (#2060), 8.2s at 3x oversubscription",
+        "on the runner (#2060), 8.2s at 3x oversubscription, 19.20s at a 2.81 load "
+        "factor (#2935)",
     ),
     "src.tests.security.test_audit_failopen::test_real_repository_routes_all_authenticate_and_authorize": (
         10.0,
