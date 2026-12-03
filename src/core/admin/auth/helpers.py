@@ -5,7 +5,6 @@ Private helper functions for admin authentication.
 import hashlib
 import os
 import secrets
-import string
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -13,6 +12,56 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
+from src.core.auth.rate_limit_ip_principal import canonical_rate_limit_ip
+from src.core.auth.replay import BoundedReplayGuard
+from src.core.auth.tokens import is_expired
+
+
+# An OTP challenge is a single-attempt credential: validation must consume it.
+# The payload itself only lives in the cache tier, where GET + DELETE is a
+# check-then-delete TOCTOU — two concurrent verifications both read a live
+# challenge before either removes it, and because the per-code CAS in
+# ``OTPMixin.verify_otp`` only rejects reuse of the *same* code, two different
+# still-valid TOTP codes (valid_window=1 admits three) both mint a session from
+# one challenge. A separate atomic claim closes that gap: Valkey SET NX spans
+# workers, and the bounded local guard covers single-worker/offline mode.
+_OTP_CHALLENGE_CLAIM_PREFIX = "admin_otp_claim:"
+# Matches ``_create_otp_challenge``'s default (and only) 5-minute lifetime. The
+# per-claim TTL is further clamped to the challenge's remaining lifetime below.
+_OTP_CHALLENGE_CLAIM_TTL_SECONDS = 300
+_OTP_CHALLENGE_CLAIM_GUARD = BoundedReplayGuard(
+    max_entries=4096, ttl_seconds=_OTP_CHALLENGE_CLAIM_TTL_SECONDS
+)
+
+
+def _claim_otp_challenge_once(fingerprint: str, ttl_seconds: int) -> bool:
+    """Atomically claim one challenge; True only for the first caller.
+
+    Returns False on a replay (another worker/consumer already claimed it).
+    The claim is a bounded, self-expiring marker, so it cannot grow without
+    limit and never outlives the challenge it guards.
+    """
+    key = f"{_OTP_CHALLENGE_CLAIM_PREFIX}{fingerprint}"
+    try:
+        from src.core.database.valkey_client import (
+            ValkeyOperationError,
+            get_client,
+            is_available,
+        )
+
+        client = get_client()
+        if client is not None and is_available():
+            set_nx = getattr(client, "set_nx", None)
+            if callable(set_nx):
+                try:
+                    return bool(set_nx(key, "1", ttl=ttl_seconds))
+                except ValkeyOperationError:
+                    # Shared backend failed - fall through to the bounded
+                    # process-local guard rather than accepting the replay.
+                    pass
+    except Exception:
+        pass
+    return _OTP_CHALLENGE_CLAIM_GUARD.consume(key)
 
 
 def _hash_admin_token(token: str) -> str:
@@ -27,6 +76,24 @@ def _hash_admin_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _otp_challenge_fingerprint(challenge_token: str) -> str:
+    """Deterministic one-way fingerprint for a live OTP challenge token.
+
+    The challenge token is returned to the admin client after the password
+    phase and, until it expires, is the only thing binding an OTP code to that
+    login attempt. Writing it verbatim into a cache key copies the credential
+    into Valkey's keyspace (``KEYS admin_otp_challenge:*``) and into any
+    process-local cache dump, where operators and log shippers with no need to
+    know the secret can read it. Hash it first, mirroring ``_hash_admin_token``;
+    callers still present the raw token and every lookup re-derives the same
+    fingerprint, so the one-way store is transparent to the flow. Fail closed
+    on malformed input rather than ever echoing it.
+    """
+    if not isinstance(challenge_token, str) or not challenge_token:
+        return "invalid"
+    return hashlib.sha256(challenge_token.encode("utf-8")).hexdigest()
+
+
 def _create_otp_challenge(admin_id: int, is_setup: bool, ttl_seconds: int = 300) -> str:
     """Create a short-lived challenge token for OTP verification binding."""
     from src.core.database import cache_set
@@ -38,7 +105,12 @@ def _create_otp_challenge(admin_id: int, is_setup: bool, ttl_seconds: int = 300)
         "is_setup": is_setup,
         "expires_at": expires_at,
     }
-    cache_set(f"admin_otp_challenge:{token}", payload, ttl=ttl_seconds)
+    # The raw token never enters the cache keyspace.
+    cache_set(
+        f"admin_otp_challenge:{_otp_challenge_fingerprint(token)}",
+        payload,
+        ttl=ttl_seconds,
+    )
     return token
 
 
@@ -49,14 +121,18 @@ def _validate_otp_challenge(
     from src.core.database import cache_get
 
     now = int(time.time())
-    key = f"admin_otp_challenge:{challenge_token}"
+    key = f"admin_otp_challenge:{_otp_challenge_fingerprint(challenge_token)}"
     payload = cache_get(key)
 
     if not payload:
-        logger.debug(f"OTP validation failed: No payload for key {key}")
+        # Never log the key: it used to embed the raw challenge token, which
+        # copied a live second-factor credential into shipped debug logs.
+        logger.debug("OTP validation failed: unknown challenge")
         return False
 
-    if payload["expires_at"] < now:
+    # Fail closed on a corrupt/out-of-range expiry (bad parse, seconds/ms
+    # mix-up, non-numeric value): a raw `<` would treat it as still live.
+    if is_expired(payload["expires_at"], now):
         logger.debug("OTP validation failed: Challenge expired")
         return False
 
@@ -64,6 +140,24 @@ def _validate_otp_challenge(
         logger.debug(
             f"OTP validation failed: Payload mismatch (Expected ID {admin_id}, got {payload['admin_id']}; Setup Expected {is_setup}, got {payload['is_setup']})"
         )
+        return False
+
+    # SECURITY: single-use. Everything above is a cache read (a fast-fail); the
+    # authoritative single-winner decision is this atomic claim. Without it two
+    # concurrent verifications both pass the read before either calls
+    # ``_consume_otp_challenge`` (a plain DELETE), so the challenge is replayable.
+    # Clamp the claim TTL to the challenge's remaining lifetime so the marker
+    # never outlives the credential it guards and is always bounded.
+    try:
+        remaining = max(
+            1, min(_OTP_CHALLENGE_CLAIM_TTL_SECONDS, int(payload["expires_at"]) - now)
+        )
+    except (TypeError, ValueError, KeyError):
+        remaining = _OTP_CHALLENGE_CLAIM_TTL_SECONDS
+    if not _claim_otp_challenge_once(
+        _otp_challenge_fingerprint(challenge_token), remaining
+    ):
+        logger.debug("OTP validation failed: challenge already consumed")
         return False
 
     return True
@@ -84,25 +178,48 @@ def _check_otp_attempt_limit(
 def _consume_otp_challenge(challenge_token: str) -> None:
     from src.core.database import cache_delete
 
-    cache_delete(f"admin_otp_challenge:{challenge_token}")
+    cache_delete(f"admin_otp_challenge:{_otp_challenge_fingerprint(challenge_token)}")
     # The atomic rate-limit bucket expires naturally; explicitly deleting the
     # challenge is sufficient and avoids a second non-atomic counter path.
 
 
 def _generate_password(length: int = 24) -> str:
-    """Generate a secure random password."""
-    alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
-    return "".join(secrets.choice(alphabet) for _ in range(length))
+    """Generate a CSPRNG password that always satisfies the shared policy.
+
+    The old implementation drew each character independently from
+    ``string.ascii_letters + string.digits + "!@#$%^&*"``. With 24 draws it
+    omitted a special character ~5.4% of the time and a digit ~2.5% of the
+    time, so ~8% of first-boot / reset admin credentials failed the very
+    character-class policy every other credential-setting path enforces.
+    Delegate to the policy-compliant generator: every required class is
+    guaranteed deterministically while the full CSPRNG strength is kept.
+    """
+    from src.core.auth.passwords import generate_policy_compliant_password
+
+    # token_urlsafe(n) yields ~4n/3 base64url characters (~6 bits each). Ask
+    # for at least 32 bytes (>=256 bits) and never fewer bytes than the
+    # requested length needs, so the entropy is preserved (in fact raised well
+    # above the old ~147-bit draw) for every caller.
+    token_bytes = max(32, (int(length) * 3 + 3) // 4)
+    return generate_policy_compliant_password(token_bytes=token_bytes)
 
 
 def _verify_admin_password(
     db: Any, admin_id: int, current_password: str
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """Verify the current admin password and return the account row."""
+    # Fetch every admin_users column the self-service credential flows need
+    # in a single round trip. Callers used to re-read totp_secret /
+    # totp_secret_encrypted / backup_codes_hash / totp_enabled in a second
+    # query after this one; those columns are always available on the row we
+    # already pay for (the expensive part is the Argon2 verify below, not the
+    # read). Adding columns is backward compatible: every caller accesses the
+    # row by key.
     row = db.fetch_one(
         """
         SELECT username, email, password_hash, created_at, last_login,
-               totp_enabled, must_setup_otp, backup_codes
+               totp_enabled, must_setup_otp, backup_codes,
+               totp_secret, totp_secret_encrypted, backup_codes_hash
         FROM admin_users
         WHERE id = ?
         """,
@@ -121,6 +238,9 @@ def _verify_admin_password(
             "totp_enabled": row[5],
             "must_setup_otp": row[6],
             "backup_codes": row[7],
+            "totp_secret": row[8] if len(row) > 8 else None,
+            "totp_secret_encrypted": row[9] if len(row) > 9 else None,
+            "backup_codes_hash": row[10] if len(row) > 10 else None,
         }
 
     import src.utils.encryption as encryption
@@ -226,17 +346,128 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
         row = db.fetch_one("SELECT id FROM auth_users WHERE username = ?", (username,))
         if row:
             user_id = row["id"] if isinstance(row, dict) else row[0]
-            db.execute(
-                "UPDATE auth_users SET password_hash = ? WHERE id = ?",
-                (password_hash, user_id),
+            # SECURITY: the hash write and the auth-session revocation are ONE
+            # credential mutation and must commit atomically. ``auth_sessions``
+            # are verified solely by their ``revoked`` flag plus token hash --
+            # there is no password-version check -- so writing the revoke as a
+            # separate autocommit statement left a window where the new hash was
+            # live while a token stolen under the old credential still worked.
+            # SQLite commits every execute() immediately, so hold both writes in
+            # one transaction; a failure in either rolls the other back. Fall
+            # back to the legacy autocommit behaviour only for DB doubles/drivers
+            # that do not expose transaction control.
+            supports_txn = (
+                hasattr(db, "begin_transaction")
+                and hasattr(db, "commit")
+                and hasattr(db, "rollback")
             )
+            if supports_txn:
+                db.begin_transaction()
+            try:
+                db.execute(
+                    "UPDATE auth_users SET password_hash = ? WHERE id = ?",
+                    (password_hash, user_id),
+                )
+                # A credential reset must retire every session authenticated
+                # with the old hash, otherwise a stolen token survives it.
+                db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
+                    (user_id,),
+                )
+                # SECURITY: the admin password-change paths (change_password,
+                # set_password, change_admin_password) reach this sync when the
+                # admin also has a main-app ``auth_users`` row. That row may
+                # still carry an outstanding password-reset link delivered to
+                # the address on file. Without retiring it here, a link captured
+                # before the rotation stays valid and can overwrite the new
+                # hash through the user-facing reset endpoint. Keep the
+                # retirement inside the same transaction as the hash write so a
+                # failed revoke aborts the rotation rather than leaving a live
+                # stale link. The same is true of an outstanding email-verification
+                # link for that auth account: after the rotation it could still be
+                # redeemed to flip ``email_verified``. Retire both single-use token
+                # types inside the same transaction; no other token types are touched.
+                db.execute(
+                    "UPDATE auth_email_tokens SET used = 1 "
+                    "WHERE user_id = ? AND token_type IN ('reset_password', 'verify_email') AND used = 0",
+                    (user_id,),
+                )
+                # SECURITY: this admin rotation is also a credential transition
+                # for the linked main-app account, so every authorized-app
+                # grant and outstanding authorization code minted under the old
+                # credential must die with it. ``verify_access_token`` and
+                # ``refresh_token`` validate only the token row (hash/revoked/
+                # expiry) and never re-check the password, so a grant captured
+                # before the rotation keeps acting as the user for its whole
+                # lifetime; an unspent code could be redeemed afterwards to
+                # mint a fresh grant that escapes a grant-only revoke. The
+                # user-facing change/reset paths already retire both inside
+                # their hash-write transaction; the admin path must match.
+                # Keep these writes inside the SAME transaction as the hash
+                # write so a failure aborts the rotation rather than leaving
+                # stale bearer credentials live. The ``revoked = 0`` / ``used = 0``
+                # guards keep the writes bounded and idempotent.
+                db.execute(
+                    "UPDATE app_oauth_tokens SET revoked = 1 "
+                    "WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+                db.execute(
+                    "UPDATE app_oauth_codes SET used = 1 "
+                    "WHERE user_id = ? AND used = 0",
+                    (user_id,),
+                )
+                if supports_txn:
+                    db.commit()
+            except Exception:
+                if supports_txn:
+                    try:
+                        db.rollback()
+                    except Exception as rb_exc:  # pragma: no cover - driver failure
+                        logger.critical(
+                            "password sync rollback failed for admin '%s': %s",
+                            username,
+                            rb_exc,
+                        )
+                raise
             try:
                 from src.core.database import invalidate_pattern
 
                 invalidate_pattern(f"user_data:{user_id}*")
+                # Cached token verifications would otherwise replay a
+                # pre-reset "valid" answer for up to the verify-cache TTL.
+                invalidate_pattern("token_verify:*")
             except Exception as cache_error:
-                # The admin action already committed; the cache TTL is the floor.
+                # The DB transition already committed; the cache TTL is the floor.
                 logger.debug(f"admin user cache invalidate failed: {cache_error}")
+            # SECURITY: this rotation revokes every auth session of the
+            # linked main-app account (and its OAuth grants/codes/email
+            # tokens) inside the transaction above. The gateway
+            # authenticates only at IDENTIFY/RESUME, so an already-open
+            # socket on THIS worker -- and on every sibling worker -- stays
+            # authenticated and usable after the rotation unless it is
+            # closed server-side. Publish a cross-worker revocation so
+            # sibling workers close their local sockets, and close this
+            # worker's sockets directly. Both are best-effort: the hash
+            # write and session revoke have already committed.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id,
+                    "password_change",
+                    detail={"revoke": True, "reason": "admin_password_change"},
+                )
+            except Exception as exc:
+                logger.debug(f"admin password-change revocation alert failed: {exc}")
+            try:
+                from src.core.auth.gateway_revocation import (
+                    close_user_gateway_connections,
+                )
+
+                close_user_gateway_connections(user_id, "Password changed")
+            except Exception as exc:
+                logger.debug(f"admin password-change socket close failed: {exc}")
         else:
             logger.warning(
                 "No auth_users row for admin '%s' — password not synced", username
@@ -245,6 +476,26 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
         logger.error(
             "Failed to sync password to auth_users for '%s': %s", username, exc
         )
+
+
+def _admin_login_principal(ip: object) -> str:
+    """Canonical per-source principal for the admin-login bucket.
+
+    ``get_client_ip`` hands back the wire spelling of an X-Forwarded-For hop
+    verbatim; a caller behind a trusted proxy can rotate equivalent spellings
+    of one host (IPv6 expanded/compressed/upper-case, IPv4-mapped, zone ids)
+    and otherwise receive a fresh 5-attempt budget per spelling. Canonicalize
+    through the shared normalizer first, folding every invalid/missing source
+    onto ``INVALID_IP_PRINCIPAL`` so a rotated malformed value cannot select a
+    caller-chosen bucket either. Both the charge and the successful-login reset
+    derive their key from this one helper, so they always address the same key.
+    """
+    from src.core.ratelimit.manager.principals import (
+        INVALID_IP_PRINCIPAL,
+        normalise_ip_address,
+    )
+
+    return normalise_ip_address(ip) or INVALID_IP_PRINCIPAL
 
 
 def _check_rate_limit(
@@ -264,9 +515,43 @@ def _check_rate_limit(
     # Use the longer lockout window for the shared atomic bucket. This avoids
     # the old cache_get/list/cache_set race and keeps the denial effective
     # across workers without a separate non-atomic lockout key.
+    # Canonicalize the proxy-resolved IP through BOTH shared normalizers:
+    # _admin_login_principal folds invalid/missing sources and equivalent
+    # spellings onto one fixed principal, and canonical_rate_limit_ip further
+    # collapses case / zero-compression / IPv4-mapped / whitespace variants,
+    # so changing the wire spelling of one host cannot mint a fresh budget.
+    principal = canonical_rate_limit_ip(_admin_login_principal(ip))
     allowed, _remaining = check_rate_limit(
-        f"admin_login:{ip}", max_attempts, max(window_seconds, lockout_seconds)
+        f"admin_login:{principal}", max_attempts, max(window_seconds, lockout_seconds)
     )
     if allowed:
         return True, None
     return False, lockout_seconds
+
+
+# The ``admin_login:{ip}`` bucket above bounds guesses from ONE source, but a
+# caller with a botnet (or a trusted-proxy header chain it controls) gets a
+# fresh bucket for every attempt and can guess the single admin password
+# forever. Admin OTP already has an account-scoped budget (``admin_otp_account:``);
+# the password phase needs the same invariant. Keyed by the admin id resolved
+# from the admin_users row -- never the submitted username -- so a client cannot
+# pick, rotate, or collide with another account's bucket. Raised limiter faults
+# deny the attempt instead of reopening unlimited guessing.
+ADMIN_PASSWORD_MAX_ATTEMPTS = 5
+ADMIN_PASSWORD_WINDOW_SECONDS = 900
+
+
+def _check_admin_password_budget(admin_id: int) -> bool:
+    """Consume one account-scoped admin password guess; fail closed on faults."""
+    from src.core.database import check_rate_limit
+
+    try:
+        allowed, _remaining = check_rate_limit(
+            f"admin_login_account:{admin_id}",
+            ADMIN_PASSWORD_MAX_ATTEMPTS,
+            ADMIN_PASSWORD_WINDOW_SECONDS,
+        )
+    except Exception:
+        logger.error("admin password limiter: store error - failing closed")
+        return False
+    return bool(allowed)

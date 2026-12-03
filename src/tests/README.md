@@ -148,7 +148,7 @@ src/tests/
 |   +-- factories.py        # Entity factories
 |   +-- config.py           # Test configuration
 +-- conftest.py             # Root fixtures (session-scoped)
-+-- pytest.ini              # Pytest configuration
++-- pyproject.toml              # Pytest configuration
 +-- README.md               # This file
 ```
 
@@ -244,7 +244,7 @@ so a missing service can never masquerade as a green run.
 
 ### Parallel Execution
 
-``pytest.ini`` runs the suite under ``pytest-xdist`` by default: ``-n auto``
+``pyproject.toml`` runs the suite under ``pytest-xdist`` by default: ``-n auto``
 sizes the pool to the host's CPU count and ``--dist worksteal`` lets any idle
 worker steal tests from the tail of a busy one, so one long file cannot leave
 three workers idle at the end of the run. Tests are isolated per test (the
@@ -856,7 +856,7 @@ pytest --cov=src --cov-fail-under=80
 
 ### Coverage Configuration
 
-Add to `pytest.ini`:
+Add to `pyproject.toml`:
 
 ```ini
 [pytest]
@@ -903,7 +903,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install --require-hashes -r requirements-dev.txt
+        pip install --require-hashes -r requirements/dev.txt
 
     - name: Run tests with coverage
       run: |
@@ -922,7 +922,7 @@ jobs:
 test:
   image: python:3.11
   before_script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --require-hashes -r requirements/dev.txt
   script:
     - pytest --cov=src --cov-report=term --cov-report=html
   coverage: '/TOTAL.*\s+(\d+%)$/'
@@ -1127,7 +1127,7 @@ pytest --pdb
 ### Common Commands
 
 ```bash
-# Run all tests (parallel by default; see pytest.ini)
+# Run all tests (parallel by default; see pyproject.toml)
 pytest
 
 # Run specific module

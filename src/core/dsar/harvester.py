@@ -1,12 +1,63 @@
+import re
+import stat
 import time
 import threading
-from typing import Optional
+import uuid
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, safe_join
+
 from .collector import DataCollector
-from .export_formats import ExportFormatGenerator
-from .config import get_dsar_config
+from .export_formats import (
+    ExportFormatGenerator,
+    build_json_envelope_bytes,
+    build_zip_export_parts,
+    zip_serialized_size,
+)
+from .config import export_quotas, get_dsar_config
+from .privacy import (
+    assert_export_ready,
+    assert_export_subject_active,
+    ExportSubjectInactiveError,
+)
+from .security import InvalidExportInput, bound_export_data, validate_export_id
+
+
+def _export_subject_is_active(db, user_id) -> bool:
+    """Re-check the live state of an approved export's target subject.
+
+    A ``dsar_requests`` approval is a deferred capability consumed by this
+    worker outside HTTP auth, while the admin lock/status-toggle and the
+    deletion-freeze paths write ``auth_users`` directly. A subject can
+    therefore be locked, frozen, purged or deleted after approval. Fail
+    closed when the owner row is missing, unreadable, locked or not active,
+    so no fresh PII artifact is generated for an account that can no longer
+    act.
+    """
+    try:
+        row = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (user_id,),
+        )
+    except Exception as exc:
+        logger.warning(
+            f"Harvester: export subject state lookup failed for {user_id}: {exc}"
+        )
+        return False
+    if not row:
+        return False
+    if hasattr(row, "get"):
+        locked = row.get("account_locked")
+        deletion_status = row.get("deletion_status")
+    else:
+        locked = row[0] if len(row) > 0 else None
+        deletion_status = row[1] if len(row) > 1 else None
+    if bool(locked):
+        return False
+    return str(deletion_status or "active").lower() in ("active", "none", "")
 
 
 class DSARHarvester:
@@ -235,6 +286,106 @@ class DSARHarvester:
             )
         return count
 
+    def _expired_export_path_is_safe(self, request) -> bool:
+        """Confine an expired export's stored path to the DSAR export root.
+
+        ``dsar_requests.storage_path`` is read back from a table shared with
+        other workers, so the TTL sweep treats it as untrusted. The scrub's
+        legacy local fallback deletes absolute paths verbatim; a tampered row
+        could otherwise turn expiry cleanup into an arbitrary-file delete, or
+        delete another subject's artifact by guessing its request id.
+        """
+        storage_path = request.get("storage_path")
+        if not storage_path:
+            return True
+        storage_path = str(storage_path)
+        default_local = str(Path.home() / ".plexichat" / "data" / "exports" / "dsar")
+        try:
+            export_root = (
+                Path(config.get("dsar", {}).get("local_path", default_local))
+                .expanduser()
+                .resolve()
+            )
+            # resolve() + realpath comparison rejects ".." traversal, symlink
+            # escapes and absolute paths pointing outside the export store.
+            safe_join(str(export_root), storage_path)
+        except (OSError, ValueError, HardeningViolation):
+            return False
+
+        # Id binding: when the artifact name uses the current DSAR scheme it
+        # must carry this row's own id, never a guessed subject's id.
+        match = re.fullmatch(r"dsar_(\d+)\.(?:json|zip)", Path(storage_path).name)
+        if match:
+            try:
+                if int(match.group(1)) != validate_export_id(request.get("id")):
+                    return False
+            except (InvalidExportInput, ValueError):
+                return False
+        return True
+
+    # ---- Multi-node safe expiry sweep -----------------------------------
+    # Every API/worker node runs the harvester against the SAME database. The
+    # due SELECT is only a hint: two nodes can read the same 'ready' row in a
+    # tick, both scrub its PII export and both flip it. One conditional UPDATE
+    # (ready -> expiring) claims a row for a single node; a per-cycle token
+    # lets that node identify exactly the rows it won. A node that dies
+    # mid-sweep leaves 'expiring' rows behind, so a bounded lease returns them
+    # to 'ready' for a later cycle (at-least-once, never a permanent leak).
+    EXPIRY_LEASE_MS = 5 * 60 * 1000
+
+    def _reclaim_expired_expiry_claims(self, now: int) -> None:
+        """Release claims whose lease lapsed so a dead node cannot block expiry."""
+        cutoff = now - (self.EXPIRY_LEASE_MS // 1000)
+        self._db.execute(
+            "UPDATE dsar_requests SET status = 'ready', claimed_at = NULL, "
+            "claim_token = NULL "
+            "WHERE status = 'expiring' AND claimed_at <= ?",
+            (cutoff,),
+        )
+
+    def _claim_expired_rows(self, ids, now: int) -> tuple:
+        """Atomically claim still-'ready' rows; return ``(token, won_ids)``.
+
+        The conditional UPDATE is the single-winner decision: a sibling node
+        racing on the same ids sees those rows already 'expiring' and affects
+        zero of them. Fail closed when the driver cannot report an affected
+        row count -- an unknown count must never be read as "we won".
+        """
+        token = f"{now}-{uuid.uuid4().hex}"
+        if not ids:
+            return token, []
+        placeholders = ",".join("?" for _ in ids)
+        cursor = self._db.execute(
+            "UPDATE dsar_requests SET status = 'expiring', claimed_at = ?, "
+            f"claim_token = ? WHERE id IN ({placeholders}) AND status = 'ready'",
+            (now, token, *ids),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            return token, []
+        rows = self._db.fetch_all(
+            "SELECT id FROM dsar_requests "
+            f"WHERE status = 'expiring' AND claim_token = ? AND id IN ({placeholders})",
+            (token, *ids),
+        )
+        won = {int(r["id"]) for r in rows}
+        return token, [i for i in ids if i in won]
+
+    def _finish_expiry_claims(self, ids, token: str) -> None:
+        """Flip this node's claimed rows to their terminal 'expired' state."""
+        if not ids:
+            return
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self._db.execute(
+                "UPDATE dsar_requests SET status = 'expired', "
+                "claimed_at = NULL, claim_token = NULL "
+                f"WHERE id IN ({placeholders}) AND status = 'expiring' "
+                "AND claim_token = ?",
+                (*chunk, token),
+            )
+
     def _cleanup_expired(self):
         """Expire ready requests whose retention window has passed.
 
@@ -242,6 +393,10 @@ class DSARHarvester:
         file. Flipping the row alone left full PII archives on disk
         forever for users who never polled their download - a GDPR
         retention time-bomb.
+
+        MULTI-NODE: the due SELECT is a hint, not a claim. Rows are claimed
+        with one conditional UPDATE before any file is touched, and the
+        terminal flip is conditional on still owning the claim.
         """
         try:
             now = int(time.time())
@@ -252,25 +407,48 @@ class DSARHarvester:
                 """,
                 (now,),
             )
-            for req in expired:
-                try:
-                    from .manager import DSARManager
-
-                    DSARManager(self._db)._scrub_export_files(dict(req))
-                except Exception as scrub_err:
-                    logger.error(
-                        f"Harvester: failed to delete expired export "
-                        f"file for request {req.get('id')}: {scrub_err}"
-                    )
-                self._db.execute(
-                    "UPDATE dsar_requests SET status = 'expired' WHERE id = ?",
-                    (req["id"],),
-                )
             if expired:
-                logger.info(
-                    f"Harvester: expired and deleted files for "
-                    f"{len(expired)} DSAR requests"
-                )
+                # Confinement is decided before claiming: an unsafe row must
+                # never be claimed or emit any write.
+                candidates = []
+                for req in expired:
+                    row = dict(req)
+                    if not self._expired_export_path_is_safe(row):
+                        logger.warning(
+                            f"Harvester: skipping expired export for request "
+                            f"{row.get('id')}: storage_path escapes the export "
+                            f"root or is not bound to this request id"
+                        )
+                        continue
+                    candidates.append(row)
+
+                if candidates:
+                    self._reclaim_expired_expiry_claims(now)
+                    token, won_ids = self._claim_expired_rows(
+                        [row["id"] for row in candidates], now
+                    )
+                    if won_ids:
+                        from .manager import DSARManager
+
+                        # One manager for the whole batch (audit log and
+                        # storage backend are shared).
+                        manager = DSARManager(self._db)
+                        won = set(won_ids)
+                        for row in candidates:
+                            if row["id"] not in won:
+                                continue
+                            try:
+                                manager._scrub_export_files(row)
+                            except Exception as scrub_err:
+                                logger.error(
+                                    f"Harvester: failed to delete expired export "
+                                    f"file for request {row.get('id')}: {scrub_err}"
+                                )
+                        self._finish_expiry_claims(won_ids, token)
+                        logger.info(
+                            f"Harvester: expired and deleted files for "
+                            f"{len(won_ids)} DSAR requests"
+                        )
             self._sweep_orphaned_files()
         except Exception as e:
             logger.error(f"Harvester: Failed to cleanup expired requests: {e}")
@@ -313,7 +491,15 @@ class DSARHarvester:
 
             removed = 0
             for path in base.rglob("*"):
-                if not path.is_file():
+                # One stat serves both the regular-file gate and the
+                # retention-mtime check. ``Path.is_file()`` used to stat the
+                # candidate for the existence gate and ``path.stat()`` below
+                # stat'd the same export file again on every sweep cycle.
+                try:
+                    file_stat = path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(file_stat.st_mode):
                     continue
                 rel = str(path.relative_to(base)).replace("\\", "/")
                 # Referenced paths are stored as f"dsar/{date}/name.ext";
@@ -321,7 +507,7 @@ class DSARHarvester:
                 if any(str(ref).endswith(rel) for ref in referenced):
                     continue
                 try:
-                    if path.stat().st_mtime < cutoff:
+                    if file_stat.st_mtime < cutoff:
                         path.unlink()
                         removed += 1
                 except OSError as oe:
@@ -343,6 +529,32 @@ class DSARHarvester:
             f"Harvester: Processing DSAR request {request_id} for user {user_id}"
         )
 
+        # SECURITY: this approval record was granted while the subject was
+        # active, but this worker consumes it later and bypasses HTTP auth.
+        # Re-check the target account's live state before claiming the row or
+        # collecting any PII; a locked, frozen, deleted or unreadable subject
+        # must never get a fresh export artifact. Leave the approval queued
+        # (do not flip it to 'generating'/'failed') and skip this cycle.
+        try:
+            assert_export_subject_active(self._db, user_id)
+        except ExportSubjectInactiveError as e:
+            logger.info(
+                f"Harvester: skipping request {request_id} because its subject "
+                f"is no longer active: {e}"
+            )
+            return
+
+        # SECURITY: the approval row was filed while the subject was active,
+        # but it is consumed asynchronously and without HTTP auth. Re-read
+        # the authoritative auth_users state before claiming the row or
+        # collecting any PII; leave inactive approvals queued, not failed.
+        if not _export_subject_is_active(self._db, user_id):
+            logger.info(
+                f"Harvester: skipping request {request_id}: subject {user_id} "
+                "is locked, deleted or no longer active"
+            )
+            return
+
         # SECURITY (M3): the transition to 'generating' must be
         # conditional. If the user cancelled while this request sat in
         # the queue, rowcount is 0 and we MUST NOT resurrect it.
@@ -360,8 +572,51 @@ class DSARHarvester:
 
         storage_path = None
         try:
-            collector = DataCollector(self._db)
+            # Resolve the DSAR config once per request and feed the same
+            # snapshot to the quotas gate and the privacy scrubber so the
+            # generation hot path does not re-read/re-merge the config tree.
+            effective_config = get_dsar_config(self._config)
+            collector = DataCollector(self._db, config=effective_config)
             data = collector.collect_all(user_id)
+            # Cap each collected category BEFORE any serialization. The
+            # harvester is the primary generation path; without this cap an
+            # oversized collection is fully pretty-printed to build the quota
+            # gate's envelope bytes only to be rejected afterwards. Manual
+            # generation already does this -- keep both paths in lockstep.
+            # Truncation marks the export incomplete so ``assert_export_ready``
+            # still fails closed and no artifact is written.
+            bound_export_data(data)
+            # Bound generation and fail closed on partial collection. An
+            # over-quota or incomplete export leaves the row 'failed'.
+            # One full serialization for both the quota size gate and the
+            # writer: JSON shares the envelope bytes, ZIP shares its member
+            # bytes (the old ZIP path pretty-printed the payload twice).
+            generated_at = int(time.time())
+            # Bound before the format branch so both the quota gate and the
+            # writer below read an initialised value.
+            zip_parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None
+            envelope_bytes: Optional[bytes] = None
+            if export_format == "zip":
+                # ZIP members serve both the quota size gate and the writer.
+                # The JSON envelope probe would pretty-print every collected
+                # category a second time purely to recover a length.
+                zip_parts = build_zip_export_parts(
+                    data, request_id, user_id, generated_at
+                )
+                assert_export_ready(
+                    data,
+                    export_quotas(effective_config),
+                    serialized_size=zip_serialized_size(zip_parts),
+                )
+            else:
+                envelope_bytes = build_json_envelope_bytes(
+                    data, request_id, user_id, generated_at
+                )
+                assert_export_ready(
+                    data,
+                    export_quotas(effective_config),
+                    envelope_bytes=envelope_bytes,
+                )
 
             generator = ExportFormatGenerator(db=self._db)
 
@@ -370,9 +625,11 @@ class DSARHarvester:
 
             if export_format == "zip":
                 storage_path, checksum, file_size = generator.generate_zip(
-                    data, request_id, user_id
+                    data, request_id, user_id, parts=zip_parts
                 )
             else:
+                # Hand the writer the bytes already serialized for the quota gate.
+                generator._dsar_envelope_bytes = envelope_bytes
                 storage_path, checksum, file_size = generator.generate_json(
                     data, request_id, user_id
                 )
@@ -409,7 +666,16 @@ class DSARHarvester:
                     f"Harvester: request {request_id} was cancelled during "
                     f"generation; deleting generated artifact"
                 )
+                from .audit_log import DSARLog
+
                 generator.delete(storage_path)
+                DSARLog().log_deletion_event(
+                    user_id,
+                    request_id,
+                    generator.backend_name,
+                    storage_path,
+                    True,
+                )
                 return
 
             from .audit_log import DSARLog
@@ -420,6 +686,14 @@ class DSARHarvester:
                 "READY",
                 f"user:{user_id}",
                 {"request_id": request_id, "file_size": file_size},
+            )
+            audit_log.log_export_event(
+                user_id,
+                request_id,
+                checksum,
+                file_size,
+                generator.backend_name,
+                storage_path,
             )
 
             logger.info(
@@ -439,7 +713,19 @@ class DSARHarvester:
             )
             if storage_path:
                 try:
-                    ExportFormatGenerator(db=self._db).delete(storage_path)
+                    from .audit_log import DSARLog
+
+                    # A partial artifact from a failed generation is still a
+                    # deletion of a DSAR export and must be audited.
+                    generator = ExportFormatGenerator(db=self._db)
+                    deleted = generator.delete(storage_path)
+                    DSARLog().log_deletion_event(
+                        user_id,
+                        request_id,
+                        generator.backend_name,
+                        storage_path,
+                        deleted,
+                    )
                 except Exception as cleanup_error:
                     logger.debug(f"dsar export cleanup failed: {cleanup_error}")
 

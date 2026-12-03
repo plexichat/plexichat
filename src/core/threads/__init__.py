@@ -59,6 +59,7 @@ __all__ = [
     "InvalidThreadTypeError",
     # Setup
     "setup",
+    "is_setup",
     # Thread creation
     "create_thread",
     "create_thread_from_message",
@@ -68,6 +69,8 @@ __all__ = [
     "add_member",
     "remove_member",
     "get_thread_members",
+    "get_thread_member_user_ids",
+    "get_thread_type_value",
     # Thread messages
     "send_message",
     "get_messages",
@@ -123,6 +126,11 @@ def setup(
         db, auth_module, messaging_module, servers_module, notifications_module
     )
     _setup_complete = True
+
+
+def is_setup() -> bool:
+    """Whether the threads module has been initialized."""
+    return _setup_complete and _manager is not None
 
 
 def _get_manager():
@@ -205,6 +213,29 @@ def get_thread_members(
     return _get_manager().get_thread_members(user_id, thread_id, limit, after_user_id)
 
 
+def get_thread_member_user_ids(thread_id: int) -> List[int]:
+    """Internal-only: exact member ids of a thread, for gateway event scoping.
+
+    Has no caller permission gate by design — gateway emitters use it to keep
+    private-thread events from being broadcast to every member of the server.
+    Must never be wired to a client-facing route.
+    """
+    if not is_setup():
+        return []
+    return _get_manager().get_all_member_user_ids(thread_id)
+
+
+def get_thread_type_value(thread_id: int) -> Optional[Any]:
+    """Internal-only: thread_type value for a thread row (incl. tombstones).
+
+    Used by gateway emitters to decide whether a delete event must be scoped
+    to thread members. Must never be wired to a client-facing route.
+    """
+    if not is_setup():
+        return None
+    return _get_manager().get_thread_type_value(thread_id)
+
+
 # === Thread Messages ===
 
 
@@ -260,9 +291,16 @@ def unlock_thread(user_id: int, thread_id: int) -> Thread:
 # === Thread Listing ===
 
 
-def get_active_threads(user_id: int, channel_id: int) -> List[Thread]:
-    """Get active threads in a channel."""
-    return _get_manager().get_active_threads(user_id, channel_id)
+def get_active_threads(
+    user_id: int,
+    channel_id: int,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Thread]:
+    """Return one bounded page of active threads in a channel."""
+    return _get_manager().get_active_threads(
+        user_id, channel_id, limit=limit, offset=offset
+    )
 
 
 def get_archived_threads(
@@ -277,9 +315,20 @@ def get_archived_threads(
     )
 
 
-def get_user_threads(user_id: int, include_archived: bool = False) -> List[Thread]:
-    """Get threads the user has joined."""
-    return _get_manager().get_user_threads(user_id, include_archived)
+def get_user_threads(
+    user_id: int,
+    include_archived: bool = False,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Thread]:
+    """Get a bounded page of threads the user has joined.
+
+    ``limit=None`` keeps the historical unbounded read for internal callers.
+    """
+    return _get_manager().get_user_threads(
+        user_id, include_archived, limit=limit, offset=offset
+    )
 
 
 def get_user_private_threads(

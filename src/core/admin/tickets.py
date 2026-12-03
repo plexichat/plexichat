@@ -9,6 +9,14 @@ import utils.config as config
 import utils.logger as logger
 
 
+# SQLite reads ``LIMIT -1`` as *unlimited*, so an unclamped page bound lets a
+# single call dump the whole feedback/admin_notes tables. Clamp every page
+# helpers accepts to a closed range, and cap ticket-note history explicitly —
+# notes have no pagination parameter of their own on the read route.
+MAX_PAGE_SIZE = 200
+MAX_TICKET_NOTES = 200
+
+
 @dataclass
 class FeedbackTicket:
     """A feedback/support ticket."""
@@ -39,16 +47,37 @@ class AdminNote:
 
 
 def get_feedback_tickets(
-    db: Any, status_filter: Optional[str] = None, limit: int = 50, offset: int = 0
+    db: Any,
+    status_filter: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    *,
+    include_internal_notes: bool = True,
 ) -> List[FeedbackTicket]:
-    """Get feedback tickets with optional status filter."""
-    encrypt_internal_notes = config.get("encryption.encrypt_internal_notes", False)
+    """Get feedback tickets with optional status filter.
 
+    The admin listing response does not carry ``internal_notes``. A caller
+    that only needs ticket metadata can pass ``include_internal_notes=False``:
+    the query then selects NULL placeholders instead of the two note columns,
+    so no note ciphertext is read and no per-row decrypt runs for the page.
+    The default stays True for callers that do use the notes.
+    """
+    limit = max(0, min(limit, MAX_PAGE_SIZE))
+    offset = max(0, offset)
+
+    encrypt_internal_notes = config.get("encryption.encrypt_internal_notes", False)
+    # Keep the column count/ordering identical in both modes so the tuple-row
+    # (legacy adapter) branch below needs no index changes.
+    note_columns = (
+        "f.internal_notes, f.internal_notes_encrypted"
+        if include_internal_notes
+        else "NULL AS internal_notes, NULL AS internal_notes_encrypted"
+    )
     if status_filter:
         rows = db.fetch_all(
-            """SELECT f.id, f.user_id, u.username, f.content, f.category, f.rating,
-                      COALESCE(f.status, 'open') as status, f.created_at, 
-                      f.resolved_at, f.resolved_by, f.internal_notes, f.internal_notes_encrypted
+            f"""SELECT f.id, f.user_id, u.username, f.content, f.category, f.rating,
+                      COALESCE(f.status, 'open') as status, f.created_at,
+                      f.resolved_at, f.resolved_by, {note_columns}
                FROM feedback f
                LEFT JOIN auth_users u ON f.user_id = u.id
                WHERE COALESCE(f.status, 'open') = ?
@@ -58,9 +87,9 @@ def get_feedback_tickets(
         )
     else:
         rows = db.fetch_all(
-            """SELECT f.id, f.user_id, u.username, f.content, f.category, f.rating,
+            f"""SELECT f.id, f.user_id, u.username, f.content, f.category, f.rating,
                       COALESCE(f.status, 'open') as status, f.created_at,
-                      f.resolved_at, f.resolved_by, f.internal_notes, f.internal_notes_encrypted
+                      f.resolved_at, f.resolved_by, {note_columns}
                FROM feedback f
                LEFT JOIN auth_users u ON f.user_id = u.id
                ORDER BY f.created_at DESC
@@ -73,8 +102,16 @@ def get_feedback_tickets(
         if isinstance(row, dict):
             # Encrypted mode is ciphertext-only; never expose a legacy
             # plaintext column when ciphertext is absent or invalid.
-            internal_notes = None if encrypt_internal_notes else row["internal_notes"]
-            if encrypt_internal_notes and row.get("internal_notes_encrypted"):
+            internal_notes = (
+                None
+                if not include_internal_notes or encrypt_internal_notes
+                else row["internal_notes"]
+            )
+            if (
+                include_internal_notes
+                and encrypt_internal_notes
+                and row.get("internal_notes_encrypted")
+            ):
                 from src.utils.encryption import decrypt_data
 
                 try:
@@ -100,8 +137,17 @@ def get_feedback_tickets(
             )
         else:
             # Handle tuple rows (legacy)
-            internal_notes = None if encrypt_internal_notes else row[10]
-            if encrypt_internal_notes and len(row) > 11 and row[11]:
+            internal_notes = (
+                None
+                if not include_internal_notes or encrypt_internal_notes
+                else row[10]
+            )
+            if (
+                include_internal_notes
+                and encrypt_internal_notes
+                and len(row) > 11
+                and row[11]
+            ):
                 from src.utils.encryption import decrypt_data
 
                 try:
@@ -276,15 +322,23 @@ def add_internal_note(
 
 
 def get_ticket_notes(db: Any, ticket_id: int) -> List[AdminNote]:
-    """Get all internal notes for a ticket."""
+    """Get internal notes for a ticket, newest ``MAX_TICKET_NOTES`` retained.
+
+    The read route has no pagination parameter, so without a bound a ticket
+    with thousands of notes would materialize them all in one response. Fetch
+    the most recent page in descending order, then restore ascending output so
+    callers still see chronological history.
+    """
     rows = db.fetch_all(
         """SELECT n.id, n.ticket_id, n.admin_id, u.username, n.content, n.created_at
            FROM admin_notes n
            LEFT JOIN auth_users u ON n.admin_id = u.id
            WHERE n.ticket_id = ?
-           ORDER BY n.created_at ASC""",
-        (ticket_id,),
+           ORDER BY n.created_at DESC
+           LIMIT ?""",
+        (ticket_id, MAX_TICKET_NOTES),
     )
+    rows = list(reversed(rows))
 
     notes = []
     for row in rows:

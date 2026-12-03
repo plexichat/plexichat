@@ -32,14 +32,14 @@ git clone https://gitlab.plexichat.com/plexichat/plexichat.git
 cd plexichat
 python3 -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements/base.txt
 python main.py
 ```
 
 Requirements:
 
-* Python `3.14.8` (see `Dockerfile:1`)
-* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker-compose.yml:25`, `docker-compose.yml:43`)
+* Python `3.14.8` (see `docker/Dockerfile:1`)
+* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:25`, `docker/docker-compose.yml:43`)
 * Node `20+` for the client build
 
 Useful commands:
@@ -50,7 +50,15 @@ Useful commands:
 | `python main.py pre-flight` | Validate config without starting |
 | `python main.py --help` | List CLI options |
 
-The server stores data in `~/.plexichat/` and exposes:
+On Linux, runtime data lives under `$XDG_DATA_HOME/plexichat` (fallback
+`~/.local/share/plexichat`), config under `$XDG_CONFIG_HOME/plexichat`
+(fallback `~/.config/plexichat`), and logs under
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`).
+Existing installs with `~/.plexichat` keep that layout (with a one-time
+warning). On macOS and Windows the historic home-based layout is unchanged.
+All directory-producing config paths are resolved against these bases, never
+the process working directory, and a path landing inside the source checkout
+is rejected. The server exposes:
 
 * API at `http://127.0.0.1:8000/api/v1` (`api.api_prefix` in `src/config_defaults.py:130`)
 * WebSocket gateway at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`))
@@ -61,11 +69,16 @@ The server stores data in `~/.plexichat/` and exposes:
 
 Plexichat loads configuration in this order (later sources override earlier ones):
 
-1. `config/config.yaml` in the repository
-2. `~/.plexichat/config/config.yaml` (user home)
-3. Environment variables such as `PLEXICHAT_CONFIG`, `PLEXICHAT_SYSTEM_KEY`, `POSTGRES_PASSWORD`, and `VALKEY_PASSWORD`
+1. `config/config.yaml` in the repository (last development fallback)
+2. `/etc/plexichat/config.yaml` (read-only system config, Linux only)
+3. `$XDG_CONFIG_HOME/plexichat/config.yaml` (user config; legacy `~/.plexichat/config/config.yaml` for existing installs)
+4. Environment variables such as `PLEXICHAT_CONFIG`, `PLEXICHAT_DATA_DIR`, `PLEXICHAT_CONFIG_DIR`, `PLEXICHAT_SYSTEM_KEY`, `POSTGRES_PASSWORD`, and `VALKEY_PASSWORD`
 
-If you set `PLEXICHAT_CONFIG`, it points directly to the file you want to use (see `docker-compose.yml:167`).
+If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
+file you want to use and takes precedence over every search location (see
+`docker/docker-compose.yml:167`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+override the data/config base directories. See [configuration](docs/configuration.md)
+for full precedence and migration details.
 
 ### Core settings
 
@@ -74,7 +87,7 @@ If you set `PLEXICHAT_CONFIG`, it points directly to the file you want to use (s
 | `server.host` | `127.0.0.1` | Bind address (`src/config_defaults.py:70`) |
 | `server.port` | `8000` | HTTP port |
 | `api.api_prefix` | `/api/v1` | Prefix for all REST routes (`src/config_defaults.py:130`) |
-| `tls.enabled` | `false` | Enable TLS; cert paths default to `~/.plexichat/certs/` (`src/config_defaults.py:621`) |
+| `tls.enabled` | `false` | Enable TLS; cert paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (legacy `~/.plexichat/certs/`) |
 | `voice.sfu_backend` | `aiortc` | SFU backend: `aiortc`, `mediasoup`, or `janus` (`src/config_defaults.py:396`) |
 | `database.type` | `sqlite` | `sqlite` for development, `postgres` for production |
 | `valkey.enabled` | `false` | Set `true` when you run multiple workers |
@@ -101,13 +114,13 @@ Set `tls.enabled: true` and provide `tls.cert_path` and `tls.key_path`, or let t
 
 ### OAuth 2.0 with PKCE
 
-Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:202`):
+Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:564`):
 
 1. Call `GET /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256`.
 2. You must include a `code_challenge` (43–128 characters, `A-Za-z0-9-._~`). Requests without it return `400`.
 3. Complete the flow at `POST /api/v1/auth/oauth/{provider}/callback` with the matching `code_verifier`.
 
-Supported providers are `google`, `github`, and `microsoft`. The `redirect_uri` must be on the allow-list.
+Supported providers are `google`, `github`, `microsoft`, and `gitlab`. The `redirect_uri` must be on the allow-list.
 
 ### Presence
 
@@ -225,8 +238,8 @@ Contact `sales@plexichat.com` or visit `https://plexichat.com`.
 ```
 plexichat/
 +-- main.py                 # Entry point
-+-- requirements.in         # Direct deps (source of truth)
-+-- requirements.txt        # Pinned hashes (generated)
++-- requirements/base.in    # Direct deps (source of truth)
++-- requirements/base.txt   # Pinned hashes (generated)
 +-- config/                 # Default config templates
 +-- docs/                   # Narrative docs (portal at /docs/api)
 +-- src/
@@ -254,7 +267,7 @@ Test frameworks are test-only dependencies, so install the dev lock (it
 includes the runtime tree):
 
 ```bash
-pip install --require-hashes -r requirements-dev.txt
+pip install --require-hashes -r requirements/dev.txt
 pytest src/tests
 pytest src/tests -m "slow"          # Timing-sensitive suites
 pytest src/tests -m "postgres"      # Requires Postgres
@@ -270,7 +283,7 @@ For details, see `src/tests/README.md` and `docs/README.md`.
 
 ## Version
 
-Current version: `1.0.0a233` (Alpha), defined in `src/server/lifecycle.py:16`.
+Current version: `1.0.0a240` (Alpha), defined in `src/server/lifecycle.py:16`.
 
 `src.config_defaults.default_version()` reads that constant lazily, so a
 freshly generated config always advertises the build the process is running.
@@ -280,3 +293,29 @@ pipeline merges `dev` into `master`, and `master` then marks the merge as
 `<version>-build<pipeline id>` (`1.0.0-build<pipeline id>` today, since the tag
 is derived from this constant). See
 `docs/deployment/versioning.md#release-flow`.
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

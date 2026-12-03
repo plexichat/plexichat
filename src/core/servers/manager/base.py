@@ -1,5 +1,5 @@
 import secrets
-from typing import Optional, List, Dict, Any, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 import utils.config as config
 import utils.logger as logger
@@ -217,6 +217,10 @@ class ServerManager(
             server_id, user_id, action, target_type, target_id, changes, reason
         )
 
+    def _buffered_audit(self, capacity: int = 256):
+        """Batch the audit writes emitted in a bulk operation into bounded flushes."""
+        return self.audit_handler.buffered(capacity=capacity)
+
     # === Channel Operations ===
 
     def create_channel(
@@ -302,6 +306,33 @@ class ServerManager(
 
         return _row_to_channel(cached_row, self._encrypt_descriptions)
 
+    def channel_row_visible(self, channel_row: Any, user_id: SnowflakeID) -> bool:
+        """Visibility gate for a srv_channels row the caller already holds.
+
+        Mirrors ``get_channel``'s membership + ``channels.view`` decision
+        without its ``SELECT * FROM srv_channels WHERE id = ?`` point read. A
+        caller that already resolved the authoritative row (scheduled-message
+        dispatch, for example) reuses it here: the same live grant decides
+        access, so a revoked view or a removed member is still denied. Rows
+        are accepted as mappings or as ``(id, server_id, ...)`` tuples.
+        """
+        if not channel_row:
+            return False
+        if isinstance(channel_row, dict):
+            channel_id = channel_row.get("id")
+            server_id = channel_row.get("server_id")
+        else:
+            try:
+                channel_id = channel_row[0]
+                server_id = channel_row[1]
+            except (IndexError, KeyError, TypeError):
+                return False
+        if not channel_id or not server_id:
+            return False
+        if not self._is_member(server_id, user_id):
+            return False
+        return self.has_permission(user_id, server_id, "channels.view", channel_id)
+
     def channel_exists(self, channel_id: SnowflakeID) -> bool:
         """Membership-AGNOSTIC existence probe.
 
@@ -345,6 +376,72 @@ class ServerManager(
         except KeyError:
             return False
 
+    def get_channels_by_conversations(
+        self, conversation_ids: Iterable[SnowflakeID]
+    ) -> Dict[SnowflakeID, Optional[Dict[str, Any]]]:
+        """Bulk form of :meth:`get_channel_by_conversation` for page reads.
+
+        ``get_recent_chats`` gates every row through the single lookup to learn
+        whether a conversation is a server channel at all, which cost two
+        queries per row -- twenty for a ten-row page whose conversations were
+        all DMs. This answers the whole page in one ``IN`` query with the same
+        rules: ``deleted = 0``, and an exact ``conversation_id`` link wins over
+        a channel whose numeric ``id`` happens to collide with the value.
+
+        Every requested id is present in the result. ``None`` means the id is
+        not backed by a server channel (a DM or group), which is what the
+        single lookup reports too.
+        """
+        requested: List[int] = []
+        seen = set()
+        for value in conversation_ids or ():
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            requested.append(cid)
+
+        resolved: Dict[SnowflakeID, Optional[Dict[str, Any]]] = {
+            cid: None for cid in requested
+        }
+        if not requested:
+            return resolved
+
+        # Same page bound as the participation helper: every IN clause is
+        # built from at most this many ids, so a future caller cannot trip the
+        # backend's parameter limit.
+        chunk_size = 256
+        for start in range(0, len(requested), chunk_size):
+            chunk = requested[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                "SELECT id, server_id, conversation_id FROM srv_channels "
+                f"WHERE deleted = 0 AND (conversation_id IN ({placeholders}) "
+                f"OR id IN ({placeholders}))",
+                (*chunk, *chunk),
+            )
+            linked: Dict[int, Dict[str, Any]] = {}
+            by_id: Dict[int, Dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    row_id = int(row["id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                info = {"id": row_id, "server_id": row["server_id"]}
+                conversation_id = row["conversation_id"]
+                if conversation_id is not None:
+                    try:
+                        linked.setdefault(int(conversation_id), info)
+                    except (TypeError, ValueError):
+                        pass
+                by_id.setdefault(row_id, info)
+            for cid in chunk:
+                resolved[cid] = linked.get(cid) or by_id.get(cid)
+        return resolved
+
     def get_channel_conversation_id(
         self, channel_id: SnowflakeID
     ) -> Optional[SnowflakeID]:
@@ -369,14 +466,32 @@ class ServerManager(
         """Membership-agnostic reverse lookup: server channel for a conversation.
 
         Returns ``{"id": <channel_id>, "server_id": <server_id>}`` for the
-        (first, undeleted) server channel linked to ``conversation_id``, or
-        ``None`` when the conversation is not backed by a server channel.
-        Used by messaging to resolve server-side moderation permissions.
+        (first, undeleted) server channel addressed by ``conversation_id``, or
+        ``None`` when the value is not backed by a server channel. Used by
+        messaging to resolve server-side moderation permissions.
+
+        BOTH accepted spellings are resolved here, centrally:
+
+        * the linked ``srv_channels.conversation_id`` (the authoritative link);
+        * the channel's own ``srv_channels.id`` -- ``is_participant`` grants
+          participation under that form too (``WHERE conversation_id = ? OR
+          id = ?``), and ``messages_crud`` persists ``srv_channels.id`` into
+          ``msg_messages.conversation_id`` when the link is missing. A gate
+          that reverse-looked-up a caller-supplied id and skipped on a miss
+          was therefore bypassable by passing the channel's own id.
+
+        An exact ``conversation_id`` match is deliberately ordered FIRST
+        (``ORDER BY (conversation_id = ?) DESC``). That preserves the old
+        single-form result for a genuine conversation id even if a different
+        channel's numeric id happens to equal it: the authoritative link wins
+        the collision and the ``id`` branch only decides when nothing linked
+        matched (exactly the alias case).
         """
         row = self._db.fetch_one(
             "SELECT id, server_id FROM srv_channels "
-            "WHERE conversation_id = ? AND deleted = 0 LIMIT 1",
-            (conversation_id,),
+            "WHERE (conversation_id = ? OR id = ?) AND deleted = 0 "
+            "ORDER BY (conversation_id = ?) DESC LIMIT 1",
+            (conversation_id, conversation_id, conversation_id),
         )
         if row is None:
             return None
@@ -546,9 +661,17 @@ class ServerManager(
         """Unban a user from a server."""
         return self.member_handler.unban_member(user_id, server_id, banned_user_id)
 
-    def get_bans(self, user_id: SnowflakeID, server_id: SnowflakeID) -> List[Ban]:
-        """Get all bans for a server."""
-        return self.member_handler.get_bans(user_id, server_id)
+    def get_bans(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Ban]:
+        """Return one bounded page of a server's bans."""
+        return self.member_handler.get_bans(
+            user_id, server_id, limit=limit, offset=offset
+        )
 
     # === Role Assignment ===
 
@@ -644,9 +767,11 @@ class ServerManager(
         """Use an invite to join a server."""
         return self.member_handler.use_invite(user_id, code)
 
-    def delete_invite(self, user_id: SnowflakeID, code: str) -> bool:
-        """Delete an invite."""
-        return self.member_handler.delete_invite(user_id, code)
+    def delete_invite(
+        self, user_id: SnowflakeID, code: str, invite: Any = None
+    ) -> bool:
+        """Delete an invite, reusing ``invite`` when the caller already read it."""
+        return self.member_handler.delete_invite(user_id, code, invite=invite)
 
     def purge_temporary_members(self, user_id: SnowflakeID) -> List[SnowflakeID]:
         """Revoke a user's temporary-invite memberships (Agent 16 F9).

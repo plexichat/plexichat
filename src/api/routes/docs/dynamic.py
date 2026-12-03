@@ -4,7 +4,7 @@ Dynamic data extraction for documentation.
 This module extracts runtime data for rate limits, intents, permissions, and OAuth scopes.
 """
 
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 
 def get_api_rate_limits() -> Dict[str, Any]:
@@ -117,8 +117,19 @@ def _build_rate_limit_policy_rows(limits: Dict[str, Any]) -> str:
     )
 
 
+# Gateway-intent docs rows come from a static enum, static bitmask constants,
+# and a static description table. Rebuilding them on every docs render scanned
+# the enum and re-resolved every description for an identical result. Cache the
+# successful build; the empty fallback is deliberately not cached so a later
+# render can retry if an import was temporarily unavailable.
+_gateway_intents_docs_cache: Optional[Dict[str, Any]] = None
+
+
 def get_gateway_intents_docs_data() -> Dict[str, Any]:
     """Build dynamic docs data for gateway intents."""
+    global _gateway_intents_docs_cache
+    if _gateway_intents_docs_cache is not None:
+        return _gateway_intents_docs_cache
     try:
         from src.api.websocket.intents import (
             ALL_INTENTS,
@@ -141,12 +152,14 @@ def get_gateway_intents_docs_data() -> Dict[str, Any]:
                 }
             )
 
-        return {
+        data = {
             "default_value": int(DEFAULT_INTENTS),
             "all_value": int(ALL_INTENTS),
             "privileged_value": int(PRIVILEGED_INTENTS),
             "rows": rows,
         }
+        _gateway_intents_docs_cache = data
+        return data
     except Exception:
         return {
             "default_value": 0,
@@ -184,14 +197,19 @@ def get_permissions_docs_data() -> Dict[str, Any]:
         )
 
         categories = get_permission_categories()
-        category_rows = [
-            {
-                "name": category,
-                "count": len(sorted(perms)),
-                "permissions": sorted(perms),
-            }
-            for category, perms in sorted(categories.items())
-        ]
+        # Sort each category's permission list once and reuse the ordered
+        # copy for both the count and the rendered list. The old form called
+        # ``sorted(perms)`` twice per category on every docs render.
+        category_rows = []
+        for category, perms in sorted(categories.items()):
+            ordered_perms = sorted(perms)
+            category_rows.append(
+                {
+                    "name": category,
+                    "count": len(ordered_perms),
+                    "permissions": ordered_perms,
+                }
+            )
         permission_rows = [
             {
                 "name": name,

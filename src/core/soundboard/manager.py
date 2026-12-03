@@ -5,13 +5,24 @@ Handles sound upload, permissions, cooldowns, and playback triggering
 with proper validation and permission checks.
 """
 
+import math
 import re
 
 from typing import Optional, List, Dict, Any
 
 import utils.config as config
 import utils.logger as logger
+from src.core.avatars.manager.upload_guard import (
+    UploadContentError,
+    normalize_mime,
+    sanitize_upload_filename,
+    verify_upload_content,
+)
+from src.core.avatars.manager.url_guard import is_safe_media_url
 from src.core.base import BaseManager
+from src.core.bounded_lru import BoundedLRU
+from src.core.security.hardening import clamp_finite_float
+from src.core.database import invalidate_pattern
 
 from .models import (
     Sound,
@@ -31,6 +42,56 @@ from .exceptions import (
     PermissionDeniedError,
     ServerNotFoundError,
 )
+
+# Namespace of the cached HTTP sound-library pages. The core mutation
+# path evicts this namespace after a genuine metadata change, so the
+# shared prefix lives in one place (the API route imports this constant).
+SOUNDS_LIST_CACHE_PREFIX = "server_sounds_api"
+
+# A playback (and the UI's ``can_play_sound`` probe) re-checks every sound's
+# allow/deny list and the caller's role set on every single call. Both inputs
+# change only on rare admin actions, so a short-lived memo collapses a burst of
+# plays/probes into one authoritative read without weakening the gate:
+# * the key carries the FULL (user, sound, server) identity, so one user's
+#   verdict can never be served for another (no cross-user leak);
+# * the TTL is short and local mutations clear it eagerly, bounding how long a
+#   permission/role change made on another worker can stay stale (multi-node
+#   safe);
+# * the store is a bounded LRU, so a flood of distinct ids stays finite;
+# * a miss always recomputes from the authoritative database, and a DENY is
+#   cached exactly like an ALLOW, so the memo never widens access on error.
+_SOUND_USE_CACHE_TTL_SECONDS = 2.0
+_SOUND_USE_CACHE_MAX_ENTRIES = 512
+_SOUND_USE_CACHE_MAX_BYTES = 64 * 1024
+
+# The per-client cooldown memo is keyed by (user_id, sound_id) and written
+# on every play. A plain dict retained one entry per distinct pair for the
+# whole process lifetime. Cooldown truth lives in
+# ``soundboard_user_cooldowns``, so evicting a memo entry only costs one DB
+# read on the next play -- it never weakens enforcement. Cap it as an LRU.
+_CLIENT_LOCAL_COOLDOWN_MAX_ENTRIES = 512
+_CLIENT_LOCAL_COOLDOWN_MAX_BYTES = 64 * 1024
+_CLIENT_LOCAL_COOLDOWN_TTL_SECONDS = 24 * 60 * 60
+
+_CACHE_MISS = object()
+
+
+# One statement re-checks the per-server sound cap at the instant of the
+# insert. The old flow ran a separate ``SELECT COUNT(*)`` quota check and only
+# then INSERTed; two concurrent uploads could both read a below-cap count and
+# both insert, pushing a server over ``max_sounds_per_server`` (a TOCTOU quota
+# bypass). The guard subquery sees the table state *before* the new row exists,
+# so exactly the callers that still fit get a row and ``rowcount == 0`` is an
+# authoritative "limit reached" signal. SQLite serialises this single statement
+# with its write lock; PostgreSQL's READ COMMITTED snapshot would let two
+# statements both pass, so upload_sound() additionally takes an advisory xact
+# lock (see there).
+_ATOMIC_SOUND_INSERT_SQL = """
+INSERT INTO soundboard_sounds
+    (id, server_id, name, format, emoji, url, size, duration_seconds, volume, created_by, created_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM soundboard_sounds WHERE server_id = ?) < ?
+"""
 
 
 class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
@@ -60,7 +121,20 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         # table (created by ``soundboard/schema.py``); we deliberately
         # do NOT keep an in-memory cache — process restarts and
         # multi-instance deployments must see the same enforcement.
-        self._client_local_cooldowns: Dict[tuple, int] = {}
+        self._client_local_cooldowns = BoundedLRU(
+            max_entries=_CLIENT_LOCAL_COOLDOWN_MAX_ENTRIES,
+            max_bytes=_CLIENT_LOCAL_COOLDOWN_MAX_BYTES,
+            ttl_seconds=_CLIENT_LOCAL_COOLDOWN_TTL_SECONDS,
+        )
+
+        # Bounded, short-TTL memo of sound-usage authorization decisions
+        # (see the module constants above). Instance-local so each manager has
+        # its own store; cleared on every local permission/role-affecting write.
+        self._sound_use_cache = BoundedLRU(
+            max_entries=_SOUND_USE_CACHE_MAX_ENTRIES,
+            max_bytes=_SOUND_USE_CACHE_MAX_BYTES,
+            ttl_seconds=_SOUND_USE_CACHE_TTL_SECONDS,
+        )
 
         logger.info("Soundboard module initialized")
 
@@ -175,32 +249,26 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
                 return True
         return False
 
-    _URL_ALLOWED_SCHEMES = ("http://", "https://")
-
     def _validate_sound_url(self, url: str) -> str:
         """Validate a sound URL, rejecting dangerous schemes.
 
         Only absolute ``http(s)`` URLs and server-relative media paths
         (``/...``) are accepted; ``javascript:``, ``data:``, ``file:`` and
         friends are rejected as a stored-XSS / SSRF defence.
-        Returns the trimmed URL.
+
+        The check is performed on a browser-normalised copy of the value:
+        HTML character references (``javascript&#58;``) and WHATWG control
+        character stripping (``java\\nscript:``) can turn an otherwise
+        innocuous-looking string into a script-bearing scheme once it is
+        rendered into an ``<audio src>`` attribute. Matching the raw string
+        let those payloads through.
+        Returns the trimmed, original URL.
         """
         if not isinstance(url, str) or not url.strip():
             raise InvalidSoundUrlError("Sound URL must be a non-empty string")
         url = url.strip()
-        lowered = url.lower()
-        if lowered.startswith(self._URL_ALLOWED_SCHEMES):
-            return url
-        # Server-relative media paths produced by the shared pipeline.
-        if url.startswith("/") and not lowered.startswith("//"):
-            return url
-        # Scheme-relative or scheme-less opaque strings carry no scheme the
-        # browser could abuse; anything with an explicit scheme other than
-        # http(s) (javascript:, data:, file:, ...) is rejected.
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:", url):
-            raise InvalidSoundUrlError(
-                f"Sound URL scheme is not allowed: {url.split(':', 1)[0]}"
-            )
+        if not is_safe_media_url(url):
+            raise InvalidSoundUrlError("Sound URL scheme is not allowed")
         return url
 
     _MP3_FRAME_SYNC = 0xE0
@@ -264,6 +332,30 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
                 f"Format {detected} not allowed", detected, allowed
             )
 
+        # DEEP: pin verification to the format derived from the magic bytes.
+        # A client declaring a non-audio type (or smuggling markup after a
+        # valid audio header) is rejected even though the header matches.
+        declared = normalize_mime(content_type)
+        if (
+            declared
+            and declared != "application/octet-stream"
+            and not declared.startswith("audio/")
+        ):
+            raise InvalidSoundFormatError(
+                "Declared content type is not audio", declared, allowed
+            )
+        try:
+            verify_upload_content(
+                content_type,
+                file_data,
+                expected_mime=f"audio/{detected}",
+                allow_unspecified=True,
+            )
+        except UploadContentError as exc:
+            raise InvalidSoundFormatError(
+                "Uploaded audio bytes failed content verification", detected, allowed
+            ) from exc
+
         media = getattr(self, "_media", None)
         if media is None or not hasattr(media, "upload_file"):
             raise RuntimeError("Media storage unavailable")
@@ -287,7 +379,12 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
             if self._normalize_audio_format(ext_suffix) == detected
             else detected
         )
-        upload_filename = f"{name}.{safe_ext}"
+        # DEEP: confine the generated filename to a single safe component so a
+        # crafted name/filename can never influence a storage path.
+        upload_filename = (
+            f"{sanitize_upload_filename(name, default='sound')}."
+            f"{sanitize_upload_filename(safe_ext, default=detected)}"
+        )
         upload_ct = "audio/mpeg" if detected == "mp3" else f"audio/{detected}"
 
         result = media.upload_file(user_id, file_data, upload_filename, upload_ct)
@@ -390,21 +487,31 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
             )
 
         max_duration = self._config.get("max_sound_duration_seconds", 5)
-        if duration_seconds > max_duration:
+        # NaN compares False against every bound, so the naive check let a
+        # non-finite duration through into storage. A stored NaN then makes
+        # every JSON response for this server's sounds unserializable
+        # (allow_nan=False) -- a persistent listing outage. Reject it here.
+        if not math.isfinite(duration_seconds) or duration_seconds > max_duration:
             raise SoundTooLongError(
                 f"Sound exceeds maximum duration of {max_duration} seconds",
                 max_duration,
                 duration_seconds,
             )
 
-        if volume < 0.0 or volume > 1.0:
-            volume = max(0.0, min(1.0, volume))
+        # clamp_finite_float also covers NaN/inf, which the old
+        # ``volume < 0.0 or volume > 1.0`` guard let through unchanged.
+        volume = clamp_finite_float(volume, 0.0, 1.0, default=0.0)
 
+        max_sounds = self._config.get("max_sounds_per_server", 100)
+
+        # Early, advisory quota feedback (avoids a wasted insert). It is NOT the
+        # authoritative check: two concurrent creators can both read a
+        # below-cap count, so the atomic guarded INSERT below is what actually
+        # enforces the cap.
         count_row = self._db.fetch_one(
             "SELECT COUNT(*) as count FROM soundboard_sounds WHERE server_id = ?",
             (server_id,),
         )
-        max_sounds = self._config.get("max_sounds_per_server", 100)
         if count_row and count_row["count"] >= max_sounds:
             raise SoundLimitError(
                 f"Server has reached maximum of {max_sounds} sounds",
@@ -423,24 +530,61 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         # disabled" (0 — no cooldown).  See schema note on
         # ``cooldown_seconds``.
 
-        self._db.execute(
-            """INSERT INTO soundboard_sounds
-               (id, server_id, name, format, emoji, url, size, duration_seconds, volume, created_by, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                sound_id,
-                server_id,
-                name,
-                format.value,
-                emoji,
-                url,
-                size,
-                duration_seconds,
-                volume,
-                user_id,
-                now,
-            ),
-        )
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            # PostgreSQL READ COMMITTED would let two concurrent INSERT..SELECT
+            # statements both see a stale count. Serialise per server with an
+            # advisory xact lock. Namespace 120 stays clear of the invite (1/2)
+            # and emoji (100/101) lock namespaces; masking to 30 bits keeps the
+            # key in signed int4 range.
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (120, int(server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            cursor = self._db.execute(
+                _ATOMIC_SOUND_INSERT_SQL,
+                (
+                    sound_id,
+                    server_id,
+                    name,
+                    format.value,
+                    emoji,
+                    url,
+                    size,
+                    duration_seconds,
+                    volume,
+                    user_id,
+                    now,
+                    server_id,
+                    max_sounds,
+                ),
+            )
+            # rowcount 0 means the count guard found the server already at (or
+            # over) its cap at insert time — a concurrent creator lost the
+            # race. Roll back and surface the same quota error the advisory
+            # check would have raised.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise SoundLimitError(
+                    f"Server has reached maximum of {max_sounds} sounds",
+                    max_sounds,
+                    max_sounds,
+                )
+            self._db.commit()
+        except SoundLimitError:
+            self._db.rollback()
+            raise
+        except Exception:
+            self._db.rollback()
+            raise
 
         logger.debug(f"Uploaded sound {sound_id} to server {server_id}")
 
@@ -512,6 +656,10 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
             "DELETE FROM soundboard_permissions WHERE sound_id = ?", (sound_id,)
         )
         self._db.execute("DELETE FROM soundboard_sounds WHERE id = ?", (sound_id,))
+        # Only this sound's allow/deny list is gone; evict just its memoized
+        # verdicts so a later call recomputes from the authoritative (now
+        # empty) rows without discarding hot verdicts for other sounds.
+        self._invalidate_sound_use_cache(sound_id)
 
         logger.debug(f"Deleted sound {sound_id}")
         return True
@@ -572,9 +720,46 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
                 (perm_id, sound_id, role_id, 1 if can_use else 0),
             )
 
+        # A grant/deny just changed for this sound; invalidate only this
+        # sound's memoized verdicts so the next play/probe sees the new
+        # allow-list immediately while other sounds stay warm.
+        self._invalidate_sound_use_cache(sound_id)
+
         return SoundPermissions(
             id=perm_id, sound_id=sound_id, role_id=role_id, can_use=can_use
         )
+
+    def _invalidate_sound_use_cache(self, sound_id: int) -> None:
+        """Evict memoized verdicts for one sound, keeping other sounds warm.
+
+        Cache keys are ``(user_id, sound_id, server_id)``, so a permission or
+        deletion affecting a single sound only needs to drop the entries whose
+        second key component matches. A full ``clear()`` here would needlessly
+        re-query the allow-lists of every unrelated sound on the next play.
+        """
+        self._sound_use_cache.invalidate_where(lambda key: key[1] == sound_id)
+
+    @staticmethod
+    def _sound_use_version(user_id: int, server_id: int):
+        """Current RBAC epoch snapshot for a ``(user, server)`` scope.
+
+        The decision in :meth:`_can_use_sound` depends on the caller's role
+        set, which the servers module changes through role assignment/removal,
+        role deletion, kick/ban and ownership transfers. Every one of those
+        writes bumps the channel-access cache's ``(server_epoch, user_epoch)``
+        — the same version the member-role-rows cache keys on. Folding it into
+        the memoized verdict makes a revoked role retire the old ALLOW *now*
+        instead of leaving a window where the stale verdict is replayed.
+
+        Any lookup failure returns ``None`` so the caller skips the memo and
+        recomputes from the authoritative database (fail closed).
+        """
+        try:
+            from src.core.servers.channel_access_cache import get_channel_access_cache
+
+            return get_channel_access_cache().version(int(server_id), int(user_id))
+        except Exception:
+            return None
 
     def _can_use_sound(self, user_id: int, sound_id: int, server_id: int) -> bool:
         """Check if user can use a sound based on role permissions.
@@ -584,7 +769,41 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         user needs at least one matching ``can_use`` entry and no
         matching deny entry — members whose roles match nothing are NOT
         implicitly allowed.
+
+        The decision is memoized for a short window (see the module constants).
+        The key includes ``user_id`` so one caller's verdict can never be
+        reused for another, and a sentinel distinguishes a cached ``False``
+        from a miss. Each entry is tagged with the RBAC epoch it was computed
+        under: a role/membership mutation bumps that epoch, so a verdict
+        computed with a now-revoked role is rejected on the next read rather
+        than surviving the TTL. Local permission-row mutations clear the
+        store eagerly; the epoch bounds staleness from any other change.
         """
+        cache = self._sound_use_cache
+        key = (user_id, sound_id, server_id)
+        version = self._sound_use_version(user_id, server_id)
+        if version is not None:
+            cached = cache.get(key, _CACHE_MISS)
+            if (
+                cached is not _CACHE_MISS
+                and isinstance(cached, tuple)
+                and len(cached) == 2
+                and cached[0] == version
+            ):
+                return cached[1]
+        allowed = self._compute_can_use_sound(user_id, sound_id, server_id)
+        if version is not None:
+            # Store the version captured *before* the authoritative read. If a
+            # mutation landed mid-computation the entry carries the old epoch
+            # and is rejected on the next read, so a stale grant is never
+            # replayed under a fresh version.
+            cache.set(key, (version, allowed))
+        return allowed
+
+    def _compute_can_use_sound(
+        self, user_id: int, sound_id: int, server_id: int
+    ) -> bool:
+        """Authoritative (uncached) sound-usage decision — DB reads live."""
         perms = self._db.fetch_all(
             "SELECT role_id, can_use FROM soundboard_permissions WHERE sound_id = ?",
             (sound_id,),
@@ -645,7 +864,9 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
             updates["emoji"] = emoji
             params.append(emoji)
         if volume is not None:
-            v = max(0.0, min(1.0, float(volume)))
+            # Fail safe on NaN/inf: the old max/min idiom silently stored NaN
+            # as full volume (1.0) and let a non-finite value reach clients.
+            v = clamp_finite_float(volume, 0.0, 1.0, default=0.0)
             updates["volume"] = v
             params.append(v)
         if url is not None:
@@ -670,12 +891,28 @@ class SoundboardManager(BaseManager, SoundboardPlaybackMixin):
         if not updates:
             return sound
 
+        # PERF-ZA163: a manage PATCH that resubmits the sound's current
+        # metadata used to emit an identical UPDATE and evict the cached
+        # server library, so the next list read rebuilt every Sound from the
+        # database. Validation above still normalises/rejects input; only a
+        # genuinely changed value is written and evicts. ``cooldown`` is
+        # deliberately excluded: a NULL column is projected as 0 by
+        # ``_row_to_sound`` but still means "use the global default", so an
+        # explicit 0 must keep writing NULL -> 0.
+        if "cooldown_seconds" not in updates and all(
+            value == getattr(sound, col, None) for col, value in updates.items()
+        ):
+            return sound
+
         set_clause = ", ".join(f"{col} = ?" for col in updates.keys())
         params.append(sound_id)
         self._db.execute(
             f"UPDATE soundboard_sounds SET {set_clause} WHERE id = ?",
             tuple(params),
         )
+        # Only a real mutation retires the cached library pages; a no-op save
+        # above leaves them warm instead of forcing a rebuild on the next GET.
+        invalidate_pattern(f"{SOUNDS_LIST_CACHE_PREFIX}:*")
         logger.debug("Sound %s updated by user %s", sound_id, user_id)
         refreshed = self.get_sound(sound_id, user_id)
         assert refreshed is not None

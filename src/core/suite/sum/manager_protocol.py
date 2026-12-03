@@ -8,7 +8,7 @@ manager protocol). Real implementations always win over these declarations:
 in the composed ``SumManager`` MRO every mixin precedes this class.
 """
 
-from typing import Any, Callable
+from typing import Any, Callable, Dict
 
 from src.core.base import SnowflakeID
 
@@ -35,6 +35,11 @@ class SumManagerProtocol:
         raise NotImplementedError
 
     def get_workbook(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _require_workbook_owner(self, workbook: Dict[str, Any], user_id: int) -> None:
+        # Implemented by SumManagerBase; the admin/workbook mixins gate
+        # destructive lifecycle changes on owner-level authority.
         raise NotImplementedError
 
     def apply_operation(self, *args: Any, **kwargs: Any) -> Any:
@@ -76,6 +81,9 @@ class SumManagerProtocol:
     def _check_structural_permission(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
+    def _check_replacement_range_permissions(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def _close_sqlite(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
@@ -103,6 +111,9 @@ class SumManagerProtocol:
     def _ensure_sheet(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
+    def _ensure_sheet_live(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def _evict_sessions(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
@@ -116,6 +127,15 @@ class SumManagerProtocol:
         raise NotImplementedError
 
     def _file_bytes(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _grant_permissions(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _grant_permissions_bulk(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _live_connection(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
     def _filter_cell_value(self, *args: Any, **kwargs: Any) -> Any:
@@ -190,7 +210,13 @@ class SumManagerProtocol:
     def _read_file(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
+    def _read_sheets(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def _read_sheets_from_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _sheets_from_connection(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
 
     def _read_viewport_metadata(self, *args: Any, **kwargs: Any) -> Any:

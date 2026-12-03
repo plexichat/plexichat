@@ -107,7 +107,11 @@ ots:push_proofs:
   allow_failure: true
 
 variables:
-  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  # The runner's disk filled during installation (pip wrote a download cache
+  # beside the venv, roughly doubling each job's footprint). Install without a
+  # persistent pip cache and keep only the venv between jobs; the locks are
+  # hashed, so a cache hit is a speed optimisation, not a correctness one.
+  PIP_NO_CACHE_DIR: "1"
   # No repository-wide PIP_INDEX_URL / PIP_TRUSTED_HOST here on purpose.
   #
   # A committed plaintext-HTTP package index applies to *every* job, so an
@@ -131,12 +135,14 @@ variables:
 
 cache:
   - key:
+      # Bumped after a half-installed .venv was archived from an out-of-space
+      # job and restored by every later job, which then skipped its install.
+      prefix: venv-base-v2
       files:
-        - requirements.txt
-        - requirements-dev.txt
+        - requirements/base.txt
+        - requirements/dev.txt
     paths:
       - .venv/
-      - .cache/pip
     policy: pull-push
   # apt's own roots cannot be cached directly, so the helper in
   # ci-tooling/apt-cache.sh copies these into /var before installing.
@@ -154,9 +160,30 @@ cache:
     name: python:3.14.8-slim-trixie
     pull_policy: if-not-present
   interruptible: true
+  variables:
+    # The committed-tree guards pin security *fix commits* by sha and assert
+    # `git merge-base --is-ancestor <sha> HEAD`. Those pins sit up to ~600
+    # commits back, while the runner clones shallow (project setting: 10).
+    # In a truncated clone the commit object is absent, `--is-ancestor` exits
+    # non-zero, and the guard reports "<sha> is not an ancestor of HEAD" for a
+    # commit that is one. A full clone makes that check report real drift
+    # instead of clone depth, so every Python job fetches all of it.
+    GIT_DEPTH: "0"
   before_script:
+    # The cached apt lists were truncated by an out-of-space run and apt
+    # refuses to install from them; drop the cached copy before the helper
+    # restores it. Re-downloading the index is cheap next to a broken job.
+    - rm -rf .cache/apt/lists
     - . ci-tooling/apt-cache.sh
+    - df -h / || true
+    # A truncated apt index from an earlier out-of-space job makes apt refuse
+    # every install ("package cache file is corrupted"); discard the restored
+    # lists and let apt_install refresh them.
+    - rm -rf /var/lib/apt/lists/*
     - apt_install git libatomic1
+    # A failed earlier pipeline can leave a full pip cache behind; it is
+    # redundant with the hashed locks and is the first thing worth reclaiming.
+    - rm -rf .cache/pip
     - |
       # Refuse a plaintext HTTP package index unless the operator has
       # explicitly opted in; otherwise the build could be hijacked by an
@@ -172,21 +199,37 @@ cache:
           ;;
       esac
     - |
-      if [ -d ".venv" ]; then
+      # A job that died mid-install can still upload its half-built .venv to
+      # the cache; trusting the directory alone then made every later job
+      # skip the install and fail on a missing module (yaml, pytest). Probe an
+      # import from the runtime lock and rebuild when the venv is unusable.
+      if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import yaml" >/dev/null 2>&1; then
         echo "Using cached virtual environment"
         source .venv/bin/activate
       else
         echo "Creating new virtual environment"
+        rm -rf .venv
         python -m venv .venv
         source .venv/bin/activate
-        pip install --upgrade pip
-        pip install --require-hashes -r requirements.txt
+        pip install --no-cache-dir --upgrade pip
+        pip install --no-cache-dir --require-hashes -r requirements/base.txt
       fi
     # common_utils is bundled directly in the repository at src/utils/common_utils/
   after_script:
     # Free disk space — remove temp files but keep cached .venv and pip
     - rm -rf .plexichat/logs .plexichat/data .plexichat/media .plexichat/temp 2>/dev/null || true
     - docker system prune -f --volumes 2>/dev/null || true
+
+# Build the shared venv once, before every other stage. Without this the
+# first ten jobs each found an empty cache and installed the full runtime lock
+# concurrently, which is what exhausted the shared runner's disk. This job
+# populates the cache key every later job restores; an existing, importable
+# .venv is reused and the job is a couple of seconds.
+prepare:venv:
+  extends: .python_base
+  stage: .pre
+  script:
+    - python -c "import yaml, fastapi; print('shared venv ready')"
 
 # =========================================================
 # LINT STAGE (Consolidated via pre-commit)
@@ -202,12 +245,17 @@ lint:pre-commit:
     - when: on_success
   variables:
     PRE_COMMIT_HOME: "$CI_PROJECT_DIR/.cache/pre-commit"
+    # Use the distro node instead of letting pyright-python bootstrap a
+    # nodeenv per invocation. When pre-commit splits a large file list into
+    # several pyright runs, concurrent nodeenv installs raced and the losing
+    # hook failed with "nodeenv failed" even though typechecking was clean.
+    PYRIGHT_PYTHON_GLOBAL_NODE: "1"
     NODE_OPTIONS: "--max-old-space-size=2048"
     UV_THREADPOOL_SIZE: "4"
   cache:
     - key:
         files:
-          - requirements.txt
+          - requirements/base.txt
       paths:
         - .venv/
         - .cache/pip
@@ -215,7 +263,7 @@ lint:pre-commit:
     - key:
         files:
           - .pre-commit-config.yaml
-          - requirements.txt
+          - requirements/base.txt
         prefix: precommit-tools-${CI_COMMIT_REF_SLUG}
       paths:
         - .cache/pre-commit
@@ -225,8 +273,20 @@ lint:pre-commit:
         - .cache/apt
       policy: pull-push
   before_script:
+    # The cached apt lists were truncated by an out-of-space run and apt
+    # refuses to install from them; drop the cached copy before the helper
+    # restores it. Re-downloading the index is cheap next to a broken job.
+    - rm -rf .cache/apt/lists
     - . ci-tooling/apt-cache.sh
+    - df -h / || true
+    # A truncated apt index from an earlier out-of-space job makes apt refuse
+    # every install ("package cache file is corrupted"); discard the restored
+    # lists and let apt_install refresh them.
+    - rm -rf /var/lib/apt/lists/*
     - apt_install git libatomic1 nodejs
+    # A failed earlier pipeline can leave a full pip cache behind; it is
+    # redundant with the hashed locks and is the first thing worth reclaiming.
+    - rm -rf .cache/pip nodejs
     - |
       # Same fail-closed package-index guard as .python_base (Agent 55 F23).
       case "${PIP_INDEX_URL:-}" in
@@ -239,20 +299,28 @@ lint:pre-commit:
           ;;
       esac
     - |
-      if [ -d ".venv" ]; then
+      # A job that died mid-install can still upload its half-built .venv to
+      # the cache; trusting the directory alone then made every later job
+      # skip the install and fail on a missing module (yaml, pytest). Probe an
+      # import from the runtime lock and rebuild when the venv is unusable.
+      if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import yaml" >/dev/null 2>&1; then
         echo "Using cached virtual environment"
         source .venv/bin/activate
       else
         echo "Creating new virtual environment"
+        rm -rf .venv
         python -m venv .venv
         source .venv/bin/activate
-        pip install --upgrade pip
-        pip install --require-hashes -r requirements.txt
+        pip install --no-cache-dir --upgrade pip
+        pip install --no-cache-dir --require-hashes -r requirements/base.txt
       fi
-    # pytest is not shipped (requirements.txt only) but pyright type-checks
+    # pytest is not shipped (requirements/base.txt only) but pyright type-checks
     # src/utils/common_utils/tests, which import it. Pinned to the
-    # requirements-dev.txt version so lint sees the same API as the suite.
-    - pip install ruff==0.15.10 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
+    # requirements/dev.txt version so lint sees the same API as the suite.
+    -       pip install --no-cache-dir ruff==0.15.12 pyright bandit[toml] detect-secrets pre-commit pip-audit pytest==9.1.1
+    # pyright-python reads this at hook time; export it here as well so a
+    # manually invoked `pyright` in this job also uses the distro node.
+    - export PYRIGHT_PYTHON_GLOBAL_NODE=1
   script:
     # A package that .gitignore hides cannot be committed, and nothing else
     # notices: its tests pass locally, where the files exist on disk, and CI
@@ -303,7 +371,7 @@ lint:pre-commit:
 security:secret_detection:  # pragma: allowlist secret
   stage: security
   timeout: 20m
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -333,7 +401,7 @@ security:secret_detection:  # pragma: allowlist secret
 security:sast:
   stage: security
   timeout: 30m
-  needs: []
+  needs: [prepare:venv]
   # This job declared no image, so it inherited the pipeline default
   # (python:3.11-bullseye) and ran `/analyzer run` inside it: exit 127, "No such
   # file or directory", in about a second. Being advisory, it still left the tag
@@ -361,12 +429,39 @@ security:sast:
     expire_in: 30 days
   allow_failure: true
 
+# --- MR token expiry ---
+#
+# ``create_merge_request`` fails once the API rejects PLEXICHAT_MR_PAT, which
+# is too late: the credential is already dead. This asks GitLab for the token's
+# own metadata and reds the pipeline two weeks before ``expires_at``, so the
+# rotation lands on an ordinary day rather than a release. The script never
+# prints the token; any non-200 answer fails it.
+security:mr_pat_expiry:
+  stage: security
+  timeout: 5m
+  image:
+    name: python:3.14.8-slim-trixie
+    pull_policy: if-not-present
+  variables:
+    # Same LAN endpoint as create_merge_request: the runner reaches GitLab over
+    # http, and the bare CI_API_V4_URL is the public https edge.
+    CI_API_V4_URL: "http://gitlab.plexichat.com/api/v4"
+    MR_PAT_MIN_DAYS: "14"
+  before_script: []
+  cache: {}
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+  script:
+    - python ci-tooling/check_mr_pat_expiry.py
+
 # --- Dependency scanning (NOT in pre-commit, keep it) ---
 security:dependency_scanning:
   extends: .python_base
   stage: security
   timeout: 30m
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -389,9 +484,9 @@ security:dependency_scanning:
       - no_updates_running
       - no_updates_canceling
   script:
-    - pip install pip-audit
-    - pip-audit -r requirements.txt --format json > pip-audit-report.json
-    - pip-audit -r requirements.txt
+    - pip install --no-cache-dir pip-audit
+    - pip-audit -r requirements/base.txt --format json > pip-audit-report.json
+    - pip-audit -r requirements/base.txt
     # License gate: fails on a new copyleft dependency or one whose license
     # cannot be resolved. Reviewed exceptions live in ALLOWED_COPYLEFT in
     # ci-tooling/license_audit.py and are documented in THIRD_PARTY_NOTICES.md.
@@ -430,7 +525,7 @@ security:dependency_scanning:
 # Independent second opinion on top of the license_audit.py step inside
 # security:dependency_scanning: the `pip-licenses` tool dumps every installed
 # distribution's license, and ci-tooling/check_pip_licenses.py gates the
-# pinned runtime tree in requirements.txt against the same permissive-only
+# pinned runtime tree in requirements/base.txt against the same permissive-only
 # policy (PERMISSIVE / ALLOWED_* in license_audit.py — shared, not duplicated).
 # Anything installed but not pinned there (pip-audit, safety, pip-licenses
 # itself, …) is tooling, not shipped code, and is out of scope.
@@ -439,7 +534,7 @@ pip-licenses:
   extends: .python_base
   stage: pip-licenses
   timeout: 15m
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -448,7 +543,7 @@ pip-licenses:
     # Floor-pinned (not hashed): audit tooling follows the same precedent as
     # `pip install pip-audit safety` in .python_base — latest 4.x+ keeps the
     # stable --format=json schema (Name/Version/License) this gate parses.
-    - pip install "pip-licenses>=4.3"
+    - pip install --no-cache-dir "pip-licenses>=4.3"
     - pip-licenses --format=json --output-file=pip-licenses.json
     - pip-licenses --format=plain-vertical
     - python ci-tooling/check_pip_licenses.py pip-licenses.json
@@ -476,7 +571,7 @@ docs:links:
   # default: a hang has to red the job in minutes, not wedge the pipeline for
   # an hour. 10m is ~9x its measured cost.
   timeout: 10m
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -520,8 +615,16 @@ test:pytest:
   # and test:database_backends both `needs:` this job, and
   # test:timing_under_load is in a later stage.
   parallel: 2
-  resource_group: pytest-suite-${CI_NODE_INDEX}
-  needs: []
+  # Scoped by branch as well as shard: two pipelines for the same branch (a
+  # push while the previous pipeline is still running) used to run their
+  # suites side by side, and #2691/#2692 shared the box at a load of 45 on 8
+  # cores. The slow-test gate widens its ceiling to at most 4x, so a fourth
+  # overlapping suite measured the queue and redded two jobs that were fine --
+  # and test:shuffled_order, which is a wall-clock suite run, flaked in the
+  # same window. Different branches still run concurrently, which is what the
+  # per-shard group exists for.
+  resource_group: pytest-suite-${CI_COMMIT_REF_SLUG}-${CI_NODE_INDEX}
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -546,7 +649,7 @@ test:pytest:
     # and live in requirements-dev.in, so the runtime lock no longer carries
     # them. The dev lock is a superset of the runtime tree, so installing it
     # here is safe on top of a cached .venv.
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # CI_NODE_INDEX is 1-based on this runner: pipeline #2517, the first run of
     # this split, uploaded test-results-1.xml and test-results-2.xml. Every
     # consumer below works in 0-based shard numbers, converted once here, so
@@ -699,12 +802,12 @@ test:formula_parity:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q
       src/tests/suite/test_sum_formula_parity.py
       src/tests/suite/test_sum_formulas.py
-  needs: []
+  needs: [prepare:venv]
   allow_failure: false
 
 # Blocking gate for the security-critical surface. These suites cover
@@ -722,7 +825,7 @@ test:security_surface:
       when: never
     - when: on_success
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=30
       src/tests/auth
@@ -744,7 +847,7 @@ test:security_surface:
       src/tests/webhooks/test_permissions.py
       src/tests/voice/test_sfu_fanout.py
       src/tests/voice/test_sfu_aiortc_fanout_media.py
-  needs: []
+  needs: [prepare:venv]
   allow_failure: false
 
 # Order-independence gate. The suite is required to pass in any file order,
@@ -765,8 +868,10 @@ test:shuffled_order:
   extends: .python_base
   stage: test
   timeout: 1h
-  # Same resource group as test:pytest: see the note above it.
-  resource_group: pytest-suite
+  # Same resource group as test:pytest: see the note above it. Branch-scoped
+  # for the same reason -- a second pipeline's suite must not be timed beside
+  # this one.
+  resource_group: pytest-suite-${CI_COMMIT_REF_SLUG}
   # Waits for both shards of test:pytest. It used to queue behind that job
   # because they shared a resource group; the shards now carry their own
   # groups, so the ordering has to be stated. Its tests are the same suite, and
@@ -776,7 +881,7 @@ test:shuffled_order:
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - >
       python -m pytest -q -n 4 --dist loadfile --maxfail=20
       --shuffle-seed "$SHUFFLE_SEED"
@@ -794,16 +899,16 @@ test:shuffled_order_serial:
   extends: .python_base
   stage: test
   timeout: 1h
-  resource_group: pytest-suite
+  resource_group: pytest-suite-${CI_COMMIT_REF_SLUG}
   variables:
     SHUFFLE_SEED: "424242"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # ``-n0`` overrides pytest.ini's default ``-n auto``: the whole point of
     # this job is to run every file in ONE process so a leak from one file is
     # visible to all the later ones.
     - python -m pytest -q -n0 --maxfail=20 --shuffle-seed "$SHUFFLE_SEED"
-  needs: []
+  needs: [prepare:venv]
   allow_failure: false
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
@@ -826,12 +931,12 @@ test:timing_under_load:
     - when: on_success
   # Same resource group as test:pytest: the burners this job runs are exactly
   # the load a duration gate must not be measuring.
-  resource_group: pytest-suite
+  resource_group: pytest-suite-${CI_COMMIT_REF_SLUG}
   variables:
     # Busy-loop burners per CPU; >1 deliberately oversubscribes the scheduler.
     PLEXICHAT_LOAD_PER_CPU: "2"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     - |
       set -eu
       cpus=$(nproc)
@@ -886,7 +991,7 @@ test:database_backends:
   stage: test
   timeout: 30m
   # Its JUnit report is judged by the same gate; see the note at test:pytest.
-  resource_group: pytest-suite
+  resource_group: pytest-suite-${CI_COMMIT_REF_SLUG}
   needs: [test:pytest]
   rules:
     - if: $CI_COMMIT_TAG
@@ -912,7 +1017,7 @@ test:database_backends:
     VALKEY_HOST: valkey
     VALKEY_PORT: "6379"
   script:
-    - pip install --require-hashes -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements/dev.txt
     # ``-m`` overrides pytest.ini's addopts deselect so the
     # ``production_simulation`` cases (which are exactly the multi-worker
     # ones) run here. ``slow``/``performance`` stay out: they are duration
@@ -1102,11 +1207,22 @@ test:self_test:
   extends: .python_base
   stage: test
   timeout: 1h
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - when: on_success
+  services:
+    # Credential-bearing routes (token verification, invite guesses, admin
+    # budgets) are fail-closed without a shared limiter. The self-test mints
+    # and refreshes real sessions, so it needs the same Valkey every worker
+    # uses in production rather than the in-process fallback.
+    - name: valkey/valkey:8-alpine
+      alias: valkey
+  variables:
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     # Every run is licensed. Protected branches (master, etc.) set a real
@@ -1152,7 +1268,7 @@ test:self_test_postgres:
   extends: .python_base
   stage: test
   timeout: 1h
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -1168,6 +1284,8 @@ test:self_test_postgres:
         # Throwaway service container credentials, not a real secret.
         POSTGRES_PASSWORD: postgres  # pragma: allowlist secret
         POSTGRES_DB: test_db
+    - name: valkey/valkey:8-alpine
+      alias: valkey
   variables:
     # ``sslmode=disable`` because the service container has no TLS listener;
     # the default ``prefer`` would spend a failed handshake on every
@@ -1175,6 +1293,9 @@ test:self_test_postgres:
     # The same throwaway service credentials as the ``services`` block above,
     # not a real secret.
     DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/test_db?sslmode=disable"  # pragma: allowlist secret
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     # Same licensing as `test:self_test`: a usable CI key is kept, anything
@@ -1207,9 +1328,19 @@ test:purge_residue:
   extends: .python_base
   stage: test
   timeout: 30m
-  needs: []
+  needs: [prepare:venv]
   rules:
     - if: $CI_COMMIT_BRANCH
+  services:
+    # The purge check logs in and creates a server, so its bearer-token
+    # verification is fail-closed without a shared limiter like every other
+    # credential-bearing route.
+    - name: valkey/valkey:8-alpine
+      alias: valkey
+  variables:
+    VALKEY_ENABLED: "true"
+    VALKEY_HOST: valkey
+    VALKEY_PORT: "6379"
   script:
     - mkdir -p .plexichat
     - python main.py --port 8100 self-test --purge-residue
@@ -1221,7 +1352,7 @@ docker:build_and_push:
   # an OpenTimestamp proof does not change its contents, so waiting for the
   # timestamp stage only added its runtime to every release. `needs: []` also
   # keeps working on tag pipelines, where the pytest jobs do not run at all.
-  needs: []
+  needs: [prepare:venv]
   image: docker:27
   services:
     - name: docker:27-dind
@@ -1335,7 +1466,7 @@ container_scanning:
 docker:backup:
   stage: docker
   timeout: 1h
-  needs: []
+  needs: [prepare:venv]
   image: docker:27
   services:
     - name: docker:27-dind
@@ -1416,7 +1547,7 @@ docker:backup:
 docker:cleanup_old_images:
   stage: docker
   timeout: 20m
-  needs: []
+  needs: [prepare:venv]
   image: node:22-slim
   variables:
     REGISTRY_KEEP: "5"
@@ -1603,8 +1734,8 @@ validate_master_and_tag:
   cache:
     - key:
         files:
-          - requirements.txt
-          - requirements-dev.txt
+          - requirements/base.txt
+          - requirements/dev.txt
       paths:
         - .venv/
         - .cache/pip

@@ -148,8 +148,8 @@ ALLOWED_UNKNOWN: Dict[str, str] = {
 # Lock files. A distribution is treated as developer/test tooling when it is
 # named in the dev lock but *not* in the runtime lock, so it is reported
 # separately and never fails the audit: it is not part of the shipped image.
-RUNTIME_REQUIREMENTS = REPO_ROOT / "requirements.txt"
-DEV_REQUIREMENTS = REPO_ROOT / "requirements-dev.txt"
+RUNTIME_REQUIREMENTS = REPO_ROOT / "requirements" / "base.txt"
+DEV_REQUIREMENTS = REPO_ROOT / "requirements" / "dev.txt"
 
 
 def canonical(name: str) -> str:
@@ -523,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--requirements",
-        default=str(REPO_ROOT / "requirements.txt"),
+        default=str(REPO_ROOT / "requirements" / "base.txt"),
         help="lock file defining the shipping set (default: requirements.txt)",
     )
     parser.add_argument(

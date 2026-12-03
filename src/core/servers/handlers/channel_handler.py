@@ -16,6 +16,7 @@ from ..exceptions import (
     ServerNotFoundError,
 )
 from ..permission_utils import has_permission as check_permission
+from src.core.servers.validation import coerce_channel_type
 from ..manager.converters import _row_to_channel, _row_to_category
 from src.core.database import cache_delete, valkey_available
 from src.core.database.cache import cached, invalidate_pattern
@@ -58,6 +59,31 @@ class ChannelHandler:
 
         return name
 
+    def _audit_channel_create_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused channel creation in the forced DB audit sink.
+
+        Successful creations write a ``CHANNEL_CREATE`` row; the refusal used
+        to be silent. Only one fixed reason reaches the sink -- never a
+        channel name, topic, payload or raw IP -- and a failed audit write
+        must never turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_channel.create",
+                "server_channel",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit channel-create denial: {exc}")
+
     def create_channel(
         self,
         user_id: SnowflakeID,
@@ -75,13 +101,19 @@ class ChannelHandler:
         if not server:
             raise ServerNotFoundError("Server not found")
 
-        self.manager.require_permission(user_id, server_id, "channels.manage")
+        try:
+            self.manager.require_permission(user_id, server_id, "channels.manage")
+        except Exception:
+            # A caller without a server-wide channels.manage grant is refused
+            # here. The success path writes a CHANNEL_CREATE row, so the
+            # refusal must leave the same forced-DB operator trail with a
+            # single fixed reason instead of an invisible 403.
+            self._audit_channel_create_denial(
+                user_id, server_id, "channel_create_denied"
+            )
+            raise
 
-        if isinstance(channel_type, str):
-            try:
-                channel_type = ChannelType(channel_type.lower())
-            except ValueError:
-                channel_type = ChannelType.TEXT
+        channel_type = coerce_channel_type(channel_type)
 
         name = self.validate_channel_name(name, channel_type)
 
@@ -233,11 +265,38 @@ class ChannelHandler:
         now = self.manager._get_timestamp()
         cat_id = self.manager._generate_id()
 
-        self.db.execute(
-            """INSERT INTO srv_categories (id, server_id, name, position, created_at, updated_at)
+        # SECURITY: ``channels.manage`` was resolved above, before the
+        # position probe and id generation. ``update_role`` rewrites permission
+        # bits under the shared 142 -> 143 advisory locks, so a revocation can
+        # land in that gap and still mint a category with lost authority.
+        # Re-derive the verdict under the shared namespace-143 lock held by
+        # the transaction immediately before the INSERT, exactly as
+        # ``update_channel`` does, and fail closed.
+        is_postgres = getattr(self.db, "type", "") == "postgres"
+        if is_postgres:
+            self.db.begin_transaction()
+            try:
+                self.db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (143, int(server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self.db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self.db.begin_transaction()
+
+            self.manager.require_permission(user_id, server_id, "channels.manage")
+            self.db.execute(
+                """INSERT INTO srv_categories (id, server_id, name, position, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            (cat_id, server_id, name, position, now, now),
-        )
+                (cat_id, server_id, name, position, now, now),
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         row = self.db.fetch_one("SELECT * FROM srv_categories WHERE id = ?", (cat_id,))
         return _row_to_category(row)
@@ -263,16 +322,31 @@ class ChannelHandler:
         )
         return True
 
-    @cached(ttl=30, prefix="server_channels")
     def get_channels(
         self,
         user_id: SnowflakeID,
         server_id: SnowflakeID,
         channel_type: Optional[ChannelType] = None,
     ) -> List[Channel]:
-        """Get all channels in a server."""
+        """Get all channels in a server.
+
+        The membership check is deliberately OUTSIDE the cached loader: it is
+        an authorization boundary and must run on every call before any cache
+        tier is consulted. A cached page therefore cannot keep granting a
+        removed member access to the server's channels (even when an eviction
+        on kick/ban/leave failed or was bypassed by a core-only caller).
+        """
         if not self.manager._is_member(server_id, user_id):
             raise ServerAccessDeniedError("Not a member of this server")
+        return self._get_channels_cached(user_id, server_id, channel_type)
+
+    @cached(ttl=30, prefix="server_channels")
+    def _get_channels_cached(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        channel_type: Optional[ChannelType],
+    ) -> List[Channel]:
         query = "SELECT * FROM srv_channels WHERE server_id = ? AND deleted = 0"
         params: List[Any] = [server_id]
 
@@ -305,6 +379,31 @@ class ChannelHandler:
 
         return channels
 
+    def _audit_channel_update_denial(
+        self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
+    ) -> None:
+        """Record a refused channel-settings update in the forced DB audit sink.
+
+        Successful updates write a ``CHANNEL_UPDATE`` row; the refusal used to
+        be silent. Only one fixed reason reaches the sink -- never a channel
+        name, topic, payload or raw IP -- and a failed audit write must never
+        turn the refusal into a 500.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self.db,
+                user_id,
+                "server_channel.update",
+                "server_channel",
+                server_id,
+                {"reason": reason},
+                status="failed",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to audit channel-update denial: {exc}")
+
     def update_channel(
         self,
         user_id: SnowflakeID,
@@ -320,16 +419,35 @@ class ChannelHandler:
         channel = self.manager.get_channel(channel_id, user_id)
         if not channel:
             raise ChannelNotFoundError("Channel not found")
-        self.manager.require_permission(
-            user_id, channel.server_id, "channels.manage", channel_id
-        )
+        # channels.manage is a SERVER-scoped permission. Resolving it with a
+        # channel_id applies per-channel overrides, which would let a member
+        # granted channels.manage in a single channel delete/move/edit that
+        # channel or rewrite its overrides. Check it at server scope so only a
+        # genuine server-wide grant (or owner/administrator) authorizes these
+        # channel-management writes.
+        try:
+            self.manager.require_permission(
+                user_id, channel.server_id, "channels.manage"
+            )
+        except Exception:
+            # A caller without a server-wide channels.manage grant is refused
+            # here. The success path writes a CHANNEL_UPDATE row, so the
+            # refusal must leave the same forced-DB operator trail with a
+            # single fixed reason instead of an invisible 403.
+            self._audit_channel_update_denial(
+                user_id, channel.server_id, "channel_update_denied"
+            )
+            raise
 
         updates = []
         params = []
         changes = {}
+        changed = False
 
         if name is not None:
             name = self.validate_channel_name(name, channel.channel_type)
+            if name != channel.name:
+                changed = True
             updates.append("name = ?")
             params.append(name)
             changes["name"] = {"old": channel.name, "new": name}
@@ -346,11 +464,18 @@ class ChannelHandler:
                 else:
                     topic_encrypted = topic
 
+            # channel.topic is the decrypted plaintext (or the stored
+            # plaintext when encryption is off), so compare like with
+            # like; an empty topic is normalised to None on write.
+            if (topic or None) != (channel.topic or None):
+                changed = True
             updates.append("topic_encrypted = ?")
             params.append(topic_encrypted)
             changes["topic"] = {"old": channel.topic, "new": topic}
 
         if nsfw is not None:
+            if bool(nsfw) != bool(channel.nsfw):
+                changed = True
             updates.append("nsfw = ?")
             params.append(1 if nsfw else 0)
             changes["nsfw"] = {"old": channel.nsfw, "new": nsfw}
@@ -363,6 +488,8 @@ class ChannelHandler:
                 raise InvalidChannelSettingError(
                     "slowmode_seconds must be between 0 and 21600"
                 )
+            if slowmode_seconds != channel.slowmode_seconds:
+                changed = True
             updates.append("slowmode_seconds = ?")
             params.append(slowmode_seconds)
             changes["slowmode_seconds"] = {
@@ -371,6 +498,8 @@ class ChannelHandler:
             }
 
         if read_receipts_enabled is not None:
+            if bool(read_receipts_enabled) != bool(channel.read_receipts_enabled):
+                changed = True
             updates.append("read_receipts_enabled = ?")
             params.append(1 if read_receipts_enabled else 0)
             changes["read_receipts_enabled"] = {
@@ -386,11 +515,14 @@ class ChannelHandler:
                 )
                 if not cat:
                     raise CategoryNotFoundError("Category not found")
+            new_category = category_id if category_id != 0 else None
+            if new_category != channel.category_id:
+                changed = True
             updates.append("category_id = ?")
-            params.append(category_id if category_id != 0 else None)
+            params.append(new_category)
             changes["category_id"] = {"old": channel.category_id, "new": category_id}
 
-        if updates:
+        if updates and changed:
             allowed_columns = {
                 "name",
                 "topic_encrypted",
@@ -419,39 +551,137 @@ class ChannelHandler:
             set_params.append(now)
             set_clause = ", ".join(f"{col} = ?" for col in set_columns)
             query = "UPDATE srv_channels SET " + set_clause + " WHERE id = ?"
-            self.db.execute(query, (*set_params, channel_id))
 
-            self.manager._cache_invalidate(
-                self.manager._channel_cache_prefix, channel_id
-            )
-            self.manager._log_audit(
-                channel.server_id,
-                user_id,
-                AuditLogAction.CHANNEL_UPDATE,
-                "channel",
-                channel_id,
-                changes,
-            )
+            # ``channels.manage`` is a server-scoped permission resolved from
+            # cached role/permission state. The early gate above can go stale:
+            # a peer revoking the grant with ``update_role`` (which takes the
+            # shared 142 -> 143 advisory locks) in the check->write gap would
+            # leave this UPDATE running with revoked authority. Re-run the
+            # gate under the same per-server advisory lock immediately before
+            # the write, exactly as ``update_server`` does for
+            # ``server.manage``. Namespace 143 is the server-scoped permission
+            # guard shared with update_role/update_server; gated writers take
+            # only one lock, so there is no order cycle with 142 -> 143.
+            is_postgres = getattr(self.db, "type", "") == "postgres"
+            if is_postgres:
+                self.db.begin_transaction()
+                try:
+                    self.db.execute(
+                        "SELECT pg_advisory_xact_lock(?, ?)",
+                        (143, int(channel.server_id) & 0x3FFFFFFF),
+                    )
+                except Exception:
+                    self.db.rollback()
+                    raise
+            try:
+                if not is_postgres:
+                    self.db.begin_transaction()
 
-        invalidate_pattern(f"server_channels:*{channel.server_id}*")
-        result = self.manager.get_channel(channel_id, user_id)
-        assert result is not None
-        return result
+                self.manager.require_permission(
+                    user_id, channel.server_id, "channels.manage"
+                )
+
+                self.db.execute(query, (*set_params, channel_id))
+
+                self.manager._cache_invalidate(
+                    self.manager._channel_cache_prefix, channel_id
+                )
+                self.manager._log_audit(
+                    channel.server_id,
+                    user_id,
+                    AuditLogAction.CHANNEL_UPDATE,
+                    "channel",
+                    channel_id,
+                    changes,
+                )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+
+            invalidate_pattern(f"server_channels:*{channel.server_id}*")
+            # A channel settings write also changes fields embedded in the
+            # per-viewer HTTP snapshots that live outside the manager's narrow
+            # ``server_channels`` tier. ``channel_api:*`` (single-channel GET,
+            # 5s TTL) caches the full channel representation, including the
+            # ``nsfw`` visibility flag, name and topic; ``server_channels_api:*``
+            # (permission-filtered channel list, 30s TTL) caches those same
+            # fields for every viewer. Both are filled behind a membership /
+            # channels.view gate, and the PATCH route does not evict them. Without
+            # an eviction here, a channel flipped to nsfw (or renamed or moved to
+            # a different category) kept serving its pre-change body to every warm
+            # viewer until TTL expiry -- a stale authorization-relevant snapshot.
+            # Drop both namespaces here, at the core write boundary, so core-only
+            # callers (bots, automod, admin paths) get the same fail-closed
+            # eviction as HTTP callers. A miss recomputes from the authoritative
+            # tables, so eviction can never widen access.
+            invalidate_pattern("channel_api:*")
+            invalidate_pattern("server_channels_api:*")
+            result = self.manager.get_channel(channel_id, user_id)
+            assert result is not None
+            return result
+
+        # No supplied setting actually differs from the stored channel.
+        # A repeated settings overwrite used to rewrite the unchanged
+        # row, bump updated_at, emit an audit row and invalidate every
+        # server channel-list cache, forcing a full rebuild on the next
+        # read. Nothing became stale, so return the row we already read.
+        return channel
 
     def delete_channel(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> bool:
         """Delete a channel."""
         channel = self.manager.get_channel(channel_id, user_id)
         if not channel:
             raise ChannelNotFoundError("Channel not found")
-        self.manager.require_permission(
-            user_id, channel.server_id, "channels.manage", channel_id
-        )
+        # channels.manage is a SERVER-scoped permission. Resolving it with a
+        # channel_id applies per-channel overrides, which would let a member
+        # granted channels.manage in a single channel delete/move/edit that
+        # channel or rewrite its overrides. Check it at server scope so only a
+        # genuine server-wide grant (or owner/administrator) authorizes these
+        # channel-management writes.
+        self.manager.require_permission(user_id, channel.server_id, "channels.manage")
 
         now = self.manager._get_timestamp()
-        self.db.execute(
-            "UPDATE srv_channels SET deleted = 1, deleted_at = ? WHERE id = ?",
-            (now, channel_id),
+
+        # SECURITY: the channel tombstone, its permission-override cleanup and
+        # the linked conversation tombstone used to be three separate
+        # autocommit writes, with the latter two swallowing failures. A failed
+        # override/conversation cleanup therefore left a channel tombstoned
+        # while its overrides still granted access (and its messages stayed
+        # readable through the orphaned conversation). Hold all three writes
+        # in ONE transaction so a failure rolls the whole delete back. The
+        # thread cascade below nests as a savepoint and keeps its own rollback
+        # contract. DB doubles without transaction control keep the legacy
+        # autocommit path.
+        supports_txn = (
+            hasattr(self.db, "begin_transaction")
+            and hasattr(self.db, "commit")
+            and hasattr(self.db, "rollback")
         )
+        if supports_txn:
+            self.db.begin_transaction()
+        try:
+            self.db.execute(
+                "UPDATE srv_channels SET deleted = 1, deleted_at = ? WHERE id = ?",
+                (now, channel_id),
+            )
+            self.db.execute(
+                "DELETE FROM srv_channel_overrides WHERE channel_id = ?",
+                (channel_id,),
+            )
+            conversation_id = getattr(channel, "conversation_id", None)
+            if conversation_id:
+                self.db.execute(
+                    "UPDATE msg_conversations SET deleted = 1 "
+                    "WHERE id = ? AND deleted = 0",
+                    (conversation_id,),
+                )
+            if supports_txn:
+                self.db.commit()
+        except Exception:
+            if supports_txn:
+                self.db.rollback()
+            raise
 
         # Cascade thread cleanup: every thread of this channel is
         # atomically tombstoned (links + members removed, starter linkage
@@ -467,31 +697,6 @@ class ChannelHandler:
                 )
         except Exception as e:
             logger.warning(f"Thread cascade skipped for channel {channel_id}: {e}")
-
-        # L3: tombstoning the channel used to orphan its permission-override
-        # rows AND its messaging conversation (whose messages remain readable
-        # through the orphaned conversation id). Clean both up now.
-        try:
-            self.db.execute(
-                "DELETE FROM srv_channel_overrides WHERE channel_id = ?",
-                (channel_id,),
-            )
-        except Exception as e:
-            logger.warning(
-                f"Channel override cleanup failed for channel {channel_id}: {e}"
-            )
-        conversation_id = getattr(channel, "conversation_id", None)
-        if conversation_id:
-            try:
-                self.db.execute(
-                    "UPDATE msg_conversations SET deleted = 1 "
-                    "WHERE id = ? AND deleted = 0",
-                    (conversation_id,),
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Conversation cleanup failed for channel {channel_id}: {e}"
-                )
 
         self.manager._cache_invalidate(self.manager._channel_cache_prefix, channel_id)
         if valkey_available():
@@ -515,9 +720,13 @@ class ChannelHandler:
         channel = self.manager.get_channel(channel_id, user_id)
         if not channel:
             raise ChannelNotFoundError("Channel not found")
-        self.manager.require_permission(
-            user_id, channel.server_id, "channels.manage", channel_id
-        )
+        # channels.manage is a SERVER-scoped permission. Resolving it with a
+        # channel_id applies per-channel overrides, which would let a member
+        # granted channels.manage in a single channel delete/move/edit that
+        # channel or rewrite its overrides. Check it at server scope so only a
+        # genuine server-wide grant (or owner/administrator) authorizes these
+        # channel-management writes.
+        self.manager.require_permission(user_id, channel.server_id, "channels.manage")
 
         self.db.execute(
             "UPDATE srv_channels SET position = ?, updated_at = ? WHERE id = ?",

@@ -20,6 +20,30 @@ MAX_SNAPSHOT_CELLS = 200_000
 MAX_CSV_ROWS = 10_000
 MAX_CSV_COLUMNS = 100
 
+# A PlexiSum workbook grant is a capability minted by ``created_by``. Issuing
+# one requires live owner/share authority (the HTTP request authenticates the
+# issuer), but the grant row's own ``revoked_at`` / ``expires_at`` flags are not
+# an authorization decision on that issuer: the admin status-toggle writes
+# ``account_locked = 1`` and the deletion freeze writes
+# ``deletion_status = 'frozen'`` straight into ``auth_users`` without touching
+# ``sum_grants``. A grant minted while the issuer was active would keep giving
+# a collaborator view/edit access (and realtime viewer fan-out) on every worker
+# after the issuer was disabled. Re-run the issuer-state gate at every grant
+# consumption point, inside SQL so there is no cross-worker cache to clear,
+# and fail closed on a missing, locked, frozen or malformed issuer row.
+# Unqualified ``created_by`` binds to the outer sum_grants row in each caller.
+GRANT_ISSUER_ACTIVE_SQL = (
+    "EXISTS (SELECT 1 FROM auth_users u WHERE u.id = created_by "
+    "AND COALESCE(u.account_locked, 0) = 0 "
+    "AND LOWER(COALESCE(u.deletion_status, 'active')) IN ('active', 'none', ''))"
+)
+
+# CSV import classifies every non-empty cell with this ASCII-only numeric
+# pattern in a tight rows x columns loop (up to MAX_CSV_ROWS * MAX_CSV_COLUMNS
+# calls per import). Compile it once at import instead of re-submitting the same
+# literal to re.match on every cell.
+_CSV_NUMBER_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?\Z")
+
 # An XLSX upload is a ZIP archive, so the request-size bound says nothing
 # about what ``openpyxl`` has to parse: a few hundred kilobytes of deflate
 # stream can declare gigabytes of worksheet XML (a zip bomb) and burn minutes
@@ -28,6 +52,14 @@ MAX_CSV_COLUMNS = 100
 # front.
 MAX_XLSX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 MAX_XLSX_MEMBER_BYTES = 64 * 1024 * 1024
+# The absolute caps above bound the worst case, but a few tens of kilobytes of
+# deflate stream can still declare tens of megabytes of XML and force a large
+# allocation before any row/column cap applies. Reject such extreme ratios and
+# archives whose member count is implausible for a workbook, both from the ZIP
+# central directory without inflating anything.
+MAX_XLSX_ARCHIVE_ENTRIES = 10_000
+MAX_XLSX_EXPANSION_RATIO = 256
+XLSX_RATIO_MIN_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_INDEXES_PER_SHEET = 8
 INDEX_PROMOTION_THRESHOLD = 50
 
@@ -137,6 +169,12 @@ _PRESENCE_LOCK = threading.RLock()
 # instances and is shared across the process's workers.
 
 SUM_SESSION_MAX_ENTRIES = 32  # live in-memory workbook copies per process
+# The per-workbook mutex registry is process-global and keyed by workbook id.
+# Only live sessions were capped: touching many distinct workbooks left one
+# idle RLock per workbook forever. Bound the idle half too; a lock with a
+# live session (or an active holder) is never evicted, so serialization and
+# eviction safety are unchanged.
+SUM_SESSION_LOCKS_MAX_ENTRIES = 128  # idle per-workbook mutexes retained
 SUM_FLUSH_MAX_OPS = 25  # unflushed ops before a forced flush
 SUM_FLUSH_MAX_MS = 2000  # age of the oldest unflushed op before flush
 
@@ -228,7 +266,7 @@ def _classify_csv_value(
     # client's CSV classifier: an ASCII ``\d`` would also match the digits of
     # other scripts (and ``float`` reads them), typing an Arabic-Indic numeral
     # as a number here and as text there.
-    if re.match(r"^-?[0-9]+(\.[0-9]+)?\Z", text.strip()):
+    if _CSV_NUMBER_RE.match(text.strip()):
         return {
             "row": row_index,
             "column": column_index,

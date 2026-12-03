@@ -10,13 +10,35 @@ This module aggregates opcode handlers from sub-modules:
 - sum.py: PlexiSum real-time fabric handlers (workbook subscribe, op, sync)
 """
 
-from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING
+from typing import (
+    Awaitable,
+    Callable,
+    Optional,
+    Dict,
+    Any,
+    List,
+    Tuple,
+    TYPE_CHECKING,
+    cast,
+)
 
 import time
 
 import utils.logger as logger
 
-from src.api.websocket.opcodes import GatewayOpcode, GatewayCloseCode
+from src.api.websocket.opcodes import (
+    GatewayOpcode,
+    GatewayCloseCode,
+    CLIENT_OPCODES,
+    SERVER_ONLY_OPCODES,
+    coerce_opcode,
+)
+from src.api.websocket.boundaries import (
+    GLOBAL_FRAME_BUCKET_KEY,
+    INBOUND_FRAME_WINDOW_S,
+    MAX_INBOUND_FRAMES_PER_CONNECTION,
+    requires_authentication,
+)
 from src.api.websocket.connection import Connection
 from src.api.websocket.session import SessionManager
 
@@ -33,12 +55,64 @@ if TYPE_CHECKING:
 # frames produces unbounded DB write amplification and event construction.
 # REQUEST_GUILD_MEMBERS fans out one threadpool DB lookup PER MEMBER and
 # HEARTBEAT updates liveness bookkeeping, so both are throttled too.
+#
+# The voice/fabric opcodes below are equally expensive and were previously
+# unthrottled: VOICE_CONNECT / SDP / ICE allocate SFU rooms, peers and signed
+# media tokens, and ARTIFACT_OP / SUM_OP append to an ordered ops log before
+# fan-out (ARTIFACT_SUBSCRIBE additionally rebuilds a 500-op replay per frame).
+# A single identified socket could otherwise loop them to exhaust the media
+# plane and the database. The ceilings are per-connection sliding windows;
+# legitimate clients stay far below them (a tab joins voice a few times per
+# minute, trickle ICE bursts are bounded and OT flushes are well under 20/s).
 # (max events, window seconds)
 INBOUND_RATE_LIMITS: Dict[int, Tuple[int, float]] = {
     int(GatewayOpcode.PRESENCE_UPDATE): (5, 10.0),
     int(GatewayOpcode.TYPING_START): (10, 10.0),
     int(GatewayOpcode.REQUEST_GUILD_MEMBERS): (2, 10.0),
     int(GatewayOpcode.HEARTBEAT): (10, 10.0),
+    # Media-plane resource allocation.
+    int(GatewayOpcode.VOICE_CONNECT): (5, 10.0),
+    int(GatewayOpcode.VOICE_SDP_OFFER): (10, 10.0),
+    int(GatewayOpcode.VOICE_SDP_ANSWER): (10, 10.0),
+    int(GatewayOpcode.VOICE_ICE_CANDIDATE): (50, 10.0),
+    # These four were the remaining unthrottled mutating opcodes that still
+    # perform a synchronous DB write and/or a full member fan-out. Without a
+    # ceiling an identified socket can loop them to amplify DB/threadpool
+    # work and peer frames without bound. The ceilings are deliberately
+    # generous: mute/deafen toggles, channel teardown, typing-stop and a
+    # client's periodic quality hint all stay well below them in normal use.
+    # VOICE_SPEAKING is intentionally absent: it is high-frequency media
+    # keepalive (tens of frames per second) and is bounded by the signaling
+    # idle sweeper instead.
+    int(GatewayOpcode.VOICE_STATE_UPDATE): (20, 10.0),
+    int(GatewayOpcode.VOICE_DISCONNECT): (10, 10.0),
+    int(GatewayOpcode.TYPING_STOP): (10, 10.0),
+    int(GatewayOpcode.VOICE_QUALITY): (10, 10.0),
+    # Authentication opcodes are cheap to abuse and expensive to service.
+    # IDENTIFY runs ticket verification plus ~5 threadpool DB reads (user,
+    # presence, custom status, guild list) and a friend fan-out on every frame;
+    # RESUME verifies a ticket and then re-sends the whole bounded replay buffer
+    # (up to 100 frames of 256 KiB each) on *every* frame. Both are reachable
+    # before authentication and neither had a per-connection ceiling, so a
+    # single socket could loop them for unbounded DB/hash/bandwidth work. The
+    # limits are generous: a client identifies/resumes a handful of times per
+    # minute at most.
+    int(GatewayOpcode.IDENTIFY): (5, 10.0),
+    int(GatewayOpcode.RESUME): (5, 10.0),
+    # Ordered-log writes + fan-out / replay snapshot builds.
+    int(GatewayOpcode.ARTIFACT_SUBSCRIBE): (20, 10.0),
+    int(GatewayOpcode.ARTIFACT_OP): (200, 10.0),
+    int(GatewayOpcode.SUM_SUBSCRIBE): (20, 10.0),
+    int(GatewayOpcode.SUM_OP): (100, 10.0),
+    # SUM_UNSUBSCRIBE re-runs reauthorize_subscriptions() on every frame:
+    # ~3 synchronous DB reads per held workbook subscription (up to 128),
+    # so an identified socket can loop it for unbounded DB/threadpool work.
+    int(GatewayOpcode.SUM_UNSUBSCRIBE): (20, 10.0),
+    # ARTIFACT_UNSUBSCRIBE re-runs reauthorize_subscriptions() on every
+    # frame: get_artifact() plus a permission/membership lookup per held
+    # subscription (up to 128), so a looped socket amplifies DB/threadpool
+    # work without bound. Same gap as SUM_UNSUBSCRIBE, closed the same way.
+    int(GatewayOpcode.ARTIFACT_UNSUBSCRIBE): (20, 10.0),
 }
 
 # Client-sendable extension opcodes that have no server-side consumer yet,
@@ -72,6 +146,171 @@ IGNORED_OPCODES = frozenset(
         GatewayOpcode.ARTIFACT_OP_REJECTED,
     }
 )
+
+
+# PERF: ``OpcodeHandler.handle`` runs on EVERY inbound gateway frame. Routing
+# used to walk a ~21-branch ``if/elif`` chain, so a late-chain opcode paid 21
+# equality comparisons per frame and a client flooding those opcodes amplified
+# the linear cost without bound. The table below makes dispatch O(1) regardless
+# of where the opcode sits. It is built once at import time and read-only after.
+#
+# Each entry is:
+#   (sub-handler attribute, method name, pass dispatcher, require dispatcher,
+#    no-dispatcher warning suffix)
+# ``require dispatcher`` opcodes are soft-rejected (ignored + logged, connection
+# kept) when no dispatcher is wired -- hard-closing would push healthy clients
+# into an auth/reconnect loop for a server-side config gap. ``pass dispatcher``
+# without ``require dispatcher`` covers ARTIFACT_SUBSCRIBE, which historically
+# receives a possibly-None dispatcher without a guard; behaviour is preserved.
+_OpcodeRoute = Tuple[str, str, bool, bool, str]
+_HandlerResult = Tuple[Optional[int], Optional[Dict[str, Any]], Optional[int]]
+_DispatchMethod = Callable[..., Awaitable[_HandlerResult]]
+
+_OPCODE_DISPATCH_TABLE: Dict[GatewayOpcode, _OpcodeRoute] = {
+    GatewayOpcode.HEARTBEAT: (
+        "_connection_handler",
+        "handle_heartbeat",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.IDENTIFY: (
+        "_connection_handler",
+        "handle_identify",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.RESUME: ("_connection_handler", "handle_resume", False, False, ""),
+    GatewayOpcode.PRESENCE_UPDATE: (
+        "_presence_handler",
+        "handle_presence_update",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.TYPING_START: (
+        "_presence_handler",
+        "handle_typing_start",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_STATE_UPDATE: (
+        "_voice_handler",
+        "handle_voice_state_update",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.REQUEST_GUILD_MEMBERS: (
+        "_guild_handler",
+        "handle_request_guild_members",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_CONNECT: (
+        "_voice_handler",
+        "handle_voice_connect",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_DISCONNECT: (
+        "_voice_handler",
+        "handle_voice_disconnect",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_SDP_OFFER: (
+        "_voice_handler",
+        "handle_voice_sdp_offer",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_SDP_ANSWER: (
+        "_voice_handler",
+        "handle_voice_sdp_answer",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_ICE_CANDIDATE: (
+        "_voice_handler",
+        "handle_voice_ice_candidate",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_SPEAKING: (
+        "_voice_handler",
+        "handle_voice_speaking",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.VOICE_QUALITY: (
+        "_voice_handler",
+        "handle_voice_quality",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.TYPING_STOP: (
+        "_presence_handler",
+        "handle_typing_stop",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.ARTIFACT_SUBSCRIBE: (
+        "_artifact_handler",
+        "handle_artifact_subscribe",
+        True,
+        False,
+        "",
+    ),
+    GatewayOpcode.ARTIFACT_UNSUBSCRIBE: (
+        "_artifact_handler",
+        "handle_artifact_unsubscribe",
+        False,
+        False,
+        "",
+    ),
+    # Ordered-log writes + fan-out: a missing dispatcher is a config gap, so
+    # soft-reject rather than force a reconnect loop (see comment above).
+    GatewayOpcode.ARTIFACT_OP: (
+        "_artifact_handler",
+        "handle_artifact_op",
+        True,
+        True,
+        "frame ignored",
+    ),
+    GatewayOpcode.SUM_SUBSCRIBE: (
+        "_sum_handler",
+        "handle_sum_subscribe",
+        True,
+        True,
+        "request denied",
+    ),
+    GatewayOpcode.SUM_UNSUBSCRIBE: (
+        "_sum_handler",
+        "handle_sum_unsubscribe",
+        False,
+        False,
+        "",
+    ),
+    GatewayOpcode.SUM_OP: (
+        "_sum_handler",
+        "handle_sum_op",
+        True,
+        True,
+        "frame ignored",
+    ),
+}
 
 
 class OpcodeHandler:
@@ -224,16 +463,43 @@ class OpcodeHandler:
         return visible_user_ids
 
     def _allow_inbound(self, connection: Connection, opcode: int) -> bool:
-        """Cheap per-connection sliding-window check for rate-limited opcodes."""
+        """Cheap per-connection sliding-window admission for one inbound frame.
+
+        Every frame first consumes an aggregate, opcode-independent budget so
+        the overall frame COUNT is bounded even for soft-rejected opcodes that
+        have no per-opcode ceiling. Frames whose opcode is expensive then also
+        consume their per-opcode budget. Both checks fail closed (an
+        over-budget frame is dropped, never admitted).
+        """
+        now = time.monotonic()
+
+        # Defensive: the real Connection always defines the bucket map, but a
+        # test double or an alternate transport may not. Never let a missing
+        # attribute turn a throttle check into an unhandled exception (which
+        # would bypass the gate entirely at the caller).
+        buckets = getattr(connection, "_inbound_rate_buckets", None)
+        if buckets is None:
+            buckets = {}
+            try:
+                connection._inbound_rate_buckets = buckets
+            except Exception:  # pragma: no cover - read-only stub
+                pass
+
+        # Aggregate ceiling: applies to ALL frames, including opcodes with no
+        # per-opcode limit. Without it a client can loop max-size frames at
+        # line rate; per-opcode ceilings alone do not bound the count.
+        global_bucket = buckets.setdefault(GLOBAL_FRAME_BUCKET_KEY, [])
+        while global_bucket and now - global_bucket[0] > INBOUND_FRAME_WINDOW_S:
+            global_bucket.pop(0)
+        if len(global_bucket) >= MAX_INBOUND_FRAMES_PER_CONNECTION:
+            return False
+        global_bucket.append(now)
+
         limit = INBOUND_RATE_LIMITS.get(int(opcode))
         if limit is None:
             return True
 
         max_events, window = limit
-        now = time.monotonic()
-
-        buckets = connection._inbound_rate_buckets
-
         timestamps = buckets.setdefault(int(opcode), [])
         while timestamps and now - timestamps[0] > window:
             timestamps.pop(0)
@@ -263,14 +529,22 @@ class OpcodeHandler:
             close_code is set if connection should be closed
         """
         try:
-            op = GatewayOpcode(opcode)
+            op = GatewayOpcode(coerce_opcode(opcode))
         except ValueError:
             return None, None, int(GatewayCloseCode.UNKNOWN_OPCODE)
 
-        # Cheap per-connection throttle for heavy opcodes runs BEFORE any
-        # handler dispatch; over-budget frames are dropped (no close) so a
-        # burst cannot amplify into DB/threadpool work or tear the socket.
-        if int(op) in INBOUND_RATE_LIMITS and not self._allow_inbound(connection, op):
+        # Enforce the client opcode allowlist. Server-push-only opcodes are
+        # still soft-rejected below (echoes are dropped, not hard-closed); a
+        # value in neither set is a protocol violation.
+        if int(op) not in CLIENT_OPCODES and int(op) not in SERVER_ONLY_OPCODES:
+            return None, None, int(GatewayCloseCode.UNKNOWN_OPCODE)
+
+        # Per-connection admission runs BEFORE any handler dispatch, for EVERY
+        # opcode. The aggregate frame ceiling applies to all frames (including
+        # soft-rejected ones); expensive opcodes additionally consume their
+        # per-opcode budget. Over-budget frames are dropped (no close) so a
+        # burst cannot amplify into CPU/DB/threadpool work or tear the socket.
+        if not self._allow_inbound(connection, op):
             logger.debug(
                 f"Connection {connection.connection_id}: "
                 f"rate-limited inbound opcode {op}"
@@ -284,88 +558,39 @@ class OpcodeHandler:
             )
             return None, None, None
 
-        if op == GatewayOpcode.HEARTBEAT:
-            return await self._connection_handler.handle_heartbeat(connection, data)
-        elif op == GatewayOpcode.IDENTIFY:
-            return await self._connection_handler.handle_identify(connection, data)
-        elif op == GatewayOpcode.RESUME:
-            return await self._connection_handler.handle_resume(connection, data)
-        elif op == GatewayOpcode.PRESENCE_UPDATE:
-            # Throttle already enforced above.
-            return await self._presence_handler.handle_presence_update(connection, data)
-        elif op == GatewayOpcode.TYPING_START:
-            return await self._presence_handler.handle_typing_start(connection, data)
-        elif op == GatewayOpcode.VOICE_STATE_UPDATE:
-            return await self._voice_handler.handle_voice_state_update(connection, data)
-        elif op == GatewayOpcode.REQUEST_GUILD_MEMBERS:
-            return await self._guild_handler.handle_request_guild_members(
-                connection, data
+        # Identity gate for every state-mutating opcode. Centralizing it here
+        # means a newly added mutating handler cannot forget its auth check;
+        # resource-level authorization is still enforced by the owning
+        # manager inside the handler.
+        if requires_authentication(int(op)) and not connection.is_authenticated:
+            logger.debug(
+                f"Connection {connection.connection_id}: unauthenticated "
+                f"mutating opcode {op} rejected"
             )
-        elif op == GatewayOpcode.VOICE_CONNECT:
-            return await self._voice_handler.handle_voice_connect(connection, data)
-        elif op == GatewayOpcode.VOICE_DISCONNECT:
-            return await self._voice_handler.handle_voice_disconnect(connection, data)
-        elif op == GatewayOpcode.VOICE_SDP_OFFER:
-            return await self._voice_handler.handle_voice_sdp_offer(connection, data)
-        elif op == GatewayOpcode.VOICE_SDP_ANSWER:
-            return await self._voice_handler.handle_voice_sdp_answer(connection, data)
-        elif op == GatewayOpcode.VOICE_ICE_CANDIDATE:
-            return await self._voice_handler.handle_voice_ice_candidate(
-                connection, data
-            )
-        elif op == GatewayOpcode.VOICE_SPEAKING:
-            return await self._voice_handler.handle_voice_speaking(connection, data)
-        elif op == GatewayOpcode.VOICE_QUALITY:
-            return await self._voice_handler.handle_voice_quality(connection, data)
-        elif op == GatewayOpcode.TYPING_STOP:
-            return await self._presence_handler.handle_typing_stop(connection, data)
-        elif op == GatewayOpcode.ARTIFACT_SUBSCRIBE:
-            return await self._artifact_handler.handle_artifact_subscribe(
-                connection, data, self._dispatcher
-            )
-        elif op == GatewayOpcode.ARTIFACT_UNSUBSCRIBE:
-            return await self._artifact_handler.handle_artifact_unsubscribe(
-                connection, data
-            )
-        elif op == GatewayOpcode.ARTIFACT_OP:
-            if self._dispatcher is None:
-                # SOFT REJECT: a wiring/config gap must not kill healthy
-                # connections with UNKNOWN_ERROR 4000; clients would
-                # reconnect-loop straight into the same condition. Ignore
-                # and log so the session survives until the dispatcher is
-                # available.
-                logger.warning(
-                    f"Connection {connection.connection_id}: {op.name} received "
-                    f"but no gateway dispatcher is configured; frame ignored"
-                )
-                return None, None, None
-            return await self._artifact_handler.handle_artifact_op(
-                connection, data, self._dispatcher
-            )
-        elif op == GatewayOpcode.SUM_SUBSCRIBE:
-            if self._dispatcher is None:
-                # Deliberate silent denial (documented on the sum handler):
-                # never NOT_AUTHENTICATED / UNKNOWN_ERROR, which would push
-                # clients into auth/reconnect loops for a server-side gap.
-                logger.warning(
-                    f"Connection {connection.connection_id}: SUM_SUBSCRIBE received "
-                    f"but no gateway dispatcher is configured; request denied"
-                )
-                return None, None, None
-            return await self._sum_handler.handle_sum_subscribe(
-                connection, data, self._dispatcher
-            )
-        elif op == GatewayOpcode.SUM_UNSUBSCRIBE:
-            return await self._sum_handler.handle_sum_unsubscribe(connection, data)
-        elif op == GatewayOpcode.SUM_OP:
-            if self._dispatcher is None:
-                logger.warning(
-                    f"Connection {connection.connection_id}: SUM_OP received "
-                    f"but no gateway dispatcher is configured; frame ignored"
-                )
-                return None, None, None
-            return await self._sum_handler.handle_sum_op(
-                connection, data, self._dispatcher
-            )
-        else:
+            return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
+
+        # O(1) dispatch: one table lookup replaces the old linear chain that
+        # compared every frame against ~21 opcodes. A missing entry fails
+        # closed with UNKNOWN_OPCODE, exactly like the old ``else`` branch.
+        route = _OPCODE_DISPATCH_TABLE.get(op)
+        if route is None:
             return None, None, int(GatewayCloseCode.UNKNOWN_OPCODE)
+
+        handler_attr, method_name, pass_dispatcher, require_dispatcher, warning = route
+        if require_dispatcher and self._dispatcher is None:
+            # SOFT REJECT: a wiring/config gap must not kill healthy
+            # connections with UNKNOWN_ERROR 4000; clients would reconnect-loop
+            # straight into the same condition. Ignore and log so the session
+            # survives until the dispatcher is available.
+            logger.warning(
+                f"Connection {connection.connection_id}: {op.name} received "
+                f"but no gateway dispatcher is configured; {warning}"
+            )
+            return None, None, None
+
+        method = cast(
+            "_DispatchMethod", getattr(getattr(self, handler_attr), method_name)
+        )
+        if pass_dispatcher:
+            return await method(connection, data, self._dispatcher)
+        return await method(connection, data)

@@ -4,6 +4,8 @@ Gateway opcodes - Standard opcode definitions for WebSocket gateway.
 
 from enum import IntEnum
 
+from src.core.security.hardening import HardeningViolation, bounded_int
+
 
 class GatewayOpcode(IntEnum):
     """Gateway operation codes."""
@@ -54,6 +56,66 @@ class GatewayOpcode(IntEnum):
     SUM_SYNC = 67
 
 
+#: Every opcode the protocol defines.
+KNOWN_OPCODES = frozenset(int(op) for op in GatewayOpcode)
+
+#: Opcodes a client is permitted to send. Server-push-only opcodes and the
+#: Artifact/PlexiSum sync/rejection frames are deliberately absent: an echo of
+#: one of those is soft-rejected by the handler instead of being acted upon.
+CLIENT_OPCODES = frozenset(
+    {
+        GatewayOpcode.HEARTBEAT,
+        GatewayOpcode.IDENTIFY,
+        GatewayOpcode.RESUME,
+        GatewayOpcode.PRESENCE_UPDATE,
+        GatewayOpcode.VOICE_STATE_UPDATE,
+        GatewayOpcode.REQUEST_GUILD_MEMBERS,
+        GatewayOpcode.VOICE_CONNECT,
+        GatewayOpcode.VOICE_DISCONNECT,
+        GatewayOpcode.VOICE_SDP_OFFER,
+        GatewayOpcode.VOICE_SDP_ANSWER,
+        GatewayOpcode.VOICE_ICE_CANDIDATE,
+        GatewayOpcode.VOICE_SPEAKING,
+        GatewayOpcode.VOICE_QUALITY,
+        GatewayOpcode.TYPING_START,
+        GatewayOpcode.TYPING_STOP,
+        GatewayOpcode.ARTIFACT_SUBSCRIBE,
+        GatewayOpcode.ARTIFACT_UNSUBSCRIBE,
+        GatewayOpcode.ARTIFACT_OP,
+        GatewayOpcode.SUM_SUBSCRIBE,
+        GatewayOpcode.SUM_UNSUBSCRIBE,
+        GatewayOpcode.SUM_OP,
+        # Extension opcodes with no server-side consumer yet.
+        GatewayOpcode.SERVER_STATUS,
+        GatewayOpcode.VERSION_CHECK,
+        GatewayOpcode.INTERACTION_CREATE,
+        GatewayOpcode.INTERACTION_RESPONSE,
+        GatewayOpcode.RATCHET_UPDATE,
+    }
+)
+
+#: Opcodes that only ever travel server -> client.
+SERVER_ONLY_OPCODES = frozenset(KNOWN_OPCODES - {int(op) for op in CLIENT_OPCODES})
+
+
+def coerce_opcode(value: object) -> int:
+    """Return ``value`` as a known opcode integer, or raise.
+
+    Booleans are rejected even though ``bool`` subclasses ``int``: a JSON
+    ``true`` must not silently become ``HEARTBEAT`` (opcode 1). String
+    opcodes are rejected too so a numeric-looking string cannot smuggle an
+    opcode past the allowlist.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HardeningViolation("opcode must be an integer")
+    code = bounded_int(
+        value, "opcode", minimum=min(KNOWN_OPCODES), maximum=max(KNOWN_OPCODES)
+    )
+    if code not in KNOWN_OPCODES:
+        raise HardeningViolation("unknown opcode")
+    return code
+
+
 class GatewayCloseCode(IntEnum):
     """Gateway close codes."""
 
@@ -75,6 +137,10 @@ class GatewayCloseCode(IntEnum):
     VERSION_OUTDATED = 4015
     SERVER_MAINTENANCE = 4016
     SERVER_SHUTDOWN = 4017
+    # An inbound frame exceeded the configured/absolute byte ceiling. Kept
+    # distinct from DECODE_ERROR so clients and dashboards can tell a
+    # size violation apart from malformed JSON.
+    MESSAGE_TOO_BIG = 4019
 
     NORMAL_CLOSURE = 1000
     GOING_AWAY = 1001
@@ -98,6 +164,7 @@ CLOSE_CODE_MESSAGES = {
     GatewayCloseCode.VERSION_OUTDATED: "Client version outdated",
     GatewayCloseCode.SERVER_MAINTENANCE: "Server entering maintenance",
     GatewayCloseCode.SERVER_SHUTDOWN: "Server shutting down",
+    GatewayCloseCode.MESSAGE_TOO_BIG: "Message exceeds the maximum allowed size",
     GatewayCloseCode.NORMAL_CLOSURE: "Normal closure",
     GatewayCloseCode.GOING_AWAY: "Going away",
 }
@@ -107,6 +174,7 @@ RESUMABLE_CLOSE_CODES = {
     GatewayCloseCode.UNKNOWN_ERROR,
     GatewayCloseCode.UNKNOWN_OPCODE,
     GatewayCloseCode.DECODE_ERROR,
+    GatewayCloseCode.MESSAGE_TOO_BIG,
     GatewayCloseCode.NOT_AUTHENTICATED,
     GatewayCloseCode.ALREADY_AUTHENTICATED,
     GatewayCloseCode.INVALID_SEQ,

@@ -7,7 +7,7 @@ For local development, use `http://localhost:8000`.
 
 You must authenticate with `Authorization: Bearer <token>` for all relationship endpoints.
 
-Rate limits apply per user. The `POST /relationships` route is limited to 10 friend requests per rolling minute; repeated calls return `429`.
+Rate limits apply per user. The `POST /relationships` route is limited to 10 friend requests per fixed one-minute window (the fail-closed per-user limiter in `src/api/routes/relationships/friend_requests.py`); repeated calls return `429`.
 
 Relationship events are dispatched via WebSocket so clients can update contact lists live. If you use caching, cached relationship lists expire after 60 seconds.
 
@@ -164,7 +164,7 @@ When auto-accepted:
 | `403` | Cannot send the request because a block exists. The message is intentionally generic to avoid revealing block direction. |
 | `404` | Target user does not exist. |
 | `409` | Request already exists or you are already friends. |
-| `429` | Too many friend requests. Slow down. |
+| `429` | Too many friend requests sent. Please slow down. |
 
 ## Accept a friend request
 

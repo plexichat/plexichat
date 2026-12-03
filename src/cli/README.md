@@ -12,6 +12,7 @@ Command-line parsing and subcommand dispatch. This package is the entry point in
 | `create-config` | Generate `config/config.yaml` with defaults and exit |
 | `version` | Print the version string and exit |
 | `rotate-secrets` | Regenerate `applications.webhook_signature_secret` |
+| `reset-admin-password` | Regenerate the admin user password and exit: delete and recreate `admin` with a fresh random password, print it once, and write it to `~/.plexichat/admin_credentials.txt` (mode `0600`) |
 | `migrate-db` | Run pending database migrations and exit |
 | `migrate-kek` | Manage Key Encryption Key (KEK) migration: validate, migrate, or rollback keyrings |
 
@@ -40,11 +41,11 @@ These options are available for every subcommand and must appear before the subc
 ```bash
 # Start the server normally
 python main.py
-python main.py start --host 0.0.0.0 --port 8000
+python main.py --host 0.0.0.0 --port 8000 start
 
 # Validate configuration without binding to a port
 python main.py pre-flight
-python main.py pre-flight --config my-config.yaml
+python main.py --config my-config.yaml pre-flight
 
 # Show help for a subcommand
 python main.py start --help
@@ -59,6 +60,9 @@ python main.py create-config
 
 # Rotate the webhook signature secret
 python main.py rotate-secrets
+
+# Reset a lost admin password
+python main.py reset-admin-password
 
 # Run database migrations
 python main.py migrate-db
@@ -78,8 +82,8 @@ Programmatic invocation:
 ```python
 from src.cli.main import parse_args, main as cli_main
 
-args = parse_args(["pre-flight", "--config", "my-config.yaml"])
-cli_main(["pre-flight", "--config", "my-config.yaml"])
+args = parse_args(["--config", "my-config.yaml", "pre-flight"])
+cli_main(["--config", "my-config.yaml", "pre-flight"])
 ```
 
 Unknown subcommands produce a `Did you mean ...?` suggestion based on close matches.

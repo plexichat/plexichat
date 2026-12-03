@@ -1,3 +1,4 @@
+import copy
 import json
 from typing import Optional, List, Dict, Any
 
@@ -5,17 +6,156 @@ import utils.logger as logger
 
 from ..exceptions import (
     UserNotFoundError,
+    UserExistsError,
     InvalidUsernameError,
     InvalidEmailError,
     InvalidPermissionError,
 )
 from ..models import User, AccountType
-from ..permissions import permissions_to_json, permissions_from_json
+from ..permissions import (
+    PERMISSIONS,
+    BOT_RESTRICTED_PERMISSIONS,
+    permissions_to_json,
+    permissions_from_json,
+)
 from ..passwords import validate_username, validate_email
 from src.core.database import cached, invalidate_pattern
+from ..gateway_revocation import close_user_gateway_connections
 
 
 from .protocol import AuthManagerProtocol
+from .registration import MAX_EMAIL_LENGTH
+
+# ``valid_prefixes`` is derived from the static ``PERMISSIONS`` catalog and is
+# identical on every call.  It used to be rebuilt with a set comprehension on
+# every ``update_user`` permission edit (every grant/revoke and every admin
+# provisioning call).  Hoist the vocabulary to import time; a frozenset keeps
+# the membership-only use read-only and makes the single derivation explicit.
+_VALID_PERMISSION_PREFIXES = frozenset(p.split(".")[0] for p in PERMISSIONS)
+
+
+# ``get_user_profiles_bulk`` is the shared username/display-name resolver for
+# every listing (message pages, member lists, search results, DMs, ban/grant
+# lists, ...).  Before this tier it re-read the shared cache once per user on
+# every page -- and skipped the cache entirely when Valkey was unavailable,
+# re-querying ``auth_users`` for every listing request.  A short-TTL,
+# process-local L1 keeps warm ids off both paths.  The entry lives under the
+# SAME ``user_profile:{uid}`` key as the shared cache, so every existing
+# ``cache_delete`` / ``invalidate_pattern("user_profile:*")`` mutation hook
+# (profile edit, deletion, feature/badge change, admin edit) clears it too.
+# ``src.core.database.cache.base`` already bounds that tier by entry count and
+# bytes; the short TTL additionally bounds cross-worker staleness.
+PROFILE_BULK_L1_TTL_SECONDS = 10
+
+# Bound the SQL fallback of the two bulk user-lookup resolvers. A cold listing
+# can fan out well past one page (e.g. read-receipt ids for a busy channel);
+# one unbounded ``IN (...)`` would blow the backend bind-variable cap and turn
+# into an oversized scan. Chunking keeps each statement bounded. The union of
+# chunk results is identical, so callers see byte-identical data.
+_PROFILE_BULK_SQL_CHUNK = 500
+
+# Observability counters for the L1 tier (also used by the query-count
+# regression tests).  Never part of the response contract.
+# ``valkey_gets`` counts shared-cache *keys* requested (to show how much the L1
+# tier saves); ``valkey_bulk_calls`` counts the round trips used to fetch them.
+# On a cold L1 the old code made one GET per key; now it makes a single MGET.
+_profile_bulk_l1_stats = {
+    "hits": 0,
+    "misses": 0,
+    "valkey_gets": 0,
+    "valkey_bulk_calls": 0,
+}
+
+
+def get_profile_bulk_l1_stats() -> Dict[str, int]:
+    """Return a copy of the process-local profile L1 counters."""
+    return dict(_profile_bulk_l1_stats)
+
+
+def reset_profile_bulk_l1_stats() -> None:
+    """Zero the L1 counters (test/telemetry helper)."""
+    for key in _profile_bulk_l1_stats:
+        _profile_bulk_l1_stats[key] = 0
+
+
+# --- Bounded decode of the peer-writable profile snapshot -------------------
+# ``user_profile:{uid}`` is written into the shared Valkey cache by whichever
+# worker resolved it and mirrored into this process's L1.  A stale, corrupt or
+# peer-poisoned entry therefore reaches EVERY worker with no shape bound: the
+# old reader fed a raw string straight to ``json.loads`` (and fed a decoded
+# dict straight into the profile snapshot) and installed the result as a
+# trusted profile used by authorization/serialization paths.  Decode under
+# hard byte/depth/node/string/key ceilings and fail closed (``None`` -> the
+# caller recomputes from the authoritative user rows) on any violation.
+MAX_CACHED_PROFILE_BYTES = 256 * 1024
+MAX_CACHED_PROFILE_DEPTH = 16
+MAX_CACHED_PROFILE_NODES = 4096
+MAX_CACHED_PROFILE_STRING_CHARS = 64 * 1024
+MAX_CACHED_PROFILE_KEY_CHARS = 256
+MAX_CACHED_PROFILE_KEYS = 128
+MAX_CACHED_PROFILE_SEQUENCE = 1024
+_VALID_PROFILE_SCALARS = (bool, int, float)
+
+
+def _profile_shape_ok(value: Any) -> bool:
+    """Iteratively verify a decoded profile's shape under the hard ceilings."""
+    nodes = 0
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_CACHED_PROFILE_NODES or depth > MAX_CACHED_PROFILE_DEPTH:
+            return False
+        if isinstance(item, dict):
+            if len(item) > MAX_CACHED_PROFILE_KEYS:
+                return False
+            for key, child in item.items():
+                if not isinstance(key, str) or len(key) > MAX_CACHED_PROFILE_KEY_CHARS:
+                    return False
+                stack.append((child, depth + 1))
+        elif isinstance(item, (list, tuple)):
+            if len(item) > MAX_CACHED_PROFILE_SEQUENCE:
+                return False
+            for child in item:
+                stack.append((child, depth + 1))
+        elif isinstance(item, str):
+            if len(item) > MAX_CACHED_PROFILE_STRING_CHARS:
+                return False
+        elif item is None or isinstance(item, _VALID_PROFILE_SCALARS):
+            continue
+        else:
+            # Not plain JSON data -- never reflect arbitrary objects.
+            return False
+    return True
+
+
+def decode_cached_profile(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded cached profile dict, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from Valkey (byte-checked before parse) or an
+    already-decoded mapping from the process-local L1.  Every refusal is a
+    cache miss: the caller recomputes the profile from authoritative rows.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except UnicodeEncodeError:
+            return None
+        if not encoded or len(encoded) > MAX_CACHED_PROFILE_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict) or "created_at" not in value:
+        return None
+    if not _profile_shape_ok(value):
+        return None
+    return value
 
 
 class ProfileMixin(AuthManagerProtocol):
@@ -76,6 +216,11 @@ class ProfileMixin(AuthManagerProtocol):
             # M4: the registration path validates email format; profile updates
             # previously skipped it entirely and relied on the DB constraint
             # for uniqueness, so a malformed address was accepted/stored.
+            # Enforce the same structural ceiling as registration so a direct
+            # manager call cannot smuggle an unbounded value past the API's
+            # EmailStr bound into blind indexes / encrypted columns.
+            if not isinstance(email, str) or len(email) > MAX_EMAIL_LENGTH:
+                raise InvalidEmailError("Invalid email")
             if not validate_email(email):
                 raise InvalidEmailError("Invalid email")
             current_for_email = self.get_user(user_id)
@@ -97,10 +242,26 @@ class ProfileMixin(AuthManagerProtocol):
                     "email_index = ?, email_encrypted = ?, email_verified = ?"
                 )
                 params.extend([email_index, email_encrypted, 0])
-        if permissions is not None:
-            from ..permissions import PERMISSIONS, BOT_RESTRICTED_PERMISSIONS
 
-            valid_prefixes = {p.split(".")[0] for p in PERMISSIONS}
+                # A changed recovery address is a credential transition just
+                # like a password change/reset. 2FA backup codes are standalone
+                # second factors minted under the old account identity: a code
+                # copied alongside the old address would keep working after the
+                # victim moved to a new address to reclaim the account. Retire
+                # the stored digests in the authoritative UPDATE so a failed or
+                # unique-colliding write cannot leave live codes behind.
+                updates.append("backup_codes_hash = NULL")
+
+                # Credential-transition side effects (token retirement, session
+                # revocation, trusted-device invalidation, OAuth-link deletion)
+                # are deliberately deferred until AFTER the authoritative
+                # uniqueness-enforcing UPDATE below. They used to run here,
+                # autocommitted one by one; a losing caller whose UPDATE hit a
+                # UNIQUE collision got its 409 but had already destroyed every
+                # session/OAuth link and retired every token. They now share
+                # the UPDATE's transaction, so a collision rolls them back.
+        if permissions is not None:
+            valid_prefixes = _VALID_PERMISSION_PREFIXES
             current_user_for_perms = self.get_user(user_id)
             is_bot = bool(
                 current_user_for_perms is not None
@@ -157,15 +318,136 @@ class ProfileMixin(AuthManagerProtocol):
             updates.append("updated_at = ?")
             params.append(self._get_timestamp())
             params.append(user_id)
-            self._db.execute(
-                f"UPDATE auth_users SET {', '.join(updates)} WHERE id = ?",
-                tuple(params),
-            )
+            # The authoritative uniqueness write and every credential-transition
+            # side effect share ONE transaction. A UNIQUE collision must leave
+            # sessions, tokens, trusted devices and OAuth links untouched: a
+            # losing caller gets its 409 but keeps its credentials.
+            self._db.begin_transaction()
+            try:
+                try:
+                    self._db.execute(
+                        f"UPDATE auth_users SET {', '.join(updates)} WHERE id = ?",
+                        tuple(params),
+                    )
+                except Exception as e:
+                    # The format/blacklist checks above are advisory: two concurrent
+                    # profile edits can both pass them. ``username`` and the blind
+                    # ``email_index`` are UNIQUE, so the loser's UPDATE raises a raw
+                    # IntegrityError (HTTP 500). Translate a UNIQUE violation to the
+                    # same UserExistsError register() surfaces so the profile route's
+                    # existing 409 handler is reached; every other DB error propagates.
+                    msg = str(e).lower()
+                    if any(
+                        marker in msg for marker in ("unique", "duplicate key", "23505")
+                    ):
+                        raise UserExistsError(
+                            "Username or email already in use",
+                            "username" if username else "email",
+                        ) from e
+                    raise
+
+                if email_changed:
+                    # Recovery-token replay fix: an email token row carries only
+                    # a user id, not the address it was minted for. A token
+                    # mailed to an address the user used to control must not
+                    # survive the switch — for verification it would flip
+                    # ``email_verified`` on for the NEW (unconfirmed) address;
+                    # for password reset it is an account-takeover credential.
+                    self._db.execute(
+                        "UPDATE auth_email_tokens SET used = 1 "
+                        "WHERE user_id = ? AND token_type IN ('verify_email', 'reset_password') "
+                        "AND used = 0",
+                        (user_id,),
+                    )
+                    # An address change is a credential transition: every
+                    # session created while the old address was on file dies
+                    # with it, or a hijacked session keeps full access after
+                    # the account moved to a new recovery identifier.
+                    self._db.execute(
+                        "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
+                        (user_id,),
+                    )
+                    # A trusted device skips the 2FA challenge with only the
+                    # password -- a persistent second-factor bypass that must
+                    # not outlive the old recovery address.
+                    getattr(self, "_invalidate_trusted_devices")(user_id)
+                    # OAuth identities are matched by the provider email, so a
+                    # link planted under the old address is a durable login
+                    # credential for whoever controlled that inbox. The table
+                    # has no revoked flag: remove the rows and require an
+                    # explicit re-link from a session under the new address.
+                    self._db.execute(
+                        "DELETE FROM auth_external_accounts WHERE user_id = ?",
+                        (user_id,),
+                    )
+                    # SECURITY (credential transition): the address change is a
+                    # credential rotation for the linked account too. The three
+                    # credentials below validate ONLY their own row (hash /
+                    # revoked / used / expiry) and never re-check the recovery
+                    # address or password that authorised them, so anything
+                    # minted under the old address survives the account reclaim.
+                    # Password change/reset and admin password rotation already
+                    # retire all three inside their hash-write transaction; the
+                    # email-change path must match. Keep every write inside the
+                    # SAME transaction as the authoritative UPDATE so a failure
+                    # aborts the whole transition rather than leaving stale
+                    # bearer credentials live. The revoked = 0 / used = 0 guards
+                    # keep the writes bounded and idempotent.
+                    self._db.execute(
+                        "UPDATE auth_2fa_challenges SET used = 1 "
+                        "WHERE user_id = ? AND used = 0",
+                        (user_id,),
+                    )
+                    self._db.execute(
+                        "UPDATE app_oauth_tokens SET revoked = 1 "
+                        "WHERE user_id = ? AND revoked = 0",
+                        (user_id,),
+                    )
+                    self._db.execute(
+                        "UPDATE app_oauth_codes SET used = 1 "
+                        "WHERE user_id = ? AND used = 0",
+                        (user_id,),
+                    )
+
+                self._db.commit()
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.rollback()
+                raise
+
+            # No OAuth-link verdict is cached, but the cached user view carries
+            # ``email_verified`` (the gate every login path checks); the
+            # invalidations below drop it so a warm cache cannot resurrect the
+            # pre-transition identity.
             invalidate_pattern("token_verify:*")
             invalidate_pattern("user_data:*")
+            # The username lookup caches a full ``User`` (permissions
+            # included) under a *different* prefix from ``user_data``.  Without
+            # this, a grant/revoke leaves the old permission map readable for
+            # the whole username-cache TTL even though the token verification
+            # cache was refreshed.
+            invalidate_pattern("user_by_username:*")
             from src.core.database import cache_delete
 
             cache_delete(f"user_profile:{user_id}")
+
+            if email_changed:
+                # The address change revoked every session above, but a
+                # persisted revocation does not touch an already-open
+                # gateway socket: gateway auth happens only at
+                # IDENTIFY/RESUME, so a stale socket stayed authenticated
+                # and usable after the credential transition. Close local
+                # sockets and publish a cross-worker revocation so every
+                # worker drops its own, mirroring the password-change path.
+                try:
+                    from src.core.events.gateway_emit import emit_security_alert
+
+                    emit_security_alert(user_id, "session_revoked")
+                except Exception as exc:
+                    logger.debug(
+                        f"email-change session-revoked alert not emitted: {exc}"
+                    )
+                close_user_gateway_connections(user_id, "Email changed")
 
         # W7 lockout FIX: a changed address is now unverified, so the
         # verification email for the NEW address must actually be sent —
@@ -266,43 +548,123 @@ class ProfileMixin(AuthManagerProtocol):
             return None
         return self.get_user(row["id"])
 
+    @staticmethod
+    def _profile_snapshot(profile: Dict[str, Any]) -> Dict[str, Any]:
+        """Return an independent copy of a cached profile, nested values included.
+
+        ``badges`` and ``permissions`` are mutable (list/dict) fields. A shallow
+        copy would still let a caller that appends a badge or edits a permission
+        mutate the object held by the cache, so copy recursively.
+        """
+        return copy.deepcopy(profile)
+
+    @classmethod
+    def _profile_from_cache(cls, value: Any) -> Optional[Dict[str, Any]]:
+        """Return a usable cached profile dict, or ``None`` (a miss).
+
+        A corrupt entry (unparsable JSON string, wrong shape) is discarded and
+        rebuilt from the database, exactly as on the old per-id path. The dict
+        is copied on the way out so every caller gets its own instance: a
+        mutation (top-level or of nested ``badges``/``permissions``) cannot
+        poison the cached profile seen by later readers.
+        """
+        if not value:
+            return None
+        bounded = decode_cached_profile(value)
+        if bounded is None:
+            logger.debug("discarding unbounded or unparsable cached profile")
+            return None
+        # _profile_snapshot preserves the copy-on-read contract: every caller
+        # gets an independent instance whose nested badges/permissions cannot
+        # poison the cached profile seen by later readers.
+        return cls._profile_snapshot(bounded)
+
     def get_user_profiles_bulk(self, user_ids: List[int]) -> Dict[str, Any]:
         if not user_ids:
             return {}
 
-        result = {}
-        missing_ids = []
+        # De-duplicate up front so a repeated id cannot inflate L1 probes or
+        # the MGET key list. Order is preserved; callers only key on str(uid).
+        seen_ids: set = set()
+        unique_ids: List[int] = []
+        for uid in user_ids:
+            if uid not in seen_ids:
+                seen_ids.add(uid)
+                unique_ids.append(uid)
+        user_ids = unique_ids
 
-        from src.core.database import cache_get, cache_set, valkey_available
+        result: Dict[str, Any] = {}
+        missing_ids: List[int] = []
+        shared_writes = []
 
+        from src.core.database import cache_get_many, valkey_available
+        from src.core.database.cache.base import mem_cache_get, mem_cache_set
+
+        use_valkey = valkey_available()
+
+        # Pass 1: resolve what we can from the bounded process-local L1 tier.
+        # Collect the shared-cache keys for ids the L1 missed so they can all be
+        # fetched together below. Keys are identical to the L1 keys (so the
+        # existing ``user_profile:*`` invalidation hooks clear both tiers).
+        pending_keys: List[str] = []
+        pending_uids: List[int] = []
         for uid in user_ids:
             cache_key = f"user_profile:{uid}"
-            cached_profile = cache_get(cache_key) if valkey_available() else None
-
-            if cached_profile:
-                if isinstance(cached_profile, str):
-                    try:
-                        cached_profile = json.loads(cached_profile)
-                    except (TypeError, ValueError) as exc:
-                        # A corrupt cache entry is treated as a miss and rebuilt
-                        # from the database below.
-                        logger.debug(f"discarding unparsable cached profile: {exc}")
-                if isinstance(cached_profile, dict) and "created_at" in cached_profile:
-                    result[str(uid)] = cached_profile
+            cached_profile = mem_cache_get(cache_key)
+            if cached_profile is not None:
+                _profile_bulk_l1_stats["hits"] += 1
+                usable = self._profile_from_cache(cached_profile)
+                if usable is not None:
+                    result[str(uid)] = usable
                 else:
                     missing_ids.append(uid)
+                continue
+
+            _profile_bulk_l1_stats["misses"] += 1
+            if use_valkey:
+                _profile_bulk_l1_stats["valkey_gets"] += 1
+                pending_keys.append(cache_key)
+                pending_uids.append(uid)
             else:
                 missing_ids.append(uid)
 
+        # Pass 2: one bulk MGET for every L1 miss. A message page can resolve
+        # ~100 authors, so the old one-GET-per-id loop paid that many serial
+        # round trips on every cold listing. ``cache_get_many`` issues a single
+        # Valkey MGET (and falls back to individual GETs only when no bulk
+        # backend exists), so query cost is now independent of page size.
+        if pending_keys:
+            _profile_bulk_l1_stats["valkey_bulk_calls"] += 1
+            bulk = cache_get_many(pending_keys) or {}
+            for uid, cache_key in zip(pending_uids, pending_keys):
+                usable = self._profile_from_cache(bulk.get(cache_key))
+                if usable is not None:
+                    result[str(uid)] = usable
+                    # Seed the bounded L1 under the same key as the shared cache
+                    # so the next listing resolves this id without any lookup.
+                    # Store a snapshot, not ``usable`` itself: ``usable`` is
+                    # returned to the caller below, and mutating it must not
+                    # reach into the cached entry through the shared object.
+                    mem_cache_set(
+                        cache_key,
+                        self._profile_snapshot(usable),
+                        PROFILE_BULK_L1_TTL_SECONDS,
+                    )
+                else:
+                    missing_ids.append(uid)
+
         if missing_ids:
-            placeholders = ",".join("?" for _ in missing_ids)
-            query = f"""
-                SELECT u.id, u.username, u.created_at, u.permissions, u.account_type, f.badges
-                FROM auth_users u
-                LEFT JOIN user_features f ON u.id = f.user_id
-                WHERE u.id IN ({placeholders})
-            """
-            rows = self._db.fetch_all(query, tuple(missing_ids))
+            rows = []
+            for start in range(0, len(missing_ids), _PROFILE_BULK_SQL_CHUNK):
+                chunk = missing_ids[start : start + _PROFILE_BULK_SQL_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                query = f"""
+                    SELECT u.id, u.username, u.created_at, u.permissions, u.account_type, f.badges
+                    FROM auth_users u
+                    LEFT JOIN user_features f ON u.id = f.user_id
+                    WHERE u.id IN ({placeholders})
+                """
+                rows.extend(self._db.fetch_all(query, tuple(chunk)))
 
             for row in rows:
                 user_id = row["id"]
@@ -330,8 +692,32 @@ class ProfileMixin(AuthManagerProtocol):
                 }
                 result[str(user_id)] = profile
 
-                if valkey_available():
-                    cache_set(f"user_profile:{user_id}", profile, ttl=300)
+                cache_key = f"user_profile:{user_id}"
+                # Seed the bounded L1 under the same key as the shared cache so
+                # the next listing resolves this username without a Valkey GET
+                # or a database query. Store snapshots: ``profile`` is also
+                # returned to the caller, and a caller appending a badge or
+                # editing permissions must not corrupt the cached profile used
+                # by every later listing.
+                # One snapshot serves both tiers: neither cache function mutates
+                # the object it is handed, so the second deepcopy was repeated
+                # work on every cold miss.
+                snapshot = self._profile_snapshot(profile)
+                mem_cache_set(
+                    cache_key,
+                    snapshot,
+                    PROFILE_BULK_L1_TTL_SECONDS,
+                )
+                if use_valkey:
+                    shared_writes.append((cache_key, snapshot))
+
+        if shared_writes:
+            # One server-side Lua EVAL (the MULTI equivalent) writes every
+            # cold profile with its TTL instead of one SET round trip per
+            # user. Fail closed: a partial batch is never complete.
+            from src.core.database.cache.operations import cache_set_many
+
+            cache_set_many(shared_writes, ttl=300)
 
         return result
 
@@ -339,18 +725,21 @@ class ProfileMixin(AuthManagerProtocol):
         if not user_ids:
             return {}
 
-        placeholders = ",".join("?" for _ in user_ids)
-        query = f"""
-            SELECT
-                u.*,
-                f.rate_limit_tier AS tier,
-                f.badges,
-                CASE WHEN u.account_type = 'bot' THEN 1 ELSE 0 END AS is_bot
-            FROM auth_users u
-            LEFT JOIN user_features f ON u.id = f.user_id
-            WHERE u.id IN ({placeholders})
-        """
-        rows = self._db.fetch_all(query, tuple(user_ids))
+        rows = []
+        for start in range(0, len(user_ids), _PROFILE_BULK_SQL_CHUNK):
+            chunk = user_ids[start : start + _PROFILE_BULK_SQL_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            query = f"""
+                SELECT
+                    u.*,
+                    f.rate_limit_tier AS tier,
+                    f.badges,
+                    CASE WHEN u.account_type = 'bot' THEN 1 ELSE 0 END AS is_bot
+                FROM auth_users u
+                LEFT JOIN user_features f ON u.id = f.user_id
+                WHERE u.id IN ({placeholders})
+            """
+            rows.extend(self._db.fetch_all(query, tuple(chunk)))
 
         result = {}
         for row in rows:

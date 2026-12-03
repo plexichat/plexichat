@@ -37,7 +37,7 @@ def _manager(row):
         def __init__(self, db):
             self._db = db
 
-        def create_session(self, admin_id):
+        def create_session(self, admin_id, expires_hours=8):
             return "session-token"
 
         def check_password_change_required(self, admin_id):
@@ -79,6 +79,9 @@ class TestPepperedAdminLogin:
         import src.utils.encryption as encryption
 
         monkeypatch.setattr(mixin, "_check_rate_limit", lambda *a, **k: (True, 0))
+        # This test covers credential acceptance, not the account-scoped
+        # password-guess budget (exercised by its own suites).
+        monkeypatch.setattr(mixin, "_check_admin_password_budget", lambda *a, **k: True)
         monkeypatch.setattr(
             mixin.config,
             "get",

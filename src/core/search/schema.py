@@ -143,6 +143,12 @@ CREATE INDEX IF NOT EXISTS idx_search_bump_server ON search_bump_history(server_
 CREATE INDEX IF NOT EXISTS idx_search_bump_user ON search_bump_history(user_id);
 CREATE INDEX IF NOT EXISTS idx_search_history_user ON search_history(user_id);
 CREATE INDEX IF NOT EXISTS idx_saved_searches_user ON saved_searches(user_id);
+-- The saved-search tray filters by user_id and orders by created_at DESC, id
+-- DESC (SavedSearchesRepository.get_all). The single-column user index leaves
+-- a temporary B-tree for that sort; this composite serves the filter and the
+-- order in one ordered scan. Migration 017 adds it to existing databases.
+CREATE INDEX IF NOT EXISTS idx_saved_searches_user_created
+    ON saved_searches(user_id, created_at, id);
 """
 
 

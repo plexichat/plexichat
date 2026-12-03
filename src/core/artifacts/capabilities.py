@@ -11,10 +11,30 @@ cannot reach config or licensing get a best-effort `MISCONFIGURED`/`DISABLED`
 state rather than an exception.
 """
 
-import time
-from dataclasses import dataclass, field
+import threading
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
+
+from src.core.bounded_lru import BoundedLRU
+
+# ``_eval_voice_transcription`` used to copy ``str(exc)`` from the provider
+# factory verbatim into ``CapabilityInfo.message``. The authenticated
+# ``GET /api/v1/capabilities/artifacts`` 200 body relays that field with only a
+# length bound, so a provider/backend failure carrying a credential-bearing
+# URL, a DSN, a filesystem path, or SQL fragments reached any token holder
+# (CWE-209). Keep the diagnostic server-side; return a stable value to clients.
+_CLIENT_TRANSCRIPTION_CONFIG_ERROR = "Voice transcription is misconfigured"
+
+
+def _safe_transcription_config_error(error: object) -> str:
+    """Return a client-safe transcription config error, never raw exception text."""
+    return (
+        _CLIENT_TRANSCRIPTION_CONFIG_ERROR
+        if error
+        else "Invalid transcription configuration"
+    )
 
 
 class CapabilityState(str, Enum):
@@ -36,6 +56,21 @@ class CapabilityInfo:
     state: CapabilityState
     message: str
     details: Dict[str, Any] = field(default_factory=dict)
+
+
+def _copy_capability_info(info: CapabilityInfo) -> CapabilityInfo:
+    """Return an independent copy of a memoized capability verdict.
+
+    ``CapabilityInfo`` is a mutable dataclass whose ``details`` field is a
+    mutable dict. The no-config cache in :func:`get_capability` and
+    :func:`get_artifact_capabilities` is shared by every request and keyed only
+    by feature name, so handing out the cached instance by reference would let
+    one caller's in-place mutation (flipping ``state`` to bypass a license gate,
+    or editing ``details``) silently rewrite the verdict every later caller
+    sees for the rest of the TTL. Copy on both the store and read paths so the
+    stored object is never reachable by a caller.
+    """
+    return replace(info, details=deepcopy(info.details))
 
 
 def _load_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -277,7 +312,7 @@ def _eval_voice_transcription(artifacts: Dict[str, Any]) -> CapabilityInfo:
             return CapabilityInfo(
                 feature="voice_transcription",
                 state=CapabilityState.MISCONFIGURED,
-                message=str(exc),
+                message=_safe_transcription_config_error(exc),
                 details=details,
             )
         if not prov.is_available():
@@ -401,12 +436,32 @@ def get_artifact_capabilities(
     Returns:
         A dict keyed by feature name with a :class:`CapabilityInfo` per feature.
         Never raises.
+
+    With ``config=None`` the per-feature verdicts come from the same bounded,
+    short-TTL LRU that :func:`get_capability` uses. Both launcher and admin
+    catalog routes build this full map (and both are warmed at startup), so a
+    cold evaluation used to run every evaluator twice -- including the
+    voice-transcription provider import and backend probe. Reusing the bounded
+    cache collapses the second build to LRU hits. An explicit ``config`` still
+    bypasses the cache, so callers/tests always get a fresh evaluation for the
+    config they supplied.
     """
     try:
         artifacts = _load_config(config)
-        return {
-            feature: evaluate(artifacts) for feature, evaluate in _evaluators().items()
-        }
+        result: Dict[str, CapabilityInfo] = {}
+        for feature, evaluate in _evaluators().items():
+            if config is None:
+                cached = _capability_cache.get(feature)
+                if cached is not None:
+                    result[feature] = _copy_capability_info(cached)
+                    continue
+            info = evaluate(artifacts)
+            if config is None:
+                _capability_cache.set(feature, info)
+                result[feature] = _copy_capability_info(info)
+            else:
+                result[feature] = info
+        return result
     except Exception:
         # Last-resort fallback so the endpoint can never crash.
         return {
@@ -451,15 +506,117 @@ def capability_allows_artifact(
 # capability gates call ``get_capability(feature)`` on every request; the
 # underlying license/config lookups are already cached, but re-running the
 # evaluator (and, for voice transcription, the provider availability probe)
-# on each call is still avoidable work. A short TTL bounds staleness after a
-# license hot-swap or config reload to a couple of seconds.
-_capability_cache: Dict[str, tuple[float, CapabilityInfo]] = {}
+# on each call is still avoidable work.
+#
+# The cache is a bounded LRU (entry + byte cap + TTL), not a plain dict. A bare
+# ``dict`` kept every feature name ever evaluated forever: TTL was only
+# checked on access, so a capability that stopped being asked about (a renamed
+# artifact, a removed suite manifest) stayed resident indefinitely, and a
+# flood of distinct feature strings could grow the process without limit.
+# A short TTL still bounds staleness after a license hot-swap/config reload;
+# ``clear_capability_cache`` remains the authoritative full-invalidation hook
+# used by the licensing admin routes. Eviction never weakens the gate: a
+# missing entry is recomputed from the live license/config, and unknown or
+# failing features resolve fail-closed to MISCONFIGURED.
 _CAPABILITY_CACHE_TTL_SECONDS = 5.0
+_CAPABILITY_CACHE_MAX_ENTRIES = 256
+_CAPABILITY_CACHE_MAX_BYTES = 256 * 1024
+
+
+def _capability_info_size(info: CapabilityInfo) -> int:
+    """Approximate footprint of one memoized capability verdict."""
+    return (
+        len(str(info.feature).encode("utf-8", "ignore"))
+        + len(str(info.message).encode("utf-8", "ignore"))
+        + len(str(info.details).encode("utf-8", "ignore"))
+        + 64
+    )
+
+
+_capability_cache = BoundedLRU(
+    max_entries=_CAPABILITY_CACHE_MAX_ENTRIES,
+    max_bytes=_CAPABILITY_CACHE_MAX_BYTES,
+    ttl_seconds=_CAPABILITY_CACHE_TTL_SECONDS,
+    size_of=_capability_info_size,
+)
+
+
+# Cold misses of the bounded LRU used to each re-run the authoritative evaluator
+# independently. For ``voice_transcription`` that means importing the provider
+# and probing backend availability; a burst of concurrent misses (startup,
+# TTL rollover, or a ``clear_capability_cache()`` license hot-swap) therefore
+# paid the probe N times for the same feature. Coalesce those misses per feature
+# key. The key is the feature name only -- the verdict is a global
+# config/license decision, never credential-keyed, so sharing one in-flight
+# authoritative read across callers of the same feature cannot cross users.
+# Every flight is removed when its compute finishes, so this map is bounded by
+# live concurrency; no caller can mutate the shared result (copies are handed
+# out). All mutation is under ``_capability_flight_lock``.
+class _CapabilityFlight:
+    """One in-flight authoritative evaluation shared by all waiters on a key."""
+
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Optional[CapabilityInfo] = None
+        self.error: Optional[BaseException] = None
+
+
+_capability_flight_lock = threading.Lock()
+_capability_inflight: Dict[str, _CapabilityFlight] = {}
+# Bumped on full invalidation. A leader that captured an older generation must
+# not write its pre-invalidation verdict into the freshly cleared cache.
+_capability_generation = 0
 
 
 def clear_capability_cache() -> None:
-    """Drop memoized capability results (call after a license/config change)."""
+    """Drop memoized capability results (call after a license/config change).
+
+    This is a full invalidation: after a hot-swap no cached AVAILABLE verdict
+    may gate a feature that the new license has disabled. In-flight flights are
+    dropped and the generation bumped so a compute that started before the
+    hot-swap cannot repopulate the cache with the old verdict.
+    """
+    global _capability_generation
+    with _capability_flight_lock:
+        _capability_generation += 1
+        _capability_inflight.clear()
     _capability_cache.clear()
+
+
+def _evaluate_capability(
+    feature: str, config: Optional[Dict[str, Any]]
+) -> CapabilityInfo:
+    """Run the authoritative evaluator for ``feature``. Never raises."""
+    try:
+        artifacts = _load_config(config)
+        evaluator = _evaluators().get(feature)
+        if evaluator is None:
+            return CapabilityInfo(
+                feature=feature,
+                state=CapabilityState.MISCONFIGURED,
+                message=f"Unknown capability feature: '{feature}'.",
+                details={},
+            )
+        return evaluator(artifacts)
+    except Exception:
+        return CapabilityInfo(
+            feature=feature,
+            state=CapabilityState.MISCONFIGURED,
+            message="Unable to evaluate the requested capability.",
+            details={},
+        )
+
+
+def _fail_closed(feature: str) -> CapabilityInfo:
+    """Last-resort verdict if an in-flight authoritative read fails outright."""
+    return CapabilityInfo(
+        feature=feature,
+        state=CapabilityState.MISCONFIGURED,
+        message="Unable to evaluate the requested capability.",
+        details={},
+    )
 
 
 def get_capability(
@@ -474,36 +631,48 @@ def get_capability(
     ``MISCONFIGURED`` state with a helpful message. Never raises.
 
     When ``config`` is omitted the result is memoized for a few seconds
-    (see ``_CAPABILITY_CACHE_TTL_SECONDS``); explicit configs bypass the
-    cache so callers and tests always get a freshly-evaluated result.
+    (see ``_CAPABILITY_CACHE_TTL_SECONDS``) and concurrent cold misses for the
+    same feature are coalesced into one authoritative evaluation. An explicit
+    config bypasses both the cache and the coalescing, so callers and tests
+    always get a freshly-evaluated result.
     """
-    if config is None:
-        now = time.monotonic()
-        cached = _capability_cache.get(feature)
-        if cached is not None and now - cached[0] < _CAPABILITY_CACHE_TTL_SECONDS:
-            return cached[1]
-    try:
-        artifacts = _load_config(config)
-        evaluator = _evaluators().get(feature)
-        if evaluator is None:
-            info = CapabilityInfo(
-                feature=feature,
-                state=CapabilityState.MISCONFIGURED,
-                message=f"Unknown capability feature: '{feature}'.",
-                details={},
-            )
-        else:
-            info = evaluator(artifacts)
-    except Exception:
-        info = CapabilityInfo(
-            feature=feature,
-            state=CapabilityState.MISCONFIGURED,
-            message="Unable to evaluate the requested capability.",
-            details={},
-        )
-    if config is None:
-        _capability_cache[feature] = (time.monotonic(), info)
-    return info
+    if config is not None:
+        return _evaluate_capability(feature, config)
+
+    cached = _capability_cache.get(feature)
+    if cached is not None:
+        return _copy_capability_info(cached)
+
+    with _capability_flight_lock:
+        gen = _capability_generation
+        flight = _capability_inflight.get(feature)
+        leader = flight is None
+        if leader:
+            flight = _CapabilityFlight()
+            _capability_inflight[feature] = flight
+    assert flight is not None  # set on every path above
+
+    if leader:
+        try:
+            info = _evaluate_capability(feature, None)
+            with _capability_flight_lock:
+                valid = gen == _capability_generation
+            if valid:
+                _capability_cache.set(feature, info)
+            flight.result = info
+        except BaseException as exc:  # noqa: BLE001 - release waiters, stay fail-closed
+            flight.error = exc
+        finally:
+            flight.done.set()
+            with _capability_flight_lock:
+                if _capability_inflight.get(feature) is flight:
+                    _capability_inflight.pop(feature, None)
+    else:
+        flight.done.wait()
+
+    if flight.error is not None or flight.result is None:
+        return _fail_closed(feature)
+    return _copy_capability_info(flight.result)
 
 
 def capability_to_dict(info: CapabilityInfo) -> Dict[str, Any]:

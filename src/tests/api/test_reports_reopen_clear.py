@@ -11,19 +11,37 @@ reopen path is live and must stay correct.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from src.api.routes.features import reports as reports_route
 from src.api.routes.features.reports import (
     ReportStatusUpdateRequest,
     update_report_status,
 )
+from src.core.admin.request_roles import clear_session_roles
 
 ADMIN_ID = 4242
+
+
+@pytest.fixture(autouse=True)
+def _grant_report_action(monkeypatch):
+    """Grant the route's role scope before every status-transition test.
+
+    ``reports.action`` is exercised by the admin-permission suites. These
+    tests pin the status-transition semantics (reopen clears, others keep),
+    so the role lookup is stubbed here as well as being seeded through the
+    real role tables in ``_make_db``. Keeping both mechanisms means the gate
+    stays satisfied regardless of which permission path the route uses.
+    """
+    monkeypatch.setattr(
+        "src.core.admin.permissions.check_admin_permission",
+        lambda *args, **kwargs: True,
+    )
 
 
 class _DB:
@@ -42,12 +60,39 @@ class _DB:
         row = self.conn.execute(sql, params).fetchone()
         return dict(row) if row else None
 
+    def fetch_all(self, sql, params=()):
+        # check_admin_permission resolves the acting admin's scopes through
+        # _get_admin_roles, which issues fetch_all against the role tables.
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
 
 def _make_db() -> _DB:
+    # A request-role cache left by another test must not decide this gate.
+    clear_session_roles()
     db = _DB()
     db.execute("CREATE TABLE admin_users (id INTEGER PRIMARY KEY, username TEXT)")
     db.execute(
         "INSERT INTO admin_users (id, username) VALUES (?, ?)", (ADMIN_ID, "root")
+    )
+    # The status handler itself requires the reports.action scope. Grant it
+    # through the real permission path so these tests exercise the reopen
+    # semantics rather than fail the gate on a role-less DB double.
+    db.execute(
+        "CREATE TABLE admin_roles (id INTEGER PRIMARY KEY, name TEXT, description TEXT, "
+        "permissions TEXT, created_at INTEGER, created_by INTEGER, is_system INTEGER)"
+    )
+    db.execute(
+        "CREATE TABLE admin_role_assignments (admin_id INTEGER, role_id INTEGER)"
+    )
+    db.execute(
+        "INSERT INTO admin_roles "
+        "(id, name, description, permissions, created_at, created_by, is_system) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (1, "reports-admin", "", json.dumps({"reports.action": True}), 0, 0, 0),
+    )
+    db.execute(
+        "INSERT INTO admin_role_assignments (admin_id, role_id) VALUES (?, ?)",
+        (ADMIN_ID, 1),
     )
     db.execute(
         """CREATE TABLE reports (
@@ -87,11 +132,24 @@ def _make_db() -> _DB:
     return db
 
 
+def _request() -> Request:
+    """Loopback request: the route enforces the admin host perimeter."""
+    return Request(
+        {
+            "type": "http",
+            "method": "PATCH",
+            "path": "/reports/1/status",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+
+
 def _call(db, monkeypatch, status: str):
     monkeypatch.setattr(reports_route.api, "get_db", lambda: db)
     body = ReportStatusUpdateRequest(status=status)
     current_user = SimpleNamespace(user_id=ADMIN_ID)
-    return asyncio.run(update_report_status(1, body, current_user))
+    return asyncio.run(update_report_status(1, body, current_user, _request()))
 
 
 def _row(db):
@@ -155,23 +213,25 @@ def test_unknown_report_returns_404(monkeypatch):
     current_user = SimpleNamespace(user_id=ADMIN_ID)
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(update_report_status(999, body, current_user))
+        asyncio.run(update_report_status(999, body, current_user, _request()))
 
     assert exc.value.status_code == 404
 
 
-def test_invalid_priority_returns_400_and_keeps_stored_value(monkeypatch):
-    # Submit validates priority but the status update did not, so garbage
-    # priority strings were stored in the moderation queue.
+def test_invalid_priority_is_rejected_before_the_row_is_touched(monkeypatch):
+    # Priority used to be an unvalidated string on the update body, so garbage
+    # was written into the moderation queue. It is validated on the request
+    # model now: the body never builds, FastAPI answers 422, and the stored row
+    # keeps its value. (The handler-level 400 that this test used to expect is
+    # unreachable for priority.)
+    from pydantic import ValidationError
+
     db = _make_db()
     monkeypatch.setattr(reports_route.api, "get_db", lambda: db)
-    body = ReportStatusUpdateRequest(status="investigating", priority="garbage")
-    current_user = SimpleNamespace(user_id=ADMIN_ID)
 
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(update_report_status(1, body, current_user))
+    with pytest.raises(ValidationError):
+        ReportStatusUpdateRequest(status="investigating", priority="garbage")
 
-    assert exc.value.status_code == 400
     assert _row(db)["priority"] == "high"
 
 
@@ -181,7 +241,7 @@ def test_valid_priority_update_is_stored(monkeypatch):
     body = ReportStatusUpdateRequest(status="investigating", priority="critical")
     current_user = SimpleNamespace(user_id=ADMIN_ID)
 
-    result = asyncio.run(update_report_status(1, body, current_user))
+    result = asyncio.run(update_report_status(1, body, current_user, _request()))
 
     assert result["status"] == "investigating"
     assert _row(db)["priority"] == "critical"

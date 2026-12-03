@@ -6,13 +6,22 @@ import sqlite3
 import tempfile
 import time
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from .schema import (
     PLEXISUM_FORMAT_VERSION,
 )
+from .segments import SegmentEncoder
+from ..boundaries import (
+    MAX_WORKSPACE_PAYLOAD_BYTES,
+    MAX_WORKSPACE_TITLE_LENGTH,
+    bound_workspace_payload,
+    validate_artifact_id,
+    bound_workspace_text,
+)
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
+    GRANT_ISSUER_ACTIVE_SQL,
     SumConflictError,
     SumNotFoundError,
     SumPermissionError,
@@ -31,10 +40,17 @@ class SumManagerWorkbooks(SumManagerProtocol):
         template: bool = False,
     ) -> Dict[str, Any]:
         """Create an empty workbook (or a reusable template when ``template``)."""
-        title = str(title or "").strip()
+        title = cast(
+            str,
+            bound_workspace_text(
+                title,
+                "title",
+                max_length=MAX_WORKSPACE_TITLE_LENGTH,
+                required=True,
+                error_cls=SumValidationError,
+            ),
+        )
         scope = str(scope or "personal").strip().lower()
-        if not title or len(title) > 500:
-            raise SumValidationError("title must be between 1 and 500 characters")
         if scope not in ("personal", "server"):
             raise SumValidationError("scope must be personal or server")
         if scope == "server" and server_id is None:
@@ -116,9 +132,16 @@ class SumManagerWorkbooks(SumManagerProtocol):
         template = self._workbook(user_id, template_id)
         if not int(template.get("is_template") or 0):
             raise SumValidationError("Source workbook is not a template")
-        title = str(title or "").strip()
-        if not title or len(title) > 500:
-            raise SumValidationError("title must be between 1 and 500 characters")
+        title = cast(
+            str,
+            bound_workspace_text(
+                title,
+                "title",
+                max_length=MAX_WORKSPACE_TITLE_LENGTH,
+                required=True,
+                error_cls=SumValidationError,
+            ),
+        )
         scope = str(scope or "personal").strip().lower()
         if scope not in ("personal", "server"):
             raise SumValidationError("scope must be personal or server")
@@ -184,7 +207,7 @@ class SumManagerWorkbooks(SumManagerProtocol):
                 payload={"workbook_id": str(workbook_id)},
                 emit_event=False,
             )
-            artifact_id = int(artifact.id)
+            artifact_id = validate_artifact_id(artifact.id)
             self._db.execute(
                 "INSERT INTO sum_workbooks (id, artifact_id, owner_id, title, scope, server_id, current_revision, blob_revision, blob_path, file_size, checksum, is_template, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -278,7 +301,12 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "UPDATE sum_workbooks SET pinned = ? WHERE id = ?",
             (1 if pinned else 0, int(workbook_id)),
         )
-        return self.get_workbook(user_id, workbook_id)
+        # Refresh the denormalized flag carried by the verified snapshot
+        # from the value just written, so the hydrated result is identical
+        # to a fresh read without a second row read or authorization gate.
+        projected = dict(row)
+        projected["pinned"] = 1 if pinned else 0
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
     def set_template(
         self, user_id: int, workbook_id: int, is_template: bool
@@ -304,11 +332,50 @@ class SumManagerWorkbooks(SumManagerProtocol):
             int(workbook_id),
             user_id,
         )
-        return self.get_workbook(user_id, workbook_id)
+        projected = dict(row)
+        projected["is_template"] = 1 if is_template else 0
+        projected["updated_at"] = now
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
-    def get_workbook(self, user_id: int, workbook_id: int) -> Dict[str, Any]:
-        row = self._workbook(user_id, workbook_id)
-        sheets = self._read_sheets_from_file(self._file_bytes(workbook_id))
+    def get_workbook(
+        self,
+        user_id: int,
+        workbook_id: int,
+        *,
+        workbook: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        # ``workbook`` is an optional same-request prefetch: set_pinned /
+        # set_template already resolved and authorized the FULL row via
+        # ``_workbook`` before writing. Reusing that verified row here
+        # avoids a second SELECT of the identical workbook row and a second
+        # run of the same ``_authorize`` live gate for the same snapshot.
+        # A prefetch that does not belong to ``workbook_id`` (or is
+        # malformed) is discarded and the original live-gated read runs,
+        # so a stale or attacker-shaped row can never widen access.
+        prefetched = None
+        if workbook is not None:
+            try:
+                row_id = (
+                    workbook.get("id")
+                    if isinstance(workbook, dict)
+                    else getattr(workbook, "id", None)
+                )
+                # Only a genuine integer id from an authoritative row may
+                # attest identity: int() laundering ("05" -> 5, True -> 1)
+                # must not be accepted as a matching prefetch.
+                if type(row_id) is int and row_id == int(workbook_id):
+                    prefetched = workbook
+            except (TypeError, ValueError, AttributeError):
+                prefetched = None
+        row = (
+            prefetched
+            if prefetched is not None
+            else self._workbook(user_id, workbook_id)
+        )
+        # Read sheet metadata from the already-materialized live connection
+        # rather than serializing the whole workbook into a container and
+        # reopening it (and replaying additive-schema DDL) just to list sheets.
+        sheets = self._read_sheets(workbook_id)
         return {
             "id": str(row["id"]),
             "artifact_id": str(row["artifact_id"])
@@ -354,7 +421,8 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "EXISTS (SELECT 1 FROM sum_grants g "
             "WHERE g.workbook_id = sum_workbooks.id AND g.subject_id = ? "
             "AND g.revoked_at IS NULL "
-            "AND (g.expires_at IS NULL OR g.expires_at > ?)))"
+            "AND (g.expires_at IS NULL OR g.expires_at > ?) "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL + "))"
         )
         params: list = [1 if template else 0, user_id, user_id, user_id, now]
         if scope is not None:
@@ -388,8 +456,20 @@ class SumManagerWorkbooks(SumManagerProtocol):
             f"SELECT * FROM sum_workbooks WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
             tuple(params) + (limit, offset),
         )
+        # Resolve the page's viewer grants in one query. Using the same ``now``
+        # as the visibility filter keeps the reported permissions consistent
+        # with the rows that made it onto the page; the lookup is keyed to this
+        # viewer and these workbook ids, so no other user's grants can leak.
+        grants_by_workbook = (
+            self._grant_permissions_bulk(
+                [int(row["id"]) for row in rows], user_id, now=now
+            )
+            if rows
+            else {}
+        )
         items = []
         for row in rows:
+            workbook_id = int(row["id"])
             items.append(
                 {
                     "id": str(row["id"]),
@@ -415,7 +495,10 @@ class SumManagerWorkbooks(SumManagerProtocol):
                     # full-edit grant on every listed workbook, so a view-only
                     # grantee was told they could edit.
                     "my_permissions": self._viewer_permissions(
-                        user_id, int(row["id"]), workbook=row
+                        user_id,
+                        workbook_id,
+                        workbook=row,
+                        grants=grants_by_workbook.get(workbook_id, frozenset()),
                     ),
                 }
             )
@@ -423,6 +506,7 @@ class SumManagerWorkbooks(SumManagerProtocol):
 
     def delete_workbook(self, user_id: int, workbook_id: int) -> None:
         workbook = self._workbook(user_id, workbook_id, mutation=True)
+        self._require_workbook_owner(workbook, user_id)
         if getattr(self._db, "transaction_depth", 0) > 0 or getattr(
             self._db, "in_transaction", False
         ):
@@ -431,6 +515,8 @@ class SumManagerWorkbooks(SumManagerProtocol):
             )
         now = int(time.time() * 1000)
         artifact_id = workbook.get("artifact_id")
+        if artifact_id is not None:
+            artifact_id = validate_artifact_id(artifact_id)
         self._db.begin_transaction()
         try:
             self._db.execute(
@@ -489,6 +575,7 @@ class SumManagerWorkbooks(SumManagerProtocol):
         if not row:
             raise SumNotFoundError("Deleted workbook not found")
         self._authorize(row, user_id, mutation=True)
+        self._require_workbook_owner(row, user_id)
         if getattr(self._db, "transaction_depth", 0) > 0 or getattr(
             self._db, "in_transaction", False
         ):
@@ -497,6 +584,8 @@ class SumManagerWorkbooks(SumManagerProtocol):
             )
         now = int(time.time() * 1000)
         artifact_id = row.get("artifact_id")
+        if artifact_id is not None:
+            artifact_id = validate_artifact_id(artifact_id)
         self._db.begin_transaction()
         try:
             self._db.execute(
@@ -532,7 +621,19 @@ class SumManagerWorkbooks(SumManagerProtocol):
                 import utils.logger as logger
 
                 logger.debug("PlexiSum artifact restore event failed", exc_info=True)
-        return self.get_workbook(user_id, workbook_id)
+        # The row fetched for authorization (deleted = 1) is the exact
+        # same row get_workbook() would read after this restore. Reuse it
+        # so hydration does not issue a second SELECT or re-run the same
+        # live gate. The write flipped ``deleted`` back to 0 and bumped
+        # ``updated_at``; project those from the values just written while
+        # every other field get_workbook() reads is unchanged.
+        # get_workbook() accepts this prefetch only on a genuine integer
+        # id matching workbook_id, so a stale, foreign or laundered row
+        # ("05", True) still falls back to the live-gated read.
+        projected = dict(row)
+        projected["deleted"] = 0
+        projected["updated_at"] = now
+        return self.get_workbook(user_id, workbook_id, workbook=projected)
 
     # ── file download / upload ───────────────────────────────────────────────
 
@@ -567,6 +668,178 @@ class SumManagerWorkbooks(SumManagerProtocol):
             "size": len(db_bytes),
         }
 
+    def _check_replacement_range_permissions(
+        self,
+        workbook: Dict[str, Any],
+        user_id: int,
+        current_bytes: bytes,
+        replacement_bytes: bytes,
+    ) -> None:
+        """Fail closed when a whole-file write would rewrite protected cells.
+
+        ``upload_file`` and ``restore_snapshot`` publish an arbitrary workbook
+        blob instead of going through ``apply_operation``. Range permissions
+        live in the main database, not in that blob, so without this check an
+        ``edit`` grantee could download the file, edit a cell inside an
+        owner-created ``read_only`` range, and upload the forgery back. Only
+        changed coordinates are compared: an untouched protected cell or a
+        legitimate upload that edits elsewhere stays allowed.
+        """
+        # Use the authoritative row already fetched for authorization. Do not
+        # re-read sum_workbooks here, and do not coerce a malformed-but-int-like
+        # owner_id into ownership (type() also rejects bool).
+        owner_id = workbook["owner_id"]
+        if type(owner_id) is int and owner_id == int(user_id):
+            return
+        read_only = self._db.fetch_all(
+            "SELECT sheet_id, row_start, row_end, column_start, column_end "
+            "FROM sum_range_permissions WHERE workbook_id = ? AND permission = 'read_only'",
+            (int(workbook["id"]),),
+        )
+        if not read_only:
+            return
+        bands: Dict[str, List[Tuple[int, int, int, int]]] = {}
+        for band in read_only:
+            bands.setdefault(str(band["sheet_id"]), []).append(
+                (
+                    int(band["row_start"]),
+                    int(band["row_end"]),
+                    int(band["column_start"]),
+                    int(band["column_end"]),
+                )
+            )
+
+        current_connection: Optional[sqlite3.Connection] = None
+        replacement_connection: Optional[sqlite3.Connection] = None
+        current_path = ""
+        replacement_path = ""
+        try:
+            current_connection, current_path = self._open_sqlite(current_bytes)
+            replacement_connection, replacement_path = self._open_sqlite(
+                replacement_bytes
+            )
+            current_conn = current_connection
+            replacement_conn = replacement_connection
+            if current_conn is None or replacement_conn is None:
+                raise SumStorageError("Workbook file could not be compared")
+            # Range permissions are keyed by sheet_id in the main database. A
+            # non-owner must not sidestep them by remapping/renaming sheets in
+            # the replacement file.
+            current_sheets = {
+                str(row["id"])
+                for row in current_conn.execute("SELECT id FROM sum_sheets").fetchall()
+            }
+            replacement_sheets = {
+                str(row["id"])
+                for row in replacement_conn.execute(
+                    "SELECT id FROM sum_sheets"
+                ).fetchall()
+            }
+            if current_sheets != replacement_sheets:
+                raise SumPermissionError(
+                    "Cannot change workbook sheets through a file replacement"
+                )
+
+            def protected_cells(
+                connection: sqlite3.Connection,
+            ) -> Dict[Tuple[str, int, int], Tuple[Any, Any, Any, Any]]:
+                # The viewport renders a merged view: sum_cells rows plus
+                # sum_column_segments cells that fill gaps where no sparse row
+                # exists. Compare that same merged view, not just sum_cells;
+                # otherwise a forged blob can leave sum_cells untouched and
+                # inject a segment at an EMPTY protected coordinate. before
+                # and after would both lack the coordinate, so the check would
+                # miss an added cell that the session-path viewport renders
+                # inside a read_only band.
+                cells: Dict[Tuple[str, int, int], Tuple[Any, Any, Any, Any]] = {}
+                # Segment cells go in first; sparse sum_cells rows are layered
+                # on top so they win at coordinates present in both -- exactly
+                # the viewport's "sparse cells take precedence" merge rule.
+                # Legitimate promotion adds shadowed segment rows without
+                # changing the effective (sparse) value, so those still compare
+                # equal; only a segment at an otherwise empty coordinate is an
+                # addition. A missing/unreadable segment table (older blobs)
+                # simply contributes no segment cells, as in the viewport.
+                try:
+                    segment_rows = connection.execute(
+                        "SELECT sheet_id, column_id, compressed_values "
+                        "FROM sum_column_segments"
+                    ).fetchall()
+                except sqlite3.Error:
+                    segment_rows = []
+                for segment_row in segment_rows:
+                    sheet_id = str(segment_row["sheet_id"])
+                    sheet_bands = bands.get(sheet_id)
+                    if not sheet_bands:
+                        continue
+                    try:
+                        column_index = int(segment_row["column_id"])
+                    except (TypeError, ValueError):
+                        continue
+                    try:
+                        decoded = SegmentEncoder.decode_segment(
+                            segment_row["compressed_values"]
+                        )
+                    except Exception:
+                        # The viewport skips undecodable segments; so do we.
+                        continue
+                    for cell in decoded.get("cells", []) or []:
+                        if not isinstance(cell, dict):
+                            continue
+                        try:
+                            row_index = int(cell.get("row_index", cell.get("row", 0)))
+                        except (TypeError, ValueError):
+                            continue
+                        if not any(
+                            row_start <= row_index < row_end
+                            and column_start <= column_index < column_end
+                            for row_start, row_end, column_start, column_end in sheet_bands
+                        ):
+                            continue
+                        cells[(sheet_id, row_index, column_index)] = (
+                            cell.get("value_type", "blank"),
+                            cell.get("value_json"),
+                            cell.get("formula"),
+                            cell.get("style_json"),
+                        )
+                for row in connection.execute(
+                    "SELECT sheet_id, row_index, column_index, value_type, "
+                    "value_json, formula, style_json FROM sum_cells"
+                ):
+                    sheet_id = str(row["sheet_id"])
+                    sheet_bands = bands.get(sheet_id)
+                    if not sheet_bands:
+                        continue
+                    row_index = int(row["row_index"])
+                    column_index = int(row["column_index"])
+                    if not any(
+                        row_start <= row_index < row_end
+                        and column_start <= column_index < column_end
+                        for row_start, row_end, column_start, column_end in sheet_bands
+                    ):
+                        continue
+                    cells[(sheet_id, row_index, column_index)] = (
+                        row["value_type"],
+                        row["value_json"],
+                        row["formula"],
+                        row["style_json"],
+                    )
+                return cells
+
+            before = protected_cells(current_conn)
+            after = protected_cells(replacement_conn)
+        except sqlite3.Error as exc:
+            raise SumValidationError("Workbook file could not be compared") from exc
+        finally:
+            if replacement_connection is not None:
+                self._close_sqlite(replacement_connection, replacement_path)
+            if current_connection is not None:
+                self._close_sqlite(current_connection, current_path)
+
+        # A changed, added, or removed protected cell is a write to that range.
+        if before != after:
+            raise SumPermissionError("Cannot change cells inside a protected range")
+
     def upload_file(
         self,
         user_id: int,
@@ -575,11 +848,12 @@ class SumManagerWorkbooks(SumManagerProtocol):
         base_revision: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Replace the workbook file after validating it is a .plexisum file."""
-        self._workbook(user_id, workbook_id, mutation=True)
-        if not isinstance(data, bytes) or not data:
-            raise SumValidationError("Workbook file is required")
-        if len(data) > 50 * 1024 * 1024:
-            raise SumValidationError("Workbook file is too large")
+        workbook = self._workbook(user_id, workbook_id, mutation=True)
+        data = bound_workspace_payload(
+            data,
+            max_bytes=MAX_WORKSPACE_PAYLOAD_BYTES,
+            error_cls=SumValidationError,
+        )
         self._validate_workbook_file(data)
         if data[:4] == b"PXSM":
             from .container import decode_container
@@ -587,11 +861,15 @@ class SumManagerWorkbooks(SumManagerProtocol):
             db_bytes, _, _ = decode_container(data)
         else:
             db_bytes = data
-        current = self._db.fetch_one(
-            "SELECT current_revision FROM sum_workbooks WHERE id = ?",
-            (int(workbook_id),),
+        # A whole-file upload replaces every cell at once, so it cannot rely on
+        # the per-cell apply_operation gate. Compare it with the materialized
+        # file first and refuse any non-owner rewrite of a protected cell.
+        self._check_replacement_range_permissions(
+            workbook, user_id, self._file_bytes(int(workbook_id)), db_bytes
         )
-        base = current["current_revision"] if current else 0
+        # Reuse the row fetched for authorization; the promotion below is the
+        # only writer and performs its own compare-and-swap on the revision.
+        base = workbook["current_revision"]
         if base_revision is not None and int(base_revision) != int(base):
             raise SumConflictError(f"Workbook revision is {base}")
         revision = int(base) + 1
@@ -612,11 +890,9 @@ class SumManagerWorkbooks(SumManagerProtocol):
             {"revision": revision, "size": size, "checksum": checksum[:16]},
         )
         try:
-            row = self._db.fetch_one(
-                "SELECT * FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
-            )
-            if row:
-                self._emit_update(row, revision, user_id)
+            # Identity/scope/owner are unchanged by a blob promotion, so the
+            # row fetched for authorization is sufficient for the update event.
+            self._emit_update(workbook, revision, user_id)
         except Exception:
             import utils.logger as logger
 

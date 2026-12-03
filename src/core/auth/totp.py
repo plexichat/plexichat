@@ -6,6 +6,7 @@ Includes replay attack prevention and DoS mitigation for backup codes.
 """
 
 import os
+import re
 import time
 import hashlib
 import hmac
@@ -25,6 +26,8 @@ except Exception:
 
 import utils.config as config
 
+from src.core.bounded_lru import BoundedLRU
+
 # Import encryption for storing secrets
 from src.utils.encryption import (
     encrypt_data,
@@ -34,6 +37,56 @@ from src.utils.encryption import (
 # pyotp for TOTP
 import pyotp
 import utils.logger as logger
+
+
+# Authenticators emit plain ASCII decimal digits. ``str.isdigit()`` also accepts
+# Unicode decimal digits (fullwidth "５", Arabic-Indic "٥", ...), and pyotp's
+# verifier accepts some of those spellings as the same numeric code. That is a
+# replay bypass: the replay-cache key is built from the raw code text, so a code
+# claimed as "123456" and the very same code submitted as "１２３４５６" land in
+# different buckets and the second is accepted. Pin the grammar to ASCII digits
+# so every spelling that can verify shares one canonical replay key, and reject
+# non-canonical input fail-closed at this trust boundary.
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+# Replay-claim keys join four caller-influenced values with ``:`` (user,
+# code, purpose, actor). A value carrying the delimiter can forge the key of
+# a different argument tuple: e.g. ("1:2", "3", None, "1") and
+# (1, "2:3", None, None) both produced ``1:2:3:p:default:a:1``. That lets one
+# caller suppress or bypass another caller's single-use claim. Render every
+# value as exactly one bounded, delimiter-free, glob-inert segment. Decimal
+# ids and the ordinary ASCII code/purpose text pass through unchanged, so
+# existing claim keys keep their legacy shape and TTL behaviour.
+_MAX_REPLAY_KEY_SEGMENT_LEN = 128
+
+
+def _replay_key_segment(value: object) -> str:
+    """Encode ``value`` as a single bounded, delimiter-free key segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_REPLAY_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_REPLAY_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
+def _replay_cache_key(user_id, code, purpose, acting_user_id) -> str:
+    """Build one unambiguous replay-claim key from its four components."""
+    actor = acting_user_id if acting_user_id is not None else user_id
+    purpose_text = purpose if purpose else "default"
+    return (
+        f"{_replay_key_segment(user_id)}:{_replay_key_segment(code)}"
+        f":p:{_replay_key_segment(purpose_text)}"
+        f":a:{_replay_key_segment(actor)}"
+    )
 
 
 class TOTPReplayCache:
@@ -204,6 +257,7 @@ class TOTPReplayCache:
         code: str,
         purpose: Optional[str] = None,
         acting_user_id: Optional[Union[int, str]] = None,
+        ttl_seconds: Optional[int] = None,
     ) -> bool:
         """
         Check if code was already used and mark it as used.
@@ -218,20 +272,26 @@ class TOTPReplayCache:
             code: The TOTP code
             purpose: Optional logical scope (e.g. "login", "set_2fa", "withdraw")
             acting_user_id: Optional ID of the principal presenting the code
+            ttl_seconds: Optional minimum lifetime for this claim. The cache's
+                own TTL is a floor; a larger value may be supplied by callers
+                whose validity window is longer than the cache default (see
+                ``verify_totp_code``). Never shortens a claim.
         """
-        purpose_part = f":p:{purpose or 'default'}"
-        actor_part = f":a:{acting_user_id if acting_user_id is not None else user_id}"
-        key = f"{user_id}:{code}{purpose_part}{actor_part}"
+        # Fail closed: an explicit TTL is a *minimum* lifetime, not a way to
+        # shrink a claim below the cache's configured floor.
+        ttl = self._ttl if ttl_seconds is None else max(self._ttl, int(ttl_seconds))
+
+        key = _replay_cache_key(user_id, code, purpose, acting_user_id)
         now = int(time.time())
 
         # Prefer the shared cache so replay protection holds across workers.
-        shared = self._shared_cache_claim(key, self._ttl)
+        shared = self._shared_cache_claim(key, ttl)
         if shared is not None:
             return shared
 
         # No shared cache backend: fall back to the shared database so the
         # claim is still cross-worker on deployments without Valkey.
-        db_claim = self._db_cache_claim(key, self._ttl)
+        db_claim = self._db_cache_claim(key, ttl)
         if db_claim is not None:
             return db_claim
 
@@ -241,7 +301,7 @@ class TOTPReplayCache:
             if key in self._used_codes:
                 return False  # Replay detected
 
-            self._used_codes[key] = now + self._ttl
+            self._used_codes[key] = now + ttl
             return True
 
 
@@ -300,17 +360,64 @@ def encrypt_totp_secret(secret: str) -> str:
     return encrypt_data(secret)
 
 
-def decrypt_totp_secret(encrypted_secret: str) -> str:
-    """
-    Decrypt a TOTP secret from database.
+# Every 2FA verification (challenge completion, confirm, disable) re-reads the
+# same ciphertext from ``auth_users.totp_secret_encrypted`` and decrypts it
+# again. ``decrypt_data`` looks its AES key up through the keyring's file lock
+# on every call (~40us here), so repeating the identical decryption for the
+# same account is pure overhead on a credential-check hot path.
+#
+# The cache below memoises only that decryption, keyed by the *non-secret*
+# user id. Security is preserved by binding each cached plaintext to a digest
+# of the exact ciphertext it came from, so a rotated/disabled secret never
+# reuses a stale plaintext (self-invalidating), and by failing closed: a
+# decryption error is never cached and propagates to the caller. The value is
+# process-local, entry/byte/TTL bounded via BoundedLRU, and the plaintext is
+# already held in this same process for the duration of every verification, so
+# a short-lived bounded entry does not widen the secret's exposure surface.
+_TOTP_SECRET_CACHE = BoundedLRU(
+    max_entries=1024,
+    max_bytes=256 * 1024,
+    ttl_seconds=60.0,
+)
 
-    Args:
-        encrypted_secret: Encrypted secret string
 
-    Returns:
-        Plain TOTP secret
+def _totp_secret_fingerprint(encrypted_secret: str) -> bytes:
+    """One-way fingerprint of the ciphertext, used to bind cache entries."""
+    return hashlib.sha256(encrypted_secret.encode("utf-8")).digest()
+
+
+def decrypt_totp_secret(
+    encrypted_secret: str,
+    user_id: Optional[Union[int, str]] = None,
+) -> str:
+    """Decrypt a TOTP secret, memoised per non-secret user id.
+
+    A cached plaintext is served only when its ciphertext fingerprint still
+    matches ``encrypted_secret``; otherwise the secret is decrypted again from
+    the authoritative ciphertext. Decryption failures are never cached and
+    propagate to the caller (fail closed). Omitting ``user_id`` keeps the
+    legacy uncached path for callers without an account identity.
     """
-    return decrypt_data(encrypted_secret)
+    if user_id is None:
+        return decrypt_data(encrypted_secret)
+
+    fingerprint = _totp_secret_fingerprint(encrypted_secret)
+    cached = _TOTP_SECRET_CACHE.get(user_id)
+    # ``cached[0]`` and ``fingerprint`` are both 32-byte SHA-256 digests.
+    # Route the binding check through the same constant-time choke point as
+    # ``verify_backup_code`` below: a plain ``==`` short-circuits on the first
+    # differing byte and leaks a prefix oracle on the 2FA verification path.
+    if cached is not None and hmac.compare_digest(cached[0], fingerprint):
+        return cached[1]
+
+    secret = decrypt_data(encrypted_secret)
+    _TOTP_SECRET_CACHE.set(user_id, (fingerprint, secret))
+    return secret
+
+
+def clear_totp_secret_cache() -> None:
+    """Drop every cached decrypted secret (tests / explicit invalidation)."""
+    _TOTP_SECRET_CACHE.clear()
 
 
 def generate_totp_uri(secret: str, username: str, issuer: Optional[str] = None) -> str:
@@ -336,6 +443,43 @@ def generate_totp_uri(secret: str, username: str, issuer: Optional[str] = None) 
     )
 
     return totp.provisioning_uri(name=username, issuer_name=issuer)
+
+
+def _claim_totp_window(
+    user_id: Union[int, str],
+    purpose: Optional[str],
+    acting_user_id: Optional[Union[int, str]],
+    interval: int,
+    window: int,
+    ttl_seconds: Optional[int] = None,
+) -> bool:
+    """Atomically claim *every* code that is valid at this instant.
+
+    ``pyotp``'s ``valid_window=N`` accepts the codes of ``2*N+1`` adjacent
+    time steps. A replay key on the presented code alone leaves all the other
+    accepted codes live, so two different still-valid codes could each
+    authorize a separate step-up (two logins, a login and a 2FA disable, ...)
+    inside one validity window. Claiming the whole accepted step range closes
+    that gap: any other code valid right now must claim one of these keys, and
+    the claim is single-winner (SET NX / insert-or-ignore / bounded guard), so
+    at most one caller can own the window.
+
+    The markers are non-numeric and cannot collide with a real TOTP code, and
+    are scoped by ``(user, purpose, actor)`` exactly like the code claim, so
+    purpose isolation is preserved. A failed claim is fail-closed: the caller
+    must not accept a code it could not exclusively claim a window for.
+    """
+    step = int(time.time()) // max(1, interval)
+    for marker_step in range(step - window, step + window + 1):
+        if not _replay_cache.check_and_mark(
+            user_id,
+            f"#win:{marker_step}",
+            purpose=purpose,
+            acting_user_id=acting_user_id,
+            ttl_seconds=ttl_seconds,
+        ):
+            return False
+    return True
 
 
 def verify_totp_code(
@@ -367,15 +511,31 @@ def verify_totp_code(
     Returns:
         True if code is valid and not a replay
     """
-    if not isinstance(code, str) or not code.isdigit():
+    # ASCII-only gate, NOT ``str.isdigit()``: the latter accepts Unicode digit
+    # homoglyphs that pyotp may still verify, which would claim a fresh replay
+    # key and let an already-used one-time code through a second time.
+    if not isinstance(code, str) or not _ASCII_DIGITS_RE.fullmatch(code):
         return False
 
     totp_config = get_totp_config()
 
+    try:
+        interval = int(totp_config.get("interval", 30))
+    except (TypeError, ValueError):
+        interval = 30
+    interval = max(1, interval)
+
+    # SECURITY: a code is cryptographically valid for ``2*window+1`` steps,
+    # i.e. ``(2*window+1) * interval`` seconds. The replay claim must live at
+    # least that long, otherwise raising ``interval`` above the cache's 30s
+    # default leaves the code valid after its claim expired and lets the same
+    # code be replayed inside its validity window. Fail closed by rounding up.
+    claim_ttl = max(1, 2 * int(window) + 1) * interval
+
     totp = pyotp.TOTP(
         secret,
         digits=totp_config.get("digits", 6),
-        interval=totp_config.get("interval", 30),
+        interval=interval,
     )
 
     # First verify the code is cryptographically valid
@@ -385,9 +545,26 @@ def verify_totp_code(
     # Then check for replay attack (if user_id provided)
     if user_id is not None:
         if not _replay_cache.check_and_mark(
-            user_id, code, purpose=purpose, acting_user_id=acting_user_id
+            user_id,
+            code,
+            purpose=purpose,
+            acting_user_id=acting_user_id,
+            ttl_seconds=claim_ttl,
         ):
             return False  # Replay detected
+        # The code is single-use, but valid_window admits 2*window+1 adjacent
+        # codes. Consume the whole window atomically so a *different* code that
+        # is still valid cannot be presented for a second step-up. Fail closed
+        # if any of the window's single-winner claims cannot be made.
+        if not _claim_totp_window(
+            user_id,
+            purpose,
+            acting_user_id,
+            interval,
+            window,
+            ttl_seconds=claim_ttl,
+        ):
+            return False
 
     return True
 

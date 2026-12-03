@@ -235,9 +235,16 @@ def force_username_change(db: Any, user_id: int, forced: bool = True) -> bool:
     return True
 
 
-def get_banned_usernames(db: Any) -> List[AdminBannedUsername]:
-    """Get list of banned username patterns."""
-    rows = db.fetch_all("SELECT * FROM username_blacklist ORDER BY created_at DESC")
+def get_banned_usernames(
+    db: Any, limit: int = 200, offset: int = 0
+) -> List[AdminBannedUsername]:
+    """Get a bounded page of banned username patterns."""
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, min(int(offset), 1_000_000))
+    rows = db.fetch_all(
+        "SELECT * FROM username_blacklist ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        (limit, offset),
+    )
     result = []
     for row in rows:
         if isinstance(row, dict):
@@ -261,20 +268,38 @@ def add_banned_username(
     db: Any, pattern: str, reason: str, admin_id: int, is_regex: bool = False
 ) -> bool:
     """Add a pattern to the username blacklist."""
+    from src.core.auth.blacklist import invalidate_all_plans
+
+    # Canonicalize exactly as BlacklistManager.add_pattern does. The
+    # username_blacklist UNIQUE(pattern) index is case-/whitespace-sensitive,
+    # while blacklist enforcement folds both sides. A variant spelling of an
+    # existing ban would otherwise insert a second addressable row blocking
+    # the same canonical username, which survives deletion of the first row.
+    pattern = pattern.lower().strip()
+    if not pattern:
+        return False
+
     try:
         db.execute(
             "INSERT INTO username_blacklist (pattern, is_regex, reason, created_by) VALUES (?, ?, ?, ?)",
             (pattern, is_regex, reason, admin_id),
         )
-        return True
     except Exception as e:
         logger.error(f"Failed to ban username pattern: {e}")
         return False
+    # The auth manager reads the table into a short-lived derived plan.
+    # Drop local plans so a freshly banned name is rejected immediately,
+    # not after the plan's cross-node TTL expires.
+    invalidate_all_plans()
+    return True
 
 
 def remove_banned_username(db: Any, pattern_id: int) -> bool:
     """Remove a pattern from the username blacklist."""
     db.execute("DELETE FROM username_blacklist WHERE id = ?", (pattern_id,))
+    from src.core.auth.blacklist import invalidate_all_plans
+
+    invalidate_all_plans()
     return True
 
 
@@ -466,13 +491,153 @@ def lock_user(
     locked_until = (
         int(time.time() + duration_seconds) if duration_seconds is not None else None
     )
-    db.execute(
-        "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
-        (locked_until, user_id),
+    # An account lock/ban/suspend must retire ALL of the target's live
+    # credentials, not just sessions. OAuth grants (``app_oauth_tokens``) are
+    # long-lived bearer credentials: verify_access_token()/refresh_token()
+    # validate only the token row's hash, revoked flag and expiry and never
+    # re-check ``account_locked``. A grant minted before the lock would keep
+    # working on EVERY worker for its full lifetime unless the authoritative
+    # row is consumed -- there is no cross-worker cache to invalidate here.
+    # Consume every live grant by user_id; the ``revoked = 0`` guard keeps the
+    # write idempotent. This is the account-disable revocation trigger, distinct
+    # from the password change/reset path covered in PasswordMixin. Fail closed:
+    # run the revoke BEFORE the lock write so a failed revoke aborts the disable
+    # instead of leaving a "locked" account holding live bearer credentials.
+    #
+    # The grant/code/bot revokes, the account_locked state write and the session
+    # revocation (``auth_module.logout_all``) are ONE credential transition.
+    # SQLite runs with isolation_level=None (each execute() commits
+    # immediately), so the old back-to-back autocommit writes left a
+    # half-transition: a crash or a failed session revoke AFTER the lock write
+    # left a "locked" account whose pre-lock bearer sessions still had full
+    # access, and a failed grant revoke mid-sequence left some credentials dead
+    # while the account was still live. Hold every write in ONE transaction so
+    # a failure anywhere rolls the whole disable back. Fall back to legacy
+    # autocommit only for DB doubles/drivers without transaction control.
+    supports_txn = (
+        hasattr(db, "begin_transaction")
+        and hasattr(db, "commit")
+        and hasattr(db, "rollback")
     )
-    if auth_module:
-        auth_module.logout_all(user_id)
-    invalidate_pattern("token_verify:*")
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        db.execute(
+            "UPDATE app_oauth_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0",
+            (user_id,),
+        )
+        # Consume the authorization codes that mint those grants, too. Revoking
+        # only the live tokens leaves a code issued before the lock free to be
+        # exchanged afterwards, which would mint a brand-new grant for the disabled
+        # account. The ``used = 0`` guard keeps the write bounded/idempotent, and it
+        # runs before the lock write so a failed revoke aborts the disable.
+        db.execute(
+            "UPDATE app_oauth_codes SET used = 1 WHERE user_id = ? AND used = 0",
+            (user_id,),
+        )
+        # Bot tokens are another long-lived bearer credential minted by the target
+        # and delegated from their authority. _verify_bot_token enforces the owner's
+        # live account state from the DB, but retire the bot rows here as well so
+        # the disable is authoritative at both layers and a re-enable cannot be
+        # skipped by a stale verdict. Run before the lock write (fail closed): a
+        # failed revoke aborts the disable instead of leaving a "locked" account
+        # holding live bot credentials. The disabled=0 guard keeps it idempotent.
+        db.execute(
+            "UPDATE auth_bots SET disabled = 1 WHERE owner_id = ? AND disabled = 0",
+            (user_id,),
+        )
+
+        # SECURITY: a bot disabled by this bulk owner-disable still backs its
+        # application. disable_bot()/delete_bot() retire every grant and code
+        # minted for that application in the same transition, but this path
+        # writes auth_bots.disabled directly. Without the same cleanup here a
+        # token (or unspent authorization code) issued to ANOTHER user stays
+        # live: OAuth verification checks only the AUTHORIZING user's account
+        # state, never the application's bot or the bot's owner. Retire those
+        # grants/codes inside THIS transaction, before the lock write, so a
+        # failed revoke aborts the disable instead of leaving a locked owner's
+        # application authorizing requests. The revoked = 0 / used = 0 guards
+        # keep the writes bounded and idempotent.
+        if hasattr(db, "fetch_all"):
+            bot_rows = (
+                db.fetch_all("SELECT id FROM auth_bots WHERE owner_id = ?", (user_id,))
+                or ()
+            )
+            for bot_row in bot_rows:
+                try:
+                    bot_id = int(
+                        bot_row["id"] if isinstance(bot_row, dict) else bot_row[0]
+                    )
+                except (KeyError, TypeError, ValueError, IndexError):
+                    continue
+                app_rows = (
+                    db.fetch_all(
+                        "SELECT id FROM app_applications WHERE bot_id = ?", (bot_id,)
+                    )
+                    or ()
+                )
+                for app_row in app_rows:
+                    try:
+                        app_id = int(
+                            app_row["id"] if isinstance(app_row, dict) else app_row[0]
+                        )
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+                    db.execute(
+                        "UPDATE app_oauth_tokens SET revoked = 1 "
+                        "WHERE application_id = ? AND revoked = 0",
+                        (app_id,),
+                    )
+                    db.execute(
+                        "UPDATE app_oauth_codes SET used = 1 "
+                        "WHERE application_id = ? AND used = 0",
+                        (app_id,),
+                    )
+        # SECURITY (account-disable revocation): password-reset and email-
+        # verification links are single-use credentials whose redeemers
+        # (reset_password / verify_email) validate ONLY the token row -- they
+        # never re-check account_locked or deletion_status. A link captured
+        # before the ban therefore stays live and can still rewrite the
+        # password or flip email_verified after the disable, including after
+        # a timed lock expires. Retire both token types in the SAME
+        # transaction as the lock write, mirroring the admin password-change
+        # sync. The used = 0 guard keeps the write bounded and idempotent.
+        db.execute(
+            "UPDATE auth_email_tokens SET used = 1 "
+            "WHERE user_id = ? AND token_type IN ('reset_password', 'verify_email') "
+            "AND used = 0",
+            (user_id,),
+        )
+        db.execute(
+            "UPDATE auth_users SET account_locked = 1, locked_until = ? WHERE id = ?",
+            (locked_until, user_id),
+        )
+        if auth_module:
+            auth_module.logout_all(user_id)
+        if supports_txn:
+            db.commit()
+    except Exception:
+        if supports_txn:
+            try:
+                db.rollback()
+            except Exception as rb_exc:  # pragma: no cover - driver failure
+                logger.critical(
+                    "account lock rollback failed for user %s: %s",
+                    user_id,
+                    rb_exc,
+                )
+        raise
+    # The lock is a privilege revocation, not just a session kill. Besides the
+    # cached TokenInfo (``token_verify:*``), the auth manager memoises the entire
+    # auth_users row -- account_locked AND the permission map -- under
+    # ``user_data:{uid}`` (60s) and ``user_by_username:*`` (300s). Authentication
+    # gates consult that cached User (e.g. the OAuth login account-state check),
+    # so clearing only the verdict namespace left a warm ``account_locked=False``
+    # snapshot that could mint a fresh session for a locked account. Use the
+    # single choke point so every derived view of the mutated row is dropped.
+    from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+    invalidate_privilege_caches()
     return True
 
 
@@ -482,7 +647,11 @@ def unlock_user(db: Any, user_id: int) -> bool:
         "UPDATE auth_users SET account_locked = 0, locked_until = NULL WHERE id = ?",
         (user_id,),
     )
-    invalidate_pattern("token_verify:*")
+    # Mirror the lock write: a just-unlocked account must not keep reading as
+    # locked from the long-lived user-data / username caches.
+    from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+    invalidate_privilege_caches()
     return True
 
 

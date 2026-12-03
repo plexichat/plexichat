@@ -1,6 +1,7 @@
 """licensing utility - proxy to common_utils so ``utils.licensing`` resolves in the app."""
 
 from .common_utils.utils.licensing import (
+    parse_license_document_for_request as parse_license_document_for_request,
     setup as setup,
     is_valid as is_valid,
     is_free_tier as is_free_tier,
@@ -41,4 +42,6 @@ from .common_utils.utils.licensing import (
     _setup_called as _setup_called,
     _free_tier_mode as _free_tier_mode,
     _license_manager as _license_manager,
+    _public_key_configured as _public_key_configured,
+    _default_license_candidates as _default_license_candidates,
 )

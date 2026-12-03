@@ -35,6 +35,92 @@ import utils.config as config
 from src.core.media.security.settings import FileSecuritySettings
 
 
+# defusedxml blocks entity expansion (billion-laughs / XXE) but places no limit
+# on the number of elements a document may contain. A small SVG built from many
+# tiny elements is expanded by the parser into a huge ElementTree, pinning a
+# worker's CPU and RAM (a ~200 KB payload of 200k ``<g/>`` nodes already takes
+# ~20 s and tens of MiB). Bound the element budget and fail closed. Legitimate
+# icons are far below this; keep it generous to avoid false rejections.
+MAX_SVG_ELEMENTS = 10_000
+
+
+# SVG allow-lists consulted on every SVG upload. They are pure invariants, so
+# build them once at import time instead of re-running ``frozenset(...)`` on
+# every ``_sanitize_svg`` call. Membership/prefix checks are unchanged, so a
+# disallowed element or unsafe URI still fails closed.
+_SVG_ALLOWED_ELEMENTS = frozenset(
+    {
+        "svg",
+        "g",
+        "defs",
+        "symbol",
+        "use",
+        "title",
+        "desc",
+        "metadata",
+        "style",
+        "rect",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "path",
+        "text",
+        "tspan",
+        "textPath",
+        "marker",
+        "mask",
+        "clipPath",
+        "linearGradient",
+        "radialGradient",
+        "stop",
+        "pattern",
+        "image",
+        "view",
+        "switch",
+        "animate",
+        "animateTransform",
+        "animateMotion",
+        "set",
+        "mpath",
+        "feBlend",
+        "feColorMatrix",
+        "feComponentTransfer",
+        "feComposite",
+        "feConvolveMatrix",
+        "feDiffuseLighting",
+        "feDisplacementMap",
+        "feDistantLight",
+        "feFlood",
+        "feFuncA",
+        "feFuncB",
+        "feFuncG",
+        "feFuncR",
+        "feGaussianBlur",
+        "feImage",
+        "feMerge",
+        "feMergeNode",
+        "feMorphology",
+        "feOffset",
+        "fePointLight",
+        "feSpecularLighting",
+        "feSpotLight",
+        "feTile",
+        "feTurbulence",
+    }
+)
+_SVG_URI_ATTRS = frozenset({"href", "xlink:href", "src", "action", "formaction"})
+_SVG_SAFE_URI_SCHEMES = frozenset({"", "#", "http", "https"})
+_SVG_SAFE_DATA_PREFIXES = (
+    "data:image/png;",
+    "data:image/jpeg;",
+    "data:image/gif;",
+    "data:image/webp;",
+    "data:image/svg+xml;",
+)
+
+
 # Magic byte signatures for common file types
 MAGIC_SIGNATURES = {
     # Images
@@ -165,6 +251,72 @@ BLOCKED_MIME_TYPES = {
     "application/x-java-archive",
     "application/java-archive",
 }
+
+
+# DEEP: active markup / script tokens smuggled into a file that declares a
+# browser-renderable type. ``_sanitize_svg`` only runs when the declared type
+# is exactly ``image/svg+xml``, so a polyglot such as PNG magic bytes followed
+# by ``<svg onload=...>`` declared as ``image/png`` used to sail through the
+# magic-byte check and be stored verbatim. These ASCII sequences have a
+# negligible collision rate inside compressed image/audio bytes (unlike the
+# short binary container signatures whose chance occurrences make a full
+# polyglot detector unsuitable here), so scanning for them does not reject
+# legitimate media.
+_ACTIVE_MARKUP_TOKENS = (
+    b"<svg",
+    b"<script",
+    b"</script",
+    b"<foreignobject",
+    b"<iframe",
+    b"<embed",
+    b"<object",
+    b"javascript:",
+    b"vbscript:",
+    b"data:text/html",
+)
+# ``_sanitize_css`` runs once per ``<style>`` element on every SVG upload and
+# used to build this scanner with ``re.compile(...)`` on each pass through the
+# element-walk loop. The pattern and flags are invariant, so compile them once
+# at import; ``finditer``/``group(1)`` semantics are unchanged.
+_SVG_CSS_URL_PATTERN = re.compile(
+    r'url\s*\(\s*[\'"]?([^\'"]*)[\'"]?\s*\)', re.IGNORECASE
+)
+# HTML/SVG permit whitespace before ``=`` (``onload =...``, ``onerror\t=``),
+# so match the handler name followed by optional whitespace and ``=``.
+_ACTIVE_EVENT_RE = re.compile(
+    rb"\bon(?:load|error|click|mouseover|mouseenter|mousedown|mouseup|"
+    rb"dblclick|focus|blur|change|input|submit|keydown|keyup|keypress|"
+    rb"contextmenu|drag|drop|wheel|scroll|toggle|play|playing|pause|"
+    rb"begin|end|animationstart|animationend|animationiteration|"
+    rb"transitionend|message|storage|hashchange|pageshow|beforeunload)\s*=",
+    re.IGNORECASE,
+)
+# How much of the payload to inspect. 8 MiB covers every default per-type
+# image/audio limit; for larger streams the leading window still catches a
+# polyglot placed near the container header (the common case).
+ACTIVE_MARKUP_SCAN_LIMIT = 8 * 1024 * 1024
+_BROWSER_RENDERABLE_PREFIXES = ("image/", "video/", "audio/")
+
+
+def contains_active_markup(file_data: bytes) -> bool:
+    """True when browser-renderable bytes carry markup/script at any offset.
+
+    Fail closed on inspection errors. Callers gate this on the declared type
+    so inert document uploads (e.g. ``text/plain`` served as a download) are
+    not rejected for legitimately containing markup-like text.
+    """
+    try:
+        head = bytes(file_data[:ACTIVE_MARKUP_SCAN_LIMIT]).lower()
+    except Exception:
+        return True
+    if any(token in head for token in _ACTIVE_MARKUP_TOKENS):
+        return True
+    return _ACTIVE_EVENT_RE.search(head) is not None
+
+
+def is_browser_renderable(content_type: str) -> bool:
+    """Whether ``content_type`` may be rendered inline by a browser."""
+    return (content_type or "").lower().startswith(_BROWSER_RENDERABLE_PREFIXES)
 
 
 class FileValidator:
@@ -366,97 +518,31 @@ class FileValidator:
                 logger.warning(f"Unsafe SVG blocked: {reason}")
                 return False, "Unsafe content detected in SVG file", safe_filename
 
+        # DEEP: reject active markup regardless of the declared type. A file
+        # claiming a raster/video/audio type whose bytes carry ``<svg
+        # onload=...>`` is a polyglot that never reaches the SVG sanitizer
+        # above; storing it verbatim reintroduces stored-XSS material.
+        if is_browser_renderable(content_type) and contains_active_markup(file_data):
+            logger.warning("Active markup blocked in browser-renderable upload")
+            return (
+                False,
+                "File contains active or markup content",
+                safe_filename,
+            )
+
         return True, None, safe_filename
 
     @staticmethod
     def _sanitize_svg(file_data: bytes) -> tuple:
         """Parse + allow-list SVG ``file_data``. Returns (ok, reason)."""
-        # Allow-list of structural SVG elements. Anything outside
-        # this set is refused (script, foreignObject, iframe, etc.).
-        # Note: <style> is allowed but its content is sanitized for CSS-based XSS.
-        _ALLOWED_ELEMENTS = frozenset(
-            {
-                "svg",
-                "g",
-                "defs",
-                "symbol",
-                "use",
-                "title",
-                "desc",
-                "metadata",
-                "style",
-                "rect",
-                "circle",
-                "ellipse",
-                "line",
-                "polyline",
-                "polygon",
-                "path",
-                "text",
-                "tspan",
-                "textPath",
-                "marker",
-                "mask",
-                "clipPath",
-                "linearGradient",
-                "radialGradient",
-                "stop",
-                "pattern",
-                "image",
-                "view",
-                "switch",
-                "animate",
-                "animateTransform",
-                "animateMotion",
-                "set",
-                "mpath",
-                "feBlend",
-                "feColorMatrix",
-                "feComponentTransfer",
-                "feComposite",
-                "feConvolveMatrix",
-                "feDiffuseLighting",
-                "feDisplacementMap",
-                "feDistantLight",
-                "feFlood",
-                "feFuncA",
-                "feFuncB",
-                "feFuncG",
-                "feFuncR",
-                "feGaussianBlur",
-                "feImage",
-                "feMerge",
-                "feMergeNode",
-                "feMorphology",
-                "feOffset",
-                "fePointLight",
-                "feSpecularLighting",
-                "feSpotLight",
-                "feTile",
-                "feTurbulence",
-            }
-        )
-
-        # Attribute keys that may legitimately carry a URI on a safe
-        # element. Each one is also subject to a scheme allow-list:
-        # we never let attackers inject javascript:, vbscript:, data:
-        # text/html, file:, ftp:, gopher:, ws:, wss:, etc.
-        # Only http:, https:, and # (fragment) are allowed.
-        _URI_ATTRS = frozenset({"href", "xlink:href", "src", "action", "formaction"})
-        _SAFE_URI_SCHEMES = frozenset({"", "#", "http", "https"})
-        _SAFE_DATA_PREFIXES = (
-            "data:image/png;",
-            "data:image/jpeg;",
-            "data:image/gif;",
-            "data:image/webp;",
-            "data:image/svg+xml;",
-        )
+        # Allow-lists are module-level constants (built once at import time),
+        # not rebuilt with frozenset(...) on each SVG upload.
 
         def _check_uri(value: str) -> bool:
             v = value.strip().lower()
             if not v:
                 return True
-            for prefix in _SAFE_DATA_PREFIXES:
+            for prefix in _SVG_SAFE_DATA_PREFIXES:
                 if v.startswith(prefix):
                     return True
             # Strip and inspect the scheme; reject javascript:, vbscript:,
@@ -481,14 +567,7 @@ class FileValidator:
             - url(ws:...)
             - url(wss:...)
             """
-            import re
-
-            # Pattern to find url() function calls
-            url_pattern = re.compile(
-                r'url\s*\(\s*[\'"]?([^\'"]*)[\'"]?\s*\)', re.IGNORECASE
-            )
-
-            for match in url_pattern.finditer(css_content):
+            for match in _SVG_CSS_URL_PATTERN.finditer(css_content):
                 url_value = match.group(1).strip()
 
                 # First, check if it's a safe data URI (data:image/...)
@@ -565,6 +644,12 @@ class FileValidator:
                 text = file_data[: 4 * 1024 * 1024].decode("utf-8", errors="replace")
             except Exception:
                 return False, "decode_failed"
+            # Cheap, fail-closed pre-parse guard: every element needs at least
+            # one '<' in well-formed XML, so this over-counts (closing tags,
+            # comments, CDATA) but never under-counts. Reject before the parser
+            # is allowed to allocate a giant tree for the payload.
+            if text.count("<") > MAX_SVG_ELEMENTS * 2:
+                return False, "too_many_elements"
             try:
                 root = _dx_fromstring(text)
             except Exception as parse_exc:
@@ -578,15 +663,19 @@ class FileValidator:
             # attribute that is event-handler (``on*``) or that
             # carries a non-allow-listed URI scheme.
             stack = [root]
+            visited = 0
             while stack:
                 elem = stack.pop()
+                visited += 1
+                if visited > MAX_SVG_ELEMENTS:
+                    return False, "too_many_elements"
                 tag = elem.tag
                 # ElementTree tags are ``{namespace}localname``.
                 if isinstance(tag, str) and tag.startswith("{"):
                     local = tag.split("}", 1)[1].lower()
                 else:
                     local = (tag or "").lower()
-                if local not in _ALLOWED_ELEMENTS:
+                if local not in _SVG_ALLOWED_ELEMENTS:
                     return (
                         False,
                         f"disallowed_element:{local!r}",
@@ -603,12 +692,49 @@ class FileValidator:
                         lower_key = lower_key.split("}", 1)[1]
                     if lower_key.startswith("on"):
                         return False, f"event_handler_attr:{lower_key!r}"
-                    if lower_key in _URI_ATTRS and isinstance(attr_val, str):
+                    if lower_key in _SVG_URI_ATTRS and isinstance(attr_val, str):
                         if not _check_uri(attr_val):
                             return (
                                 False,
                                 f"unsafe_uri:{lower_key}={attr_val!r}",
                             )
+
+                # SMIL animation elements (``animate``/``set``/``animateMotion``)
+                # mutate attributes *after* the static allow-list pass above.
+                # A payload such as
+                #   <animate attributeName="xlink:href" to="javascript:alert(1)"/>
+                # or <set attributeName="onload" to="alert(1)"/> therefore slips
+                # past the checks on the literal ``href``/``on*`` attributes and
+                # yields stored XSS once the SVG is rendered. Fail closed: never
+                # let animation target a URI-bearing or event-handler attribute,
+                # and reject any animation value carrying a dangerous URI scheme.
+                if local in ("animate", "animatetransform", "animatemotion", "set"):
+                    raw_target = None
+                    for attr_key in attr_dict:
+                        if attr_key.lower().split("}", 1)[-1] == "attributename":
+                            raw_target = attr_dict[attr_key]
+                            break
+                    if isinstance(raw_target, str):
+                        target = raw_target.strip().lower()
+                        # Normalise both ElementTree ``{ns}local`` and the
+                        # ``xlink:href`` lexical form used in SVG source.
+                        target = target.split("}", 1)[-1].split(":", 1)[-1]
+                        if target.startswith("on") or target in _SVG_URI_ATTRS:
+                            return (
+                                False,
+                                f"unsafe_animation_target:{raw_target!r}",
+                            )
+                    for anim_key in ("to", "from", "by", "values"):
+                        for attr_key, attr_val in attr_dict.items():
+                            if (
+                                attr_key.lower().split("}", 1)[-1] == anim_key
+                                and isinstance(attr_val, str)
+                                and not _check_uri(attr_val)
+                            ):
+                                return (
+                                    False,
+                                    f"unsafe_animation_value:{anim_key}={attr_val!r}",
+                                )
                 # Special handling for style elements to sanitize CSS content
                 if local == "style" and elem.text:
                     css_content = elem.text.strip()

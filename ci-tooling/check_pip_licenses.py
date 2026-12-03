@@ -244,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("report", help="pip-licenses --format=json output file")
     parser.add_argument(
         "--requirements",
-        default=str(REPO_ROOT / "requirements.txt"),
+        default=str(REPO_ROOT / "requirements" / "base.txt"),
         help="lock file defining the shipping set (default: requirements.txt)",
     )
     args = parser.parse_args(argv)

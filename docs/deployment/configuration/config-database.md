@@ -52,10 +52,10 @@ load.
 ```yaml
 database:
   type: sqlite
-  path: /root/.plexichat/data/plexichat.db
+  path: $XDG_DATA_HOME/plexichat/plexichat.db
 ```
 
-The default path is `~/.plexichat/data/plexichat.db`. For production, use
+The default path is `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy installs keep `~/.plexichat/data/plexichat.db`). For production, use
 an absolute path such as `/var/lib/plexichat/plexichat.db` and ensure the
 application user can read and write the directory.
 
@@ -94,7 +94,8 @@ You can also set these values with environment variables or a
 `DATABASE_URL`:
 
 * `DATABASE_URL=postgres://user:password@host:5432/plexichat?sslmode=require`
-* `DATABASE_URL=sqlite:///var/lib/plexichat/plexichat.db`
+* `DATABASE_URL=sqlite:////var/lib/plexichat/plexichat.db` (four slashes are
+  required for an absolute path; `sqlite:///...` yields a relative path)
 * Individual overrides: `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`,
   `POSTGRES_PASSWORD`, `POSTGRES_DBNAME`, `POSTGRES_SSLMODE`
 
@@ -124,10 +125,12 @@ precedence.
 For production, use `require` or higher. Use `verify-full` with public CA
 certificates and `verify-ca` with self-signed certificates.
 
-Automatically applied keepalive settings:
+Automatically applied keepalive setting:
 
-* `keepalives=1`, `keepalives_idle=60`, `keepalives_interval=10`,
-  `keepalives_count=5`, `tcp_user_timeout=30000`
+* PostgreSQL connections set `tcp_keepalive=True` via pg8000. The driver
+  does not expose libpq's fine-grained `keepalives_idle`,
+  `keepalives_interval`, `keepalives_count`, or `tcp_user_timeout` knobs;
+  tune those at the OS or server level if needed.
 
 ## Connection pool
 
@@ -194,7 +197,7 @@ track execution time trends.
 database:
   migrations:
     auto_migrate: true
-    migration_dir: /root/.plexichat/migrations
+    migration_dir: $XDG_CONFIG_HOME/plexichat/migrations
     irreversible_migration_delay_days: 7
 ```
 
@@ -218,3 +221,29 @@ Best practices for production:
 * [Authentication configuration](config-authentication.md)
 * [Valkey configuration](config-valkey.md)
 * [Getting started](../getting-started.md)
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

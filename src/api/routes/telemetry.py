@@ -5,13 +5,17 @@ Handles client-submitted response time telemetry data.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
+from pydantic import ValidationError
 import hashlib
 import json
+import re
 
 import utils.config as config
 import utils.logger as logger
 from src.api.dependencies import get_optional_user
+from src.api.json_depth_guard import JSONTooDeep, JSONTooWide, scan_json_depth
+from src.api.request_guards import MISSING_REQUEST, read_body_capped
 from src.core.auth.models import TokenInfo
 from src.api.schemas.telemetry import TelemetrySubmission, TelemetryResponse
 from src.api.schemas.common import ErrorResponse
@@ -28,6 +32,9 @@ _MAX_CSP_REPORT_BYTES = 64 * 1024
 # cannot flood the log with oversized content.
 _MAX_CSP_URI_CHARS = 512
 _MAX_CSP_LOG_CHARS = 4096
+# Client telemetry flushes carry at most 100 small entries; anything larger is
+# abuse. Check the raw body length as well as the parsed entry count.
+_MAX_TELEMETRY_BODY_BYTES = 256 * 1024
 
 
 def _anonymize_client_id(user_id: Any) -> Optional[str]:
@@ -41,18 +48,27 @@ def _anonymize_client_id(user_id: Any) -> Optional[str]:
     return f"anon_{digest}"
 
 
+async def _no_submission() -> None:
+    """HTTP callers supply the telemetry body as raw bytes, not a model field."""
+    return None
+
+
 @router.post(
     "/response-times",
     response_model=TelemetryResponse,
     summary="Submit response times",
     responses={
+        400: {"model": ErrorResponse, "description": "Invalid request body"},
+        413: {"model": ErrorResponse, "description": "Payload too large"},
         429: {"model": ErrorResponse, "description": "Too many requests"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
 async def submit_response_times(
-    submission: TelemetrySubmission,
-    request: Request,
+    submission: Annotated[
+        Optional[TelemetrySubmission], Depends(_no_submission)
+    ] = None,
+    request: Request = MISSING_REQUEST,
     current_user: Optional[TokenInfo] = Depends(get_optional_user),
 ) -> TelemetryResponse:
     """
@@ -60,6 +76,21 @@ async def submit_response_times(
 
     Data is stored for analysis of client-perceived performance.
     """
+    # SEC-246: read and bound the caller's JSON body here. A FastAPI model
+    # body parameter makes the framework buffer and decode the entire document
+    # via ``request.json()`` BEFORE this handler runs, so the old trailing
+    # ``read_body_capped`` call could not protect the parse itself. The sibling
+    # CSP-report route caps its stream before decoding; do the same here and
+    # validate the bounded bytes ourselves.
+    if submission is None:
+        raw = await read_body_capped(request, _MAX_TELEMETRY_BODY_BYTES)
+        try:
+            submission = TelemetrySubmission.model_validate_json(raw)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": 400, "message": "Invalid request body"}},
+            ) from exc
     # Key the bucket on the trusted-proxy-aware client IP, exactly as every
     # other rate-limited route does. Using the raw socket peer made every
     # client behind a reverse proxy share one deployment-wide telemetry
@@ -152,22 +183,44 @@ async def submit_response_times(
         return TelemetryResponse(accepted=0, message="Telemetry processing failed")
 
 
+# A CSP report is an attacker-controlled JSON document that is written straight
+# to the application log. Two fields of it are dangerous even after the old
+# length cap: URL-valued fields (``blocked-url`` / ``blocked-uri`` are the URL of
+# the resource that triggered the violation and commonly carry query-string
+# credentials) and any string containing C0/DEL controls (a newline in
+# ``script-sample`` forges an extra log line). The previous sanitizer only
+# matched ``*-uri`` and ``referrer``, so ``blocked-url`` was logged verbatim and
+# no field had its control characters escaped (CWE-117/CWE-532).
+_CSP_URL_KEY_SUFFIXES = ("-uri", "-url")
+_CSP_URL_KEYS = frozenset({"referrer", "source-file", "source_file"})
+_LOG_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _safe_log_string(value: str) -> str:
+    """Cap a log string and escape control characters before it reaches a log."""
+    text = str(value)[:_MAX_CSP_URI_CHARS]
+    return _LOG_CONTROL_RE.sub(lambda match: f"\\x{ord(match.group(0)):02x}", text)
+
+
 def _redact_uri(value: str) -> str:
-    """Strip query strings (which can embed session/access tokens) and cap length."""
-    return str(value).split("?", 1)[0][:_MAX_CSP_URI_CHARS]
+    """Strip query/fragment (which can embed tokens), then make the value log-safe."""
+    return _safe_log_string(str(value).split("#", 1)[0].split("?", 1)[0])
 
 
 def _sanitize_csp_report(report: Any) -> Any:
     """
-    Redact attacker-controlled URIs/referrers before logging: query strings
-    are stripped and every string value is size-capped.
+    Redact attacker-controlled URIs/log-forcing characters before logging.
+
+    URL-bearing fields have their query and fragment stripped; *every* string
+    is length-capped and has C0/DEL controls escaped so one report cannot forge
+    additional log lines. Nested dicts/lists are sanitized recursively.
     """
     if isinstance(report, dict):
         sanitized = {}
         for key, value in report.items():
             lower_key = str(key).lower()
             if isinstance(value, str) and (
-                lower_key.endswith("-uri") or lower_key == "referrer"
+                lower_key in _CSP_URL_KEYS or lower_key.endswith(_CSP_URL_KEY_SUFFIXES)
             ):
                 sanitized[key] = _redact_uri(value)
             else:
@@ -176,7 +229,7 @@ def _sanitize_csp_report(report: Any) -> Any:
     if isinstance(report, list):
         return [_sanitize_csp_report(item) for item in report]
     if isinstance(report, str):
-        return report[:_MAX_CSP_URI_CHARS]
+        return _safe_log_string(report)
     return report
 
 
@@ -209,6 +262,38 @@ async def submit_csp_report(
                 )
             body_parts.append(chunk)
         body = b"".join(body_parts)
+        # JSONDepthGuardMiddleware only scans bodies advertised as
+        # application/json or *+json. CSP reports arrive as
+        # application/csp-report (and can be sent as multipart), so this route
+        # is the only place that can stop an attacker from skipping the
+        # structural ceilings simply by choosing a non-JSON Content-Type.
+        # Apply the same scan to the raw bytes *before* json.loads walks them,
+        # and fail closed with the same 413 the middleware would return.
+        try:
+            scan_json_depth(body)
+        except JSONTooDeep as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body nesting depth exceeds limit",
+                        "max_depth": exc.limit,
+                    }
+                },
+            ) from exc
+        except JSONTooWide as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail={
+                    "error": {
+                        "code": 413,
+                        "message": "JSON body container entries exceed limit",
+                        "max_entries": exc.limit,
+                    }
+                },
+            ) from exc
+
         try:
             report = json.loads(body)
         except Exception:

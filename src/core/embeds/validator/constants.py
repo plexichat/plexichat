@@ -67,7 +67,14 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     re.compile(r"\bvbscript\s*:", re.IGNORECASE),
     re.compile(r"\bdata\s*:", re.IGNORECASE),
     # Event handlers inside an HTML-style tag (whitespace-tolerant).
-    re.compile(r"<\s*[^>]*\s*on\w+\s*=", re.IGNORECASE),
+    # ReDoS: the old shape matched whitespace with two adjacent quantifiers
+    # (`\s*` and `[^>]*`), so a tag-shaped attacker value such as `<` plus a
+    # long whitespace run made re.search explore every split of that run.
+    # A 3 KB embed/profile value burned >200 s of CPU in a single search.
+    # `[^>]*` already covers whitespace, so the redundant `\s*` are removed;
+    # the handler-name run is bounded to 64 chars (longer than any real DOM
+    # event handler) so the scan stays linear in the input length.
+    re.compile(r"<[^>]*on\w{1,64}\s*=", re.IGNORECASE),
     # Defence-in-depth: active-content sinks the client HTML renderer may
     # honour that legitimate embed prose never needs as markup. ``<svg>`` can
     # carry script via ``onload``/``<animate>``; ``srcdoc``/``formaction``
@@ -77,6 +84,17 @@ DANGEROUS_PATTERNS: List[Pattern[str]] = [
     re.compile(r"\bsrcdoc\s*=", re.IGNORECASE),
     re.compile(r"\bformaction\s*=", re.IGNORECASE),
     re.compile(r"\bxlink:href\s*=", re.IGNORECASE),
+    # CSS active-content sinks. A raw ``<style>`` element or ``style=``
+    # attribute in embed prose reaches the client HTML renderer and lets
+    # an attacker load an external stylesheet (``@import``/``url()``)
+    # whose attribute selectors can exfiltrate page data such as CSRF
+    # tokens. The short-field denylist (``active_content``) already
+    # refuses these sinks; apply the same policy to the text fields
+    # scanned here so obfuscated markup cannot slip past the blocklist.
+    re.compile(r"<\s*style\b", re.IGNORECASE),
+    re.compile(r"\bstyle\s*=", re.IGNORECASE),
+    re.compile(r"@import\b", re.IGNORECASE),
+    re.compile(r"\b(?:expression|url)\s*\(", re.IGNORECASE),
     # Active-content / unknown-element tags: mXSS/DOM-clobbering and
     # framing primitives that legitimate embed text never needs as markup.
     re.compile(

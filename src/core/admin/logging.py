@@ -8,11 +8,95 @@ file logs and the admin_audit_log database table for comprehensive audit trails.
 import logging
 import time
 import json
-from typing import Optional, Dict, Any, TYPE_CHECKING
-from dataclasses import dataclass
+from typing import Optional, Dict, Any, Tuple, TYPE_CHECKING
+from dataclasses import dataclass, replace
+
+# Log/audit text is untrusted free-form input. ``AdminLogEntry.details`` (and
+# the other fields below) can be attacker-controlled -- a ban reason, an
+# approval note, a forwarded-for IP, a federation peer id. This module writes
+# through the ``admin`` logger, which is a *separate* logger from ``AppLogger``
+# and therefore does not get the on-disk ``SanitizingFilter`` (nor the log
+# viewer's presentation guard). An embedded CR/LF -- or a Unicode LINE/
+# PARAGRAPH SEPARATOR, NEL, bidi override, ANSI escape, tab, ... -- would let
+# one entry forge additional lines in the file that is shipped to the SIEM
+# (CWE-117). Reuse the shared hardened control-character set so every consumer
+# stays on the same side of that parser differential; keep the legacy
+# ``src.core.security.hardening.text`` import path local (it has no dependency
+# on the application package).
+from src.core.security.hardening.text import CONTROL_CHARACTERS
+from src.core.telemetry.scrubbing import redact_secrets
 
 if TYPE_CHECKING:
     pass
+
+
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the actor the server authenticated for this request, if any.
+
+    ``AdminLogEntry`` objects are built by callers, so ``admin_id`` is
+    caller-controlled: a forged value would attribute a privileged mutation
+    to a different admin in the permanent audit trail. The authentication
+    middleware binds one request context per task and stores the verified
+    user there; reuse that server-authenticated identity at the sink. A
+    caller value is retained only when no request user is available (startup,
+    workers, internal calls and test doubles).
+    """
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+    except Exception:  # pragma: no cover - core/API import-cycle guard
+        return fallback
+    if ctx is None:
+        return fallback
+    user = getattr(ctx, "user", None)
+    if user is None:
+        return fallback
+    user_id = getattr(user, "user_id", None)
+    if user_id is None or isinstance(user_id, bool):
+        return fallback
+    try:
+        actor = int(user_id)
+    except (TypeError, ValueError):
+        return fallback
+    return actor if actor > 0 else fallback
+
+
+def _escape_log_control_characters(value: Any) -> str:
+    """Render control characters visibly so one audit entry stays one line.
+
+    C0/C1/DEL render as ``\\xNN``; the wider Unicode separators and bidi
+    controls render as ``\\uNNNN`` so a shipper that normalises U+2028/U+2029
+    to a newline cannot forge an extra entry out of a single field. Everything
+    else (including ordinary text, emails and details) is left verbatim.
+    """
+    text = "" if value is None else str(value)
+
+    def _escape(match):
+        codepoint = ord(match.group())
+        return f"\\x{codepoint:02x}" if codepoint <= 0xFF else f"\\u{codepoint:04x}"
+
+    return CONTROL_CHARACTERS.sub(_escape, text)
+
+
+# Every admin audit write used to ask the database twice whether
+# ``admin_audit_log.target_user_id`` exists (``column_exists`` performs a
+# ``sqlite_master`` lookup plus ``PRAGMA table_info``, or an
+# ``information_schema`` query on PostgreSQL) just to pick between two INSERT
+# shapes. That schema fact is static for the life of a process, so cache the
+# verdict on the (singleton) logger.
+#
+# Safety properties:
+# * bounded: a hard cap on cached verdicts, keyed only by static
+#   ``(table, column)`` literals -- no request or user data ever enters a key;
+# * fail-closed: an introspection error is never cached and still takes the
+#   historical "extended schema" branch, so the INSERT surfaces the real error
+#   instead of silently writing a truncated row;
+# * multi-node safe: a short TTL bounds staleness so a migration that adds the
+#   column on any node is picked up without a process restart, and an explicit
+#   invalidation hook allows an immediate refresh.
+_SCHEMA_VERDICT_TTL_SECONDS = 30.0
+_SCHEMA_VERDICT_MAX_ENTRIES = 16
 
 
 @dataclass
@@ -28,6 +112,29 @@ class AdminLogEntry:
     user_agent: Optional[str] = None
     status: str = "success"
     metadata: Optional[Dict[str, Any]] = None
+
+
+def _scrub_entry(entry: AdminLogEntry) -> AdminLogEntry:
+    """Return a copy with credentials redacted from every free-text field.
+
+    ``details``/``metadata`` come from the admin action request (a ban reason,
+    an approval note, a federation peer id, a request-supplied dict) and the
+    identity fields come from headers. The read side of these audit rows runs
+    ``redact_secrets``, but a credential pasted into an action used to reach the
+    file log and the database row verbatim. Scrub at the write boundary so both
+    sinks persist only redacted text; benign diagnostics pass through unchanged.
+    """
+    return AdminLogEntry(
+        admin_id=entry.admin_id,
+        action=redact_secrets(entry.action),
+        target_type=redact_secrets(entry.target_type),
+        target_id=redact_secrets(entry.target_id),
+        details=redact_secrets(entry.details),
+        ip_address=redact_secrets(entry.ip_address),
+        user_agent=redact_secrets(entry.user_agent),
+        status=redact_secrets(entry.status),
+        metadata=redact_secrets(entry.metadata),
+    )
 
 
 class AdminLogger:
@@ -47,10 +154,37 @@ class AdminLogger:
         """
         self.file_logger = file_logger or logging.getLogger("admin")
         self._db_logging_enabled = True
+        # {(table, column): (expires_at_monotonic, verdict)}
+        self._schema_verdicts: Dict[Tuple[str, str], Tuple[float, bool]] = {}
 
     def set_db_logging(self, enabled: bool):
         """Enable or disable database logging."""
         self._db_logging_enabled = enabled
+
+    def clear_schema_cache(self) -> None:
+        """Drop cached schema verdicts (e.g. after a migration adds a column)."""
+        self._schema_verdicts.clear()
+
+    def _column_exists_cached(self, db: Any, table: str, column: str) -> bool:
+        """Return ``db.column_exists(...)`` with a bounded, short-TTL memo.
+
+        A failed introspection is deliberately not cached (fail-closed): the
+        caller keeps the historical "assume extended schema" behaviour and the
+        next write retries the check instead of pinning a bad verdict.
+        """
+        key = (table, column)
+        now = time.monotonic()
+        cached = self._schema_verdicts.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        try:
+            verdict = bool(db.column_exists(table, column))
+        except Exception:
+            return True
+        if len(self._schema_verdicts) >= _SCHEMA_VERDICT_MAX_ENTRIES:
+            self._schema_verdicts.clear()
+        self._schema_verdicts[key] = (now + _SCHEMA_VERDICT_TTL_SECONDS, verdict)
+        return verdict
 
     def log_action(
         self,
@@ -72,6 +206,21 @@ class AdminLogger:
             True if logging succeeded, False otherwise
         """
         success = True
+
+        # The actor is a privileged audit field: bind it to the identity the
+        # server authenticated for this request instead of trusting the
+        # caller-built entry. Non-request callers keep their explicit value.
+        try:
+            actor = _server_authoritative_actor(entry.admin_id)
+            if actor != entry.admin_id:
+                entry = replace(entry, admin_id=actor)
+        except Exception:  # pragma: no cover - non-dataclass test doubles
+            pass
+
+        # Admin action fields are user-controlled free text. Scrub credentials
+        # before EITHER sink so a pasted token cannot land verbatim in the file
+        # log or the database audit row (the readers already redact on read).
+        entry = _scrub_entry(entry)
 
         # Log to file
         if log_to_file and self.file_logger:
@@ -119,7 +268,12 @@ class AdminLogger:
         if entry.metadata:
             parts.append(f"Metadata={json.dumps(entry.metadata)}")
 
-        return " ".join(parts)
+        # Fail closed at the sink: every dynamic field above is untrusted, and
+        # this line goes to the ``admin`` file logger which has no sanitizing
+        # filter. Neutralise CR/LF and all other control characters before the
+        # logger renders the record so a crafted value cannot forge a new line
+        # or repaint the log viewer. Legitimate text passes through unchanged.
+        return _escape_log_control_characters(" ".join(parts))
 
     def _log_to_database(self, db: Any, entry: AdminLogEntry):
         """Write admin log entry to database."""
@@ -144,13 +298,9 @@ class AdminLogger:
         if not target_user_id and entry.target_type == "user":
             target_user_id = entry.target_id
 
-        has_target_user_id = False
-        try:
-            has_target_user_id = bool(
-                db.column_exists("admin_audit_log", "target_user_id")
-            )
-        except Exception:
-            has_target_user_id = True
+        has_target_user_id = self._column_exists_cached(
+            db, "admin_audit_log", "target_user_id"
+        )
 
         if has_target_user_id:
             db.execute(
@@ -191,6 +341,19 @@ class AdminLogger:
                     now,
                 ),
             )
+
+        # A successful write changes "today's" audit totals. Drop the short-TTL
+        # summary so the next dashboard poll recomputes immediately instead of
+        # serving stale counts for the rest of the window. Best-effort: a missed
+        # invalidation only delays freshness by the cache TTL (and never affects
+        # whether the audit row itself was written). Imported lazily to avoid a
+        # core -> api import cycle at module load time.
+        try:
+            from src.api.routes.admin._summary_cache import clear as _clear_summary
+
+            _clear_summary("audit_stats")
+        except Exception:
+            pass
 
     def log_login(
         self,
@@ -354,3 +517,13 @@ def init_admin_logger(file_logger: Optional[logging.Logger] = None) -> AdminLogg
     global _admin_logger
     _admin_logger = AdminLogger(file_logger)
     return _admin_logger
+
+
+def clear_admin_schema_cache() -> None:
+    """Invalidate the singleton logger's cached schema verdicts.
+
+    Call this after a migration changes ``admin_audit_log`` so the next write
+    re-introspects the schema immediately instead of waiting for the TTL.
+    """
+    if _admin_logger is not None:
+        _admin_logger.clear_schema_cache()

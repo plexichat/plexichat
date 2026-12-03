@@ -1,6 +1,7 @@
 from typing import Optional, List
 
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, parse_id
 from ...base import SnowflakeID
 from ..models import VoiceState, VoiceChannel
 from ..exceptions import (
@@ -15,9 +16,70 @@ from ..exceptions import (
 from .protocol import VoiceProtocol
 
 
+# A page of voice channels used to pay one ``has_permission`` (channels.view)
+# per row, each expanding membership, roles and overrides. Resolve the whole
+# page with bounded ``get_permissions_batch`` calls instead; chunking keeps the
+# IN lists under the DB bind ceiling even for oversized pages.
+_VOICE_VIEW_BATCH_CHUNK = 500
+
+
+def _batch_voice_view_verdicts(servers, user_id, server_id, channel_ids):
+    """Pre-resolve ``channels.view`` verdicts for a page of channel ids.
+
+    Returns ``{channel_id: bool}`` for the strictly-parsed, de-duplicated ids
+    actually requested; verdicts for ids outside that set are ignored so a
+    hostile resolver cannot widen the page. A missing bulk resolver, an
+    unrecognised result, or a failing resolver returns ``None`` so the caller
+    keeps the original fail-closed per-row gate (also preserving authorization
+    for alternate servers modules and transient store outages).
+    """
+    role_handler = getattr(servers, "role_handler", None)
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if not callable(batch):
+        return None
+
+    ordered = []
+    seen = set()
+    for raw in channel_ids or []:
+        try:
+            cid = parse_id(raw, "channel_id")
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ordered.append(cid)
+
+    verdicts = {}
+    for start in range(0, len(ordered), _VOICE_VIEW_BATCH_CHUNK):
+        chunk = ordered[start : start + _VOICE_VIEW_BATCH_CHUNK]
+        try:
+            resolved = batch(user_id, server_id, chunk) or {}
+        except Exception as exc:
+            logger.debug(f"voice view gate batch failed: {exc}")
+            return None
+        if not isinstance(resolved, dict):
+            return None
+        for raw_channel_id, perms in resolved.items():
+            try:
+                key = parse_id(raw_channel_id, "channel_id")
+            except (HardeningViolation, TypeError, ValueError):
+                continue
+            if key not in seen:  # an unrequested verdict must not widen the page
+                continue
+            if not isinstance(perms, dict):
+                continue
+            verdicts[key] = bool(perms.get("channels.view", False))
+    return verdicts
+
+
 class ChannelOpsMixin(VoiceProtocol):
     def join_channel(self, user_id: SnowflakeID, channel_id: SnowflakeID) -> VoiceState:
         self._validate_user(user_id)
+
+        # The pre-join membership check must be authoritative: drop any cached
+        # state so a stale "not in voice" entry cannot mask an existing row.
+        self._invalidate_voice_state(user_id)
 
         channel = self._get_server_channel(channel_id)
         if not channel:
@@ -98,6 +160,7 @@ class ChannelOpsMixin(VoiceProtocol):
 
         logger.debug(f"User {user_id} joined voice channel {channel_id}")
 
+        self._invalidate_voice_state(user_id)
         result = self.get_voice_state(user_id)
         assert result is not None
 
@@ -106,6 +169,9 @@ class ChannelOpsMixin(VoiceProtocol):
         return result
 
     def leave_channel(self, user_id: SnowflakeID) -> bool:
+        # Authoritative pre-check: a cached state must not decide membership
+        # for a write (a user may have been moved by another process).
+        self._invalidate_voice_state(user_id)
         state = self.get_voice_state(user_id)
         if not state:
             raise UserNotInChannelError(f"User {user_id} is not in a voice channel")
@@ -117,6 +183,7 @@ class ChannelOpsMixin(VoiceProtocol):
         )
 
         self._db.execute("DELETE FROM voice_states WHERE user_id = ?", (user_id,))
+        self._invalidate_voice_state(user_id)
 
         logger.debug(f"User {user_id} left voice channel {channel_id}")
 
@@ -187,29 +254,46 @@ class ChannelOpsMixin(VoiceProtocol):
             )
             return []
 
+        batch_verdicts = _batch_voice_view_verdicts(
+            self._servers, user_id, server_id, [row["id"] for row in rows]
+        )
         visible_rows: list = []
         for row in rows:
-            if not self._servers.has_permission(
-                user_id, server_id, "channels.view", row["id"]
-            ):
+            if batch_verdicts is not None:
+                try:
+                    cid = parse_id(row["id"], "channel_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    continue
+                allowed = batch_verdicts.get(cid, False)
+            else:
+                allowed = self._servers.has_permission(
+                    user_id, server_id, "channels.view", row["id"]
+                )
+            if not allowed:
                 continue
             visible_rows.append(dict(row))
         if not visible_rows:
             return []
 
-        # One bulk SELECT COUNT for ALL visible channels — replaces
-        # the per-row COUNT that ``_row_to_voice_channel`` would
-        # otherwise fire. Net: an N-channels list query is now exactly
-        # 1 SELECT-listing + 1 SELECT-COUNT instead of N+1.
+        visible_ids = [r["id"] for r in visible_rows]
+
+        # One bulk SELECT COUNT and one bulk settings SELECT for ALL visible
+        # channels — replaces the per-row COUNT and per-row settings fetch
+        # that ``_row_to_voice_channel`` / ``_get_channel_settings`` would
+        # otherwise fire. Net: an N-channels list query is now a constant
+        # number of SELECTs (plus bounded IN chunks) instead of N+1. The
+        # settings bulk helper omits no channel: rows without settings get
+        # the same default dict the single-id path returns.
         prefetched_counts = (
             self._get_channel_user_counts_bulk(  # mixed in via ops mixin
-                [r["id"] for r in visible_rows]
+                visible_ids
             )
         )
+        settings_by_id = self._get_channel_settings_bulk(visible_ids)
 
         channels: List[VoiceChannel] = []
         for row in visible_rows:
-            settings = self._get_channel_settings(row["id"])
+            settings = settings_by_id[row["id"]]
             channels.append(
                 self._row_to_voice_channel(row, settings, prefetched_counts)
             )

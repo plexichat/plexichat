@@ -14,7 +14,17 @@ from ..models import (
 )
 
 
+from ..rules.compiled_cache import CompiledRuleCache
 from .protocol import AutoModProtocol
+
+# Chunk ``IN`` binds so SQLite's default 999-variable cap is never approached;
+# Postgres accepts far more but chunking is harmless there.
+_BULK_LOOKUP_CHUNK = 500
+
+
+def _same_snowflake_id(left: Any, right: Any) -> bool:
+    """Exact id equality: malformed/coerced values never prove a binding."""
+    return type(left) is int and type(right) is int and left == right
 
 
 class EvaluationMixin(AutoModProtocol):
@@ -47,7 +57,14 @@ class EvaluationMixin(AutoModProtocol):
                 f"Message from user {user_id} failed validation: {validation_result.error_message}"
             )
 
-        if self._is_exempt(server_id, user_id, channel_id):
+        # Resolve the user's role set once for this message. Both the global
+        # exemption check and every per-rule exemption check need it; fetching
+        # it inside each of them re-ran the same JOIN M+1 times per message.
+        # This value is local to the call (no cross-user cache, no stale roles,
+        # multi-node safe) and is passed down to every exemption decision.
+        user_role_ids = self._get_user_role_ids(server_id, user_id)
+
+        if self._is_exempt(server_id, user_id, channel_id, user_role_ids):
             logger.debug(f"User {user_id} is exempt from AutoMod in server {server_id}")
             return CheckResult(passed=True, violations=[], actions_to_take=[])
 
@@ -63,13 +80,25 @@ class EvaluationMixin(AutoModProtocol):
             f"Checking {len(rules)} rules (scope={rule_scope}) for server {server_id}"
         )
 
+        # Rule-scoped channel/role exemption probes depend only on this one
+        # message (server, channel and the already-resolved role set), never
+        # on the individual rule. Answer them with a single query instead of
+        # up to two per rule and consult the result in memory in the loop.
+        exempt_rule_ids = (
+            self._get_rule_exempted_rule_ids(server_id, channel_id, user_role_ids)
+            if rules
+            else set()
+        )
+
         violations = []
         actions_to_take = []
         context = dict(context or {})
         context.setdefault("automod_manager", self)
 
         for rule in rules:
-            if self._is_exempt_from_rule(rule, user_id, channel_id):
+            if self._is_exempt_from_rule(
+                rule, user_id, channel_id, user_role_ids, exempt_rule_ids
+            ):
                 logger.debug(f"User {user_id} is exempt from rule '{rule.name}'")
                 continue
 
@@ -166,8 +195,27 @@ class EvaluationMixin(AutoModProtocol):
         if not rule_class:
             return RuleMatch(rule_id=rule.id, rule_type=rule.rule_type, matched=False)
 
-        rule_instance = rule_class(rule)
+        # Compiling a rule (regex patterns, keyword canonicalization, domain
+        # sets, ...) depends only on the rule content, never on the message.
+        # Reuse the compiled instance across messages instead of rebuilding it
+        # for every check. The cache is keyed by rule content/revision, so an
+        # edited rule is recompiled on its next evaluation.
+        cache = self._get_compiled_rule_cache()
+        rule_instance = cache.get(rule, rule_class)
         return rule_instance.check(content, user_id, channel_id, context)
+
+    def _get_compiled_rule_cache(self) -> CompiledRuleCache:
+        """Return this manager's compiled-rule cache, creating it on demand.
+
+        Lazily initialized so any construction path (including tests that
+        bypass ``AutoModManager.__init__``) gets the optimization without
+        extra wiring.
+        """
+        cache = getattr(self, "_compiled_rules", None)
+        if cache is None:
+            cache = CompiledRuleCache()
+            self._compiled_rules = cache
+        return cache
 
     def check_user(
         self, user_id: SnowflakeID, server_id: SnowflakeID
@@ -204,12 +252,57 @@ class EvaluationMixin(AutoModProtocol):
         messages_flagged = []
         user_violations = {}
 
-        for message_id in message_ids:
-            msg = self._db.fetch_one(
-                "SELECT * FROM msg_messages WHERE id = ? AND deleted = 0", (message_id,)
+        # Batch the message fetch: one chunked ``IN`` query replaces the old
+        # per-id SELECT (an N+1 read that issued a round trip for every id).
+        # Rows are keyed by id and consumed in the caller's original order so
+        # ordering and duplicate ids behave exactly as before. The
+        # ``deleted = 0`` predicate is preserved and missing ids simply have
+        # no entry (they are skipped), keeping the scan fail-closed.
+        messages_by_id: Dict[SnowflakeID, Dict[str, Any]] = {}
+        for start in range(0, len(message_ids), _BULK_LOOKUP_CHUNK):
+            chunk = message_ids[start : start + _BULK_LOOKUP_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                f"SELECT * FROM msg_messages WHERE deleted = 0 AND id IN ({placeholders})",
+                tuple(chunk),
             )
+            for row in rows:
+                messages_by_id[row["id"]] = row
 
-            if not msg:
+        # SECURITY: ``message_ids`` are caller-supplied. A global id lookup
+        # does not prove a row belongs to ``server_id`` / ``channel_id``;
+        # without a binding a caller could feed ids from another server and
+        # run this server's rules against that server's messages. Resolve
+        # each distinct conversation through the servers module's
+        # authoritative reverse lookup (which handles both the linked
+        # conversation id and the channel-id alias form) and skip every row
+        # that cannot be proven to belong to THIS channel and server. A
+        # missing or broken lookup binds nothing, so the scan fails closed.
+        servers = getattr(self, "_servers", None)
+        lookup = getattr(servers, "get_channel_by_conversation", None)
+        scope_cache: Dict[Any, bool] = {}
+
+        def _bound(conversation_id: Any) -> bool:
+            if not callable(lookup):
+                return False
+            if conversation_id not in scope_cache:
+                bound = False
+                try:
+                    info = lookup(conversation_id)
+                    if isinstance(info, dict):
+                        bound = _same_snowflake_id(
+                            info.get("id"), channel_id
+                        ) and _same_snowflake_id(info.get("server_id"), server_id)
+                except Exception:
+                    bound = False
+                scope_cache[conversation_id] = bound
+            return scope_cache[conversation_id]
+
+        for message_id in message_ids:
+            msg = messages_by_id.get(message_id)
+            if msg is None:
+                continue
+            if not _bound(msg.get("conversation_id")):
                 continue
 
             content = msg.get("content", "")

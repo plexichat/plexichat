@@ -65,9 +65,11 @@ __all__ = [
     "is_setup",
     "create_poll",
     "get_poll",
+    "can_access_poll",
     "vote",
     "change_vote",
     "get_results",
+    "get_results_bulk",
     "close_poll",
     "delete_poll",
     "get_voters",
@@ -138,6 +140,15 @@ def get_poll(poll_id: int, user_id: int) -> Optional[Poll]:
     return _get_manager().get_poll(poll_id, user_id)
 
 
+def can_access_poll(poll_id: int, user_id: int) -> bool:
+    """Live authorization gate: does the viewer have access to this poll?
+
+    Cheap enough to call on every request, including cache hits. See
+    :meth:`PollManager.can_access_poll`.
+    """
+    return _get_manager().can_access_poll(poll_id, user_id)
+
+
 def vote(user_id: int, poll_id: int, option_ids: List[int]) -> PollResults:
     """Vote on a poll."""
     return _get_manager().vote(user_id, poll_id, option_ids)
@@ -153,6 +164,17 @@ def get_results(poll_id: int, user_id: int) -> PollResults:
     return _get_manager().get_results(poll_id, user_id)
 
 
+def get_results_bulk(poll_ids, user_id: int):
+    """Hydrate results for many polls for one viewer in bounded batches.
+
+    Returns a ``{poll_id: PollResults | None}`` map; inaccessible or unknown
+    polls map to ``None`` so their existence is not disclosed. This is the
+    prefetch used by the message-list serializers to avoid one ``get_results``
+    call (and ~8 SQL round trips) per poll-bearing message.
+    """
+    return _get_manager().get_results_bulk(poll_ids, user_id)
+
+
 def close_poll(user_id: int, poll_id: int) -> Poll:
     """Close a poll early (creator only)."""
     return _get_manager().close_poll(user_id, poll_id)
@@ -163,15 +185,15 @@ def delete_poll(user_id: int, poll_id: int) -> bool:
     return _get_manager().delete_poll(user_id, poll_id)
 
 
-def get_voters(poll_id: int, user_id: int) -> List[int]:
-    """Return the discrete voter roster for a poll.
+def get_voters(
+    poll_id: int, user_id: int, limit: Optional[int] = None, offset: int = 0
+) -> List[int]:
+    """Return one bounded page of a poll's voter roster.
 
-    Creator- or moderator-gated and visibility-aware (see
-    :meth:`PollManager.get_voters`); raises :class:`PollNotFoundError`
-    for unknown polls and :class:`PermissionDeniedError` for callers
-    outside the roster's permission boundary.
+    ``limit=None`` preserves the historical unbounded read for internal
+    callers; the API listing route supplies capped limit/offset values.
     """
-    return _get_manager().get_voters(poll_id, user_id)
+    return _get_manager().get_voters(poll_id, user_id, limit=limit, offset=offset)
 
 
 def check_expired_polls() -> int:

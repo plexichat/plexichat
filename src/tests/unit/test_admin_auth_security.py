@@ -56,6 +56,11 @@ class TestAdminAuthSecurity:
 
         mocker.patch("src.utils.encryption.verify_password", return_value=True)
         mocker.patch("src.core.admin.auth.otp_setup_mixin.pyotp", fake_pyotp)
+        # This test covers state reset, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
 
         result = admin_auth.begin_otp_setup(mock_db, 1, "CurrentPass123!")
 
@@ -68,6 +73,11 @@ class TestAdminAuthSecurity:
     def test_disable_otp_consumes_plaintext_backup_code_with_tuple_params(self, mocker):
         from src.core.admin import auth as admin_auth
 
+        # This test covers plaintext backup-code consumption, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         mock_db = MagicMock()
         mock_db.fetch_one.side_effect = [
             {
@@ -89,10 +99,26 @@ class TestAdminAuthSecurity:
         ]
         mocker.patch(
             "src.core.admin.auth.otp_setup_mixin._verify_admin_password",
-            return_value=(True, {"username": "admin"}, ""),
+            return_value=(
+                True,
+                {
+                    "username": "admin",
+                    "totp_enabled": 1,
+                    "totp_secret": "BASE32SECRET",
+                    "totp_secret_encrypted": None,
+                    "backup_codes": "AAA111,BBB222",
+                    "backup_codes_hash": None,
+                },
+                "",
+            ),
         )
         mocker.patch(
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
+            return_value=True,
+        )
+        # This test covers the backup-code consume path, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
             return_value=True,
         )
         fake_totp = MagicMock()
@@ -119,6 +145,11 @@ class TestAdminAuthSecurity:
     def test_regenerate_backup_codes_requires_enabled_otp(self, mocker):
         from src.core.admin import auth as admin_auth
 
+        # This test covers the OTP-enabled guard, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         mock_db = MagicMock()
         mock_db.fetch_one.side_effect = [
             {
@@ -154,23 +185,37 @@ class TestAdminAuthSecurity:
         from src.core.admin import auth as admin_auth
         from src.utils.encryption import encrypt_data
 
+        # This test covers the secret encryption round trip, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         admin_id = 7
         mock_db = MagicMock()
-        mock_db.fetch_one.return_value = {
-            "totp_secret": None,
-            "totp_secret_encrypted": encrypt_data(
-                "ROUNDTRIPSECRET", context=f"admin_totp:{admin_id}"
-            ),
-            "totp_enabled": 1,
-            "backup_codes": None,
-            "backup_codes_hash": None,
-        }
         mocker.patch(
             "src.core.admin.auth.otp_setup_mixin._verify_admin_password",
-            return_value=(True, {"username": "admin"}, ""),
+            return_value=(
+                True,
+                {
+                    "username": "admin",
+                    "totp_secret": None,
+                    "totp_secret_encrypted": encrypt_data(
+                        "ROUNDTRIPSECRET", context=f"admin_totp:{admin_id}"
+                    ),
+                    "totp_enabled": 1,
+                    "backup_codes": None,
+                    "backup_codes_hash": None,
+                },
+                "",
+            ),
         )
         mocker.patch(
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
+            return_value=True,
+        )
+        # This test covers the secret round trip, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
             return_value=True,
         )
         fake_totp = MagicMock()
@@ -196,25 +241,39 @@ class TestAdminAuthSecurity:
         from src.core.admin import auth as admin_auth
         from src.utils.encryption import encrypt_data
 
+        # This test covers the secret AAD mismatch guard, not the shared password guess budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_password_budget",
+            return_value=True,
+        )
         admin_id = 7
         mock_db = MagicMock()
-        mock_db.fetch_one.return_value = {
-            "totp_secret": None,
-            # Sealed under the wrong admin id: decryption must fail rather
-            # than silently downgrade to the plaintext column.
-            "totp_secret_encrypted": encrypt_data(
-                "ROUNDTRIPSECRET", context=f"admin_totp:{admin_id + 1}"
-            ),
-            "totp_enabled": 1,
-            "backup_codes": None,
-            "backup_codes_hash": None,
-        }
         mocker.patch(
             "src.core.admin.auth.otp_setup_mixin._verify_admin_password",
-            return_value=(True, {"username": "admin"}, ""),
+            return_value=(
+                True,
+                {
+                    "username": "admin",
+                    "totp_secret": None,
+                    # Sealed under the wrong admin id: decryption must fail
+                    # rather than silently downgrade to the plaintext column.
+                    "totp_secret_encrypted": encrypt_data(
+                        "ROUNDTRIPSECRET", context=f"admin_totp:{admin_id + 1}"
+                    ),
+                    "totp_enabled": 1,
+                    "backup_codes": None,
+                    "backup_codes_hash": None,
+                },
+                "",
+            ),
         )
         mocker.patch(
             "src.core.admin.auth.helpers._check_otp_attempt_limit",
+            return_value=True,
+        )
+        # This test covers the AAD mismatch guard, not the shared OTP budget.
+        mocker.patch(
+            "src.core.admin.auth.otp_setup_mixin._check_admin_otp_budget",
             return_value=True,
         )
 

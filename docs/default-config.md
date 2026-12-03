@@ -6,7 +6,7 @@ configuration file is present. Values come from `src/config_defaults.py`,
 `src/config_defaults_artifacts.py`.
 
 Use this file as your starting point. Copy it to `config/config.yaml` or
-`~/.plexichat/config/config.yaml` and edit the values for your deployment.
+`$XDG_CONFIG_HOME/plexichat/config.yaml` (or `~/.plexichat/config/config.yaml` for an existing legacy install) and edit the values for your deployment.
 
 > **Important:** Use the exact key names shown here. The server ignores
 > unknown keys.
@@ -15,10 +15,10 @@ Use this file as your starting point. Copy it to `config/config.yaml` or
 
 ```yaml
 # Plexichat default configuration
-# Copy to config/config.yaml or ~/.plexichat/config/config.yaml
+# Copy to $XDG_CONFIG_HOME/plexichat/config.yaml (legacy: ~/.plexichat/config/config.yaml)
 application:
   name: Plexichat
-  version: 1.0.0a233
+  version: 1.0.0a240
   environment: development
 server:
   host: 127.0.0.1
@@ -33,7 +33,7 @@ logging:
   include_exception_details: false
 database:
   type: sqlite
-  path: /root/.plexichat/data/plexichat.db
+  path: $XDG_DATA_HOME/plexichat/plexichat.db
   postgres:
     host: ${POSTGRES_HOST:-localhost}
     port: 5432
@@ -55,7 +55,7 @@ database:
     alert_on_slow_queries: true
   migrations:
     auto_migrate: true
-    migration_dir: /root/.plexichat/migrations
+    migration_dir: $XDG_CONFIG_HOME/plexichat/migrations
     irreversible_migration_delay_days: 7
 valkey:
   enabled: false
@@ -86,7 +86,7 @@ authentication:
     hard_freeze: true
     anonymize_content: true
     audit_log:
-      file_path: /root/.plexichat/data/deletion_log.jsonl
+      file_path: $XDG_DATA_HOME/plexichat/deletion_log.jsonl
       hash_chain_enabled: true
       backup_to_s3: true
       s3_backup_path: audit/deletions/log_backup.jsonl
@@ -115,9 +115,9 @@ authentication:
     max_export_size_mb: 500
     retention_days: 7
     pending_expiry_days: 30
-    local_path: /root/.plexichat/data/exports/dsar
+    local_path: $XDG_DATA_HOME/plexichat/exports/dsar
     audit_log:
-      file_path: /root/.plexichat/data/dsar_audit_log.jsonl
+      file_path: $XDG_DATA_HOME/plexichat/dsar_audit_log.jsonl
       hash_chain_enabled: true
       backup_to_s3: true
       s3_backup_path: audit/dsar/log_backup.jsonl
@@ -176,7 +176,7 @@ authentication:
 api:
   title: Plexichat API
   description: REST API for the Plexichat messaging platform
-  version: 1.0.0a233
+  version: 1.0.0a240
   api_prefix: /api/v1
   debug: true
   warmup_enabled: true
@@ -232,13 +232,13 @@ messaging:
   dm_auto_create: true
   message_preview_length: 100
 media:
-  data_dir: /root/.plexichat/data
-  logs_dir: /root/.plexichat/logs
-  media_dir: /root/.plexichat/media
-  temp_dir: /root/.plexichat/temp
+  data_dir: $XDG_DATA_HOME/plexichat
+  logs_dir: $XDG_STATE_HOME/plexichat/logs
+  media_dir: $XDG_DATA_HOME/plexichat/media
+  temp_dir: $XDG_CACHE_HOME/plexichat
   storage_backend: local
   encrypt_at_rest: true
-  local_path: /root/.plexichat/media
+  local_path: $XDG_DATA_HOME/plexichat/media
   local_url: /media
   s3_bucket: ${S3_BUCKET:-}
   s3_access_key: ${S3_ACCESS_KEY:-}
@@ -526,7 +526,7 @@ selftest:
   capture_stack_traces: true
   retry_on_failure: true
   enable_admin_tests: true
-  journal_path: /root/.plexichat/data/selftest_artifact_journal.json
+  journal_path: $XDG_DATA_HOME/plexichat/selftest_artifact_journal.json
   retry_non_idempotent: false
   excluded_endpoints:
   - /api/v1/auth/logout
@@ -590,8 +590,8 @@ admin_ui:
 tls:
   enabled: false
   auto_generate_self_signed: false
-  cert_path: /root/.plexichat/certs/server.crt
-  key_path: /root/.plexichat/certs/server.key
+  cert_path: $XDG_CONFIG_HOME/plexichat/certs/server.crt
+  key_path: $XDG_CONFIG_HOME/plexichat/certs/server.key
   hostname: localhost
   cert_days: 365
 email:
@@ -737,9 +737,8 @@ artifacts:
     - xml
     - csv
     - conf
-    max_file_size_mb: 50
   whiteboard:
-    enabled: false
+    enabled: true
     licensed_feature: artifacts_whiteboard
     max_participants: 50
     persist_ops: true
@@ -788,7 +787,7 @@ bots:
   max_requests_pending_per_user: 10
 versioning:
   # Defaults to the server's own version at startup (src/config_defaults.py).
-  min_supported_version: 1.0.0a233
+  min_supported_version: 1.0.0a240
   update_url: null
 docs:
   enabled: true
@@ -869,7 +868,7 @@ telemetry:
 static_client:
   enabled: false
   serve: true
-  install_dir: /root/.plexichat/client
+  install_dir: $XDG_DATA_HOME/plexichat/client
   source: gitlab_release
   version_pin: match_server
   auto_update: false
@@ -927,14 +926,23 @@ static_client:
 
 ## Configuration file locations
 
-Plexichat searches for a configuration file in this order. It uses the first
-file it finds:
+An explicit path always wins: `--config /path/to/config.yaml` takes precedence
+over the `PLEXICHAT_CONFIG` environment variable. When neither is set,
+Plexichat uses the first existing file in this order:
 
-1. The path you pass with `--config /path/to/config.yaml`.
-2. The path in the `PLEXICHAT_CONFIG` environment variable.
-3. `./config/config.yaml` relative to the project root.
-4. `~/.plexichat/config/config.yaml`.
-5. Built-in defaults from `src/config_defaults.py` if no file exists.
+1. `$XDG_CONFIG_HOME/plexichat/config.yaml` (fallback
+   `~/.config/plexichat/config.yaml`; legacy `~/.plexichat/config/config.yaml`
+   for existing installs).
+2. `/etc/plexichat/config.yaml` (read-only system config, Linux only; never
+   written by Plexichat).
+3. `<project_root>/config/config.yaml` (development fallback in the checkout).
+
+If none of those files exists, the user config path is selected and written
+with the built-in defaults from `src/config_defaults.py`.
+
+Relative directory values are anchored to the platform bases and a resolved
+path inside the source checkout is rejected. See [configuration](configuration.md)
+for precedence, path guarding, and migration from `~/.plexichat`.
 
 If no file is present, the server starts with the defaults shown above and
 logs a warning.
@@ -980,3 +988,29 @@ authentication:
 * [Search configuration](deployment/configuration/config-search.md)
 * [Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
 * [API and server configuration](deployment/configuration/config-api.md) - CORS, proxies, and docs paths
+
+<!-- runtime-paths-authoritative -->
+## Runtime paths and configuration discovery (authoritative)
+
+Linux defaults follow the XDG Base Directory Specification: config
+`$XDG_CONFIG_HOME/plexichat` (fallback `~/.config/plexichat`), data
+`$XDG_DATA_HOME/plexichat` (fallback `~/.local/share/plexichat`), state/logs
+`$XDG_STATE_HOME/plexichat/logs` (fallback `~/.local/state/plexichat/logs`),
+and cache/temp `$XDG_CACHE_HOME/plexichat` (fallback `~/.cache/plexichat`).
+macOS and Windows keep the historic home-based layout. If `~/.plexichat`
+already exists, that install keeps its layout and logs a one-time warning
+pointing at XDG.
+
+Precedence: `--config` / `PLEXICHAT_CONFIG` (explicit) > user config >
+`/etc/plexichat/config.yaml` (read-only system config, Linux only) >
+`<checkout>/config/config.yaml` (development fallback) > built-in defaults.
+`PLEXICHAT_CONFIG_DIR` and `PLEXICHAT_DATA_DIR` override the user config and
+data bases. Relative directory-producing config values are anchored to those
+bases, never to the process working directory. A value resolving inside the
+source checkout (a `.git` ancestor, the repository root, or its `src` tree)
+is rejected with an error naming the key; PlexiSum's dev opt-in resolves under
+`<data-root>/dev`.
+
+To migrate from `~/.plexichat`, move `config/config.yaml` and the `data`,
+`logs`, `media`, `temp`, and `certs` directories into the XDG bases above,
+then remove `~/.plexichat`.

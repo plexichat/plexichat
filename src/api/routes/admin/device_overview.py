@@ -13,6 +13,7 @@ and coarse metadata.
 from typing import Any, Dict, List
 
 import utils.logger as logger
+from src.core.telemetry.scrubbing import redact_secrets
 
 # Config fallbacks mirrored from src/config_defaults_authentication.py so the
 # overview reports the *effective* policy even when the config block is sparse.
@@ -23,6 +24,47 @@ _DEFAULTS = {
     "extend_threshold_hours": 24,
     "trusted_extend_threshold_hours": 168,
 }
+
+# The overview enumerates every user that owns a device or a live session and
+# then issues two more queries per user (get_devices + get_sessions). With no
+# bound this is an O(N) fan-out driven entirely by the size of auth_devices /
+# auth_sessions: one admin GET can materialize an unbounded response and hold
+# the DB busy for an arbitrarily long time. Cap the user set and fetch one
+# extra row only to detect and log truncation.
+MAX_OVERVIEW_USERS = 1000
+
+
+def _bulk_lookup(
+    auth_manager: Any, bulk_name: str, single_name: str, user_ids: list
+) -> Dict[int, list]:
+    """Resolve one row set for many users in as few queries as possible.
+
+    The manager's bulk accessor owns the bounded IN chunking and the
+    fail-closed row grouping (a row for a user outside ``user_ids`` is dropped
+    there). We repeat the key check here so a non-conforming manager cannot
+    leak a row into another user's group. If no bulk accessor exists, or it
+    fails, fall back to the original per-user calls rather than silently
+    dropping rows -- an unavailable optimization must never change the data
+    an admin sees.
+    """
+    bulk = getattr(auth_manager, bulk_name, None)
+    if callable(bulk):
+        try:
+            result = bulk(user_ids)
+            if isinstance(result, dict):
+                return {uid: (result.get(uid) or []) for uid in user_ids}
+        except Exception as e:
+            logger.warning(f"Device overview: {bulk_name} failed: {e}")
+
+    single = getattr(auth_manager, single_name)
+    rows: Dict[int, list] = {}
+    for uid in user_ids:
+        try:
+            rows[uid] = single(uid)
+        except Exception as e:
+            logger.warning(f"Device overview: {single_name}({uid}) failed: {e}")
+            rows[uid] = []
+    return rows
 
 
 def _sessions_policy(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -106,30 +148,39 @@ def get_device_trust_overview(
     try:
         rows = auth_manager._db.fetch_all(
             "SELECT DISTINCT user_id FROM auth_devices "
-            "UNION SELECT DISTINCT user_id FROM auth_sessions WHERE revoked = 0"
+            "UNION SELECT DISTINCT user_id FROM auth_sessions WHERE revoked = 0 "
+            "LIMIT ?",
+            (MAX_OVERVIEW_USERS + 1,),
         )
-        user_ids = sorted(int(r["user_id"]) for r in rows)
+        truncated = len(rows) > MAX_OVERVIEW_USERS
+        user_ids = sorted(int(r["user_id"]) for r in rows[:MAX_OVERVIEW_USERS])
+        if truncated:
+            logger.warning(
+                "Device overview: more than %d users with devices/sessions; "
+                "reporting the first %d only",
+                MAX_OVERVIEW_USERS,
+                MAX_OVERVIEW_USERS,
+            )
     except Exception as e:
         logger.warning(f"Device overview: failed to enumerate users: {e}")
         user_ids = []
 
+    devices_by_user = _bulk_lookup(
+        auth_manager, "get_devices_bulk", "get_devices", user_ids
+    )
+    sessions_by_user = _bulk_lookup(
+        auth_manager, "get_sessions_bulk", "get_sessions", user_ids
+    )
+
     for uid in user_ids:
-        try:
-            devices = auth_manager.get_devices(uid)
-        except Exception as e:
-            logger.warning(f"Device overview: get_devices({uid}) failed: {e}")
-            devices = []
+        devices = devices_by_user.get(uid) or []
 
         # Trust lookup by device id (server-side row), mirroring session.py.
         trusted_by_id: Dict[Any, bool] = {}
         for d in devices:
             trusted_by_id[d.id] = bool(d.trusted)
 
-        try:
-            sessions = auth_manager.get_sessions(uid)
-        except Exception as e:
-            logger.warning(f"Device overview: get_sessions({uid}) failed: {e}")
-            sessions = []
+        sessions = sessions_by_user.get(uid) or []
 
         device_rows = [
             {
@@ -137,7 +188,11 @@ def get_device_trust_overview(
                 # hold a 64-bit id exactly, so a numeric id would be rounded
                 # by the client and subsequent lookups would miss.
                 "id": str(d.id),
-                "name": d.name,
+                # Device names are user-supplied free text (``rename_device``
+                # stores them verbatim). Scrub on read so a credential pasted
+                # into a name cannot reach an authorized reviewer, including
+                # on rows written before write-time scrubbing landed.
+                "name": redact_secrets(d.name),
                 "device_type": d.device_type,
                 "trusted": bool(d.trusted),
                 "trusted_at": d.trusted_at,

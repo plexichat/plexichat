@@ -26,6 +26,47 @@ from ..exceptions import (
     PermissionDeniedError,
 )
 
+# Per-user template cap: the old create_template ran a separate
+# ``SELECT COUNT(*)`` and then issued a bare ``INSERT``. Two concurrent
+# creators could both read a below-cap count and both insert, pushing the
+# user past ``max_templates_per_user`` (a TOCTOU quota bypass). The guarded
+# INSERT re-counts inside the write, so only one caller can take the last
+# slot; ``rowcount == 0`` is an authoritative "limit reached" signal. SQLite
+# serialises the single statement; PostgreSQL needs the advisory xact lock
+# in create_template because READ COMMITTED would let two statements both
+# observe a stale count.
+_ATOMIC_TEMPLATE_INSERT_SQL = """
+INSERT INTO srv_templates
+    (id, name, description, creator_id, source_server_id, code, created_at, updated_at)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE (SELECT COUNT(*) FROM srv_templates WHERE creator_id = ?) < ?
+"""
+
+# ``template_code_length`` is operator config: a tiny value makes the
+# 62**length keyspace exhaustible on a busy fleet. The old ``while True``
+# collision loop then pinned the worker with one SELECT per attempt forever.
+# Cap the random draws and, once they are spent, derive a code from a
+# snowflake id (unique across workers) with a single final probe.
+_MAX_CODE_ATTEMPTS = 16
+_MAX_CODE_LENGTH = 64
+
+
+def _is_template_creator(creator_id: Any, user_id: Optional[int]) -> bool:
+    """Only a genuine ``int`` creator id from the authoritative row proves ownership.
+
+    ``ServerTemplate.creator_id`` is copied verbatim by ``_row_to_template``
+    from the ``srv_templates`` row, so a malformed-but-coercible value (a float
+    id such as ``7.0``, or ``True``) compares equal to a *different* caller's
+    genuine integer id. The private-template read gate and the creator-only
+    update/delete paths used loose ``==``/``!=`` checks, letting a stranger
+    read, rewrite or delete somebody else's private template. Fail closed when
+    the row cannot attest to an integer creator. ``type()`` (not
+    ``isinstance``) also rejects ``bool``, which is an ``int`` subclass.
+    """
+    if type(creator_id) is not int or user_id is None:
+        return False
+    return creator_id == int(user_id)
+
 
 class TemplateManager:
     """Manages server templates."""
@@ -62,16 +103,31 @@ class TemplateManager:
         return generate_snowflake_id()
 
     def _generate_template_code(self) -> str:
-        """Generate a unique template code."""
-        length = self._config.get("template_code_length", 8)
+        """Generate a unique template code with a bounded collision loop."""
+        try:
+            length = int(self._config.get("template_code_length", 8))
+        except (TypeError, ValueError):
+            length = 8
+        length = max(1, min(length, _MAX_CODE_LENGTH))
         chars = string.ascii_letters + string.digits
-        while True:
+        for _ in range(_MAX_CODE_ATTEMPTS):
             code = "".join(secrets.choice(chars) for _ in range(length))
             existing = self._db.fetch_one(
                 "SELECT 1 FROM srv_templates WHERE code = ?", (code,)
             )
             if not existing:
                 return code
+
+        # Keyspace exhausted (tiny configured length or a very full table).
+        # A snowflake id is unique across workers, so its hex form (a subset
+        # of ``chars``) makes the extended code unique without another probe
+        # loop. Fail closed if even that collides rather than spinning forever.
+        code = "".join(secrets.choice(chars) for _ in range(length)) + format(
+            generate_snowflake_id(), "x"
+        )
+        if self._db.fetch_one("SELECT 1 FROM srv_templates WHERE code = ?", (code,)):
+            raise TemplateError("Unable to generate a unique template code")
+        return code
 
     def create_template(
         self,
@@ -105,12 +161,57 @@ class TemplateManager:
         template_id = self._generate_id()
         code = self._generate_template_code()
 
-        self._db.execute(
-            """INSERT INTO srv_templates 
-               (id, name, description, creator_id, source_server_id, code, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (template_id, name, description, user_id, server_id, code, now, now),
-        )
+        # The COUNT read above is only advisory fast-fail feedback: two
+        # concurrent creators can both observe a free slot. The authoritative
+        # check is the guarded INSERT below, which re-counts at write time.
+        #
+        # PostgreSQL READ COMMITTED would let two concurrent guarded INSERTs
+        # both see a stale count. Serialise per creator with an advisory xact
+        # lock. Namespace 170 stays clear of the invite (1/2), emoji (100/101),
+        # sticker (102), reaction (103), soundboard (120), pack (121/122),
+        # webhook (130), event (140), role (141), application (150), command
+        # (151) and chunked-session (160) quota locks; masking to 30 bits keeps
+        # the second key in signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (170, int(user_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            cursor = self._db.execute(
+                _ATOMIC_TEMPLATE_INSERT_SQL,
+                (
+                    template_id,
+                    name,
+                    description,
+                    user_id,
+                    server_id,
+                    code,
+                    now,
+                    now,
+                    user_id,
+                    max_templates,
+                ),
+            )
+            # rowcount 0 means the count guard found this creator already at
+            # (or over) the cap at insert time -- a concurrent creator lost
+            # the race. Roll back and surface the same quota error the
+            # advisory check would have raised.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise TemplateError(f"Maximum templates ({max_templates}) reached")
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
 
         self._snapshot_server(template_id, server_id, user_id)
 
@@ -233,7 +334,13 @@ class TemplateManager:
         if not row:
             return None
 
-        if not row["is_public"] and user_id and row["creator_id"] != user_id:
+        # Fail CLOSED for private templates: the caller identity is what
+        # authorizes access, so an omitted/unknown user (``None``) must not be
+        # treated as a wildcard grant. Previously the truthiness check let
+        # every caller that omitted ``user_id`` read any private template.
+        if not row["is_public"] and not _is_template_creator(
+            row["creator_id"], user_id
+        ):
             logger.debug(
                 f"Template access denied: creator {row['creator_id']} != user {user_id}"
             )
@@ -252,7 +359,9 @@ class TemplateManager:
         if not row:
             return None
 
-        if not row["is_public"] and row["creator_id"] != user_id:
+        if not row["is_public"] and not _is_template_creator(
+            row["creator_id"], user_id
+        ):
             return None
 
         return self._row_to_template(row)
@@ -279,9 +388,17 @@ class TemplateManager:
         )
         return [self._row_to_template(row) for row in rows]
 
-    def preview_template(self, code: str) -> Optional[TemplateData]:
-        """Preview template data without applying."""
-        template = self.get_template(code)
+    def preview_template(
+        self, code: str, user_id: Optional[int] = None
+    ) -> Optional[TemplateData]:
+        """Preview template data without applying.
+
+        Private templates are only previewable by their creator. The caller
+        identity must be propagated to ``get_template``; passing ``None`` used
+        to skip the privacy check entirely and leak a private template's
+        channel/role snapshot to anyone holding its code.
+        """
+        template = self.get_template(code, user_id)
         if not template:
             raise TemplateNotFoundError("Template not found")
 
@@ -313,54 +430,61 @@ class TemplateManager:
         if not data_row:
             raise TemplateError("Template data not found")
 
-        server = self._server_manager.create_server(
-            owner_id=user_id,
-            name=server_name,
-            description=server_description,
-        )
-
-        categories = (
-            json.loads(data_row["categories"]) if data_row["categories"] else []
-        )
-        channels = json.loads(data_row["channels"]) if data_row["channels"] else []
-        roles = json.loads(data_row["roles"]) if data_row["roles"] else []
-
-        category_map: Dict[int, int] = {}
-        for cat_data in sorted(categories, key=lambda x: x.get("position", 0)):
-            cat = self._server_manager.create_category(
-                user_id=user_id,
-                server_id=server.id,
-                name=cat_data["name"],
-            )
-            category_map[cat_data["position"]] = cat.id
-
-        for ch_data in sorted(channels, key=lambda x: x.get("position", 0)):
-            cat_pos = ch_data.get("category_position")
-            category_id = category_map.get(cat_pos) if cat_pos is not None else None
-
-            self._server_manager.create_channel(
-                user_id=user_id,
-                server_id=server.id,
-                name=ch_data["name"],
-                channel_type=ChannelType(ch_data.get("channel_type", "text")),
-                category_id=category_id,
-                topic=ch_data.get("topic"),
-                nsfw=ch_data.get("nsfw", False),
-                slowmode_seconds=ch_data.get("slowmode_seconds", 0),
+        # Applying a template emits one srv_audit_log row per created channel
+        # and role (plus the server-create row).  A full-sized template can hit
+        # the configured 100-channel / 50-role ceiling, so writing each of those
+        # rows with its own INSERT+autocommit dominated this synchronous request.
+        # Buffer them for the whole operation: the bounded buffer flushes on
+        # context exit (also on error), so every accepted audit row still lands.
+        with self._server_manager._buffered_audit():
+            server = self._server_manager.create_server(
+                owner_id=user_id,
+                name=server_name,
+                description=server_description,
             )
 
-        for role_data in sorted(
-            roles, key=lambda x: x.get("position", 0), reverse=True
-        ):
-            self._server_manager.create_role(
-                user_id=user_id,
-                server_id=server.id,
-                name=role_data["name"],
-                permissions=role_data.get("permissions"),
-                color=role_data.get("color"),
-                hoist=role_data.get("hoist", False),
-                mentionable=role_data.get("mentionable", False),
+            categories = (
+                json.loads(data_row["categories"]) if data_row["categories"] else []
             )
+            channels = json.loads(data_row["channels"]) if data_row["channels"] else []
+            roles = json.loads(data_row["roles"]) if data_row["roles"] else []
+
+            category_map: Dict[int, int] = {}
+            for cat_data in sorted(categories, key=lambda x: x.get("position", 0)):
+                cat = self._server_manager.create_category(
+                    user_id=user_id,
+                    server_id=server.id,
+                    name=cat_data["name"],
+                )
+                category_map[cat_data["position"]] = cat.id
+
+            for ch_data in sorted(channels, key=lambda x: x.get("position", 0)):
+                cat_pos = ch_data.get("category_position")
+                category_id = category_map.get(cat_pos) if cat_pos is not None else None
+
+                self._server_manager.create_channel(
+                    user_id=user_id,
+                    server_id=server.id,
+                    name=ch_data["name"],
+                    channel_type=ChannelType(ch_data.get("channel_type", "text")),
+                    category_id=category_id,
+                    topic=ch_data.get("topic"),
+                    nsfw=ch_data.get("nsfw", False),
+                    slowmode_seconds=ch_data.get("slowmode_seconds", 0),
+                )
+
+            for role_data in sorted(
+                roles, key=lambda x: x.get("position", 0), reverse=True
+            ):
+                self._server_manager.create_role(
+                    user_id=user_id,
+                    server_id=server.id,
+                    name=role_data["name"],
+                    permissions=role_data.get("permissions"),
+                    color=role_data.get("color"),
+                    hoist=role_data.get("hoist", False),
+                    mentionable=role_data.get("mentionable", False),
+                )
 
         self._db.execute(
             "UPDATE srv_templates SET usage_count = usage_count + 1 WHERE id = ?",
@@ -380,15 +504,30 @@ class TemplateManager:
             raise TemplateNotFoundError("Template not found")
         template = self._row_to_template(row)
 
-        if template.creator_id != user_id:
+        if not _is_template_creator(template.creator_id, user_id):
             raise PermissionDeniedError(
                 "Only the creator can delete this template", "templates.manage"
             )
 
+        # Creator can be reassigned between the check above and these writes;
+        # bind both deletes to the authoritative creator predicate so a former
+        # creator cannot delete a template that now belongs to someone else.
+        # Guard the child delete too so a lost race leaves the snapshot intact.
         self._db.execute(
-            "DELETE FROM srv_template_data WHERE template_id = ?", (template.id,)
+            "DELETE FROM srv_template_data WHERE template_id = ? "
+            "AND EXISTS (SELECT 1 FROM srv_templates "
+            "WHERE id = ? AND creator_id = ?)",
+            (template.id, template.id, int(user_id)),
         )
-        self._db.execute("DELETE FROM srv_templates WHERE id = ?", (template.id,))
+        cursor = self._db.execute(
+            "DELETE FROM srv_templates WHERE id = ? AND creator_id = ?",
+            (template.id, int(user_id)),
+        )
+        if getattr(cursor, "rowcount", 0) == 0:
+            raise PermissionDeniedError(
+                "Template creator changed concurrently; refusing to delete",
+                "templates.manage",
+            )
 
         if template.source_server_id:
             self._log_audit(
@@ -418,7 +557,7 @@ class TemplateManager:
             raise TemplateNotFoundError("Template not found")
         template = self._row_to_template(row)
 
-        if template.creator_id != user_id:
+        if not _is_template_creator(template.creator_id, user_id):
             raise PermissionDeniedError(
                 "Only the creator can update this template", "templates.manage"
             )
@@ -467,8 +606,20 @@ class TemplateManager:
             set_columns.append("updated_at")
             set_params.append(now)
             set_clause = ", ".join(f"{col} = ?" for col in set_columns)
-            query = "UPDATE srv_templates SET " + set_clause + " WHERE id = ?"
-            self._db.execute(query, (*set_params, template.id))
+            # Re-check the authoritative creator predicate in the write so a
+            # concurrent reassignment cannot let the former creator edit the
+            # template; fail closed when the guarded update matches no row.
+            query = (
+                "UPDATE srv_templates SET "
+                + set_clause
+                + " WHERE id = ? AND creator_id = ?"
+            )
+            cursor = self._db.execute(query, (*set_params, template.id, int(user_id)))
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise PermissionDeniedError(
+                    "Template creator changed concurrently; refusing to update",
+                    "templates.manage",
+                )
 
         result = self.get_template(code, user_id)
         assert result is not None  # Should exist since we just updated it

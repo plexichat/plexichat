@@ -11,8 +11,11 @@ encryption on top to avoid double-encrypting and to behave like every other
 uploaded file in the system.
 """
 
+import base64
+import hashlib
 import io
 import json
+import os
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -22,11 +25,13 @@ from typing import Any, BinaryIO, Dict, Optional, Tuple
 import utils.config as config
 import utils.logger as logger
 
+from .security import safe_export_filename
 from src.core.media.storage import (
     LocalStorage,
     S3Storage,
     DatabaseStorage,
     StorageBackendBase,
+    wrap_storage_with_encryption,
 )
 
 
@@ -35,6 +40,10 @@ class ExportFormatGenerator:
     Generates DSAR exports in various formats (JSON, ZIP) and stores them using
     the same storage backend(s) the media module uses for uploaded files.
     """
+
+    #: Envelope bytes already serialized for the quota gate, handed in by the
+    #: generator so ``generate_json`` does not serialize the payload twice.
+    _dsar_envelope_bytes: Optional[bytes] = None
 
     def __init__(self, db=None, config_override: Optional[Dict[str, Any]] = None):
         self._db = db
@@ -81,6 +90,28 @@ class ExportFormatGenerator:
                 base_url=self._media_config.get("local_url", "/media"),
             )
 
+        encrypt_at_rest = self._media_config.get("encrypt_at_rest", True)
+        if encrypt_at_rest:
+            signing_key = self._media_config.get("signing_key")
+            if signing_key and signing_key not in [
+                "",
+                "CHANGE_THIS_SIGNING_KEY",
+                "change-me",
+                "changeme",
+            ]:
+                auth_config = config.get("authentication", {}) or {}
+                media_key = (auth_config.get("encryption") or {}).get(
+                    "media_key"
+                ) or os.environ.get("PLEXICHAT_MEDIA_KEY")
+                if not media_key:
+                    derived_key = hashlib.sha256(signing_key.encode()).digest()
+                    os.environ["PLEXICHAT_MEDIA_KEY"] = base64.b64encode(
+                        derived_key
+                    ).decode()
+                    logger.info("DSAR: derived media encryption key from signing key")
+                storage = wrap_storage_with_encryption(storage, enabled=True)
+                logger.info("DSAR: file encryption at rest enabled for exports")
+
         return storage
 
     def _build_storage_path(self, request_id: int, extension: str) -> str:
@@ -91,9 +122,12 @@ class ExportFormatGenerator:
         served through the same download pipeline.
         """
         # UTC month-bucket so exports correlate across hosts regardless of
-        # each server's local zone (matches media storage paths).
+        # each server's local zone (matches media storage paths). The object
+        # name itself is built only from a validated numeric id and an
+        # allowlisted extension, so it cannot carry traversal components,
+        # separators or header/control bytes (filename injection defence).
         date_dir = datetime.now(timezone.utc).strftime("%Y/%m")
-        return f"dsar/{date_dir}/dsar_{request_id}.{extension}"
+        return f"dsar/{date_dir}/{safe_export_filename(request_id, extension)}"
 
     def _store(
         self,
@@ -113,8 +147,6 @@ class ExportFormatGenerator:
         return returned_path, size
 
     def _checksum(self, data: bytes) -> str:
-        import hashlib
-
         return hashlib.sha256(data).hexdigest()
 
     def generate_json(
@@ -125,16 +157,25 @@ class ExportFormatGenerator:
 
         Returns (storage_path, checksum, file_size).
         """
-        envelope = {
-            "export_type": "dsar_json",
-            "export_version": "1.0",
-            "request_id": request_id,
-            "user_id": user_id,
-            "generated_at": int(time.time()),
-            "data": data,
-        }
+        # The generation caller may already have serialized this exact envelope
+        # for the quota size gate. Reuse those bytes instead of paying a second
+        # full pretty-print of the whole collected payload on the request path.
+        # Passed by the generation caller, which already derived the exact
+        # artifact bytes for the quota size gate. An attribute (rather than a
+        # new keyword argument) keeps duck-typed generators/stubs working.
+        envelope_bytes = getattr(self, "_dsar_envelope_bytes", None)
+        if envelope_bytes is None:
+            envelope = {
+                "export_type": "dsar_json",
+                "export_version": "1.0",
+                "request_id": request_id,
+                "user_id": user_id,
+                "generated_at": int(time.time()),
+                "data": data,
+            }
+            envelope_bytes = json.dumps(envelope, indent=2, default=str).encode("utf-8")
 
-        json_content = json.dumps(envelope, indent=2, default=str).encode("utf-8")
+        json_content = envelope_bytes
         checksum = self._checksum(json_content)
         content_type = "application/json"
 
@@ -151,34 +192,32 @@ class ExportFormatGenerator:
         return storage_path, checksum, file_size
 
     def generate_zip(
-        self, data: Dict, request_id: int, user_id: int
+        self,
+        data: Dict,
+        request_id: int,
+        user_id: int,
+        parts: Optional[Tuple[bytes, Dict[str, bytes]]] = None,
     ) -> Tuple[str, str, int]:
         """
         Generate a ZIP export with separate JSON files per category and store
         it via the configured backend.
 
+        ``parts`` carries the already-serialized ZIP members from the quota
+        gate. Standalone callers that do not hold them get the same bytes built
+        once here. Either way every collected category is pretty-printed only
+        once on a generation request.
+
         Returns (storage_path, checksum, file_size).
         """
-        buffer = io.BytesIO()
-        manifest = {
-            "export_type": "dsar_zip",
-            "export_version": "1.0",
-            "request_id": request_id,
-            "user_id": user_id,
-            "generated_at": int(time.time()),
-            "categories": list(data.keys()),
-        }
+        if parts is None:
+            parts = build_zip_export_parts(data, request_id, user_id, int(time.time()))
+        manifest_bytes, category_bytes = parts
 
+        buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps(manifest, indent=2, default=str).encode("utf-8"),
-            )
-            for category, category_data in data.items():
-                zf.writestr(
-                    f"{category}.json",
-                    json.dumps(category_data, indent=2, default=str).encode("utf-8"),
-                )
+            zf.writestr("manifest.json", manifest_bytes)
+            for category, category_member in category_bytes.items():
+                zf.writestr(f"{category}.json", category_member)
 
         zip_bytes = buffer.getvalue()
         checksum = self._checksum(zip_bytes)
@@ -215,3 +254,71 @@ class ExportFormatGenerator:
     @property
     def backend_name(self) -> str:
         return self._media_config.get("storage_backend", "local")
+
+
+def build_json_envelope_bytes(
+    data: Dict, request_id: int, user_id: int, generated_at: int
+) -> bytes:
+    """Serialize the DSAR JSON artifact envelope once per generation request.
+
+    The quota gate needs the byte size of the exact artifact the generator is
+    about to write, and ``generate_json`` needs those same bytes to store. The
+    old path pretty-printed the whole collected payload twice -- once in the
+    size probe (immediately discarded) and once in the writer. Build the
+    envelope once in the generation caller and thread the bytes through both
+    sinks so a large export pays a single full serialization.
+    """
+    envelope = {
+        "export_type": "dsar_json",
+        "export_version": "1.0",
+        "request_id": request_id,
+        "user_id": user_id,
+        "generated_at": generated_at,
+        "data": data,
+    }
+    return json.dumps(envelope, indent=2, default=str).encode("utf-8")
+
+
+def build_zip_export_parts(
+    data: Dict, request_id: int, user_id: int, generated_at: int
+) -> Tuple[bytes, Dict[str, bytes]]:
+    """Serialize a ZIP export's JSON members once per generation request.
+
+    The quota gate needs a byte bound for the artifact and ``generate_zip``
+    needs those same member bytes to write. The JSON-export size probe builds
+    a pretty-printed envelope wrapping the entire payload; running it on a ZIP
+    request pretty-printed every collected category a second time purely to
+    recover a length that was then discarded. Build the ZIP members once here
+    and thread them through both sinks so one generation pays one full
+    serialization of the payload.
+    """
+    manifest = {
+        "export_type": "dsar_zip",
+        "export_version": "1.0",
+        "request_id": request_id,
+        "user_id": user_id,
+        "generated_at": generated_at,
+        "categories": list(data.keys()),
+    }
+    manifest_bytes = json.dumps(manifest, indent=2, default=str).encode("utf-8")
+    category_bytes = {
+        category: json.dumps(category_data, indent=2, default=str).encode("utf-8")
+        for category, category_data in data.items()
+    }
+    return manifest_bytes, category_bytes
+
+
+def zip_serialized_size(parts: Tuple[bytes, Dict[str, bytes]]) -> int:
+    """Upper bound of a ZIP artifact from its already-serialized members.
+
+    DEFLATE can only shrink the member bytes; ZIP local-file headers, the
+    central directory and the end record add a small fixed overhead. Allow a
+    generous per-request ceiling for those so the quota gate stays an upper
+    bound without serializing the payload a second time just to measure it.
+    """
+    manifest_bytes, category_bytes = parts
+    return (
+        len(manifest_bytes)
+        + sum(len(member) for member in category_bytes.values())
+        + 8192
+    )

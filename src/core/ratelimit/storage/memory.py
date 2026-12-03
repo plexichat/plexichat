@@ -12,6 +12,10 @@ from .base import RateLimitStorage
 class MemoryStorage(RateLimitStorage):
     """Thread-safe in-memory storage for rate limit buckets."""
 
+    # F8: every bucket write carries a TTL so crafted distinct keys expire
+    # instead of accumulating forever. Keep in sync with ValkeyStorage.
+    DEFAULT_BUCKET_TTL = 86400
+
     def __init__(self, cleanup_interval: float = 60.0, max_buckets: int = 100000):
         """
         Initialize memory storage.
@@ -72,25 +76,11 @@ class MemoryStorage(RateLimitStorage):
                     self._ttls.pop(key, None)
                     # Same rationale as above.            # Cap the orphan-lock pool. We can safely drop entries
             # whose keys no longer have a bucket — those locks have
-            # no callers we still need to serialise against.
-            # Snapshot the keys view into a list first so the
-            # subsequent .pop() loop never mutates a live
-            # ``dict.keys()`` view (defensive, belt-and-braces).
-            # ``_global_lock`` already serialises concurrent writers,
-            # but the snapshot is cheap and removes any doubt.
-            # Drops amortise: only ``len(_locks) - _lock_max // 4``
-            # orphans are pruned per pass so a churn spike converges
-            # over several cleanup cycles instead of a single hot
-            # sweep.
-            if len(self._locks) > self._lock_max:
-                orphan_keys = [
-                    k for k in list(self._locks.keys()) if k not in self._buckets
-                ]
-                if orphan_keys:
-                    overflow = max(0, len(self._locks) - self._lock_max)
-                    drop_quota = max(1, overflow // 4 + 1)
-                    for k in orphan_keys[:drop_quota]:
-                        self._locks.pop(k, None)
+            # no callers we still need to serialise against. The
+            # helper snapshots the keys view into a list first and
+            # amortises the drops; see its docstring. The same helper
+            # now also runs on the write path (via ``_get_lock``).
+            self._prune_orphan_locks_locked()
 
     def _enforce_cap_locked(self) -> None:
         """Evict oldest buckets while over ``max_buckets``.
@@ -110,12 +100,63 @@ class MemoryStorage(RateLimitStorage):
             self._buckets.pop(key, None)
             self._ttls.pop(key, None)
 
+    def _prune_orphan_locks_locked(self, keep_key: Optional[str] = None) -> None:
+        """Cap the per-key Lock pool by dropping idle (bucket-less) locks.
+
+        Caller must hold ``_global_lock``. A lock is only reclaimed when its
+        key no longer has a bucket (no callers we still need to serialise
+        against). ``keep_key`` is the key the caller is about to use and is
+        never dropped: on the write paths the bucket is installed just AFTER
+        ``_get_lock`` returns, so the fresh lock is briefly an orphan.
+
+        This used to run only from :meth:`_cleanup_expired`, which is reached
+        solely through ``get_bucket`` (a read). Every mutating entry point
+        calls ``_get_lock`` first, so a write-only flood of distinct keys grew
+        ``_locks`` without limit even though ``_buckets`` was capped. Evicting
+        a bucket makes its lock an orphan, so there are always idle locks to
+        drop once the pool is over budget. As in ``_cleanup_expired``, pruning
+        is amortised (a quarter of the overflow per pass) so a churn burst
+        converges instead of paying one giant sweep.
+        """
+        if len(self._locks) <= self._lock_max:
+            return
+        orphan_keys = [
+            k
+            for k in list(self._locks.keys())
+            if k not in self._buckets and k != keep_key
+        ]
+        if not orphan_keys:
+            return
+        overflow = len(self._locks) - self._lock_max
+        drop_quota = max(1, overflow // 4 + 1)
+        for k in orphan_keys[:drop_quota]:
+            self._locks.pop(k, None)
+
     def _get_lock(self, key: str) -> threading.Lock:
         """Get or create lock for a key."""
         with self._global_lock:
             if key not in self._locks:
                 self._locks[key] = threading.Lock()
+            # Bound the Lock pool on the WRITE path too: every mutating call
+            # funnels through here, so this is the one place that guarantees a
+            # key flood cannot grow ``_locks`` without a matching read.
+            self._prune_orphan_locks_locked(keep_key=key)
             return self._locks[key]
+
+    def _commit_bucket_locked(self, key: str, bucket: Dict[str, Any]) -> None:
+        """Install ``bucket`` with a fresh TTL and enforce the bucket cap.
+
+        Caller must hold ``_global_lock`` (and, for read-modify-write paths,
+        the per-key lock). Centralising this makes every mutating write path
+        agree on the F8 bounds: without the TTL the entry can never be reaped
+        by :meth:`_cleanup_expired`, and without the cap a flood of distinct
+        keys can grow ``_buckets`` without bound between cleanup passes.
+        ``increment``/``get_and_set``/``add_to_list``/``trim_list`` used to
+        skip both, unlike their Valkey counterparts.
+        """
+        self._buckets[key] = bucket
+        self._ttls[key] = time.monotonic() + self.DEFAULT_BUCKET_TTL
+        self._enforce_cap_locked()
 
     def get_bucket(self, key: str) -> Optional[Dict[str, Any]]:
         """Get bucket state by key.
@@ -231,7 +272,7 @@ class MemoryStorage(RateLimitStorage):
             new_value = current + amount
             bucket[field] = new_value
             with self._global_lock:
-                self._buckets[key] = bucket
+                self._commit_bucket_locked(key, bucket)
             return new_value
 
     def get_and_set(self, key: str, field: str, value: Any, default: Any = None) -> Any:
@@ -242,7 +283,7 @@ class MemoryStorage(RateLimitStorage):
             previous = bucket.get(field, default)
             bucket[field] = value
             with self._global_lock:
-                self._buckets[key] = bucket
+                self._commit_bucket_locked(key, bucket)
             return previous
 
     def add_to_list(
@@ -260,7 +301,7 @@ class MemoryStorage(RateLimitStorage):
                 lst = lst[-max_size:]
             bucket[field] = lst
             with self._global_lock:
-                self._buckets[key] = bucket
+                self._commit_bucket_locked(key, bucket)
             return len(lst)
 
     def trim_list(self, key: str, field: str, min_value: Any) -> int:
@@ -275,7 +316,7 @@ class MemoryStorage(RateLimitStorage):
             lst = [v for v in lst if v >= min_value]
             bucket[field] = lst
             with self._global_lock:
-                self._buckets[key] = bucket
+                self._commit_bucket_locked(key, bucket)
             return original_len - len(lst)
 
     def acquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:

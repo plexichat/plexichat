@@ -4,21 +4,29 @@ DM Spam Detector - Anti-spam heuristics for direct messages.
 Provides rate limiting, duplicate message detection, and pattern-based
 spam filtering for DM conversations to protect users from harassment and spam.
 
-Counter state lives in an atomic record-and-count window primitive:
-a Valkey INCR+EXPIRE Lua script when Valkey is reachable (limits hold
-across every worker), or a process-local locked dict as fallback
-(per-worker enforcement only - degradation is logged once).
+Counter state lives in an atomic record-and-count window primitive with
+three tiers, all of which stay correct under ``--scale backend=N``:
+
+1. Valkey INCR+EXPIRE Lua script (preferred): one shared counter per key.
+2. A shared, windowed SQL table when Valkey is unreachable: every worker
+   touches the same row, so the limit is still enforced GLOBALLY (a local
+   dict here would let N workers each spend the full budget, i.e. Nx spam).
+3. A bounded process-local dict only when the shared database is also
+   unreachable. Degradation is logged once (see ``_warn_valkey_down``).
 """
 
 import fnmatch
 import hashlib
+import os
 import re
 import threading
 import unicodedata
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
+from src.core.security.hardening import HardeningViolation, bounded_int
 from src.core.database.valkey_client import (
     get_client,
     is_available,
@@ -43,26 +51,252 @@ _LOCAL_WINDOWS_LOCK = threading.Lock()
 _LOCAL_WINDOW_MAX_KEYS = 50_000
 _VALKEY_DOWN_WARNED = False
 
+# Tier 2: shared SQL counters. ``dm_spam_counters`` is created by the dmspam
+# schema; the lazy-create guard below also covers installs whose initial
+# migration predates the table. Rows carry a fixed-window start (TTL-like
+# expiry via the sweep) and the table is hard-capped so a key flood cannot
+# grow it without bound.
+_SHARED_COUNTER_TABLE_READY = False
+_SHARED_COUNTER_SWEEP_AT = 0.0
+_SHARED_COUNTER_MAX_ROWS = 50_000
+_SHARED_COUNTER_SWEEP_INTERVAL_S = 60.0
+_SHARED_COUNTER_LOCK = threading.Lock()
+
+# Recipient-configured burst parameters come from a JSON/store row and were
+# previously coerced with bare int(): a threshold of 10**9 with a 10**9-second
+# window makes the local counter grow without bound, and a multi-megabyte
+# content string is canonicalised/scanned on every message. Bound all of them.
+MAX_DM_CONTENT_LENGTH = 10_000
+MAX_FILTER_THRESHOLD = 10_000
+MAX_FILTER_WINDOW_SECONDS = 604_800  # 7 days
+MAX_FILTER_PATTERN_LENGTH = 512
+DM_FILTER_TYPES = frozenset({"rate", "duplicate", "pattern"})
+DM_FILTER_ACTIONS = frozenset({"warn", "block"})
+
+
+def _bounded_filter_int(value, field, minimum, maximum, default):
+    """Return a bounded config integer, falling back to ``default``."""
+    try:
+        return bounded_int(
+            value, field, minimum=minimum, maximum=maximum, default=default
+        )
+    except HardeningViolation:
+        return default
+
+
+def _has_glob_redos_risk(pattern: str) -> bool:
+    """Flag stored globs whose ``fnmatch`` translation backtracks super-linearly.
+
+    ``fnmatch`` turns every ``*`` into a greedy ``.*``. A single quantifier can
+    only backtrack linearly, but two or more form a chain whose split count is
+    exponential in the number of ``*`` groups: ``*a*a*...*b`` on a run of
+    ``a`` characters with no ``b`` is the classic case. Those shapes are routed
+    to the linear matcher below; the rest keep the stdlib's exact semantics.
+    """
+    return pattern.count("*") >= 2
+
+
+def _glob_segments(pattern: str) -> list[str]:
+    """Split a glob on ``*`` wildcards that are outside ``[seq]`` classes.
+
+    ``*`` is a literal member inside a bracket expression (``[*]``), so a
+    plain ``pattern.split('*')`` would corrupt both the class and the wildcard
+    layout. The class-boundary scan mirrors ``fnmatch._translate``: an optional
+    leading ``!`` and ``]`` are members, and an unclosed ``[`` is a literal.
+    """
+    parts: list[str] = []
+    current: list[str] = []
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "*":
+            parts.append("".join(current))
+            current = []
+            index += 1
+            continue
+        if char == "[":
+            end = index + 1
+            if end < length and pattern[end] == "!":
+                end += 1
+            if end < length and pattern[end] == "]":
+                end += 1
+            while end < length and pattern[end] != "]":
+                end += 1
+            if end >= length:  # unclosed class: fnmatch treats '[' literally
+                current.append("[")
+                index += 1
+            else:
+                current.append(pattern[index : end + 1])
+                index = end + 1
+            continue
+        current.append(char)
+        index += 1
+    parts.append("".join(current))
+    return parts
+
+
+@lru_cache(maxsize=256)
+def _glob_segment_tokens(pattern: str) -> tuple:
+    """Compile a stored glob's ``*``-separated segment matchers once.
+
+    ``_linear_glob_match`` runs for every recipient pattern-filter row on
+    every scanned message.  The row is recipient configuration; its segment
+    regexes are a pure function of the (length-bounded) pattern string and
+    are identical for every message.  Rebuilding them on each call was pure
+    repeated work on the send path.  Cache the immutable tuple of compiled
+    patterns (``None`` marks a single ``*`` wildcard) by the pattern string.
+
+    The ``maxsize`` bound keeps rotating/hostile patterns from pinning memory;
+    the key is the caller-bounded pattern (``_safe_fnmatchcase`` rejects
+    patterns longer than ``MAX_FILTER_PATTERN_LENGTH`` before the matcher is
+    reached).  Nothing user-specific is shared: a cached value depends only on
+    the pattern's own text, so no authz decision or per-recipient state is
+    involved.  Compiled patterns are immutable and their ``match`` is
+    thread-safe.
+    """
+    tokens: list[Any] = []
+    for index, part in enumerate(_glob_segments(pattern)):
+        # Consecutive ``*`` collapse, exactly as fnmatch's translate does.
+        if index:
+            tokens.append(None)  # a single ``*`` wildcard
+        if part:
+            # Drop fnmatch's trailing ``\Z`` so a segment can be matched at an
+            # arbitrary offset; ``Match.end()`` then reports exactly how many
+            # characters the segment consumed (a ``[seq]`` class or ``?``
+            # consumes one character, not its raw source length).
+            translated = fnmatch.translate(part)
+            # 3.14 emits ``\z``; older releases emit ``\Z``.
+            translated = translated.removesuffix(r"\z").removesuffix(r"\Z")
+            tokens.append(re.compile(translated))
+    return tuple(tokens)
+
+
+def _linear_glob_match(name: str, pattern: str) -> bool:
+    """Match a glob in linear time without a backtracking quantifier chain.
+
+    The pattern is split into ``*``-separated fixed-width segments. Each
+    segment is validated with ``fnmatch``'s own translation, which for a
+    ``*``-free segment contains only literals, ``?`` and ``[seq]`` single
+    character classes -- no ``.*`` -- so matching one segment is linear.
+    Segments are then aligned with the classic greedy two-pointer wildcard
+    algorithm: on a mismatch only the most recent ``*`` is advanced, so a
+    stored pattern of up to ``MAX_FILTER_PATTERN_LENGTH`` chars against a
+    bounded canonical message cannot blow up exponentially.  The compiled
+    segment matchers are cached per pattern; the linear two-pointer algorithm
+    below is unchanged, so the ReDoS protection is preserved.
+    """
+    tokens = _glob_segment_tokens(pattern)
+
+    token_i = 0
+    name_i = 0
+    star_token = -1
+    star_name = 0
+    token_count = len(tokens)
+    name_len = len(name)
+
+    while name_i < name_len:
+        if token_i < token_count and tokens[token_i] is not None:
+            segment = tokens[token_i].match(name, name_i)
+            if segment is not None:
+                token_i += 1
+                name_i = segment.end()
+                continue
+        elif token_i < token_count:  # a ``*``: remember the best split point
+            star_token = token_i
+            star_name = name_i
+            token_i += 1
+            continue
+        # Mismatch or tokens exhausted: advance the last ``*`` by one char.
+        if star_token >= 0:
+            token_i = star_token + 1
+            star_name += 1
+            name_i = star_name
+        else:
+            return False
+
+    # Trailing ``*`` wildcards may absorb nothing.
+    while token_i < token_count and tokens[token_i] is None:
+        token_i += 1
+    return token_i == token_count
+
+
+def _safe_fnmatchcase(name: str, pattern: str) -> bool:
+    """fnmatch-equivalent glob matching with a hard bound on backtracking.
+
+    Recipient-stored DM filters are attacker-controlled and reloaded on every
+    worker start, so they must never reach a matcher whose cost depends on
+    how a long message can be partitioned around ``*`` wildcards.
+    """
+    if len(pattern) > MAX_FILTER_PATTERN_LENGTH:
+        return False
+    if _has_glob_redos_risk(pattern):
+        return _linear_glob_match(name, pattern)
+    # Zero or one ``*``: fnmatch's single ``.*`` backtracks at most linearly.
+    return fnmatch.fnmatchcase(name, pattern)
+
+
 # H6: canonicalization for all user-controlled matching/hashing/counting.
 # Strict ``==``/exact-byte comparisons let trivial variants (trailing space,
 # case change, fullwidth Unicode, zero-width joiners) evade blocking, so every
 # content and pattern comparison below goes through _canonical_text first:
 # NFKC (folds fullwidth/compat forms to ASCII), casefold (stronger than
-# lower()), zero-width/format char removal, whitespace-run collapsing, trim.
+# lower()), invisible/control char removal, whitespace-run collapsing, trim.
 _WS_RUN_PATTERN = re.compile(r"\s+")
-_ZERO_WIDTH_PATTERN = re.compile("[\u200b\u200c\u200d\ufeff\u2060]")
+
+# Unicode general categories that are visually invisible but still change the
+# bytes of a message. Cf = format (zero-width joiners, bidi overrides,
+# direction marks, word joiners, soft hyphen, BOM, ...), Cc = control
+# (C0/C1 including NUL). A sender can splice these anywhere into spam to make
+# the canonical hash/glob/mention scan differ on every send while the text
+# looks identical to the recipient. Removing every Cf/Cc char (rather than a
+# fixed 5-character denylist) closes that whole class of normalization
+# bypasses, not just the handful originally enumerated.
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Cc"})
+
+
+def _strip_invisible(text: str) -> str:
+    """Drop invisible format/control characters from ``text``."""
+    return "".join(
+        ch for ch in text if unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
+    )
 
 
 def _canonical_text(content: Any) -> str:
-    """Canonicalize text before matching, hashing, or counting."""
+    """Canonicalize text before matching, hashing, or counting.
+
+    Besides folding case/width/whitespace, this strips every invisible format
+    and control character and enforces a hard length bound *after* NFKC. The
+    latter matters because NFKC can expand a single compatibility character
+    into many (e.g. U+FDFA -> 18 codepoints); without re-truncating, the
+    pre-canonicalization cap in ``_check_message`` can be amplified ~18x and
+    make every hash/glob/indicator scan work on an unbounded string.
+
+    Invisible characters are removed *before* whitespace is collapsed so that
+    an invisible next to a space cannot leave behind a doubled whitespace run
+    (a normalization bypass that otherwise changes the canonical hash).
+    """
     if content is None:
         return ""
     if not isinstance(content, str):
         content = str(content)
     text = unicodedata.normalize("NFKC", content)
     text = text.casefold()
-    text = _ZERO_WIDTH_PATTERN.sub("", text)
-    return _WS_RUN_PATTERN.sub(" ", text).strip()
+    # Strip invisible format/control characters BEFORE collapsing whitespace.
+    # The two steps do not commute: an invisible code point (e.g. U+200B) is
+    # not \\s, so "buy <ZWSP> crypto" survives the whitespace collapse and only
+    # AFTERwards loses the ZWSP -- leaving a double space in the canonical
+    # form. A sender could splice invisibles next to spaces to generate
+    # arbitrarily many distinct hashes/globs for a visually identical message,
+    # defeating duplicate counters and pattern filters. Removing invisibles
+    # first lets the following whitespace collapse fold those runs back to the
+    # single-space form a human actually sees.
+    text = _strip_invisible(text)
+    text = _WS_RUN_PATTERN.sub(" ", text)
+    text = text.strip()
+    if len(text) > MAX_DM_CONTENT_LENGTH:
+        text = text[:MAX_DM_CONTENT_LENGTH]
+    return text
 
 
 def _is_unique_violation(exc: BaseException) -> bool:
@@ -116,32 +350,54 @@ def _row_dict(row: Any) -> Dict[str, Any]:
 
 
 def reset_local_windows() -> None:
-    """Clear process-local counters (used on detector re-init / tests)."""
+    """Reset counter state (used on detector re-init / tests)."""
+    global _SHARED_COUNTER_TABLE_READY, _SHARED_COUNTER_SWEEP_AT
     with _LOCAL_WINDOWS_LOCK:
         _LOCAL_WINDOWS.clear()
+    with _SHARED_COUNTER_LOCK:
+        _SHARED_COUNTER_TABLE_READY = False
+        _SHARED_COUNTER_SWEEP_AT = 0.0
 
 
-def _warn_valkey_down(detail: Any) -> None:
-    """Log the multi-worker degradation exactly once until process restart."""
+def _deployment_requires_fail_closed() -> bool:
+    """Whether the deployment forbids any per-worker limiter degrade.
+
+    ``PLEXICHAT_REQUIRE_FAIL_CLOSED`` is the hard, deployment-wide switch: the
+    core rate-limit backends, the shared ``check_rate_limit`` helper and the
+    push/2FA guards all treat it as meaning a limiter fault must deny. Match
+    the limiter fixes (any non-empty value arms it) so a limiter can never be
+    talked into minting a per-worker budget on a hardened deployment.
+    """
+    return bool(os.environ.get("PLEXICHAT_REQUIRE_FAIL_CLOSED", ""))
+
+
+def _warn_valkey_down(detail: Any, tier: str) -> None:
+    """Log the counter-store degradation exactly once until process restart."""
     global _VALKEY_DOWN_WARNED
     if _VALKEY_DOWN_WARNED:
         return
     _VALKEY_DOWN_WARNED = True
     logger.warning(
         f"DM spam counters: Valkey unavailable ({detail}); falling back to "
-        "per-process tracking - rate/duplicate limits are enforced per worker "
-        "until Valkey recovers"
+        f"{tier} - rate/duplicate limits stay enforced until Valkey recovers"
     )
 
 
 class AtomicWindowCounter:
     """Atomic record-and-count fixed-window limiter.
 
-    Valkey path: ``INCR`` with first-hit ``EXPIRE`` runs atomically server-side,
-    so concurrent requests and multiple worker processes all observe the same
-    counter. Fallback path: a process-local lock-protected dict, which keeps
-    limits correct within a single worker only.
+    Tiers (see module docstring): a shared Valkey counter, then a shared
+    windowed SQL counter, then a bounded process-local dict as a last resort.
+    Only the last tier is per-worker; every other tier holds across
+    ``--scale backend=N``.
     """
+
+    def __init__(self) -> None:
+        self._db: Optional[Any] = None
+
+    def configure(self, db: Optional[Any]) -> None:
+        """Bind the shared database used when Valkey is unreachable."""
+        self._db = db
 
     def record_and_count(
         self, key: str, now_s: float, window_s: int, limit: int
@@ -151,6 +407,7 @@ class AtomicWindowCounter:
         The occurrence is ALWAYS recorded - including when it trips the limit -
         so blocked attempts keep applying pressure inside the window.
         """
+        degraded_detail: Optional[BaseException] = None
         client = get_client()
         if client is not None and is_available():
             try:
@@ -159,8 +416,150 @@ class AtomicWindowCounter:
                 )
                 return current <= limit
             except ValkeyOperationError as e:
-                _warn_valkey_down(e)
+                degraded_detail = e
+
+        # Valkey is down: never silently drop to a per-worker counter while a
+        # shared store is still reachable. The SQL tier is bounded and swept,
+        # so it cannot become an unbounded registry keyed by user/conversation.
+        tier = "bounded process-local counters"
+        if self._db is not None:
+            try:
+                result = self._record_shared(key, now_s, window_s, limit, self._db)
+                tier = "shared SQL counters"
+                if degraded_detail is not None:
+                    _warn_valkey_down(degraded_detail, tier)
+                return result
+            except Exception as e:
+                if degraded_detail is not None:
+                    _warn_valkey_down(
+                        f"{degraded_detail}; shared SQL counters failed: {e}", tier
+                    )
+                # A DB failure must not crash the DM send path; the fallback
+                # tier below keeps pre-existing behaviour, except that the
+                # hard switch makes it deny (see there).
+        # Last resort is a bounded PROCESS-LOCAL dict. That tier gives every
+        # worker its own full budget, so under --scale backend=N the effective
+        # rate/duplicate limit is multiplied by the worker count -- precisely
+        # the multi-worker bypass PLEXICHAT_REQUIRE_FAIL_CLOSED exists to keep
+        # shut. When the hard switch is set a limiter fault must DENY; only a
+        # deployment that has not armed it keeps the legacy single-instance
+        # fallback. (The shared Valkey and SQL tiers above are unaffected:
+        # they stay correct across workers and are still preferred.)
+        if degraded_detail is not None:
+            _warn_valkey_down(degraded_detail, tier)
+        if _deployment_requires_fail_closed():
+            logger.critical(
+                "DM spam counter shared stores unavailable with "
+                "PLEXICHAT_REQUIRE_FAIL_CLOSED set; denying %s",
+                key,
+            )
+            return False
         return self._record_local(key, now_s, window_s, limit)
+
+    @staticmethod
+    def _ensure_shared_table(db: Any) -> None:
+        """Create the counter table once, including on pre-table installs."""
+        global _SHARED_COUNTER_TABLE_READY
+        if _SHARED_COUNTER_TABLE_READY:
+            return
+        with _SHARED_COUNTER_LOCK:
+            if _SHARED_COUNTER_TABLE_READY:
+                return
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS dm_spam_counters ("
+                "id INTEGER PRIMARY KEY, "
+                "cache_key TEXT NOT NULL, "
+                "window_start INTEGER NOT NULL, "
+                "count INTEGER NOT NULL DEFAULT 0, "
+                "UNIQUE (cache_key, window_start))"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dm_spam_counter_window "
+                "ON dm_spam_counters(window_start)"
+            )
+            _SHARED_COUNTER_TABLE_READY = True
+
+    @staticmethod
+    def _sweep_shared(db: Any, now_s: float) -> None:
+        """Expire old windows and hard-cap the shared table (TTL + bound)."""
+        global _SHARED_COUNTER_SWEEP_AT
+        with _SHARED_COUNTER_LOCK:
+            if now_s - _SHARED_COUNTER_SWEEP_AT < _SHARED_COUNTER_SWEEP_INTERVAL_S:
+                return
+            _SHARED_COUNTER_SWEEP_AT = now_s
+
+        # A window never lives longer than the largest allowed config window.
+        cutoff = int(now_s) - MAX_FILTER_WINDOW_SECONDS - 1
+        db.execute("DELETE FROM dm_spam_counters WHERE window_start < ?", (cutoff,))
+        # Oldest-first trim so a flood of distinct (user, conversation, hash)
+        # keys cannot grow the table without limit. Delete only the EXCESS
+        # rows; selecting from offset 0 would wipe every live counter.
+        total = db.fetch_one("SELECT COUNT(*) AS n FROM dm_spam_counters")
+        excess = (int(total["n"]) if total else 0) - _SHARED_COUNTER_MAX_ROWS
+        if excess > 0:
+            overflow = db.fetch_all(
+                "SELECT id FROM dm_spam_counters "
+                "ORDER BY window_start ASC, id ASC LIMIT ?",
+                (excess,),
+            )
+            if overflow:
+                ids = [row["id"] for row in overflow]
+                placeholders = ",".join("?" for _ in ids)
+                db.execute(
+                    f"DELETE FROM dm_spam_counters WHERE id IN ({placeholders})",
+                    tuple(ids),
+                )
+
+    @staticmethod
+    def _record_shared(
+        key: str, now_s: float, window_s: int, limit: int, db: Any
+    ) -> bool:
+        """Atomic UPDATE-first upsert against the shared SQL counter."""
+        window_s = int(window_s)
+        now = int(now_s)
+        window_start = now - (now % window_s)
+
+        AtomicWindowCounter._ensure_shared_table(db)
+
+        update = (
+            "UPDATE dm_spam_counters SET count = count + 1 "
+            "WHERE cache_key = ? AND window_start = ?"
+        )
+        params = (key, window_start)
+        cur = db.execute(update, params)
+        if getattr(cur, "rowcount", 0) > 0:
+            row = db.fetch_one(
+                "SELECT count FROM dm_spam_counters "
+                "WHERE cache_key = ? AND window_start = ?",
+                params,
+            )
+            count = int(row["count"] if row else 1)
+        else:
+            try:
+                db.execute(
+                    "INSERT INTO dm_spam_counters "
+                    "(id, cache_key, window_start, count) "
+                    "VALUES (?, ?, ?, 1)",
+                    (generate_id(), key, window_start),
+                )
+                count = 1
+            except Exception as e:
+                if not _is_unique_violation(e):
+                    raise
+                # Another worker inserted the row between our UPDATE and
+                # INSERT; re-apply as an UPDATE so its increment is not lost.
+                db.execute(update, params)
+                row = db.fetch_one(
+                    "SELECT count FROM dm_spam_counters "
+                    "WHERE cache_key = ? AND window_start = ?",
+                    params,
+                )
+                count = int(row["count"] if row else 1)
+
+        # Sweep AFTER recording so the table is left within its cap (TTL-like
+        # window expiry + hard bound) on every call, not one call late.
+        AtomicWindowCounter._sweep_shared(db, now_s)
+        return count <= int(limit)
 
     @staticmethod
     def _record_local(key: str, now_s: float, window_s: int, limit: int) -> bool:
@@ -202,6 +601,9 @@ class DMSpamDetector:
     def __init__(self, db, auth_module=None):
         self._db = db
         self._auth = auth_module
+        # The counter is process-wide (one detector graph per worker); bind the
+        # shared DB so a Valkey outage still yields one global limit.
+        _COUNTER.configure(db)
 
     def _get_timestamp(self) -> int:
         return timestamp_ms()
@@ -374,6 +776,10 @@ class DMSpamDetector:
             content = ""
         elif not isinstance(content, str):
             content = str(content)
+        # Truncate before canonicalisation, hashing and pattern matching so a
+        # hostile multi-megabyte message cannot make every check expensive.
+        if len(content) > MAX_DM_CONTENT_LENGTH:
+            content = content[:MAX_DM_CONTENT_LENGTH]
         canonical = _canonical_text(content)
 
         filters = self._get_user_filters(recipient_id, sender_id)
@@ -385,9 +791,19 @@ class DMSpamDetector:
         rate_limit = self.DEFAULT_RATE_LIMIT
         rate_window = self.DEFAULT_RATE_WINDOW
         if rate_filter:
-            rate_limit = int(rate_filter.get("threshold", self.DEFAULT_RATE_LIMIT))
-            rate_window = int(
-                rate_filter.get("window_seconds", self.DEFAULT_RATE_WINDOW)
+            rate_limit = _bounded_filter_int(
+                rate_filter.get("threshold"),
+                "rate threshold",
+                1,
+                MAX_FILTER_THRESHOLD,
+                self.DEFAULT_RATE_LIMIT,
+            )
+            rate_window = _bounded_filter_int(
+                rate_filter.get("window_seconds"),
+                "rate window",
+                1,
+                MAX_FILTER_WINDOW_SECONDS,
+                self.DEFAULT_RATE_WINDOW,
             )
 
         # New users get stricter limits
@@ -415,11 +831,19 @@ class DMSpamDetector:
         dup_threshold = self.DEFAULT_DUPLICATE_THRESHOLD
         dup_window = self.DEFAULT_DUPLICATE_WINDOW
         if duplicate_filter:
-            dup_threshold = int(
-                duplicate_filter.get("threshold", self.DEFAULT_DUPLICATE_THRESHOLD)
+            dup_threshold = _bounded_filter_int(
+                duplicate_filter.get("threshold"),
+                "duplicate threshold",
+                1,
+                MAX_FILTER_THRESHOLD,
+                self.DEFAULT_DUPLICATE_THRESHOLD,
             )
-            dup_window = int(
-                duplicate_filter.get("window_seconds", self.DEFAULT_DUPLICATE_WINDOW)
+            dup_window = _bounded_filter_int(
+                duplicate_filter.get("window_seconds"),
+                "duplicate window",
+                1,
+                MAX_FILTER_WINDOW_SECONDS,
+                self.DEFAULT_DUPLICATE_WINDOW,
             )
 
         dup_ok = _COUNTER.record_and_count(
@@ -454,11 +878,12 @@ class DMSpamDetector:
             if not canonical_pattern:
                 continue
             try:
-                # Case-insensitive fnmatch via fnmatchcase on canonical
-                # (casefolded) strings: deterministic on every OS
-                # (fnmatch() alone defers to os.path.normcase, which differs
-                # per platform).
-                matched = fnmatch.fnmatchcase(canonical, canonical_pattern)
+                # Case-insensitive glob matching on canonical (casefolded)
+                # strings: deterministic on every OS (fnmatch() alone defers
+                # to os.path.normcase, which differs per platform). The
+                # recipient-controlled pattern goes through the linear-time
+                # _safe_fnmatchcase, never a raw backtracking `.*` chain.
+                matched = _safe_fnmatchcase(canonical, canonical_pattern)
             except Exception as e:
                 logger.debug(f"Invalid DM spam pattern skipped: {e}")
                 continue
@@ -669,12 +1094,30 @@ class DMSpamDetector:
         # H6: canonicalize the scope key before matching.
         filter_type = str(filter_type or "rate").strip().casefold() or "rate"
         action = str(action or "warn").strip().casefold() or "warn"
-        threshold = int(threshold)
-        window_seconds = int(window_seconds)
+        if filter_type not in DM_FILTER_TYPES:
+            raise ValueError(f"invalid DM spam filter type: {filter_type!r}")
+        if action not in DM_FILTER_ACTIONS:
+            raise ValueError(f"invalid DM spam filter action: {action!r}")
+        # These are caller-supplied; reject values outside the bounds instead
+        # of silently storing a burst limit that can never trip or one that
+        # grows the local window list forever.
+        threshold = bounded_int(
+            threshold, "threshold", minimum=1, maximum=MAX_FILTER_THRESHOLD
+        )
+        window_seconds = bounded_int(
+            window_seconds,
+            "window_seconds",
+            minimum=1,
+            maximum=MAX_FILTER_WINDOW_SECONDS,
+        )
         if target_user_id is not None:
             target_user_id = int(target_user_id)
         if pattern is not None:
             pattern = str(pattern)
+            if len(pattern) > MAX_FILTER_PATTERN_LENGTH:
+                raise ValueError(
+                    f"pattern exceeds {MAX_FILTER_PATTERN_LENGTH} characters"
+                )
         now = self._get_timestamp()
 
         self._ensure_filter_scope_uniqueness()

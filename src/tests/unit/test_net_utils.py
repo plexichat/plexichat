@@ -1,9 +1,19 @@
 """Targeted tests for ``src.utils.net`` — trusted-proxy matching and client-IP extraction."""
 
+import copy
+
 import pytest
 
 import utils.config as config
 from src.utils.net import _ip_matches_trusted, get_client_ip
+
+
+@pytest.fixture(autouse=True)
+def _restore_api_config():
+    """``config.set("api", ...)`` replaces the whole section; restore it."""
+    before = copy.deepcopy(config.get("api", {}))
+    yield
+    config.set("api", before)
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +63,7 @@ def test_ip_matches_trusted(ip, proxies, expected):
 
 def test_ip_matches_trusted_type_error_proxies():
     # Non-list containers should not raise (defensive).
-    assert _ip_matches_trusted("10.0.0.5", ("10.0.0.0/8",)) is True
+    assert _ip_matches_trusted("10.0.0.5", ("10.0.0.0/8",)) is True  # pyright: ignore[reportArgumentType]
 
 
 # ---------------------------------------------------------------------------

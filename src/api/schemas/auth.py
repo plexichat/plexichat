@@ -5,14 +5,33 @@ Auth schemas - Request/response models for authentication endpoints.
 from typing import Optional, List
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from .policy_types import UIText
+from .url_types import HttpUrl
 
 from .common import SnowflakeID
+
+
+#: Structural ceiling for a password carried in a request body. The configurable
+#: policy (12..128 characters by default) is the real acceptance rule and is
+#: enforced in ``core.auth.passwords``; this bound only prevents an arbitrarily
+#: large value (the API accepts bodies up to 10 MB) from reaching a password
+#: hasher or verifier before the policy check runs.
+MAX_PASSWORD_INPUT_LENGTH = 1024
+
+#: Structural ceiling for a login identifier. The field accepts either a
+#: username (bounded to 32 at registration) or an email address (254 per
+#: RFC 5321 and ``MAX_EMAIL_LENGTH``); the larger value is used so a valid
+#: email login is not refused. Without a ceiling a multi-megabyte value is
+#: materialized by Pydantic and pushed through the username-blacklist and DB
+#: lookup paths before rate limiting or credential checks can reject it.
+MAX_LOGIN_IDENTIFIER_LENGTH = 254
 
 
 class RegisterRequest(BaseModel):
     username: UIText = Field(..., min_length=3, max_length=32, description="Username")
     email: EmailStr = Field(..., description="Email address")
-    password: str = Field(..., description="Password")
+    password: str = Field(
+        ..., min_length=1, max_length=MAX_PASSWORD_INPUT_LENGTH, description="Password"
+    )
     age: Optional[int] = Field(
         None, description="User age (required if age gate enabled in boolean mode)"
     )
@@ -30,8 +49,14 @@ class LoginRequest(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    username: UIText = Field(..., description="Username or email")
-    password: str = Field(..., description="Password")
+    username: UIText = Field(
+        ...,
+        max_length=MAX_LOGIN_IDENTIFIER_LENGTH,
+        description="Username or email",
+    )
+    password: str = Field(
+        ..., min_length=1, max_length=MAX_PASSWORD_INPUT_LENGTH, description="Password"
+    )
     device_fingerprint: Optional[str] = Field(
         None,
         min_length=8,
@@ -156,7 +181,12 @@ class TwoFactorSetupRequest(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    password: str = Field(..., description="Current password for confirmation")
+    password: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="Current password for confirmation",
+    )
 
 
 class TwoFactorSetupResponse(BaseModel):
@@ -184,7 +214,12 @@ class TwoFactorDisableRequest(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    password: str = Field(..., description="Current password")
+    password: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="Current password",
+    )
     code: str = Field(
         ..., min_length=6, max_length=8, description="Current TOTP code or backup code"
     )
@@ -269,7 +304,12 @@ class PasswordResetConfirm(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     token: str = Field(..., description="Reset token from email")
-    new_password: str = Field(..., description="New password")
+    new_password: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="New password",
+    )
 
 
 class OAuthCallbackRequest(BaseModel):
@@ -279,7 +319,7 @@ class OAuthCallbackRequest(BaseModel):
 
     code: str = Field(..., description="OAuth authorization code")
     state: str = Field(..., description="CSRF state token")
-    redirect_uri: str = Field(..., description="OAuth redirect URI")
+    redirect_uri: HttpUrl = Field(..., min_length=1, description="OAuth redirect URI")
     code_verifier: Optional[str] = Field(
         None, description="PKCE code verifier (required if PKCE was used)"
     )

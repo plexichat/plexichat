@@ -3,11 +3,14 @@ import secrets
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from src.core.auth.tokens import is_expired
+
 from .._shared import (
     StashNotFoundError,
     StashPermissionError,
     StashValidationError,
 )
+from ..stash_manager_collections import _require_share_link_issuer_active
 from ..stash_manager_protocol import StashManagerProtocol
 
 
@@ -114,13 +117,27 @@ class ItemTicketMixin(StashManagerProtocol):
             # outstanding tickets even though the recipient holds a valid
             # ticket token.
             link = self._db.fetch_one(
-                "SELECT revoked_at, expires_at FROM stash_share_links WHERE id = ?",
+                "SELECT revoked_at, expires_at, created_by "
+                "FROM stash_share_links WHERE id = ?",
                 (int(share_link_id),),
             )
             if not link or link.get("revoked_at") is not None:
                 raise StashPermissionError("Share link was revoked")
-            if link.get("expires_at") is not None and int(link["expires_at"]) <= now:
+            # Same bounded, fail-closed share-link expiry gate as the
+            # shared resolver: a corrupt/out-of-range expiry must not keep
+            # an outstanding download ticket authorized indefinitely.
+            if link.get("expires_at") is not None and is_expired(
+                link["expires_at"], now
+            ):
                 raise StashPermissionError("Share link has expired")
+            # The link's own flags are not an authorization decision on their
+            # own. An admin lock or deletion freeze writes account_locked /
+            # deletion_status straight into auth_users without touching the
+            # link or the ticket, so re-run the issuer-state gate here: a
+            # ticket minted while the issuer was active must not stay
+            # redeemable after the issuer was disabled. Fails closed on a
+            # missing/malformed issuer id or a state lookup fault.
+            _require_share_link_issuer_active(self._db, link.get("created_by"))
         else:
             self._authorize(item, user_id, "download")
         version_id = row.get("version_id")

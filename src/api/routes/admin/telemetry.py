@@ -2,7 +2,7 @@
 Admin telemetry routes.
 """
 
-from fastapi import APIRouter, Request, HTTPException, Response
+from fastapi import APIRouter, Request, HTTPException, Response, Query
 from typing import Optional
 from datetime import datetime, timezone
 import csv
@@ -17,12 +17,58 @@ from src.api.schemas.admin import (
 )
 from .utils import (
     check_host_restriction,
-    get_admin_from_token,
     require_admin_permission,
 )
 from src.api.schemas.common import ErrorResponse
 from src.core.security.hardening import content_disposition
+from src.core.security.hardening.text import strip_control_characters
 import utils.logger as logger
+
+# Telemetry aggregates contain system-wide endpoint paths, latencies, query
+# counts and error rates. Authentication alone used to be enough to read them:
+# every read endpoint called ``get_admin_from_token`` (which only validates the
+# session) while only the destructive reset checked a permission scope. A
+# low-privilege admin with a valid session could therefore exfiltrate all
+# telemetry. Reads now require the documented "metrics.read" scope, matching
+# the dashboard's other metrics surface.
+_TELEMETRY_READ_SCOPE = "metrics.read"
+
+# Cells in a downloaded CSV are opened in spreadsheets, where a value starting
+# with one of these characters is evaluated as a formula. Stored endpoint
+# strings are untrusted ingest data, so neutralise them before writing them out.
+_CSV_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value) -> str:
+    """Render a value as a literal spreadsheet cell, never as a formula."""
+    if value is None:
+        return ""
+    text = "" if isinstance(value, bool) else str(value)
+    if not text:
+        return text
+    probe = text.lstrip(" \t\r\n")
+    # Quote when either the raw cell or its first non-whitespace character
+    # begins with a spreadsheet formula trigger. Leading tab/CR are unsafe
+    # because spreadsheets strip them before evaluating the remainder.
+    if text[0] in _CSV_FORMULA_LEADS or (probe and probe[0] in _CSV_FORMULA_LEADS):
+        return "'" + text
+    return text
+
+
+def _safe_label(value):
+    """Strip control characters from a free-text telemetry label on read.
+
+    ``endpoint`` and ``method`` in the telemetry store originate from
+    client-supplied request paths and verbs. The dashboard sibling already
+    normalises these same stored columns with ``_safe_label`` before emitting
+    them; the telemetry read/export branches must not be the path that leaks
+    C0/C1, line-separator or bidi characters to an admin or into a CSV cell.
+    ``None`` is preserved so the response shape is unchanged.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
+
 
 router = APIRouter()
 
@@ -38,9 +84,9 @@ router = APIRouter()
 )
 async def get_telemetry_stats(
     request: Request,
-    hours: int = 24,
-    endpoint: Optional[str] = None,
-    source: Optional[str] = None,
+    hours: int = Query(24, ge=1, le=8760),
+    endpoint: Optional[str] = Query(None, max_length=256),
+    source: Optional[str] = Query(None, max_length=64),
 ):
     """
     Retrieve aggregated performance statistics for API endpoints.
@@ -48,7 +94,7 @@ async def get_telemetry_stats(
     Provides latency percentiles, error rates, and database query metrics.
     """
     check_host_restriction(request)
-    get_admin_from_token(request)
+    require_admin_permission(request, _TELEMETRY_READ_SCOPE)
     try:
         from src.core import telemetry
 
@@ -65,8 +111,8 @@ async def get_telemetry_stats(
                     # decoded once at ingest; decoding again corrupts literal
                     # '%' sequences and aliases distinct endpoints. Stats and
                     # export paths now treat stored values identically.
-                    endpoint=s.endpoint,
-                    method=s.method,
+                    endpoint=_safe_label(s.endpoint) or "",
+                    method=_safe_label(s.method) or "",
                     count=s.count,
                     avg_ms=round(s.avg_response_time_ms, 2),
                     min_ms=round(s.min_response_time_ms, 2)
@@ -110,10 +156,10 @@ async def get_telemetry_stats(
 )
 async def get_telemetry_history(
     request: Request,
-    endpoint: str,
-    method: str = "GET",
-    hours: int = 24,
-    bucket_minutes: int = 5,
+    endpoint: str = Query(..., max_length=256),
+    method: str = Query("GET", max_length=16),
+    hours: int = Query(24, ge=1, le=8760),
+    bucket_minutes: int = Query(5, ge=1, le=1440),
 ):
     """
     Retrieve historical latency data for a specific endpoint.
@@ -121,7 +167,7 @@ async def get_telemetry_history(
     Returns data points grouped into time buckets for trend analysis.
     """
     check_host_restriction(request)
-    get_admin_from_token(request)
+    require_admin_permission(request, _TELEMETRY_READ_SCOPE)
     try:
         from src.core import telemetry
 
@@ -184,7 +230,7 @@ async def reset_telemetry_stats(request: Request):
 async def export_telemetry_stats(
     request: Request,
     format: str = "json",
-    hours: int = 24,
+    hours: int = Query(24, ge=1, le=8760),
 ):
     """
     Export system telemetry data in JSON, CSV, or plain text format.
@@ -192,7 +238,7 @@ async def export_telemetry_stats(
     Requires header-based admin authentication.
     """
     check_host_restriction(request)
-    get_admin_from_token(request)
+    require_admin_permission(request, _TELEMETRY_READ_SCOPE)
 
     try:
         from src.core import telemetry
@@ -215,8 +261,8 @@ async def export_telemetry_stats(
                 hours=hours,
                 stats=[
                     TelemetryEndpointStat(
-                        endpoint=s.endpoint,
-                        method=s.method,
+                        endpoint=_safe_label(s.endpoint) or "",
+                        method=_safe_label(s.method) or "",
                         count=s.count,
                         avg_ms=round(s.avg_response_time_ms, 2),
                         min_ms=round(s.min_response_time_ms, 2)
@@ -269,8 +315,8 @@ async def export_telemetry_stats(
             for s in stats:
                 writer.writerow(
                     [
-                        s.endpoint,
-                        s.method,
+                        _csv_cell(_safe_label(s.endpoint)),
+                        _csv_cell(_safe_label(s.method)),
                         s.count,
                         round(s.avg_response_time_ms, 2),
                         round(s.p95_response_time_ms, 2),
@@ -300,7 +346,7 @@ async def export_telemetry_stats(
             lines.append("-" * len(header))
             for s in stats:
                 lines.append(
-                    f"{s.endpoint[:50]:<50} {s.method:<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
+                    f"{(_safe_label(s.endpoint) or '')[:50]:<50} {_safe_label(s.method) or '':<8} {s.count:>8} {s.avg_response_time_ms:>8.1f} {s.p95_response_time_ms:>8.1f} {s.avg_queries:>6.1f} {s.avg_query_time_ms:>8.1f} {s.error_rate:>6.1f}"
                 )
             return Response(
                 content="\n".join(lines),

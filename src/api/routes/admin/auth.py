@@ -14,6 +14,7 @@ from src.api.schemas.admin import (
     AdminBackupCodesResponse,
 )
 from src.api.schemas.common import SuccessResponse, ErrorResponse
+from src.core.security.hardening import HardeningViolation, parse_id
 from .utils import (
     check_host_restriction,
     get_admin_from_token,
@@ -23,6 +24,42 @@ import src.api as api
 import utils.logger as logger
 
 router = APIRouter()
+
+
+# The admin OTP core deliberately returns fine-grained errors (reused TOTP code,
+# reused backup code, missing secret, ...) so operators and regression tests can
+# tell the branches apart. Echoing them verbatim to an unauthenticated caller is
+# a factor-state oracle: "Code already used" confirms a presented code was once
+# valid. The user-facing 2FA route already answers every code failure uniformly;
+# do the same here at the trust boundary. The detailed string stays available
+# internally for logs and tests.
+_ADMIN_OTP_PUBLIC_ERROR = "Invalid OTP code"
+_ADMIN_OTP_DISABLE_PUBLIC_ERROR = "Invalid OTP or password"
+_ADMIN_OTP_THROTTLE_ERROR = "Too many OTP attempts; try again later"
+
+# The login core likewise returns account-state-specific strings ("Invalid
+# credentials" for a missing admin or bad password, "Insecure password hash on
+# file; contact operator" for a legacy credential, and two different throttle
+# messages for the per-IP vs account-scoped lockouts). An unauthenticated caller
+# could enumerate admin usernames and learn their state from the response text.
+# The public user-login route already answers every such failure uniformly; do
+# the same here. The detailed reason stays in the internal audit log and in the
+# core regression tests.
+_ADMIN_LOGIN_PUBLIC_ERROR = "Invalid credentials"
+_ADMIN_LOGIN_THROTTLE_ERROR = "Too many login attempts; try again later"
+
+
+def _otp_failure(error: str | None) -> HTTPException:
+    """Public, uniform HTTP failure for every admin OTP verification error."""
+    if error and "Too many OTP attempts" in error:
+        return HTTPException(
+            status_code=429,
+            detail={"error": {"code": 429, "message": _ADMIN_OTP_THROTTLE_ERROR}},
+        )
+    return HTTPException(
+        status_code=401,
+        detail={"error": {"code": 401, "message": _ADMIN_OTP_PUBLIC_ERROR}},
+    )
 
 
 @router.post(
@@ -53,26 +90,63 @@ async def admin_login(request: Request, login_data: AdminLoginRequest):
 
         # SECURITY: audit every login attempt (success and failure)
         # so that brute-force campaigns and credential-stuffing are
-        # visible in the admin audit trail.
+        # visible in the *queryable* admin audit trail.
+        #
+        # Every failed core login result leaves ``user_id`` at its None
+        # default, so the old ``if ... result.user_id`` gate silently
+        # dropped all rejected attempts. Route failures through the shared
+        # privileged sink instead of a bespoke best-effort logger call:
+        # that sink forces the row into the DB audit table even when an
+        # operator has switched to file-only audit logging.
         try:
             from src.core.admin.logging import get_admin_logger
+            from src.core.admin.permissions import log_admin_action
 
             _admin_db = api.get_db()
-            if _admin_db is not None and result.user_id:
-                get_admin_logger().log_login(
-                    _admin_db,
-                    admin_id=result.user_id,
-                    success=result.success and bool(result.token),
-                    ip_address=client_ip,
-                )
+            _login_ok = bool(result.success and result.token)
+            if _admin_db is not None:
+                if _login_ok:
+                    get_admin_logger().log_login(
+                        _admin_db,
+                        # A successful login always carries the actor; 0 keeps
+                        # the audit row writable if a backend omits it.
+                        admin_id=result.user_id or 0,
+                        success=True,
+                        ip_address=client_ip,
+                    )
+                else:
+                    log_admin_action(
+                        _admin_db,
+                        result.user_id or 0,
+                        "login",
+                        "admin_user",
+                        result.user_id,
+                        None,
+                        client_ip,
+                        status="failed",
+                    )
         except Exception:
             logger.warning("Failed to record admin login audit", exc_info=True)
 
         if not result.success:
-            status_code = 429 if result.rate_limited else 401
+            # Log the detailed core reason for operators, but never let it reach
+            # the caller: the failure's text/status must not reveal whether the
+            # username exists, is locked out, or carries a legacy credential.
+            logger.warning(
+                "Admin login rejected for %r: %s",
+                logger.mask_string(login_data.username),
+                result.error,
+            )
+            if result.rate_limited:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": {"code": 429, "message": _ADMIN_LOGIN_THROTTLE_ERROR}
+                    },
+                )
             raise HTTPException(
-                status_code=status_code,
-                detail={"error": {"code": status_code, "message": result.error}},
+                status_code=401,
+                detail={"error": {"code": 401, "message": _ADMIN_LOGIN_PUBLIC_ERROR}},
             )
         if result.token:
             response = AdminLoginResponse(status="success", token=result.token)
@@ -142,10 +216,30 @@ async def verify_otp(request: Request, otp_data: OTPVerifyRequest):
             else admin.verify_otp(admin_id, otp_data.code, otp_data.challenge_token)
         )
         if not result.success:
-            raise HTTPException(
-                status_code=401,
-                detail={"error": {"code": 401, "message": result.error}},
-            )
+            # A rejected admin OTP challenge (invalid/expired or replayed
+            # token, wrong code, reused code or exhausted budget) is a
+            # security-relevant second-factor refusal. The route used to
+            # answer 401/429 with only the uniform public error, leaving no
+            # operator-trail row. Emit a failed privileged action through the
+            # shared forced sink, with a fixed reason only: no submitted
+            # code, challenge token, email or raw IP.
+            try:
+                from src.core.admin.permissions import log_admin_action
+
+                _otp_db = api.get_db()
+                if _otp_db is not None:
+                    log_admin_action(
+                        _otp_db,
+                        admin_id,
+                        "otp_verify",
+                        "admin_user",
+                        admin_id,
+                        {"reason": "otp_challenge_rejected"},
+                        status="failed",
+                    )
+            except Exception:
+                logger.warning("Failed to record admin OTP audit", exc_info=True)
+            raise _otp_failure(result.error)
 
         response = AdminLoginResponse(status="success", token=result.token)
         if result.requires_password_change:
@@ -247,8 +341,15 @@ async def admin_force_password_change(request: Request, target_admin_id: str):
         from src.core import admin
 
         try:
-            target_id_int = int(target_admin_id)
-        except (TypeError, ValueError):
+            # Route the caller-controlled id through the same ASCII-only,
+            # 64-bit-bounded snowflake gate every other id boundary uses.
+            # Bare ``int()`` accepted Unicode decimal homoglyphs ("١٢٣",
+            # "１２３"), PEP 515 underscores ("1_2" -> 12), signs and values
+            # past 2**63-1, so the id that reached the force-password-change
+            # lookup could differ from the one an ASCII-only validator (proxy,
+            # WAF, log/audit pipeline) read from the same bytes.
+            target_id_int = parse_id(target_admin_id, "admin ID")
+        except (HardeningViolation, TypeError, ValueError):
             raise HTTPException(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "Invalid admin ID"}},
@@ -370,9 +471,11 @@ async def admin_disable_otp(request: Request, body: AdminOTPDisableRequest):
 
     success, message = admin.disable_otp(admin_id, body.current_password, body.code)
     if not success:
+        # Same uniform public message whether the TOTP/backup factor was
+        # invalid, already consumed, or the password was wrong.
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": message}},
+            detail={"error": {"code": 400, "message": _ADMIN_OTP_DISABLE_PUBLIC_ERROR}},
         )
     return SuccessResponse(success=True, message="OTP disabled successfully")
 

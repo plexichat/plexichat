@@ -20,6 +20,11 @@ from ._shared import (
     _WORKBOOK_SESSIONS,
 )
 
+# SQLite's default maximum is 999 host parameters. Keep every batched IN list
+# well below it (and bounded for the PostgreSQL engine too) so a wide viewport
+# never has to be split into an unbounded number of round trips.
+_SEGMENT_COLUMN_CHUNK = 500
+
 
 class SumManagerViewport(SumManagerProtocol):
     def _read_viewport_solo(
@@ -116,29 +121,12 @@ class SumManagerViewport(SumManagerProtocol):
                 int(used["max_col"]) + 1 if used and used["max_col"] is not None else 0
             )
 
-            hidden_rows = []
+            hidden_rows: List[int] = []
             if filters:
-                by_row = {}
+                by_row: Dict[int, List[Dict[str, Any]]] = {}
                 for cell in cells:
                     by_row.setdefault(int(cell["row"]), []).append(cell)
-                visible = {}
-                for row_index in sorted(by_row):
-                    row_cells = by_row[row_index]
-                    matches = True
-                    for criterion in filters:
-                        column_index = int(criterion["column"])
-                        cell = next(
-                            (c for c in row_cells if int(c["column"]) == column_index),
-                            None,
-                        )
-                        value = self._filter_cell_value(cell)
-                        if not self._matches_filter(
-                            value, criterion["operator"], criterion.get("value")
-                        ):
-                            matches = False
-                            break
-                    visible[row_index] = matches
-                hidden_rows = [r for r in sorted(by_row) if not visible[r]]
+                hidden_rows = self._hidden_rows_for_filters(by_row, filters)
 
             metadata = self._read_viewport_metadata(
                 conn, str(sheet_id), row_start, row_end, column_start, column_end
@@ -176,6 +164,40 @@ class SumManagerViewport(SumManagerProtocol):
                 self._close_sqlite_memory(connection)
             else:
                 self._close_sqlite(connection, path)
+
+    @staticmethod
+    def _hidden_rows_for_filters(
+        by_row: Dict[int, List[Dict[str, Any]]],
+        filters: List[Dict[str, Any]],
+    ) -> List[int]:
+        """Return the rows failing any criterion, ordering them only once.
+
+        Both viewport read paths used to call ``sorted(by_row)`` twice per
+        request -- once to walk the criteria and once to collect the hidden
+        rows -- and linearly rescan a row's cells for every criterion.  With
+        the 5,000-cell viewport cap and up to 50 criteria that was repeated
+        sorting plus O(rows * criteria * cells_per_row) ``int()`` conversions
+        on a single poll.  Build one ordered row list and a column index per
+        row so the work is O(cells + rows * criteria).  The shared
+        ``_filter_cell_value`` / ``_matches_filter`` helpers are unchanged, so
+        filter semantics stay identical.
+        """
+        ordered_rows = sorted(by_row)
+        hidden_rows: List[int] = []
+        for row_index in ordered_rows:
+            by_column = {int(cell["column"]): cell for cell in by_row[row_index]}
+            matches = True
+            for criterion in filters:
+                cell = by_column.get(int(criterion["column"]))
+                value = SumManagerViewport._filter_cell_value(cell)
+                if not SumManagerViewport._matches_filter(
+                    value, criterion["operator"], criterion.get("value")
+                ):
+                    matches = False
+                    break
+            if not matches:
+                hidden_rows.append(row_index)
+        return hidden_rows
 
     @staticmethod
     def _filter_cell_value(cell: Optional[Dict[str, Any]]) -> Any:
@@ -486,32 +508,59 @@ class SumManagerViewport(SumManagerProtocol):
                 "SELECT row_index, column_index, value_type, value_json, formula, style_json, revision FROM sum_cells WHERE sheet_id = ? AND row_index >= ? AND row_index < ? AND column_index >= ? AND column_index < ? ORDER BY row_index, column_index",
                 (str(sheet_id), row_start, row_end, column_start, column_end),
             ).fetchall()
-            # Check for segment-backed columns and merge with sparse cells
+            # Check for segment-backed columns and merge with sparse cells.
+            # This used to issue one SELECT per column in the viewport range --
+            # a classic N+1 on a hot poll path (a 100-column view paid 100
+            # round trips). Fetch every requested column in bounded IN chunks
+            # instead. ``sheet_id`` stays in the predicate and only column ids
+            # from this authorized sheet's requested range are bucketed, so a
+            # batch can never pull in another sheet's (or user's) segments.
             segment_map: Dict[int, Dict[int, Dict[str, Any]]] = {}
-            for col_idx in range(column_start, column_end):
+            column_ids = [str(col) for col in range(column_start, column_end)]
+            for chunk_start in range(0, len(column_ids), _SEGMENT_COLUMN_CHUNK):
+                chunk = column_ids[chunk_start : chunk_start + _SEGMENT_COLUMN_CHUNK]
+                placeholders = ", ".join("?" for _ in chunk)
+                requested = {int(col) for col in chunk}
+                params: List[Any] = [str(sheet_id), row_start, row_end]
+                params.extend(chunk)
                 try:
                     seg_rows = connection.execute(
-                        "SELECT segment_id, compressed_values FROM sum_column_segments "
-                        "WHERE sheet_id = ? AND column_id = ? AND row_end > ? AND row_start < ?",
-                        (str(sheet_id), str(col_idx), row_start, row_end),
+                        "SELECT column_id, segment_id, compressed_values "
+                        "FROM sum_column_segments "
+                        f"WHERE sheet_id = ? AND row_end > ? AND row_start < ? "
+                        f"AND column_id IN ({placeholders})",
+                        tuple(params),
                     ).fetchall()
-                    if seg_rows:
-                        col_cells = {}
-                        for seg_row in seg_rows:
-                            decoded = SegmentEncoder.decode_segment(
-                                seg_row["compressed_values"]
-                            )
-                            for cell in decoded.get("cells", []) or []:
-                                if not isinstance(cell, dict):
-                                    continue
-                                r = int(cell.get("row_index", cell.get("row", 0)))
-                                if row_start <= r < row_end:
-                                    col_cells[r] = cell
-                        segment_map[col_idx] = col_cells
                 except Exception as segment_error:
                     import utils.logger as logger
 
-                    logger.debug(f"sum viewport segment decode failed: {segment_error}")
+                    logger.debug(f"sum viewport segment lookup failed: {segment_error}")
+                    continue
+                for seg_row in seg_rows:
+                    try:
+                        col_idx = int(seg_row["column_id"])
+                    except (TypeError, ValueError):
+                        continue
+                    if col_idx not in requested:
+                        continue
+                    try:
+                        decoded = SegmentEncoder.decode_segment(
+                            seg_row["compressed_values"]
+                        )
+                    except Exception as segment_error:
+                        import utils.logger as logger
+
+                        logger.debug(
+                            f"sum viewport segment decode failed: {segment_error}"
+                        )
+                        continue
+                    col_cells = segment_map.setdefault(col_idx, {})
+                    for cell in decoded.get("cells", []) or []:
+                        if not isinstance(cell, dict):
+                            continue
+                        r = int(cell.get("row_index", cell.get("row", 0)))
+                        if row_start <= r < row_end:
+                            col_cells[r] = cell
             # Merge: segment cells fill gaps, sparse cells take precedence.
             # Merged rows are plain dicts keyed like the sqlite rows
             # (subscriptable via ``row["column"]``); the merged list is
@@ -594,26 +643,7 @@ class SumManagerViewport(SumManagerProtocol):
                 by_row: Dict[int, List[Dict[str, Any]]] = {}
                 for cell in cells:
                     by_row.setdefault(int(cell["row"]), []).append(cell)
-                visible: Dict[int, bool] = {}
-                for row_index in sorted(by_row):
-                    row_cells = by_row[row_index]
-                    matches = True
-                    for criterion in normalized_filters:
-                        column_index = int(criterion["column"])
-                        cell: Optional[Dict[str, Any]] = next(
-                            (c for c in row_cells if int(c["column"]) == column_index),
-                            None,
-                        )
-                        value = self._filter_cell_value(cell)
-                        if not self._matches_filter(
-                            value, criterion["operator"], criterion.get("value")
-                        ):
-                            matches = False
-                            break
-                    visible[row_index] = matches
-                hidden_rows = [
-                    row_index for row_index in sorted(by_row) if not visible[row_index]
-                ]
+                hidden_rows = self._hidden_rows_for_filters(by_row, normalized_filters)
 
             metadata = self._read_viewport_metadata(
                 connection,

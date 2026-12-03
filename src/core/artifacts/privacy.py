@@ -11,6 +11,7 @@ link to that content is gone.
 """
 
 import json
+from functools import lru_cache
 from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
@@ -47,6 +48,22 @@ _VOICE_CALL_COLUMNS: Tuple[str, ...] = (
 )
 
 
+@lru_cache(maxsize=None)
+def _column_positions(columns: Tuple[str, ...]) -> Dict[str, int]:
+    """Map each column name to its first position, built in one pass.
+
+    ``columns.index(key)`` returned the *first* occurrence, so a duplicate
+    name keeps the earlier slot: ``setdefault`` rather than the last-write
+    value of a plain ``{name: i for i, name in enumerate(columns)}`` map.
+    The column tuples are module constants reused by every row of a DSAR
+    anonymization sweep, so the map is built once per tuple and cached.
+    """
+    positions: Dict[str, int] = {}
+    for position, name in enumerate(columns):
+        positions.setdefault(name, position)
+    return positions
+
+
 def _row_get(
     row: Any, key: str, default: Any = None, columns: Tuple[str, ...] = ()
 ) -> Any:
@@ -65,10 +82,11 @@ def _row_get(
         except Exception:
             return default
     if isinstance(row, (list, tuple)):
-        if columns and key in columns:
-            idx = columns.index(key)
-            if idx < len(row):
-                return row[idx]
+        if columns:
+            positions = _column_positions(tuple(columns))
+            position = positions.get(key)
+            if position is not None and position < len(row):
+                return row[position]
         return default
     return getattr(row, key, default)
 

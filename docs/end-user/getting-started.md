@@ -21,11 +21,12 @@ If you are locked out after too many failed attempts, wait for the lockout perio
 ## First boot: the built-in admin account
 
 A fresh server creates the built-in `admin` account automatically. The
-generated password is printed **once** to the server console and is never
-stored in plaintext on disk or in logs. Save it when it appears, log in,
-change the password, and enable 2FA. Headless installs can opt in to a
-secure `0600` credential file by setting `PLEXICHAT_SAVE_ADMIN_CREDENTIALS=1`
-before first boot — see
+generated password is printed **once** to the server console and, by default,
+written to a `0600` credential file (`~/.plexichat/admin_credentials.txt`);
+it is never written to logs. Save it when it appears, log in, change the
+password, and enable 2FA. To keep the plaintext off disk, set
+`PLEXICHAT_NO_SAVE_ADMIN_CREDENTIALS=1` before first boot — the password is
+still printed once. See
 [Admin security](../admin/security.md#bootstrap-administrator-credentials).
 
 ## Set up your profile

@@ -192,10 +192,27 @@ def validate_permissions(
             if perm in BOT_RESTRICTED_PERMISSIONS:
                 issues.append(f"Bots cannot have permission: {perm}")
 
-            # Check wildcard grants of restricted permissions
-            if perm == "*" or perm.endswith(".*"):
-                for restricted in BOT_RESTRICTED_PERMISSIONS:
-                    if restricted.startswith(perm.replace(".*", "")):
+            # Check wildcard grants of restricted permissions.
+            #
+            # The namespace a wildcard grants is the literal text before its
+            # trailing ".*"; the full wildcard "*" has the empty namespace.
+            # Two forms grant *every* scope (including admin.system): "*" and
+            # "*.*" -- has_permission() honours the latter through its own
+            # parts loop when checking for "*" (the generic admin gate). An
+            # empty namespace (".*") is treated the same way, fail closed.
+            # Neither may ever be delegated to a bot. For ordinary namespaces
+            # require a dot boundary so "bot.*" cannot be mistaken for
+            # "bots.*" (the old startswith check had no such boundary).
+            namespace = (
+                "" if perm == "*" else (perm[:-2] if perm.endswith(".*") else None)
+            )
+            if namespace is not None:
+                for restricted in sorted(BOT_RESTRICTED_PERMISSIONS):
+                    if (
+                        namespace in ("", "*")
+                        or restricted == namespace
+                        or restricted.startswith(namespace + ".")
+                    ):
                         issues.append(
                             f"Bots cannot have permission: {restricted} (via {perm})"
                         )

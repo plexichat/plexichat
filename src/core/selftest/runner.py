@@ -37,6 +37,33 @@ from .services.static_client import StaticClientTester
 from .services.docs import DocsTester
 from .services.report import ReportGenerator
 from .services.memory import RamMonitor
+from .config_guard import sanitize_selftest_config
+
+
+def _log_selftest_target(base_url: object) -> None:
+    """Log the self-test target URL without its userinfo/query/fragment.
+
+    ``--base-url`` / the remote-status base URL is operator-supplied and can
+    carry HTTP userinfo (``https://svc:PASSWORD@selftesthost``). The startup
+    ``Target:`` banner used to interpolate it verbatim, writing the password
+    to the log sink. Route it through the shared ``redact_url`` helper so
+    credentials, query and fragment never reach the log while the scheme,
+    host and path stay visible.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    logger.info(
+        f"Target: {redact_url(base_url if isinstance(base_url, str) else str(base_url or ''))}"
+    )
+
+
+# Deferred destructive routes whose action is approval-gated (see
+# ``APPROVAL_REQUIRED_ACTIONS``). Those gates bind the approval to the exact
+# target and to the acting admin, so the runner runs the real ceremony before
+# exercising the route rather than reporting the gate's 403 preamble.
+_APPROVAL_GATED_DESTRUCTIVE = {
+    "/api/v1/admin/users/{user_id}/force-purge": "users.force_purge",
+}
 
 
 class SelfTestRunner:
@@ -55,7 +82,12 @@ class SelfTestRunner:
 
         # Status mode runs without app config (it can target a remote
         # deployment): no config lookups here.
-        selftest_cfg = {} if status_only else config.get("selftest", {})
+        # The selftest config is admin/operator supplied. Normalize it at the
+        # boundary so no template payload, code-execution marker or arbitrary
+        # journal path can reach the runner's path/body/worker sinks.
+        selftest_cfg = (
+            {} if status_only else sanitize_selftest_config(config.get("selftest", {}))
+        )
         self.status_only = status_only
         # Opt-in check, run on its own (``run_purge_residue``) rather than as
         # part of the default suite: it purges an account.
@@ -202,7 +234,7 @@ class SelfTestRunner:
         self.ram_monitor.start()
         logger.info("=" * 60)
         logger.info("ACCOUNT-PURGE RESIDUE CHECK (opt-in)")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
         try:
             self.cleanup.pre_test_cleanup()
@@ -218,6 +250,16 @@ class SelfTestRunner:
             if not self.setup.login_main_user():
                 logger.error("Purge-residue check: admin login failed")
                 return False
+            # ``users.force_purge`` is approval-gated and needs two distinct
+            # approvers besides the executing admin. The endpoint sweep is
+            # skipped in this mode, so seed the co-approver admins here -- the
+            # ceremony must run for real, not fall back to a bypass.
+            self.setup.create_other_user()
+            if self.ctx.test_other_user_id:
+                self.setup.setup_other_admin_user()
+            self.setup.create_third_user()
+            if self.ctx.test_third_user_id:
+                self.setup.promote_third_to_support_admin()
             self.endpoints.test_purge_residue()
             self.cleanup.cleanup_test_data()
             return self.report.report_summary()
@@ -250,7 +292,7 @@ class SelfTestRunner:
         self.ctx.start_time = time.time()
         logger.info("=" * 60)
         logger.info("STATUS CHECK (read-only, unauthenticated)")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
 
         for result in run_status_checks(self.ctx.base_url):
@@ -269,7 +311,7 @@ class SelfTestRunner:
         self.ram_monitor.start()
         logger.info("=" * 60)
         logger.info("STARTING API SELF-TEST SUITE")
-        logger.info(f"Target: {self.ctx.base_url}")
+        _log_selftest_target(self.ctx.base_url)
         logger.info("=" * 60)
 
         # 1. Discover Routes (and fetch OpenAPI spec)
@@ -419,6 +461,12 @@ class SelfTestRunner:
             "POST:/api/v1/admin/migrations/emergency-override",
             "POST:/api/v1/admin/search/reindex",
             "POST:/api/v1/admin/search/reindex/standalone",
+            # The per-conversation reindex is approval-gated on the exact
+            # "search.reindex" action and target id, so the generic fuzzer's
+            # bare POST is always refused with 403. The four-eyes ceremony is
+            # covered by test_admin_reindex_conversation_four_eyes_gate.py;
+            # excluding it keeps the gate intact and removes a false failure.
+            "POST:/api/v1/admin/search/reindex/conversation/{conversation_id}",
         ]:
             excluded.add(_ep)
 
@@ -632,6 +680,32 @@ class SelfTestRunner:
             ):
                 self._stabilize_thread(test_path)
             self.endpoints.test_endpoint(method, test_path, route, use_other)
+            # Two auth mutations legitimately revoke the bearer this loop keeps
+            # using, so the main session must be restored before the remaining
+            # endpoints run:
+            #   * changing the acting admin's password revokes its sessions
+            #     (the suite rotates to the value it already holds, see
+            #     data/bodies.py);
+            #   * untrusting a device revokes every session minted from it, and
+            #     setup deliberately logs the main session in from the seeded
+            #     test device so the device endpoints have a real fingerprint.
+            # Re-login restores one live token instead of cascading 401s through
+            # the rest of the suite. The server-side revocations are correct and
+            # are deliberately left intact.
+            if test_path.endswith(("/admin/auth/change-password", "/devices/untrust")):
+                from src.core.selftest.services.approval_ceremony import (
+                    ensure_user_session as _ensure_session,
+                )
+
+                _main_username = self.ctx.config.get("test_user", {}).get(
+                    "username", "selftest_admin"
+                )
+                if not _ensure_session(self.ctx, self.ctx.session, _main_username):
+                    logger.warning(
+                        "Session not re-established after %s; later requests "
+                        "will report 401",
+                        test_path,
+                    )
 
         parallel_gets = [item for item in work_items if item[0] == "GET"]
         if parallel_gets:
@@ -742,14 +816,44 @@ class SelfTestRunner:
             logger.info(
                 "Executing deferred destructive endpoints (targeting other user)..."
             )
+            # ``users.force_purge`` destroys its target, so any later route that
+            # addresses the same account would 404. Run it after every other
+            # deferred destructive endpoint; the sort is stable, so the
+            # remaining order (lock -> unlock -> force-logout, ...) is kept.
+            deferred_destructive.sort(
+                key=lambda route: route["path"] in _APPROVAL_GATED_DESTRUCTIVE
+            )
             for route in deferred_destructive:
                 method = route["method"]
                 path = route["path"]
                 test_path = path
+                target_user_id = None
                 for p_name in re.findall(r"\{([a-zA-Z0-9_]+)\}", path):
-                    test_path = test_path.replace(
-                        f"{{{p_name}}}", self.data.get_param_value(p_name, path)
-                    )
+                    value = self.data.get_param_value(p_name, path)
+                    if p_name == "user_id":
+                        target_user_id = value
+                    test_path = test_path.replace(f"{{{p_name}}}", value)
+                # ``users.force_purge`` is approval-gated and binds the approval
+                # to this exact target and acting admin, so run the real
+                # multi-admin ceremony first (as the purge-residue flow does)
+                # instead of reporting the gate's 403 preamble as a failure.
+                action_type = _APPROVAL_GATED_DESTRUCTIVE.get(path)
+                if action_type and target_user_id:
+                    try:
+                        from src.core.selftest.services.approval_ceremony import (
+                            run_ceremony,
+                        )
+
+                        run_ceremony(
+                            self.ctx,
+                            action_type,
+                            target_id=int(target_user_id),
+                            requester_is_executor=True,
+                        )
+                    except Exception as ceremony_error:
+                        logger.warning(
+                            f"Approval ceremony for {path} failed: {ceremony_error}"
+                        )
                 self.endpoints.test_endpoint(method, test_path, route)
 
         # 8. Explicit bot server flow (standalone already ran it before

@@ -3,11 +3,25 @@
 import os
 import tempfile
 
-import utils.config as config
-import utils.logger as logger
-import utils.version as version
-from src.core.auth import passwords as _auth_passwords
-from src.core.database import Database
+# Isolate the real home/keyring tree BEFORE importing any application module.
+# Several modules capture ``Path.home() / ".plexichat" / "data"`` in a
+# module-level constant at import time -- notably
+# channel_ratchet.manager._DEFAULT_RATCHET_KEYRING_PATH. Importing them while
+# HOME still points at the real account freezes the production keyring path,
+# so every fixture that builds a MessagingManager (and other config-driven
+# DSAR/audit defaults that read Path.home() directly) would try to decrypt the
+# stale ~/.plexichat/data/message_keyring.json. This conftest-only shim keeps
+# the real keyring out of the test process; production keyring handling is
+# unchanged.
+_test_home_dir = tempfile.mkdtemp()
+os.environ["HOME"] = _test_home_dir
+os.environ["USERPROFILE"] = _test_home_dir
+
+import utils.config as config  # noqa: E402
+import utils.logger as logger  # noqa: E402
+import utils.version as version  # noqa: E402
+from src.core.auth import passwords as _auth_passwords  # noqa: E402
+from src.core.database import Database  # noqa: E402
 
 # Notification fan-out (send-path mention notifications) runs on a background
 # consumer in production. Under pytest it must complete inline so tests can

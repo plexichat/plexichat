@@ -4,13 +4,14 @@ User Settings routes - Cloud-synced key-value store for user preferences.
 
 import json
 from typing import Dict, Any, Optional
-from fastapi import APIRouter, HTTPException, Depends, Body
+from fastapi import APIRouter, HTTPException, Depends, Body, Path
 
 import src.api as api
 from src.core.database.cache.decorators import cached
 from src.core.database.cache.operations import invalidate_cached, invalidate_pattern
 from src.core.database.cache.serialization import generate_cache_key
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.api.schemas.settings import (
     SettingValue,
     SettingResponse,
@@ -26,6 +27,7 @@ from src.core.settings.exceptions import (
     SettingsKeyReserved,
     SettingsBulkLimitExceeded,
 )
+from src.core.security.hardening import parse_id
 
 import utils.logger as logger
 
@@ -37,6 +39,56 @@ _SERVER_SETTING_KEYS = {"_focused_channel"}
 
 # Setting keys whose dedicated read caches must be invalidated on write.
 _PROFILE_VISIBILITY_KEY = "profile_visibility"
+
+# ``failures`` is a 200 response body returned straight to the caller; no HTTP
+# error middleware scrubs it. A settings exception's ``str(e)`` can embed
+# internal limits and validation detail, so keep the detail in the server log
+# and return a stable, per-class client message instead (CWE-209).
+_CLIENT_SETTINGS_ERRORS = {
+    "SettingsLimitExceeded": "Settings limit exceeded",
+    "SettingsKeyTooLong": "Invalid setting key",
+    "SettingsKeyInvalid": "Invalid setting key",
+    "SettingsValueTooLong": "Setting value is too long",
+    "SettingsKeyReserved": "Reserved setting key",
+    "SettingsBulkLimitExceeded": "Bulk update limit exceeded",
+}
+_CLIENT_SETTINGS_ERROR = "Invalid setting"
+
+
+def _safe_settings_error(exc: Exception) -> str:
+    """Return a client-safe bulk-settings failure message, never ``str(exc)``."""
+    return _CLIENT_SETTINGS_ERRORS.get(type(exc).__name__, _CLIENT_SETTINGS_ERROR)
+
+
+def _parse_focus_id(value, field: str):
+    """Parse an optional focused channel/server id at the HTTP boundary.
+
+    The ``_focused_channel`` payload is JSON supplied by the caller. Coercing
+    its ids with a bare ``int()`` accepted Unicode decimal homoglyphs
+    (``"٤٢"``/``"４２"`` -> ``42``), PEP-515 separators (``"1_0"`` -> ``10``),
+    signs and values past the 63-bit snowflake ceiling. Those values are stored
+    in Valkey and merged into the caller's presence payload as
+    ``current_channel_id``/``current_server_id``, which is broadcast to other
+    users and consumed by notification suppression. A parser differential
+    between this write path and the snowflake-aware consumers means a client or
+    a downstream service can read a different id than the one validated here.
+
+    Reuse the shared ASCII-only, range-bounded gate so every consumer sees the
+    same canonical positive snowflake (or ``None`` when focus is cleared).
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "" or text == "0":
+            return None
+    elif value == 0:
+        # ``0`` is the documented "clear the focus" sentinel. bool is an int
+        # subclass; ``False`` must not be silently accepted as a clear.
+        if isinstance(value, bool):
+            return parse_id(value, field)
+        return None
+    return parse_id(value, field)
 
 
 def _invalidate_feature_caches(user_id: int, keys) -> None:
@@ -105,7 +157,12 @@ def _invalidate_user_settings_cache(
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-@cached(ttl=60, prefix="user_settings_all_api")
+@cached(
+    ttl=60,
+    prefix="user_settings_all_api",
+    key_builder=authenticated_cache_key("user_settings_all_api"),
+    l1_ttl=2,
+)
 def get_all_settings(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SettingsResponse:
@@ -114,6 +171,7 @@ def get_all_settings(
 
     Returns all key-value pairs stored for the user.
     """
+    require_user_token(current_user)
     settings_module = api.get_settings()
     if not settings_module:
         logger.error("Settings module not available")
@@ -164,6 +222,7 @@ async def bulk_update_settings(
     and total payload size) and committed atomically: either every standard
     setting lands or none does.
     """
+    require_user_token(current_user)
     settings_module = api.get_settings()
     presence_module = api.get_presence()
 
@@ -224,13 +283,17 @@ async def bulk_update_settings(
                 if key == "_focused_channel" and presence_module:
                     try:
                         data = json.loads(value)
-                        cid = data.get("channel_id")
-                        sid = data.get("server_id")
+                        if not isinstance(data, dict):
+                            raise ValueError(
+                                "_focused_channel payload must be an object"
+                            )
+                        cid = _parse_focus_id(data.get("channel_id"), "channel_id")
+                        sid = _parse_focus_id(data.get("server_id"), "server_id")
 
                         presence_module.set_focused_channel(
                             current_user.user_id,
-                            channel_id=int(cid) if cid and str(cid) != "0" else None,
-                            server_id=int(sid) if sid and str(sid) != "0" else None,
+                            channel_id=cid,
+                            server_id=sid,
                         )
                         # Persist so GET /_focused_channel stays consistent with PUT.
                         settings_module.set_server_setting(
@@ -264,7 +327,7 @@ async def bulk_update_settings(
                 )
                 # Atomic: nothing from the standard batch was committed.
                 for key in standard_items:
-                    failures[key] = str(e)
+                    failures[key] = _safe_settings_error(e)
             except Exception:
                 logger.error(
                     f"Bulk update failed for user {current_user.user_id}",
@@ -302,7 +365,14 @@ async def bulk_update_settings(
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-@cached(ttl=60, prefix="user_setting_api")
+# Partition the cache by credential, not just user id: a bot token carries its
+# owner's ``user_id``, so the default key would let a warm owner entry be served
+# to the bot without the handler body (and its guard) ever running.
+@cached(
+    ttl=60,
+    prefix="user_setting_api",
+    key_builder=authenticated_cache_key("user_setting_api"),
+)
 def get_setting(
     key: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> SettingResponse:
@@ -311,6 +381,7 @@ def get_setting(
 
     Returns the setting value and metadata.
     """
+    require_user_token(current_user)
     settings_module = api.get_settings()
     if not settings_module:
         logger.error("Settings module not available")
@@ -365,13 +436,16 @@ def get_setting(
     },
 )
 async def set_setting(
-    key: str, body: SettingValue, current_user: TokenInfo = Depends(get_current_user)
+    key: str = Path(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$"),
+    body: SettingValue = Body(...),
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> SettingResponse:
     """
     Set a setting value.
 
     Creates or updates the setting with the given key.
     """
+    require_user_token(current_user)
     settings_module = api.get_settings()
     if not settings_module:
         logger.error("Settings module not available")
@@ -388,19 +462,29 @@ async def set_setting(
         if presence_module:
             try:
                 data = json.loads(body.value)
-                cid = data.get("channel_id")
-                sid = data.get("server_id")
+                if not isinstance(data, dict):
+                    raise ValueError("_focused_channel payload must be an object")
+                cid = _parse_focus_id(data.get("channel_id"), "channel_id")
+                sid = _parse_focus_id(data.get("server_id"), "server_id")
 
                 presence_module.set_focused_channel(
                     current_user.user_id,
-                    channel_id=int(cid) if cid and str(cid) != "0" else None,
-                    server_id=int(sid) if sid and str(sid) != "0" else None,
+                    channel_id=cid,
+                    server_id=sid,
                 )
-                # Persist so GET /_focused_channel returns the same value.
-                setting = settings_module.set_server_setting(
-                    current_user.user_id, key, body.value
-                )
-                _invalidate_user_settings_cache(current_user, keys=[key])
+                # Persist so GET /_focused_channel returns the same value. A
+                # repeated identical focus update already refreshed the
+                # transient Valkey state above but changed no stored setting:
+                # skip the row rewrite and the settings-cache eviction so the
+                # next GET does not rebuild both read caches for no change.
+                existing = settings_module.get_one(current_user.user_id, key)
+                if existing is not None and existing.value == body.value:
+                    setting = existing
+                else:
+                    setting = settings_module.set_server_setting(
+                        current_user.user_id, key, body.value
+                    )
+                    _invalidate_user_settings_cache(current_user, keys=[key])
                 return SettingResponse(
                     key=setting.key,
                     value=setting.value,
@@ -422,6 +506,19 @@ async def set_setting(
                 )
 
     try:
+        # A repeated identical save used to rewrite the unchanged row (bumping
+        # updated_at) and then evict the cached GETs, forcing a full settings
+        # rebuild on the very next read. Nothing became stale, so return the
+        # already-stored row: no write, no eviction, no recompute.
+        existing = settings_module.get_one(current_user.user_id, key)
+        if existing is not None and existing.value == body.value:
+            return SettingResponse(
+                key=existing.key,
+                value=existing.value,
+                created_at=existing.created_at,
+                updated_at=existing.updated_at,
+            )
+
         try:
             setting = settings_module.set_setting(current_user.user_id, key, body.value)
         except (
@@ -487,6 +584,7 @@ async def delete_setting(
     (server-semantics) keys cannot be deleted through the generic
     endpoint, mirroring the write-side restriction.
     """
+    require_user_token(current_user)
     settings_module = api.get_settings()
     if not settings_module:
         logger.error("Settings module not available")

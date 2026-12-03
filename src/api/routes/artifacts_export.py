@@ -10,6 +10,7 @@ HTML is passed through an allowlist sanitizer before it is embedded in an
 export document, and every other branch escapes its content explicitly.
 """
 
+import hashlib
 import html as _html
 import json
 import re
@@ -17,6 +18,8 @@ import zipfile
 from html.parser import HTMLParser
 from io import BytesIO
 from typing import Any, Dict, List, Optional
+
+from src.core.database.cache.request_local import coalesced_cache_get
 
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -31,6 +34,33 @@ def _json_loads(value: Any) -> Any:
         except (TypeError, ValueError):
             return value
     return value
+
+
+def _artifact_field_for_request(prefix: str, values: tuple, loader) -> Any:
+    """Derive one stored artifact field at most once per request.
+
+    A single export request derives the same stored payload field twice:
+    ``_artifact_export_text`` extracts readable text for the response body and
+    bounded summary, and ``_artifact_export_html`` renders the download
+    document from that same field; both normalize the identical JSON blob.
+    Memoise the derivation by a digest of exactly the values the renderer reads,
+    so one export pays a single parse instead of two. The key never holds the
+    content itself, and a changed field maps to a different key, so no stale
+    value can cross requests.
+    """
+    parts: List[str] = []
+    for value in values:
+        if isinstance(value, str):
+            parts.append(value)
+        elif value is None:
+            parts.append("")
+        else:
+            parts.append(json.dumps(value, sort_keys=True, default=str))
+    key = (
+        prefix
+        + hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
+    )
+    return coalesced_cache_get(key, loader=loader)
 
 
 # === HTML sanitization (defense against stored XSS via payload content) ====
@@ -102,6 +132,12 @@ _SAFE_URL_SCHEMES = ("http:", "https:", "mailto:")
 # sees exactly what the browser will see.
 _URL_JUNK_RE = re.compile(r"[\x00-\x20\x7f]")
 
+# A URI scheme prefix per RFC 3986. A relative-path reference may not contain
+# a colon in its first segment, so any value matching this is either an
+# absolute URI or a malformed relative reference -- it must never fall through
+# to the "benign relative URL" branch below.
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
 
 def _safe_url(value: str) -> Optional[str]:
     """Return ``value`` when it is a benign absolute/relative URL."""
@@ -109,16 +145,33 @@ def _safe_url(value: str) -> Optional[str]:
     lowered = candidate.lower()
     if lowered.startswith(("javascript:", "vbscript:", "data:", "file:")):
         return None
-    if (
-        "://" not in candidate
-        and not lowered.startswith("mailto:")
-        and not candidate.startswith("#")
-    ):
+    # A leading "//" is not a same-document relative path: it is a
+    # network-path reference that inherits the document's scheme and selects a
+    # *different authority*. In a standalone HTML export opened from disk that
+    # becomes a UNC path (``file://attacker/share``), which can leak the
+    # viewer's NTLM credentials on Windows; served over HTTP it navigates
+    # off-origin. Browsers normalise backslashes to slashes in special schemes,
+    # so ``\\host``, ``/\host`` and ``\/host`` are the same reference and must
+    # be refused as well. Reject them here instead of letting the relative-url
+    # branch below hand an attacker-chosen authority to the exported document.
+    if len(candidate) >= 2 and candidate[0] in "/\\" and candidate[1] in "/\\":
+        return None
+    # A scheme followed by a backslash or a single slash is NOT a relative
+    # URL. Browsers normalise backslashes to slashes for special schemes, so
+    # ``http:\evil.example`` and ``https:/\evil.example`` are resolved as
+    # absolute URLs to an attacker-chosen authority. Requiring the literal
+    # ``"://"`` here was the hole: it let those spellings reach the relative
+    # branch above and ship inside the export. Any scheme-looking prefix is
+    # now validated explicitly instead.
+    if _URL_SCHEME_RE.match(candidate):
+        if lowered.startswith(("http://", "https://", "mailto:")):
+            return candidate
+        return None
+    if "://" not in candidate and not candidate.startswith("#"):
         # Relative URL - fine inside a standalone document.
         return candidate
-    for scheme in _SAFE_URL_SCHEMES:
-        if lowered.startswith(scheme):
-            return candidate
+    # Scheme-looking values with no recognised prefix (e.g. ``custom://x``)
+    # are not benign relative references either; keep the previous refusal.
     return None
 
 
@@ -213,7 +266,7 @@ def sanitize_rich_html(value: str) -> str:
 # === Payload shape normalization ===========================================
 
 
-def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
+def _artifact_scribe_html_uncached(payload: Dict[str, Any]) -> str:
     """Return the content HTML of a plexiscribe payload across stored shapes.
 
     The editor historically stored ``payload.document`` as a serialized JSON
@@ -234,7 +287,19 @@ def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _artifact_script_text(payload: Dict[str, Any]) -> str:
+def _artifact_scribe_html(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_scribe_html_uncached`.
+
+    Text extraction and HTML rendering of one export request share this memo.
+    """
+    return _artifact_field_for_request(
+        "artifact:scribe-html:",
+        (payload.get("document"), payload.get("content_html")),
+        lambda: _artifact_scribe_html_uncached(payload),
+    )
+
+
+def _artifact_script_text_uncached(payload: Dict[str, Any]) -> str:
     """Return the readable source of a plexiscript payload."""
     content = payload.get("content")
     if isinstance(content, str) and content:
@@ -249,7 +314,16 @@ def _artifact_script_text(payload: Dict[str, Any]) -> str:
     return ""
 
 
-def _artifact_board_text(payload: Dict[str, Any]) -> str:
+def _artifact_script_text(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_script_text_uncached`."""
+    return _artifact_field_for_request(
+        "artifact:script-text:",
+        (payload.get("content"), payload.get("source")),
+        lambda: _artifact_script_text_uncached(payload),
+    )
+
+
+def _artifact_board_text_uncached(payload: Dict[str, Any]) -> str:
     """Return readable text from a whiteboard payload's ``board`` JSON."""
     board = _json_loads(payload.get("board"))
     if not isinstance(board, dict):
@@ -268,6 +342,15 @@ def _artifact_board_text(payload: Dict[str, Any]) -> str:
         if isinstance(frame, dict) and frame.get("name"):
             parts.append(str(frame["name"]))
     return "\n".join(parts)
+
+
+def _artifact_board_text(payload: Dict[str, Any]) -> str:
+    """Cache-backed view of :func:`_artifact_board_text_uncached`."""
+    return _artifact_field_for_request(
+        "artifact:board-text:",
+        (payload.get("board"),),
+        lambda: _artifact_board_text_uncached(payload),
+    )
 
 
 def _strip_html_markup(value: str) -> str:

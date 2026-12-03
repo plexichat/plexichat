@@ -126,7 +126,11 @@ CREATE TABLE IF NOT EXISTS msg_scheduled (
     message_id INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    attachments TEXT
+    attachments TEXT,
+    -- Delivery retry bookkeeping. Appended (never inserted) so the positional
+    -- ``_SCHEDULED_COLUMNS`` mapper stays in schema order.
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER
 );
 
 -- User bookmarks (019)
@@ -269,10 +273,18 @@ CREATE INDEX IF NOT EXISTS idx_msg_participants_conv_user ON msg_participants(co
 CREATE INDEX IF NOT EXISTS idx_msg_messages_conv ON msg_messages(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_messages_author ON msg_messages(author_id);
 CREATE INDEX IF NOT EXISTS idx_msg_messages_conv_created ON msg_messages(conversation_id, created_at);
+-- Global search and cross-conversation recency order by created_at alone; the
+-- composite (conversation_id, created_at) index cannot serve those queries.
+CREATE INDEX IF NOT EXISTS idx_msg_messages_created ON msg_messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_msg_messages_reply ON msg_messages(reply_to_id);
 
 CREATE INDEX IF NOT EXISTS idx_msg_status_message ON msg_message_status(message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_status_user ON msg_message_status(user_id);
+-- A message's receipts are listed ordered by timestamp on every status view.
+-- The single-column message_id index finds the rows but leaves the planner
+-- sorting them into a temporary B-tree; this composite serves the ordered
+-- scan directly (the read-receipt reads also filter status = 'read').
+CREATE INDEX IF NOT EXISTS idx_msg_status_message_timestamp ON msg_message_status(message_id, timestamp);
 
 CREATE INDEX IF NOT EXISTS idx_msg_pinned_conv ON msg_pinned(conversation_id);
 
@@ -302,9 +314,19 @@ CREATE INDEX IF NOT EXISTS idx_msg_sched_conv ON msg_scheduled(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_author ON msg_scheduled(author_id);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_at ON msg_scheduled(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_msg_sched_status ON msg_scheduled(status);
+-- Serves the bounded keyset due-scan: status equality, then the ordered range.
+CREATE INDEX IF NOT EXISTS idx_msg_sched_due
+    ON msg_scheduled(status, scheduled_at, id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_user ON user_bookmarks(user_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_message ON user_bookmarks(message_id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_conv ON user_bookmarks(conversation_id);
+-- The bookmark tray filters user_id (optionally with conversation_id) and
+-- orders newest-first. The single-column indexes find the rows but leave the
+-- planner sorting them through a temporary B-tree on every list read.
+CREATE INDEX IF NOT EXISTS idx_bookmark_user_created
+    ON user_bookmarks(user_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_bookmark_user_conv_created
+    ON user_bookmarks(user_id, conversation_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_profile_user ON user_profiles(user_id);
 """
 

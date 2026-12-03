@@ -47,9 +47,18 @@ _CHECK_FAILURES = (
 
 @pytest.mark.integration
 def test_logger_reports_helpful_error_before_setup(monkeypatch):
-    monkeypatch.setattr(logger, "_setup_called", False)
+    # ``utils.logger`` is normally an alias of the canonical module, but a
+    # worker that imported the short path first can hold a different object.
+    # Clear the flag on the module whose ``info`` function actually reads it,
+    # so the precondition cannot be defeated by an already-configured proxy.
+    real_logger = importlib.import_module("src.utils.common_utils.utils.logger")
+    # The same file can be imported under two module names (``utils.logger``
+    # and ``src.utils.common_utils.utils.logger``); its functions then read
+    # the globals of whichever module object defined them. Patch that exact
+    # namespace so the precondition cannot be defeated by the alias.
+    monkeypatch.setitem(real_logger.info.__globals__, "_setup_called", False)
     with pytest.raises(RuntimeError, match="Logger not configured"):
-        logger.info("This should fail")
+        real_logger.info("This should fail")
 
 
 @pytest.mark.integration

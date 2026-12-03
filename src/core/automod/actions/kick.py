@@ -74,6 +74,11 @@ class KickUserAction(BaseAction):
                     "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
                     (violation.server_id, violation.user_id),
                 )
+                # This system path bypasses the permission-checked
+                # kick_member(), so replay the cache invalidation it would
+                # have done. Otherwise the removed member's cached channel
+                # permissions keep granting access until their TTL expires.
+                self._invalidate_member_authz(violation.server_id, violation.user_id)
 
             logger.debug(
                 f"Kicked user {violation.user_id} from server {violation.server_id} "
@@ -107,7 +112,25 @@ class KickUserAction(BaseAction):
             "SELECT owner_id FROM srv_servers WHERE id = ?", (violation.server_id,)
         )
 
-        if server and server["owner_id"] == violation.user_id:
+        # Fail closed: see the matching guard in ban.py. Without a resolvable
+        # owner row the ownership hierarchy cannot be established, so the
+        # action must be refused rather than silently allowed. ``.get`` keeps a
+        # malformed row from raising out of the permission check.
+        if isinstance(server, dict):
+            owner_id = server.get("owner_id")
+        else:
+            owner_id = server[0] if server else None
+
+        if owner_id is None:
+            return False, "Cannot resolve server owner"
+
+        # SECURITY: fail-closed owner/target id typing, mirroring ban.py. A
+        # malformed owner or violation id could otherwise make the loose ``==``
+        # below evaluate False and skip the protected-target rule.
+        if type(owner_id) is not int or type(violation.user_id) is not int:
+            return False, "Cannot verify server owner identity"
+
+        if owner_id == violation.user_id:
             return False, "Cannot kick server owner"
 
         return True, None

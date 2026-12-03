@@ -67,8 +67,8 @@ class CategoryManager:
                GROUP BY category"""
         )
         counts = {row["category"]: row["count"] for row in rows}
-        for category_id in self._cache:
-            self._cache[category_id].server_count = counts.get(category_id, 0)
+        for category_id, category in self._cache.items():
+            category.server_count = counts.get(category_id, 0)
 
     def _ensure_cache(self):
         """Ensure category cache is loaded."""

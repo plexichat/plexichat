@@ -20,6 +20,7 @@ class ListMixin(ValkeyClientBase):
             return self._client.lpush(full_key, self._encode_list_values(values))
         except Exception as e:
             logger.error(f"GLIDE LPUSH failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LPUSH failed: {e}")
 
     async def alpush(self, key: str, *values: ValkeyValue) -> int:
@@ -30,6 +31,7 @@ class ListMixin(ValkeyClientBase):
             return await aclient.lpush(full_key, self._encode_list_values(values))
         except Exception as e:
             logger.error(f"GLIDE LPUSH (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LPUSH failed: {e}")
 
     def rpush(self, key: str, *values: ValkeyValue) -> int:
@@ -40,6 +42,7 @@ class ListMixin(ValkeyClientBase):
             return self._client.rpush(full_key, self._encode_list_values(values))
         except Exception as e:
             logger.error(f"GLIDE RPUSH failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RPUSH failed: {e}")
 
     async def arpush(self, key: str, *values: ValkeyValue) -> int:
@@ -50,6 +53,7 @@ class ListMixin(ValkeyClientBase):
             return await aclient.rpush(full_key, self._encode_list_values(values))
         except Exception as e:
             logger.error(f"GLIDE RPUSH (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RPUSH failed: {e}")
 
     def lpop(self, key: str) -> Optional[str]:
@@ -61,6 +65,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE LPOP failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LPOP failed: {e}")
 
     async def alpop(self, key: str) -> Optional[str]:
@@ -72,6 +77,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE LPOP (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LPOP failed: {e}")
 
     def rpop(self, key: str) -> Optional[str]:
@@ -83,6 +89,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE RPOP failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RPOP failed: {e}")
 
     async def arpop(self, key: str) -> Optional[str]:
@@ -94,6 +101,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode(value)
         except Exception as e:
             logger.error(f"GLIDE RPOP (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"RPOP failed: {e}")
 
     def lrange(self, key: str, start: int, end: int) -> List[str]:
@@ -107,6 +115,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode_list(raw)
         except Exception as e:
             logger.error(f"GLIDE LRANGE failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LRANGE failed: {e}")
 
     async def alrange(self, key: str, start: int, end: int) -> List[str]:
@@ -118,6 +127,7 @@ class ListMixin(ValkeyClientBase):
             return self._decode_list(raw)
         except Exception as e:
             logger.error(f"GLIDE LRANGE (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LRANGE failed: {e}")
 
     def llen(self, key: str) -> int:
@@ -130,6 +140,7 @@ class ListMixin(ValkeyClientBase):
             return int(client.llen(full_key))
         except Exception as e:
             logger.error(f"GLIDE LLEN failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LLEN failed: {e}")
 
     async def allen(self, key: str) -> int:
@@ -140,6 +151,7 @@ class ListMixin(ValkeyClientBase):
             return int(await aclient.llen(full_key))
         except Exception as e:
             logger.error(f"GLIDE LLEN (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LLEN failed: {e}")
 
     def ltrim(self, key: str, start: int, end: int) -> bool:
@@ -154,6 +166,7 @@ class ListMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE LTRIM failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LTRIM failed: {e}")
 
     async def altrim(self, key: str, start: int, end: int) -> bool:
@@ -166,4 +179,5 @@ class ListMixin(ValkeyClientBase):
             return True
         except Exception as e:
             logger.error(f"GLIDE LTRIM (async) failed for {key}: {e}")
+            self._note_operation_error(e)
             raise ValkeyOperationError(f"LTRIM failed: {e}")

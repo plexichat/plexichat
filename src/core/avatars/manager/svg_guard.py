@@ -19,6 +19,9 @@ This module is the single source of truth for the avatar fail-closed policy:
 
 from __future__ import annotations
 
+import html
+import re
+
 # Content types that must never be accepted for, or served as, an avatar or
 # server icon - regardless of operator configuration. SVG is raster-hostile
 # (Pillow cannot decode it, so it would be stored verbatim) and
@@ -78,6 +81,48 @@ _ACTIVE_CONTENT_MARKERS = (
     b"onbegin=",
 )
 
+# The literal ``on<handler>=`` markers above are bypassable two ways a browser
+# still treats as executable:
+#   * HTML/SVG permit arbitrary whitespace around ``=`` (``onload =...``,
+#     ``onerror\t=...``), so the literal marker never matches;
+#   * a numeric character reference for ``:`` (``javascript&#58;`` / hex)
+#     hides a dangerous scheme from the literal ``javascript:`` marker.
+# This guard is the fail-closed classifier for stored (including legacy /
+# poisoned) avatar rows, so a miss here means raw script execution under our
+# origin. Match the handler name followed by optional whitespace and ``=``,
+# and normalise entity-encoded colons before scanning. The explicit name list
+# avoids flagging arbitrary binary data the way a broad ``on\w+=`` would.
+_ACTIVE_EVENT_RE = re.compile(
+    rb"\bon(?:load|error|click|mouseover|mouseenter|mouseleave|mousedown|"
+    rb"mouseup|dblclick|focus|blur|change|input|submit|keydown|keyup|"
+    rb"keypress|contextmenu|drag|drop|wheel|scroll|toggle|play|playing|"
+    rb"pause|begin|end|animationstart|animationend|animationiteration|"
+    rb"transitionend|message|storage|hashchange|pageshow|pagehide|"
+    rb"beforeunload|reset|invalid|select|abort|canplay|loadeddata|"
+    rb"loadedmetadata|progress|ratechange|seeked|seeking|stalled|suspend|"
+    rb"timeupdate|volumechange|waiting|copy|paste|cut|pointerdown|"
+    rb"pointerup|pointerover|pointerenter|pointermove)\s*=",
+    re.IGNORECASE,
+)
+_ENTITY_COLON_RE = re.compile(rb"&#(?:x0*3a|0*58);?", re.IGNORECASE)
+
+
+def _html_unescape_bytes(data: bytes) -> bytes:
+    """Decode HTML character references in a bytes buffer using Latin-1.
+
+    The serve-time classifier must see the same characters a browser does:
+    ``javascript&colon;`` and ``onload&Tab;=`` are executable to a browser
+    even though the literal ``javascript:`` / ``onload=`` markers are absent.
+    Latin-1 preserves every raw byte 1:1, so the change is limited to
+    ``&...;`` sequences. Unmappable characters are dropped (they cannot form
+    an ASCII security token). Fail closed on any error by returning the
+    original buffer -- the literal marker checks still apply to it.
+    """
+    try:
+        return html.unescape(data.decode("latin-1")).encode("latin-1", "ignore")
+    except Exception:
+        return data
+
 
 def normalize_content_type(content_type: str | None) -> str:
     """Lower-case the media type, dropping parameters (``; charset=...``)."""
@@ -101,7 +146,10 @@ def _leading_head(data: bytes, limit: int = 2048) -> bytes:
         if head.startswith(bom):
             head = head[len(bom) :]
             break
-    return head.lstrip(b" \t\r\n\x0b\x0c").lower()
+    # Decode HTML references before lower-casing and whitespace stripping:
+    # entity names are case-sensitive (``&Tab;`` decodes, ``&tab;`` does not)
+    # and ``&Tab;`` itself represents leading whitespace a browser honours.
+    return _html_unescape_bytes(head).lstrip(b" \t\r\n\x0b\x0c").lower()
 
 
 def payload_looks_like_markup(data: bytes) -> bool:
@@ -128,9 +176,18 @@ def payload_carries_active_content(data: bytes) -> bool:
         return False
     try:
         head = _leading_head(data, limit=65536)
+        # ``_leading_head`` already decoded HTML character references (named
+        # and numeric) before lower-casing, covering both javascript&colon;
+        # and the whitespace reference in ``onload&Tab;=``. Normalise numeric
+        # colons once more for defence in depth.
+        head = _ENTITY_COLON_RE.sub(b":", head)
     except Exception:
-        return False
-    return any(marker in head for marker in _ACTIVE_CONTENT_MARKERS)
+        # Fail closed: an inspected payload we cannot normalise must not be
+        # classified as safe.
+        return True
+    if any(marker in head for marker in _ACTIVE_CONTENT_MARKERS):
+        return True
+    return _ACTIVE_EVENT_RE.search(head) is not None
 
 
 def is_unsafe_upload_payload(content_type: str | None, data: bytes) -> bool:

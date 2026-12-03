@@ -39,6 +39,9 @@ def test_star_wildcard_grants_everything():
         Capability.BAN_MEMBERS, principal(permissions=frozenset({"*"})), RESOURCE
     )
     assert decision
+    # Truthiness only pins ``allowed``; the auditable grant code must be the
+    # ALLOWED code too, as the other grant tests in this module assert.
+    assert decision.code == Policy.ALLOWED
 
 
 def test_family_wildcard_grants_its_family_only():
@@ -86,11 +89,13 @@ def test_rank_ceiling_blocks_privilege_escalation():
 
 def test_rank_equal_to_the_bar_is_allowed():
     moderator = principal(permissions=frozenset({"roles.manage"}), rank=10)
-    assert Policy.decide(
+    decision = Policy.decide(
         Capability.MANAGE_ROLES,
         moderator,
         Resource(kind="role", required_rank=10),
     )
+    assert decision
+    assert decision.code == Policy.ALLOWED
 
 
 def test_unauthenticated_principal_is_refused_before_permissions():

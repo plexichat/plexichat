@@ -532,9 +532,15 @@ class TestCookieAndOauthHttp:
             },
         )
         assert r_cb2.status_code == 400, r_cb2.text
-        assert "state cookie" in r_cb2.json()["error"]["message"], r_cb2.json()[
-            "error"
-        ]["message"]
+        # The cookie-binding gate still fails closed, but the reason is no
+        # longer echoed to the caller: revealing "state cookie missing/mismatch"
+        # to an unauthenticated callback is an existence oracle. Every state /
+        # state-cookie failure now returns the SAME static refusal, with the
+        # detailed reason kept only in the server log.
+        refusal = r_cb2.json()["error"]["message"]
+        assert refusal == "Security verification failed", refusal
+        for leaked in ("state cookie", "missing", "mismatch", "forged"):
+            assert leaked not in refusal.lower(), (leaked, refusal)
 
     def test_oauth_login_rejects_code_verifier(self, test_client, monkeypatch):
         """RFC 7636: code_verifier is a client secret and must not be sent to
@@ -589,9 +595,19 @@ def non_utc_host(monkeypatch):
 
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
-    yield
-    # monkeypatch restores TZ afterwards; re-sync the C library clock.
-    time.tzset()
+    try:
+        yield
+    finally:
+        # Undo the environment change *before* re-syncing the C library clock.
+        # It used to call ``tzset()`` here while ``TZ`` still said New York --
+        # monkeypatch only restores it later, at teardown -- so the process
+        # stayed on UTC-5 for every later test. ``pyotp.TOTP.now()`` formats
+        # naive local time as if it were UTC, so a leaked non-UTC zone makes
+        # every generated code five hours off from the window ``verify()``
+        # checks against ``time.time()``: the next file's 2FA confirm failed
+        # with "Invalid code" only in the single-process shuffled run.
+        monkeypatch.undo()
+        time.tzset()
 
 
 class TestFrozenAccountDeletionNotice:

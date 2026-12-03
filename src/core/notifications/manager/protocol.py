@@ -70,13 +70,24 @@ class NotificationProtocol:
             user_ids, channel_id
         )
 
-    def get_notification(self, notification_id: SnowflakeID) -> Optional[Notification]:
-        return cast(NotificationProtocol, super()).get_notification(notification_id)
+    def get_notification(
+        self,
+        notification_id: SnowflakeID,
+        user_id: Optional[SnowflakeID] = None,
+    ) -> Optional[Notification]:
+        return cast(NotificationProtocol, super()).get_notification(
+            notification_id, user_id
+        )
 
     def get_unread_count(
         self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
     ) -> UnreadCount:
         return cast(NotificationProtocol, super()).get_unread_count(user_id, server_id)
+
+    def get_unread_totals(
+        self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
+    ) -> UnreadCount:
+        return cast(NotificationProtocol, super()).get_unread_totals(user_id, server_id)
 
     def _dispatch_notification_event(
         self,
@@ -112,6 +123,15 @@ class NotificationProtocol:
     ) -> None:
         cast(NotificationProtocol, super())._decrement_unread_count(
             user_id, conversation_id, amount
+        )
+
+    def _decrement_unread_conversation_counts(
+        self,
+        user_id: SnowflakeID,
+        conversation_amounts: Dict[SnowflakeID, tuple],
+    ) -> None:
+        cast(NotificationProtocol, super())._decrement_unread_conversation_counts(
+            user_id, conversation_amounts
         )
 
     def _get_push_manager(self):

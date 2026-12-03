@@ -1,74 +1,170 @@
 # Plexichat documentation
 
-This directory contains the narrative docs that the backend serves at `/docs/api`. For exact request and response schemas, use the OpenAPI docs at `/openapi.json` or `http://127.0.0.1:8000/docs`.
+This directory contains the narrative and operational documentation for the
+Plexichat backend. The in-app documentation server mounts this tree at
+`/docs/api` by default; the path is configurable through `docs.path`
+(`src/api/app.py`, `src/api/routes/docs/config.py`).
 
-## Get started
+For exact request and response schemas, use the generated OpenAPI document at
+`/openapi.json` or the Swagger UI at `/docs`. Those paths come from
+`api.openapi_url` and `api.docs_url` in `src/config_defaults.py`.
 
-| Document | What you learn |
+Examples in this repository use two placeholders:
+
+| Placeholder | Default value | Meaning |
+|---|---|---|
+| `{{BASE_URL}}` | `http://127.0.0.1:8000/api/v1` | REST base URL (`api.api_prefix` in `src/config_defaults.py`) |
+| `{{WS_URL}}` | `ws://127.0.0.1:8000/gateway` | WebSocket gateway (top level, not under the API prefix) |
+
+## Check that the server is reachable
+
+These probes need no credentials and work against a fresh install:
+
+```bash
+# Minimal liveness/readiness probe: returns {"status":"ready"}
+curl -fsS http://127.0.0.1:8000/api/v1/ready
+
+# Detailed health: returns status="healthy", version, and advisory metrics
+curl -fsS http://127.0.0.1:8000/api/v1/health
+
+# Machine-readable API schema
+curl -fsS http://127.0.0.1:8000/openapi.json | python -m json.tool | head -40
+```
+
+`GET /api/v1/ready` is intentionally minimal: it does not touch the database,
+Valkey, or the filesystem. Use `GET /api/v1/health` for dependency and
+cross-worker diagnostics. Both are defined in `src/api/routes/health.py` and
+mounted under `config.api_prefix` by `src/api/app.py`. A root-level `GET
+/health` delegates to the same handler.
+
+## Documentation map
+
+### Start here
+
+| Page | What it covers |
 |---|---|
-| `index.md` | Portal home and navigation |
-| `getting-started.md` | First request and capability discovery |
-| `configuration.md` | Configuration areas and file precedence |
-| `deployment.md` | Docker Compose and manual deployment |
-| `rate-limits.md` | Rate-limit tiers (global 25000, user 10000, IP 5000 per 60 s — see `src/config_defaults.py`) |
-| `features.md` | Feature map and license gates |
-| `security.md` | Public security guidance, SSRF and media proxy details |
-| `api/index.md` | REST route-group overview (all groups under `/api/v1`, see `src/config_defaults.py`) |
-| `websocket/index.md` | Gateway overview (`/gateway` at `src/api/websocket/gateway.py` (`gateway_endpoint`)) |
+| [Getting started](getting-started.md) | Installation, first run, and first authenticated request |
+| [Documentation index](index.md) | Portal home and full navigation |
+| [Configuration](configuration.md) | Configuration areas and file precedence |
+| [Default configuration](default-config.md) | Shipped defaults and their source |
+| [Features](features.md) | Feature map and license gates |
 
-## Reference pages
+### API and gateway reference
 
-The `api/` and `websocket/` subdirectories provide per-group docs:
+| Page | What it covers |
+|---|---|
+| [API overview](api/index.md) | REST route groups under `/api/v1` |
+| [Gateway overview](websocket/index.md) | WebSocket connection lifecycle |
+| [Gateway opcodes](websocket/opcodes.md) | Numeric opcodes used on the wire |
+| [Gateway intents](websocket/intents.md) | Event subscription intents |
+| [Data types](data-types.md) | Snowflakes, schemas, and wire formats |
+| [Errors](errors.md) | Error envelope and status codes |
+| [OAuth scopes](oauth-scopes.md) | OAuth scope names and meanings |
+| [Rate limits](rate-limits.md) | Buckets, defaults, and headers |
 
-* API groups: `auth`, `users`, `servers`, `channels`, `messages`, `relationships`, `presence`, `reactions`, `webhooks`, `media`, `search`, `polls`, `voice`, `reports`, `feedback`, `telemetry`, `system`, `artifacts`, `federation`, `suite`
-* Gateway: opcodes `50` and `60`–`68`, intents `20` and `21` (see `src/api/websocket/opcodes.py` and `src/core/events/types.py`)
-* Health: `GET /api/v1/ready` (readiness) and `GET /api/v1/health` (detailed) — see `src/api/routes/health.py`
+### Operations and administration
 
-If you need the live route list, inspect `src/api/app.py`, which mounts every router under the configured API prefix.
+| Page | What it covers |
+|---|---|
+| [Deployment](deployment/index.md) | Deployment options and requirements |
+| [Docker quick start](deployment/docker/quick-start.md) | Containers and Compose |
+| [Database](database.md) | Schema and storage engine |
+| [Migrations](migrations.md) | Applying, validating, and rolling back migrations |
+| [Migration reference](migration-reference.md) | Authoritative migration list |
+| [Admin surface](admin/index.md) | Administration UI and API |
+| [Security](security.md) | Hardening, SSRF, and media-proxy guidance |
+| [Performance](performance.md) | Tuning and capacity notes |
+| [Client troubleshooting](troubleshooting/client-troubleshooting.md) | Client-side diagnostics |
 
-## Key API conventions
+### Developers and end users
 
-* Base prefix is `/api/v1` (`api.api_prefix` in `src/config_defaults.py`). Do not use `/api` alone.
-* Gateway path is `/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`)), not `/ws`.
-* Channel creation uses `channel_type` (`src/api/routes/servers/channels.py`), for example `{"name": "general", "channel_type": "text"}`.
-* `read_by` on messages is a list of `ReaderInfo` objects (`src/api/schemas/messages.py`).
-* OAuth requires PKCE `S256` with a `code_challenge` (`src/api/routes/auth/oauth.py`).
-* Presence reads outside your friends and shared servers return `404` (`src/api/routes/presence.py`).
-* Bulk delete is `POST /api/v1/channels/{channel_id}/messages/bulk-delete` (max 100 IDs, see `src/api/routes/messages/messages_crud/delete.py`).
-* Media proxy is `GET /api/v1/media/proxy?url=...` (`src/api/routes/media.py`).
-* Webhooks live under `/api/v1/webhooks`; execution is `POST /api/v1/webhooks/{webhook_id}/{token}` (`src/api/routes/webhooks.py`).
-* Settings bulk update is `PUT /api/v1/users/@me/settings/bulk` (`src/api/routes/settings.py`).
-* Rate limits default to global `25000`, user `10000`, and IP `5000` per `60` s (`src/config_defaults.py`).
+| Page | What it covers |
+|---|---|
+| [Client development](client-development/index.md) | Building clients against the API and gateway |
+| [CLI overview](cli/overview.md) | Command-line tools |
+| [End-user guide](end-user/index.md) | Accounts, permissions, and security features |
 
-## Configuration discovery
+## Conventions the server actually implements
 
-Plexichat resolves the config file path in this order (`setup_config` in `src/server/config_loader.py`):
+These points are easy to get wrong. Each is backed by the named source file.
 
-1. `--config PATH` on the command line
-2. `PLEXICHAT_CONFIG` environment variable
-3. `~/.plexichat/config/config.yaml`
-4. `config/config.yaml` in the checkout
+* The REST prefix is `/api/v1` (`api.api_prefix` in `src/config_defaults.py`).
+  Do not write `/api` alone. The full API router is mounted at that prefix in
+  `src/api/app.py` (`app.include_router(api_router, prefix=config.api_prefix)`).
+* The WebSocket gateway is `GET /gateway` at the root of the server, **not**
+  `/ws` and not under `/api/v1`: `@router.websocket("/gateway")` in
+  `src/api/websocket/gateway.py`; `gateway_router` is mounted without a prefix
+  in `src/api/app.py`.
+* Create a channel with `channel_type`, for example
+  `{"name": "general", "channel_type": "text"}`. The handler in
+  `src/api/routes/servers/channels.py` reads `channel_type` (a legacy `type`
+  alias is still accepted).
+* `read_by` on a message is a list of `ReaderInfo` objects (`id`, `username`,
+  `avatar_url`), not a list of IDs (`src/api/schemas/messages.py`).
+* OAuth PKCE uses `S256` only and requires a `code_challenge`. The
+  login/init route rejects a `code_verifier` supplied at that step; the
+  verifier is required later at the callback, where it is hashed and checked
+  against the stored challenge (`src/api/routes/auth/oauth.py`,
+  `src/core/auth/oauth/pkce.py`).
+* Reading another user's presence when you are neither a friend nor a member
+  of a shared server returns `404`, not `403` (`src/api/routes/presence.py`).
+* Bulk delete is `POST /api/v1/channels/{channel_id}/messages/bulk-delete` and
+  accepts at most 100 message IDs; more returns `400`
+  (`src/api/routes/messages/messages_crud/composer.py` and `delete.py`).
+* The media proxy is `GET /api/v1/media/proxy?url=...`; the route checks the
+  URL scheme before fetching (`src/api/routes/media.py`).
+* Webhooks live under `/api/v1/webhooks`; execution is
+  `POST /api/v1/webhooks/{webhook_id}/{token}` (`src/api/routes/webhooks.py`).
+* Settings bulk update is `PUT /api/v1/users/@me/settings/bulk`
+  (`src/api/routes/settings.py` and the `/users/@me/settings` prefix in
+  `src/api/routes/__init__.py`).
+* Shipped rate-limit defaults (`rate_limiting` in `src/config_defaults.py`,
+  with aligned fallbacks in `src/core/ratelimit/config.py`) are global
+  `25000` requests per `60` s, user `10000`, and IP `5000`. See
+  [Rate limits](rate-limits.md) for bursts and windowed limits.
 
-The first two are explicit and take precedence over the auto-detection search. If neither auto-detected file exists, the home-directory path is used as the default (and written there). Home is searched before the checkout, so a stale home file overrides the one in the repository.
+## How configuration is discovered
 
-Environment variable overrides (for example `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`, `PLEXICHAT_SYSTEM_KEY`) are applied after the file loads, so they win over both the file and the built-in defaults.
+`setup_config()` in `src/server/config_loader.py` resolves the config file in
+this order:
 
-## Documentation rules
+1. An explicit path: `--config PATH` on the command line, or the
+   `PLEXICHAT_CONFIG` environment variable. Whichever is set wins.
+2. Otherwise, the first existing file from `config_file_candidates()` in
+   `src/runtime_paths.py`:
+   1. The user config directory: `$PLEXICHAT_CONFIG_DIR/config.yaml` when that
+      variable is set; otherwise `~/.config/plexichat/config.yaml` on a
+      standard Linux install (`$XDG_CONFIG_HOME/plexichat` if overridden), or
+      `~/.plexichat/config/config.yaml` on a legacy install.
+   2. `/etc/plexichat/config.yaml` on Linux (read-only system config).
+   3. `config/config.yaml` in the checkout — a development fallback only.
+3. If none of those files exists, the user config path from step 2.1 is used
+   as the default.
 
-Follow these rules when you edit files in this directory:
+Environment overrides are applied **after** the file is loaded, so they win
+over both the file and the built-in defaults. `_apply_env_overrides()` in
+`src/server/config_loader.py` handles `DATABASE_URL`, `POSTGRES_*`, `DB_POOL_*`,
+`VALKEY_ENABLED`, `VALKEY_PORT`, `VALKEY_DB`, `VALKEY_CONNECTION_POOL`,
+`SCANNER_*`, `SEARCH_*`, `MONITORING_*`, and `LOG_LEVEL`. Note that
+`PLEXICHAT_SYSTEM_KEY` is read directly by the encryption/keyring layer (for
+example `src/utils/encryption/core/keyring.py`); it is **not** a
+`setup_config()` override.
 
-* Keep examples runnable against the current codebase.
-* Use runtime placeholders such as `{{BASE_URL}}` (for example `http://127.0.0.1:8000/api/v1`) and `{{WEBSOCKET_URL}}` (`ws://127.0.0.1:8000/gateway`).
-* Do not include private infrastructure details, secrets, or environment-specific runbooks.
-* Use code font for paths, code, and config keys (for example `` `src/config_defaults.py` ``, `` `server.host` ``).
-* Prefer tables for options and numbered steps for procedures.
-* When narrative docs would duplicate schema details, link to the OpenAPI docs.
+## Editing these docs
 
-## Related docs
+* Keep examples runnable against the current codebase and prefer the two
+  placeholders above over hard-coded hosts.
+* Use code font for paths, keys, and identifiers (for example
+  `src/config_defaults.py`, `api.api_prefix`).
+* Prefer tables for option lists and numbered steps for procedures.
+* Cite source files by repository-relative path, not by line number.
+* When a page would duplicate the OpenAPI schema, link to `/openapi.json`
+  instead of copying it.
+* Check that every relative Markdown link in a page points at a file that is
+  committed in this repository.
 
-* Main readme: `../README.md`
-* Docker stack: `../docker/README.md`
-* Compose file: `../docker-compose.yml`
-* Default config: `../src/config_defaults.py`
-* API router: `../src/api/routes/__init__.py`
-* Gateway: `../src/api/websocket/gateway.py`
+## Related files in the repository
+
+* [Main README](../README.md)
+* [Docker stack README](../docker/README.md)
+* [Compose file](../docker/docker-compose.yml)

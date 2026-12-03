@@ -300,6 +300,7 @@ def create_application(
     name: str,
     description: Optional[str] = None,
     redirect_uris: Optional[List[str]] = None,
+    allowed_scopes: Optional[List[str]] = None,
     bot_public: bool = True,
     bot_require_code_grant: bool = False,
     terms_of_service_url: Optional[str] = None,
@@ -312,6 +313,7 @@ def create_application(
         name=name,
         description=description,
         redirect_uris=redirect_uris,
+        allowed_scopes=allowed_scopes,
         bot_public=bot_public,
         bot_require_code_grant=bot_require_code_grant,
         terms_of_service_url=terms_of_service_url,
@@ -327,9 +329,25 @@ def get_application(
     return _get_manager().get_application(application_id, user_id)
 
 
-def get_user_applications(user_id: int) -> List[Application]:
-    """Get all applications owned by a user."""
-    return _get_manager().get_user_applications(user_id)
+def get_user_applications(
+    user_id: int,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    name_filter: Optional[str] = None,
+    parse_redirect_uris: bool = True,
+) -> List[Application]:
+    """Get a bounded page of applications owned by a user."""
+    kwargs = {
+        "limit": limit,
+        "offset": offset,
+        "name_filter": name_filter,
+    }
+    # Only forward the opt-out so default callers keep the historical
+    # manager-call shape (and its forwarding contract).
+    if not parse_redirect_uris:
+        kwargs["parse_redirect_uris"] = False
+    return _get_manager().get_user_applications(user_id, **kwargs)
 
 
 def update_application(
@@ -339,6 +357,7 @@ def update_application(
     description: Optional[str] = None,
     icon_url: Optional[str] = None,
     redirect_uris: Optional[List[str]] = None,
+    allowed_scopes: Optional[List[str]] = None,
     bot_public: Optional[bool] = None,
     bot_require_code_grant: Optional[bool] = None,
     terms_of_service_url: Optional[str] = None,
@@ -353,6 +372,7 @@ def update_application(
         description=description,
         icon_url=icon_url,
         redirect_uris=redirect_uris,
+        allowed_scopes=allowed_scopes,
         bot_public=bot_public,
         bot_require_code_grant=bot_require_code_grant,
         terms_of_service_url=terms_of_service_url,
@@ -663,12 +683,20 @@ def get_bot_requests(
     server_id: Optional[int] = None,
     requester_id: Optional[int] = None,
     status: Optional[str] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
 ) -> List[BotRequest]:
-    """Get bot requests with optional filters."""
+    """Return one bounded page of bot requests.
+
+    ``limit=None`` preserves the historical full-list read for internal
+    callers; the HTTP route always supplies a capped limit/offset.
+    """
     return _get_manager().get_bot_requests(
         server_id=server_id,
         requester_id=requester_id,
         status=status,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -710,9 +738,21 @@ def update_bot_profile(
     )
 
 
-def get_user_authorized_apps(user_id: int) -> List[UserAuthorizedApplication]:
-    """Get all OAuth2 applications authorized by a user."""
-    return _get_manager().get_user_authorized_apps(user_id)
+def get_user_authorized_apps(
+    user_id: int,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[UserAuthorizedApplication]:
+    """Return one bounded page of OAuth applications authorized by a user.
+
+    ``limit=None`` preserves the historical full-list read for internal
+    callers; the HTTP route always supplies a capped limit/offset.
+    """
+    return _get_manager().get_user_authorized_apps(
+        user_id,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def revoke_authorized_app(token_id: int, user_id: int) -> bool:

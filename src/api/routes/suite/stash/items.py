@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import Depends, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse, NullableSnowflakeIDParam
 from src.api.schemas.stash import (
     StashItemCreateRequest,
@@ -14,7 +15,7 @@ from src.api.schemas.stash import (
 from src.core.suite.stash.manager import (
     StashValidationError,
 )
-from .helpers import _error, resolve_manager as _manager
+from .helpers import _error, parse_stash_id, resolve_manager as _manager
 from .router import router
 from .serializers import (
     _item_response,
@@ -38,11 +39,12 @@ async def list_items(
     cursor: Optional[str] = Query(None, max_length=32),
     search: Optional[str] = Query(None, max_length=200),
     scope: Optional[str] = Query(None, pattern="^(personal|server)$"),
-    server_id: Optional[str] = Query(None),
+    server_id: Optional[str] = Query(None, max_length=32),
     collection_id: NullableSnowflakeIDParam = None,
     pinned: Optional[bool] = Query(None),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemListResponse:
+    require_user_token(current_user)
     """List metadata visible to the current user, with bounded search/paging.
 
     ``cursor`` is the opaque ``next_cursor``-style offset issued by the
@@ -50,7 +52,9 @@ async def list_items(
     clients can walk more than one page with no silent truncation.
     """
     try:
-        parsed_server = int(server_id) if server_id is not None else None
+        parsed_server = (
+            parse_stash_id(server_id, "server id") if server_id is not None else None
+        )
         if cursor is not None:
             items, total, next_cursor = _manager().list_items_page(
                 current_user.user_id,
@@ -101,6 +105,7 @@ async def create_item(
     body: StashItemCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     """Create a Stash item without accepting a filesystem path."""
     try:
         item = _manager().create_item(

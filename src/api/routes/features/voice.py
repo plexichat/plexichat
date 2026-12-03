@@ -1,6 +1,6 @@
 from src.api.request_guards import MAX_VOICE_UPLOAD, read_upload_capped
 from fastapi import APIRouter, Depends, UploadFile, File, Form
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 from typing import Optional
 import ipaddress
@@ -12,14 +12,126 @@ import src.api as api
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
-from .common import (
+from src.api.routes.users.helpers import require_user_token
+from src.core.security.hardening import (
+    HardeningViolation,
     parse_id,
+    reject_control_characters,
+)
+from .common import (
+    call_or_raise,
+    parse_id as legacy_parse_id,
     raise_bad_request,
     raise_forbidden,
     raise_internal,
+    resolve_participant_service,
 )
 
 router = APIRouter()
+
+# Session-scoped voice metadata is client supplied. Keep every field small and
+# well formed before it reaches storage or the messaging service: a multi-megabyte
+# waveform or a forged channel/server identifier is not a legitimate voice note.
+MAX_FILENAME_LENGTH = 255
+MAX_URL_LENGTH = 2048
+MAX_WAVEFORM_LENGTH = 8192
+
+
+def _voice_snowflake(value, field: str):
+    """Validate an optional channel/server identifier via the shared rule."""
+    if value is None:
+        return None
+    try:
+        return parse_id(value, field)
+    except HardeningViolation as exc:
+        raise_bad_request(str(exc))
+
+
+def _require_voice_send_access(servers, user_id: int, conversation_id: int) -> None:
+    """Fail closed when the voice target is a channel the caller cannot post to.
+
+    Voice publishes straight through ``messaging.send_message``, which does not
+    apply the REST send route's ``messages.send``, timeout or channel-view
+    gates. Conversation participation is seeded for every server member on
+    join, so checking it alone lets a member who may only view a read-only
+    channel post a voice message into it. A conversation with no backing server
+    channel is a genuine DM/group and is already covered by the participation
+    gate in ``VoiceMessageService``. Any unresolved permission data denies.
+    """
+    if not servers:
+        # The backing-channel lookup cannot be evaluated without the servers
+        # module. A private-channel alias can exist in the DB independently of
+        # that module, so skipping this gate would let a member post a voice
+        # message into a channel whose messages.send grant was never checked.
+        # Deny instead; a wired store with no backing channel still allows a
+        # genuine DM below.
+        raise PermissionError("Cannot verify channel send access")
+    lookup = getattr(servers, "get_channel_by_conversation", None)
+    if not callable(lookup):
+        raise PermissionError("Cannot verify channel send access")
+    try:
+        info = lookup(conversation_id)
+    except Exception:
+        raise PermissionError("Cannot verify channel send access")
+    if info is None:
+        return  # DM/group conversation: participation already gated it
+    channel_id = info.get("id") if isinstance(info, dict) else None
+    server_id = info.get("server_id") if isinstance(info, dict) else None
+    if channel_id is None or server_id is None:
+        raise PermissionError("Cannot verify channel send access")
+
+    timed_out = getattr(servers, "is_timed_out", None)
+    has_permission = getattr(servers, "has_permission", None)
+    if not (callable(timed_out) and callable(has_permission)):
+        raise PermissionError("Cannot verify channel send access")
+    # Reuse the srv_channels row the reverse lookup already loaded. The
+    # row-accepting gate makes the same live membership + channels.view
+    # decision as get_channel(channel_id, user_id) without a second
+    # ``SELECT * FROM srv_channels`` of the identical row. Stub servers
+    # modules that predate the row gate keep the authoritative get_channel
+    # path, so no access is loosened.
+    visible = None
+    row_gate = getattr(servers, "channel_row_visible", None)
+    if callable(row_gate):
+        try:
+            visible = bool(row_gate(info, user_id))
+        except Exception:
+            visible = None
+    if visible is None:
+        get_channel = getattr(servers, "get_channel", None)
+        if not callable(get_channel):
+            raise PermissionError("Cannot verify channel send access")
+        try:
+            visible = get_channel(int(channel_id), user_id) is not None
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("Cannot verify channel send access")
+    if not visible:
+        raise PermissionError("Cannot post to this channel")
+    try:
+        if timed_out(user_id, server_id):
+            raise PermissionError("Timed out in this server")
+        allowed = bool(has_permission(user_id, server_id, "messages.send", channel_id))
+    except PermissionError:
+        raise
+    except Exception:
+        raise PermissionError("Cannot verify channel send access")
+    if not allowed:
+        raise PermissionError("Missing messages.send permission")
+
+
+def _validate_waveform(value) -> None:
+    """Reject oversized or control-character-laden waveform data."""
+    if value is None:
+        return
+    if not isinstance(value, str) or len(value) > MAX_WAVEFORM_LENGTH:
+        raise_bad_request("Invalid waveform data")
+    try:
+        reject_control_characters(value, "waveform")
+    except HardeningViolation as exc:
+        raise_bad_request(str(exc))
+
 
 # M3 FIX: the JSON variant previously trusted client-supplied attachment
 # metadata verbatim (url/filename/content_type/size), unlike the multipart
@@ -77,6 +189,19 @@ def _validate_voice_metadata(
         raise_bad_request("Invalid storage URL")
     if parsed.username or parsed.password:
         raise_bad_request("Invalid storage URL")
+    # A literal backslash in the authority is a parser differential: urlparse
+    # derives the host from the text to the RIGHT of an '@', but browsers and
+    # http(s) clients following WHATWG read '\' as '/' and connect to the
+    # address on the LEFT. Without this check,
+    # ``https://169.254.169.254\@public.example/x`` passes the DNS screening
+    # below (as public.example) yet is stored verbatim as a voice attachment
+    # URL - so every recipient whose client follows it reaches the link-local
+    # metadata address on their own network. A literal backslash has no
+    # legitimate place in a URL authority; data must be percent-encoded
+    # (``%5C``), which keeps it out of the authority. Mirrors
+    # outbound.parse_outbound_url and profiles._ssrf_guard_url.
+    if "\\" in (parsed.netloc or ""):
+        raise_bad_request("Invalid storage URL")
     # The DNS + IP screening is deliberately NOT done here: see
     # _assert_public_storage_host, which the route awaits off the event loop.
 
@@ -87,22 +212,28 @@ def _assert_public_storage_host(hostname: str) -> None:
     Separate from the metadata checks because it performs blocking I/O.
     """
     try:
+        from src.core.security.outbound import (
+            OutboundUrlRejected,
+            reject_forbidden_ip_literal,
+        )
+
         addresses = [
             ipaddress.ip_address(info[4][0])
             for info in socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
         ]
     except (OSError, ValueError):
         raise_bad_request("Invalid storage URL")
-    if not addresses or any(
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
-        for address in addresses
-    ):
+    # Use the central SSRF policy instead of an ad-hoc ``is_private`` check:
+    # ipaddress flags only a subset of non-global space, and the shared gate
+    # additionally rejects RFC 6598 CGNAT (100.64.0.0/10), NAT64 and mapped
+    # forms that otherwise resolve to a viewer's internal network.
+    if not addresses:
         raise_bad_request("Invalid storage URL")
+    for address in addresses:
+        try:
+            reject_forbidden_ip_literal(str(address), "storage_url")
+        except OutboundUrlRejected:
+            raise_bad_request("Invalid storage URL")
     # External URLs are accepted only after DNS/IP safety checks. This keeps
     # legacy JSON clients working while preventing loopback/private targets.
 
@@ -128,12 +259,56 @@ async def _validate_voice_storage_url(url: str) -> None:
 
 class VoiceMessageRequest(BaseModel):
     conversation_id: str = Field(..., description="Target conversation ID")
-    duration_ms: int = Field(..., gt=0, description="Duration in milliseconds")
-    filename: str = Field(..., min_length=1, description="Audio filename")
+    channel_id: Optional[str] = Field(
+        None, description="Optional originating channel ID"
+    )
+    server_id: Optional[str] = Field(None, description="Optional originating server ID")
+    duration_ms: int = Field(
+        ..., gt=0, le=MAX_DURATION_MS, description="Duration in milliseconds"
+    )
+    filename: str = Field(
+        ..., min_length=1, max_length=MAX_FILENAME_LENGTH, description="Audio filename"
+    )
     content_type: str = Field(..., description="MIME type (audio/*)")
     size: int = Field(..., gt=0, description="File size in bytes")
-    url: str = Field(..., description="Storage URL")
-    waveform: Optional[str] = Field(None, description="Base64 waveform data")
+    url: str = Field(..., max_length=MAX_URL_LENGTH, description="Storage URL")
+    waveform: Optional[str] = Field(
+        None, max_length=MAX_WAVEFORM_LENGTH, description="Base64 waveform data"
+    )
+
+    @field_validator("channel_id", "server_id")
+    @classmethod
+    def _safe_scope_id(cls, value, info):
+        if value is None:
+            return value
+        try:
+            return str(parse_id(value, info.field_name))
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("filename")
+    @classmethod
+    def _safe_filename(cls, value: str, info):
+        if not value or not value.strip():
+            raise ValueError("filename must not be blank")
+        try:
+            reject_control_characters(value, info.field_name)
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
+        return value
+
+    @field_validator("waveform")
+    @classmethod
+    def _safe_waveform(cls, value, info):
+        if value is None:
+            return value
+        if not isinstance(value, str) or len(value) > MAX_WAVEFORM_LENGTH:
+            raise ValueError("Invalid waveform data")
+        try:
+            reject_control_characters(value, info.field_name)
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
+        return value
 
 
 @router.post(
@@ -144,7 +319,13 @@ class VoiceMessageRequest(BaseModel):
 async def send_voice_message(
     body: VoiceMessageRequest, current_user: TokenInfo = Depends(get_current_user)
 ):
-    conv_id = parse_id(body.conversation_id, "conversation ID")
+    require_user_token(current_user)
+    conv_id = legacy_parse_id(body.conversation_id, "conversation ID")
+    # Validate the optional session scope even though persistence is unchanged;
+    # the ids must still be well-formed snowflakes before any downstream use.
+    _voice_snowflake(body.channel_id, "channel ID")
+    _voice_snowflake(body.server_id, "server ID")
+    _validate_waveform(body.waveform)
 
     _validate_voice_metadata(
         filename=body.filename,
@@ -159,8 +340,16 @@ async def send_voice_message(
 
     db = api.get_db()
     messaging = api.get_messaging()
-    participant_svc = (
-        getattr(messaging, "_participant_svc", None) if messaging else None
+    participant_svc = resolve_participant_service(messaging)
+
+    # Voice publishes through messaging.send_message, bypassing the REST send
+    # route's messages.send/timeout/view gates. Enforce them here, fail closed,
+    # before any voice message is persisted or published.
+    call_or_raise(
+        _require_voice_send_access,
+        api.get_servers(),
+        current_user.user_id,
+        conv_id,
     )
 
     from src.core.messaging.services.voice import VoiceMessageService
@@ -232,6 +421,7 @@ async def upload_voice_message(
     waveform: Optional[str] = Form(None, description="Base64 waveform data"),
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    require_user_token(current_user)
     allowed_content_types = {
         "audio/webm",
         "audio/ogg",
@@ -257,12 +447,22 @@ async def upload_voice_message(
     if duration_ms > MAX_DURATION_MS:
         raise_bad_request("Voice message exceeds 10 minute maximum duration")
 
-    conv_id = parse_id(conversation_id, "conversation ID")
+    _validate_waveform(waveform)
+    conv_id = legacy_parse_id(conversation_id, "conversation ID")
 
     import time
 
+    # The media module is the only thing that may mint an attachment URL. If it
+    # is unavailable, fail closed instead of embedding the bytes in a ``data:``
+    # URL: the JSON variant explicitly rejects that scheme (active-content sink
+    # and unbounded length), and base64-encoding up to 10MB of audio here used
+    # to produce a ~13MB ``url`` string stored on the message and echoed on
+    # every read, bypassing the JSON path's MAX_URL_LENGTH boundary entirely.
+    media = api.get_media()
+    if not media:
+        raise_internal("Media storage unavailable")
+
     try:
-        media = api.get_media()
         ext_map = {
             "audio/webm": "webm",
             "audio/ogg": "ogg",
@@ -275,43 +475,43 @@ async def upload_voice_message(
         ext = ext_map.get(audio.content_type, "webm")
         filename = f"voice_{current_user.user_id}_{int(time.time() * 1000)}.{ext}"
 
-        if media:
-            result = media.upload_file(
-                file_data=content,
-                filename=filename,
-                content_type=audio.content_type,
-                user_id=current_user.user_id,
-            )
-            attachment_data = {
-                "filename": result.get("filename")
-                if isinstance(result, dict)
-                else result.filename,
-                "content_type": result.get("content_type")
-                if isinstance(result, dict)
-                else result.content_type,
-                "size": result.get("size") if isinstance(result, dict) else result.size,
-                "url": result.get("url") if isinstance(result, dict) else result.url,
-                "metadata": result.get("metadata")
-                if isinstance(result, dict)
-                else result.metadata,
-            }
-            storage_url = attachment_data["url"] if attachment_data["url"] else ""
-            file_size = (
-                attachment_data["size"] if attachment_data["size"] else len(content)
-            )
-        else:
-            import base64
-
-            storage_url = f"data:{audio.content_type};base64,{base64.b64encode(content).decode('ascii')}"
-            file_size = len(content)
+        result = media.upload_file(
+            file_data=content,
+            filename=filename,
+            content_type=audio.content_type,
+            user_id=current_user.user_id,
+        )
+        attachment_data = {
+            "filename": result.get("filename")
+            if isinstance(result, dict)
+            else result.filename,
+            "content_type": result.get("content_type")
+            if isinstance(result, dict)
+            else result.content_type,
+            "size": result.get("size") if isinstance(result, dict) else result.size,
+            "url": result.get("url") if isinstance(result, dict) else result.url,
+            "metadata": result.get("metadata")
+            if isinstance(result, dict)
+            else result.metadata,
+        }
+        storage_url = attachment_data["url"] if attachment_data["url"] else ""
+        file_size = attachment_data["size"] if attachment_data["size"] else len(content)
     except Exception as e:
         logger.error(f"Failed to store voice message audio: {e}")
         raise_internal("Failed to store audio file")
 
     db = api.get_db()
     messaging = api.get_messaging()
-    participant_svc = (
-        getattr(messaging, "_participant_svc", None) if messaging else None
+    participant_svc = resolve_participant_service(messaging)
+
+    # Voice publishes through messaging.send_message, bypassing the REST send
+    # route's messages.send/timeout/view gates. Enforce them here, fail closed,
+    # before any voice message is persisted or published.
+    call_or_raise(
+        _require_voice_send_access,
+        api.get_servers(),
+        current_user.user_id,
+        conv_id,
     )
 
     from src.core.messaging.services.voice import VoiceMessageService

@@ -145,7 +145,7 @@ When `key` is `_focused_channel`, the server parses `value` as JSON, updates pre
 
 | Status | Condition |
 |--------|-----------|
-| `400` | Limit exceeded, key too long, key invalid, value too long, key reserved, or invalid `_focused_channel` payload. The body uses `{"error":{"code":400,"message":"Internal server error"}}` for validation failures to avoid leaking details. |
+| `400` | Limit exceeded, key too long, key invalid, value too long, key reserved, or invalid `_focused_channel` payload. The body uses `{"error":{"code":400,"message":"Invalid request"}}` for the key/value validation failures to avoid leaking details (`src/api/routes/settings.py`). |
 | `401` | Missing or invalid token. |
 | `500` | Internal error. |
 

@@ -108,6 +108,11 @@ class BanUserAction(BaseAction):
                         now,
                     ),
                 )
+                # This system path bypasses the permission-checked
+                # ban_member(), so replay the cache invalidation it would
+                # have done. Otherwise the removed member's cached channel
+                # permissions keep granting access until their TTL expires.
+                self._invalidate_member_authz(violation.server_id, violation.user_id)
 
             logger.debug(
                 f"Banned user {violation.user_id} from server {violation.server_id} "
@@ -129,6 +134,21 @@ class BanUserAction(BaseAction):
         if not violation.server_id:
             return False, "No server ID available"
 
+        # A delayed/system ban runs under an elevated __system_context__ flag
+        # (automod.schedule_ai_check -> process_violation), which bypasses the
+        # permission-checked ban_member path. The target id is captured when the
+        # AI check is queued, so re-check that the target is STILL a member of
+        # this server at execution time: a member who left (or was removed by a
+        # moderator) while the job was pending must not be banned from a server
+        # they no longer belong to. Kick and timeout already apply this live
+        # gate; ban must match. Fail closed if the membership row is unreadable.
+        member = self._db.fetch_one(
+            "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+            (violation.server_id, violation.user_id),
+        )
+        if not member:
+            return False, "User is not a member of the server"
+
         existing_ban = self._db.fetch_one(
             "SELECT 1 FROM srv_bans WHERE server_id = ? AND user_id = ?",
             (violation.server_id, violation.user_id),
@@ -141,7 +161,32 @@ class BanUserAction(BaseAction):
             "SELECT owner_id FROM srv_servers WHERE id = ?", (violation.server_id,)
         )
 
-        if server and server["owner_id"] == violation.user_id:
+        # Fail closed: the owner hierarchy is the only thing protecting the
+        # server owner from a system/manual ban. If the server row cannot be
+        # resolved (stale row, anomalous DB state, or a caller-supplied
+        # server_id that does not match a real server), we cannot establish
+        # that hierarchy and must not sanction anyone. Reading the row with
+        # ``.get`` also avoids a KeyError on a malformed row escaping into the
+        # action pipeline.
+        if isinstance(server, dict):
+            owner_id = server.get("owner_id")
+        else:
+            owner_id = server[0] if server else None
+
+        if owner_id is None:
+            return False, "Cannot resolve server owner"
+
+        # SECURITY: both ids are authoritative identities -- owner_id comes from
+        # the srv_servers row, violation.user_id from the rule violation. Loose
+        # ``==`` let a text/float encoded owner id ("5", 5.9) compare unequal to
+        # the genuine int target, skipping this protected-target rule and letting
+        # automod ban the server owner. Fail closed: a genuine int attests to
+        # identity (type() also rejects bool); a malformed value cannot prove the
+        # target is NOT the owner, so deny the sanction.
+        if type(owner_id) is not int or type(violation.user_id) is not int:
+            return False, "Cannot verify server owner identity"
+
+        if owner_id == violation.user_id:
             return False, "Cannot ban server owner"
 
         return True, None

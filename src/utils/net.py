@@ -4,9 +4,56 @@ import ipaddress
 import utils.config as config
 
 
+def _normalize_ip(value: Any):
+    """Return an ipaddress object with IPv4-mapped IPv6 collapsed to IPv4.
+
+    ``::ffff:a.b.c.d`` names the very same host as ``a.b.c.d``, but
+    ``ipaddress`` keeps them in different families: an IPv4-mapped address is
+    never ``in`` an IPv4 network and never ``==`` an IPv4 address. Trust
+    decisions must not depend on which textual form a proxy used, so collapse
+    the mapped form first (the same rule ``ip_validation.ip_in_rules`` uses for
+    allow/deny lists). Returns ``None`` for unparsable input.
+    """
+    try:
+        address = ipaddress.ip_address(value)
+    except (ValueError, TypeError):
+        return None
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped if mapped is not None else address
+
+
+def _normalize_network(value: str):
+    """Like ``_normalize_ip`` for a CIDR entry, including mapped CIDRs.
+
+    ``::ffff:10.0.0.0/104`` describes the same hosts as ``10.0.0.0/8``; without
+    collapsing it, a trusted-proxy range written in mapped form would silently
+    stop matching the (normalized) IPv4 candidates below.
+    """
+    try:
+        network = ipaddress.ip_network(value, strict=False)
+    except (ValueError, TypeError):
+        return None
+    if network.version == 6 and network.prefixlen >= 96:
+        mapped = getattr(network.network_address, "ipv4_mapped", None)
+        if mapped is not None:
+            try:
+                return ipaddress.ip_network(
+                    f"{mapped}/{network.prefixlen - 96}", strict=False
+                )
+            except ValueError:
+                return network
+    return network
+
+
 def _ip_matches_trusted(ip_str: str, trusted_proxies: List[str]) -> bool:
     """
     Check if an IP matches a trusted proxy entry (supports CIDR and exact match).
+
+    ``::ffff:a.b.c.d`` and ``a.b.c.d`` are treated as the same host so that a
+    dual-stack reverse proxy reported in mapped form is still recognized. A
+    missed match here would make ``get_client_ip`` ignore X-Forwarded-For and
+    attribute every client to the proxy's own (often loopback) address, which
+    collapses IP rate-limit buckets, defeats IP bans and mislabels audit logs.
 
     Args:
         ip_str: IP address to check (e.g. "192.168.1.1")
@@ -15,25 +62,19 @@ def _ip_matches_trusted(ip_str: str, trusted_proxies: List[str]) -> bool:
     Returns:
         True if the IP matches any trusted proxy entry
     """
-    try:
-        ip = ipaddress.ip_address(ip_str)
-        for entry in trusted_proxies:
-            entry = entry.strip()
-            if "/" in entry:
-                try:
-                    network = ipaddress.ip_network(entry, strict=False)
-                    if ip in network:
-                        return True
-                except ValueError:
-                    continue
-            else:
-                try:
-                    if ip == ipaddress.ip_address(entry):
-                        return True
-                except ValueError:
-                    continue
-    except ValueError:
-        pass
+    ip = _normalize_ip(ip_str)
+    if ip is None:
+        return False
+    for entry in trusted_proxies:
+        if not isinstance(entry, str):
+            continue
+        candidate = entry.strip()
+        if "/" in candidate:
+            network = _normalize_network(candidate)
+            if network is not None and ip.version == network.version and ip in network:
+                return True
+        elif ip == _normalize_ip(candidate):
+            return True
     return False
 
 
@@ -51,6 +92,9 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
     else:
         scope = request
 
+    if scope is None:
+        return None
+
     # Direct client IP from the socket
     client = scope.get("client")
     direct_ip = client[0] if client else None
@@ -58,13 +102,27 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
     # Get headers from scope
     headers = scope.get("headers", [])
 
-    # Function to get header value from ASGI list of tuples
-    def get_header(name: str) -> Optional[str]:
+    # ASGI permits the same header name to appear more than once. Reading only
+    # the first X-Forwarded-For let a client hide a spoofed value in an earlier
+    # duplicate while a trusted proxy appended the real client address in a
+    # later one: the attacker's header won and the IP used for rate limiting,
+    # IP bans, audit logs and the admin host-restriction gate was forged.
+    # Collecting every value in wire order and feeding them all to the
+    # rightmost-untrusted-hop walk below keeps the proxy-appended entry last,
+    # where the walk starts, so the client-controlled duplicates are ignored.
+    #
+    # latin-1 is the ASGI-native byte-to-text mapping; it never raises on
+    # arbitrary header bytes. ``bytes.decode()`` (UTF-8) turned one 0xFF in a
+    # header into an unhandled exception on this security-critical path.
+    def get_headers(name: str) -> List[str]:
         name_bytes = name.lower().encode()
-        for k, v in headers:
-            if k.lower() == name_bytes:
-                return v.decode()
-        return None
+        return [v.decode("latin-1") for k, v in headers if k.lower() == name_bytes]
+
+    def get_header(name: str) -> Optional[str]:
+        values = get_headers(name)
+        # For single-value hints (CF-Connecting-IP) the proxy-inserted value is
+        # the last one; prefer it over an earlier client-supplied duplicate.
+        return values[-1] if values else None
 
     trusted_proxies: List[str] = []
     try:
@@ -75,11 +133,25 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
 
     # Only consider X-Forwarded-For if the direct peer is a trusted proxy.
     client_ip = direct_ip
+    # CF-Connecting-IP is a single-value hint that not every trusted proxy
+    # overwrites (only Cloudflare-style edges do). It is authoritative ONLY
+    # when XFF explicitly reported a chain made entirely of *valid* trusted
+    # hops. A malformed XFF entry is attacker-controlled garbage: treating it
+    # as "no usable hop" used to unlock the CF fallback and let a client pick
+    # its own rate-limit / ban / audit key simply by sending an invalid XFF
+    # alongside its forged CF-Connecting-IP. Track that distinction here.
+    cf_fallback_allowed = False
     if direct_ip and _ip_matches_trusted(direct_ip, trusted_proxies):
-        forwarded = get_header("X-Forwarded-For")
+        # Every X-Forwarded-For header, in wire order, is one logical list.
+        # A trusted reverse proxy appends the observed peer to the right, so
+        # concatenating in this order preserves the invariant the walk below
+        # relies on: the rightmost entry is the one our infrastructure added.
+        forwarded_entries = get_headers("X-Forwarded-For")
+        forwarded = ",".join(forwarded_entries) if forwarded_entries else None
         if forwarded:
             parts = [p.strip() for p in forwarded.split(",") if p.strip()]
             if parts:
+                all_hops_valid = True
                 # SECURITY: rightmost-untrusted-hop selection. The LEFTMOST
                 # XFF entry is fully attacker-controlled (any downstream
                 # client may inject "X-Forwarded-For: <fake>" and every hop
@@ -99,22 +171,32 @@ def get_client_ip(request: Union[Request, Dict[str, Any]]) -> Optional[str]:
                     try:
                         ipaddress.ip_address(host)
                     except ValueError:
-                        # Malformed entry: attacker-controlled garbage —
-                        # ignore it and keep walking left.
-                        continue
+                        # Malformed entry: attacker-controlled garbage. Stop
+                        # the walk here instead of skipping it: continuing
+                        # left would land on an earlier valid-looking hop the
+                        # client injected itself (e.g. "6.6.6.6, garbage,
+                        # 10.0.0.9" selects the forged 6.6.6.6). Leaving
+                        # client_ip at the direct peer also keeps the CF
+                        # fallback locked, so a forged CF-Connecting-IP cannot
+                        # choose the rate-limit / ban / audit key.
+                        all_hops_valid = False
+                        break
                     if not _ip_matches_trusted(host, trusted_proxies):
                         client_ip = host
                         break
                 else:
-                    # All reported hops were trusted proxies — fall through
-                    # to CF-Connecting-IP below.
-                    client_ip = None
+                    # Only a chain of valid, trusted-proxy hops may fall
+                    # through to CF-Connecting-IP below. If any hop was
+                    # malformed, keep the direct peer instead.
+                    if all_hops_valid:
+                        client_ip = None
+                        cf_fallback_allowed = True
 
         # Cloudflare sets CF-Connecting-IP to the real client IP. When behind
-        # trusted proxies and X-Forwarded-For carried only trusted hops,
+        # trusted proxies and X-Forwarded-For carried only valid trusted hops,
         # use CF-Connecting-IP as the authoritative client address rather
         # than the direct peer (which is the last proxy in the chain).
-        if client_ip is None:
+        if client_ip is None and cf_fallback_allowed:
             cf_connecting_ip = get_header("CF-Connecting-IP")
             if cf_connecting_ip:
                 cf_ip = cf_connecting_ip.strip()

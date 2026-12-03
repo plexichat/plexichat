@@ -2,6 +2,7 @@
 OTP setup management mixin providing begin_otp_setup, disable_otp, and regenerate_backup_codes.
 """
 
+import hashlib
 import json
 import secrets
 import time
@@ -10,7 +11,34 @@ from typing import Any, List, Tuple
 import pyotp
 
 from .dataclasses import AdminLoginResult
-from .helpers import _create_otp_challenge, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _create_otp_challenge,
+    _verify_admin_password,
+)
+from .otp_mixin import _check_admin_otp_budget, _is_canonical_totp_code
+from src.core.database.cache.request_local import coalesced_cache_get
+from src.core.security.secrets import constant_time_compare
+
+# The OTP-disable request derives the stored ``admin_users.backup_codes_hash``
+# blob twice: the live gate matches the presented code against its digests,
+# then the projection builds the remaining digests for the single-use
+# compare-and-set update. Both need the identical list, so the parse is
+# memoized in the per-request cache. The key is a digest of the blob, never
+# the stored secret material; malformed blobs still raise at the call sites,
+# so verification and fail-closed behaviour are unchanged.
+_BACKUP_CODES_HASH_DECODE_PREFIX = "admin:otp-backup-codes-hash:"
+
+
+def _backup_codes_hashed_for_request(backup_codes_hashed: Any) -> Any:
+    """Deserialize one stored admin backup-code hash blob per request."""
+    if not isinstance(backup_codes_hashed, str):
+        return json.loads(backup_codes_hashed)
+    digest = hashlib.sha256(backup_codes_hashed.encode("utf-8")).hexdigest()
+    return coalesced_cache_get(
+        _BACKUP_CODES_HASH_DECODE_PREFIX + digest,
+        loader=lambda: json.loads(backup_codes_hashed),
+    )
 
 
 class OTPSetupMixin:
@@ -20,6 +48,32 @@ class OTPSetupMixin:
 
     def begin_otp_setup(self, admin_id: int, current_password: str) -> AdminLoginResult:
         """Start a new admin OTP setup flow after password verification."""
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, so it bypasses the per-IP admin-login
+        # limiter. Charge the same account-scoped, fail-closed
+        # ``admin_login_account:`` budget as login / step-up reauth /
+        # password change / backup-code regeneration BEFORE any Argon2 work.
+        # Without it a caller holding a stolen session gets unlimited online
+        # password guesses here. Deny uniformly with a wrong password so the
+        # budget stays unobservable.
+        # Admin sessions bypass the shared per-route limiter by default, so the
+        # password re-check on this endpoint was the only unbounded online
+        # password guess left: a caller holding a stolen session could churn
+        # TOTP secrets and brute-force the credential forever. Charge the same
+        # account-scoped budget the login path uses (fail-closed namespace), so
+        # switching endpoints cannot double the guess allowance. Return the
+        # same error as a wrong password and burn the same Argon2 work, so the
+        # throttle state is not observable to the caller.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return AdminLoginResult(
+                success=False,
+                error="Incorrect current password",
+                rate_limited=True,
+            )
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -55,6 +109,23 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str, code: str
     ) -> Tuple[bool, str]:
         """Disable OTP for the current admin after password and OTP verification."""
+        # Password re-verification here bypasses the per-IP admin-login
+        # limiter too; the OTP budgets below do not bound password guesses.
+        # Charge the shared account-scoped password budget before any Argon2
+        # work and deny uniformly with a wrong password.
+        # This endpoint re-verifies the current password from an already
+        # authenticated admin session, which bypasses the shared per-route
+        # limiter. Charge the same account-scoped, fail-closed password budget
+        # as login/begin_otp_setup before spending Argon2 on the guess, or a
+        # stolen session could brute-force the credential here. Deny with the
+        # same message and ballast work as a wrong password so the budget
+        # state stays unobservable to the caller.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return False, "Incorrect current password"
+
         valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -65,13 +136,17 @@ class OTPSetupMixin:
 
         if not _check_otp_attempt_limit(f"disable:{admin_id}"):
             return False, "Too many OTP attempts"
+        # Keep the disable flow on the same account-wide budget as login/setup.
+        # Without this, an attacker with the password could alternate between
+        # verify-otp and disable-otp and double their guessing allowance.
+        if not _check_admin_otp_budget(admin_id):
+            return False, "Too many OTP attempts"
 
-        secret_row = self._db.fetch_one(
-            "SELECT totp_secret, totp_secret_encrypted, totp_enabled, backup_codes, backup_codes_hash FROM admin_users WHERE id = ?",
-            (admin_id,),
-        )
-        if not secret_row:
-            return False, "Admin user not found"
+        # The password-verification read above already selected every OTP
+        # column we need (totp_secret, totp_secret_encrypted, totp_enabled,
+        # backup_codes, backup_codes_hash). Reuse that row instead of paying
+        # for a second admin_users round trip.
+        secret_row = row
         if isinstance(secret_row, dict):
             encrypted_secret = secret_row.get("totp_secret_encrypted")
             plaintext_secret = secret_row.get("totp_secret")
@@ -79,11 +154,14 @@ class OTPSetupMixin:
             backup_codes_plaintext = secret_row.get("backup_codes") or ""
             backup_codes_hashed = secret_row.get("backup_codes_hash")
         else:
-            plaintext_secret = secret_row[0]
-            encrypted_secret = secret_row[1] if len(secret_row) > 1 else None
-            totp_enabled = bool(secret_row[2])
-            backup_codes_plaintext = secret_row[3] if len(secret_row) > 3 else ""
-            backup_codes_hashed = secret_row[4] if len(secret_row) > 4 else None
+            # Defensive: _verify_admin_password normalizes to a dict, but keep
+            # tuple access aligned with its SELECT column order if that ever
+            # changes back.
+            totp_enabled = bool(secret_row[5]) if len(secret_row) > 5 else False
+            backup_codes_plaintext = secret_row[7] if len(secret_row) > 7 else ""
+            plaintext_secret = secret_row[8] if len(secret_row) > 8 else None
+            encrypted_secret = secret_row[9] if len(secret_row) > 9 else None
+            backup_codes_hashed = secret_row[10] if len(secret_row) > 10 else None
 
         secret = None
         if encrypted_secret:
@@ -110,7 +188,14 @@ class OTPSetupMixin:
         verified_backup_index = None
 
         # TOTP disable must honor the same single-use replay rule as login.
-        if secret and pyotp.TOTP(secret).verify(code, valid_window=1):
+        # pyotp NFKC-normalises its input, so a fullwidth homoglyph of a code
+        # already consumed via login/setup verifies here while the raw-code
+        # single-use CAS below no longer matches it. Pin TOTP codes to the
+        # canonical ASCII grammar (same gate as verify_otp/verify_otp_setup);
+        # backup codes keep their separate XXXX-XXXX hex branch below.
+        if _is_canonical_totp_code(code) and pyotp.TOTP(secret).verify(
+            code, valid_window=1
+        ):
             now_ms = int(time.time() * 1000)
             cursor = self._db.execute(
                 "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
@@ -124,11 +209,16 @@ class OTPSetupMixin:
         if not verified:
             if backup_codes_hashed:
                 try:
-                    hashed_list = json.loads(backup_codes_hashed)
+                    hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
                     for i, h in enumerate(hashed_list):
-                        if candidate_sha256 == str(h) or _verify_pwd(
-                            normalized.lower(), str(h)
-                        ):
+                        h_str = str(h)
+                        # Backup-code digests are secret-derived values: route
+                        # the comparison through the constant-time helper, as
+                        # verify_otp() does. A plain ``==`` leaks the stored
+                        # digest through comparison timing.
+                        if constant_time_compare(
+                            candidate_sha256, h_str
+                        ) or _verify_pwd(normalized.lower(), h_str):
                             verified_backup_index = i
                             verified = True
                             break
@@ -138,15 +228,22 @@ class OTPSetupMixin:
                 codes = [
                     item for item in str(backup_codes_plaintext).split(",") if item
                 ]
-                if normalized in codes:
-                    verified_backup_index = codes.index(normalized)
+                # Legacy plaintext codes are secrets too. Scan the whole list
+                # with a constant-time comparator instead of ``in``/``index``,
+                # which short-circuit and leak the value and index by timing.
+                matched = -1
+                for i, stored in enumerate(codes):
+                    if constant_time_compare(normalized, stored) and matched == -1:
+                        matched = i
+                if matched != -1:
+                    verified_backup_index = matched
                     verified = True
         if not verified:
             return False, "Invalid OTP or backup code"
 
         if verified_backup_index is not None and backup_codes_hashed:
             try:
-                hashed_list = json.loads(backup_codes_hashed)
+                hashed_list = _backup_codes_hashed_for_request(backup_codes_hashed)
             except (json.JSONDecodeError, TypeError):
                 hashed_list = []
             if verified_backup_index >= len(hashed_list):
@@ -193,21 +290,33 @@ class OTPSetupMixin:
         self, admin_id: int, current_password: str
     ) -> Tuple[bool, List[str], str]:
         """Regenerate admin backup codes after password verification."""
-        valid, _row, message = _verify_admin_password(
+        # This flow re-verifies the current password from an already
+        # authenticated admin session, bypassing the shared per-route
+        # limiter. Charge the account-scoped, fail-closed
+        # ``admin_login_account:`` budget (a cross-worker counter) BEFORE
+        # any Argon2 work: without it a caller holding a stolen session
+        # could multiply the admin's online password guesses here. Deny
+        # uniformly with a wrong password so the budget stays unobservable.
+        # Same password re-check surface as begin_otp_setup/disable_otp: charge
+        # the account-scoped fail-closed budget before any Argon2 work so this
+        # endpoint cannot be used to multiply the admin password guesses.
+        if not _check_admin_password_budget(admin_id):
+            from .auth_mixin import _burn_dummy_admin_password_verify
+
+            _burn_dummy_admin_password_verify(current_password)
+            return False, [], "Incorrect current password"
+
+        valid, row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
-        if not valid:
+        if not valid or row is None:
             return False, [], message
 
-        state_row = self._db.fetch_one(
-            "SELECT totp_enabled FROM admin_users WHERE id = ?", (admin_id,)
-        )
-        if not state_row:
-            return False, [], "Admin user not found"
+        # _verify_admin_password already selected totp_enabled on the row we
+        # just verified the password against; a second read of the same value
+        # was pure overhead on this hot path.
         totp_enabled = (
-            bool(state_row["totp_enabled"])
-            if isinstance(state_row, dict)
-            else bool(state_row[0])
+            bool(row["totp_enabled"]) if isinstance(row, dict) else bool(row[5])
         )
         if not totp_enabled:
             return False, [], "Enable OTP before generating backup codes"

@@ -5,6 +5,13 @@ import time
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..boundaries import (
+    MAX_CSV_IMPORT_BYTES,
+    bound_cell_value,
+    bound_import_text,
+    bound_workspace_json,
+)
+from .container import MAX_DECOMPRESSED_SIZE
 from .formulas import FormulaEvaluator, is_error
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
@@ -17,6 +24,13 @@ from ._shared import (
     SumValidationError,
     _classify_csv_value,
 )
+
+# A spreadsheet treats a cell whose text begins with one of these as a formula.
+# It also strips leading whitespace before deciding, so the same value padded
+# with spaces/tabs is just as executable. Keep this in sync with the messaging
+# transcript exporter's ``_CSV_FORMULA_LEADS``.
+_CSV_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_WHITESPACE = " \t\r\n"
 
 
 class SumManagerData(SumManagerProtocol):
@@ -50,6 +64,40 @@ class SumManagerData(SumManagerProtocol):
         direction = str(direction or "asc").lower()
         if direction not in ("asc", "desc"):
             raise SumValidationError("direction must be asc or desc")
+
+        # SECURITY (N788): a sort deletes and re-inserts every cell in the
+        # affected row band, so it can rewrite cells inside a read_only
+        # protected range -- the same write an ``edit`` grantee is denied
+        # through apply_operation/set_cell. Gate it with the same range ACL
+        # check before touching the file, fail closed for any non-owner whose
+        # band intersects a protected rectangle. Check the whole band, not only
+        # the currently-populated coordinates: the sort permutes cells across
+        # the band, so a protected coordinate that starts empty can still
+        # receive a different value. One representative cell per overlapping
+        # read_only range is enough for _check_range_permissions to detect the
+        # overlap, and leaves the owner's authority short-circuit intact so
+        # owners may still sort locked bands.
+        read_only = self._db.fetch_all(
+            "SELECT row_start, row_end, column_start, column_end FROM sum_range_permissions WHERE workbook_id = ? AND sheet_id = ? AND permission = 'read_only'",
+            (int(workbook_id), int(sheet_id)),
+        )
+        guard_cells: List[Dict[str, Any]] = []
+        for rng in read_only:
+            overlap_start = max(int(rng["row_start"]), start_row)
+            overlap_end = min(int(rng["row_end"]), end_row)
+            if overlap_start >= overlap_end:
+                continue
+            column_start = int(rng["column_start"])
+            if column_start < int(rng["column_end"]):
+                guard_cells.append({"row": overlap_start, "column": column_start})
+        if guard_cells:
+            self._check_range_permissions(
+                int(workbook_id),
+                int(sheet_id),
+                guard_cells,
+                user_id,
+                workbook=workbook,
+            )
 
         data = self._file_bytes(workbook_id)
         now = int(time.time() * 1000)
@@ -195,30 +243,48 @@ class SumManagerData(SumManagerProtocol):
         import io as io_module
 
         self._workbook(user_id, workbook_id)
-        data = self._file_bytes(workbook_id)
-        connection, path = self._open_sqlite(data)
-        try:
-            sheet = connection.execute(
-                "SELECT id FROM sum_sheets WHERE id = ? AND deleted = 0",
-                (str(sheet_id),),
-            ).fetchone()
-            if sheet is None:
-                raise SumNotFoundError("Sheet not found")
-            rows = connection.execute(
-                "SELECT row_index, column_index, value_type, value_json, formula FROM sum_cells WHERE sheet_id = ? AND row_index < ? AND column_index < ? ORDER BY row_index, column_index",
-                (str(sheet_id), MAX_CSV_ROWS, MAX_CSV_COLUMNS),
-            ).fetchall()
-        except sqlite3.Error as exc:
-            raise SumStorageError("Workbook file schema is invalid") from exc
+        # Read from the already-materialized workbook connection instead of
+        # serializing to a container and reopening a fresh SQLite database
+        # (which replayed additive-schema DDL) for every export.
+        with self._live_connection(workbook_id) as connection:
+            try:
+                sheet = connection.execute(
+                    "SELECT id FROM sum_sheets WHERE id = ? AND deleted = 0",
+                    (str(sheet_id),),
+                ).fetchone()
+                if sheet is None:
+                    raise SumNotFoundError("Sheet not found")
+                rows = connection.execute(
+                    "SELECT row_index, column_index, value_type, value_json, formula FROM sum_cells WHERE sheet_id = ? AND row_index < ? AND column_index < ? ORDER BY row_index, column_index",
+                    (str(sheet_id), MAX_CSV_ROWS, MAX_CSV_COLUMNS),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise SumStorageError("Workbook file schema is invalid") from exc
 
-        def _csv_text(value: Any) -> str:
-            # Spreadsheet display convention: whole floats render without a
-            # trailing ``.0`` so ``7*3`` exports as ``21``, not ``21.0``.
-            if isinstance(value, float) and value.is_integer():
-                return str(int(value))
-            return str(value)
+            def _csv_text(value: Any) -> str:
+                # Spreadsheet display convention: whole floats render without a
+                # trailing ``.0`` so ``7*3`` exports as ``21``, not ``21.0``.
+                if isinstance(value, float) and value.is_integer():
+                    return str(int(value))
+                text = str(value)
+                # SECURITY (CSV formula injection): spreadsheet applications read
+                # a leading =, +, - or @ (and tab/CR) as the start of a formula.
+                # They strip leading whitespace before deciding, so a value like
+                # ``"  =HYPERLINK(...)"`` is just as executable as a bare ``=...``;
+                # checking only the first character misses that bypass. A text
+                # cell -- or a string computed by a formula -- can carry such a
+                # prefix, so writing it verbatim would turn this export into an
+                # executable payload when opened in Excel/Sheets. Quote only
+                # genuine string values: numbers, including negatives, keep their
+                # numeric meaning in the CSV.
+                if isinstance(value, str) and text:
+                    probe = text.lstrip(_CSV_WHITESPACE)
+                    if text[0] in _CSV_FORMULA_LEADS or (
+                        probe and probe[0] in _CSV_FORMULA_LEADS
+                    ):
+                        return "'" + text
+                return text
 
-        try:
             # Formula cells export their computed value (like a spreadsheet),
             # so round-tripping through CSV preserves the numbers users see.
             evaluator = FormulaEvaluator(self._resolver_for(connection))
@@ -241,8 +307,6 @@ class SumManagerData(SumManagerProtocol):
                 if value is None:
                     continue
                 grid.setdefault(row_index, {})[column_index] = _csv_text(value)
-        finally:
-            self._close_sqlite(connection, path)
         max_row = max(grid) + 1 if grid else 0
         max_col = max((max(cols) for cols in grid.values()), default=-1) + 1
         buffer = io_module.StringIO()
@@ -252,6 +316,21 @@ class SumManagerData(SumManagerProtocol):
                 [grid.get(row_index, {}).get(col, "") for col in range(max_col)]
             )
         content = buffer.getvalue()
+        # Fail closed on the encode side: ``import_csv`` bounds the decoded
+        # text at ``MAX_CSV_IMPORT_BYTES`` before it ever parses a row. The
+        # row/column caps above do not bound the *rendered* size -- a single
+        # legal cell can carry up to ``MAX_CELL_VALUE_LENGTH`` characters, so
+        # a handful of such cells renders past the 2 MB import ceiling even
+        # though the workbook blob stays well inside the container cap.
+        # Exporting such a sheet "succeeds" but the file can never be
+        # re-imported, breaking copy/backup/restore round trips with a
+        # size-cap failure long after the write was acknowledged. Match the
+        # decode-side byte cap here so an export cannot emit a blob the reader
+        # refuses.
+        if len(content.encode("utf-8")) > MAX_CSV_IMPORT_BYTES:
+            raise SumValidationError(
+                f"Exported CSV exceeds the import size limit of {MAX_CSV_IMPORT_BYTES} bytes"
+            )
         self._audit(
             "export_csv",
             "sheet",
@@ -282,8 +361,11 @@ class SumManagerData(SumManagerProtocol):
             # Match upload_file semantics: a null base revision targets the
             # current revision instead of failing the CAS check.
             base_revision = int(workbook_row["current_revision"])
-        if not isinstance(content, str) or len(content) > 2_000_000:
-            raise SumValidationError("CSV payload is too large")
+        content = bound_import_text(
+            content,
+            max_bytes=MAX_CSV_IMPORT_BYTES,
+            error_cls=SumValidationError,
+        )
         reader = csv_module.reader(io_module.StringIO(content))
         cells: List[Dict[str, Any]] = []
         row_count = 0
@@ -341,7 +423,9 @@ class SumManagerData(SumManagerProtocol):
         current_revision = int(workbook["current_revision"])
         if int(base_revision) != current_revision:
             raise SumConflictError(f"Workbook revision is {current_revision}")
-        self._check_range_permissions(int(workbook_id), int(sheet_id), cells, user_id)
+        self._check_range_permissions(
+            int(workbook_id), int(sheet_id), cells, user_id, workbook=workbook
+        )
         # One monotonic revision per chunk keeps every acknowledged operation
         # at a distinct revision (the single-revision-per-chunk shortcut broke
         # replay determinism and the client's one-op-one-revision invariant).
@@ -365,9 +449,20 @@ class SumManagerData(SumManagerProtocol):
                     "row": int(cell["row"]),
                     "column": int(cell["column"]),
                     "value_type": str(cell.get("value_type", "text")),
-                    "value": cell.get("value"),
+                    # Same ceiling as the direct operation path: the chunked
+                    # bulk importer writes straight to the connection and must
+                    # not be a bypass for oversized cell values.
+                    "value": bound_cell_value(
+                        cell.get("value"), error_cls=SumValidationError
+                    ),
                     "formula": cell.get("formula"),
-                    "style": cell.get("style"),
+                    # Same choke point as the direct operation path: a chunked
+                    # importer must not be able to persist an oversized style.
+                    "style": bound_workspace_json(
+                        cell.get("style"),
+                        field="cell style",
+                        error_cls=SumValidationError,
+                    ),
                 }
                 for cell in cells
             ]
@@ -432,6 +527,16 @@ class SumManagerData(SumManagerProtocol):
             raise SumStorageError("Workbook file could not be updated") from exc
         finally:
             self._close_sqlite(connection, path)
+
+        # The container is compressed on write but decompressed under a hard
+        # ceiling on every subsequent read (downloads, exports, viewport
+        # materialization). A chunked import is the only write path that can
+        # add up to ~1M cells in one request; without this check a bounded CSV
+        # can inflate the raw SQLite blob past that ceiling, publish it, and
+        # leave the workbook permanently unreadable. Refuse before publishing
+        # so the revision is not bumped and the previous blob stays live.
+        if len(updated) > MAX_DECOMPRESSED_SIZE:
+            raise SumValidationError("Import would exceed the workbook size limit")
 
         new_path, size, checksum = self._publish_revision(
             int(workbook_id),

@@ -6,6 +6,8 @@ import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.core.auth.tokens import is_expired
+
 from src.utils import encryption
 from .schema import (
     PERSONAL_ITEM_GRANTABLE_PERMISSIONS,
@@ -17,6 +19,46 @@ from ._shared import (
     StashPermissionError,
     StashValidationError,
 )
+
+
+def _require_share_link_issuer_active(db: Any, created_by: Any) -> None:
+    """Deny a share link whose issuer account is missing, locked or deleted.
+
+    A share-link token is a bearer credential minted by ``created_by`` only
+    after a live share-delegation grant at creation time. The link row's own
+    ``revoked_at`` / ``expires_at`` / password gates validate the credential,
+    but they never re-read the issuer's LIVE account state: the admin
+    status-toggle writes ``account_locked = 1`` and the deletion freeze writes
+    ``deletion_status = 'frozen'`` straight into ``auth_users`` without touching
+    ``stash_share_links``. A link minted while the issuer was active would keep
+    handing out metadata -- and, with the download permission, byte tickets --
+    for its whole lifetime on every worker. Re-run the issuer-state gate at
+    resolve time and fail closed to the static permission error on any denial
+    or lookup fault, mirroring the invite/webhook owner-state checks.
+    """
+    try:
+        uid = int(created_by)
+    except (TypeError, ValueError):
+        raise StashPermissionError("Invalid or expired share link")
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (uid,),
+        )
+    except Exception as exc:
+        raise StashPermissionError("Invalid or expired share link") from exc
+    if not owner:
+        raise StashPermissionError("Invalid or expired share link")
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        deletion_status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        deletion_status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        raise StashPermissionError("Invalid or expired share link")
+    if str(deletion_status or "active").lower() not in ("active", "none", ""):
+        raise StashPermissionError("Invalid or expired share link")
 
 
 class StashManagerCollections(StashManagerProtocol):
@@ -45,7 +87,13 @@ class StashManagerCollections(StashManagerProtocol):
             # same scope: a personal folder cannot nest under a server folder
             # (or vice versa), which would let a server member inherit access
             # to a personal owner's content through a scope-confused parent.
-            if int(parent["owner_id"]) != int(user_id):
+            # SECURITY: only a genuine integer id from the authoritative
+            # parent row may attest to ownership. int() laundering of a
+            # malformed value ("05"->5, 5.9->5, True->1) would let a non-owner
+            # nest a collection under someone else's parent. type() also
+            # rejects bool.
+            parent_owner_id = parent["owner_id"]
+            if type(parent_owner_id) is not int or parent_owner_id != int(user_id):
                 raise StashPermissionError(
                     "Parent collection is not owned by this user"
                 )
@@ -129,7 +177,12 @@ class StashManagerCollections(StashManagerProtocol):
         return row
 
     def _can_grant_collection(self, collection: Dict[str, Any], user_id: int) -> None:
-        if int(collection["owner_id"]) == int(user_id):
+        # SECURITY: only a genuine integer id from the authoritative collection
+        # row may attest to ownership. int() laundering of a malformed value
+        # ("05"->5, 5.9->5, True->1) would let a non-owner grant collection
+        # access to arbitrary subjects. type() also rejects bool.
+        collection_owner_id = collection["owner_id"]
+        if type(collection_owner_id) is int and collection_owner_id == int(user_id):
             return
         server_id = collection.get("server_id")
         if server_id is not None and self._can_administer_server(
@@ -275,7 +328,10 @@ class StashManagerCollections(StashManagerProtocol):
         )
         if not row:
             raise StashNotFoundError("Stash item not found")
-        self._authorize(row, user_id, "share", mutation=True)
+        request_cache: Dict[str, Any] = {}
+        self._authorize(
+            row, user_id, "share", mutation=True, request_cache=request_cache
+        )
         clean = sorted(set(permissions or ["view_metadata", "preview", "download"]))
         disallowed = set(clean) - {"view_metadata", "preview", "download"}
         if disallowed:
@@ -283,6 +339,12 @@ class StashManagerCollections(StashManagerProtocol):
                 "Share links can only grant read permissions: "
                 + ", ".join(sorted(disallowed))
             )
+        # Fail closed: creating a link delegates its permissions to whoever
+        # holds the token. A share-only grantee must not be able to mint a
+        # download link for an item whose bytes they cannot themselves fetch.
+        self._ensure_delegable_permissions(
+            row, user_id, clean, request_cache=request_cache
+        )
         now = int(time.time() * 1000)
         if expires_at is not None and int(expires_at) <= now:
             raise StashValidationError("Share link expiry must be in the future")
@@ -340,13 +402,23 @@ class StashManagerCollections(StashManagerProtocol):
         now = int(time.time() * 1000)
         if not link or link.get("revoked_at") is not None:
             raise StashPermissionError("Invalid or expired share link")
-        if link.get("expires_at") is not None and int(link["expires_at"]) <= now:
+        # Fail closed on a corrupt/out-of-range share-link expiry: a raw
+        # ``<=`` would keep a temporary bearer credential live forever (or
+        # raise ValueError on a non-numeric value). The bounded is_expired
+        # parse gate denies both, while a genuinely live link still resolves.
+        if link.get("expires_at") is not None and is_expired(link["expires_at"], now):
             raise StashPermissionError("Invalid or expired share link")
         if link.get("password_hash"):
             if not password or not encryption.verify_password(
                 password, link["password_hash"]
             ):
                 raise StashPermissionError("Invalid or expired share link")
+        # The credential's own gates above are not enough: re-check the
+        # issuer's LIVE account state at resolve time and fail closed on a
+        # locked / frozen / missing issuer or a state lookup fault. This is the
+        # same gate the creation-time authority check established, re-run when
+        # the bearer credential is actually resolved.
+        _require_share_link_issuer_active(self._db, link.get("created_by"))
         item = self._db.fetch_one(
             "SELECT * FROM stash_items WHERE id = ? AND deleted = 0",
             (int(link["item_id"]),),
@@ -509,7 +581,7 @@ class StashManagerCollections(StashManagerProtocol):
             return None
         value = str(media_object_id)
         file_id: Optional[int] = None
-        if value.isdigit():
+        if value.isascii() and value.isdigit():
             file_id = int(value)
         else:
             media_file = self._media.get_file_by_filename(value)

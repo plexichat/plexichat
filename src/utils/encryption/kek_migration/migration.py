@@ -7,10 +7,10 @@ rollback support, and secure cleanup of temporary files.
 
 import os
 import json
-import shutil
 import base64
 import hashlib
 import logging
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -44,6 +44,8 @@ class KeyringMigration(KEKMigrationProtocol):
             keyring_path.parent
             / f"{keyring_path.stem}_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}{keyring_path.suffix}"
         )
+        # Retained for rollback/cleanup compatibility only: the re-encryption
+        # write no longer uses this fixed path (see _atomic_write_bytes).
         self.temp_path = (
             keyring_path.parent / f"{keyring_path.stem}_temp{keyring_path.suffix}"
         )
@@ -136,6 +138,38 @@ class KeyringMigration(KEKMigrationProtocol):
 
         return result
 
+    @staticmethod
+    def _atomic_write_bytes(path: Path, data: bytes) -> None:
+        """Write ``data`` to ``path`` via a unique, private temporary file.
+
+        A fixed destination path (the timestamped ``*_backup_*.json`` name or
+        the constant ``*_temp.json`` name) can be pre-planted as a symlink by
+        another local user with write access to the keyring directory. A plain
+        ``open(path, "w")`` / ``shutil.copy2(..., path)`` follows that symlink
+        and would clobber the link target with key material, then reset its
+        mode to 0600. ``mkstemp`` uses O_CREAT | O_EXCL in the same directory
+        and ``os.replace`` installs the result atomically, replacing rather
+        than following any symlink at the destination.
+        """
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{path.stem}.", suffix=".tmp", dir=str(path.parent)
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            try:
+                os.chmod(temp_path, 0o600)
+            except (OSError, AttributeError):
+                pass
+            os.replace(temp_path, path)
+        finally:
+            # Only reached when the swap did not happen (write failure).
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+
     def backup_keyring(self) -> bool:
         """
         Create a backup of the keyring file.
@@ -150,12 +184,27 @@ class KeyringMigration(KEKMigrationProtocol):
             return False
 
         try:
-            shutil.copy2(self.keyring_path, self.backup_path)
+            self._atomic_write_bytes(self.backup_path, self.keyring_path.read_bytes())
             logger.info(f"Backup created successfully: {self.backup_path}")
             return True
         except Exception as e:
             logger.error(f"Backup creation failed: {e}")
             return False
+
+    def _read_backup_bytes(self) -> bytes:
+        """Read the rollback backup without following a planted symlink.
+
+        ``backup_keyring`` writes the backup through ``_atomic_write_bytes``,
+        but an attacker with write access to the keyring directory could
+        replace that path with a symlink before a rollback. Reading through it
+        would feed attacker-chosen bytes into the restored keyring. Fail closed
+        instead of reading through the link.
+        """
+        if self.backup_path.is_symlink():
+            raise KEKMigrationError(
+                f"Refusing to restore from symlinked backup {self.backup_path}"
+            )
+        return self.backup_path.read_bytes()
 
     def restore_backup(self) -> bool:
         """
@@ -171,7 +220,13 @@ class KeyringMigration(KEKMigrationProtocol):
             return False
 
         try:
-            shutil.copy2(self.backup_path, self.keyring_path)
+            # ``shutil.copy2`` followed a symlink planted at the *destination*
+            # keyring path, undoing the symlink hardening applied to the
+            # migrate/backup writers: a local attacker could redirect the
+            # restored key material into an arbitrary file. Install the backup
+            # through the same O_EXCL + os.replace writer instead, which
+            # replaces the directory entry and never follows a link.
+            self._atomic_write_bytes(self.keyring_path, self._read_backup_bytes())
             logger.info(f"Backup restored successfully: {self.keyring_path.name}")
             return True
         except Exception as e:
@@ -245,18 +300,17 @@ class KeyringMigration(KEKMigrationProtocol):
                 "payload": base64.b64encode(new_payload).decode(),
             }
 
-            # Write to temporary file first
-            with open(self.temp_path, "w") as f:
-                json.dump(new_encrypted_data, f)
-
-            # Set permissions
-            try:
-                os.chmod(self.temp_path, 0o600)
-            except (OSError, AttributeError):
-                pass
-
-            # Atomic swap
-            os.replace(self.temp_path, self.keyring_path)
+            # Install the re-encrypted keyring through a unique temp file and
+            # an atomic swap. The old fixed ``*_temp.json`` path was shared by
+            # every run and opened with ``"w"``, so a symlink planted there
+            # would redirect the write to an arbitrary file (and chmod it to
+            # 0600). ``_atomic_write_bytes`` creates the temp with O_EXCL in
+            # the same directory and replaces the keyring path itself, never
+            # following a symlink at either location.
+            self._atomic_write_bytes(
+                self.keyring_path,
+                json.dumps(new_encrypted_data).encode("utf-8"),
+            )
 
             logger.info(
                 f"Successfully migrated keyring to new KEK: {self.keyring_path.name}"
@@ -305,8 +359,10 @@ class KeyringMigration(KEKMigrationProtocol):
             return False
 
         try:
-            # Restore from backup
-            shutil.copy2(self.backup_path, self.keyring_path)
+            # Restore from backup through the symlink-safe atomic writer (see
+            # restore_backup): a symlink planted at the keyring path must be
+            # replaced, never followed.
+            self._atomic_write_bytes(self.keyring_path, self._read_backup_bytes())
             logger.info(f"Rollback successful: {self.keyring_path.name}")
 
             # Clean up temporary files
@@ -327,7 +383,15 @@ class KeyringMigration(KEKMigrationProtocol):
     def _save_migration_metadata(
         self, keyring_data: Dict[str, Any], old_kek: bytes, new_kek: bytes
     ) -> None:
-        """Save migration metadata for rollback and audit purposes."""
+        """Save migration metadata for rollback and audit purposes.
+
+        The metadata carries SHA-256 fingerprints of both KEKs plus the
+        keyring's location and key-version counts. It is written with the same
+        0600 discipline as the re-encrypted keyring itself: a plain
+        ``open(path, "w")`` created it with the process umask (commonly 0644),
+        leaving those key-material fingerprints world-readable on disk. Write
+        to a 0600 temp file in the same directory and atomically swap it in.
+        """
         metadata = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "keyring_path": str(self.keyring_path),
@@ -341,8 +405,25 @@ class KeyringMigration(KEKMigrationProtocol):
             },
         }
 
-        with open(self.metadata_path, "w") as f:
-            json.dump(metadata, f, indent=2)
+        fd, temp_name = tempfile.mkstemp(
+            dir=str(self.metadata_path.parent),
+            prefix=f"{self.metadata_path.stem}.",
+            suffix=".tmp",
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(metadata, f, indent=2)
+            try:
+                os.chmod(temp_path, 0o600)
+            except (OSError, AttributeError):
+                pass
+            os.replace(temp_path, self.metadata_path)
+        finally:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
 
         logger.info(f"Migration metadata saved: {self.metadata_path.name}")
 

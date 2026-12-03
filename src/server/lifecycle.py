@@ -13,7 +13,7 @@ import utils.logger as logger
 import utils.config as config
 import utils.version as version
 
-VERSION = "1.0.0a233"
+VERSION = "1.0.0a240"
 
 
 class PlexichatServer:
@@ -210,6 +210,13 @@ class PlexichatServer:
             host=host,
             port=port,
             log_level=uvi_level,
+            # uvicorn's built-in access log writes the full request URL,
+            # query string included, straight to stdout (shipped to log
+            # collectors). Signed media URLs (?sig=), password-reset links
+            # (?token=) and OAuth callbacks (?code=) would leak their bearer
+            # credential there. LoggingMiddleware already emits a sanitized
+            # access log, so disable the redundant unsanitized sink.
+            access_log=False,
             loop="asyncio",
             proxy_headers=True,
             forwarded_allow_ips=forwarded_allow_ips or "127.0.0.1",

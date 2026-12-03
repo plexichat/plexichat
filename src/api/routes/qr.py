@@ -60,12 +60,17 @@ router = APIRouter(tags=["Utilities"])
 )
 async def generate_qr(
     data: str = Query(
-        ..., min_length=1, description="The data to encode in the QR code"
+        ...,
+        min_length=1,
+        max_length=1024,
+        description="The data to encode in the QR code",
     ),
     size: str = Query(
-        "200x200", description="Size of the image in pixels (e.g., 200x200)"
+        "200x200",
+        max_length=16,
+        description="Size of the image in pixels (e.g., 200x200)",
     ),
-    format: str = Query("png", description="Image format (png or jpg)"),
+    format: str = Query("png", max_length=8, description="Image format (png or jpg)"),
 ) -> Response:
     """
     Generate a QR code image locally.
@@ -77,6 +82,11 @@ async def generate_qr(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": {"code": 400, "message": "Data is required"}},
+        )
+    if format.lower() not in ("png", "jpg", "jpeg"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": {"code": 400, "message": "Unsupported format"}},
         )
     if qrcode is None:
         logger.warning("QR generation unavailable: qrcode dependency missing")
@@ -133,8 +143,17 @@ async def generate_qr(
             content=image_bytes,
             media_type=content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
-                "Access-Control-Allow-Origin": "*",
+                # ``data`` is caller-supplied and routinely carries secrets
+                # (TOTP otpauth:// URIs, one-time login links, invite codes).
+                # A public/max-age policy lets a shared proxy or CDN store the
+                # rendered image and serve it to a different user of that
+                # cache, and leaves the secret at rest in cache storage. Fail
+                # closed: never let this response be stored by a shared cache.
+                "Cache-Control": "no-store",  # caller data may carry TOTP secrets / login links
+                # No hardcoded CORS grant: a QR can encode TOTP secrets,
+                # one-time links or invite codes, so any origin must not be
+                # able to read it. The response-policy middleware applies the
+                # configured origin allowlist instead.
             },
         )
     except Exception as e:

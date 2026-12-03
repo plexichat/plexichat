@@ -8,14 +8,25 @@ bytes are validated and stored through the shared media pipeline.
 
 from src.api.request_guards import MAX_SOUND_UPLOAD, read_upload_capped
 
-from typing import List, Optional
+from src.core.avatars.manager.upload_guard import sanitize_upload_filename
+from src.core.security.hardening import (
+    HardeningViolation,
+    bounded_int,
+    clamp_finite_float,
+    parse_id,
+)
 
-from fastapi import APIRouter, File, Form, HTTPException, Depends, UploadFile
+from typing import Annotated, List, Optional
+
+from fastapi import APIRouter, File, Form, HTTPException, Depends, Query, UploadFile
+
+from src.core.database import cached, invalidate_pattern
 
 import src.api as api
 import utils.logger as logger
 import utils.config as config
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.soundboard import (
     SoundPermissionRequest,
     SoundPermissionResponse,
@@ -41,6 +52,7 @@ from src.core.soundboard.exceptions import (
     SoundboardError,
 )
 from src.core.soundboard.models import SOUNDBOARD_MANAGE_PERMISSION
+from src.core.soundboard.manager import SOUNDS_LIST_CACHE_PREFIX
 
 router = APIRouter(tags=["Soundboard"])
 
@@ -48,6 +60,23 @@ router = APIRouter(tags=["Soundboard"])
 # Hard ceiling applied at the HTTP boundary so a single request cannot buffer
 # an unbounded body into memory before the manager's own size check runs.
 _HTTP_UPLOAD_CEILING_BYTES = 10 * 1024 * 1024
+
+# A server's sound library is effectively static between manage operations.
+# Memoize the hydrated page for a short window; membership is checked live on
+# the cold path and the cache is dropped on every sound mutation and on member
+# kick/ban/leave (servers/members.py::_invalidate_member_access_caches).
+_SOUNDS_LIST_CACHE_TTL = 10
+_SOUNDS_LIST_CACHE_PREFIX = SOUNDS_LIST_CACHE_PREFIX
+
+
+def _bounded_sound_size(value: object) -> int:
+    """Clamp the configured sound size cap to the HTTP upload ceiling."""
+    return bounded_int(
+        value,
+        "soundboard.max_sound_size",
+        minimum=1,
+        maximum=_HTTP_UPLOAD_CEILING_BYTES,
+    )
 
 
 def _sound_to_response(sound) -> SoundResponse:
@@ -95,35 +124,41 @@ def _get_soundboard():
 
 
 def _parse_server_id(server_id: str) -> int:
+    """Parse a server id through the shared ASCII-only snowflake gate.
+
+    Bare ``int(str(server_id).strip())`` accepted Unicode decimal homoglyphs
+    (``"１２"`` -> 12), PEP 515 underscores (``"1_2"`` -> 12) and arbitrarily
+    large values. Those spellings reached permission checks, cache keys and
+    storage as a *different* identifier than the caller wrote, and disagreed
+    with every other route boundary that parses ids with ``parse_id``. Route
+    them all through the canonical gate so validation and consumption share a
+    single interpretation of the token; non-canonical ids fail with 400 before
+    any service call.
+    """
     try:
-        parsed = int(str(server_id).strip())
-    except (ValueError, TypeError, AttributeError):
+        return parse_id(server_id, "server ID")
+    except HardeningViolation as exc:
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid server ID"}},
-        )
-    if parsed <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": {"code": 400, "message": "Invalid server ID"}},
-        )
-    return parsed
+        ) from exc
 
 
 def _parse_int(value: str, label: str) -> int:
+    """Parse a positive snowflake-style id with the same canonical gate.
+
+    Sound, role and channel ids carry the same range/grammar constraints as a
+    server id. ``int()`` also truncated nothing here but accepted homoglyphs,
+    underscores and oversized/negative values that the rest of the route
+    layer rejects outright.
+    """
     try:
-        parsed = int(str(value).strip())
-    except (ValueError, TypeError, AttributeError):
+        return parse_id(value, label)
+    except HardeningViolation as exc:
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": f"Invalid {label}"}},
-        )
-    if parsed <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": {"code": 400, "message": f"Invalid {label}"}},
-        )
-    return parsed
+        ) from exc
 
 
 def _require_sound_in_server(sound, server_id: int):
@@ -138,6 +173,38 @@ def _require_sound_in_server(sound, server_id: int):
     if sound is None or int(getattr(sound, "server_id", -1)) != int(server_id):
         raise HTTPException(status_code=404, detail="Sound not found")
     return sound
+
+
+def _cheap_require_sound_in_server(
+    soundboard, sound_id: int, server_id: int, user_id: int
+) -> None:
+    """Cross-server guard for PATCH without reloading the whole sound.
+
+    BEFORE: ``update_sound`` called ``get_sound`` for the guard and then
+    ``update_sound`` immediately called ``get_sound`` again (JOIN over usage
+    rows, membership probe, full Sound reconstruction). AFTER: read only the
+    owning ``server_id`` column for the guard. The manager re-fetches the
+    sound and re-validates membership/permissions itself, so validation is
+    unchanged. The full-object path is kept as a fallback when the direct
+    lookup is unavailable.
+    """
+    row = None
+    try:
+        db = getattr(soundboard._get_manager(), "_db", None)
+        if db is not None and hasattr(db, "fetch_one"):
+            row = db.fetch_one(
+                "SELECT server_id FROM soundboard_sounds WHERE id = ?", (sound_id,)
+            )
+    except Exception as e:
+        logger.debug(f"cheap sound server lookup failed: {e}")
+        row = None
+
+    if row is not None:
+        if int(row["server_id"]) != int(server_id):
+            raise HTTPException(status_code=404, detail="Sound not found")
+        return
+
+    _require_sound_in_server(soundboard.get_sound(sound_id, user_id), server_id)
 
 
 def _require_manage_permission(user_id: int, server_id: int) -> None:
@@ -227,6 +294,66 @@ def _map_soundboard_error(e: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="Soundboard operation failed")
 
 
+def _require_server_member_for_library(sid: int, user_id: int) -> None:
+    """Re-check membership on EVERY request, before the cached page is read.
+
+    ``_load_server_sounds_page`` checks membership inside its cold path via
+    ``get_server_sounds``, but a cache hit skips that body entirely. Core
+    membership revocations (kick/ban/leave performed by automod, an admin path
+    or a bot) clear the core membership caches but do not know about this HTTP
+    response namespace, so a removed member could otherwise keep reading a
+    still-warm 200 until the short TTL elapsed. Run an independent, fail-closed
+    gate ahead of the cache so revocation is visible immediately no matter which
+    path performed it. Mirrors the emoji routes' membership gate.
+    """
+    servers_mod = api.get_servers()
+    if not servers_mod:
+        logger.error("Servers module not available for sound library read")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"code": 503, "message": "Servers module not available"}},
+        )
+    try:
+        member = servers_mod.get_member(sid, user_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Membership check failed for sound library read of server %s: %s",
+            sid,
+            exc,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": 500,
+                    "message": "Failed to verify server membership",
+                }
+            },
+        ) from exc
+    if not member:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": 403, "message": "Not a member of this server"}},
+        )
+
+
+@cached(ttl=_SOUNDS_LIST_CACHE_TTL, prefix=_SOUNDS_LIST_CACHE_PREFIX)
+async def _load_server_sounds_page(
+    sid: int, user_id: int, limit: int, offset: int
+) -> List[SoundResponse]:
+    """Cold path for a server's sound library (membership checked live)."""
+    soundboard = _get_soundboard()
+    sounds = soundboard.get_server_sounds(user_id, sid)
+    # IDOR defence in depth: never surface a sound owned by another server,
+    # even if a buggy manager returns one. Membership was already checked.
+    sounds = [s for s in sounds if int(getattr(s, "server_id", sid)) == int(sid)]
+    # Bounded page so one request cannot serialize an unbounded library.
+    return [_sound_to_response(s) for s in sounds[offset : offset + limit]]
+
+
 @router.get(
     "/{server_id}/soundboard",
     response_model=List[SoundResponse],
@@ -237,14 +364,24 @@ def _map_soundboard_error(e: Exception) -> HTTPException:
     },
 )
 async def list_server_sounds(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> List[SoundResponse]:
-    """List all sounds in a server's soundboard (members only)."""
-    soundboard = _get_soundboard()
+    """List a bounded page of a server's sounds (members only)."""
     sid = _parse_server_id(server_id)
+    # Live authz gate BEFORE the cache lookup: a revoked member must not be
+    # served a still-warm library page, even if the revocation path did not
+    # invalidate this cache namespace.
+    _require_server_member_for_library(sid, current_user.user_id)
     try:
-        sounds = soundboard.get_server_sounds(current_user.user_id, sid)
-        return [_sound_to_response(s) for s in sounds]
+        page = await _load_server_sounds_page(sid, current_user.user_id, limit, offset)
+        # A cache hit may hand back plain dicts; re-validate so the response is
+        # identical whether the page came from the DB or the memo.
+        return [SoundResponse.model_validate(s) for s in page]
+    except HTTPException:
+        raise
     except SoundboardError as e:
         raise _map_soundboard_error(e)
     except Exception as e:
@@ -279,6 +416,11 @@ async def upload_sound(
     configured allow-list and stored through the shared media pipeline;
     client-declared url/size/duration are never trusted.
     """
+    # A bot token's user_id is its human owner. Without this gate a narrow
+    # bot credential wields the owner's server roles to manage sounds and the
+    # media upload is charged to the owner's storage quota. Match the emoji
+    # and sticker management routes.
+    require_user_token(current_user)
     soundboard = _get_soundboard()
     sid = _parse_server_id(server_id)
 
@@ -293,7 +435,14 @@ async def upload_sound(
     if emoji:
         emoji = _reject_ui_text_chars(emoji, "sound emoji")
 
-    max_size = int(config.get("soundboard.max_sound_size", 2097152) or 2097152)
+    try:
+        max_size = _bounded_sound_size(
+            config.get("soundboard.max_sound_size", 2097152) or 2097152
+        )
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400, detail="Invalid sound size configuration"
+        ) from exc
     declared_size = getattr(file, "size", None)
     if declared_size is not None and declared_size > max_size:
         raise HTTPException(status_code=413, detail="Sound file is too large")
@@ -308,7 +457,10 @@ async def upload_sound(
     if len(content) > _HTTP_UPLOAD_CEILING_BYTES:
         raise HTTPException(status_code=413, detail="Sound file is too large")
 
-    filename = getattr(file, "filename", None) or f"{name}.{file.content_type}"
+    # DEEP: never forward a client-supplied path to the storage layer.
+    filename = sanitize_upload_filename(
+        getattr(file, "filename", None), default=f"{name}.bin"
+    )
 
     try:
         sound = soundboard.create_sound_from_upload(
@@ -320,8 +472,12 @@ async def upload_sound(
             content_type=file.content_type,
             duration_seconds=duration_seconds,
             emoji=emoji,
-            volume=max(0.0, min(1.0, float(volume))),
+            # ``volume`` is an unconstrained Form float; "nan"/"inf" parse to
+            # non-finite floats. The old max/min clamp turned NaN into 1.0
+            # (loudest) instead of failing safe.
+            volume=clamp_finite_float(volume, 0.0, 1.0, default=0.0),
         )
+        invalidate_pattern(f"{_SOUNDS_LIST_CACHE_PREFIX}:*")
         return _sound_to_response(sound)
     except SoundboardError as e:
         raise _map_soundboard_error(e)
@@ -364,10 +520,11 @@ async def update_sound(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SoundResponse:
     """Update editable metadata (name, emoji, volume, cooldown)."""
+    require_user_token(current_user)
     soundboard = _get_soundboard()
     sid = _parse_server_id(server_id)
     sid_sound = _parse_int(sound_id, "sound ID")
-    _require_sound_in_server(soundboard.get_sound(sid_sound, current_user.user_id), sid)
+    _cheap_require_sound_in_server(soundboard, sid_sound, sid, current_user.user_id)
     try:
         sound = soundboard.update_sound(
             current_user.user_id,
@@ -377,6 +534,8 @@ async def update_sound(
             volume=body.volume,
             cooldown=body.cooldown,
         )
+        # The manager evicts server_sounds_api:* only when a value actually
+        # changed; an identical config PATCH no longer rebuilds the library.
         return _sound_to_response(sound)
     except SoundboardError as e:
         raise _map_soundboard_error(e)
@@ -399,6 +558,7 @@ async def delete_sound(
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """Remove a sound from the server's soundboard."""
+    require_user_token(current_user)
     soundboard = _get_soundboard()
     sid = _parse_server_id(server_id)
     sid_sound = _parse_int(sound_id, "sound ID")
@@ -408,6 +568,8 @@ async def delete_sound(
 
     try:
         deleted = soundboard.delete_sound(current_user.user_id, sid_sound)
+        if deleted:
+            invalidate_pattern(f"{_SOUNDS_LIST_CACHE_PREFIX}:*")
         return {"success": bool(deleted)}
     except SoundboardError as e:
         raise _map_soundboard_error(e)
@@ -429,6 +591,7 @@ async def set_sound_permission(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SoundPermissionResponse:
     """Allow or deny a role from playing this sound (manage scope required)."""
+    require_user_token(current_user)
     soundboard = _get_soundboard()
     sid = _parse_server_id(server_id)
     sid_sound = _parse_int(sound_id, "sound ID")
@@ -442,6 +605,7 @@ async def set_sound_permission(
         perm = soundboard.set_sound_permissions(
             current_user.user_id, sid_sound, rid, body.can_use
         )
+        invalidate_pattern(f"{_SOUNDS_LIST_CACHE_PREFIX}:*")
         return SoundPermissionResponse(
             id=str(perm.id),
             sound_id=str(perm.sound_id),

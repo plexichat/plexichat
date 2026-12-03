@@ -8,11 +8,16 @@ from typing import Any, Dict, List, Optional
 
 from src.core.database import cached, invalidate_pattern
 from ..models import Message, MessageType
+from ..pagination import MessageCursor, MessagePage
 from .base import BaseRepository
 from src.core.base import SnowflakeID
 from src.utils.encryption import decrypt_message, is_message_encrypted, decrypt_data
 
 _MAX_SEARCH_TOKENS = 64
+# Bound bulk write batches so one replacement cannot exceed SQLite/Postgres
+# bind-parameter limits or hold an unbounded in-memory batch. Matches the
+# sibling repositories' chunk size.
+_MAX_BULK_CHUNK = 500
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
@@ -156,6 +161,57 @@ class MessageRepository(BaseRepository[Message]):
 
         return self._fetch_all(query, tuple(params))
 
+    def get_by_conversation_page(
+        self,
+        conversation_id: SnowflakeID,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+        ascending: bool = False,
+    ) -> MessagePage:
+        """Return one keyset page and the cursor for the following page.
+
+        Unlike an OFFSET, the range predicate (``id < ?`` / ``id > ?``) is an
+        index seek on the message primary key, so page cost does not grow with
+        page depth. One extra row is fetched purely to compute ``has_more`` and
+        ``next_cursor``; it is never returned to the caller.
+
+        The opaque cursor carries both the anchor id and the direction, so a
+        client paging backwards (the common channel-scroll case) cannot be
+        tricked into a forward scan by a stale token.
+        """
+        limit = max(0, min(int(limit), 100))
+        if limit == 0:
+            return MessagePage(items=[], next_cursor=None, has_more=False)
+
+        direction, cursor_id = MessageCursor.decode(cursor)
+        query = "SELECT * FROM msg_messages WHERE conversation_id = ?"
+        params: List[Any] = [conversation_id]
+
+        if cursor_id is not None and direction == "before":
+            query += " AND id < ?"
+            params.append(cursor_id)
+            descending = True
+        elif cursor_id is not None and direction == "after":
+            query += " AND id > ?"
+            params.append(cursor_id)
+            descending = False
+        else:
+            descending = not ascending
+
+        query += " ORDER BY id " + ("DESC" if descending else "ASC")
+        query += " LIMIT ?"
+        params.append(limit + 1)
+
+        rows = self._fetch_all(query, tuple(params))
+        has_more = len(rows) > limit
+        items = rows[:limit]
+        next_cursor = None
+        if has_more and items:
+            next_cursor = MessageCursor.encode(
+                "before" if descending else "after", items[-1]["id"]
+            )
+        return MessagePage(items=items, next_cursor=next_cursor, has_more=has_more)
+
     def _get_conv_id(self, msg_id: SnowflakeID) -> Optional[SnowflakeID]:
         """Get conversation ID for a message."""
         row = self._fetch_one(
@@ -183,10 +239,14 @@ class MessageRepository(BaseRepository[Message]):
             return []
         like_pattern = f"%{_escape_like(query_text)}%"
 
-        from src.utils.encryption import blind_index
+        from src.utils.encryption import blind_index_scope_key, blind_index_with_key
 
+        # The per-scope BLAKE2b subkey is invariant across every token of this
+        # query. Derive it once and reuse it instead of paying one keyed hash
+        # per search word.
+        index_key = blind_index_scope_key("message_content")
         token_indexes = [
-            blind_index(token, "message_content")
+            blind_index_with_key(token, index_key)
             for token in tokenize_search_words(query_text)
         ]
 
@@ -257,10 +317,14 @@ class MessageRepository(BaseRepository[Message]):
 
     def content_token_indexes(self, content: str) -> List[str]:
         """Blind-index each searchable word of plaintext content."""
-        from src.utils.encryption import blind_index
+        from src.utils.encryption import blind_index_scope_key, blind_index_with_key
 
+        # All tokens share one scope, so the scope subkey is computed once per
+        # message rather than once per word. The per-token hash (and therefore
+        # the stored index and its security binding) is unchanged.
+        index_key = blind_index_scope_key("message_content")
         return [
-            blind_index(token, "message_content")
+            blind_index_with_key(token, index_key)
             for token in tokenize_search_words(content)
         ]
 
@@ -270,19 +334,31 @@ class MessageRepository(BaseRepository[Message]):
         token_indexes: List[str],
         auto_commit: bool = True,
     ) -> None:
-        """Replace the per-token search blind indexes for a message."""
+        """Replace the per-token search blind indexes for a message.
+
+        The old loop issued one ``INSERT OR IGNORE`` per token, so a long
+        message paid N statement round-trips on every send/edit. The inserts
+        are now folded into bounded ``executemany`` chunks: N statements become
+        ``ceil(N / _MAX_BULK_CHUNK)`` calls. The preceding DELETE, SQL text,
+        column order, ``OR IGNORE`` conflict handling, position numbering and
+        the caller-chosen ``auto_commit`` boundary are all unchanged.
+        """
         self._execute(
             "DELETE FROM msg_message_tokens WHERE message_id = ?",
             (msg_id,),
             auto_commit=auto_commit,
         )
-        for position, token_index in enumerate(token_indexes):
-            self._execute(
-                "INSERT OR IGNORE INTO msg_message_tokens "
-                "(message_id, token_index, position) VALUES (?, ?, ?)",
-                (msg_id, token_index, position),
-                auto_commit=auto_commit,
-            )
+        query = (
+            "INSERT OR IGNORE INTO msg_message_tokens "
+            "(message_id, token_index, position) VALUES (?, ?, ?)"
+        )
+        for start in range(0, len(token_indexes), _MAX_BULK_CHUNK):
+            chunk = token_indexes[start : start + _MAX_BULK_CHUNK]
+            data = [
+                (msg_id, token_index, start + position)
+                for position, token_index in enumerate(chunk)
+            ]
+            self._db.execute_many(query, data, auto_commit=auto_commit)
 
     def update_content(
         self,
@@ -352,6 +428,73 @@ class MessageRepository(BaseRepository[Message]):
         if cid:
             self.invalidate_conversation_cache(cid)
         return content_changed
+
+    def update_content_if_revision(
+        self,
+        msg_id: SnowflakeID,
+        expected_revision: int,
+        content: str,
+        updated_at: int,
+        content_index: Optional[str] = None,
+        mark_edited: bool = True,
+    ) -> bool:
+        """Atomically apply an edit only while the stored revision is unchanged.
+
+        Compare-and-swap counterpart of :meth:`update_content`. The revision
+        predicate is part of the single UPDATE, so two concurrent applications
+        of the same edit cannot both win: the first advances the revision and
+        the second fails the WHERE, failing closed before recording history or
+        emitting a second MESSAGE_UPDATE.
+        """
+        existing = self._fetch_one(
+            "SELECT content, updated_at, edited_at FROM msg_messages WHERE id = ?",
+            (msg_id,),
+        )
+        if existing is None:
+            return False
+        content_changed = existing["content"] != content
+        prior_revision = max(
+            int(existing.get("updated_at") or 0),
+            int(existing.get("edited_at") or 0),
+        )
+        if updated_at <= prior_revision:
+            updated_at = prior_revision + 1
+        raise_edited = 1 if (content_changed and mark_edited) else 0
+        cursor = self._db.execute(
+            """UPDATE msg_messages
+               SET content = ?,
+                   content_encrypted = CASE WHEN ? THEN NULL ELSE content_encrypted END,
+                   content_index = ?,
+                   updated_at = ?,
+                   edited = CASE WHEN ? THEN 1 ELSE edited END,
+                   edited_at = CASE WHEN ? THEN ? ELSE edited_at END
+               WHERE id = ?
+                 AND COALESCE(NULLIF(edited_at, 0), updated_at) = ?
+                 AND COALESCE(deleted, 0) = 0""",
+            (
+                content,
+                raise_edited,
+                content_index,
+                updated_at,
+                raise_edited,
+                raise_edited,
+                updated_at,
+                msg_id,
+                int(expected_revision),
+            ),
+        )
+        try:
+            changed = int(getattr(cursor, "rowcount", 0) or 0)
+        finally:
+            close = getattr(cursor, "close", None)
+            if callable(close):
+                close()
+        if changed > 0:
+            cid = self._get_conv_id(msg_id)
+            if cid:
+                self.invalidate_conversation_cache(cid)
+            return True
+        return False
 
     def update_metadata(
         self,
@@ -443,6 +586,30 @@ class MessageRepository(BaseRepository[Message]):
         )
         return row["max_id"] if row else None
 
+    def get_max_ids_in_conversations(
+        self, conversation_ids: List[SnowflakeID]
+    ) -> Dict[SnowflakeID, SnowflakeID]:
+        """Resolve the latest message id for many conversations in one query.
+
+        Used by the bulk read path so a 100-channel ack does not issue 100
+        individual MAX(id) queries. Results are chunked to bound parameters.
+        """
+        result: Dict[SnowflakeID, SnowflakeID] = {}
+        chunk_size = 500
+        for start in range(0, len(conversation_ids), chunk_size):
+            chunk = conversation_ids[start : start + chunk_size]
+            in_clause, params = self._build_in_clause(chunk)
+            rows = self._fetch_all(
+                "SELECT conversation_id, MAX(id) AS max_id FROM msg_messages "
+                f"WHERE conversation_id IN {in_clause} AND deleted = 0 "
+                "GROUP BY conversation_id",
+                params,
+            )
+            for row in rows:
+                if row["max_id"] is not None:
+                    result[row["conversation_id"]] = row["max_id"]
+        return result
+
     def get_previous_id_in_conversation(
         self, conversation_id: SnowflakeID, message_id: SnowflakeID
     ) -> Optional[SnowflakeID]:
@@ -461,17 +628,53 @@ class MessageRepository(BaseRepository[Message]):
         return row["prev_id"]
 
     def invalidate_conversation_cache(self, conversation_id: SnowflakeID) -> None:
-        """Invalidate all message list caches for a conversation."""
+        """Invalidate one conversation's caches, never numeric-prefix neighbours'.
+
+        The old ``*messages_list:*{conversation_id}*`` and
+        ``*messages_api:*{conversation_id}*`` globs used the id as a substring,
+        so a write on conversation 42 also evicted every cached page whose id
+        merely contained ``42`` (142, 420, ...): on a scaled fleet one message
+        write forced a fleet-wide re-fetch of two hot namespaces. Anchor the id
+        to whole ``:``-delimited segments, clear the real ``@cached`` row keys,
+        and refuse ids carrying glob metacharacters.
+        """
+        from src.core.database.cache.session import _glob_safe_id
+
+        cid = _glob_safe_id(conversation_id)
+        if cid is None:
+            from utils.logger import warning
+
+            warning(
+                "Refusing to build message cache invalidation pattern from "
+                f"non-numeric conversation id {conversation_id!r}"
+            )
+            return
+
+        # Bump the in-process render generation FIRST so a hot LRU page is
+        # stale even if the Redis/Valkey pattern invalidation below fails.
         try:
-            # Use wider globs to catch various argument serializations (str:ID vs int:ID)
-            # Add leading wildcards to catch keys like 'cache:src.api.routes.messages.get_channel_messages:channel_id:int:...'
-            pattern1 = f"*messages_list:*{conversation_id}*"
-            pattern2 = f"*messages_api:*{conversation_id}*"
+            from ..render_generation import bump
 
-            count1 = invalidate_pattern(pattern1)
-            count2 = invalidate_pattern(pattern2)
-
-            total = count1 + count2
+            bump(conversation_id)
+        except Exception:
+            pass
+        try:
+            # Core repo rows: @cached(prefix="messages_list") keys the first
+            # positional argument as ``int:<cid>`` (``str:<cid>`` for string
+            # callers). Anchor the id so 42 cannot match 142/420.
+            # HTTP rows: @cached(prefix="messages_api") carries the channel id
+            # under ``channel_id:<type>:<cid>`` for user credentials and
+            # ``channel_id=<cid>`` for bot credentials.
+            patterns = (
+                f"messages_list:int:{cid}:*",
+                f"messages_list:str:{cid}:*",
+                f"messages_api:*:channel_id:int:{cid}:*",
+                f"messages_api:*:channel_id:str:{cid}:*",
+                f"messages_api:*:channel_id={cid}:*",
+            )
+            total = 0
+            for pattern in patterns:
+                total += invalidate_pattern(pattern)
             if total > 0:
                 from utils.logger import debug
 

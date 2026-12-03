@@ -14,7 +14,33 @@ from ._shared import (
 )
 
 
+# Bulk purge resolves each workbook's linked artifact id in bounded IN chunks,
+# comfortably under SQLite's bind-variable cap (999 on older builds). Mirrors
+# the 500-id chunk helpers used by the notification/voice bulk paths.
+_PURGE_ARTIFACT_LOOKUP_CHUNK = 500
+
+
+def _id_chunks(ids: List[int]):
+    """Yield bounded slices of workbook ids for IN-clause binding."""
+    for start in range(0, len(ids), _PURGE_ARTIFACT_LOOKUP_CHUNK):
+        yield ids[start : start + _PURGE_ARTIFACT_LOOKUP_CHUNK]
+
+
 class SumManagerAdmin(SumManagerProtocol):
+    def _require_share_authority(self, workbook: Dict[str, Any], user_id: int) -> None:
+        """Require owner-level authority before changing a workbook's ACL.
+
+        ``_workbook(..., mutation=True)`` deliberately lets any ``edit``
+        grantee mutate cells. Sharing is a distinct, more powerful act: an
+        editor able to grant ``edit`` to strangers (or revoke grants the owner
+        created) can escalate privileges and lock legitimate collaborators out.
+        Only the workbook owner -- or a server manager for a server-scoped
+        workbook -- may manage grants, mirroring the explicit ``share``
+        permission PlexiStash requires for the same operation.
+        """
+        # Lifecycle and ACL changes share one owner-level authority gate.
+        self._require_workbook_owner(workbook, user_id)
+
     def grant_workbook(
         self,
         user_id: int,
@@ -23,13 +49,18 @@ class SumManagerAdmin(SumManagerProtocol):
         permissions: List[str],
         expires_at: Optional[int] = None,
     ) -> Dict[str, Any]:
-        self._workbook(user_id, workbook_id, mutation=True)
+        workbook = self._workbook(user_id, workbook_id, mutation=True)
+        self._require_share_authority(workbook, user_id)
         if not isinstance(permissions, list) or not permissions:
             raise SumValidationError("permissions must be a non-empty list")
         allowed = {"view", "edit"}
         unknown = set(permissions) - allowed
         if unknown:
             raise SumValidationError(f"Unknown permissions: {sorted(unknown)}")
+        # PERF-149: normalize and order the permission set once, then reuse
+        # that same ordered list for the stored grant, the audit record and
+        # the response. Sorting it three times was redundant.
+        ordered_permissions = sorted(set(permissions))
         now = int(time.time() * 1000)
         if expires_at is not None and int(expires_at) <= now:
             raise SumValidationError("expires_at must be in the future")
@@ -40,7 +71,7 @@ class SumManagerAdmin(SumManagerProtocol):
                 grant_id,
                 workbook_id,
                 int(subject_id),
-                self._json(sorted(set(permissions))),
+                self._json(ordered_permissions),
                 int(expires_at) if expires_at is not None else None,
                 user_id,
                 now,
@@ -54,14 +85,14 @@ class SumManagerAdmin(SumManagerProtocol):
             {
                 "grant_id": str(grant_id),
                 "subject_id": int(subject_id),
-                "permissions": sorted(set(permissions)),
+                "permissions": ordered_permissions,
             },
         )
         return {
             "id": str(grant_id),
             "workbook_id": str(workbook_id),
             "subject_id": str(subject_id),
-            "permissions": sorted(set(permissions)),
+            "permissions": ordered_permissions,
             "expires_at": int(expires_at) if expires_at is not None else None,
             "created_at": now,
         }
@@ -73,7 +104,8 @@ class SumManagerAdmin(SumManagerProtocol):
         )
         if not row:
             raise SumNotFoundError("Grant not found")
-        self._workbook(user_id, int(row["workbook_id"]), mutation=True)
+        workbook = self._workbook(user_id, int(row["workbook_id"]), mutation=True)
+        self._require_share_authority(workbook, user_id)
         now = int(time.time() * 1000)
         self._db.execute(
             "UPDATE sum_grants SET revoked_at = ? WHERE id = ?", (now, int(grant_id))
@@ -268,8 +300,16 @@ class SumManagerAdmin(SumManagerProtocol):
         column_end: int,
         permission: str,
     ) -> Dict[str, Any]:
-        self._workbook(user_id, workbook_id, mutation=True)
-        self._ensure_sheet(self._file_bytes(workbook_id), str(sheet_id))
+        workbook = self._workbook(user_id, workbook_id, mutation=True)
+        # Fail closed: range permissions are part of the same ACL that
+        # ``grant_workbook`` guards with owner/share authority. Changing a
+        # ``read_only`` range to ``editable`` (or adding a new range) delegates
+        # edit capability to every non-owner viewer -- including an ``edit``
+        # grantee the owner deliberately locked out of those cells. Cell-edit
+        # access alone must not be able to rewrite the ACL that constrains it,
+        # so require the same owner/server-manager authority as grants.
+        self._require_share_authority(workbook, user_id)
+        self._ensure_sheet_live(workbook_id, str(sheet_id))
         if permission not in ("read_only", "editable"):
             raise SumValidationError("permission must be read_only or editable")
         row_start, row_end = int(row_start), int(row_end)
@@ -346,7 +386,7 @@ class SumManagerAdmin(SumManagerProtocol):
         self, user_id: int, workbook_id: int, sheet_id: int
     ) -> List[Dict[str, Any]]:
         self._workbook(user_id, workbook_id)
-        self._ensure_sheet(self._file_bytes(workbook_id), str(sheet_id))
+        self._ensure_sheet_live(workbook_id, str(sheet_id))
         rows = self._db.fetch_all(
             "SELECT id, row_start, row_end, column_start, column_end, permission, created_at FROM sum_range_permissions WHERE workbook_id = ? AND sheet_id = ? ORDER BY created_at ASC",
             (int(workbook_id), int(sheet_id)),
@@ -375,7 +415,12 @@ class SumManagerAdmin(SumManagerProtocol):
         )
         if not row:
             raise SumNotFoundError("Range permission not found")
-        self._workbook(user_id, workbook_id, mutation=True)
+        # Same ACL authority as ``set_range_permission`` / ``grant_workbook``:
+        # deleting a ``read_only`` range removes the owner's protection and
+        # grants edit capability to non-owners, so cell-edit access alone is
+        # not sufficient (N640 grantor-holds-it invariant).
+        workbook = self._workbook(user_id, workbook_id, mutation=True)
+        self._require_share_authority(workbook, user_id)
         self._db.execute(
             "DELETE FROM sum_range_permissions WHERE id = ?", (int(range_id),)
         )
@@ -501,22 +546,34 @@ class SumManagerAdmin(SumManagerProtocol):
             raise
         try:
             self._db.begin_transaction()
+            # Resolve every workbook's linked artifact id with bounded IN chunks
+            # instead of one ``SELECT artifact_id ... WHERE id = ?`` per workbook
+            # (an N+1 on bulk account/workbook purge). Keep the read inside the
+            # transaction so it observes the same DB state the old per-item
+            # probes did; the writes below are unchanged.
+            artifact_by_workbook: Dict[int, Any] = {}
+            for chunk in _id_chunks(workbook_ids):
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    "SELECT id, artifact_id FROM sum_workbooks "
+                    f"WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                for row in rows or []:
+                    try:
+                        artifact_by_workbook[int(row["id"])] = row.get("artifact_id")
+                    except (TypeError, ValueError, KeyError):
+                        continue
             for wb_id in workbook_ids:
                 # Remove the linked artifact inside the same transaction before
                 # workbook metadata. If a later SQL step fails, rollback keeps
                 # both metadata and artifact rows retryable; external blobs were
                 # already confirmed absent above.
-                artifact_row = self._db.fetch_one(
-                    "SELECT artifact_id FROM sum_workbooks WHERE id = ?", (wb_id,)
-                )
-                if (
-                    purge_artifacts
-                    and artifact_row
-                    and artifact_row.get("artifact_id") is not None
-                ):
+                artifact_id = artifact_by_workbook.get(wb_id)
+                if purge_artifacts and artifact_id is not None:
                     from src.core.artifacts.repository import delete_artifact
 
-                    delete_artifact(self._db, int(artifact_row["artifact_id"]))
+                    delete_artifact(self._db, int(artifact_id))
                 self._db.execute(
                     "DELETE FROM sum_range_permissions WHERE workbook_id = ?", (wb_id,)
                 )

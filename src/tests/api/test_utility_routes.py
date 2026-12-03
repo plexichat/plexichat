@@ -41,7 +41,9 @@ class TestQrRoutes:
         assert response.status_code == 200
         assert response.headers["content-type"] == "image/png"
         assert response.content[:8] == b"\x89PNG\r\n\x1a\n"  # PNG magic bytes
-        assert response.headers.get("cache-control") == "public, max-age=86400"
+        # QR payloads routinely carry TOTP secrets, one-time links and invite
+        # codes, so the response must never be stored by a shared cache.
+        assert response.headers.get("cache-control") == "no-store"
 
     def test_generate_jpg(self, test_client):
         """A JPEG QR code must be returned for format=jpg."""

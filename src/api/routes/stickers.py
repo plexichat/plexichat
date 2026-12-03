@@ -2,7 +2,9 @@
 Sticker routes - Sticker and pack management endpoints.
 """
 
-from typing import List, NoReturn, Optional
+from src.api.request_guards import read_upload_capped
+
+from typing import Annotated, Any, List, NoReturn, Optional
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Query
 
 import time
@@ -26,6 +28,9 @@ from src.core.stickers.exceptions import (
 from src.core import ratelimit
 from fastapi import Request
 from src.api.schemas.common import _reject_ui_text_chars
+from src.core.database import cached, invalidate_pattern
+from src.core.security.hardening import HardeningViolation, parse_id
+from src.api.routes.users.helpers import require_user_token
 
 # Hard ceiling applied at the HTTP boundary so a single request cannot buffer
 # an unbounded body into memory before the manager's own size check runs.
@@ -44,6 +49,103 @@ _STICKER_CLIENT_ERRORS = (
 )
 
 router = APIRouter(tags=["Stickers"])
+
+#: Bounds on the raw comma-separated tag field and the suggestion query.
+MAX_STICKER_TAG_PAYLOAD = 400
+MAX_STICKER_SUGGESTION_QUERY = 256
+
+
+def _parse_sticker_id(value: object, field: str, message: str) -> int:
+    """Parse a client-supplied snowflake with the shared ASCII/bounded gate.
+
+    These route ids used to go through bare ``int()``. That accepts Unicode
+    decimal homoglyphs (``int("١٢٣") == 123``) and PEP 515 separators
+    (``int("1_2") == 12``), so a token the client/other hops render as text
+    resolved to a real sticker/server here -- a parser differential of the
+    same class already fixed at the other route boundaries. ``int()`` is also
+    unbounded: a 30-digit id became a huge Python int that overflows the DB
+    driver's INTEGER binding and degraded a malformed request to a 500.
+
+    Delegate to the canonical snowflake gate (ASCII digits, 1..2**63-1) and
+    translate its rejection into the route's 400 contract. Keeping this in one
+    place means every sticker id path/query/form field is interpreted the same
+    way as the rest of the API.
+    """
+    try:
+        return parse_id(value, field)
+    except (HardeningViolation, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=message) from exc
+
+
+# BEFORE: hydrating a server's sticker packs called ``get_pack_stickers`` once
+# per pack. Each call re-ran ``get_pack`` (JOIN + membership probe) and issued
+# its own sticker query, so a server with N packs cost 1 + 3N round trips.
+# AFTER: one batched ``sticker_stickers`` query resolves every pack at once;
+# the original per-pack path is kept as a fallback when the batch path cannot
+# run (module not wired, unexpected schema). Membership was already validated
+# by ``get_server_packs`` before this helper is called.
+#
+# Both callers serialize hydrated rows with ``StickerResponse``, which has no
+# ``usage_count`` field. The old batch query's ``LEFT JOIN sticker_usage`` +
+# ``COUNT(u.id) as usage_count`` + ``GROUP BY s.id`` scanned every usage row for
+# every sticker on the server-library / GUILD_STICKERS_UPDATE hot paths for a
+# value nobody consumed. Drop them; one row per sticker comes from the scan.
+_MAX_STICKER_BATCH_CHUNK = 400
+
+# A server's sticker library changes rarely (create/delete), so the *hydrated*
+# page can be memoized for a short window. Membership is still checked on the
+# cold path and the cache is invalidated on every sticker mutation and on
+# member kick/ban/leave (see servers/members.py::_invalidate_member_access_caches),
+# so a removed member cannot keep reading a cached 200.
+_STICKERS_LIST_CACHE_TTL = 10
+_STICKERS_LIST_CACHE_PREFIX = "server_stickers_api"
+
+
+def _batch_pack_stickers(stickers_mod, packs, user_id: int) -> dict:
+    """Return ``{pack_id: [Sticker, ...]}`` for all ``packs`` in one query."""
+    by_pack: dict = {int(pack.id): [] for pack in packs}
+    if not by_pack:
+        return by_pack
+
+    manager: Any = None
+    db = None
+    try:
+        manager = stickers_mod._get_manager()
+        db = getattr(manager, "_db", None)
+    except Exception:
+        db = None
+
+    if (
+        db is not None
+        and hasattr(db, "fetch_all")
+        and hasattr(manager, "_row_to_sticker")
+    ):
+        pack_ids = list(by_pack)
+        try:
+            for start in range(0, len(pack_ids), _MAX_STICKER_BATCH_CHUNK):
+                chunk = pack_ids[start : start + _MAX_STICKER_BATCH_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                rows = db.fetch_all(
+                    "SELECT s.* FROM sticker_stickers s "
+                    f"WHERE s.pack_id IN ({placeholders}) "
+                    "ORDER BY s.pack_id, s.name",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    pid = int(row["pack_id"])
+                    if pid in by_pack:
+                        by_pack[pid].append(manager._row_to_sticker(row))
+            return by_pack
+        except Exception as e:
+            logger.debug(f"batch pack sticker lookup failed: {e}")
+
+    # Fallback: preserve the original per-pack semantics exactly.
+    for pack in packs:
+        try:
+            by_pack[int(pack.id)] = stickers_mod.get_pack_stickers(user_id, pack.id)
+        except Exception as e:
+            logger.debug(f"per-pack sticker lookup failed for {pack.id}: {e}")
+    return by_pack
 
 
 def _build_shared_ratelimit_storage():
@@ -178,12 +280,13 @@ async def _dispatch_stickers_update(server_id: int, user_id: int):
         # membership check and silently suppressed the broadcast.
         packs = stickers_mod.get_server_packs(user_id, server_id)
 
+        stickers_by_pack = _batch_pack_stickers(stickers_mod, packs, user_id)
         response_packs = []
         for pack in packs:
-            pack_stickers = stickers_mod.get_pack_stickers(user_id, pack.id)
             pack_response = StickerPackResponse.model_validate(pack)
             pack_response.stickers = [
-                StickerResponse.model_validate(s) for s in pack_stickers
+                StickerResponse.model_validate(s)
+                for s in stickers_by_pack.get(int(pack.id), [])
             ]
             response_packs.append(pack_response.model_dump())
 
@@ -202,6 +305,85 @@ async def _dispatch_stickers_update(server_id: int, user_id: int):
         logger.debug(f"Failed to dispatch sticker update for server {server_id}: {e}")
 
 
+def _require_server_member_for_library(sid: int, user_id: int) -> None:
+    """Re-check membership on EVERY request, before the cached page is read.
+
+    ``_load_server_stickers_page`` checks membership inside its cold path via
+    ``get_server_packs``, but a cache hit skips that body entirely. Core
+    membership revocations (kick/ban/leave performed by automod, an admin path
+    or a bot) clear the core membership caches but do not know about this HTTP
+    response namespace, so a removed member could otherwise keep reading a
+    still-warm 200 until the short TTL elapsed. Run an independent, fail-closed
+    gate ahead of the cache so revocation is visible immediately no matter which
+    path performed it. Mirrors the emoji routes' membership gate.
+    """
+    servers_mod = api.get_servers()
+    if not servers_mod:
+        logger.error("Servers module not available for sticker library read")
+        raise HTTPException(
+            status_code=503,
+            detail={"error": {"code": 503, "message": "Servers module not available"}},
+        )
+    try:
+        member = servers_mod.get_member(sid, user_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Membership check failed for sticker library read of server %s: %s",
+            sid,
+            exc,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": 500,
+                    "message": "Failed to verify server membership",
+                }
+            },
+        ) from exc
+    if not member:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": {"code": 403, "message": "Not a member of this server"}},
+        )
+
+
+@cached(ttl=_STICKERS_LIST_CACHE_TTL, prefix=_STICKERS_LIST_CACHE_PREFIX)
+async def _load_server_stickers_page(
+    sid: int, user_id: int, limit: int, offset: int
+) -> List[StickerPackResponse]:
+    """Cold path for a server's sticker library (membership is checked live)."""
+    stickers_mod = api.get_stickers()
+    if not stickers_mod:
+        raise HTTPException(status_code=500, detail="Stickers module not available")
+
+    packs = stickers_mod.get_server_packs(user_id, sid)
+    # IDOR defence in depth: only ever return packs that actually belong to the
+    # server in the URL, even if a buggy/compromised manager hands back a row
+    # from another server. Membership was already validated by get_server_packs.
+    packs = [
+        p
+        for p in packs
+        if getattr(p, "server_id", None) is not None and int(p.server_id) == int(sid)
+    ]
+
+    stickers_by_pack = _batch_pack_stickers(stickers_mod, packs, user_id)
+    response_packs = []
+    for pack in packs:
+        pack_response = StickerPackResponse.model_validate(pack)
+        pack_response.stickers = [
+            StickerResponse.model_validate(s)
+            for s in stickers_by_pack.get(int(pack.id), [])
+        ]
+        response_packs.append(pack_response)
+    # Bounded page: an attacker cannot force the server to serialize an
+    # unbounded pack/sticker library into a single response.
+    return response_packs[offset : offset + limit]
+
+
 @router.get(
     "/servers/{server_id}/stickers",
     response_model=List[StickerPackResponse],
@@ -212,43 +394,32 @@ async def _dispatch_stickers_update(server_id: int, user_id: int):
     },
 )
 async def get_server_stickers(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> List[StickerPackResponse]:
-    """
-    Get all sticker packs for a server.
-    """
-    stickers_mod = api.get_stickers()
-    if not stickers_mod:
-        raise HTTPException(status_code=500, detail="Stickers module not available")
+    """Get a bounded page of the server's sticker packs (members only)."""
+    sid = _parse_sticker_id(server_id, "server_id", "Invalid server ID")
+
+    # Live authz gate BEFORE the cache lookup: a revoked member must not be
+    # served a still-warm library page, even if the revocation path did not
+    # invalidate this cache namespace.
+    _require_server_member_for_library(sid, current_user.user_id)
 
     try:
-        sid = int(server_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid server ID")
-
-    try:
-        packs = stickers_mod.get_server_packs(current_user.user_id, sid)
-
-        # Hydrate packs with stickers
-        response_packs = []
-        for pack in packs:
-            pack_stickers = stickers_mod.get_pack_stickers(
-                current_user.user_id, pack.id
-            )
-            pack_response = StickerPackResponse.model_validate(pack)
-            pack_response.stickers = [
-                StickerResponse.model_validate(s) for s in pack_stickers
-            ]
-            response_packs.append(pack_response)
-
-        return response_packs
+        page = await _load_server_stickers_page(
+            sid, current_user.user_id, limit, offset
+        )
+        # A cache hit may hand back plain dicts, so always re-validate into the
+        # response model: cold and warm paths are byte-for-byte identical.
+        return [StickerPackResponse.model_validate(p) for p in page]
     except HTTPException:
         raise
     except PermissionDeniedError:
         # The manager refuses a non-member with PermissionDeniedError; the
         # blanket 500 made a refusal indistinguishable from an outage (the
         # route's own responses block documents 403 for exactly this case).
-        # Same mapping the sibling handlers in this module already use.
         raise HTTPException(
             status_code=403,
             detail={"error": {"code": 403, "message": "Access denied"}},
@@ -274,6 +445,12 @@ async def create_sticker(
     """
     Create a custom sticker for a server.
     """
+    # A bot token's ``user_id`` is its human owner. Without this gate a leaked
+    # bot credential would be charged to the owner's
+    # ``stickers:create:minute:<id>`` bucket (and would create the sticker as
+    # the owner), draining their quota and evading its own. Match every other
+    # owner-scoped route: reject bot credentials before the rate-limit spend.
+    require_user_token(current_user)
     stickers_mod = api.get_stickers()
     if not stickers_mod:
         raise HTTPException(status_code=500, detail="Stickers module not available")
@@ -281,10 +458,7 @@ async def create_sticker(
     # Throttle abusive sticker creation.
     await _check_sticker_create_rate_limit(current_user.user_id)
 
-    try:
-        sid = int(server_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid server ID")
+    sid = _parse_sticker_id(server_id, "server_id", "Invalid server ID")
 
     # Defence in depth: sticker name/tags/description are rendered to every
     # server member via the sticker picker, so reject HTML metacharacters
@@ -292,25 +466,52 @@ async def create_sticker(
     # SecurityRejection (a ValueError) is mapped to a 400 by the app-level
     # handler, so the route no longer translates it by hand.
     name = _reject_ui_text_chars(name, "sticker name")
+    tag_list = []
     if tags:
-        tag_list_raw = [t.strip() for t in tags.split(",")]
-        tag_list = [_reject_ui_text_chars(t, "sticker tag") for t in tag_list_raw if t]
+        if len(tags) > MAX_STICKER_TAG_PAYLOAD:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "code": 400,
+                        "message": "A sticker may have at most 10 tags of 32 characters",
+                    }
+                },
+            )
+        tag_list = [
+            _reject_ui_text_chars(t.strip(), "sticker tag")
+            for t in tags.split(",")
+            if t.strip()
+        ]
+        if len(tag_list) > 10 or any(len(t) > 32 for t in tag_list):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "code": 400,
+                        "message": "A sticker may have at most 10 tags of 32 characters",
+                    }
+                },
+            )
         tags = ",".join(tag_list)
     if description:
         description = _reject_ui_text_chars(description, "sticker description")
 
     try:
-        # Cap the request body before reading it fully into memory.
-        declared_size = image.size
-        if declared_size is not None and declared_size > STICKER_MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Sticker file is too large",
-            )
+        # Read the file through the capped helper BEFORE any write. A bare
+        # ``image.read()`` materialised the entire multipart part into memory
+        # before this route's size check ran, so a single oversized upload (or
+        # one with a lying/missing Content-Length) could exhaust the worker.
+        # The helper checks the declared size and then reads at most limit+1
+        # bytes; rejecting here also avoids creating an orphaned server pack.
+        content = await read_upload_capped(image, STICKER_MAX_UPLOAD_BYTES)
 
-        # Get or create server pack
-        packs = stickers_mod.get_server_packs(current_user.user_id, sid)
-        target_pack = next((p for p in packs if p.pack_type == PackType.SERVER), None)
+        # Get or create server pack. The previous path fetched every pack
+        # for the server and scanned them in Python with next(...); that
+        # selection is now one WHERE/ORDER/LIMIT query, with the same
+        # membership gate and ordering and the same "create if absent" fall
+        # through.
+        target_pack = stickers_mod.get_server_pack(current_user.user_id, sid)
 
         if not target_pack:
             # Create default server pack
@@ -319,17 +520,6 @@ async def create_sticker(
                 name="Server Stickers",
                 server_id=sid,
                 pack_type=PackType.SERVER,
-            )
-
-        # Parse tags
-        tag_list = [t.strip() for t in tags.split(",")] if tags else []
-
-        # Read file
-        content = await image.read()
-        if len(content) > STICKER_MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Sticker file is too large",
             )
 
         sticker = stickers_mod.create_sticker_from_file(
@@ -341,6 +531,10 @@ async def create_sticker(
             tags=tag_list,
             description=description,
         )
+
+        # A new sticker changes the cached library for every viewer of this
+        # server; drop the memoized pages before returning.
+        invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:*")
 
         # Dispatch update as background task (don't block response)
         import asyncio
@@ -381,12 +575,22 @@ async def delete_sticker(
     sticker_id: str, current_user: TokenInfo = Depends(get_current_user)
 ):
     """Delete a sticker."""
+    # A bot token's user_id is its human owner (the bot id is account_id).
+    # This handler feeds that id to remove_sticker/get_pack, which authorize
+    # the pack by creator or server.manage for that id. Without this gate a
+    # narrowly-scoped bot token can delete its owner's stickers under the
+    # owner's identity -- the sibling create/send handlers already reject
+    # bot credentials. Reject before any stickers-module access.
+    require_user_token(current_user)
     stickers_mod = api.get_stickers()
     if not stickers_mod:
         raise HTTPException(status_code=500, detail="Stickers module not available")
 
+    # Parse before the try below: its catch-all maps every Exception to a 500,
+    # which would otherwise turn a malformed id into an outage-shaped response.
+    sid = _parse_sticker_id(sticker_id, "sticker_id", "Invalid sticker ID")
+
     try:
-        sid = int(sticker_id)
         # We need server_id for dispatching update after deletion
         # StickerManager.get_sticker should help
         sticker = stickers_mod.get_sticker(sid)
@@ -397,6 +601,7 @@ async def delete_sticker(
         server_id = pack.server_id if pack else None
 
         stickers_mod.remove_sticker(current_user.user_id, sid)
+        invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:*")
 
         # Dispatch update if server sticker
         if server_id:
@@ -433,6 +638,13 @@ async def send_sticker_usage(
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """Record sticker usage."""
+    # A bot token's ``user_id`` is its human owner. Without this gate a leaked
+    # bot credential would be charged to the owner's
+    # ``user:<owner>:route:POST /stickers/send`` bucket below (and would track
+    # usage as the owner), draining their quota and evading the bot's own —
+    # before any permission gate can reject. Match create_sticker and every
+    # other owner-scoped rate-limited route: reject bots before the spend.
+    require_user_token(current_user)
     stickers_mod = api.get_stickers()
     if not stickers_mod:
         raise HTTPException(status_code=500, detail="Stickers module not available")
@@ -457,9 +669,12 @@ async def send_sticker_usage(
             headers={"Retry-After": str(rl_result.retry_after)},
         )
 
+    # Parse outside the try below: its catch-all swallows every Exception and
+    # would turn a malformed id into a silent {"success": False}.
+    sid = _parse_sticker_id(sticker_id, "sticker_id", "Invalid sticker ID")
+    mid = _parse_sticker_id(message_id, "message_id", "Invalid message ID")
+
     try:
-        sid = int(sticker_id)
-        mid = int(message_id)
         if not stickers_mod.can_use_sticker(current_user.user_id, sid):
             raise PermissionDeniedError(
                 "You do not have permission to use this sticker"
@@ -483,8 +698,8 @@ async def send_sticker_usage(
     summary="Get sticker suggestions",
 )
 async def get_sticker_suggestions(
-    content: str = Query(...),
-    server_id: Optional[str] = Query(None),
+    content: str = Query(..., max_length=MAX_STICKER_SUGGESTION_QUERY),
+    server_id: Optional[str] = Query(None, max_length=32),
     limit: int = Query(default=5, ge=1, le=20),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> List[StickerResponse]:
@@ -493,12 +708,14 @@ async def get_sticker_suggestions(
     if not stickers_mod:
         raise HTTPException(status_code=500, detail="Stickers module not available")
 
-    # M1: parse inside the try so a non-numeric server_id answers 400
-    # instead of an unhandled ValueError -> 500.
-    try:
-        sid = int(server_id) if server_id else None
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid server ID")
+    # A non-numeric or oversized server_id answers 400 through the shared gate
+    # instead of reaching SQLite as an unbounded Python int (a 500) or being
+    # read via a Unicode/underscore spelling the client renders differently.
+    sid = (
+        _parse_sticker_id(server_id, "server_id", "Invalid server ID")
+        if server_id
+        else None
+    )
 
     try:
         suggestions = stickers_mod.get_sticker_suggestions(

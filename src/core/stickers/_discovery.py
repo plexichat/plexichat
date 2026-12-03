@@ -6,9 +6,14 @@ methods are mixed into :class:`~src.core.stickers.manager.StickerManager`.
 
 import json
 import re
-from typing import Any, Optional, List
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, List, Optional, cast
 
 import utils.logger as logger
+
+from src.core.security.hardening import HardeningViolation, bounded_int
 
 from .models import (
     StickerPack,
@@ -23,6 +28,103 @@ from .exceptions import (
     MessageNotFoundError,
     PermissionDeniedError,
 )
+
+
+# Hard, non-overridable ceiling for discovery/list pages at the core boundary.
+# The HTTP layer validates ``limit`` with Pydantic (e.g. sticker suggestions is
+# ``ge=1, le=20``), but these manager methods are public internal APIs called
+# directly by other modules and by tests that bypass those schemas. A limit
+# routed straight into SQL ``LIMIT ?`` is dangerous in both directions:
+# ``LIMIT -1`` means *unlimited* in SQLite, and a huge value forces the whole
+# result set to be materialised. Both directions are bounded here so the
+# invariant holds regardless of which caller reaches the manager.
+MAX_DISCOVERY_LIMIT = 200
+
+
+# A sticker's pack id is immutable for the lifetime of the row, so it is safe
+# to memoize the lightweight existence/pack lookup on the send hot path. The
+# tier stays small and short-lived: a cross-worker deletion can only leave a
+# stale entry for at most this TTL, and local sticker/pack deletions evict
+# eagerly (see StickerManager.delete_sticker / delete_pack).
+_STICKER_PACK_ID_TTL = 5.0
+_STICKER_PACK_ID_MAX_ENTRIES = 512
+_PACK_ID_MISS = object()
+
+
+class _StickerPackIdCache:
+    """Bounded LRU with a monotonic TTL for ``sticker_id -> pack_id``."""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        self._data: "OrderedDict[int, tuple[float, int]]" = OrderedDict()
+        self._lock = threading.RLock()
+        self._clock = clock
+        self._hits = 0
+        self._misses = 0
+
+    def get(self, sticker_id: int):
+        now = self._clock()
+        with self._lock:
+            item = self._data.get(sticker_id)
+            if item is None:
+                self._misses += 1
+                return _PACK_ID_MISS
+            expires_at, pack_id = item
+            if expires_at <= now:
+                del self._data[sticker_id]
+                self._misses += 1
+                return _PACK_ID_MISS
+            self._data.move_to_end(sticker_id)
+            self._hits += 1
+            return pack_id
+
+    def set(self, sticker_id: int, pack_id: int) -> None:
+        with self._lock:
+            self._data.pop(sticker_id, None)
+            self._data[sticker_id] = (self._clock() + _STICKER_PACK_ID_TTL, pack_id)
+            while len(self._data) > _STICKER_PACK_ID_MAX_ENTRIES:
+                self._data.popitem(last=False)
+
+    def invalidate_sticker(self, sticker_id: int) -> None:
+        with self._lock:
+            self._data.pop(sticker_id, None)
+
+    def invalidate_pack(self, pack_id: int) -> None:
+        """Drop every sticker whose resolved pack is ``pack_id``."""
+        with self._lock:
+            for key in [k for k, (_exp, p) in self._data.items() if p == pack_id]:
+                del self._data[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": len(self._data),
+                "max_entries": _STICKER_PACK_ID_MAX_ENTRIES,
+                "ttl_seconds": _STICKER_PACK_ID_TTL,
+            }
+
+
+def _bounded_listing_limit(value: Any, default: int = 10) -> int:
+    """Coerce a caller-supplied page limit into ``[0, MAX_DISCOVERY_LIMIT]``.
+
+    ``bounded_int`` rejects bools, fractions, Unicode digit homoglyphs and
+    absurd integers, so type confusion cannot smuggle an unbounded value
+    through. Negative / oversized / unparsable limits fail closed to an empty
+    page (``LIMIT 0``), preserving the historical negative-limit behaviour
+    asserted by the regression tests while removing the unbounded case.
+    """
+    if value is None:
+        return default
+    try:
+        number = bounded_int(value, "limit", minimum=-(2**63), maximum=2**63 - 1)
+    except HardeningViolation:
+        return 0
+    return max(0, min(number, MAX_DISCOVERY_LIMIT))
 
 
 # Attributes/methods provided by the composing StickerManager. Declared as a
@@ -84,9 +186,9 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
 
     def get_popular_stickers(self, limit: int = 10) -> List[Sticker]:
         """Return the top-N most-used stickers across all public/personal packs."""
-        # Clamp from below: SQLite treats LIMIT -1 as unlimited, so a
-        # negative limit would bypass the page cap and dump the whole table.
-        limit = max(0, limit)
+        # Bounded at the core boundary (see _bounded_listing_limit): callers
+        # that bypass the API schema cannot turn this into an unbounded read.
+        limit = _bounded_listing_limit(limit)
         rows = self._db.fetch_all(
             """SELECT s.*, COUNT(u.id) as usage_count
                FROM sticker_stickers s
@@ -100,9 +202,8 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
 
     def get_recent_stickers(self, user_id: int, limit: int = 10) -> List[Sticker]:
         """Return the distinct stickers `user_id` used most recently."""
-        # Clamp from below: SQLite treats LIMIT -1 as unlimited, so a
-        # negative limit would bypass the page cap and dump the whole history.
-        limit = max(0, limit)
+        # Bounded at the core boundary (see _bounded_listing_limit).
+        limit = _bounded_listing_limit(limit)
         rows = self._db.fetch_all(
             """SELECT s.*, COUNT(u.id) as usage_count, MAX(u.used_at) as last_used
                FROM sticker_stickers s
@@ -121,9 +222,8 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
         """Free-text search across name + tag columns."""
         if not query or not query.strip():
             return []
-        # Clamp from below: SQLite treats LIMIT -1 as unlimited, so a
-        # negative limit would bypass the page cap and dump every match.
-        limit = max(0, limit)
+        # Bounded at the core boundary (see _bounded_listing_limit).
+        limit = _bounded_listing_limit(limit)
         # Escape LIKE metacharacters so ``%``/``_``/``\`` are matched
         # literally instead of acting as wildcards (docs/admin-hardening.md).
         escaped = (
@@ -164,6 +264,64 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
         """Public-facing variant of :meth:`get_popular_stickers`."""
         return self.get_popular_stickers(limit=max(1, limit))
 
+    _PACK_ID_CACHE_ATTR = "_sticker_pack_id_cache_instance"
+
+    def _sticker_pack_id_cache(self) -> _StickerPackIdCache:
+        cache = getattr(self, self._PACK_ID_CACHE_ATTR, None)
+        if cache is None:
+            cache = _StickerPackIdCache()
+            setattr(self, self._PACK_ID_CACHE_ATTR, cache)
+        return cache
+
+    def _sticker_pack_id(self, sticker_id: int) -> Optional[int]:
+        """Look up only a sticker's pack id, skipping the usage-count JOIN.
+
+        ``get_sticker`` aggregates ``sticker_usage`` with ``COUNT(u.id)`` to
+        build ``Sticker.usage_count``. Permission checks and the send/existence
+        gate need only the sticker's identity/pack, so paying for that
+        aggregation on every send is wasted work on the usage hot path.
+
+        The pack id is memoized in a bounded, short-TTL tier because the send
+        route calls this twice for one sticker (once from ``can_use_sticker``,
+        once from ``send_sticker``). Deletions evict eagerly so a removed
+        sticker cannot keep resolving through a warm entry.
+        """
+        cache = self._sticker_pack_id_cache()
+        cached = cache.get(sticker_id)
+        if cached is not _PACK_ID_MISS:
+            # A cached entry is either a pack id or the cached "no sticker"
+            # answer; the sentinel above is the only miss marker.
+            return cast(Optional[int], cached)
+        row = self._db.fetch_one(
+            "SELECT pack_id FROM sticker_stickers WHERE id = ?", (sticker_id,)
+        )
+        if not row:
+            return None
+        pack_id = int(row["pack_id"])
+        cache.set(sticker_id, pack_id)
+        return pack_id
+
+    def _pack_authz(self, pack_id: int):
+        """Return ``(pack_type, server_id, created_by)`` without the count JOIN.
+
+        ``get_pack`` aggregates ``COUNT(s.id)`` for ``StickerPack.sticker_count``
+        and (for SERVER packs) probes membership. Authorization only needs the
+        three authz-relevant columns; membership is checked once explicitly by
+        the caller instead of twice (once here, once in ``get_pack``).
+        """
+        row = self._db.fetch_one(
+            "SELECT pack_type, server_id, created_by FROM sticker_packs WHERE id = ?",
+            (pack_id,),
+        )
+        if not row:
+            return None
+        try:
+            pack_type = PackType(row["pack_type"])
+        except ValueError:
+            # Unknown/corrupt pack type cannot be authorized. Fail closed.
+            return None
+        return pack_type, row["server_id"], row["created_by"]
+
     def can_use_sticker(self, user_id: int, sticker_id: int) -> bool:
         """Permission query used by message senders.
 
@@ -173,24 +331,30 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
         (``created_by == user_id``); default and purchased packs are open to
         everyone.
         """
-        sticker = self.get_sticker(sticker_id)
-        if not sticker:
+        pack_id = self._sticker_pack_id(sticker_id)
+        if pack_id is None:
             return False
-        pack = self.get_pack(sticker.pack_id, user_id)
-        if not pack:
+        authz = self._pack_authz(pack_id)
+        if authz is None:
             return False
-        if pack.pack_type in (PackType.DEFAULT, PackType.PURCHASED):
+        pack_type, server_id, created_by = authz
+        if pack_type in (PackType.DEFAULT, PackType.PURCHASED):
             return True
-        if pack.pack_type == PackType.SERVER and pack.server_id:
-            return self._is_server_member(user_id, pack.server_id)
-        # SERVER (no server) and PERSONAL packs require ownership.
-        return pack.created_by == user_id
+        if pack_type == PackType.SERVER and server_id:
+            return self._is_server_member(user_id, server_id)
+        # SERVER (no server) and PERSONAL packs require ownership. The
+        # creator id is DB-sourced: only a genuine int may attest to it.
+        if type(created_by) is not int:
+            return False
+        return created_by == int(user_id)
 
     def send_sticker(
         self, user_id: int, message_id: int, sticker_id: int
     ) -> StickerUsage:
-        sticker = self.get_sticker(sticker_id)
-        if not sticker:
+        # Only the sticker's existence is needed here (the converted sticker
+        # object is never used below). Use the lightweight lookup instead of
+        # ``get_sticker``'s usage-count aggregation.
+        if self._sticker_pack_id(sticker_id) is None:
             raise StickerNotFoundError("Sticker not found")
         if self._messaging:
             msg = self._messaging.get_message(user_id, message_id)
@@ -251,10 +415,15 @@ class StickerUsageDiscoveryMixin(_ManagerBase):
                 return []
             if not self._is_server_member(user_id, server_id):
                 server_id = None
-        max_suggestions = limit or self._config.get("max_suggestions", 10)
-        # Clamp from below: a negative limit would otherwise flow into
-        # ``suggestions[:limit]`` and return every match but the last.
-        max_suggestions = max(0, max_suggestions)
+        # Only fall back to config when the caller supplied no limit at all;
+        # ``limit or ...`` used to treat an explicit 0 as "use default". Route
+        # the resolved value through the same core bound so a direct caller
+        # cannot bypass the API schema's ``le=20`` with an oversized value.
+        if limit is None:
+            max_suggestions = self._config.get("max_suggestions", 10)
+        else:
+            max_suggestions = limit
+        max_suggestions = _bounded_listing_limit(max_suggestions, default=10)
         content_lower = content.lower()
         words = set(re.findall(r"\w+", content_lower))
         suggestions = []

@@ -6,6 +6,7 @@ import time
 
 from typing import Any, Dict, List, Optional
 
+from ..boundaries import bound_workspace_json, bound_workspace_text
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
     SumNotFoundError,
@@ -98,7 +99,22 @@ class SumManagerFeatures(SumManagerProtocol):
             raise SumValidationError("Invalid validation range")
         validation_id = self._generate_id()
         now = int(time.time() * 1000)
-        criteria = dict(criteria or {})
+        # Criteria and message are serialized into the workbook blob and read
+        # back on every viewport/list call. Without a ceiling a single rule
+        # could persist an unbounded JSON string (storage/CPU DoS).
+        # Keep the CanonicalJSONDict the size gate returns: coercing it to a
+        # plain dict drops the exact compact JSON already derived, forcing
+        # _json to serialize the bounded criteria a second time.
+        criteria = (
+            bound_workspace_json(
+                criteria, field="validation criteria", error_cls=SumValidationError
+            )
+            or {}
+        )
+        if message:
+            message = bound_workspace_text(
+                message, "validation message", error_cls=SumValidationError
+            )
 
         def mutate(connection: sqlite3.Connection) -> None:
             sheet = connection.execute(
@@ -247,6 +263,26 @@ class SumManagerFeatures(SumManagerProtocol):
 
         # Validate each rule against the cell map
         for rule in rules:
+            rule_type = rule["rule_type"]
+            criteria = self._decode(rule["criteria_json"], {})
+            message = rule["message"] or "Value does not meet the validation rule"
+            # A "list" rule's allowlist is consulted for every cell in the
+            # write batch. The old per-cell `value in allowed` plus
+            # `[str(a) for a in allowed]` rescanned the whole list for each
+            # cell, so pasting n cells against an n-entry allowlist did
+            # O(n**2) work on a request path. Precompute the membership forms
+            # once per rule; per-cell checks are then O(1). Unhashable JSON
+            # entries keep exact-equality behaviour via a small fallback list.
+            allowed_values: set = set()
+            allowed_unhashable: List[Any] = []
+            allowed_strings: set = set()
+            if rule_type == "list":
+                for item in criteria.get("allowed", []):
+                    try:
+                        allowed_values.add(item)
+                    except TypeError:
+                        allowed_unhashable.append(item)
+                    allowed_strings.add(str(item))
             for (row_index, column_index), cell in cell_map.items():
                 if cell.get("value_type") in ("blank", "__preserve__", "formula"):
                     continue
@@ -265,13 +301,11 @@ class SumManagerFeatures(SumManagerProtocol):
                         rule["message"]
                         or "This cell must not be blank (data validation)"
                     )
-                criteria = self._decode(rule["criteria_json"], {})
-                rule_type = rule["rule_type"]
-                message = rule["message"] or "Value does not meet the validation rule"
                 if rule_type == "list":
-                    allowed = criteria.get("allowed", [])
                     if not (
-                        value in allowed or str(value) in [str(a) for a in allowed]
+                        value in allowed_values
+                        or (allowed_unhashable and value in allowed_unhashable)
+                        or str(value) in allowed_strings
                     ):
                         raise SumValidationError(message)
                 elif rule_type in ("whole", "decimal"):
@@ -347,6 +381,28 @@ class SumManagerFeatures(SumManagerProtocol):
             or column_end <= column_start
         ):
             raise SumValidationError("Invalid conditional format range")
+        # Both objects are serialized into the workbook file and echoed on
+        # every list/viewport read, so apply the same JSON-object ceiling used
+        # for cell styles to this unbounded metadata path too.
+        # Preserve the CanonicalJSONDict from each size gate: coercing to a
+        # plain dict discards the serialized bytes and makes _json re-encode
+        # both bounded objects a second time in this write request.
+        criteria = (
+            bound_workspace_json(
+                criteria,
+                field="conditional format criteria",
+                error_cls=SumValidationError,
+            )
+            or {}
+        )
+        style = (
+            bound_workspace_json(
+                style,
+                field="conditional format style",
+                error_cls=SumValidationError,
+            )
+            or {}
+        )
         rule_id = self._generate_id()
         now = int(time.time() * 1000)
 

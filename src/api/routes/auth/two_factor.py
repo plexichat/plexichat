@@ -14,7 +14,13 @@ from src.api.schemas.auth import (
     TwoFactorDisableRequest,
 )
 from src.api.schemas.common import ErrorResponse, SuccessResponse
-from .helpers import _user_to_response
+from src.api.routes.users.helpers import require_user_token
+from .helpers import (
+    _user_to_response,
+    MAX_2FA_CODE_LENGTH,
+    MAX_CREDENTIAL_TOKEN_LENGTH,
+    validate_credential_input,
+)
 from .cookies import (
     set_session_cookie,
     session_expiry_seconds,
@@ -30,6 +36,7 @@ from src.core.auth.exceptions import (
     TwoFactorInvalidError,
     TwoFactorSetupError,
     UserNotFoundError,
+    EmailNotVerifiedError,
 )
 from src.core.auth.models import AuthStatus
 from src.utils.net import get_client_ip
@@ -95,10 +102,23 @@ async def complete_2fa(
     ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent")
 
+    # Reject malformed credentials at the trust boundary before the auth core
+    # hashes the challenge secret or runs TOTP/backup-code verification on the
+    # supplied value. Control characters and oversized bodies have no place in
+    # a token/code and would otherwise force needless work or a deep 500.
     try:
-        result = auth.complete_2fa(
-            body.challenge_token, body.code, ip_address, user_agent
+        challenge_token = validate_credential_input(
+            body.challenge_token, "challenge_token", MAX_CREDENTIAL_TOKEN_LENGTH
         )
+        code = validate_credential_input(body.code, "code", MAX_2FA_CODE_LENGTH)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(e)}},
+        )
+
+    try:
+        result = auth.complete_2fa(challenge_token, code, ip_address, user_agent)
     except (TokenInvalidError, TokenExpiredError):
         logger.warning("2FA completion failed: invalid or expired challenge")
         raise HTTPException(
@@ -124,10 +144,22 @@ async def complete_2fa(
             detail={"error": {"code": 401, "message": "Invalid 2FA code"}},
         )
     except UserNotFoundError:
+        # A challenge whose account is gone must be indistinguishable from
+        # any other unusable challenge on this public route: a distinct
+        # message would confirm the account state to the token holder.
         logger.warning("2FA completion failed: User not found")
         raise HTTPException(
             status_code=401,
-            detail={"error": {"code": 401, "message": "Invalid challenge"}},
+            detail={"error": {"code": 401, "message": "Invalid or expired challenge"}},
+        )
+    except (AccountLockedError, EmailNotVerifiedError):
+        # Account state changed between challenge mint and completion. Report
+        # the same generic failure as an invalid challenge so locked/unverified
+        # accounts stay indistinguishable from a bogus credential.
+        logger.warning("2FA completion refused: account state no longer valid")
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": 401, "message": "Invalid or expired challenge"}},
         )
     except Exception as e:
         logger.error(f"Unexpected error in complete_2fa: {e}", exc_info=True)
@@ -149,6 +181,37 @@ async def complete_2fa(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
+
+    # A challenge is created only after the login route has cleared the account
+    # state checks, but it stays valid for minutes. The core 2FA verifier does
+    # not re-check account state, so a challenge minted for a healthy account
+    # can otherwise still be exchanged for a fresh session after that account
+    # has been locked or scheduled for deletion. Fail closed and revoke the
+    # just-created session so no usable credential survives the refusal.
+    try:
+        current_user = auth.get_user(result.user.id) if result.user else None
+    except Exception as e:
+        logger.error(f"Failed to re-check account state after 2FA: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Internal server error"}},
+        )
+    if current_user is None or (
+        getattr(current_user, "account_locked", False)
+        or getattr(current_user, "deletion_status", "active") == "frozen"
+    ):
+        session_id = getattr(result.session, "id", None)
+        if session_id is not None:
+            try:
+                auth.revoke_session(result.user.id, int(session_id))
+            except Exception as e:
+                logger.debug(f"Failed to revoke session after blocked 2FA: {e}")
+        logger.warning("2FA completion refused: account is no longer active")
+        raise HTTPException(
+            status_code=401,
+            detail={"error": {"code": 401, "message": "Invalid or expired challenge"}},
+        )
+
     # M9 (same as login): the full session goes to browsers ONLY via the
     # HttpOnly cookie; the body carries a marker plus the session
     # lifetime, with the raw token echoed back solely for explicit
@@ -179,6 +242,7 @@ async def complete_2fa(
 async def get_2fa_status(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> TwoFactorStatusResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -234,6 +298,7 @@ async def get_2fa_status(
 async def enable_2fa(
     body: TwoFactorSetupRequest, current_user: TokenInfo = Depends(get_current_user)
 ) -> TwoFactorSetupResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -328,8 +393,11 @@ async def enable_2fa(
 )
 @(rate_limit(requests=5, window_seconds=60) if rate_limit else lambda f: f)
 async def confirm_2fa_setup(
-    body: TwoFactorConfirmRequest, current_user: TokenInfo = Depends(get_current_user)
+    body: TwoFactorConfirmRequest,
+    response: Response = None,  # type: ignore[assignment]  # injected by FastAPI
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -346,7 +414,11 @@ async def confirm_2fa_setup(
         )
 
     try:
-        success = auth.confirm_2fa(current_user.user_id, code)
+        success = auth.confirm_2fa(
+            current_user.user_id,
+            code,
+            except_session_id=current_user.session_id,
+        )
     except TwoFactorInvalidError as e:
         msg = str(e)
         if "Too many attempts" in msg:
@@ -386,6 +458,15 @@ async def confirm_2fa_setup(
 
     if success:
         logger.info(f"2FA confirmed and enabled for user {current_user.user_id}")
+        # Privilege transition (password-only -> 2FA): rotate the session id.
+        # The session that just proved possession of the TOTP code was minted
+        # BEFORE 2FA existed, so it may be a bearer an attacker already knows;
+        # keeping that id alive would let a fixated/stolen pre-2FA token ride
+        # the newly enabled second factor. Revoke it and hand the legitimate
+        # user a brand-new session (new id + secret) via a fresh Set-Cookie.
+        rotated = auth.rotate_session_id(current_user.user_id, current_user.session_id)
+        if response is not None:
+            set_session_cookie(response, rotated.token, session_expiry_seconds(rotated))
         return SuccessResponse(success=True, message=None)
     else:
         logger.warning(
@@ -412,8 +493,11 @@ async def confirm_2fa_setup(
 )
 @(rate_limit(requests=5, window_seconds=60) if rate_limit else lambda f: f)
 async def disable_2fa(
-    body: TwoFactorDisableRequest, current_user: TokenInfo = Depends(get_current_user)
+    body: TwoFactorDisableRequest,
+    response: Response = None,  # type: ignore[assignment]  # injected by FastAPI
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -444,6 +528,12 @@ async def disable_2fa(
             except_session_id=current_user.session_id,
         )
         logger.info(f"2FA disabled for user {current_user.user_id}")
+        # Disabling 2FA is also a privilege transition: the preserved current
+        # session was minted under the old (2FA) policy and must not keep its id
+        # across the switch. Rotate it and re-issue the HttpOnly cookie.
+        rotated = auth.rotate_session_id(current_user.user_id, current_user.session_id)
+        if response is not None:
+            set_session_cookie(response, rotated.token, session_expiry_seconds(rotated))
         return SuccessResponse(success=True, message=None)
     except InvalidCredentialsError:
         logger.warning(

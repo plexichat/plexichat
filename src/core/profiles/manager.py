@@ -7,6 +7,7 @@ custom status, bio, banner images, social links, and more.
 
 import ipaddress
 import json
+import socket
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
@@ -16,6 +17,39 @@ from src.core.base import timestamp_ms, generate_id
 from src.core.embeds.validator import sanitize_content
 from src.core.embeds.exceptions import EmbedSanitizationError
 from src.core.security.errors import OutboundUrlRejected
+from src.core.security.hardening import (
+    HardeningViolation,
+    reject_control_characters,
+    require_http_url,
+)
+
+# Bulk profile hydration (fan-out of friend/server/member lists) must never
+# bind an unbounded IN list: SQLite caps variables per statement and a giant
+# list also produces a poor plan. Same budget as the other bulk-id paths.
+_BULK_ID_CHUNK = 500
+
+
+def _iter_id_chunks(ids: List[int], size: int = _BULK_ID_CHUNK):
+    for start in range(0, len(ids), size):
+        yield ids[start : start + size]
+
+
+# Profile strings are rendered to other users and stored verbatim. Bound every
+# one of them before it reaches the database or a response, and refuse control
+# characters so a bio or URL cannot forge a log line or a header. The URL
+# ceiling applies to banners and to any avatar-style URL alike.
+MAX_PROFILE_URL_LENGTH = 2048
+MAX_SOCIAL_LINK_URL_LENGTH = 2048
+MAX_SOCIAL_PLATFORM_LENGTH = 32
+MAX_AVATAR_URL_LENGTH = MAX_PROFILE_URL_LENGTH
+
+
+def _bounded_text(value: Any, field: str, maximum: int) -> str:
+    """Return ``value`` as a stripped, length- and control-safe string."""
+    text = reject_control_characters(str(value or "").strip(), field)
+    if len(text) > maximum:
+        raise HardeningViolation(f"{field} exceeds maximum length of {maximum}")
+    return text
 
 
 class _Unset(Enum):
@@ -36,6 +70,42 @@ _UNSET = _Unset.UNSET
 _INTERNAL_PROFILE_KEYS = ("_custom_status_expired",)
 
 
+# Profile metadata is resolved on every profile view (``SELECT * FROM
+# user_profiles`` plus social-link JSON decoding). The API read path memoizes
+# that raw fetch under this namespace with per-credential keys and a bounded L1
+# tier -- see ``src.api.routes.features.profiles``. Every mutation below drops
+# the affected entries so a cached projection can never outlive a write.
+PROFILE_READ_CACHE_PREFIX = "user_profile_read_api"
+
+
+def invalidate_profile_read_cache(user_id: Optional[int] = None) -> None:
+    """Drop cached profile metadata after a write.
+
+    ``@cached`` keys are partitioned per credential (the *viewer*) and per
+    target user, so a single profile write changes what every viewer sees for
+    that target: all of their entries must go. ``user_id`` scopes the drop to
+    one profile; ``None`` clears the whole namespace (bulk reaper / resets).
+
+    This is a best-effort coherence hook: failures are swallowed so a cache
+    outage can never fail an otherwise successful profile write. A missed
+    invalidation can only leave a stale entry until its short TTL expires.
+    """
+    try:
+        from src.core.database import invalidate_pattern
+
+        if user_id is None:
+            invalidate_pattern(f"{PROFILE_READ_CACHE_PREFIX}:*")
+            return
+        uid = int(user_id)
+        # User-token keys end in ``user_id:int:<uid>``; bot-token keys carry the
+        # target as ``user_id=<uid>`` (see authenticated_cache_key). Both must
+        # be cleared because a write is visible to every credential.
+        invalidate_pattern(f"{PROFILE_READ_CACHE_PREFIX}:*:user_id:int:{uid}")
+        invalidate_pattern(f"{PROFILE_READ_CACHE_PREFIX}:bot:*:user_id={uid}")
+    except Exception as e:
+        logger.debug(f"Profile read cache invalidation failed for {user_id}: {e}")
+
+
 def _strip_internal_keys(data: Dict[str, Any]) -> Dict[str, Any]:
     """Return ``data`` without internal bookkeeping keys.
 
@@ -47,6 +117,70 @@ def _strip_internal_keys(data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in data.items() if k not in _INTERNAL_PROFILE_KEYS}
 
 
+#: Literal ranges the ``ipaddress`` predicates miss on current Python
+#: releases: RFC 6598 CGNAT and the deprecated IPv6 site-local block. These
+#: links are only opened by a viewer's browser, so this is a network-free
+#: literal check -- no DNS resolution happens here.
+_INTERNAL_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fec0::/10"),
+)
+
+
+def _is_internal_address(address: Any) -> bool:
+    """True for an address no public profile link should ever target."""
+    try:
+        parsed: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(
+            address if isinstance(address, str) else str(address)
+        )
+    except ValueError:
+        # Not a literal address: the caller treats this as a hostname.
+        return True
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    if (
+        parsed.is_private
+        or parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_reserved
+        or parsed.is_multicast
+        or parsed.is_unspecified
+    ):
+        return True
+    return any(
+        parsed.version == network.version and parsed in network
+        for network in _INTERNAL_NETWORKS
+    )
+
+
+def _host_is_internal(hostname: str) -> bool:
+    """Recognise internal hosts without resolving DNS.
+
+    ``ipaddress`` only parses canonical IPv4/IPv6 spellings. Browsers, however,
+    treat several alternative spellings of the same literal as an IP address:
+    a decimal integer (``2130706433``), hex (``0x7f000001``), octal
+    (``0177.0.0.1``) and shorthand with fewer than four octets (``127.1``).
+    Every one of them resolves to loopback in a viewer's browser, so letting
+    them through the guard defeated its purpose: a stored profile link could
+    silently target the viewer's own machine or local network.
+
+    ``socket.inet_aton`` parses exactly those numeric/shorthand forms and,
+    crucially, never consults DNS. Anything it cannot parse is a hostname and
+    is left alone (resolved-address checks belong in the server-side fetch
+    gate, :mod:`src.core.security.outbound`, which this module is not).
+    """
+    host = hostname.rstrip(".")
+    try:
+        return _is_internal_address(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return _is_internal_address(ipaddress.ip_address(packed))
+
+
 def _ssrf_guard_url(url: str, field_name: str) -> None:
     """Reject a stored link whose host is plainly internal.
 
@@ -56,38 +190,55 @@ def _ssrf_guard_url(url: str, field_name: str) -> None:
     rejected whenever resolution was unavailable (offline install, CI, a
     resolver outage) even though nothing was ever going to connect to it.
 
-    Literal internal addresses are still refused, without touching the
+    Literal internal addresses -- including the numeric and shorthand IPv4
+    spellings browsers accept -- are still refused, without touching the
     network. Resolved-address checks belong where the server does connect, in
     :mod:`src.core.security.outbound`.
     """
     try:
-        hostname = (urlparse(url).hostname or "").lower()
+        parsed = urlparse(url)
     except ValueError as exc:
         raise OutboundUrlRejected(
             f"{field_name} is not a valid URL", field=field_name
         ) from exc
+    # A literal backslash in the authority is a parser differential: urlparse
+    # leaves it in ``netloc`` and reports the host to the RIGHT of an ``@``,
+    # while browsers and http(s) clients read ``\`` as ``/`` and open the
+    # address on the LEFT. ``https://169.254.169.254\@public.example/`` would
+    # otherwise be stored as a public link and open the metadata address in a
+    # viewer's browser. Percent-encoded ``%5C`` and path backslashes are data,
+    # not authority, and stay allowed. Mirrors the server-side fetch gate in
+    # :mod:`src.core.security.outbound` and web_push._require_public_endpoint.
+    if "\\" in (parsed.netloc or ""):
+        raise OutboundUrlRejected(
+            f"{field_name} must not contain a backslash in the URL authority",
+            field=field_name,
+        )
+    hostname = (parsed.hostname or "").lower()
     if not hostname:
         raise OutboundUrlRejected(f"{field_name} is missing a host", field=field_name)
-    if hostname == "localhost" or hostname.endswith(
-        (".localhost", ".local", ".internal")
-    ):
+    host = hostname.rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise OutboundUrlRejected(
             f"{field_name} must not point at an internal host", field=field_name
         )
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        return
-    if (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_unspecified
-    ):
+    if _host_is_internal(hostname):
         raise OutboundUrlRejected(
             f"{field_name} must not point at an internal address", field=field_name
         )
+
+
+def _validate_profile_url(url: str, field_name: str) -> str:
+    """Apply the http(s) scheme allowlist and then the literal SSRF gate.
+
+    ``require_http_url`` rejects non-absolute URLs, embedded credentials and
+    dangerous schemes (``javascript:``, ``data:``, ``file:`` ...); the existing
+    host gate additionally refuses plainly internal addresses. Every stored
+    profile URL goes through both, so no caller can bypass either check.
+    """
+    candidate = require_http_url(url, field_name)
+    _ssrf_guard_url(candidate, field_name)
+    return candidate
 
 
 class ProfileManager:
@@ -136,25 +287,24 @@ class ProfileManager:
             if not isinstance(link, dict):
                 logger.warning("Skipping non-dict social link entry")
                 continue
-            platform = str(link.get("platform", "other")).lower()
-            url = str(link.get("url", "")).strip()
+            platform = _bounded_text(
+                link.get("platform", "other"),
+                "social link platform",
+                MAX_SOCIAL_PLATFORM_LENGTH,
+            ).lower()
+            url = _bounded_text(
+                link.get("url", ""), "social link url", MAX_SOCIAL_LINK_URL_LENGTH
+            )
             if platform not in self.ALLOWED_SOCIAL_PLATFORMS:
                 platform = "other"
             if not url:
                 continue
-            # Basic URL validation - must have a scheme
-            if not url.startswith(("http://", "https://")):
+            # A scheme-less host is a common shorthand; upgrade it to https so
+            # the shared allowlist can judge it. Anything with an explicit
+            # scheme is left as-is and rejected by require_http_url if unsafe.
+            if "://" not in url:
                 url = "https://" + url
-            # Reject dangerous schemes by *prefix* (not by substring), so a
-            # legitimate URL whose path happens to contain "javascript" is kept
-            # and only true javascript:/data: URIs are dropped.
-            lowered = url.lower()
-            if lowered.startswith(("javascript:", "data:")):
-                continue
-            # Defence in depth: SSRF gate the host so a social link cannot
-            # point at internal/loopback/link-local addresses (client-side
-            # SSRF-by-click when a victim opens the link).
-            _ssrf_guard_url(url, "social link url")
+            url = _validate_profile_url(url, "social link url")
             validated.append({"platform": platform, "url": url})
 
         if len(validated) > self.MAX_SOCIAL_LINKS:
@@ -265,12 +415,20 @@ class ProfileManager:
         """
         self._ensure_profile_row(user_id)
 
+        # Resolve the persisted row once. It is both the unchanged-value
+        # comparison base and the response body for an idempotent PATCH, so a
+        # repeated identical settings save performs no write, no cache
+        # invalidation and no second read. Validation/normalisation below still
+        # runs for every supplied field before this short-circuit is reached.
+        current = self._get_profile_data(user_id)
+
         now = self._get_timestamp()
         sets: List[str] = ["updated_at = ?"]
         params: List[Any] = [now]
+        changed = False
 
         if bio is not None:
-            bio = bio.strip()[: self.MAX_BIO_LENGTH]
+            bio = _bounded_text(bio, "bio", self.MAX_BIO_LENGTH)
             # Defence in depth: bio is rendered to profile viewers, so run it
             # through the same XSS denylist used for rendered embed text.
             try:
@@ -279,60 +437,72 @@ class ProfileManager:
                 raise ValueError(f"Bio contains unsafe content: {exc}") from exc
             # Normalise empty bio to NULL so it is indistinguishable from
             # "never set", matching the other optional text fields.
-            sets.append("bio = ?")
-            params.append(bio if bio else None)
+            bio = bio if bio else None
+            if bio != current.get("bio"):
+                sets.append("bio = ?")
+                params.append(bio)
+                changed = True
 
         if banner_url is not None:
-            # Validate URL scheme up-front so we never persist an
-            # invalid value, even with the dynamic SQL pattern.
-            banner_url = banner_url.strip()
-            if banner_url and not banner_url.startswith(("http://", "https://")):
-                raise ValueError("Banner URL must use http or https")
-            # Reject dangerous schemes by *prefix* (not substring), mirroring
-            # _validate_social_links: a legitimate URL whose path contains
-            # e.g. "database:" must not be rejected by a naive substring hit.
-            lowered = banner_url.lower()
-            if lowered.startswith(("javascript:", "data:", "vbscript:")):
-                raise ValueError("Invalid banner URL scheme")
-            # Defence in depth: SSRF gate the host so a banner cannot point at
-            # internal/loopback/link-local addresses.
+            # A single gate for both the scheme allowlist and internal hosts;
+            # the scheme validator also refuses embedded credentials.
+            banner_url = _bounded_text(banner_url, "banner_url", MAX_PROFILE_URL_LENGTH)
             if banner_url:
-                _ssrf_guard_url(banner_url, "banner_url")
-            sets.append("banner_url = ?")
-            params.append(banner_url if banner_url else None)
+                banner_url = _validate_profile_url(banner_url, "banner_url")
+            banner_url = banner_url if banner_url else None
+            if banner_url != current.get("banner_url"):
+                sets.append("banner_url = ?")
+                params.append(banner_url)
+                changed = True
 
         if social_links is not None:
             validated = self._validate_social_links(social_links)
-            sets.append("social_links = ?")
-            params.append(json.dumps(validated))
+            if validated != current.get("social_links"):
+                sets.append("social_links = ?")
+                params.append(json.dumps(validated))
+                changed = True
 
         if pronouns is not None:
-            pronouns = pronouns.strip()[: self.MAX_PRONOUNS_LENGTH]
-            sets.append("pronouns = ?")
-            params.append(pronouns if pronouns else None)
+            pronouns = _bounded_text(pronouns, "pronouns", self.MAX_PRONOUNS_LENGTH)
+            pronouns = pronouns if pronouns else None
+            if pronouns != current.get("pronouns"):
+                sets.append("pronouns = ?")
+                params.append(pronouns)
+                changed = True
 
         if location is not None:
-            location = location.strip()[: self.MAX_LOCATION_LENGTH]
-            sets.append("location = ?")
-            params.append(location if location else None)
+            location = _bounded_text(location, "location", self.MAX_LOCATION_LENGTH)
+            location = location if location else None
+            if location != current.get("location"):
+                sets.append("location = ?")
+                params.append(location)
+                changed = True
 
         if timezone is not None:
-            timezone = timezone.strip()[: self.MAX_TIMEZONE_LENGTH]
-            sets.append("timezone = ?")
-            params.append(timezone if timezone else None)
+            timezone = _bounded_text(timezone, "timezone", self.MAX_TIMEZONE_LENGTH)
+            timezone = timezone if timezone else None
+            if timezone != current.get("timezone"):
+                sets.append("timezone = ?")
+                params.append(timezone)
+                changed = True
 
-        # len(params) > 1 means caller supplied at least one field
-        # beyond updated_at; otherwise this is an idempotent no-op.
-        if len(params) > 1:
+        if changed:
             params.append(user_id)
             self._db.execute(
                 f"UPDATE user_profiles SET {', '.join(sets)} WHERE user_id = ?",
                 tuple(params),
             )
+            logger.debug(f"User {user_id} updated their profile")
+            # Drop every viewer's cached copy of this profile after the write.
+            invalidate_profile_read_cache(user_id)
+            result = self.get_profile(user_id)
+            return result if result else {}
 
-        logger.debug(f"User {user_id} updated their profile")
-        result = self.get_profile(user_id)
-        return result if result else {}
+        # No supplied value differs from the stored row: nothing was written,
+        # so no viewer's cache was invalidated and the row just read is still
+        # current. Return it directly instead of resolving it a second time.
+        logger.debug(f"User {user_id} profile update was an idempotent no-op")
+        return _strip_internal_keys(current)
 
     def set_custom_status(
         self,
@@ -362,7 +532,7 @@ class ProfileManager:
         elif text is None:
             new_text = None
         else:
-            stripped = text.strip()[: self.MAX_STATUS_LENGTH]
+            stripped = _bounded_text(text, "custom_status", self.MAX_STATUS_LENGTH)
             new_text = stripped if stripped else None
 
         if emoji is _UNSET:
@@ -370,7 +540,9 @@ class ProfileManager:
         elif emoji is None:
             new_emoji = None
         else:
-            stripped = emoji.strip()[: self.MAX_STATUS_EMOJI_LENGTH]
+            stripped = _bounded_text(
+                emoji, "custom_status_emoji", self.MAX_STATUS_EMOJI_LENGTH
+            )
             new_emoji = stripped if stripped else None
 
         if expires_at is _UNSET:
@@ -402,6 +574,8 @@ class ProfileManager:
             self._db.commit()
 
         logger.debug(f"User {user_id} set custom status")
+        # The status fields are part of the cached profile projection.
+        invalidate_profile_read_cache(user_id)
         result = self.get_profile(user_id)
         return result if result is not None else self._default_profile_dict(user_id)
 
@@ -438,6 +612,8 @@ class ProfileManager:
                  AND custom_status_expires_at < ?""",
             (now, now),
         )
+        # Bulk write may have changed many profiles; drop the whole namespace.
+        invalidate_profile_read_cache(None)
         try:
             return int(getattr(result, "rowcount", 0) or 0)
         except (TypeError, ValueError):
@@ -459,29 +635,32 @@ class ProfileManager:
             return {}
 
         results = {}
-        # Batch fetch from user_profiles
-        placeholders = ",".join(["?"] * len(user_ids))
-        rows = self._db.fetch_all(
-            f"SELECT * FROM user_profiles WHERE user_id IN ({placeholders})",
-            tuple(user_ids),
-        )
-        for row in rows:
-            data = dict(row)
-            uid = data["user_id"]
-            if data.get("social_links") and isinstance(data["social_links"], str):
-                try:
-                    data["social_links"] = json.loads(data["social_links"])
-                except (json.JSONDecodeError, TypeError):
+        # Batch fetch from user_profiles with bounded IN lists. Dedupe in
+        # first-seen order so a repeated id cannot inflate the bind count.
+        unique_ids = list(dict.fromkeys(user_ids))
+        for chunk in _iter_id_chunks(unique_ids):
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = self._db.fetch_all(
+                f"SELECT * FROM user_profiles WHERE user_id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows:
+                data = dict(row)
+                uid = data["user_id"]
+                if data.get("social_links") and isinstance(data["social_links"], str):
+                    try:
+                        data["social_links"] = json.loads(data["social_links"])
+                    except (json.JSONDecodeError, TypeError):
+                        data["social_links"] = []
+                elif not data.get("social_links"):
                     data["social_links"] = []
-            elif not data.get("social_links"):
-                data["social_links"] = []
-            if data.get("custom_status_expires_at"):
-                if data["custom_status_expires_at"] < self._get_timestamp():
-                    data["custom_status_text"] = None
-                    data["custom_status_emoji"] = None
-                    data["custom_status_expires_at"] = None
-                    data["_custom_status_expired"] = True
-            results[uid] = _strip_internal_keys(data)
+                if data.get("custom_status_expires_at"):
+                    if data["custom_status_expires_at"] < self._get_timestamp():
+                        data["custom_status_text"] = None
+                        data["custom_status_emoji"] = None
+                        data["custom_status_expires_at"] = None
+                        data["_custom_status_expired"] = True
+                results[uid] = _strip_internal_keys(data)
 
         # In-memory defaults for missing users (no DB write).
         for uid in user_ids:

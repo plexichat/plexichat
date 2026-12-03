@@ -206,7 +206,31 @@ def _reset_wired_module_globals():
 # app or its middleware is mutated per request. Each test still gets a fresh
 # ``TestClient`` below, so cookie jars and portals stay isolated -- the app,
 # not the client, is what is shared.
-_APP_CACHE: dict[bool, object] = {}
+_APP_CACHE: dict[tuple[bool, tuple[str, ...]], object] = {}
+
+
+def _cors_origins_key() -> tuple[str, ...]:
+    """The CORS allowlist the app would bake in if built right now.
+
+    ``create_app`` passes ``config.cors_origins`` to Starlette's
+    ``CORSMiddleware`` once, at construction. A test that monkeypatches the
+    config before the first ``test_client`` use in a worker would otherwise
+    cache an app whose allowlist lacks the default origin, and every later
+    CORS test in that worker fails -- which is exactly what shuffled order
+    exposed. Keying the cache by the effective allowlist keeps each
+    configuration's app separate.
+    """
+    try:
+        import utils.config as config
+
+        origins = config.get("api", {}).get("cors_origins", []) or []
+    except Exception:
+        return ()
+    if isinstance(origins, str):
+        origins = [origins]
+    if not isinstance(origins, (list, tuple)):
+        return ()
+    return tuple(str(o) for o in origins if o)
 
 
 def _shared_app(enable_rate_limiting: bool):
@@ -214,14 +238,17 @@ def _shared_app(enable_rate_limiting: bool):
 
     Built lazily (not at import/session scope) because the rate-limited
     flavour only installs its middleware when ``ratelimit`` is already set
-    up, and that happens per test inside ``_wire_module_graph``.
+    up, and that happens per test inside ``_wire_module_graph``. The cache key
+    also carries the effective CORS allowlist: the app bakes it in at
+    construction, so a test that patches the config must not leave its app
+    behind for tests that expect the default origins.
     """
     from src.api import create_app
 
-    key = bool(enable_rate_limiting)
+    key = (bool(enable_rate_limiting), _cors_origins_key())
     app = _APP_CACHE.get(key)
     if app is None:
-        app = create_app(enable_rate_limiting=key)
+        app = create_app(enable_rate_limiting=key[0])
         _APP_CACHE[key] = app
     return app
 

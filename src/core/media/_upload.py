@@ -11,7 +11,6 @@ All optimisation work from prior commits is preserved:
 """
 
 import os
-import mimetypes
 import hashlib
 import json
 import tempfile
@@ -24,14 +23,56 @@ from .exceptions import (
     FileSizeError,
     FileTypeError,
     ImageProcessingError,
+    StorageQuotaExceededError,
 )
+from src.core.security.hardening import bounded_int
+
+# This module logs through a plain ``logging.getLogger(__name__)`` logger, not
+# ``AppLogger``, so it never receives the on-disk ``SanitizingFilter``. Caller-
+# supplied fields such as ``filename`` (and a declared ``content_type``) are
+# untrusted: ``_sanitize_filename`` only drops C0/DEL, leaving U+0085 (NEL),
+# U+2028/U+2029 and the bidi controls intact. Those are line breaks / invisible
+# direction changes for log shippers, terminals and the admin log viewer, so a
+# single crafted upload could forge extra entries in the captured disk/SIEM log
+# (CWE-117). Install the same sink-level guard ``AppLogger`` uses so every log
+# line from this module -- including messages built from exception text -- is
+# neutralised. The guard escapes control characters visibly rather than
+# dropping them, so legitimate audit content stays readable.
+from src.utils.common_utils.utils.logger.core import SanitizingFilter
+
 from .security.validation import (
+    ACTIVE_MARKUP_SCAN_LIMIT,
     BLOCKED_EXTENSIONS,
     BLOCKED_MIME_TYPES,
+    contains_active_markup,
     get_validator,
+    is_browser_renderable,
 )
 
 logger = logging.getLogger(__name__)
+logger.addFilter(SanitizingFilter())
+
+
+def _has_blocked_extension(filename: str) -> bool:
+    """True when any suffix of an untrusted filename is on the blocklist.
+
+    A bare ``os.path.splitext(filename)[1]`` only sees the final suffix, so a
+    caller could hide a dangerous one from the executable allow-list with:
+
+    * a trailing dot/space (``loader.exe.``) - Windows strips these when it
+      opens the file, and the serve path's header sanitizer strips them too;
+    * an NTFS alternate-data-stream tail (``loader.exe::$DATA``);
+    * a second, harmless-looking extension (``loader.exe.png``).
+
+    Normalise those forms and check *every* suffix, failing closed on anything
+    that resolves to a blocked executable/script type.
+    """
+    normalised = str(filename or "").lower().rstrip(". \t\r\n")
+    # Windows collapses ``name.ext::$DATA`` (and other ADS suffixes) to the
+    # underlying file name; do the same before inspecting the extensions.
+    normalised = normalised.split(":", 1)[0].rstrip(". \t\r\n")
+    suffixes = normalised.split(".")[1:]
+    return any(("." + suffix) in BLOCKED_EXTENSIONS for suffix in suffixes)
 
 
 class _UploadMixin:
@@ -172,8 +213,10 @@ class _UploadMixin:
         """Upload a file from bytes."""
         filename = self._sanitize_filename(filename)
         if not content_type:
-            guessed_type, _ = mimetypes.guess_type(filename)
-            content_type = guessed_type or "application/octet-stream"
+            # SEC-232: never derive the served MIME type from the client's
+            # filename extension. Fail closed to the opaque fallback; the
+            # upload pipeline below resolves the real type from magic bytes.
+            content_type = "application/octet-stream"
 
         media_type = self._detect_media_type(content_type)
         file_size = len(file_data)
@@ -206,8 +249,7 @@ class _UploadMixin:
         media_type: Optional[MediaType] = None,
     ) -> UploadResult:
         if not content_type:
-            content_type, _ = mimetypes.guess_type(filename)
-            content_type = content_type or "application/octet-stream"
+            content_type = "application/octet-stream"
 
         detected_type = self._detect_content_type(file_data, content_type)
         generic_types = ["application/octet-stream", "text/plain", "application/binary"]
@@ -221,11 +263,22 @@ class _UploadMixin:
             media_type = self._detect_media_type(content_type)
         file_size = len(file_data)
 
-        # Blocked extensions
-        ext = os.path.splitext(filename.lower())[1]
-        if ext in BLOCKED_EXTENSIONS:
+        # SECURITY: the declared type may map to a looser bucket than the type
+        # actually detected from the magic bytes. For example ``text/plain``
+        # is classified as a document (25 MB limit) but a PNG carrying that
+        # declaration is re-labelled ``image/png`` above (10 MB limit). The
+        # caller validated size/allow-list against the *declared* type, so
+        # re-check here with the resolved type; otherwise mislabelling lets a
+        # client pick whichever per-type limit is largest.
+        self._validate_content_type(content_type, media_type)
+        self._validate_file_size(file_size, media_type)
+
+        # Blocked extensions: inspect every suffix, not just the final one,
+        # so trailing dots/ADS tails and double extensions cannot hide a
+        # dangerous type from this gate.
+        if _has_blocked_extension(filename):
             raise FileTypeError(
-                f"File type not allowed: {ext}",
+                "File type not allowed: executable or script extension",
                 content_type,
                 ["Executable and script files are blocked for security"],
             )
@@ -316,8 +369,14 @@ class _UploadMixin:
 
         # Storage
         storage, storage_backend = self._get_storage_for_file(content_type, final_size)
-        storage_path = self._generate_storage_path(filename, media_type)
-        checksum = self._compute_checksum(final_data)
+        storage_path = self._generate_storage_path(filename, media_type, content_type)
+        # PERF-148: when compression did not replace the bytes,
+        # ``final_data`` is the same payload already hashed above for the
+        # dedupe/identity check. Reuse that digest instead of hashing the
+        # identical bytes a second time in this request.
+        checksum = (
+            self._compute_checksum(final_data) if compression_applied else checksum_raw
+        )
         storage.store(final_data, storage_path, content_type)
 
         file_id = self._generate_id()
@@ -357,6 +416,13 @@ class _UploadMixin:
                 ScanStatus.PENDING.value,
                 None,
             ),
+        )
+
+        # Prime the bounded identity-metadata cache so the immediate post-upload
+        # access check (and later reads of this file in the same request) do
+        # not re-query media_files for id/uploaded_by/checksum.
+        self._prime_file_meta(
+            file_id, os.path.basename(storage_path), user_id, checksum
         )
 
         # Background malware scan — fire-and-forget
@@ -430,11 +496,13 @@ class _UploadMixin:
         filename: str,
         content_type: str,
         size: int,
+        tier_limit: Optional[int] = None,
     ) -> UploadResult:
         filename = self._sanitize_filename(filename)
         if not content_type:
-            guessed_type, _ = mimetypes.guess_type(filename)
-            content_type = guessed_type or "application/octet-stream"
+            # SEC-232: fall back to the opaque type and let magic-byte
+            # detection below decide; never guess from the client filename.
+            content_type = "application/octet-stream"
 
         media_type = self._detect_media_type(content_type)
         self._validate_content_type(content_type, media_type)
@@ -447,9 +515,21 @@ class _UploadMixin:
         from ._config import DEFAULT_SIZE_LIMITS
 
         _limits = self._config.get("size_limits", DEFAULT_SIZE_LIMITS)
-        max_stream_bytes = max(_limits.values()) if _limits else 100 * 1024 * 1024
-
-        max_in_memory = self._config.get("stream_processing_max_bytes", 8 * 1024 * 1024)
+        # Config values drive the spool buffer and the in-memory threshold;
+        # an unbounded (or negative) value could force an oversized allocation
+        # or disable spooling entirely. Clamp both to sane hard ceilings.
+        max_stream_bytes = bounded_int(
+            max(_limits.values()) if _limits else 100 * 1024 * 1024,
+            "media stream spool limit",
+            minimum=1,
+            maximum=2 * 1024 * 1024 * 1024,
+        )
+        max_in_memory = bounded_int(
+            self._config.get("stream_processing_max_bytes", 8 * 1024 * 1024),
+            "stream_processing_max_bytes",
+            minimum=1,
+            maximum=64 * 1024 * 1024,
+        )
         use_memory = size is not None and size > 0 and size <= max_in_memory
         temp_path = None
         file_data = None
@@ -464,9 +544,29 @@ class _UploadMixin:
                 temp_path, bytes_read, checksum_raw, header = self._read_stream_to_temp(
                     stream, max_bytes=max_stream_bytes
                 )
-            file_size = size if size and size > 0 else bytes_read
-            if not size or size <= 0:
-                self._validate_file_size(file_size, media_type)
+            # The declared size is untrusted: a client can understate it to
+            # pass the pre-spool check above and then stream many more bytes
+            # into the temp file. Validate the bytes actually read against the
+            # per-type limit and record that size, never the declared one.
+            file_size = bytes_read
+            self._validate_file_size(file_size, media_type)
+            # Authoritative per-user tier cap. ``size`` is client-declared and
+            # can be omitted or understated, so the route-resolved limit must
+            # be checked against the bytes ACTUALLY read, not the declaration.
+            # Fail closed before any storage/DB work; the route maps this
+            # quota error to 413 just like its declared-size pre-check.
+            if tier_limit is not None and file_size > tier_limit:
+                raise StorageQuotaExceededError(
+                    "File exceeds the maximum upload size for your account",
+                    limit_bytes=tier_limit,
+                    requested_bytes=file_size,
+                )
+            if size and size > 0 and bytes_read != size:
+                raise FileSizeError(
+                    "Uploaded size does not match the declared size",
+                    size,
+                    bytes_read,
+                )
 
             # Content-type detection
             detected_type = self._detect_content_type(header, content_type)
@@ -479,6 +579,14 @@ class _UploadMixin:
                 content_type = detected_type
                 media_type = self._detect_media_type(content_type)
 
+            # SECURITY: re-check the allow-list and size limit with the type
+            # detected from the bytes. The declared type was validated before
+            # the stream was read (and may be a looser bucket, e.g. the 25 MB
+            # "document" bucket for a mislabelled PNG), so without this the
+            # per-type limits can be chosen by the client's declaration.
+            self._validate_content_type(content_type, media_type)
+            self._validate_file_size(file_size, media_type)
+
             if content_type.lower() in BLOCKED_MIME_TYPES:
                 raise FileTypeError(
                     f"Content type not allowed: {content_type}",
@@ -486,10 +594,13 @@ class _UploadMixin:
                     ["This content type is blocked for security"],
                 )
 
-            ext = os.path.splitext(filename.lower())[1]
-            if ext in BLOCKED_EXTENSIONS:
+            # Same normalised, all-suffix extension check as the bytes path:
+            # the stream/chunked sink is where a client-controlled filename
+            # reaches this gate without the attachment route's stricter
+            # basename sanitizer.
+            if _has_blocked_extension(filename):
                 raise FileTypeError(
-                    f"File type not allowed: {ext}",
+                    "File type not allowed: executable or script extension",
                     content_type,
                     ["Executable and script files are blocked for security"],
                 )
@@ -503,6 +614,29 @@ class _UploadMixin:
                         "content does not match declared MIME type"
                     ],
                 )
+
+            # DEEP: large streamed uploads with a non-XML content type skip
+            # the FileValidator call below (it only runs for in-memory data
+            # or an XML/SVG preview). Scan the leading bytes here so a
+            # polyglot such as PNG magic + ``<svg onload=...>`` cannot be
+            # stored verbatim merely because it arrived as a stream.
+            if is_browser_renderable(content_type):
+                scan_head = file_data
+                if scan_head is None and temp_path:
+                    try:
+                        with open(temp_path, "rb") as _scan_file:
+                            scan_head = _scan_file.read(ACTIVE_MARKUP_SCAN_LIMIT)
+                    except OSError:
+                        scan_head = None
+                        logger.warning(
+                            "Could not inspect streamed upload for active markup"
+                        )
+                if scan_head is None or contains_active_markup(scan_head):
+                    raise FileTypeError(
+                        "File contains active or markup content",
+                        content_type,
+                        ["Media files may not contain scripts or markup"],
+                    )
 
             # Security validation: run the full validator on in-memory data;
             # for streamed XML/SVG payloads sanitize the leading bytes.
@@ -594,7 +728,9 @@ class _UploadMixin:
             storage, storage_backend = self._get_storage_for_file(
                 content_type, file_size
             )
-            storage_path = self._generate_storage_path(filename, media_type)
+            storage_path = self._generate_storage_path(
+                filename, media_type, content_type
+            )
 
             if final_data is not None:
                 storage.store(final_data, storage_path, content_type)
@@ -635,6 +771,11 @@ class _UploadMixin:
                     ScanStatus.PENDING.value,
                     None,
                 ),
+            )
+
+            # Keep the identity-metadata cache coherent with the new row.
+            self._prime_file_meta(
+                file_id, os.path.basename(storage_path), user_id, checksum
             )
 
             # Background malware scan — fire-and-forget. The scan helper

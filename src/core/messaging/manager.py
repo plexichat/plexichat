@@ -5,11 +5,12 @@ This is the refactored manager that coordinates specialized services
 while maintaining backward compatibility with the existing API.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import utils.config as config
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
+from src.core.security.hardening import parse_id
 
 from .models import (
     Message,
@@ -23,6 +24,7 @@ from .models import (
     MessageStatusType,
     ParticipantRole,
 )
+from .pagination import MessagePage
 from .exceptions import (
     ConversationNotFoundError,
     ConversationAccessDeniedError,
@@ -296,6 +298,16 @@ class MessagingManager(BaseManager):
         if role == ParticipantRole.OWNER:
             raise ConversationAccessDeniedError("Cannot add participant as owner")
 
+        # Enforce the same DM privacy rules create_dm applies, against every
+        # current member (not just the actor): an admin must not be able to
+        # insert a user who blocked another member, or a none/friends-only
+        # recipient, into a group outside the DM-only send gate.
+        for existing_id in self._participant_svc.get_participant_ids(conversation_id):
+            if existing_id != participant_id:
+                self._conversation_svc.enforce_group_dm_privacy(
+                    existing_id, participant_id
+                )
+
         participant = self._participant_svc.add_participant(
             conversation_id, participant_id, role
         )
@@ -317,6 +329,15 @@ class MessagingManager(BaseManager):
         role: ParticipantRole = ParticipantRole.MEMBER,
     ) -> None:
         """Add a participant to multiple conversations (for server joins)."""
+        # The batch add is a public entry point that accepts arbitrary
+        # conversation ids, so it must not be a back door around the DM privacy
+        # enforced by create_group / add_participant. Vet group DMs against
+        # every current member before the bulk insert; server channel
+        # conversations (GROUP rows with a server_id) are left alone.
+        for conversation_id in conversation_ids:
+            self._conversation_svc.enforce_conversation_dm_privacy(
+                conversation_id, user_id
+            )
         self._participant_svc.add_user_to_multiple_conversations(
             user_id, conversation_ids, role
         )
@@ -338,6 +359,20 @@ class MessagingManager(BaseManager):
         participant_id: SnowflakeID,
     ) -> bool:
         """Remove a participant from a group conversation."""
+        # SECURITY: canonicalize every id to a strict int before any lookup or
+        # authorization comparison. SQLite binds a coercible non-int (e.g.
+        # ``"123"``) to the INTEGER columns, so a target id that *names the
+        # actor* compared unequal to the int actor id in the self-removal
+        # guard below. That let an owner "kick" themselves through this path,
+        # which (unlike leave_conversation) neither transfers ownership nor
+        # deletes a last-member group -- leaving owner_id pointing at a
+        # non-participant with no OWNER-role participant left (an orphan no one
+        # can delete or rename). Reject anything that is not a plain snowflake
+        # integer instead of letting SQLite's affinity decide.
+        user_id = parse_id(user_id, "user_id")
+        conversation_id = parse_id(conversation_id, "conversation_id")
+        participant_id = parse_id(participant_id, "participant_id")
+
         conv = self.get_conversation(conversation_id, user_id)
         if not conv:
             raise ConversationNotFoundError("Conversation not found")
@@ -397,6 +432,15 @@ class MessagingManager(BaseManager):
         role: ParticipantRole,
     ) -> Participant:
         """Update a participant's role."""
+        # SECURITY: same strict-id canonicalization as remove_participant. A
+        # coercible non-int target id that names the actor compared unequal to
+        # the int actor id and bypassed the "Cannot change own role" guard,
+        # letting an owner demote themselves and strand the group with a stale
+        # owner_id and no OWNER-role participant. Fail closed on non-ints.
+        user_id = parse_id(user_id, "user_id")
+        conversation_id = parse_id(conversation_id, "conversation_id")
+        participant_id = parse_id(participant_id, "participant_id")
+
         conv = self.get_conversation(conversation_id, user_id)
         if not conv:
             raise ConversationNotFoundError("Conversation not found")
@@ -562,6 +606,12 @@ class MessagingManager(BaseManager):
         """Get a single message by ID."""
         return self._message_svc.get_message(user_id, message_id)
 
+    def get_messages_by_ids(
+        self, user_id: SnowflakeID, message_ids: List[SnowflakeID]
+    ) -> Dict[SnowflakeID, Message]:
+        """Batch-load viewable messages by ID (bounded IN chunks)."""
+        return self._message_svc.get_messages_by_ids(user_id, message_ids)
+
     def get_messages(
         self,
         user_id: SnowflakeID,
@@ -593,6 +643,18 @@ class MessagingManager(BaseManager):
                 ) == str(user_id)
 
         return messages
+
+    def get_messages_page(
+        self,
+        user_id: SnowflakeID,
+        conversation_id: SnowflakeID,
+        limit: int = 50,
+        cursor: Optional[str] = None,
+    ) -> MessagePage:
+        """Get one keyset page of messages (no OFFSET scans)."""
+        return self._message_svc.get_messages_page(
+            user_id, conversation_id, limit, cursor
+        )
 
     def search_messages(
         self,
@@ -665,6 +727,14 @@ class MessagingManager(BaseManager):
             user_id, conversation_id, up_to_message_id
         )
 
+    def mark_read_bulk(
+        self,
+        user_id: SnowflakeID,
+        updates: List[Tuple[SnowflakeID, Optional[SnowflakeID]]],
+    ) -> Dict[SnowflakeID, int]:
+        """Mark messages read across many channels in bounded round trips."""
+        return self._message_status_svc.mark_read_bulk(user_id, updates)
+
     def get_last_read(
         self, user_id: SnowflakeID, conversation_id: SnowflakeID
     ) -> Dict[str, Any]:
@@ -725,10 +795,13 @@ class MessagingManager(BaseManager):
         return self._pin_svc.unpin_message(user_id, message_id)
 
     def get_pinned_messages(
-        self, user_id: SnowflakeID, conversation_id: SnowflakeID
+        self,
+        user_id: SnowflakeID,
+        conversation_id: SnowflakeID,
+        limit: int = 200,
     ) -> List[Message]:
-        """Get all pinned messages in a conversation."""
-        return self._pin_svc.get_pinned_messages(user_id, conversation_id)
+        """Get the most recently pinned messages in a conversation (bounded)."""
+        return self._pin_svc.get_pinned_messages(user_id, conversation_id, limit)
 
     # === Content Filtering ===
 

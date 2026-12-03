@@ -58,7 +58,30 @@ class SendMixin(BaseService, MessageServiceProtocol):
                 "Not a participant in this conversation"
             )
 
-        self._enforce_dm_block_rules(conversation_id, user_id)
+        # Both send-time DM gates below need the same conversation row and the
+        # same set of other participants. Resolve them once per message (this
+        # hot path also feeds the DM-spam check) rather than re-reading the
+        # same rows in each gate; both gates keep their own scoping and their
+        # fail-closed decisions. The short-lived ``dm_ctx`` dict is shared by
+        # both gates so any lookup that still happens inside a gate is cached
+        # across them as well.
+        dm_ctx: Dict[str, Any] = {}
+        conv_row = self._conversation_repo.get_by_id(conversation_id)
+        other_ids = self._dm_send_other_ids(conversation_id, user_id, conv_row)
+        self._enforce_dm_block_rules(
+            conversation_id,
+            user_id,
+            dm_ctx=dm_ctx,
+            conv_row=conv_row,
+            other_ids=other_ids,
+        )
+        self._enforce_dm_recipient_privacy(
+            conversation_id,
+            user_id,
+            dm_ctx=dm_ctx,
+            conv_row=conv_row,
+            other_ids=other_ids,
+        )
 
         user_settings = self._user_settings_svc.get_message_settings(user_id)
         max_length = user_settings.max_message_length or self._get_config(
@@ -181,6 +204,12 @@ class SendMixin(BaseService, MessageServiceProtocol):
 
             attachment_list: List[Attachment] = []
             if attachments:
+                # PERF-145: ``_get_config`` is a pure dict lookup, and this key
+                # is a constant for the whole batch. Resolve it once into a
+                # local before the loop instead of re-reading it for every
+                # attachment. The config is not mutated during the loop, so
+                # the per-attachment verdict is unchanged.
+                encrypt_attachments = self._get_config("encrypt_attachments")
                 bulk_data = []
                 for att_data in attachments:
                     att_id = self._generate_id()
@@ -197,7 +226,7 @@ class SendMixin(BaseService, MessageServiceProtocol):
                     self._validate_attachment_url(normalized_url)
                     encrypted_url = None
                     stored_url = normalized_url
-                    if self._get_config("encrypt_attachments"):
+                    if encrypt_attachments:
                         encrypted_url = encrypt_data(normalized_url)
                         stored_url = "[encrypted]"
                     bulk_data.append(
@@ -327,6 +356,17 @@ class SendMixin(BaseService, MessageServiceProtocol):
         except Exception as e:
             logger.debug(f"Failed to update recent messages cache: {e}")
 
+        # A new message raises the unread badge for every participant except
+        # the author. The bounded service-level aggregate is keyed by user and
+        # the author list is not resolved here, so drop the whole namespace;
+        # the next unread read recomputes from the just-committed rows.
+        try:
+            from ..unread_cache import invalidate_all as _invalidate_unread_cache
+
+            _invalidate_unread_cache()
+        except Exception as e:
+            logger.debug(f"Failed to invalidate unread aggregate cache: {e}")
+
         return msg
 
     def _dispatch_message_notifications(
@@ -403,22 +443,221 @@ class SendMixin(BaseService, MessageServiceProtocol):
                 _fanout_job()
                 return
 
-            if not get_notification_dispatcher().submit(_fanout_job):
+            # Key by message id so a burst of duplicate scheduling for the
+            # same message cannot enqueue the same fan-out more than once.
+            if not get_notification_dispatcher().submit(
+                _fanout_job, key=("notify-fanout", str(msg_id))
+            ):
                 logger.debug(
-                    f"Notification dispatch queue full; skipped for message {msg_id}"
+                    f"Notification dispatch queue full or duplicate; "
+                    f"skipped for message {msg_id}"
                 )
         except Exception as e:
             logger.debug(f"Notification scheduling failed for message {msg_id}: {e}")
 
-    def _enforce_dm_block_rules(
-        self, conversation_id: SnowflakeID, user_id: SnowflakeID
-    ) -> None:
-        """Reject sends into a DM whose participants block each other.
+    def _dm_lookup(self, key: str, loader, dm_ctx=None):
+        """Resolve ``loader`` at most once per send request.
 
-        Keeps legacy DM channels (created before a block) from remaining
-        writable by either blocked party.
+        ``dm_ctx`` is a short-lived dict shared by the two DM gates in
+        ``send_message``. A result — including ``None`` — is cached under
+        ``key`` so both gates pay for at most one underlying DB read. An
+        exception is never cached: it propagates before the assignment and
+        may be retried on the next call/request. When ``dm_ctx`` is ``None``
+        there is no cache and the loader runs every time, keeping the helper
+        safe for standalone callers.
         """
-        conv_row = self._conversation_repo.get_by_id(conversation_id)
+        if dm_ctx is None:
+            return loader()
+        if key not in dm_ctx:
+            dm_ctx[key] = loader()
+        return dm_ctx[key]
+
+    def _dm_send_other_ids(
+        self, conversation_id: SnowflakeID, user_id: SnowflakeID, conv_row: Any
+    ) -> Optional[List[SnowflakeID]]:
+        """Other participants of a DM-shaped conversation, resolved once.
+
+        Both fail-closed send gates need this same set: the block-state gate
+        and the recipient relationship (``allow_dms_from``) gate. ``None``
+        means the conversation is not one the gates act on (a deleted row or
+        a server-channel GROUP row), so no participant lookup is paid. A
+        failed lookup denies the send: neither gate may be reopened with a
+        stale or empty participant set.
+        """
+        if not conv_row or conv_row.get("deleted"):
+            return None
+        conv_type = conv_row.get("conversation_type")
+        if isinstance(conv_type, str):
+            conv_type = conv_type.lower()
+        else:
+            conv_type = getattr(conv_type, "value", conv_type)
+
+        if conv_type == ConversationType.DM.value:
+            pass
+        elif conv_type == ConversationType.GROUP.value:
+            metadata = self._conversation_repo._json_loads(conv_row.get("metadata"))
+            if isinstance(metadata, dict) and metadata.get("server_id"):
+                return None
+        else:
+            return None
+
+        try:
+            return [
+                pid
+                for pid in self._participant_svc.get_participant_ids(conversation_id)
+                if int(pid) != int(user_id)
+            ]
+        except Exception as e:
+            logger.warning(
+                f"DM participant lookup failed for conversation "
+                f"{conversation_id} (failing closed): {e}"
+            )
+            raise ConversationAccessDeniedError(
+                "Cannot send messages in this conversation"
+            ) from e
+
+    def _enforce_dm_recipient_privacy(
+        self,
+        conversation_id: SnowflakeID,
+        user_id: SnowflakeID,
+        dm_ctx=None,
+        conv_row: Any = None,
+        other_ids: Optional[List[SnowflakeID]] = None,
+    ) -> None:
+        """Re-check every DM recipient's ``allow_dms_from`` setting at send time.
+
+        ``create_dm`` enforces ``allow_dms_from`` (friends/none) only when the
+        conversation is *opened*.  The send path used to check just block
+        state, so a party to an already-open DM could keep writing into it
+        after the recipient switched to ``none``, or without ever being a
+        friend when the recipient requires ``friends``.  Every user-facing
+        send path (REST, forward, scheduled dispatch, reaction mentions)
+        funnels through ``send_message``, so gating here closes all of them.
+
+        Scoped to single DMs: group-DM membership is gated at *insertion* by
+        ``ConversationService.enforce_group_dm_privacy`` and server channels
+        are governed by server membership, so re-checking per send there would
+        be both redundant and wrong.
+
+        Fails closed: an unreadable conversation/metadata, a failed settings
+        lookup, or an unavailable relationships module with a friends-only
+        recipient all deny the send rather than silently allowing it.
+        """
+        conv_row = self._dm_lookup(
+            "dm_conv_row",
+            lambda: (
+                conv_row
+                if conv_row is not None
+                else self._conversation_repo.get_by_id(conversation_id)
+            ),
+            dm_ctx,
+        )
+        if not conv_row or conv_row.get("deleted"):
+            return
+
+        conv_type = conv_row.get("conversation_type")
+        if isinstance(conv_type, str):
+            conv_type = conv_type.lower()
+        else:
+            conv_type = getattr(conv_type, "value", conv_type)
+        if conv_type != ConversationType.DM.value:
+            return
+
+        if other_ids is None:
+            try:
+                other_ids = [
+                    pid
+                    for pid in self._dm_lookup(
+                        "dm_participant_ids",
+                        lambda: self._participant_svc.get_participant_ids(
+                            conversation_id
+                        ),
+                        dm_ctx,
+                    )
+                    if int(pid) != int(user_id)
+                ]
+            except Exception as e:
+                logger.warning(
+                    f"DM recipient resolution failed for conversation "
+                    f"{conversation_id} (failing closed): {e}"
+                )
+                raise ConversationAccessDeniedError(
+                    "Cannot send messages in this conversation"
+                ) from e
+        recipient_ids = other_ids
+
+        relationships = _get_relationships_module()
+        for recipient_id in recipient_ids:
+            try:
+                settings = self._user_settings_svc.get_message_settings(recipient_id)
+            except Exception as e:
+                logger.warning(
+                    f"DM recipient settings lookup failed for user "
+                    f"{recipient_id} (failing closed): {e}"
+                )
+                raise ConversationAccessDeniedError(
+                    "Cannot send messages in this conversation"
+                ) from e
+
+            if settings.allow_dms_from == "none":
+                raise ConversationAccessDeniedError(
+                    "Cannot send messages in this conversation"
+                )
+            if settings.allow_dms_from == "friends":
+                if relationships is None:
+                    # No relationship source: cannot prove friendship, deny.
+                    raise ConversationAccessDeniedError(
+                        "Cannot send messages in this conversation"
+                    )
+                try:
+                    friend_ids = relationships.get_friend_ids(recipient_id) or []
+                    if int(user_id) not in {int(fid) for fid in friend_ids}:
+                        raise ConversationAccessDeniedError(
+                            "Cannot send messages in this conversation"
+                        )
+                except ConversationAccessDeniedError:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        f"DM friendship lookup failed for user "
+                        f"{recipient_id} (failing closed): {e}"
+                    )
+                    raise ConversationAccessDeniedError(
+                        "Cannot send messages in this conversation"
+                    ) from e
+
+    def _enforce_dm_block_rules(
+        self,
+        conversation_id: SnowflakeID,
+        user_id: SnowflakeID,
+        dm_ctx=None,
+        conv_row: Any = None,
+        other_ids: Optional[List[SnowflakeID]] = None,
+    ) -> None:
+        """Reject sends into a DM/group DM whose participants block each other.
+
+        Keeps conversations created before a block (DMs and group DMs alike)
+        from remaining writable by either blocked party. Group DMs are
+        ``GROUP`` rows; peers close their *insertion* against blocked pairs,
+        but a pair already co-resident before the block could otherwise keep
+        delivering messages into the same group DM because this gate used to
+        return early for every non-``DM`` type. Server-channel conversations
+        are also ``GROUP`` rows, but they are governed by server membership
+        and channel permissions rather than DM privacy, so they stay exempt
+        (mirrors ``ConversationService.enforce_conversation_dm_privacy``).
+        Fails closed: when the optional relationships module is unavailable
+        the authoritative ``rel_blocked`` table is consulted directly, and a
+        failed lookup denies the send.
+        """
+        conv_row = self._dm_lookup(
+            "dm_conv_row",
+            lambda: (
+                conv_row
+                if conv_row is not None
+                else self._conversation_repo.get_by_id(conversation_id)
+            ),
+            dm_ctx,
+        )
         if not conv_row or conv_row.get("deleted"):
             return
 
@@ -428,23 +667,87 @@ class SendMixin(BaseService, MessageServiceProtocol):
         else:
             conv_type = getattr(conv_type, "value", conv_type)
 
-        if conv_type != ConversationType.DM.value:
+        if conv_type == ConversationType.DM.value:
+            pass
+        elif conv_type == ConversationType.GROUP.value:
+            # A GROUP row carrying a server_id is a server channel, not a
+            # group DM: blocks are not a send boundary there. Anything else
+            # GROUP-shaped is treated as a group DM, including rows with
+            # unreadable metadata, so a malformed row cannot downgrade the
+            # check.
+            metadata = self._conversation_repo._json_loads(conv_row.get("metadata"))
+            if isinstance(metadata, dict) and metadata.get("server_id"):
+                return
+        else:
             return
 
         relationships = _get_relationships_module()
-        if relationships is None:
+
+        if other_ids is None:
+            other_ids = [
+                pid
+                for pid in self._dm_lookup(
+                    "dm_participant_ids",
+                    lambda: self._participant_svc.get_participant_ids(conversation_id),
+                    dm_ctx,
+                )
+                if int(pid) != int(user_id)
+            ]
+
+        if relationships is not None:
+            # One cached two-way block set per sender replaces an authoritative
+            # rel_blocked probe per recipient on every send. For a DM that is
+            # one query avoided per message; for a group it also stops the
+            # check scaling linearly with the participant count. get_all_blocked_ids
+            # is the UNION of "users I blocked" and "users who blocked me"
+            # already used by DM event fan-out, so set membership is exactly
+            # equivalent to the old is_blocked_by_either OR probe: both block
+            # directions stay authoritative. The set is cached per sender under
+            # user_blocked_all:<id> and invalidated for both parties on
+            # block/unblock, so authz is unchanged and the shared Valkey tier
+            # keeps every node coherent. The module-down fallback below still
+            # consults rel_blocked directly and fails closed.
+            blocked_ids = {
+                int(bid) for bid in (relationships.get_all_blocked_ids(user_id) or [])
+            }
+            for other_id in other_ids:
+                if int(other_id) in blocked_ids:
+                    raise ConversationAccessDeniedError(
+                        "Cannot send messages in this conversation"
+                    )
             return
 
-        other_ids = [
-            pid
-            for pid in self._participant_svc.get_participant_ids(conversation_id)
-            if pid != user_id
-        ]
-        for other_id in other_ids:
-            if relationships.is_blocked_by_either(user_id, other_id):
-                raise ConversationAccessDeniedError(
-                    "Cannot send messages in this conversation"
+        # The optional relationships module can be unavailable (not
+        # initialised in embedded deployments, or a partial outage) while the
+        # block rows are still authoritative in the database. Returning here
+        # used to FAIL OPEN: a blocked user could keep writing into a DM,
+        # bypassing the same rule create_dm/typing now enforce even when the
+        # module is down. Probe rel_blocked directly and deny when one of the
+        # other participants has blocked the sender, or when the probe itself
+        # fails (with no relationship source we cannot prove the pair is
+        # unblocked). Blocking someone yourself must not silence you: the
+        # delivery side already filters recipients by their own block sets.
+        try:
+            for other_id in other_ids:
+                blocked_row = self._db.fetch_one(
+                    "SELECT 1 AS ok FROM rel_blocked WHERE "
+                    "blocker_id = ? AND blocked_id = ?",
+                    (int(other_id), int(user_id)),
                 )
+                if blocked_row is not None:
+                    raise ConversationAccessDeniedError(
+                        "Cannot send messages in this conversation"
+                    )
+        except ConversationAccessDeniedError:
+            raise
+        except Exception as e:
+            logger.warning(
+                f"DM block fallback lookup failed for conversation "
+                f"{conversation_id} (failing closed): {e}"
+            )
+            raise ConversationAccessDeniedError(
+                "Cannot send messages in this conversation"
+            )
 
     # Attachment URL scheme allowlist (L4): only absolute http(s) URLs and
     # site-relative media paths are accepted. Everything else — javascript:,
@@ -573,4 +876,14 @@ class SendMixin(BaseService, MessageServiceProtocol):
         row = self._repo.get_by_id(msg_id)
         if row is None:
             raise MessageNotFoundError("Failed to create system message")
+
+        # System messages are also part of the unread aggregate. Same eager
+        # namespace drop as the regular send path.
+        try:
+            from ..unread_cache import invalidate_all as _invalidate_unread_cache
+
+            _invalidate_unread_cache()
+        except Exception as e:
+            logger.debug(f"Failed to invalidate unread aggregate cache: {e}")
+
         return self._repo.row_to_model(row)

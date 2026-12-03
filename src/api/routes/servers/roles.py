@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import (
     RoleResponse,
     RoleCreateRequest,
@@ -10,6 +11,8 @@ from src.api.schemas.servers import (
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.core.database import cached, invalidate_pattern
+from src.core.security.hardening import parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 from src.core.events.gateway_emit import (
@@ -24,9 +27,80 @@ router = APIRouter()
 _ROLES_CACHE_PREFIX = "server_roles_api"
 
 
+async def _require_roles_manage(
+    server_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+) -> None:
+    """Live, per-request ``roles.manage`` gate for the cached roles listing.
+
+    ``get_server_roles`` memoises its response for up to the cache TTL. The
+    cached lookup cannot also be where authorization is enforced: on a cache
+    hit the endpoint body never runs, so a caller whose ``roles.manage`` grant
+    was revoked -- or who was removed from the server by a path that does not
+    invalidate this API cache (e.g. an admin-side permission edit) -- would
+    keep reading the privileged role set from a still-warm entry.
+
+    FastAPI resolves dependencies *before* entering the endpoint (and thus
+    before the ``@cached`` wrapper reads the cache), so enforcing the check
+    here keeps authorization on every request while the expensive fetch stays
+    cached. Error mapping mirrors ``get_server_roles`` so the endpoint's HTTP
+    contract is unchanged.
+
+    A bot token carries its owner's ``user_id`` (the bot account id lives in
+    ``account_id``). The ``require_permission`` below would therefore check the
+    *owner's* server roles -- a server owner holds every server permission, so
+    a narrow-scope bot credential could manage roles as its owner. Reject bot
+    credentials before any identity-based lookup.
+    """
+    require_user_token(current_user)
+    servers_mod = api.get_servers()
+    if not servers_mod:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Servers module not available"}},
+        )
+    try:
+        sid = parse_id(server_id, "server ID")
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid server ID"}},
+        )
+    try:
+        servers_mod.require_permission(current_user.user_id, sid, "roles.manage")
+    except HTTPException:
+        raise
+    except Exception as e:
+        exc_name = type(e).__name__
+        if "NotFound" in exc_name:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Server not found"}},
+            )
+        if "Access" in exc_name or "Permission" in exc_name:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": 403, "message": "Access denied"}},
+            )
+        raise
+
+
 def _invalidate_roles_listing_cache() -> None:
-    """Drop cached role listings so mutations are visible immediately."""
+    """Drop cached role listings and permission-derived channel visibility.
+
+    Creating, updating or deleting a role -- and assigning/removing a role from
+    a member, which reuses this helper -- changes the effective ``channels.view``
+    permission of everyone holding that role. The manager invalidates its
+    ``perms:`` snapshots on a role change, but the permission-filtered channel
+    lists cached at the manager tier (``server_channels``) and at this API tier
+    (``server_channels_api``) are keyed by the viewer and are *not* covered by
+    that invalidation. Without the two extra clears below, a member whose
+    channel access was just revoked keeps reading those channels from cache
+    until the 30s TTL expires -- an authorization bypass via stale cache.
+    """
     invalidate_pattern(f"{_ROLES_CACHE_PREFIX}:*")
+    invalidate_pattern("server_channels_api:*")
+    invalidate_pattern("server_channels:*")
 
 
 def role_to_dict(role, server_id: int) -> dict:
@@ -63,8 +137,14 @@ def role_to_dict(role, server_id: int) -> dict:
 )
 @cached(ttl=300, prefix=_ROLES_CACHE_PREFIX)
 async def get_server_roles(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+    _roles_manage_gate: None = Depends(_require_roles_manage),
 ) -> List[RoleResponse]:
+    # Defense in depth: the live gate above already rejects bot credentials on
+    # every request (including cache hits). Keep the guard here too so the
+    # identity boundary holds if this handler is called without the dependency.
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -73,7 +153,7 @@ async def get_server_roles(
         )
 
     try:
-        sid = int(server_id)
+        sid = parse_id(server_id, "server ID")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -82,11 +162,16 @@ async def get_server_roles(
 
     try:
         roles = servers_mod.get_roles(current_user.user_id, sid)
+        server_id_value = SnowflakeID(sid)
         return [
             RoleResponse(
                 id=SnowflakeID(r.id),
-                server_id=SnowflakeID(sid),
-                name=r.name,
+                server_id=server_id_value,
+                # Read-time scrub: the stored role name is administrator- or
+                # role-manager-supplied free text. Write-time UIText guards only
+                # new rows, so a legacy row carrying a pasted credential would
+                # otherwise be echoed verbatim by this member-facing role list.
+                name=redact_secrets(r.name),
                 color=getattr(r, "color", None),
                 position=getattr(r, "position", 0),
                 permissions=getattr(r, "permissions", {}),
@@ -131,6 +216,7 @@ async def create_role(
     body: RoleCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> RoleResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -140,7 +226,7 @@ async def create_role(
 
     try:
         try:
-            sid = int(server_id)
+            sid = parse_id(server_id, "server ID")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
@@ -222,6 +308,7 @@ async def update_role(
     body: RoleUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> RoleResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -231,8 +318,8 @@ async def update_role(
 
     try:
         try:
-            sid = int(server_id)
-            rid = int(role_id)
+            sid = parse_id(server_id, "server ID")
+            rid = parse_id(role_id, "role ID")
         except ValueError:
             raise HTTPException(
                 status_code=400,
@@ -305,6 +392,7 @@ async def update_role(
 async def delete_role(
     server_id: str, role_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> SuccessResponse:
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -314,8 +402,8 @@ async def delete_role(
 
     try:
         try:
-            sid = int(server_id)
-            rid = int(role_id)
+            sid = parse_id(server_id, "server ID")
+            rid = parse_id(role_id, "role ID")
         except ValueError:
             raise HTTPException(
                 status_code=400,

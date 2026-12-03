@@ -9,6 +9,7 @@ D3: request_export did not validate the ``format`` argument, allowing
 """
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -16,12 +17,27 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def dsar_user(db, auth_manager, pii_gen):
+def dsar_user(db, auth_manager, pii_gen, tmp_path, monkeypatch):
+    import utils.config as config
     from src.core.dsar import setup as dsar_setup
     from unittest.mock import patch
     from src.utils import encryption
 
     dsar_setup(db)
+    # Downloads are confined to the configured DSAR export store, so point it
+    # at this test's temp dir instead of the operator's real ~/.plexichat data.
+    export_root = tmp_path / "exports" / "dsar"
+    export_root.mkdir(parents=True)
+    real_get = config.get
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            {"local_path": str(export_root)}
+            if key == "dsar"
+            else real_get(key, default)
+        ),
+    )
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
         user = auth_manager.register(
             username="dsarreguser",
@@ -34,25 +50,29 @@ def dsar_user(db, auth_manager, pii_gen):
 class TestExportFileStatusFlip:
     """D1: status must not flip to 'downloaded' on read."""
 
-    def _make_ready(self, db, user_id, path):
+    def _make_ready(self, db, user_id):
+        import utils.config as config
+
         req_id = 9000000001
         now = int(time.time())
+        rel_path = f"dsar/2026/11/dsar_{req_id}.json"
+        f = Path(config.get("dsar", {})["local_path"]) / rel_path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{"ok": true}')
         db.execute(
             """INSERT INTO dsar_requests
                (id, user_id, status, requested_at, completed_at, expires_at,
                 format, storage_backend, storage_path, checksum, file_size_bytes)
-               VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'local', ?, 'deadbeef', 42)""",
-            (req_id, user_id, now, now, now + 3600, path),
+               VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'database', ?, 'deadbeef', 42)""",
+            (req_id, user_id, now, now, now + 3600, rel_path),
         )
         return req_id
 
-    def test_get_export_file_does_not_flip_status(self, dsar_user, tmp_path):
+    def test_get_export_file_does_not_flip_status(self, dsar_user):
         from src.core.dsar import get_export_file
 
         db, user = dsar_user
-        f = tmp_path / "export.json"
-        f.write_text('{"ok": true}')
-        req_id = self._make_ready(db, user.id, str(f))
+        req_id = self._make_ready(db, user.id)
 
         info = get_export_file(req_id, user.id)
         assert info is not None
@@ -61,13 +81,11 @@ class TestExportFileStatusFlip:
         row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = ?", (req_id,))
         assert row["status"] == "ready"
 
-    def test_mark_export_downloaded_advances_status(self, dsar_user, tmp_path):
+    def test_mark_export_downloaded_advances_status(self, dsar_user):
         from src.core.dsar import get_export_file, mark_export_downloaded
 
         db, user = dsar_user
-        f = tmp_path / "export.json"
-        f.write_text('{"ok": true}')
-        req_id = self._make_ready(db, user.id, str(f))
+        req_id = self._make_ready(db, user.id)
 
         get_export_file(req_id, user.id)
         mark_export_downloaded(req_id, user.id)
@@ -75,13 +93,11 @@ class TestExportFileStatusFlip:
         row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = ?", (req_id,))
         assert row["status"] == "downloaded"
 
-    def test_downloaded_still_re_downloadable_until_cleaned(self, dsar_user, tmp_path):
+    def test_downloaded_still_re_downloadable_until_cleaned(self, dsar_user):
         from src.core.dsar import get_export_file, mark_export_downloaded
 
         db, user = dsar_user
-        f = tmp_path / "export.json"
-        f.write_text('{"ok": true}')
-        req_id = self._make_ready(db, user.id, str(f))
+        req_id = self._make_ready(db, user.id)
 
         get_export_file(req_id, user.id)
         mark_export_downloaded(req_id, user.id)

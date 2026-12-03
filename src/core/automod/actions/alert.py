@@ -120,8 +120,24 @@ class AlertModeratorsAction(BaseAction):
     def _send_channel_alert(
         self, channel_id: int, violation: Violation, context: Optional[Dict[str, Any]]
     ):
-        """Send alert message to channel."""
-        content = self._format_alert_message(violation)
+        """Send alert message to channel.
+
+        This is a SECOND content-bearing producer alongside
+        ``_send_notifications``. N711 gated the per-recipient moderator
+        notification but this path posts the raw offending body into the
+        configured alert channel, whose audience is *not* the same as the
+        audience of the private channel the violation occurred in (the alert
+        channel is frequently public). A member who can view the alert channel
+        yet is denied view on the violating channel would otherwise receive
+        the private body here. There is no per-recipient loop to hang a view
+        gate on, so decide once, fail closed: only attach the body when the
+        alert is written back into the very channel the message came from,
+        whose viewers already have access to the original message.
+        """
+        content = self._format_alert_message(
+            violation,
+            include_content=self._channel_alert_can_show_content(channel_id, violation),
+        )
 
         try:
             bot_user_id = context.get("bot_user_id") if context else None
@@ -176,24 +192,52 @@ class AlertModeratorsAction(BaseAction):
             if conv:
                 conversation_id = conv["conversation_id"]
 
-        content_preview = self._format_alert_message(violation)
+        # The full preview contains the offending message body, which is
+        # private to users who can view the violating channel. Do NOT attach it
+        # unconditionally: ``_create_notification`` bypasses the mention
+        # fan-out's channel-view gate (it is the low-level writer automod and
+        # other direct callers use), so a moderator denied view would otherwise
+        # receive the private body in the websocket NOTIFICATION_CREATE event
+        # and in the device push payload built from ``content_preview``.
+        # Whether to attach it is decided per recipient by the authoritative
+        # view gate below; denied moderators get an empty preview.
+        full_preview = self._format_alert_message(violation)
 
-        for moderator_id in moderator_ids:
-            # Resolve this moderator's settings and channel override so the
-            # shared eligibility gate can be applied. This previously called a
-            # ``_should_notify_user`` method that does not exist anywhere in
-            # the codebase (the real one is ``_should_notify_user_optimized``),
-            # so every ALERT_MODERATORS action raised AttributeError: no
-            # moderator was ever notified and execute()'s broad handler
-            # skipped ``_log_alert`` as well.
-            settings = manager.get_notification_settings(
-                moderator_id, violation.server_id
-            )
-            override = (
-                manager.get_channel_override(moderator_id, channel_id)
-                if channel_id
-                else None
-            )
+        # Resolve notification preferences for the whole moderator audience in
+        # two bounded reads instead of two lookups per moderator. The old loop
+        # called ``get_notification_settings`` and ``get_channel_override`` once
+        # per recipient, so an alert in a server with hundreds of moderators
+        # issued 2N config queries (each settings read is a cache get + a
+        # ``SELECT``). Both helpers below chunk their ``IN (...)`` binds, so the
+        # fan-out stays within SQLite/Postgres variable limits; results are
+        # keyed by user id and lookups below stay scoped to that one moderator.
+        # Missing rows fall back to the same defaults the per-user helpers
+        # returned, so eligibility (and fail-closed behaviour) is unchanged.
+        # SECURITY: only a genuine integer id from the authoritative moderator
+        # roster (srv_servers.owner_id / srv_members.user_id) may attend the
+        # ALERT_MODERATORS audience. moderator_ids is the raw DB projection with
+        # no type filtering, so int() laundering of a malformed-but-coercible
+        # value ("07"->7, " 8 "->8, 7.9->7, True->1) would alert the wrong
+        # principal. The downstream _should_notify_user_optimized gate only
+        # checks preferences/focus, never moderator authority, so this is the
+        # sole audience gate. type() also rejects bool; genuine ints preserved.
+        audience = list(dict.fromkeys(mid for mid in moderator_ids if type(mid) is int))
+        all_settings = manager.get_notification_settings_bulk(
+            audience, violation.server_id
+        )
+        all_overrides = (
+            manager.get_channel_overrides_bulk(audience, channel_id)
+            if channel_id
+            else {}
+        )
+
+        for moderator_id in audience:
+            settings = all_settings.get(moderator_id)
+            override = all_overrides.get(moderator_id)
+            # The shared eligibility gate is ``_should_notify_user_optimized``
+            # (there is no ``_should_notify_user``); filtering per moderator
+            # here keeps each recipient's own preferences authoritative and
+            # never mixes one moderator's settings into another's decision.
             if not manager._should_notify_user_optimized(
                 moderator_id,
                 violation.user_id,
@@ -204,6 +248,19 @@ class AlertModeratorsAction(BaseAction):
                 override,
             ):
                 continue
+
+            # SECURITY: the notification writer below does not re-check channel
+            # view. Gate here, *before* attaching the preview, so a moderator
+            # who cannot view the violating channel receives no private body.
+            # Fail closed: an unwired store, a missing channel, or a raising
+            # permission check all strip the content.
+            content_preview = (
+                full_preview
+                if self._moderator_can_view_channel(
+                    manager, moderator_id, violation.server_id, channel_id
+                )
+                else ""
+            )
 
             notif = manager._create_notification(
                 user_id=moderator_id,
@@ -226,14 +283,85 @@ class AlertModeratorsAction(BaseAction):
                     is_mention=True,
                 )
 
-    def _format_alert_message(self, violation: Violation) -> str:
-        """Format the alert message."""
+    def _moderator_can_view_channel(
+        self, manager, moderator_id, server_id, channel_id
+    ) -> bool:
+        """Authoritative view gate for attaching private content to an alert.
+
+        A moderator may be in the alert audience (owner/mod role) yet lack
+        view access to the specific private channel the violation occurred in.
+        The notification writer ``_create_notification`` does not re-check
+        view, so this is the sole authority for whether the offending message
+        body may be attached. Require BOTH the channel-view bit (the same gate
+        the mention fan-out uses) and the message-read bit (view access to the
+        message body). Fail closed on an unwired store, a missing channel, or
+        any error from the permission lookup.
+        """
+        if not channel_id:
+            return False
+
+        servers = self._servers
+        if servers is None:
+            servers = getattr(manager, "_servers", None)
+        get_manager = getattr(servers, "_get_manager", None)
+        if callable(get_manager):
+            try:
+                servers = get_manager()
+            except Exception:
+                return False
+
+        has_permission = getattr(servers, "has_permission", None)
+        if not callable(has_permission):
+            return False
+        for permission in ("channels.view", "messages.read"):
+            try:
+                if not has_permission(moderator_id, server_id, permission, channel_id):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    @staticmethod
+    def _channel_alert_can_show_content(channel_id, violation) -> bool:
+        """Whether a channel alert may include the raw offending body.
+
+        Only safe when the alert is posted into the violating channel itself:
+        every viewer of that channel can already read the original message, so
+        quoting it there grants nobody new access. A configured alert channel
+        is a different audience and has no per-recipient view gate, so any
+        cross-channel alert must be metadata-only. Fail closed on a
+        missing/unparseable id (manual actions carry no channel at all).
+        """
+        try:
+            alert_channel = int(channel_id)
+            violating_channel = int(violation.channel_id)
+        except (TypeError, ValueError):
+            return False
+        if not alert_channel or not violating_channel:
+            return False
+        return alert_channel == violating_channel
+
+    def _format_alert_message(
+        self, violation: Violation, include_content: bool = True
+    ) -> str:
+        """Format the alert message.
+
+        ``include_content`` defaults to True so the gated per-recipient
+        moderator notification keeps its full preview. Callers posting into a
+        wider audience (the channel alert) pass False to strip the private
+        message body.
+        """
+        content_line = (
+            f"Content: {violation.matched_content[:100]}"
+            if include_content
+            else "Content: [redacted - private channel]"
+        )
         return (
             f"[AutoMod] Violation detected\n"
             f"User: <@{violation.user_id}>\n"
             f"Rule: {violation.rule_type.value}\n"
             f"Severity: {violation.severity.value}\n"
-            f"Content: {violation.matched_content[:100]}"
+            f"{content_line}"
         )
 
     def _log_alert(self, violation: Violation, moderator_ids: List[int]):

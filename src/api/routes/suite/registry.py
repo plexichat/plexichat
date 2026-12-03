@@ -6,20 +6,32 @@ Stash mutations and Sum workbook persistence remain separate domains and are not
 silently routed through the generic artifact payload.
 """
 
+import copy
 import json
-from typing import Any, Dict, Iterable, List, Optional
+import time
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+import utils.logger as logger
 from fastapi import APIRouter, Depends, Query
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.routes.artifacts import _get_manager, _require_server_permission
 from src.api.schemas.common import ErrorResponse
+from src.core.security.hardening import (
+    HardeningViolation,
+    bounded_int,
+    parse_id,
+    reject_control_characters,
+)
 from src.core.artifacts.capabilities import (
+    artifact_type_capability,
     capability_allows_artifact,
     get_capability,
     is_usable,
 )
 from src.core.artifacts.models import Artifact
+from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.suite.registry.schema import AppManifest, CapabilityProjection
 from src.core.suite.registry.service import (
     SUITE_MANIFESTS,
@@ -51,6 +63,123 @@ _ARTIFACT_APP_IDS = {
     "plexiscript": "plexiscript",
     "whiteboard": "plexiboard",
 }
+
+#: The launcher routes an item to an app purely from ``appId``. An unexpected
+#: value (a renamed artifact type, a bad DB row, or a future manifest typo)
+#: must collapse to the safe chat fallback rather than become a dead card or a
+#: route to an app the caller cannot open. Keep the catalog closed.
+_VALID_APP_IDS = frozenset(
+    {
+        "plexichat",
+        "plexistash",
+        "plexisum",
+        "plexiscribe",
+        "plexiscript",
+        "plexiboard",
+    }
+)
+
+
+_MAX_SEARCH_LENGTH = 200
+_MAX_SERVER_IDS = 100
+_MAX_ACTIVITY_PART_LENGTH = 120
+
+
+# The universal-home feeds are opened on every launcher start. Each miss fans
+# out to the artifact repository plus the Stash/Sum listings (each with its own
+# COUNT and visibility subqueries), so a burst of opens turns into repeated
+# scatter/gather work. Memoize the fully projected response for a short TTL.
+#
+# The key ALWAYS includes the viewer id and every request input: one user's
+# personalized feed can never be served to another (IDOR), and distinct
+# queries cannot grow the cache without bound. Returned/stored values are deep
+# copies so a caller mutating a response cannot poison a later cache hit.
+_SUITE_FEED_CACHE_TTL_SECONDS = 2.0
+_SUITE_FEED_CACHE_MAX_ENTRIES = 256
+_suite_feed_cache: Dict[
+    Tuple[int, str, int, Optional[str]], Tuple[float, Dict[str, Any]]
+] = {}
+
+
+def _clear_suite_feed_cache(user_id: Optional[int] = None) -> None:
+    """Drop memoized suite feeds, optionally only one viewer's entries."""
+    if user_id is None:
+        _suite_feed_cache.clear()
+        return
+    uid = int(user_id)
+    for key in [key for key in _suite_feed_cache if key[0] == uid]:
+        _suite_feed_cache.pop(key, None)
+
+
+def _suite_feed_from_cache(key: Tuple[int, str, int, Optional[str]]):
+    """Return a memoized feed response, or ``None`` on miss/expiry."""
+    cached = _suite_feed_cache.get(key)
+    if (
+        cached is not None
+        and (time.monotonic() - cached[0]) < _SUITE_FEED_CACHE_TTL_SECONDS
+    ):
+        return copy.deepcopy(cached[1])
+    return None
+
+
+def _store_suite_feed(key: Tuple[int, str, int, Optional[str]], result: Dict[str, Any]):
+    """Memoize a feed response with a hard size cap."""
+    if len(_suite_feed_cache) >= _SUITE_FEED_CACHE_MAX_ENTRIES:
+        _suite_feed_cache.clear()
+    _suite_feed_cache[key] = (time.monotonic(), copy.deepcopy(result))
+
+
+def clean_suite_search(value: Any) -> Optional[str]:
+    """Bound and sanitize a suite search term before fan-out."""
+    if value is None:
+        return None
+    candidate = str(value).strip()
+    if not candidate:
+        return None
+    if len(candidate) > _MAX_SEARCH_LENGTH:
+        candidate = candidate[:_MAX_SEARCH_LENGTH]
+    reject_control_characters(candidate, "search")
+    return candidate
+
+
+def safe_suite_id(value: Any) -> Optional[str]:
+    """Serialize a suite id only when it is a positive snowflake.
+
+    Ids in the launcher payload are opaque strings, but storing an arbitrary
+    object (or a locally rejected huge integer) as an id breaks dedupe keys and
+    can be reflected into a client route. Validate once at the projection.
+    """
+    if value is None:
+        return None
+    try:
+        return str(parse_id(value, "suite item ID"))
+    except (HardeningViolation, TypeError, ValueError):
+        return None
+
+
+def safe_timestamp(value: Any) -> int:
+    """Bound a timestamp used for ordering scatter/gather results."""
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    if number < 0 or number > 4102444800000:
+        return 0
+    return number
+
+
+def safe_app_id(value: Any, default: str = "plexichat") -> str:
+    """Return ``value`` only when it names a known PlexiSuite app."""
+    candidate = str(value or "").strip()
+    if candidate in _VALID_APP_IDS:
+        return candidate
+    return default if default in _VALID_APP_IDS else "plexichat"
+
+
+# Fail fast if a future edit adds an artifact mapping outside the catalog.
+for _artifact_type, _mapped_app in _ARTIFACT_APP_IDS.items():
+    if _mapped_app not in _VALID_APP_IDS:
+        raise RuntimeError(f"Invalid suite app id for {_artifact_type}: {_mapped_app}")
 
 # Only artifact types that map to a dedicated PlexiSuite app belong in the
 # suite home feeds. Voice calls, uploads, files, and transcripts are chat
@@ -114,22 +243,18 @@ def _manifest_dict(
 def _artifact_home_item(artifact: Artifact) -> Dict[str, Any]:
     """Return the small, launcher-safe projection of an artifact."""
     return {
-        "id": str(artifact.id),
-        "appId": _ARTIFACT_APP_IDS.get(artifact.artifact_type.value, "plexichat"),
+        "id": safe_suite_id(artifact.id),
+        "appId": safe_app_id(
+            _ARTIFACT_APP_IDS.get(artifact.artifact_type.value, "plexichat")
+        ),
         "artifactType": artifact.artifact_type.value,
         "title": artifact.title,
         "summary": artifact.summary,
         "status": artifact.status.value,
         "scope": {
-            "conversationId": str(artifact.conversation_id)
-            if artifact.conversation_id is not None
-            else None,
-            "channelId": str(artifact.channel_id)
-            if artifact.channel_id is not None
-            else None,
-            "serverId": str(artifact.server_id)
-            if artifact.server_id is not None
-            else None,
+            "conversationId": safe_suite_id(artifact.conversation_id),
+            "channelId": safe_suite_id(artifact.channel_id),
+            "serverId": safe_suite_id(artifact.server_id),
         },
         "createdAt": artifact.created_at,
         "updatedAt": artifact.updated_at,
@@ -139,16 +264,14 @@ def _artifact_home_item(artifact: Artifact) -> Dict[str, Any]:
 def _stash_home_item(item: Dict[str, Any]) -> Dict[str, Any]:
     """Project Stash metadata without exposing storage references."""
     return {
-        "id": str(item["id"]),
-        "appId": "plexistash",
+        "id": safe_suite_id(item["id"]),
+        "appId": safe_app_id("plexistash"),
         "artifactType": "stash",
         "title": item.get("title") or "Untitled item",
         "summary": item.get("description"),
         "status": "active",
         "pinned": bool(item.get("pinned", False)),
-        "scope": {
-            "serverId": str(item["server_id"]) if item.get("server_id") else None
-        },
+        "scope": {"serverId": safe_suite_id(item["server_id"])},
         "createdAt": item.get("created_at"),
         "updatedAt": item.get("updated_at"),
     }
@@ -157,15 +280,13 @@ def _stash_home_item(item: Dict[str, Any]) -> Dict[str, Any]:
 def _sum_home_item(item: Dict[str, Any]) -> Dict[str, Any]:
     """Project workbook metadata into the shared launcher contract."""
     return {
-        "id": str(item["id"]),
-        "appId": "plexisum",
+        "id": safe_suite_id(item["id"]),
+        "appId": safe_app_id("plexisum"),
         "artifactType": "sum",
         "title": item.get("title") or "Untitled workbook",
-        "summary": f"Revision {int(item.get('current_revision', 0))}",
+        "summary": f"Revision {safe_timestamp(item.get('current_revision', 0))}",
         "status": "active",
-        "scope": {
-            "serverId": str(item["server_id"]) if item.get("server_id") else None
-        },
+        "scope": {"serverId": safe_suite_id(item["server_id"])},
         "createdAt": item.get("created_at"),
         "updatedAt": item.get("updated_at"),
     }
@@ -177,7 +298,7 @@ def _sort_and_bound(
     """Sort a bounded scatter/gather result without trusting client data."""
     return sorted(
         items,
-        key=lambda item: int(item.get("updatedAt") or item.get("createdAt") or 0),
+        key=lambda item: safe_timestamp(item.get("updatedAt") or item.get("createdAt")),
         reverse=True,
     )[:limit]
 
@@ -235,11 +356,47 @@ def _member_server_ids(user_id: int, limit: int = 100) -> List[int]:
     db = api.get_db()
     if db is None:
         return []
+    bounded = bounded_int(limit, "limit", minimum=1, maximum=_MAX_SERVER_IDS)
     rows = db.fetch_all(
         "SELECT server_id FROM srv_members WHERE user_id = ? LIMIT ?",
-        (int(user_id), int(limit)),
+        (int(user_id), bounded),
     )
-    return [int(row["server_id"]) for row in rows]
+    ids: List[int] = []
+    for row in rows:
+        try:
+            ids.append(parse_id(row["server_id"], "server ID"))
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        if len(ids) >= _MAX_SERVER_IDS:
+            break
+    return ids
+
+
+#: Request-local key prefix for the shared-feed artifact capability gate. The
+#: suffix is a closed capability name (``artifact_type_capability``), so the key
+#: space is bounded and never carries a user id or artifact id. A distinct
+#: prefix from the WebSocket gate keeps the two loaders' verdicts separate.
+_SHARED_CAPABILITY_KEY = "suite-shared-artifact-capability:"
+
+
+def _shared_capability_allows(artifact_type: Any) -> bool:
+    """Resolve one config-derived artifact capability verdict per request.
+
+    The shared Suite feed applies ``capability_allows_artifact`` to every row.
+    The verdict depends only on the artifact type (mapped through the closed
+    ``artifact_type_capability`` vocabulary) and the process config, both fixed
+    for the life of a request. Different types that map to the same capability
+    share one verdict, exactly as the evaluator itself does. The request-local
+    store holds an immutable bool under a bounded key space and cannot outlive
+    the ASGI request, so no user/scope boundary is crossed.
+    """
+    feature = artifact_type_capability(artifact_type)
+    return bool(
+        coalesced_cache_get(
+            f"{_SHARED_CAPABILITY_KEY}{feature}",
+            loader=lambda: capability_allows_artifact(artifact_type),
+        )
+    )
 
 
 def _shared_artifacts(
@@ -255,14 +412,17 @@ def _shared_artifacts(
     # Single ``server_id IN (...)`` query across the caller's memberships
     # instead of one query per membership. Fetch a bounded multiple so the
     # post-query authorization/capability filtering cannot starve the feed.
-    fetch_limit = min(max(int(limit) * len(server_ids), int(limit)), 2000)
+    fetch_limit = min(
+        max(bounded_int(limit, "limit", minimum=1, maximum=50) * len(server_ids), 1),
+        2000,
+    )
     filters: Dict[str, Any] = {
         "sort_by": "updated_at",
         "sort_order": "desc",
         "limit": fetch_limit,
     }
     if search:
-        filters["search"] = search
+        filters["search"] = clean_suite_search(search)
     artifacts = manager.list_with_filters(filters=filters, server_id=server_ids)
 
     # Authorize lazily: RBAC is checked only for servers that actually
@@ -284,7 +444,7 @@ def _shared_artifacts(
     items = [
         _artifact_home_item(artifact)
         for artifact in _suite_artifacts(artifacts)
-        if capability_allows_artifact(artifact.artifact_type)
+        if _shared_capability_allows(artifact.artifact_type)
         and authorized(artifact.server_id)
     ]
     return _sort_and_bound(items, int(limit))
@@ -318,7 +478,7 @@ def _shared_items(
     items.extend(_shared_artifacts(user_id, server_ids, limit, search=search))
     return sorted(
         items,
-        key=lambda item: int(item.get("updatedAt") or item.get("createdAt") or 0),
+        key=lambda item: safe_timestamp(item.get("updatedAt") or item.get("createdAt")),
         reverse=True,
     )
 
@@ -373,11 +533,20 @@ async def list_recent_suite_items(
     personal author scope. Shared/server recent activity will be added only with
     explicit scope authorization and pagination tests.
     """
+    # A bot token's ``user_id`` is its human owner. The feed below keys both
+    # its cache entry and its author-scoped lookups on that id, so without this
+    # gate a bot credential would be served the owner's private recent items.
+    require_user_token(current_user)
+    bounded = bounded_int(limit, "limit", minimum=1, maximum=50)
+    key = (int(current_user.user_id), "recent", bounded, None)
+    cached = _suite_feed_from_cache(key)
+    if cached is not None:
+        return cached
     manager = _get_manager()
     filters = {
         "sort_by": "updated_at",
         "sort_order": "desc",
-        "limit": int(limit),
+        "limit": bounded,
         "offset": 0,
         "author_id": current_user.user_id,
     }
@@ -389,20 +558,22 @@ async def list_recent_suite_items(
     ]
     stash_manager, sum_manager = _suite_managers()
     if _domain_available("plexistash"):
-        stash_items, _ = stash_manager.list_items(current_user.user_id, limit=limit)
+        stash_items, _ = stash_manager.list_items(current_user.user_id, limit=bounded)
         items.extend(_stash_home_item(item) for item in stash_items)
     if _domain_available("plexisum"):
         sum_items, _ = sum_manager.list_workbooks(
-            current_user.user_id, limit=limit, offset=0
+            current_user.user_id, limit=bounded, offset=0
         )
         items.extend(_sum_home_item(item) for item in sum_items)
-    bounded_items = _sort_and_bound(items, int(limit))
-    return {
+    bounded_items = _sort_and_bound(items, bounded)
+    result = {
         "schemaVersion": 1,
         "items": bounded_items,
         "total": len(items),
         "hasMore": len(items) > len(bounded_items),
     }
+    _store_suite_feed(key, result)
+    return result
 
 
 @router.get(
@@ -419,6 +590,9 @@ async def list_pinned_suite_items(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Return pinned Stash items visible to the caller."""
+    # A bot token's ``user_id`` is its human owner; reject it before the
+    # owner-scoped ``list_items(current_user.user_id, ...)`` lookup below.
+    require_user_token(current_user)
     if not _domain_available("plexistash"):
         return {"schemaVersion": 1, "items": [], "total": 0, "hasMore": False}
     stash_manager, _ = _suite_managers()
@@ -448,14 +622,50 @@ async def list_shared_suite_items(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Return server-scoped items after each domain's authorization checks."""
-    items = _shared_items(current_user.user_id, int(limit))
-    bounded_items = _sort_and_bound(items, int(limit))
-    return {
+    # A bot token's ``user_id`` is its human owner. The cache key and the
+    # per-caller visibility lookups below are keyed on that id, so a bot must
+    # not be able to reuse the owner's warm entry.
+    require_user_token(current_user)
+    bounded = bounded_int(limit, "limit", minimum=1, maximum=50)
+    key = (int(current_user.user_id), "shared", bounded, None)
+    cached = _suite_feed_from_cache(key)
+    if cached is not None:
+        return cached
+    items = _shared_items(current_user.user_id, bounded)
+    bounded_items = _sort_and_bound(items, bounded)
+    result = {
         "schemaVersion": 1,
         "items": bounded_items,
         "total": len(items),
         "hasMore": len(items) > len(bounded_items),
     }
+    _store_suite_feed(key, result)
+    return result
+
+
+# The activity feed reads a single actor's newest rows. Stash's canonical
+# schema declares this covering index, but Suite routes can be reached before
+# that schema has been applied (and on deployments where Stash is disabled).
+# Ensure it once, idempotently, so the feed always has an index-backed access
+# path. One attempt per process: on a read-only replica the DDL is skipped and
+# retrying it on every request would only add overhead.
+_ACTIVITY_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_suite_audit_actor "
+    "ON suite_audit_log(actor_id, created_at DESC)"
+)
+_activity_index_ready = False
+
+
+def _ensure_activity_index(db) -> None:
+    """Best-effort, one-time creation of the feed's covering index."""
+    global _activity_index_ready
+    if _activity_index_ready:
+        return
+    try:
+        db.execute(_ACTIVITY_INDEX_SQL)
+    except Exception as e:  # pragma: no cover - depends on deployment role
+        logger.debug(f"Suite activity index check skipped: {e}")
+    _activity_index_ready = True
 
 
 def _activity_summary(
@@ -487,7 +697,7 @@ def _activity_summary(
     if details.get("version_id") is not None:
         parts.append(f"version {details['version_id']}")
     if parts:
-        return ", ".join(parts)
+        return ", ".join(part[:_MAX_ACTIVITY_PART_LENGTH] for part in parts)
     return None
 
 
@@ -505,11 +715,15 @@ async def list_suite_activity(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Return the caller's Suite audit activity, never another user's events."""
+    # A bot token's ``user_id`` is its human owner; the SQL below filters on
+    # that id, so a bot would otherwise read the owner's private audit trail.
+    require_user_token(current_user)
     import src.api as api
 
     db = api.get_db()
     if db is None:
         raise RuntimeError("Database unavailable")
+    _ensure_activity_index(db)
     rows = db.fetch_all(
         "SELECT id, domain, action, resource_type, resource_id, details_json, created_at "
         "FROM suite_audit_log WHERE actor_id = ? ORDER BY created_at DESC LIMIT ?",
@@ -517,15 +731,17 @@ async def list_suite_activity(
     )
     items = [
         {
-            "id": str(row["id"]),
-            "appId": "plexistash" if row["domain"] == "stash" else "plexisum",
+            "id": safe_suite_id(row["id"]),
+            "appId": safe_app_id(
+                "plexistash" if row["domain"] == "stash" else "plexisum"
+            ),
             "artifactType": row["domain"],
             "title": f"{row['action']} {row['resource_type']}",
             "summary": _activity_summary(
                 row.get("details_json"), row["action"], row["resource_type"]
             ),
             "status": "activity",
-            "resourceId": str(row["resource_id"]) if row.get("resource_id") else None,
+            "resourceId": safe_suite_id(row.get("resource_id")),
             "createdAt": row["created_at"],
             "updatedAt": row["created_at"],
         }
@@ -549,16 +765,25 @@ async def search_suite(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Search bounded metadata through existing per-domain visibility rules."""
-    query = q.strip()
+    # A bot token's ``user_id`` is its human owner. The search cache key and
+    # the author-scoped lookups below are keyed on that id, so a bot credential
+    # must not read or poison the owner's warm search results.
+    require_user_token(current_user)
+    query = clean_suite_search(q)
     if not query:
         return {"schemaVersion": 1, "items": [], "total": 0, "hasMore": False}
+    bounded = bounded_int(limit, "limit", minimum=1, maximum=50)
+    key = (int(current_user.user_id), "search", bounded, query)
+    cached = _suite_feed_from_cache(key)
+    if cached is not None:
+        return cached
     manager = _get_manager()
     artifacts = manager.list_with_filters(
         filters={
             "search": query,
             "sort_by": "updated_at",
             "sort_order": "desc",
-            "limit": limit,
+            "limit": bounded,
         },
         author_id=current_user.user_id,
     )
@@ -566,29 +791,31 @@ async def search_suite(
     stash_manager, sum_manager = _suite_managers()
     if _domain_available("plexistash"):
         stash_items, _ = stash_manager.list_items(
-            current_user.user_id, limit=limit, search=query
+            current_user.user_id, limit=bounded, search=query
         )
         items.extend(_stash_home_item(item) for item in stash_items)
     if _domain_available("plexisum"):
         # Server-side title search: matches workbooks beyond the first page,
         # unlike the previous bounded-list-then-filter approach.
         sum_items, _ = sum_manager.list_workbooks(
-            current_user.user_id, limit=limit, offset=0, search=query
+            current_user.user_id, limit=bounded, offset=0, search=query
         )
         items.extend(_sum_home_item(item) for item in sum_items)
     # Universal search must also cover server-scoped (shared) items, matching
     # the scope of ``/suite/home/shared``, rather than personal scope only.
     # The personal listings above already include server-scoped rows visible
     # to the caller, so dedupe before bounding to avoid double cards.
-    items.extend(_shared_items(current_user.user_id, int(limit), search=query))
+    items.extend(_shared_items(current_user.user_id, bounded, search=query))
     items = _dedupe_items(items)
-    bounded_items = _sort_and_bound(items, int(limit))
-    return {
+    bounded_items = _sort_and_bound(items, bounded)
+    result = {
         "schemaVersion": 1,
         "items": bounded_items,
         "total": len(items),
         "hasMore": len(items) > len(bounded_items),
     }
+    _store_suite_feed(key, result)
+    return result
 
 
 __all__ = [

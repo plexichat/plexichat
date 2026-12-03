@@ -132,3 +132,60 @@ def request_rate_limit() -> Dict[str, int]:
     except (TypeError, ValueError):
         window_seconds = 86400
     return {"requests": requests, "window_seconds": window_seconds}
+
+
+def privacy_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Effective ``dsar.privacy`` configuration block.
+
+    ``cfg`` lets a generation caller reuse the DSAR config snapshot it already
+    resolved, instead of re-reading and re-merging the whole config tree.
+    When omitted the behaviour is unchanged.
+    """
+    resolved = get_dsar_config() if cfg is None else cfg
+    block = resolved.get("privacy", {}) or {}
+    return block if isinstance(block, dict) else {}
+
+
+def legally_required_pii_fields(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Third-party PII fields an operator must disclose by law.
+
+    By default nothing is exempt: every third-party identifier is redacted.
+    Deployments subject to a disclosure obligation can opt specific fields
+    back in by name via ``dsar.privacy.legally_required_pii_fields``.
+
+    ``cfg`` is the optional resolved DSAR config snapshot (see
+    :func:`get_dsar_config`); passing it avoids a second resolution of the
+    config tree on the export-generation hot path.
+    """
+    fields = privacy_config(cfg).get("legally_required_pii_fields", [])
+    if not isinstance(fields, list):
+        return []
+    return [f.strip() for f in fields if isinstance(f, str) and f.strip()]
+
+
+def export_quotas(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+    """Resolve hard bounds for a single DSAR export.
+
+    ``dsar.export_quotas`` may lower any of these bounds; malformed or
+    non-positive values fall back to safe defaults. Zero or negative limits
+    are never honoured because they would make every export fail (or, if
+    treated as unlimited, allow a single runaway export).
+    """
+
+    effective = get_dsar_config() if cfg is None else cfg
+    raw = effective.get("export_quotas", {}) or {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    defaults = {
+        "max_records_per_category": 100_000,
+        "max_total_records": 500_000,
+        "max_export_bytes": 100 * 1024 * 1024,
+    }
+    quotas: Dict[str, int] = {}
+    for key, default in defaults.items():
+        try:
+            quotas[key] = max(1, int(raw.get(key, default)))
+        except (TypeError, ValueError):
+            quotas[key] = default
+    return quotas

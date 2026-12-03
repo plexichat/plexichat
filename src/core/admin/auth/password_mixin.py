@@ -11,13 +11,151 @@ import utils.logger as logger
 from typing import Any
 
 
-from .helpers import _sync_password_to_auth_users, _verify_admin_password
+from .helpers import (
+    _check_admin_password_budget,
+    _sync_password_to_auth_users,
+    _verify_admin_password,
+)
+
+
+# Write-time admin hierarchy guard for the force-password-change UPDATE. The
+# public wrapper samples ``can_manage_admin`` before calling this helper, but
+# that is a separate, autocommitted read: a target promoted (or an actor
+# demoted) in the gap would still be rotated and have its sessions evicted.
+# Folding the same ``actor_pos > target_pos`` comparison into the UPDATE's
+# WHERE clause makes the write a compare-and-swap against the *current* role
+# positions, so a stale authorization matches zero rows. Fixed SQL text; the
+# ids are bound parameters.
+_HIERARCHY_WRITE_GUARD = (
+    " AND (SELECT COALESCE(MAX(r.position), 0) "
+    "FROM admin_roles r "
+    "JOIN admin_role_assignments a ON r.id = a.role_id "
+    "WHERE a.admin_id = ?) > "
+    "(SELECT COALESCE(MAX(r.position), 0) "
+    "FROM admin_roles r "
+    "JOIN admin_role_assignments a ON r.id = a.role_id "
+    "WHERE a.admin_id = ?)"
+)
+
+
+# Static password-policy denylist. Built once at import time instead of on
+# every change-password request: the list never changes and allocating it in
+# the hot path is avoidable work. The policy *thresholds* remain config-driven
+# (see _validate_password_policy); only this fixed set is cached here.
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report None or -1 when it cannot determine the
+    affected row count. Neither means the row was updated, so a guard built
+    on "rowcount == 0" (or on truthiness) would let a stale password check
+    overwrite a credential rotated between the read and the write. ``bool``
+    is excluded explicitly: it is an int subclass but never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
+    )
+
+
+_COMMON_PASSWORDS = frozenset(
+    {
+        "password",
+        "123456",
+        "qwerty",
+        "admin",
+        "letmein",
+        "welcome",
+        "monkey",
+        "dragon",
+        "master",
+        "hello",
+        "football",
+        "iloveyou",
+    }
+)
 
 
 class PasswordMixin:
     _db: Any
 
     """Password policy and change management."""
+
+    def _rotate_admin_password_and_revoke_sessions(
+        self,
+        admin_id: int,
+        new_hash: str,
+        now: int,
+        expected_hash: Optional[str] = None,
+    ) -> bool:
+        """Write a new password hash and evict every admin session atomically.
+
+        SECURITY: the hash write and the ``admin_sessions`` eviction are ONE
+        credential transition. Admin bearer tokens are verified by token hash
+        and expiry only -- there is no password-version check -- so a stolen
+        token survives a rotation unless its row is deleted. SQLite runs with
+        isolation_level=None (each execute() commits immediately), so the old
+        back-to-back writes left a window where the new hash was live while a
+        pre-rotation admin token still authenticated. Hold both writes in one
+        transaction so a failure in either rolls the whole rotation back; fall
+        back to autocommit only for DB doubles/drivers without transaction
+        control.
+
+        When ``expected_hash`` is supplied the UPDATE is additionally a
+        compare-and-swap against the exact credential snapshot that was
+        verified by the caller. A sibling worker rotating the credential
+        between the read and this write must not be silently overwritten by a
+        stale decision (including its session eviction and auth_users sync).
+        An unknown or boolean rowcount is not proof of a won claim, so the
+        shared ``_conditional_update_consumed`` helper denies it too.
+
+        Returns True when the rotation committed (or autocommitted), False when
+        the conditional UPDATE lost the race. Other failures are re-raised
+        after a best-effort rollback.
+        """
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            if expected_hash is None:
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
+                    (new_hash, now, admin_id),
+                )
+            else:
+                # CAS the rotation against the verified credential snapshot.
+                cursor = self._db.execute(
+                    "UPDATE admin_users SET password_hash = ?, force_password_change = 0, "
+                    "last_password_change = ? WHERE id = ? AND password_hash = ?",
+                    (new_hash, now, admin_id, expected_hash),
+                )
+            if expected_hash is not None and not _conditional_update_consumed(cursor):
+                # No row matched: the snapshot went stale. Roll back any
+                # transaction work and report the lost race without evicting
+                # sessions (the winner owns that rotation).
+                if supports_txn:
+                    self._db.rollback()
+                return False
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,)
+            )
+            if supports_txn:
+                self._db.commit()
+            return True
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Admin password rotation rollback failed for admin %s: %s",
+                        admin_id,
+                        rb_exc,
+                    )
+            raise
 
     def check_password_change_required(self, admin_id: int) -> bool:
         """Check if admin is required to change password."""
@@ -57,6 +195,30 @@ class PasswordMixin:
 
     def _validate_password_policy(self, new_password: str) -> Tuple[bool, str]:
         """Validate new password against configured policy. Returns (valid, message)."""
+        # Admin-set and admin-rotated passwords are written into auth_users and
+        # authenticate through the same credential store as user passwords.
+        # The local policy below is an *extra* layer, not a replacement for the
+        # shared policy that registration, self-service change and token reset
+        # enforce. Without this, a privileged write could install a credential
+        # over the shared length ceiling or on the bundled breached-password
+        # list that every other path rejects.
+        try:
+            from src.core.auth.passwords import validate_password as validate_shared
+
+            shared = validate_shared(new_password)
+        except Exception as exc:
+            # Fail closed: an unusable shared policy must never be treated as
+            # "no objections" for a privileged credential mutation.
+            logger.debug(f"shared password policy unavailable: {exc}")
+            return False, "Password strength policy is temporarily unavailable"
+        if not shared.valid:
+            return (
+                False,
+                shared.issues[0]
+                if shared.issues
+                else "Password does not meet the password policy",
+            )
+
         admin_config = config.get("admin_ui", {})
         password_policy = admin_config.get("security", {}).get("password_policy", {})
 
@@ -84,26 +246,11 @@ class PasswordMixin:
         ):
             return False, "Password must contain at least one special character"
 
-        if prevent_common_passwords:
-            common_passwords = [
-                "password",
-                "123456",
-                "qwerty",
-                "admin",
-                "letmein",
-                "welcome",
-                "monkey",
-                "dragon",
-                "master",
-                "hello",
-                "football",
-                "iloveyou",
-            ]
-            if new_password.lower() in common_passwords:
-                return (
-                    False,
-                    "Password is too common, please choose a stronger password",
-                )
+        if prevent_common_passwords and new_password.lower() in _COMMON_PASSWORDS:
+            return (
+                False,
+                "Password is too common, please choose a stronger password",
+            )
 
         return True, ""
 
@@ -111,6 +258,16 @@ class PasswordMixin:
         self, admin_id: int, current_password: str, new_password: str
     ) -> Tuple[bool, str]:
         """Change admin password with policy validation."""
+        # This self-service route re-verifies the current password from an
+        # already authenticated admin session, bypassing the per-IP login
+        # limiter. Charge the same account-scoped, fail-closed budget as
+        # login / step-up reauth / backup-code regeneration BEFORE any
+        # Argon2 work, or a caller holding a stolen session gets an
+        # unlimited online password oracle. Deny uniformly with a wrong
+        # password so the budget stays unobservable.
+        if not _check_admin_password_budget(admin_id):
+            return False, "Incorrect current password"
+
         valid, _row, message = _verify_admin_password(
             self._db, admin_id, current_password
         )
@@ -126,16 +283,21 @@ class PasswordMixin:
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
 
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
+        # SECURITY: CAS the rotation against the exact credential snapshot
+        # ``_verify_admin_password`` verified above, and commit the hash write
+        # together with the session eviction (see the rotation helper). A
+        # sibling worker rotating the credential between the read and this
+        # write used to be silently overwritten by the stale decision. Zero
+        # matched rows means the snapshot went stale, so deny.
+        verified_hash = (
+            _row.get("password_hash")
+            if isinstance(_row, dict)
+            else (_row[2] if _row is not None else None)
         )
-        # Password rotation invalidates every existing admin session, so a
-        # stolen session cannot survive credential replacement.
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ?",
-            (admin_id,),
-        )
+        if not self._rotate_admin_password_and_revoke_sessions(
+            admin_id, new_hash, now, expected_hash=verified_hash
+        ):
+            return False, "Password changed concurrently; retry"
 
         username = _row["username"] if _row and isinstance(_row, dict) else "admin"
         if username:
@@ -165,11 +327,7 @@ class PasswordMixin:
 
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
-        )
-        self._db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
+        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
 
         username = row.get("username") if isinstance(row, dict) else row[0]
         if username:
@@ -205,14 +363,7 @@ class PasswordMixin:
 
         new_hash = encryption.hash_password(new_password)
         now = int(time.time())
-        self._db.execute(
-            "UPDATE admin_users SET password_hash = ?, force_password_change = 0, last_password_change = ? WHERE id = ?",
-            (new_hash, now, admin_id),
-        )
-        self._db.execute(
-            "DELETE FROM admin_sessions WHERE admin_id = ?",
-            (admin_id,),
-        )
+        self._rotate_admin_password_and_revoke_sessions(admin_id, new_hash, now)
 
         admin_row = self._db.fetch_one(
             "SELECT username FROM admin_users WHERE id = ?", (admin_id,)
@@ -340,7 +491,7 @@ def force_password_change_target(
     # never leaves the DB in a mutated-but-un-audited state.
     if not rollback_supported:
         try:
-            log_admin_action(
+            audit_ok = log_admin_action(
                 db,
                 acting_admin_id,
                 "force_password_change",
@@ -359,18 +510,69 @@ def force_password_change_target(
                 audit_exc,
             )
             return False, f"Audit log failed: {audit_exc}"
+        # log_admin_action swallows its own write errors and reports them via
+        # its return value, not by raising. A falsy result therefore means no
+        # audit row exists - the privileged UPDATE must not proceed.
+        if not audit_ok:
+            logger.critical(
+                "AUDIT-MISMATCH: force_password_change audit write reported "
+                "failure for admin %s -> %s (no transaction support; "
+                "UPDATE refused)",
+                acting_admin_id,
+                target_id,
+            )
+            return False, "Audit log failed"
 
-    db.execute(
-        "UPDATE admin_users SET force_password_change = 1 WHERE id = ?",
-        (target_id,),
+    # Re-assert the hierarchy *as the write executes*. The pre-check in the
+    # public wrapper used a cached position snapshot; without this guard a
+    # target promoted in that window would still be rotated by an actor who no
+    # longer outranks it. A lost race is a refusal, not a silent success.
+    cursor = db.execute(
+        "UPDATE admin_users SET force_password_change = 1 "
+        "WHERE id = ?" + _HIERARCHY_WRITE_GUARD,
+        (target_id, acting_admin_id, target_id),
     )
+    rowcount = getattr(cursor, "rowcount", None)
+    if isinstance(rowcount, int) and rowcount <= 0:
+        if rollback_supported:
+            try:
+                db.rollback()
+            except Exception:  # pragma: no cover - best effort cleanup
+                pass
+        return (
+            False,
+            "Insufficient role position to force this admin's password change "
+            "(hierarchy changed concurrently)",
+        )
+
+    # Revoking the target's live admin sessions is part of this mutation, not
+    # a side effect for the caller to perform after we return. The flag is
+    # only consulted at login, so a bearer token minted before an operator
+    # forced this rotation stays valid until natural expiry unless its row is
+    # deleted. Issuing the DELETE *after* the service committed split the flag
+    # flip and the revocation across two autocommit writes: a crash or a
+    # failed DELETE in that window left the suspected-compromised account
+    # still able to use old admin tokens. Execute it here so it lands in the
+    # same transaction as the flag update (and rolls back with it).
+    if not rollback_supported:
+        try:
+            db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+        except Exception as del_exc:  # pragma: no cover - driver failure
+            logger.critical(
+                "force_password_change: session revocation failed for admin %s "
+                "(no transaction support): %s",
+                target_id,
+                del_exc,
+            )
+            return False, f"Could not revoke admin sessions: {del_exc}"
 
     # Transactional path: emit the audit under the same transaction
     # and rollback on any failure so the UPDATE and the audit row
     # stay synchronised.
     if rollback_supported:
+        audit_failed = False
         try:
-            log_admin_action(
+            audit_ok = log_admin_action(
                 db,
                 acting_admin_id,
                 "force_password_change",
@@ -379,13 +581,19 @@ def force_password_change_target(
                 {"message": f"Forced password change for admin {target_id}"},
                 client_ip or "unknown",
             )
+            # log_admin_action swallows its own write errors and reports them
+            # via its return value. Treat a falsy result exactly like a raised
+            # error so a mutated-but-un-audited row cannot be committed.
+            audit_failed = not audit_ok
         except Exception as audit_exc:
+            audit_failed = audit_exc
+        if audit_failed:
             logger.critical(
                 "AUDIT-MISMATCH: force_password_change audit log write "
                 "failed for admin %s -> %s; rolling back: %s",
                 acting_admin_id,
                 target_id,
-                audit_exc,
+                audit_failed,
             )
             try:
                 db.rollback()
@@ -396,7 +604,29 @@ def force_password_change_target(
                     target_id,
                     rb_exc,
                 )
-            return False, f"Audit log failed: {audit_exc}"
+            return False, f"Audit log failed: {audit_failed}"
+        # Revoke live admin sessions under this same transaction, after the
+        # audit gate has passed and before COMMIT, so the flag, the audit row
+        # and the session eviction become visible atomically.
+        try:
+            db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (target_id,))
+        except Exception as del_exc:
+            logger.critical(
+                "force_password_change: session revocation failed for admin %s; "
+                "rolling back: %s",
+                target_id,
+                del_exc,
+            )
+            try:
+                db.rollback()
+            except Exception as rb_exc:  # pragma: no cover
+                logger.critical(
+                    "force_password_change: rollback after failed session "
+                    "revocation also failed for admin %s: %s",
+                    target_id,
+                    rb_exc,
+                )
+            return False, f"Could not revoke admin sessions: {del_exc}"
         try:
             db.commit()
         except Exception as commit_exc:  # pragma: no cover

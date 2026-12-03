@@ -43,7 +43,7 @@ Defaults are defined in `src/config_defaults.py`. The gateway uses them in `src/
 
 *   How long the server waits for a heartbeat ACK before it closes the connection.
 *   The value must be greater than `heartbeat_interval_ms`.
-*   Default is `60000` ms (60 seconds, 1.5x the heartbeat).
+*   Default is `60000` ms (60 seconds, ~1.33x the heartbeat).
 *   For unstable mobile networks, increase to `90000`–`120000`.
 *   For stable datacenter links, you can use `45000`.
 
@@ -108,12 +108,12 @@ websocket:
 
 ```yaml
 websocket:
-  allowed_origins: []   # Default is empty (allow all). Defined in src/config_defaults.py
+  allowed_origins: []   # Default is empty: falls back to api.cors_origins (not allow-all). Defined in src/config_defaults.py
 ```
 
 ### Deployment considerations
 
-*   When the list is empty, Plexichat accepts connections from any origin. Use this only for development.
+*   When the list is empty, Plexichat reuses `api.cors_origins` (which includes local dev origins by default); it is **not** an allow-all. A browser `Origin` outside the effective allowlist is rejected before upgrade with close `1008`, and the request fails closed entirely when no allowlist is configured. A client that sends no `Origin` (non-browser) passes this gate.
 *   In production, list every origin that hosts your web client:
 
     ```yaml
@@ -124,9 +124,9 @@ websocket:
     ```
 
 *   Wildcards are not supported. List each origin explicitly.
-*   An empty list is compatible with `localhost` development but exposes you to cross-site WebSocket hijacking (CSWSH).
+*   An empty list works for `localhost` development only through the `api.cors_origins` fallback; keep both lists explicit in production. A wildcard or overly broad allowlist exposes you to cross-site WebSocket hijacking (CSWSH).
 
-The gateway validates the `Origin` header in `src/api/websocket/gateway.py`.
+The gateway validates the `Origin` header (and the shape of an optional `token` query parameter) in `src/api/websocket/handshake.py` *before* the ASGI upgrade. `gateway.py` calls `websocket.accept()` with no subprotocol argument, so the server negotiates no `Sec-WebSocket-Protocol`; clients must not rely on one.
 
 ## Cross-worker scaling with Valkey
 

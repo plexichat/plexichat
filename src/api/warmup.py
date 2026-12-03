@@ -94,7 +94,120 @@ def _warm_profile_path(api_mod: Any) -> None:
     ProfileManager(db).get_profile(0)
 
 
-def warm_once() -> float:
+def _warm_security_policy() -> None:
+    """Prime the derived security-policy cache off-request.
+
+    The authentication middleware calls ``get_static_policy()`` as its first
+    step on every HTTP request. On a cold process that call builds the policy
+    (config reads, prefix derivation, docs-path resolution) on the request
+    path. Warming it here moves that one-off build onto this worker thread.
+    Only the request-invariant policy is primed: every auth gate downstream
+    still runs on each request, and a failure here is non-fatal - the
+    middleware falls back to deriving the policy on demand.
+    """
+    try:
+        from src.api.middleware.policy_cache import warm_static_policy_cache
+
+        warm_static_policy_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up security policy failed: {e}")
+
+
+def _warm_capability_catalogs() -> None:
+    """Prime the launcher and admin capability payload caches off-request.
+
+    Both caches hold the fully evaluated capability catalog; the first build
+    runs every evaluator, including the voice-transcription provider probe that
+    imports the provider factory on a cold process. They are process-wide,
+    short-TTL, single-entry caches, so warming them is bounded work. This runs
+    on the same worker thread as the rest of ``warm_once`` and never touches the
+    per-request auth gates, which continue to run before either cached payload
+    can be served.
+    """
+    try:
+        from src.api.routes import capabilities as launcher_caps
+
+        launcher_caps.warm_capabilities_payload_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up launcher catalog skipped: {e}")
+    try:
+        from src.api.routes.admin import capabilities as admin_caps
+
+        admin_caps.warm_admin_capabilities_payload_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up admin catalog skipped: {e}")
+
+
+def _warm_badge_catalog() -> None:
+    """Prime the static badge catalogue off the request path.
+
+    ``Badge.get_badge_info`` sits on the profile/message hot path. Its catalogue
+    is a version-keyed, short-TTL snapshot; the cold first lookup builds all
+    eight ``Badge`` objects and stats the config file. Warming here moves that
+    one-off build onto this worker thread so the first real request is a hit.
+    The snapshot key/ceiling are unchanged, so reloads and edits are still
+    observed, and a failure is non-fatal - the route rebuilds on demand.
+    """
+    try:
+        from src.core.features.models import warm_badge_catalog_cache
+
+        warm_badge_catalog_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up badge catalog skipped: {e}")
+
+
+def _warm_tier_limits() -> None:
+    """Prime the versioned tier-limit snapshots off the request path.
+
+    The rate-limiting middleware and the tier helper resolve a tier on every
+    request; the config read + validation + ``TierLimits`` rebuild used to run
+    on the first request after a restart. Warming the two single-entry,
+    version-keyed snapshots here moves that one-off build onto this worker
+    thread. No auth gate is bypassed and a failure is non-fatal -- the request
+    path still builds the table on demand.
+    """
+    try:
+        from src.core import features
+
+        features.warm_tier_limits_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up tier limits skipped: {e}")
+
+
+def _warm_audit_stats() -> None:
+    """Prime the admin audit-log stats summary off the request path.
+
+    ``GET /admin/audit/logs/stats`` pays for eleven COUNT scans over
+    ``admin_audit_log`` on a cold process while holding the request open. The
+    summary is request-invariant (the host/permission gates run in the route
+    *before* the cache is read) and contains no per-admin data, so building it
+    once here makes the first real poll a cache hit. The underlying
+    ``_summary_cache.warm`` is best-effort: a build failure (e.g. a database
+    that is not ready yet) is logged and swallowed, and the route still
+    computes on demand. No auth gate is moved, skipped or cached.
+    """
+    try:
+        from src.api.routes.admin.audit import warm_audit_stats_cache
+
+        warm_audit_stats_cache()
+    except Exception as e:
+        logger.debug(f"Startup warm-up audit stats skipped: {e}")
+
+
+def _warm_openapi(app: Any) -> None:
+    """Generate and cache the OpenAPI schema off the request path."""
+    if app is None:
+        return
+    try:
+        app.openapi()
+        from src.api.openapi_cache import save_cached_openapi
+
+        save_cached_openapi(app)
+    except Exception as e:
+        logger.debug(f"Startup warm-up OpenAPI generation failed: {e}")
+
+
+def warm_once(app: Any = None) -> float:
     """Initialise the hot modules once and return the elapsed milliseconds.
 
     Never raises: warm-up is an optimisation, and a failure here must not
@@ -119,20 +232,47 @@ def warm_once() -> float:
         logger.debug(f"Startup warm-up profile probe failed: {e}")
 
     try:
+        _warm_security_policy()
+    except Exception as e:
+        logger.debug(f"Startup warm-up security policy failed: {e}")
+
+    try:
+        _warm_capability_catalogs()
+    except Exception as e:
+        logger.debug(f"Startup warm-up capability catalogs failed: {e}")
+
+    try:
+        _warm_badge_catalog()
+    except Exception as e:
+        logger.debug(f"Startup warm-up badge catalog failed: {e}")
+
+    try:
+        _warm_tier_limits()
+    except Exception as e:
+        logger.debug(f"Startup warm-up tier limits failed: {e}")
+
+    try:
+        _warm_audit_stats()
+    except Exception as e:
+        logger.debug(f"Startup warm-up audit stats failed: {e}")
+
+    try:
         _db_probe(api)
     except Exception as e:
         logger.debug(f"Startup warm-up DB probe failed: {e}")
 
+    _warm_openapi(app)
+
     return (time.perf_counter() - started) * 1000.0
 
 
-async def warmup_loop() -> None:
+async def warmup_loop(app: Any = None) -> None:
     if not _warmup_enabled():
         logger.debug("Startup warm-up disabled by config")
         return
     try:
         await asyncio.sleep(_warmup_delay())
-        elapsed = await asyncio.get_running_loop().run_in_executor(None, warm_once)
+        elapsed = await asyncio.get_running_loop().run_in_executor(None, warm_once, app)
         logger.info(f"Startup warm-up completed in {elapsed:.0f}ms")
     except asyncio.CancelledError:
         raise
@@ -140,9 +280,9 @@ async def warmup_loop() -> None:
         logger.warning(f"Startup warm-up failed: {e}")
 
 
-def start_warmup() -> asyncio.Task:
+def start_warmup(app: Any = None) -> asyncio.Task:
     """Start the warm-up task; call from the running event loop (lifespan)."""
-    return asyncio.create_task(warmup_loop())
+    return asyncio.create_task(warmup_loop(app))
 
 
 async def stop_warmup(task: Optional[asyncio.Task]) -> None:

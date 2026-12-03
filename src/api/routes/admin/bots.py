@@ -9,18 +9,19 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from pydantic import BaseModel
 
-from .utils import check_host_restriction, get_admin_from_token
+from .utils import check_host_restriction, require_admin_permission
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core import applications
+from src.core.telemetry.scrubbing import redact_secrets
 import utils.logger as logger
 
 router = APIRouter(prefix="/bots", tags=["Admin Bots"])
 
-
-def _require_admin(request: Request) -> int:
-    """Validate admin access for bot admin routes."""
-    check_host_restriction(request)
-    return get_admin_from_token(request)
+# Free-text columns served by the admin bot readers. Write-time scrubbing only
+# protects rows written after it landed; a historical row can still carry a
+# pasted credential. Redact these fields on read so a secret never reaches an
+# authorized admin response.
+_ADMIN_BOT_READ_TEXT_FIELDS = ("name", "application_name", "reason")
 
 
 class BotStatsResponse(BaseModel):
@@ -76,7 +77,8 @@ async def admin_bot_stats(
 ):
     """Get bot statistics for the admin dashboard."""
     try:
-        _require_admin(request)
+        check_host_restriction(request)
+        require_admin_permission(request, "admin.bots.read")
         stats = applications.get_admin_bot_stats()
         return BotStatsResponse(**stats)
     except HTTPException:
@@ -106,9 +108,20 @@ async def admin_list_applications(
 ):
     """List all applications with bot stats for the admin panel."""
     try:
-        _require_admin(request)
+        check_host_restriction(request)
+        require_admin_permission(request, "admin.bots.read")
         rows = applications.get_admin_bot_applications(limit=limit, offset=offset)
-        return [AdminBotEntry(**row) for row in rows]
+        return [
+            AdminBotEntry(
+                **{
+                    key: redact_secrets(value)
+                    if key in _ADMIN_BOT_READ_TEXT_FIELDS and isinstance(value, str)
+                    else value
+                    for key, value in row.items()
+                }
+            )
+            for row in rows
+        ]
     except HTTPException:
         raise
     except Exception as e:
@@ -137,11 +150,22 @@ async def admin_list_requests(
 ):
     """List bot requests for the admin panel."""
     try:
-        _require_admin(request)
+        check_host_restriction(request)
+        require_admin_permission(request, "admin.bots.read")
         rows = applications.get_admin_bot_requests(
             status_filter=status_filter, limit=limit, offset=offset
         )
-        return [AdminBotRequestEntry(**row) for row in rows]
+        return [
+            AdminBotRequestEntry(
+                **{
+                    key: redact_secrets(value)
+                    if key in _ADMIN_BOT_READ_TEXT_FIELDS and isinstance(value, str)
+                    else value
+                    for key, value in row.items()
+                }
+            )
+            for row in rows
+        ]
     except HTTPException:
         raise
     except Exception as e:

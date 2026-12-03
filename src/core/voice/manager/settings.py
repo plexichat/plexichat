@@ -1,6 +1,11 @@
 from typing import Optional, List
 
 from ...base import SnowflakeID
+from ..boundaries import (
+    clamp_user_limit,
+    validate_bitrate_input,
+    validate_region_id,
+)
 from ..models import VoiceChannel, VoiceRegion, DEFAULT_VOICE_REGIONS
 from ..exceptions import (
     ChannelNotFoundError,
@@ -34,8 +39,9 @@ class SettingsMixin(VoiceProtocol):
 
         self._db.execute(
             "UPDATE voice_channel_settings SET user_limit = ? WHERE channel_id = ?",
-            (max(0, limit), channel_id),
+            (clamp_user_limit(limit), channel_id),
         )
+        self._invalidate_channel_lookup(channel_id)
 
         result = self.get_voice_channel(channel_id, user_id)
         assert result is not None
@@ -58,7 +64,7 @@ class SettingsMixin(VoiceProtocol):
         server_id = channel["server_id"]
         self._require_permission(user_id, server_id, "channels.manage")
 
-        bitrate = max(8000, min(384000, bitrate))
+        bitrate = max(8000, min(384000, validate_bitrate_input(bitrate)))
 
         self._ensure_channel_settings(channel_id)
 
@@ -66,6 +72,7 @@ class SettingsMixin(VoiceProtocol):
             "UPDATE voice_channel_settings SET bitrate = ? WHERE channel_id = ?",
             (bitrate, channel_id),
         )
+        self._invalidate_channel_lookup(channel_id)
 
         result = self.get_voice_channel(channel_id, user_id)
         assert result is not None
@@ -88,10 +95,10 @@ class SettingsMixin(VoiceProtocol):
         server_id = channel["server_id"]
         self._require_permission(user_id, server_id, "channels.manage")
 
-        if region_id:
-            valid_regions = [r.id for r in DEFAULT_VOICE_REGIONS]
-            if region_id not in valid_regions:
-                raise InvalidVoiceStateError(f"Invalid region: {region_id}")
+        try:
+            region_id = validate_region_id(region_id)
+        except ValueError as exc:
+            raise InvalidVoiceStateError(str(exc)) from exc
 
         self._ensure_channel_settings(channel_id)
 
@@ -99,6 +106,7 @@ class SettingsMixin(VoiceProtocol):
             "UPDATE voice_channel_settings SET region_id = ? WHERE channel_id = ?",
             (region_id, channel_id),
         )
+        self._invalidate_channel_lookup(channel_id)
 
         result = self.get_voice_channel(channel_id, user_id)
         assert result is not None

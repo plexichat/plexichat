@@ -20,9 +20,11 @@ treated as a client route and served ``index.html``.
 
 from __future__ import annotations
 
+import functools
 import hmac
 import mimetypes
 import re
+import stat
 from dataclasses import dataclass
 from email.utils import formatdate
 from pathlib import Path
@@ -56,6 +58,28 @@ _HASHED_FILE_HINTS = (
     "channel-",
     "messages-",
 )
+
+# A hash-like filename segment is the cache key for immutable assets. Build
+# tools emit ``base-<hash>.ext`` / ``base.<hash>.ext`` (e.g. the 8-char Vite
+# content hash). Requiring one keeps the one-year ``immutable`` directive tied
+# to content: a stable URL that can change must stay revalidatable, or a browser
+# / shared cache will keep serving stale (possibly attacker-influenced) bytes
+# forever after the underlying file changes.
+_HASH_SEGMENT_RE = re.compile(r"^[0-9A-Za-z_-]{8,64}$")
+
+
+def _filename_has_hash_segment(name: str) -> bool:
+    """Return True if *name* carries a hash-like segment after its base name.
+
+    Fails closed: absent or ambiguous hashes are treated as non-hashed, so the
+    caller falls back to a short, revalidatable cache policy.
+    """
+    stem = Path(name).stem
+    parts = re.split(r"[._-]", stem)
+    if len(parts) < 2:
+        return False
+    return any(_HASH_SEGMENT_RE.match(part) for part in parts[1:])
+
 
 # Paths the static client treats as its own (prefix match)
 _STATIC_PREFIXES = (
@@ -451,16 +475,21 @@ class StaticClientMiddleware:
         ext = Path(path).suffix.lower()
         if ext in _HTML_EXT:
             return True
-        if ext in _HASHED_EXTS:
-            return False
         name = Path(path).name
         if name == "config.js" or name == "robots.txt" or name == "favicon.svg":
             return False
         if path.startswith(("/assets/", "/js/", "/css/")):
             return False
+        # SPA fallback takes precedence over the extension heuristic in
+        # ``_resolve``: ``/app/x.js`` is served the mapped ``app.html`` even
+        # though its suffix looks like a hashed asset. Classify by what is
+        # actually served, not by the URL suffix, or a full HTML document
+        # lands in the fail-open assets rate-limit tier.
         for matcher, _ in self._spa_matchers:
             if matcher.match(path):
                 return True
+        if ext in _HASHED_EXTS:
+            return False
         if path == "/" or path == "/index.html":
             return True
         return False
@@ -576,14 +605,24 @@ class StaticClientMiddleware:
         except ValueError:
             return None
 
-        if candidate.is_file():
-            return self._classify(candidate)
-
-        if candidate.is_dir():
-            index = candidate / "index.html"
-            if index.is_file():
-                return self._classify(index)
-            return None
+        # One stat serves both the file gate and the directory check.
+        # ``is_file()`` followed by ``is_dir()`` stat'd this same resolved
+        # path twice on every asset request (and could observe two different
+        # snapshots if the file was replaced in between). A missing or
+        # unreadable candidate is treated as neither, matching the old False
+        # results of both helpers.
+        try:
+            candidate_stat = candidate.stat()
+        except (OSError, ValueError):
+            candidate_stat = None
+        if candidate_stat is not None:
+            if stat.S_ISREG(candidate_stat.st_mode):
+                return self._classify(candidate)
+            if stat.S_ISDIR(candidate_stat.st_mode):
+                index = candidate / "index.html"
+                if index.is_file():
+                    return self._classify(index)
+                return None
 
         for matcher, html_file in self._spa_matchers:
             if matcher.match(path):
@@ -612,11 +651,17 @@ class StaticClientMiddleware:
                 cache_control=self._cfg.cache_control.html,
                 is_html=True,
             )
+        # Immutable caching is only safe when the URL is content-keyed. An
+        # extension/prefix alone (``app.js``, ``/assets/logo.svg``) is a stable
+        # URL whose bytes may change in place or across an upgrade that reuses
+        # the name; marking that ``immutable`` pins stale content in browsers
+        # and shared caches for a year. Require a real hash-like filename
+        # segment before emitting the long-lived cache directive.
         if (
             ext in _HASHED_EXTS
             or any(name.startswith(h) for h in _HASHED_FILE_HINTS)
             or "/assets/" in path_str
-        ):
+        ) and _filename_has_hash_segment(name):
             return _ResolvedFile(
                 file_path=file_path,
                 cache_control=self._cfg.cache_control.hashed_assets,
@@ -656,7 +701,17 @@ class StaticClientMiddleware:
         return headers
 
     @staticmethod
+    @functools.lru_cache(maxsize=256)
     def _guess_content_type(path: Path) -> str:
+        """Resolve the MIME type for ``path`` (bounded LRU, see note below).
+
+        This is a pure function of the path, but ``mimetypes.guess_type`` plus
+        the fallback table below re-run on every asset request. The set of
+        hashed asset names is finite, so a small bounded cache removes that
+        repeated work without any correctness risk: the result depends only on
+        the path, which is immutable for the life of a served file. The cache
+        is process-local and per-worker -- no shared/invalidatable state.
+        """
         ctype, _ = mimetypes.guess_type(str(path))
         if ctype is None:
             ext = path.suffix.lower()
@@ -780,7 +835,11 @@ class StaticClientMiddleware:
             await self._send_not_found(send)
             return
 
-        etag = f'"{(resolved.file_path.stat().st_mtime_ns):x}-{(stat.st_size):x}"'
+        # Reuse the single stat above for both mtime and size. A second
+        # ``stat()`` here was a wasted syscall on every request (including
+        # 304 revalidations) and could observe a different snapshot if the
+        # file was rewritten between the two calls.
+        etag = f'"{(stat.st_mtime_ns):x}-{(stat.st_size):x}"'
         etag_bytes = etag.encode()
 
         if_none_match = self._header(scope, b"if-none-match")

@@ -139,6 +139,37 @@ class ConversationRepository(BaseRepository[Conversation]):
             auto_commit=auto_commit,
         )
 
+    def soft_delete_if_owner(
+        self,
+        conv_id: SnowflakeID,
+        deleted_at: int,
+        owner_id: SnowflakeID,
+        auto_commit: bool = True,
+    ) -> int:
+        """Soft delete only while the authoritative row still has this owner.
+
+        The caller checked ownership against an earlier read. A concurrent
+        transfer (or a concurrent soft delete) can land in that window, so
+        the write itself re-asserts the predicate with a recomputed WHERE.
+        ``rowcount == 0`` is authoritative "no longer authorized" and the
+        caller must deny; never turn a lost CAS into a success.
+        """
+        query = (
+            "UPDATE msg_conversations SET deleted = 1, deleted_at = ? "
+            "WHERE id = ? AND deleted = 0 AND owner_id = ?"
+        )
+        params = (deleted_at, conv_id, int(owner_id))
+        cursor = None
+        try:
+            if auto_commit:
+                cursor = self._db.execute(query, params)
+            else:
+                cursor = self._db.execute(query, params, auto_commit=False)
+            return getattr(cursor, "rowcount", 0) or 0
+        finally:
+            if cursor:
+                cursor.close()
+
     def update_owner(
         self, conv_id: SnowflakeID, new_owner_id: SnowflakeID, auto_commit: bool = True
     ) -> None:

@@ -4,13 +4,16 @@ import json
 import sqlite3
 import time
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .schema import (
     SUM_OPERATION_TYPES,
     SUM_VALUE_TYPES,
 )
+from src.core.security.hardening import HardeningViolation
+
 from .segments import SegmentEncoder
+from ..boundaries import bound_cell_value, bound_formula_text, bound_workspace_json
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
     INDEX_PROMOTION_THRESHOLD,
@@ -35,12 +38,28 @@ class SumManagerOperations(SumManagerProtocol):
         sheet_id: int,
         cells: List[Dict[str, Any]],
         user_id: int,
+        workbook: Optional[Dict[str, Any]] = None,
     ) -> None:
-        workbook = self._db.fetch_one(
-            "SELECT owner_id FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
-        )
-        if workbook and int(workbook["owner_id"]) == int(user_id):
-            return
+        # Reuse the sum_workbooks row the caller already loaded with
+        # ``_workbook`` (apply_operation / sort_range / import_csv). That
+        # helper issues ``SELECT * FROM sum_workbooks WHERE id = ?``; reading
+        # owner_id here re-read the identical row on every cell mutation.
+        # Direct callers without the row keep the original lookup.
+        if workbook is None:
+            workbook = self._db.fetch_one(
+                "SELECT owner_id FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
+            )
+        # SECURITY: the authoritative sum_workbooks.owner_id vouches for the
+        # caller's ownership only while it is a genuine integer id. Coercing a
+        # malformed-but-coercible value with int() ("05"->5, 5.9->5, True->1)
+        # would mark a non-owner as the workbook owner and skip every read-only
+        # range / protected-band check, granting full edit authority. Fail
+        # closed: only an exact integer id may satisfy the check (type() also
+        # rejects bool).
+        if workbook:
+            owner_id = workbook["owner_id"]
+            if type(owner_id) is int and owner_id == int(user_id):
+                return
         read_only = self._db.fetch_all(
             "SELECT row_start, row_end, column_start, column_end FROM sum_range_permissions WHERE workbook_id = ? AND sheet_id = ? AND permission = 'read_only'",
             (int(workbook_id), int(sheet_id)),
@@ -89,10 +108,14 @@ class SumManagerOperations(SumManagerProtocol):
         current_revision = int(workbook["current_revision"])
 
         # Idempotency check against the main DB log (cheap, no session needed).
+        # The operation id is CLIENT-supplied, so it must be scoped to the
+        # caller: a different editor of the same workbook can pick the same
+        # value and must never suppress this principal's write or replay the
+        # other principal's response.
         existing_row = self._db.fetch_one(
             "SELECT result_revision FROM sum_operations "
-            "WHERE workbook_id = ? AND operation_id = ?",
-            (int(workbook_id), str(operation_id)),
+            "WHERE workbook_id = ? AND actor_id = ? AND operation_id = ?",
+            (int(workbook_id), int(user_id), str(operation_id)),
         )
         if existing_row is not None:
             return {
@@ -113,8 +136,9 @@ class SumManagerOperations(SumManagerProtocol):
         with self._session_lock(int(workbook_id)):
             connection = self._materialized_connection_unlocked(int(workbook_id))
             existing = connection.execute(
-                "SELECT result_revision FROM sum_operations WHERE operation_id = ?",
-                (str(operation_id),),
+                "SELECT result_revision FROM sum_operations "
+                "WHERE operation_id = ? AND actor_id = ?",
+                (str(operation_id), int(user_id)),
             ).fetchone()
             if existing is not None:
                 return {
@@ -155,7 +179,11 @@ class SumManagerOperations(SumManagerProtocol):
                 raise SumStorageError("Workbook file could not be updated") from exc
 
             self._check_range_permissions(
-                int(workbook_id), int(sheet_id), normalized, user_id
+                int(workbook_id),
+                int(sheet_id),
+                normalized,
+                user_id,
+                workbook=workbook,
             )
 
             self._append_op_durable(
@@ -253,6 +281,13 @@ class SumManagerOperations(SumManagerProtocol):
                 or column_index > 16_384
             ):
                 raise SumValidationError("Cell coordinates are out of bounds")
+            # A style is serialized into the workbook blob, the durable
+            # operation log and every read/segment rebuild, exactly like the
+            # cell value. Bound it at the same single write choke point so one
+            # cell cannot persist a multi-megabyte or deeply nested JSON blob.
+            style = bound_workspace_json(
+                cell.get("style"), field="cell style", error_cls=SumValidationError
+            )
             if operation_type == "clear_cell":
                 normalized.append(
                     {
@@ -261,7 +296,7 @@ class SumManagerOperations(SumManagerProtocol):
                         "value_type": "blank",
                         "value": None,
                         "formula": None,
-                        "style": cell.get("style"),
+                        "style": style,
                     }
                 )
                 continue
@@ -273,21 +308,45 @@ class SumManagerOperations(SumManagerProtocol):
                         "value_type": "__preserve__",
                         "value": "__preserve__",
                         "formula": "__preserve__",
-                        "style": cell.get("style"),
+                        "style": style,
                     }
                 )
                 continue
             value_type = str(cell.get("value_type", "blank"))
             if value_type not in SUM_VALUE_TYPES:
                 raise SumValidationError("Unknown cell value type")
+            formula = cell.get("formula")
+            if value_type == "formula":
+                # SECURITY (formula injection): formula text is copied into the
+                # stored cell, audit payloads and (on export) a real .xlsx /
+                # CSV, so it must pass the same shared boundary the XLSX import
+                # path uses. The direct operation path previously accepted any
+                # string here: a multi-megabyte or control-character formula
+                # could bloat the workbook blob, survive reloads and be echoed
+                # into an exported spreadsheet as an attacker-chosen formula.
+                # This is the single normalization choke point for writes.
+                try:
+                    formula = bound_formula_text(formula, error_cls=SumValidationError)
+                except HardeningViolation as exc:
+                    # reject_control_characters always raises HardeningViolation
+                    # (it has no error_cls hook), so normalize it to the
+                    # manager's validation error like every other bad cell.
+                    raise SumValidationError(str(exc)) from exc
+            # Text values are as attacker-controlled as formula text and are
+            # copied into the blob, operation log, audit payloads and exports.
+            # Bound them at the single write choke point so one operation
+            # cannot persist an unbounded string (storage/CPU DoS on every
+            # subsequent read/export). The chunked import path applies the same
+            # bound when it builds its normalized cells.
+            value = bound_cell_value(cell.get("value"), error_cls=SumValidationError)
             normalized.append(
                 {
                     "row": row_index,
                     "column": column_index,
                     "value_type": value_type,
-                    "value": cell.get("value"),
-                    "formula": cell.get("formula"),
-                    "style": cell.get("style"),
+                    "value": value,
+                    "formula": formula,
+                    "style": style,
                 }
             )
         return normalized
@@ -613,8 +672,14 @@ class SumManagerOperations(SumManagerProtocol):
         workbook = self._db.fetch_one(
             "SELECT owner_id FROM sum_workbooks WHERE id = ?", (int(workbook_id),)
         )
-        if workbook and int(workbook["owner_id"]) == int(user_id):
-            return
+        # SECURITY: see _check_range_permissions. A malformed-but-coercible
+        # owner_id must not be laundered into workbook-owner authority that
+        # skips the protected-band check below. Only a genuine int attests to
+        # ownership (type() also rejects bool).
+        if workbook:
+            owner_id = workbook["owner_id"]
+            if type(owner_id) is int and owner_id == int(user_id):
+                return
         if insert:
             return
         read_only = self._db.fetch_all(

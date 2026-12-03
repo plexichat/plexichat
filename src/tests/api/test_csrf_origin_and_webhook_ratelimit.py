@@ -9,8 +9,11 @@ Covers:
   default instead of disabling limiting.
 """
 
+from typing import Any, cast
+
 import pytest
 
+from src.api.middleware import policy_cache
 from src.api.middleware.authentication import (
     AuthenticationMiddleware,
 )
@@ -18,6 +21,12 @@ from src.core.webhooks.manager.execute import (
     WebhookExecutionMixin,
     DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_cached_cors_allowlist():
+    """The CORS allowlist is version-cached; each test's patched getter must be seen."""
+    policy_cache.clear_static_policy_cache()
 
 
 class _FakeRequest:
@@ -114,7 +123,7 @@ class TestWebhookRateLimitFailSafe:
         assert resolved is None
         # Mirrors the fixed resolution logic:
         try:
-            resolved_limit = int(resolved)
+            resolved_limit = int(cast(Any, resolved))
         except (TypeError, ValueError):
             resolved_limit = DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE
         assert resolved_limit == DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE
@@ -123,7 +132,7 @@ class TestWebhookRateLimitFailSafe:
         mixin = self._make_mixin("not-a-number")
         resolved = mixin._config.get("rate_limit_per_minute")
         try:
-            resolved_limit = int(resolved)
+            resolved_limit = int(cast(Any, resolved))
         except (TypeError, ValueError):
             resolved_limit = DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE
         assert resolved_limit == DEFAULT_WEBHOOK_RATE_LIMIT_PER_MINUTE
@@ -133,8 +142,8 @@ class TestWebhookRateLimitFailSafe:
         the execute path). The fail-safe default is only for absent/garbage
         config, never an override of an explicit choice."""
         mixin = self._make_mixin(0)
-        assert int(mixin._config.get("rate_limit_per_minute")) == 0
+        assert int(cast(Any, mixin._config.get("rate_limit_per_minute"))) == 0
 
     def test_valid_config_honored(self):
         mixin = self._make_mixin(5)
-        assert int(mixin._config.get("rate_limit_per_minute")) == 5
+        assert int(cast(Any, mixin._config.get("rate_limit_per_minute"))) == 5

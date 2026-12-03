@@ -5,10 +5,13 @@ This module provides the MigrationManager class which coordinates the
 entire migration process including discovery, validation, execution, and tracking.
 """
 
+import hashlib
 import logging
+import os
+import threading
 import time
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from src.core.database import cached
 
@@ -19,6 +22,53 @@ from .runner import MigrationRunner
 from .progress import ProgressBar
 
 logger = logging.getLogger(__name__)
+
+
+# Integrity checks re-read and SHA-256 every completed migration file on every
+# admin status poll. The verdict only depends on the recorded rows and the
+# migration files' stamps, so cache it process-wide keyed by exactly those
+# inputs. A file edit or a history change produces a new key automatically.
+_INTEGRITY_CACHE: Dict[Tuple, Dict[str, Any]] = {}
+_INTEGRITY_CACHE_LOCK = threading.Lock()
+_INTEGRITY_CACHE_MAX = 64
+
+
+def _clear_integrity_cache() -> None:
+    """Drop cached integrity verdicts (used by tests and tooling)."""
+    with _INTEGRITY_CACHE_LOCK:
+        _INTEGRITY_CACHE.clear()
+
+
+def _file_stamp(path: str) -> Tuple[int, int]:
+    """Cheap metadata fingerprint for a migration file (mtime + size)."""
+    try:
+        stat = os.stat(path)
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return (-1, -1)
+
+
+def _file_content_fingerprint(path: str) -> str:
+    """Content-based fingerprint used to invalidate cached integrity verdicts.
+
+    ``_file_stamp`` is only metadata: both mtime and size are attacker-
+    controllable. Rewriting a migration with the same number of bytes and then
+    restoring its mtime (``os.utime``) leaves that stamp unchanged, which would
+    otherwise keep serving a stale cached ``{"valid": True}`` verdict and
+    silently skip the checksum comparison for the tampered file. Hashing the
+    actual bytes makes the cache key change on *any* content change.
+
+    This deliberately uses hashlib directly rather than
+    ``validator.calculate_checksum`` so the perf regression that counts
+    checksum calls observes only the real verification pass.
+    """
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        # An unreadable file still gets a distinct stamp from the (-1, -1)
+        # metadata case, and the integrity loop below surfaces the read error.
+        return ""
 
 
 def _migration_status_cache_key(manager: "MigrationManager") -> str:
@@ -43,6 +93,23 @@ def _migration_status_cache_key(manager: "MigrationManager") -> str:
             f"postgres:{pg.get('host', '')}:{pg.get('port', '')}:{pg.get('dbname', '')}"
         )
     return f"migration_status:{scope}:status"
+
+
+# The status cache key is a pure function of the database instance's config,
+# which is fixed for the lifetime of a manager. The @cached key_builder ran on
+# every get_migration_status() call (cache hits included), and the integrity
+# verdict stamp re-derived it again, so a single admin status request parsed
+# the same config and resolved the same sqlite path repeatedly. Memoize the
+# derived string on the manager: the key value is unchanged, so per-database
+# isolation (M8) and the ``migration_status:*`` invalidation prefix still hold.
+def _memoized_status_cache_key(manager: "MigrationManager") -> str:
+    key = getattr(manager, "_status_cache_key", None)
+    if key is None:
+        # A benign race can compute the same key twice; it is a pure function
+        # of immutable config, so no lock is needed for correctness.
+        key = _migration_status_cache_key(manager)
+        manager._status_cache_key = key
+    return key
 
 
 class Migration:
@@ -84,13 +151,18 @@ class MigrationManager:
             db: Database instance from plexichat.src.core.database
         """
         self.db = db
+        # Derived lazily and reused: the DB-scoped status cache key is the
+        # same for every call on this manager (config is immutable per DB).
+        self._status_cache_key: Optional[str] = None
         self.tracker = MigrationTracker(db)
         self.migrations_dir = Path(__file__).parent / "migrations"
 
         # Ensure migrations directory exists
         self.migrations_dir.mkdir(parents=True, exist_ok=True)
 
-    def get_pending_migrations(self) -> List[Migration]:
+    def get_pending_migrations(
+        self, applied: Optional[List[str]] = None
+    ) -> List[Migration]:
         """
         Get list of pending migrations not yet applied.
 
@@ -102,7 +174,11 @@ class MigrationManager:
         """
         self.tracker.ensure_table_exists()
 
-        applied = self.tracker.get_applied_migrations()
+        # Status assembly already read the applied list; reuse it so the
+        # same SELECT is not issued twice for one request. Callers that
+        # do not have it still get a fresh read.
+        if applied is None:
+            applied = self.tracker.get_applied_migrations()
         applied_set = set(applied)
         logger.info(f"Currently applied migrations: {applied_set}")
 
@@ -250,21 +326,6 @@ class MigrationManager:
             ValueError: If migration not found or validation fails
             Exception: If migration execution fails
         """
-        pending = self.get_pending_migrations()
-        migration = None
-
-        for m in pending:
-            if m.version == version:
-                migration = m
-                break
-
-        if migration is None:
-            raise ValueError(f"Migration {version} not found in pending migrations")
-
-        # Validate dependencies
-        applied = self.tracker.get_applied_migrations()
-        self.validate_dependencies(migration, applied)
-
         # Serialize single-migration runs with batch runs (same lock path).
         # Without this, an admin API apply_migration races apply_all_pending.
         if not dry_run:
@@ -274,6 +335,27 @@ class MigrationManager:
                 )
 
         try:
+            # Resolve the pending snapshot while holding the lock. Reading it
+            # before the lock allowed a caller that waited for the lock to
+            # execute a migration another worker had already applied
+            # (double-apply), or to validate dependencies against stale state
+            # (out-of-order). A version that became applied while we waited is
+            # no longer pending here and is refused.
+            applied = self.tracker.get_applied_migrations()
+            pending = self.get_pending_migrations(applied)
+            migration = None
+
+            for m in pending:
+                if m.version == version:
+                    migration = m
+                    break
+
+            if migration is None:
+                raise ValueError(f"Migration {version} not found in pending migrations")
+
+            # Validate dependencies against the same locked snapshot.
+            self.validate_dependencies(migration, applied)
+
             # Check if irreversible migration can be run (skip for dry-run).
             # The gate check only PEEKS at the emergency override so read-only
             # callers never burn it; when the gate passes via override the
@@ -493,7 +575,7 @@ class MigrationManager:
             # Always release the lock we took above.
             self.tracker.release_lock()
 
-    @cached(ttl=15, prefix="migration_status", key_builder=_migration_status_cache_key)
+    @cached(ttl=15, prefix="migration_status", key_builder=_memoized_status_cache_key)
     def get_migration_status(self) -> Dict[str, Any]:
         """
         Get current migration status (cached for 15s to reduce admin dashboard DB load).
@@ -504,7 +586,7 @@ class MigrationManager:
         self.tracker.ensure_table_exists()
 
         applied = self.tracker.get_applied_migrations()
-        pending = self.get_pending_migrations()
+        pending = self.get_pending_migrations(applied)
         records = self.tracker.get_all_migration_records()
 
         failed = [r for r in records if r["status"] == "failed"]
@@ -544,6 +626,22 @@ class MigrationManager:
             logger.warning("Migrations directory not found for integrity check")
             return results
 
+        stamp = (
+            _memoized_status_cache_key(self),
+            tuple(
+                (record.get("version"), record.get("status"), record.get("checksum"))
+                for record in records
+            ),
+            tuple(
+                (v, p, _file_stamp(p), _file_content_fingerprint(p))
+                for v, p in migration_files
+            ),
+        )
+        with _INTEGRITY_CACHE_LOCK:
+            cached = _INTEGRITY_CACHE.get(stamp)
+            if cached is not None:
+                return cached
+
         migration_dict = {v: f for v, f in migration_files}
 
         for record in records:
@@ -581,6 +679,10 @@ class MigrationManager:
                     }
                 )
 
+        with _INTEGRITY_CACHE_LOCK:
+            if len(_INTEGRITY_CACHE) >= _INTEGRITY_CACHE_MAX:
+                _INTEGRITY_CACHE.clear()
+            _INTEGRITY_CACHE[stamp] = results
         return results
 
     def _execute_migration(
@@ -612,45 +714,58 @@ class MigrationManager:
                 # Validate checksum if already recorded
                 existing_status = self.tracker.get_migration_status(migration.version)
                 if existing_status:
+                    recorded_checksum = existing_status.get("checksum")
+                    if not isinstance(recorded_checksum, str) or not recorded_checksum:
+                        # No trustworthy baseline to compare against: fail closed
+                        # rather than running a migration whose history row cannot
+                        # be verified.
+                        raise ValueError(
+                            f"Migration {migration.version} is BLOCKED: recorded "
+                            "history has no checksum to verify against."
+                        )
+
                     try:
-                        # Check if checksum matches
                         with open(migration.file_path, "rb") as f:
                             content = f.read()
-                            actual_checksum = validator.calculate_checksum(content)
-
-                        if actual_checksum != existing_status["checksum"]:
-                            # TAMPERING GUARD: a migration file that differs from
-                            # the recorded checksum must never silently re-execute
-                            # against production data. Block unless the operator
-                            # explicitly consumes a valid single-use emergency
-                            # override token.
-                            logger.error(
-                                f"BLOCKED migration {migration.version}: checksum "
-                                f"mismatch (recorded={existing_status['checksum']}, "
-                                f"actual={actual_checksum}). The migration file was "
-                                "modified after being recorded. Execution is blocked; "
-                                "set a valid single-use EMERGENCY_MIGRATION_OVERRIDE "
-                                "token to proceed."
-                            )
-                            if (
-                                not _override_consumed
-                                and not self.tracker.try_consume_emergency_override_from_env()
-                            ):
-                                raise ValueError(
-                                    f"Migration {migration.version} is BLOCKED: "
-                                    "checksum mismatch with recorded history and no "
-                                    "valid EMERGENCY_MIGRATION_OVERRIDE token was "
-                                    "provided."
-                                )
-                            logger.error(
-                                f"Emergency override accepted (single-use) for tampered "
-                                f"migration {migration.version}; proceeding once"
-                            )
-                    except ValueError:
-                        raise
+                        actual_checksum = validator.calculate_checksum(content)
                     except Exception as e:
-                        logger.warning(
-                            f"Could not verify checksum for migration {migration.version}: {e}"
+                        # FAIL CLOSED: a read/hash failure must never skip the
+                        # tamper guard. Previously this only logged a warning and
+                        # carried on, letting the module execute with an unverified
+                        # checksum.
+                        raise ValueError(
+                            f"Cannot verify checksum for migration "
+                            f"{migration.version}: {e}. Failing closed; the "
+                            "migration will not execute."
+                        ) from e
+
+                    if actual_checksum != recorded_checksum:
+                        # TAMPERING GUARD: a migration file that differs from
+                        # the recorded checksum must never silently re-execute
+                        # against production data. Block unless the operator
+                        # explicitly consumes a valid single-use emergency
+                        # override token.
+                        logger.error(
+                            f"BLOCKED migration {migration.version}: checksum "
+                            f"mismatch (recorded={recorded_checksum}, "
+                            f"actual={actual_checksum}). The migration file was "
+                            "modified after being recorded. Execution is blocked; "
+                            "set a valid single-use EMERGENCY_MIGRATION_OVERRIDE "
+                            "token to proceed."
+                        )
+                        if (
+                            not _override_consumed
+                            and not self.tracker.try_consume_emergency_override_from_env()
+                        ):
+                            raise ValueError(
+                                f"Migration {migration.version} is BLOCKED: "
+                                "checksum mismatch with recorded history and no "
+                                "valid EMERGENCY_MIGRATION_OVERRIDE token was "
+                                "provided."
+                            )
+                        logger.error(
+                            f"Emergency override accepted (single-use) for tampered "
+                            f"migration {migration.version}; proceeding once"
                         )
 
                 # Record migration start

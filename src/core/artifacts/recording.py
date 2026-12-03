@@ -15,6 +15,7 @@ Usage:
 
 import asyncio
 import os
+import stat
 import subprocess
 import tempfile
 import time
@@ -650,8 +651,17 @@ class RecordingManager:
                 text=True,
                 timeout=300,
             )
-            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-                return out_path
+            # One stat serves both the regular-file gate and the non-empty
+            # check. ``os.path.isfile`` used to stat ``out_path`` for the
+            # gate and ``os.path.getsize`` stat'd the same combine output a
+            # second time on every multi-segment recording stop.
+            try:
+                out_stat = os.stat(out_path)
+            except OSError:
+                out_stat = None
+            if out_stat is not None and stat.S_ISREG(out_stat.st_mode):
+                if out_stat.st_size > 0:
+                    return out_path
         except (subprocess.TimeoutExpired, OSError) as exc:
             logger.debug(f"recording: ffmpeg combine failed: {exc}")
 

@@ -12,6 +12,7 @@ from typing import Optional
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.messages import (
     MessageCreateRequest,
     MessageResponse,
@@ -63,6 +64,28 @@ from .base import MessagesCRUDBase
 _EMBED_TEXT_MAX_DEPTH = 8
 _EMBED_TEXT_MAX_CHARS = 8000
 
+# The send route copies every attachment into automod text and walks every
+# embed dict before the messaging layer applies its own limits. Bound the
+# list lengths at the boundary so a single request cannot force unbounded
+# work in that synchronous fast path.
+_MAX_ATTACHMENTS_PER_MESSAGE = 10
+_MAX_EMBEDS_PER_MESSAGE = 10
+
+
+def _check_payload_counts(body) -> None:
+    from fastapi import HTTPException
+
+    if body.attachments and len(body.attachments) > _MAX_ATTACHMENTS_PER_MESSAGE:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Too many attachments"}},
+        )
+    if body.embeds and len(body.embeds) > _MAX_EMBEDS_PER_MESSAGE:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Too many embeds"}},
+        )
+
 
 def _collect_embed_text(value, _depth: int = 0, _budget: Optional[list] = None) -> list:
     if _budget is None:
@@ -97,6 +120,11 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
         Creates a new message in the specified channel.
         Works for both server channels and DM conversations.
         """
+        # A bot token's user_id is its human owner; message sends key
+        # the author, automod and spam checks off that id. Reject
+        # delegated credentials before any backend access, as the
+        # edit/delete handlers already do.
+        require_user_token(current_user)
         servers_mod = api.get_servers()
         messaging = api.get_messaging()
         auth = api.get_auth()
@@ -125,6 +153,9 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                         }
                     },
                 )
+
+            # Cap list lengths before any copy/iteration for automod.
+            _check_payload_counts(body)
 
             try:
                 reply_to = int(body.reply_to_id) if body.reply_to_id else None
@@ -187,11 +218,22 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
             # BEFORE the message is created or broadcast. A match blocks the
             # send entirely, so other clients never see the message. AI
             # moderation is intentionally excluded here and runs async (phase 2).
-            server_id = self._resolve_server_id(cid, current_user.user_id, servers_mod)
+            # Resolve the channel once and share it across the server-id,
+            # automod-context and send helpers. Without this ctx each of those
+            # helpers re-fetched the same channel row (2+ extra queries/send).
+            _channel_ctx: dict = {}
+            server_id = self._resolve_server_id(
+                cid, current_user.user_id, servers_mod, _channel_ctx
+            )
             if server_id:
                 # Channel slowmode is enforced here as well as in the core
                 # servers send path, which the REST route bypasses entirely.
-                self._enforce_channel_slowmode(cid, current_user.user_id, servers_mod)
+                self._enforce_channel_slowmode(
+                    cid,
+                    current_user.user_id,
+                    servers_mod,
+                    channel=_channel_ctx.get("channel"),
+                )
                 try:
                     automod_context = self._build_automod_context(
                         cid,
@@ -200,6 +242,7 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                         servers_mod,
                         messaging,
                         "message_create",
+                        _channel_ctx,
                     )
                     fast_result = automod.check_message_fast(
                         server_id=server_id,
@@ -266,6 +309,21 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 self._enforce_dm_spam_protection(
                     cid, current_user.user_id, content_value, messaging
                 )
+                # A server channel's linked ``conversation_id`` also lands here
+                # (``_resolve_server_id`` sees no channel row), so the
+                # ``if server_id:`` automod gate above never ran for it. Apply
+                # that same fast gate against the real backing channel; a
+                # genuine DM has no backing channel and is left to
+                # participation + the DM spam check above.
+                self._enforce_alias_automod(
+                    cid,
+                    automod_content,
+                    current_user.user_id,
+                    servers_mod,
+                    messaging,
+                    automod,
+                    _channel_ctx=_channel_ctx,
+                )
 
             msg, server_id = await self._send_message_with_fallback(
                 cid,
@@ -276,6 +334,7 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 body.embeds,
                 servers_mod,
                 messaging,
+                _channel_ctx,
             )
 
             if msg is None:
@@ -430,6 +489,11 @@ class SendMixin(BroadcastMixin, MessagesCRUDBase):
                 channel_id=cid,
                 media_mod=api.get_media(),
                 viewer_user_id=current_user.user_id,
+                # A message that was just created cannot have suppressed
+                # embeds: suppression is a later moderator action. Supplying
+                # the flag keeps the serializer from issuing a one-off
+                # are_embeds_suppressed() query for every send response.
+                suppress_embeds=False,
             )
 
             await self._broadcast_message_create(

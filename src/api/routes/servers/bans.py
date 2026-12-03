@@ -1,8 +1,9 @@
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import (
     BanResponse,
     BanCreateRequest,
@@ -10,7 +11,9 @@ from src.api.schemas.servers import (
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 
 import utils.logger as logger
+from src.core.security.hardening import parse_id
 from src.core.events.gateway_emit import emit_guild_ban_add, emit_guild_ban_remove
+from .members import _invalidate_member_access_caches
 
 router = APIRouter()
 
@@ -28,8 +31,22 @@ router = APIRouter()
     },
 )
 async def get_server_bans(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    # Keep the authenticated actor second: this handler is also invoked
+    # directly (tests and internal callers) as
+    # ``get_server_bans(server_id, current_user)``. FastAPI resolves every
+    # default by name, so the ordering does not affect dependency injection.
+    current_user: TokenInfo = Depends(get_current_user),
+    # SECURITY: srv_bans is attacker-growable (one row per ban) and this
+    # route loaded/serialized the entire list (plus a bulk user lookup
+    # over every banned id) on every request. Bound both the page size
+    # and how deep a caller may page. Internal no-limit callers are intact.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ) -> List[BanResponse]:
+    # A bot token carries its owner's user_id; reject it before any identity-
+    # based ban-list lookup so a bot cannot read its owner's moderation data.
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -39,14 +56,20 @@ async def get_server_bans(
 
     try:
         try:
-            sid = int(server_id)
+            # Boundary IDs must pass the shared snowflake range guard: bare
+            # int() accepted negatives, zero, underscore/Unicode-digit forms
+            # and values past 2**63-1, which then reached the core ban lookup
+            # (and its cache/event side effects) as if they were real ids.
+            sid = parse_id(server_id, "server_id")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "Invalid server ID"}},
             )
 
-        bans = servers_mod.get_bans(current_user.user_id, sid)
+        bans = servers_mod.get_bans(
+            current_user.user_id, sid, limit=limit, offset=offset
+        )
 
         # Enrich bans with the banned user's public info so clients can render
         # real usernames instead of "Unknown User".
@@ -120,6 +143,10 @@ async def ban_member(
     body: Optional[BanCreateRequest] = None,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
+    # A bot token's user_id is its human owner. Without this guard a narrow-
+    # scope bot credential could ban members as its owner in any server the
+    # owner manages (or owns outright).
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -129,8 +156,8 @@ async def ban_member(
 
     try:
         try:
-            sid = int(server_id)
-            uid = int(user_id)
+            sid = parse_id(server_id, "server_id")
+            uid = parse_id(user_id, "user_id")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
@@ -148,6 +175,9 @@ async def ban_member(
             delete_message_days=delete_message_days,
         )
         emit_guild_ban_add(sid, uid, reason=reason)
+        # A ban removes the member; drop cached API responses so the banned
+        # user cannot keep reading the roster/channels from a stale 200.
+        _invalidate_member_access_caches()
         return SuccessResponse(success=True, message=None)
     except HTTPException:
         raise
@@ -214,6 +244,9 @@ async def ban_member(
 async def unban_member(
     server_id: str, user_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> SuccessResponse:
+    # Same owner-identity confusion as ban_member: the acting user id is the
+    # bot owner's, so refuse bot credentials before any server lookup.
+    require_user_token(current_user)
     servers_mod = api.get_servers()
     if not servers_mod:
         raise HTTPException(
@@ -223,8 +256,8 @@ async def unban_member(
 
     try:
         try:
-            sid = int(server_id)
-            uid = int(user_id)
+            sid = parse_id(server_id, "server_id")
+            uid = parse_id(user_id, "user_id")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,

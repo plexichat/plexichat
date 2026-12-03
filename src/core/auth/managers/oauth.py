@@ -7,6 +7,7 @@ import utils.logger as logger
 from ..exceptions import (
     PermissionDeniedError,
     AuthError,
+    EmailNotVerifiedError,
 )
 from ..models import (
     TokenInfo,
@@ -15,9 +16,21 @@ from ..models import (
     AuthStatus,
 )
 from ..permissions import has_permission
+from ..passwords import generate_policy_compliant_password
 
 
 from .protocol import AuthManagerProtocol
+
+
+# SECURITY: silent email auto-link is a documented account-takeover primitive.
+# Only these providers are trusted to have performed real ownership verification
+# of the asserted address before the login route hands it to ``oauth_login``
+# (see api/routes/auth/oauth.py). Keep in sync with OAUTH_PROVIDERS; a new
+# provider must be vetted before silent linking is enabled for it. A caller
+# that cannot assert BOTH a verified email AND a trusted provider must never be
+# able to attach its identity to an existing local account by echoing that
+# account's address.
+TRUSTED_OAUTH_EMAIL_PROVIDERS = frozenset({"google", "github", "gitlab", "microsoft"})
 
 
 class OAuthMixin(AuthManagerProtocol):
@@ -37,6 +50,30 @@ class OAuthMixin(AuthManagerProtocol):
             logger.warning(f"Failed to encrypt external_id: {e}")
             return None
 
+    def _audit_failed_oauth_login(
+        self, user_id: Optional[int], ip_address: Optional[str], reason: str
+    ) -> None:
+        """Record a refused OAuth login in the encrypted audit sink.
+
+        The public callback collapses every refusal into a uniform 401/400 and
+        only logs it, so repeated attempts against a locked or
+        deletion-scheduled account (and age-gate / link failures) left no
+        operator-trail row even though the success path and the register-error
+        branch are recorded. Emit a failed LOGIN_FAILED row with a fixed reason
+        only: no submitted provider assertion, email, external id or raw IP in
+        the encrypted details. The public response is unchanged, so this
+        operator-only row cannot become an account-existence oracle. The source
+        IP still goes through the normal encrypted blind-indexed path used by
+        every other LOGIN_FAILED row.
+        """
+        self._log_audit(
+            AuditEventType.LOGIN_FAILED,
+            user_id,
+            False,
+            ip_address,
+            details={"reason": reason},
+        )
+
     def oauth_login(
         self,
         provider: str,
@@ -47,6 +84,7 @@ class OAuthMixin(AuthManagerProtocol):
         user_agent: Optional[str] = None,
         age: Optional[int] = None,
         dob: Optional[str] = None,
+        email_verified: bool = False,
     ) -> AuthResult:
         row = self._db.fetch_one(
             "SELECT user_id FROM auth_external_accounts WHERE provider = ? AND external_id = ?",
@@ -57,7 +95,13 @@ class OAuthMixin(AuthManagerProtocol):
         if row:
             user_id = row["user_id"]
         else:
-            if email:
+            # SECURITY: an unverified address or an untrusted/unknown provider
+            # must never silently link to an existing account. Without this
+            # gate, any caller able to echo the victim's email could attach its
+            # own identity and mint a session for the victim -- without ever
+            # controlling that inbox. Fail closed; the HTTP callback sets
+            # email_verified only after its provider-specific verification.
+            if email and email_verified and provider in TRUSTED_OAUTH_EMAIL_PROVIDERS:
                 email_index = self.crypto.blind_index(email, "user_email")
                 user_row = self._db.fetch_one(
                     "SELECT id FROM auth_users WHERE email_index = ?", (email_index,)
@@ -91,6 +135,9 @@ class OAuthMixin(AuthManagerProtocol):
             accounts_config = self._config.get("accounts", {})
             if accounts_config.get("age_gate_enabled", False):
                 if age is None and dob is None:
+                    self._audit_failed_oauth_login(
+                        None, ip_address, "oauth_age_verification_required"
+                    )
                     return AuthResult(
                         status=AuthStatus.FAILED, message="Age verification required"
                     )
@@ -107,7 +154,13 @@ class OAuthMixin(AuthManagerProtocol):
                 username = f"{base_username}{secrets.token_hex(2)}"
                 attempts += 1
 
-            random_password = secrets.token_urlsafe(32)
+            # A raw token_urlsafe(32) draw has ~256 bits of entropy but only a
+            # ~74% chance of containing any character the policy counts as
+            # "special", so it intermittently failed ``register``'s password
+            # validation and broke OAuth auto-link/registration. Use the
+            # generator that guarantees every required class while keeping the
+            # full CSPRNG strength of the token.
+            random_password = generate_policy_compliant_password()
 
             try:
                 user = self.register(
@@ -157,20 +210,41 @@ class OAuthMixin(AuthManagerProtocol):
 
         user_obj = self.get_user(user_id)
         if not user_obj:
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_user_creation_failed"
+            )
             return AuthResult(status=AuthStatus.FAILED, message="User creation failed")
 
         row = self._db.fetch_one(
-            "SELECT totp_enabled, deletion_status FROM auth_users WHERE id = ?",
+            "SELECT totp_enabled, deletion_status, email_verified FROM auth_users WHERE id = ?",
             (user_id,),
         )
         if row and row.get("deletion_status") == "frozen":
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_account_scheduled_for_deletion"
+            )
             return AuthResult(
                 status=AuthStatus.FAILED,
                 message="Account is scheduled for deletion",
             )
 
         if user_obj.account_locked:
+            self._audit_failed_oauth_login(user_id, ip_address, "oauth_account_locked")
             return AuthResult(status=AuthStatus.FAILED, message="Account locked")
+
+        # Mirror password login / passkey auth / complete_2fa: an OAuth login
+        # must not mint a session for an account whose email is still
+        # unverified when verification is required. Every other authentication
+        # path enforces this gate; leaving it out here let an OAuth assertion
+        # bypass the email-verification control entirely.
+        accounts_config = self._config.get("accounts", {})
+        if accounts_config.get("require_email_verification", False) and not bool(
+            row.get("email_verified", 0)
+        ):
+            self._audit_failed_oauth_login(
+                user_id, ip_address, "oauth_email_not_verified"
+            )
+            raise EmailNotVerifiedError("Email not verified")
 
         # OAuth login must respect 2FA exactly like password login; otherwise a
         # compromised linked account bypasses the second factor entirely.

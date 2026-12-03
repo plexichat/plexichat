@@ -77,18 +77,24 @@ def build_message_delete(
     channel_id: Optional[int],
     *,
     server_id: Optional[int] = None,
+    actor_id: Optional[int] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Event:
     """Build a MESSAGE_DELETE tombstone event.
 
     ``extra`` carries optional markers (e.g. ``{"automod": True}`` for
-    hard-delete moderation removals).
+    hard-delete moderation removals). ``actor_id`` is the deleting user: when
+    present it is stamped as ``user_id`` so the dispatcher's LIVE block
+    re-check can withhold the tombstone from a party who blocked the deleter
+    (or was blocked by them) after the audience snapshot.
     """
     data: Dict[str, Any] = {
         "id": _str(message_id),
         "channel_id": _str(channel_id),
     }
     apply_server_scope(data, server_id)
+    if actor_id is not None:
+        data["user_id"] = _str(actor_id)
     if extra is not None:
         data.update(extra)
     return Event(

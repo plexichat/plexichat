@@ -15,6 +15,12 @@ module.
 from __future__ import annotations
 from src.api.request_guards import MAX_AVATAR_UPLOAD, read_upload_capped
 
+from src.core.avatars.manager.upload_guard import (
+    content_disposition,
+    detect_containers,
+    extension_for_content_type,
+)
+
 import hashlib
 from typing import Optional
 
@@ -30,6 +36,8 @@ from fastapi import (
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.core.database import invalidate_user_rows
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.avatars import AvatarUploadResponse, IconUploadResponse
 from src.api.schemas.common import (
     ErrorResponse,
@@ -44,6 +52,12 @@ from .storage import (
     _cache_set_checksum,
     _avatar_checksum_cache,
     _icon_checksum_cache,
+    _avatar_absent_cache,
+    _icon_absent_cache,
+    _user_initials_cache,
+    _server_initials_cache,
+    _default_svg_cache,
+    _icon_payload_cache,
     _invalidate_user_avatar_cache,
     _invalidate_server_icon_cache,
 )
@@ -53,7 +67,88 @@ from .validation import (
     validate_avatar_upload,
 )
 
+# Secret-bearing image responses are served with no-store. CORS is never
+# assembled here: the response-policy middleware applies the configured
+# origin allowlist to every response, so a handler cannot widen it.
 router = APIRouter(tags=["Avatars"])
+
+
+# The stored ``content_type`` column is written from the client's declared
+# multipart type. Even though upload validation and the serve-safety check
+# reject SVG / active markup, the HTTP response must not depend on that
+# client-controlled value: derive the media type from the bytes actually
+# served instead. ``detect_containers`` is the shared classifier already used
+# by the upload/serve guards, so the mapping agrees with the format the
+# manager re-encoded.
+_SERVED_MIME_BY_MARKER: tuple[tuple[str, str], ...] = (
+    ("png", "image/png"),
+    ("gif", "image/gif"),
+    ("jpeg", "image/jpeg"),
+    ("webp", "image/webp"),
+)
+
+
+def _served_content_type(payload: bytes) -> str:
+    """Return the raster media type implied by ``payload``'s magic bytes.
+
+    Fail closed to ``application/octet-stream``: an unrecognised or
+    uninspectable payload is never served as an active document type.
+    """
+    try:
+        markers = detect_containers(payload)
+    except Exception:
+        return "application/octet-stream"
+    for marker, mime in _SERVED_MIME_BY_MARKER:
+        if marker in markers:
+            return mime
+    return "application/octet-stream"
+
+
+# Per-user budget for expensive avatar/icon image transforms. Each accepted
+# upload re-decodes and resizes the image inside the manager and rewrites the
+# stored row plus its Valkey caches; the global request limiter's per-user
+# ceiling (10k/min) is far too high to bound that CPU/I/O amplification. Spend
+# a dedicated, bounded counter before entering the image pipeline.
+MAX_AVATAR_UPLOADS_PER_MINUTE = 10
+AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_avatar_upload_rate_limit(user_id: int, scope: str) -> None:
+    """Charge a per-user bucket before an expensive avatar/image upload.
+
+    Uses the shared rate-limit helper (which keeps a bounded in-memory counter
+    when Valkey is unavailable) and fails closed if the limiter itself errors,
+    so a store outage cannot silently reopen an unbounded upload corridor.
+    """
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"avatars:{scope}:upload:{user_id}",
+            MAX_AVATAR_UPLOADS_PER_MINUTE,
+            AVATAR_UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Avatar upload rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Avatar uploads temporarily unavailable",
+                }
+            },
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many avatar uploads. Please slow down.",
+                }
+            },
+        )
 
 
 def _not_available() -> HTTPException:
@@ -61,6 +156,26 @@ def _not_available() -> HTTPException:
         status_code=500,
         detail={"error": {"code": 500, "message": "Avatars module not available"}},
     )
+
+
+def _default_svg(seed: object, initials: str) -> tuple[str, str]:
+    """Return ``(svg_markup, sha256_etag)`` for a default avatar.
+
+    The template only depends on ``(seed, initials)``; the bounded cache keeps
+    repeat requests from re-entering the manager and re-hashing the markup.
+    """
+    key = (str(seed), str(initials))
+    cached = _default_svg_cache.get(key)
+    if cached is not None:
+        return cached
+    from src.core.avatars import generate_default_svg
+
+    svg_content = generate_default_svg(seed, initials)
+    svg_bytes = svg_content.encode() if isinstance(svg_content, str) else svg_content
+    etag = hashlib.sha256(svg_bytes).hexdigest()
+    result = (svg_content, etag)
+    _default_svg_cache.set(key, result)
+    return result
 
 
 @router.get(
@@ -96,76 +211,84 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
     try:
         uid = user_id
 
-        # 1. Fast check for ETag
+        # 1. Fast check for ETag. A cached "no avatar" verdict skips both the
+        # checksum and the binary lookup (each a DB round-trip on a miss).
         etag_client = request.headers.get("If-None-Match")
+        avatar_absent = bool(_avatar_absent_cache.get(uid))
 
-        # Check local RAM cache for checksum first
-        checksum = _avatar_checksum_cache.get(uid)
-        if not checksum:
-            try:
-                checksum = avatars.get_user_avatar_checksum(uid)
-                if checksum:
-                    _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
-            except Exception as cache_error:
-                # The avatar is still served; only the ETag cache misses.
-                logger.debug(f"avatar checksum cache store failed: {cache_error}")
+        checksum = None
+        if not avatar_absent:
+            # Check local RAM cache for checksum first
+            checksum = _avatar_checksum_cache.get(uid)
+            if not checksum:
+                try:
+                    checksum = avatars.get_user_avatar_checksum(uid)
+                    if checksum:
+                        _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
+                except Exception as cache_error:
+                    # The avatar is still served; only the ETag cache misses.
+                    logger.debug(f"avatar checksum cache store failed: {cache_error}")
 
-        # Flexible ETag check (handles weak tags and quotes). Only an exact
-        # match is accepted - a substring check previously let any client ETag
-        # containing the checksum substring return 304.
-        if checksum and etag_client:
-            if (
-                etag_client == checksum
-                or etag_client == f'"{checksum}"'
-                or etag_client == f'W/"{checksum}"'
-            ):
-                return Response(status_code=304)
+            # Flexible ETag check (handles weak tags and quotes). Only an exact
+            # match is accepted - a substring check previously let any client ETag
+            # containing the checksum substring return 304.
+            if checksum and etag_client:
+                if (
+                    etag_client == checksum
+                    or etag_client == f'"{checksum}"'
+                    or etag_client == f'W/"{checksum}"'
+                ):
+                    return Response(status_code=304)
 
         # 2. Fetch full data (no threadpool - the module handles caching internally)
         try:
-            result = avatars.get_user_avatar_data(uid)
+            result = None if avatar_absent else avatars.get_user_avatar_data(uid)
             if result is not None:
                 # SECURITY: defense in depth - never serve a script-carrying
                 # SVG raw, even if a poisoned row bypasses the manager guard.
-                _payload, _ctype, _ = result
-                if not is_serve_safe(_ctype, _payload):
+                _payload, _ctype, _avatar_checksum = result
+                if not is_serve_safe(_ctype, _payload, _avatar_checksum):
                     logger.warning(
                         "Blocked unsafe stored avatar serve for user "
                         f"{uid} (type={_ctype})"
                     )
                     result = None
             if not result:
+                # Remember the negative lookup so repeat requests skip both
+                # the checksum and the binary read for this user.
+                _cache_set_checksum(_avatar_absent_cache, uid, "1")
                 # Generate a default SVG avatar if none exists
-                from src.core.avatars import generate_default_svg
+                cached_initials = _user_initials_cache.get(uid)
+                if cached_initials is not None:
+                    cached_username, initials = cached_initials.split("|", 1)
+                    username = cached_username or None
+                else:
+                    # Try to get username for initials (match frontend logic)
+                    username = None
+                    initials = "UC"
+                    try:
+                        auth_mod = api.get_auth()
+                        if auth_mod:
+                            profiles = auth_mod.get_user_profiles_bulk([uid])
+                            user = profiles.get(str(uid)) if profiles else None
+                            if user:
+                                username = getattr(user, "get", None)
+                                username = (
+                                    user.get("username", "User")
+                                    if callable(username)
+                                    else getattr(user, "username", "User")
+                                ).strip()
+                                if username:
+                                    initials = username[: min(2, len(username))].upper()
+                    except Exception as initial_error:
+                        logger.debug(
+                            f"avatar initials fallback failed: {initial_error}"
+                        )
+                    _cache_set_checksum(
+                        _user_initials_cache, uid, f"{username or ''}|{initials}"
+                    )
 
-                # Try to get username for initials (match frontend logic)
-                username = None
-                initials = "UC"
-                try:
-                    auth_mod = api.get_auth()
-                    if auth_mod:
-                        profiles = auth_mod.get_user_profiles_bulk([uid])
-                        user = profiles.get(str(uid)) if profiles else None
-                        if user:
-                            username = getattr(user, "get", None)
-                            username = (
-                                user.get("username", "User")
-                                if callable(username)
-                                else getattr(user, "username", "User")
-                            ).strip()
-                            if username:
-                                initials = username[: min(2, len(username))].upper()
-                except Exception as initial_error:
-                    logger.debug(f"avatar initials fallback failed: {initial_error}")
-
-                svg_content = generate_default_svg(username or str(uid), initials)
-                # Ensure content is encoded before hashing
-                svg_bytes = (
-                    svg_content.encode()
-                    if isinstance(svg_content, str)
-                    else svg_content
-                )
-                svg_etag = hashlib.sha256(svg_bytes).hexdigest()
+                svg_content, svg_etag = _default_svg(username or str(uid), initials)
 
                 if etag_client == f'"{svg_etag}"':
                     return Response(status_code=304)
@@ -174,11 +297,19 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                     content=svg_content,
                     media_type="image/svg+xml",
                     headers={
-                        "Cache-Control": "public, max-age=3600",
+                        # Fail closed: avatar bytes are user-controlled and may
+                        # carry credential material (recovery codes, one-time
+                        # links, invite codes embedded in the image). Never let
+                        # a shared cache store them, and never grant wildcard
+                        # cross-origin reads. The response-policy middleware
+                        # applies the configured CORS allowlist instead.
+                        "Cache-Control": "no-store",  # user bytes may embed credentials
                         "ETag": f'"{svg_etag}"',
-                        "Access-Control-Allow-Origin": "*",
                         "Cross-Origin-Resource-Policy": "cross-origin",
                         "X-Content-Type-Options": "nosniff",
+                        "Content-Disposition": content_disposition(
+                            "avatar.svg", disposition="inline"
+                        ),
                     },
                 )
         except HTTPException:
@@ -192,23 +323,31 @@ async def get_user_avatar(user_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch avatar"}},
             )
 
-        avatar_data, content_type, checksum = result
+        avatar_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_avatar_checksum_cache, uid, checksum)
 
+        # Never echo the stored (client-supplied) type as the response MIME;
+        # derive it from the validated bytes actually being served.
+        served_content_type = _served_content_type(avatar_data)
+
         return Response(
             content=avatar_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                # Fail closed: see the default-avatar branch above. User-uploaded
+                # image bytes must never be shared-cached or CORS-wildcarded.
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(avatar_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": content_disposition(
+                    f"avatar.{extension_for_content_type(served_content_type)}",
+                    disposition="inline",
+                ),
             },
         )
     except HTTPException:
@@ -242,6 +381,7 @@ async def upload_my_avatar(
 
     Accepts image file upload and stores it in the database.
     """
+    require_user_token(current_user)
     avatars = api.get_avatars()
     if not avatars:
         logger.error("Avatars module not available")
@@ -267,9 +407,10 @@ async def upload_my_avatar(
         )
         raise HTTPException(
             status_code=400,
-            detail={
-                "error": {"code": 400, "message": f"Failed to read file: {str(e)}"}
-            },
+            # Fail closed: the raw exception detail (which can embed an
+            # absolute filesystem path) was logged above with exc_info and
+            # must never be echoed to the client (CWE-209).
+            detail={"error": {"code": 400, "message": "Failed to read file"}},
         )
 
     # Hardened validation: allowed MIME, magic-byte/content-type verification,
@@ -285,6 +426,11 @@ async def upload_my_avatar(
             status_code=400,
             detail={"error": {"code": 400, "message": "File must be an image"}},
         )
+
+    # Bound repeated expensive uploads before the manager decodes/resizes.
+    # Cheap rejections above (bad type, oversized body, failed validation)
+    # leave the budget untouched.
+    _check_avatar_upload_rate_limit(current_user.user_id, "user")
 
     try:
         try:
@@ -312,9 +458,7 @@ async def upload_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar upload: {e}"
@@ -375,6 +519,7 @@ async def delete_my_avatar(
     """
     Delete current user's avatar.
     """
+    require_user_token(current_user)
     avatars = api.get_avatars()
     if not avatars:
         logger.error("Avatars module not available")
@@ -395,9 +540,7 @@ async def delete_my_avatar(
 
         # Invalidate user cache
         try:
-            from src.core.database import invalidate_pattern
-
-            invalidate_pattern(f"user:*{current_user.user_id}*")
+            invalidate_user_rows(current_user.user_id)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for user {current_user.user_id} after avatar deletion: {e}"
@@ -471,66 +614,78 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
     try:
         sid = server_id
 
-        # 1. Fast check for ETag
+        # 1. Fast check for ETag. A cached "no icon" verdict skips both the
+        # checksum and the binary lookup (each a DB round-trip on a miss).
         etag_client = request.headers.get("If-None-Match")
+        icon_absent = bool(_icon_absent_cache.get(sid))
 
-        # Check local RAM cache for checksum first
-        checksum = _icon_checksum_cache.get(sid)
-        if not checksum:
-            try:
-                checksum = avatars.get_server_icon_checksum(sid)
-                if checksum:
-                    _cache_set_checksum(_icon_checksum_cache, sid, checksum)
-            except Exception as cache_error:
-                logger.debug(f"server icon checksum cache store failed: {cache_error}")
+        checksum = None
+        if not icon_absent:
+            # Check local RAM cache for checksum first
+            checksum = _icon_checksum_cache.get(sid)
+            if not checksum:
+                try:
+                    checksum = avatars.get_server_icon_checksum(sid)
+                    if checksum:
+                        _cache_set_checksum(_icon_checksum_cache, sid, checksum)
+                except Exception as cache_error:
+                    logger.debug(
+                        f"server icon checksum cache store failed: {cache_error}"
+                    )
 
-        if checksum and etag_client == f'"{checksum}"':
-            return Response(status_code=304)
+            if checksum and etag_client == f'"{checksum}"':
+                return Response(status_code=304)
 
-        # 2. Fetch full data
+        # 2. Fetch full data (resolved-payload cache first). An entry is only
+        # stored after the serve-safety verdict below has passed, and uploads/
+        # deletions invalidate it, so a warm hit skips the manager's checksum
+        # and binary DB/Valkey lookups without changing the bytes served.
         try:
-            result = avatars.get_server_icon_data(sid)
-            if result is not None:
-                # SECURITY: defense in depth - never serve a script-carrying
-                # SVG raw. Fall through to the safe generated default below.
-                _payload, _ctype, _ = result
-                if not is_serve_safe(_ctype, _payload):
-                    logger.warning(
-                        f"Blocked unsafe stored server icon serve {sid} (type={_ctype})"
-                    )
-                    result = None
-            if not result:
-                # Generate a default SVG icon if none exists
-                from src.core.avatars import generate_default_svg
-
-                # Try to get server name for initials
-                initials = "S"
-                try:
-                    db = api.get_db()
-                    if db:
-                        row = db.fetch_one(
-                            "SELECT name FROM srv_servers WHERE id = ?", (sid,)
+            result = None if icon_absent else _icon_payload_cache.get(sid)
+            if result is None and not icon_absent:
+                result = avatars.get_server_icon_data(sid)
+                if result is not None:
+                    # SECURITY: defense in depth - never serve a script-carrying
+                    # SVG raw. Only validated payloads enter the resolved cache.
+                    _payload, _ctype, _avatar_checksum = result
+                    if is_serve_safe(_ctype, _payload, _avatar_checksum):
+                        _icon_payload_cache[sid] = result
+                    else:
+                        logger.warning(
+                            f"Blocked unsafe stored server icon serve {sid} (type={_ctype})"
                         )
-                        if row and row.get("name"):
-                            name = str(row["name"]).strip()
-                            if name:
-                                # Get first character of first two words, or just first two chars
-                                words = name.split()
-                                if len(words) >= 2:
-                                    initials = (words[0][0] + words[1][0]).upper()
-                                else:
-                                    initials = name[: min(2, len(name))].upper()
-                except Exception as e:
-                    logger.debug(f"Failed to get server name for initials: {e}")
+                        result = None
+            if not result:
+                # Remember the negative lookup so repeat requests skip both
+                # the checksum and the binary read for this server.
+                _cache_set_checksum(_icon_absent_cache, sid, "1")
+                # Generate a default SVG icon if none exists
+                initials = _server_initials_cache.get(sid)
+                if initials is None:
+                    # Try to get server name for initials
+                    initials = "S"
+                    try:
+                        db = api.get_db()
+                        if db:
+                            row = db.fetch_one(
+                                "SELECT name FROM srv_servers WHERE id = ?", (sid,)
+                            )
+                            if row and row.get("name"):
+                                name = str(row["name"]).strip()
+                                if name:
+                                    # First characters of the first two words,
+                                    # or just the first two characters.
+                                    words = name.split()
+                                    if len(words) >= 2:
+                                        initials = (words[0][0] + words[1][0]).upper()
+                                    else:
+                                        initials = name[: min(2, len(name))].upper()
+                    except Exception as e:
+                        logger.debug(f"Failed to get server name for initials: {e}")
+                    _cache_set_checksum(_server_initials_cache, sid, initials)
 
                 try:
-                    svg_content = generate_default_svg(sid, initials)
-                    svg_bytes = (
-                        svg_content.encode()
-                        if isinstance(svg_content, str)
-                        else svg_content
-                    )
-                    svg_etag = hashlib.sha256(svg_bytes).hexdigest()
+                    svg_content, svg_etag = _default_svg(sid, initials)
 
                     if etag_client == f'"{svg_etag}"':
                         return Response(status_code=304)
@@ -539,11 +694,17 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                         content=svg_content,
                         media_type="image/svg+xml",
                         headers={
-                            "Cache-Control": "public, max-age=3600",
+                            # Fail closed: icon bytes are user-controlled and may
+                            # carry credential material. No shared cache, no
+                            # wildcard CORS; the response-policy middleware owns
+                            # the configured CORS allowlist.
+                            "Cache-Control": "no-store",  # user bytes may embed credentials
                             "ETag": f'"{svg_etag}"',
-                            "Access-Control-Allow-Origin": "*",
                             "Cross-Origin-Resource-Policy": "cross-origin",
                             "X-Content-Type-Options": "nosniff",
+                            "Content-Disposition": content_disposition(
+                                "icon.svg", disposition="inline"
+                            ),
                         },
                     )
                 except Exception as e:
@@ -562,23 +723,31 @@ async def get_server_icon(server_id: SnowflakeIDParam, request: Request):
                 detail={"error": {"code": 500, "message": "Failed to fetch icon"}},
             )
 
-        icon_data, content_type, checksum = result
+        icon_data, _declared_content_type, checksum = result
 
         # Update local checksum cache
         if checksum:
             _cache_set_checksum(_icon_checksum_cache, sid, checksum)
 
+        # Derive the response MIME from the validated payload, never from the
+        # stored (client-supplied) content-type column.
+        served_content_type = _served_content_type(icon_data)
+
         return Response(
             content=icon_data,
-            media_type=content_type,
+            media_type=served_content_type,
             headers={
-                "Cache-Control": "public, max-age=86400",
+                # Fail closed: see the default-icon branch above. Server icons
+                # must never be shared-cached or CORS-wildcarded.
+                "Cache-Control": "no-store",  # user bytes may embed credentials
                 "ETag": f'"{checksum}"',
                 "Content-Length": str(len(icon_data)),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, OPTIONS",
                 "Cross-Origin-Resource-Policy": "cross-origin",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": content_disposition(
+                    f"icon.{extension_for_content_type(served_content_type)}",
+                    disposition="inline",
+                ),
             },
         )
     except HTTPException:
@@ -616,6 +785,9 @@ async def upload_server_icon(
 
     Requires server ownership or MANAGE_SERVER permission.
     """
+    # The upload budget is keyed by ``current_user.user_id``; a bot token
+    # carries its owner's id, so reject it before spending the owner's budget.
+    require_user_token(current_user)
     avatars = api.get_avatars()
     servers = api.get_servers()
     sid: Optional[int] = None
@@ -650,7 +822,10 @@ async def upload_server_icon(
                 )
 
             # Check if user is owner or has permission
-            is_owner = server.owner_id == current_user.user_id
+            # A malformed-but-coercible owner row (e.g. 7.0 or True) must not
+            # attest ownership for a non-owner; require a genuine int id.
+            owner_id = server.owner_id
+            is_owner = type(owner_id) is int and owner_id == current_user.user_id
             has_permission = False
 
             if not is_owner:
@@ -703,9 +878,10 @@ async def upload_server_icon(
             )
             raise HTTPException(
                 status_code=400,
-                detail={
-                    "error": {"code": 400, "message": f"Failed to read file: {str(e)}"}
-                },
+                # Fail closed: the raw exception detail (which can embed an
+                # absolute filesystem path) was logged above with exc_info and
+                # must never be echoed to the client (CWE-209).
+                detail={"error": {"code": 400, "message": "Failed to read file"}},
             )
 
         # Hardened validation: allowed MIME, magic-byte/content-type verification,
@@ -721,6 +897,10 @@ async def upload_server_icon(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "File must be an image"}},
             )
+
+        # Same bounded budget for server icons (separate key so alternating
+        # between the two endpoints cannot double the allowance).
+        _check_avatar_upload_rate_limit(current_user.user_id, "server")
 
         try:
             result = avatars.upload_server_icon(
@@ -825,7 +1005,10 @@ async def delete_server_icon(
                     detail={"error": {"code": 404, "message": "Server not found"}},
                 )
 
-            is_owner = server.owner_id == current_user.user_id
+            # A malformed-but-coercible owner row (e.g. 7.0 or True) must not
+            # attest ownership for a non-owner; require a genuine int id.
+            owner_id = server.owner_id
+            is_owner = type(owner_id) is int and owner_id == current_user.user_id
             has_permission = False
 
             if not is_owner:
@@ -860,19 +1043,25 @@ async def delete_server_icon(
         try:
             deleted = avatars.delete_server_icon(sid)
         except Exception as e:
+            # The detail (which can carry an absolute filesystem path from an
+            # OSError) stays in the server log above; clients get the same
+            # generic 500 message as the sibling handlers in this function.
             logger.error(f"Failed to delete icon for server {sid}: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500,
-                detail={
-                    "error": {"code": 500, "message": f"Deletion failed: {str(e)}"}
-                },
+                detail={"error": {"code": 500, "message": "Internal server error"}},
             )
 
-        # Invalidate server cache
+        # Invalidate only this server's cached rows. The old
+        # ``invalidate_pattern(f"server:*{sid}*")`` used the id as a substring:
+        # deleting the icon for server 7 also evicted rows for 17, 70, 700, ...
+        # on every worker in a scaled fleet. Delegate to the anchored helper:
+        # it refuses glob metacharacters and clears the real ``server:{sid}``
+        # and ``servers:{sid}`` row keys.
         try:
-            from src.core.database import invalidate_pattern
+            from src.core.database import invalidate_server
 
-            invalidate_pattern(f"server:*{sid}*")
+            invalidate_server(sid)
         except Exception as e:
             logger.debug(
                 f"Failed to invalidate cache for server {sid} after icon deletion: {e}"

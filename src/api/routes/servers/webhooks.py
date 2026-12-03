@@ -1,14 +1,29 @@
 from typing import List
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+
+# Bot credentials carry their human owner's ``user_id`` (the bot account
+# lives in ``account_id``). Listing webhooks authorizes against that owner's
+# server roles, so only a real user credential may act as the owner here --
+# matching every handler in the webhook management router.
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import WebhookResponse
 from src.api.schemas.common import SnowflakeID, ErrorResponse
+from src.core.security.hardening import parse_id
+
+# Non-admin list reads echo the stored webhook ``name`` verbatim; scrub
+# a credential pasted into an older row so it cannot reach a regular user.
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 
 router = APIRouter()
+
+# Listing is a bounded page, not "every webhook row for this server".
+MAX_SERVER_WEBHOOKS_PAGE = 100
+MAX_SERVER_WEBHOOKS_OFFSET = 100_000
 
 
 @router.get(
@@ -24,8 +39,12 @@ router = APIRouter()
     },
 )
 async def get_server_webhooks(
-    server_id: str, current_user: TokenInfo = Depends(get_current_user)
+    server_id: str,
+    current_user: TokenInfo = Depends(get_current_user),
+    limit: int = Query(50, ge=1, le=MAX_SERVER_WEBHOOKS_PAGE),
+    offset: int = Query(0, ge=0, le=MAX_SERVER_WEBHOOKS_OFFSET),
 ) -> List[WebhookResponse]:
+    require_user_token(current_user)
     webhooks_mod = api.get_webhooks()
     if not webhooks_mod:
         raise HTTPException(
@@ -35,14 +54,16 @@ async def get_server_webhooks(
 
     try:
         try:
-            sid = int(server_id)
+            sid = parse_id(server_id, "server ID")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
                 detail={"error": {"code": 400, "message": "Invalid server ID"}},
             )
 
-        webhooks = webhooks_mod.get_server_webhooks(current_user.user_id, sid)
+        webhooks = webhooks_mod.get_server_webhooks(
+            current_user.user_id, sid, limit=limit, offset=offset
+        )
         return [
             WebhookResponse(
                 id=SnowflakeID(w.id),
@@ -51,7 +72,7 @@ async def get_server_webhooks(
                 creator_id=SnowflakeID(w.creator_id)
                 if getattr(w, "creator_id", 0)
                 else None,
-                name=w.name,
+                name=redact_secrets(w.name),
                 avatar_url=w.avatar_url,
                 created_at=w.created_at,
             )

@@ -3,7 +3,10 @@ Admin module - Administrative functions for Plexichat server.
 Modularized implementation delegating to sub-modules.
 """
 
+import ipaddress
 from typing import Optional, List, Dict, Any, Tuple
+
+from src.core.bounded_lru import BoundedLRU
 
 # Import types and classes for public API
 from .auth import AdminLoginResult
@@ -83,10 +86,20 @@ def logout(token: str) -> bool:
 
 
 def get_feedback_tickets(
-    status_filter: Optional[str] = None, limit: int = 50, offset: int = 0
+    status_filter: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    *,
+    include_internal_notes: bool = True,
 ) -> List[FeedbackTicket]:
     """Retrieve a list of feedback tickets."""
-    return tickets.get_feedback_tickets(_get_db(), status_filter, limit, offset)
+    return tickets.get_feedback_tickets(
+        _get_db(),
+        status_filter,
+        limit,
+        offset,
+        include_internal_notes=include_internal_notes,
+    )
 
 
 def get_ticket(ticket_id: int) -> Optional[FeedbackTicket]:
@@ -116,33 +129,118 @@ def get_ticket_counts() -> Dict[str, int]:
     return tickets.get_ticket_counts(_get_db())
 
 
+#: Loopback spellings the old implementation special-cased. Hoisted to a
+#: module constant so the per-call set literal disappears from the hot path.
+_LOCALHOST_VARIANTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# ``check_host_restriction`` runs on every admin route. The allowlist is
+# config-derived, shared, public data; parsing each CIDR/IP string into an
+# ``ipaddress`` object on every request was a fixed CPU cost on that hot path.
+# Memoize the *compiled allowlist* (never the verdict: that still depends on
+# the per-request client IP and is recomputed every call) in a small bounded
+# TTL cache keyed by the allowlist contents. A content key means a config
+# change is observed immediately via a cache miss, with no explicit hook; the
+# TTL and entry cap only bound memory held for superseded allowlists.
+_HOST_RULES_CACHE_MAX_ENTRIES = 64
+_HOST_RULES_CACHE_MAX_BYTES = 64 * 1024
+_HOST_RULES_CACHE_TTL_SECONDS = 5.0
+
+_host_rules_cache = BoundedLRU(
+    max_entries=_HOST_RULES_CACHE_MAX_ENTRIES,
+    max_bytes=_HOST_RULES_CACHE_MAX_BYTES,
+    ttl_seconds=_HOST_RULES_CACHE_TTL_SECONDS,
+)
+
+
+def invalidate_host_rules_cache() -> None:
+    """Drop compiled allowlists (config reload / tests). TTL already bounds them."""
+    _host_rules_cache.clear()
+
+
+def get_host_rules_cache_stats() -> dict:
+    """Cache bounds/counters snapshot (observability and regression tests)."""
+    stats = dict(_host_rules_cache.stats())
+    stats["ttl_seconds"] = _HOST_RULES_CACHE_TTL_SECONDS
+    return dict(stats)
+
+
+def _compile_host_rules(allowed_hosts):
+    """Parse an allowlist into ipaddress objects exactly once.
+
+    The three returned values mirror the three decisions the original loop
+    made per entry: pre-parsed network/address rules, the raw literal set (for
+    malformed client IPs and malformed entries), and whether any entry was a
+    loopback spelling (for the loopback peer short-circuit).
+    """
+    rules = []
+    literals = set()
+    has_loopback = False
+    for allowed in allowed_hosts:
+        literals.add(allowed)
+        if allowed in _LOCALHOST_VARIANTS:
+            has_loopback = True
+        if "/" in allowed:
+            try:
+                rules.append((0, ipaddress.ip_network(allowed, strict=False)))
+                continue
+            except ValueError:
+                pass
+        else:
+            try:
+                rules.append((1, ipaddress.ip_address(allowed)))
+                continue
+            except ValueError:
+                pass
+        # Malformed entry: the original fell back to a literal string compare.
+        rules.append((2, allowed))
+    return tuple(rules), frozenset(literals), has_loopback
+
+
 def check_host_restriction(client_ip: str, allowed_hosts: List[str]) -> bool:
-    """Verify if the client IP is allowed based on host restrictions."""
+    """Verify if the client IP is allowed based on host restrictions.
+
+    An empty allowlist fails CLOSED. Disabling the gate entirely is an
+    explicit operator choice (``admin_ui.host_restriction.enabled = false``);
+    an empty/missing list is a misconfiguration and must never turn the admin
+    host restriction into an allow-all rule.
+    """
     if not allowed_hosts:
-        return True
-    localhost_variants = {"127.0.0.1", "localhost", "::1"}
-    if client_ip in localhost_variants:
-        return any(
-            allowed in localhost_variants and client_ip in localhost_variants
-            for allowed in allowed_hosts
-        )
+        return False
+
+    # Cache only public, config-derived string allowlists. Any unusual input
+    # (e.g. non-string entries) takes the same uncompiled path, preserving the
+    # original behaviour for those callers.
+    if isinstance(allowed_hosts, (list, tuple)) and all(
+        isinstance(entry, str) for entry in allowed_hosts
+    ):
+        key = tuple(allowed_hosts)
+        compiled = _host_rules_cache.get(key)
+        if compiled is None:
+            compiled = _compile_host_rules(allowed_hosts)
+            _host_rules_cache.set(key, compiled)
+    else:
+        compiled = _compile_host_rules(allowed_hosts)
+    rules, literals, has_loopback = compiled
+
+    if client_ip in _LOCALHOST_VARIANTS:
+        # Original: any loopback spelling in the allowlist admits a loopback
+        # peer. Preserved verbatim (incl. its loose, non-matching semantics).
+        return has_loopback
 
     try:
-        import ipaddress
-
         client = ipaddress.ip_address(client_ip)
     except ValueError:
-        return client_ip in allowed_hosts
+        return client_ip in literals
 
-    for allowed in allowed_hosts:
-        try:
-            if "/" in allowed:
-                if client in ipaddress.ip_network(allowed, strict=False):
-                    return True
-            elif client == ipaddress.ip_address(allowed):
+    for kind, value in rules:
+        if kind == 0:  # parsed CIDR
+            if client in value:
                 return True
-        except ValueError:
-            if client_ip == allowed:
+        elif kind == 1:  # parsed exact address
+            if client == value:
+                return True
+        else:  # malformed entry -> literal compare
+            if client_ip == value:
                 return True
     return False
 
@@ -226,9 +324,11 @@ def force_username_change(user_id: int, forced: bool = True) -> bool:
     return users.force_username_change(_get_db(), user_id, forced)
 
 
-def get_banned_usernames() -> List[AdminBannedUsername]:
-    """Retrieve the list of banned username patterns."""
-    return users.get_banned_usernames(_get_db())
+def get_banned_usernames(
+    limit: int = 200, offset: int = 0
+) -> List[AdminBannedUsername]:
+    """Retrieve a bounded page of banned username patterns."""
+    return users.get_banned_usernames(_get_db(), limit, offset)
 
 
 def add_banned_username(
@@ -301,19 +401,63 @@ def force_password_change(
 
     Routes pass an explicit ``int`` here; coercion is delegated to the
     underlying service method so bad input produces a clean 400 instead
-    of a 500 from a swallowed :class:`ValueError`.  The audit log entry
-    and the SQL UPDATE are written back-to-back by the service layer, so
-    callers never need to drop into raw SQL or to ``log_admin_action``
-    themselves.
+    of a 500 from a swallowed :class:`ValueError`.  The audit log entry,
+    the force-flag UPDATE and the target's session revocation are written
+    inside one transaction by the service layer, so callers never need to
+    drop into raw SQL or to ``log_admin_action`` themselves.
     """
     from .auth.password_mixin import force_password_change_target
+    from .permissions import can_manage_admin
 
-    return force_password_change_target(
-        db=_get_db(),
-        acting_admin_id=acting_admin_id,
-        target_admin_id=target_admin_id,
+    db = _get_db()
+
+    # This is a support-tool style mutation against another *admin* account, so
+    # it must honour the same role-position hierarchy every other admin-targeting
+    # mutation enforces (admin_user.update/delete/toggle_status, ban/unban admin).
+    # Historically only self-targeting was refused here, which let any holder of
+    # ``admin.edit`` (e.g. a support_admin at position 10) force a password change
+    # on a super_admin (position 100) and evict a superior account. Fail closed
+    # when the ids cannot be coerced or the hierarchy lookup errors.
+    try:
+        # Both ids are resource identifiers: funnel them through the shared
+        # ASCII-only snowflake gate rather than ``int()``. Direct core callers
+        # (self-test paths, internal tools) bypass the route's parse_id, and
+        # bare ``int()`` accepted bools, separators, homoglyphs and negatives
+        # as a *different* id before the hierarchy check could see them.
+        from src.core.security.hardening import parse_id
+
+        actor_id = parse_id(acting_admin_id, "acting admin ID")
+        target_id = parse_id(target_admin_id, "target admin ID")
+        if actor_id == target_id:
+            return False, "Use change_password() to rotate your own credentials"
+        manageable = can_manage_admin(db, actor_id, target_id)
+    except (TypeError, ValueError):
+        return False, "Invalid admin ID"
+    except Exception:
+        import utils.logger as logger
+
+        logger.error(
+            "force_password_change REFUSED: hierarchy check failed for %s -> %s",
+            acting_admin_id,
+            target_admin_id,
+            exc_info=True,
+        )
+        return False, "Could not verify admin hierarchy"
+    if not manageable:
+        return False, "Insufficient role position to force this admin's password change"
+
+    result = force_password_change_target(
+        db=db,
+        acting_admin_id=actor_id,
+        target_admin_id=target_id,
         client_ip=client_ip,
     )
+    # Session revocation now lives inside ``force_password_change_target``'s
+    # transaction alongside the flag UPDATE and audit row. Doing it here,
+    # after the service has committed, split the mutation into two autocommit
+    # writes and could leave a forced-rotation target's pre-existing admin
+    # bearer tokens live.
+    return result
 
 
 def get_security_status(admin_id: int):
@@ -363,6 +507,8 @@ __all__ = [
     "get_ticket_notes",
     "get_ticket_counts",
     "check_host_restriction",
+    "invalidate_host_rules_cache",
+    "get_host_rules_cache_stats",
     "FeedbackTicket",
     "AdminNote",
     "AdminLoginResult",

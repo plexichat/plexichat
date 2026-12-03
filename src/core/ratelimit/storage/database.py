@@ -7,8 +7,10 @@ Supports both SQLite and PostgreSQL via the Database abstraction.
 # Database class uses mixins which pyright's protocol checking doesn't fully recognize
 import time
 import json
-from typing import Optional, List, Dict, Any
+import math
+from typing import Callable, Optional, List, Dict, Any
 from src.core.database import Database
+from ..exceptions import RateLimitStoreUnavailable
 from .base import RateLimitStorage
 
 
@@ -16,6 +18,96 @@ def _is_lock_error(exc: Exception) -> bool:
     """Return True for transient SQLite lock errors worth retrying."""
     msg = str(exc).lower()
     return "database is locked" in msg or "database table is locked" in msg
+
+
+# --- Bounded decode of the peer-writable shared bucket row ----------------
+# ``ratelimit_buckets.data`` is the distributed bucket document: every worker
+# using this backend reads and rewrites the SAME row in the shared database.
+# The old reader fed that peer-writable text straight to ``json.loads`` and
+# installed the result as the mutable enforcement bucket. A sibling worker
+# (or any client with write access to the table) could therefore plant an
+# oversized/deeply nested document that every node decoded and wrote back.
+# Apply a byte ceiling BEFORE ``json.loads`` can allocate, then bound the
+# decoded tree on an iterative walk (depth/node/key/string/sequence and
+# finite-float limits). Any violation is a cache miss: fail closed to an
+# empty bucket so the caller recomputes from the authoritative numeric
+# columns instead of trusting the poisoned blob.
+MAX_DB_BUCKET_STATE_BYTES = 64 * 1024
+MAX_DB_BUCKET_STATE_DEPTH = 12
+MAX_DB_BUCKET_STATE_NODES = 1024
+MAX_DB_BUCKET_STATE_KEYS = 128
+MAX_DB_BUCKET_STATE_KEY_CHARS = 256
+MAX_DB_BUCKET_STATE_STRING_CHARS = 16 * 1024
+MAX_DB_BUCKET_STATE_SEQUENCE = 512
+MAX_DB_BUCKET_STATE_INT = 2**63 - 1
+
+
+def decode_database_bucket_state(raw: Any) -> Optional[Dict[str, Any]]:
+    """Return a bounded bucket-state mapping, or ``None`` on any violation.
+
+    Accepts raw JSON text/bytes from the shared row (the byte ceiling is
+    enforced before the parse) or an already-decoded mapping from a client
+    that only exposes higher-level JSON helpers. The shape walk is iterative
+    so attacker-controlled nesting cannot exhaust the Python stack, and
+    non-finite floats / non-string keys are never admitted to enforcement.
+    ``raw`` is never mutated; the result is a fresh top-level copy.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            encoded = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        except (UnicodeEncodeError, TypeError):
+            return None
+        if not encoded or len(encoded) > MAX_DB_BUCKET_STATE_BYTES:
+            return None
+        try:
+            value = json.loads(encoded.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, TypeError, RecursionError):
+            return None
+    elif isinstance(raw, dict):
+        value = raw
+    else:
+        return None
+    if not isinstance(value, dict):
+        return None
+    nodes = 0
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_DB_BUCKET_STATE_NODES or depth > MAX_DB_BUCKET_STATE_DEPTH:
+            return None
+        if node is None or isinstance(node, bool):
+            continue
+        if isinstance(node, int):
+            if abs(node) > MAX_DB_BUCKET_STATE_INT:
+                return None
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                return None
+        elif isinstance(node, str):
+            if len(node) > MAX_DB_BUCKET_STATE_STRING_CHARS:
+                return None
+            if len(node.encode("utf-8", "ignore")) > MAX_DB_BUCKET_STATE_STRING_CHARS:
+                return None
+        elif isinstance(node, (list, tuple)):
+            if len(node) > MAX_DB_BUCKET_STATE_SEQUENCE:
+                return None
+            stack.extend((item, depth + 1) for item in node)
+        elif isinstance(node, dict):
+            if len(node) > MAX_DB_BUCKET_STATE_KEYS:
+                return None
+            for key, item in node.items():
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or len(key) > MAX_DB_BUCKET_STATE_KEY_CHARS
+                ):
+                    return None
+                stack.append((item, depth + 1))
+        else:
+            # Unexpected Python object from the shared row: never reflect it.
+            return None
+    return dict(value)
 
 
 class DatabaseStorage(RateLimitStorage):
@@ -26,6 +118,12 @@ class DatabaseStorage(RateLimitStorage):
     # beyond this cap are evicted oldest-first on the write path.
     MAX_BUCKET_ROWS = 50000
     DEFAULT_BUCKET_TTL = 86400.0
+    # Optimistic-concurrency retries for ``update_bucket``. A lost CAS race
+    # simply re-reads and re-applies the mutation against the newer state.
+    # Enough rounds for a busy bucket with many concurrent writers; combined
+    # with the backoff below a contended spend converges instead of exhausting
+    # its retries and failing closed.
+    MAX_CAS_ATTEMPTS = 128
     # Class-level default so instances built via ``__new__`` (as some
     # tests do) still have the counter before ``__init__`` runs.
     _write_count = 0
@@ -112,9 +210,11 @@ class DatabaseStorage(RateLimitStorage):
 
         try:
             data = (
-                json.loads(row["data"]) if row["data"] and row["data"].strip() else {}
-            )
-        except (json.JSONDecodeError, TypeError):
+                decode_database_bucket_state(row["data"])
+                if row["data"] and str(row["data"]).strip()
+                else {}
+            ) or {}
+        except (TypeError, ValueError):
             data = {}
         data.update({"tokens": row["tokens"], "last_update": row["last_update"]})
         return data
@@ -151,6 +251,114 @@ class DatabaseStorage(RateLimitStorage):
         # enforced on the write path.
         self._maybe_enforce_cap()
 
+    def update_bucket(
+        self,
+        key: str,
+        mutate_fn: Callable[[Dict[str, Any]], None],
+        ttl: Optional[float] = None,
+    ) -> None:
+        """Atomically apply ``mutate_fn`` using optimistic concurrency (CAS).
+
+        SECURITY: this backend has no real cross-process lock —
+        :meth:`acquire_lock` hands out a constant token that cannot serialise
+        two workers. Inheriting the base get->mutate->set therefore lost
+        updates: two workers could read the same counter (e.g. ``request_count``
+        for a fixed/sliding window, or the hourly/daily quota) and both write
+        it back, spending one unit of quota twice. Serialise on the exact row
+        values we read instead: a concurrent writer changes one of them and
+        makes our conditional UPDATE affect zero rows, forcing a re-read and
+        retry against the newer state. This is the same compare-and-set
+        strategy :meth:`_eval_token_bucket_once` uses for token spends.
+        """
+        for attempt in range(self.MAX_CAS_ATTEMPTS):
+            now = time.time()
+            expires_at = now + (ttl if ttl is not None else self.DEFAULT_BUCKET_TTL)
+
+            # Ensure the row exists first (idempotent); two racers then both
+            # CAS against the same row and only one wins each round.
+            self._db.insert_or_ignore(
+                "ratelimit_buckets",
+                ["key", "tokens", "last_update", "expires_at"],
+                (key, 0.0, now, expires_at),
+            )
+            row = self._db.fetch_one(
+                "SELECT tokens, last_update, data FROM ratelimit_buckets WHERE key = ?",
+                (key,),
+            )
+            if not row:
+                # Vanished between insert and select (cleanup race): retry.
+                continue
+
+            old_tokens = row["tokens"]
+            old_last_update = row["last_update"]
+            old_data = row["data"]
+            if old_tokens is None or old_last_update is None:
+                # Normalize legacy NULL clocks under an exact-key guard, then
+                # retry so the CAS compares concrete values (portable COALESCE).
+                self._db.execute(
+                    """UPDATE ratelimit_buckets
+                       SET tokens = COALESCE(tokens, 0), last_update = COALESCE(last_update, ?)
+                       WHERE key = ?""",
+                    (now, key),
+                )
+                continue
+
+            try:
+                data = (
+                    decode_database_bucket_state(old_data)
+                    if old_data is not None and str(old_data).strip()
+                    else {}
+                ) or {}
+            except (TypeError, ValueError):
+                data = {}
+            state: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+            state["tokens"] = old_tokens
+            state["last_update"] = old_last_update
+
+            mutate_fn(state)
+
+            tokens = state.pop("tokens", 0.0)
+            last_update = state.pop("last_update", now)
+            bucket_type = state.get("bucket_type", "route")
+            new_data = json.dumps(state)
+
+            where = "key = ? AND tokens = ? AND last_update = ?"
+            where_params: List[Any] = [key, old_tokens, old_last_update]
+            if old_data is None:
+                where += " AND data IS NULL"
+            else:
+                where += " AND data = ?"
+                where_params.append(old_data)
+
+            set_params: List[Any] = [
+                float(tokens),
+                float(last_update),
+                float(expires_at),
+                bucket_type,
+                new_data,
+            ]
+            cursor = self._db.execute(
+                """UPDATE ratelimit_buckets
+                   SET tokens = ?, last_update = ?, expires_at = ?, bucket_type = ?, data = ?
+                   WHERE """
+                + where,
+                tuple(set_params + where_params),
+            )
+            if cursor.rowcount == 0:
+                # Another worker changed this bucket after our read: re-read
+                # and re-apply rather than clobber its deduction. A short
+                # backoff spreads tightly-contending writers so they do not
+                # keep colliding on the same optimistic round.
+                time.sleep(min(0.005, 0.0005 * (attempt + 1)))
+                continue
+
+            self._maybe_enforce_cap()
+            return
+
+        raise RateLimitStoreUnavailable(
+            f"could not atomically update rate-limit bucket {key!r}"
+        )
+
     def delete_bucket(self, key: str) -> bool:
         """Delete a bucket."""
         cursor = self._db.execute("DELETE FROM ratelimit_buckets WHERE key = ?", (key,))
@@ -174,48 +382,74 @@ class DatabaseStorage(RateLimitStorage):
         """Clear all buckets."""
         self._db.execute("DELETE FROM ratelimit_buckets")
 
+    # SECURITY: these public mutators used to do a plain get->mutate->set. Like
+    # the DB backend's ``acquire_lock`` (a constant token), that cannot
+    # serialise workers: two concurrent increments of a shared abuse counter
+    # (upload bytes, sticker/friend-request quotas, ...) read the same value
+    # and the later write clobbered the earlier one, under-counting usage and
+    # multiplying an attacker's budget by the number of workers. The memory
+    # and Valkey backends already serialise these; route them through the
+    # CAS-based, fail-closed ``update_bucket`` so all three agree. The value
+    # returned is the one committed by the winning CAS round, never a stale
+    # snapshot.
     def increment(self, key: str, field: str, amount: int = 1) -> int:
-        """Increment a field (non-atomic for extra fields)."""
-        state = self.get_bucket(key) or {}
-        val = state.get(field, 0) + amount
-        state[field] = val
-        self.set_bucket(key, state)
-        return val
+        """Atomically increment a field (CAS with bounded retries)."""
+        outcome: Dict[str, Any] = {}
+
+        def mutate(state: Dict[str, Any]) -> None:
+            new_value = state.get(field, 0) + amount
+            state[field] = new_value
+            outcome["value"] = new_value
+
+        self.update_bucket(key, mutate)
+        return outcome["value"]
 
     def get_and_set(self, key: str, field: str, value: Any, default: Any = None) -> Any:
-        """Get and set a field."""
-        state = self.get_bucket(key) or {}
-        prev = state.get(field, default)
-        state[field] = value
-        self.set_bucket(key, state)
-        return prev
+        """Atomically get a field's previous value and set a new one."""
+        outcome: Dict[str, Any] = {}
+
+        def mutate(state: Dict[str, Any]) -> None:
+            outcome["previous"] = state.get(field, default)
+            state[field] = value
+
+        self.update_bucket(key, mutate)
+        return outcome["previous"]
 
     def add_to_list(
         self, key: str, field: str, value: Any, max_size: int = 1000
     ) -> int:
-        """Add to list field."""
-        state = self.get_bucket(key) or {}
-        lst = state.get(field, [])
-        if not isinstance(lst, list):
-            lst = []
-        lst.append(value)
-        if len(lst) > max_size:
-            lst = lst[-max_size:]
-        state[field] = lst
-        self.set_bucket(key, state)
-        return len(lst)
+        """Atomically append to a list field, maintaining max size."""
+        outcome: Dict[str, Any] = {}
+
+        def mutate(state: Dict[str, Any]) -> None:
+            lst = state.get(field, [])
+            if not isinstance(lst, list):
+                lst = []
+            lst.append(value)
+            if len(lst) > max_size:
+                lst = lst[-max_size:]
+            state[field] = lst
+            outcome["size"] = len(lst)
+
+        self.update_bucket(key, mutate)
+        return int(outcome["size"])
 
     def trim_list(self, key: str, field: str, min_value: Any) -> int:
-        """Trim list field."""
-        state = self.get_bucket(key) or {}
-        lst = state.get(field, [])
-        if not isinstance(lst, list):
-            return 0
-        original_len = len(lst)
-        lst = [v for v in lst if v >= min_value]
-        state[field] = lst
-        self.set_bucket(key, state)
-        return original_len - len(lst)
+        """Atomically drop list items below ``min_value``."""
+        outcome: Dict[str, Any] = {}
+
+        def mutate(state: Dict[str, Any]) -> None:
+            lst = state.get(field, [])
+            if not isinstance(lst, list):
+                outcome["removed"] = 0
+                return
+            original_len = len(lst)
+            trimmed = [v for v in lst if v >= min_value]
+            state[field] = trimmed
+            outcome["removed"] = original_len - len(trimmed)
+
+        self.update_bucket(key, mutate)
+        return int(outcome["removed"])
 
     def acquire_lock(self, key: str, timeout: float = 1.0) -> Optional[str]:
         """Database handles concurrency via its own locking mechanisms."""
@@ -381,13 +615,24 @@ class DatabaseStorage(RateLimitStorage):
                 # balance predicate in the SAME statement. Concurrent
                 # spends serialize in the database; exactly one worker
                 # wins each token and rowcount reports who.
+                # CAS hardening: the spend must never move ``last_update``
+                # BACKWARDS. Between our refill re-read and this spend another
+                # worker may have persisted a later clock (its own ``now``).
+                # Writing our older ``now`` here would regress the refill
+                # clock, so the next request would re-accrue the same elapsed
+                # time and mint free tokens -- a budget multiplier under
+                # concurrent workers. Keep the GREATEST clock instead (portable
+                # CASE, mirroring the refill's clamped add) so a spend is
+                # order-independent with a concurrent refill/spend.
                 cursor = self._db.execute(
                     """
                     UPDATE ratelimit_buckets
-                    SET tokens = tokens - ?, last_update = ?, expires_at = ?
+                    SET tokens = tokens - ?,
+                        last_update = CASE WHEN last_update > ? THEN last_update ELSE ? END,
+                        expires_at = ?
                     WHERE key = ? AND tokens >= ?
                     """,
-                    (float(cost), now, expires_at, key, float(cost)),
+                    (float(cost), now, now, expires_at, key, float(cost)),
                 )
                 if cursor.rowcount == 0:
                     # Another worker spent the tokens first: re-read

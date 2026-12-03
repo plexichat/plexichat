@@ -113,9 +113,6 @@ class DeleteMessageAction(BaseAction):
             logger.warning("Cannot replace message: messaging module not available")
             return False
 
-        reason = None
-        if context:
-            reason = context.get("__automod_reason__") or violation.matched_content
         rule_name = None
         if violation.rule_id:
             try:
@@ -125,6 +122,17 @@ class DeleteMessageAction(BaseAction):
                 rule_name = rule.name if rule else None
             except Exception:
                 rule_name = None
+
+        # SECURITY: ``violation.matched_content`` is the private offending
+        # message body. It used to be stored as ``metadata.automod_reason``,
+        # which the MESSAGE_UPDATE fan-out serializes to every ``channels.view``
+        # recipient -- including moderators denied ``messages.read``. Never put
+        # message content in this broadcast-visible field: use a neutral
+        # rule/action label instead. The audit-log row keeps its own,
+        # separately access-controlled reason and is untouched by this change.
+        # A context-supplied ``__automod_reason__`` is deliberately ignored so
+        # an untrusted caller cannot smuggle content back in through it.
+        reason = f"automod {ActionType.DELETE_MESSAGE.value} (rule {violation.rule_id})"
 
         try:
             msg = self._messaging.automod_remove_message(
@@ -194,6 +202,9 @@ class DeleteMessageAction(BaseAction):
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
             from src.core.events import build_message_update
             from src.api.routes.messages.helpers import _message_to_response
+            from src.api.routes.messages.messages_crud.broadcast import (
+                _fanout_safe_message_body,
+            )
 
             if not ws_is_setup():
                 return
@@ -242,8 +253,14 @@ class DeleteMessageAction(BaseAction):
             user_ids, resolved_server_id = self._resolve_recipients(violation, context)
 
             if user_ids:
+                # ``response`` is serialized for no concrete request viewer,
+                # but this one body is fanned out to every channel viewer.
+                # Route it through the shared sanitizer so any viewer-scoped
+                # field (poll results, read/receipt state, reaction "me"
+                # flags) is stripped on the wire even if the serializer path
+                # changes later. Fail closed; the actor gets no HTTP body here.
                 event = build_message_update(
-                    response.model_dump(),
+                    _fanout_safe_message_body(response),
                     channel_id=violation.channel_id,
                     server_id=resolved_server_id or violation.server_id,
                 )

@@ -5,6 +5,7 @@ Includes delete-message and related removal operations.
 """
 
 from src.core.security.hardening import parse_id
+from src.api.routes.users.helpers import require_user_token
 
 import json
 
@@ -29,6 +30,13 @@ from src.core.servers.exceptions import (
 )
 
 
+from src.api.routes.messages.helpers import _set_attr, require_snowflake
+
+# Reuse the canonical live channel-view gate already enforced by the
+# get-message-by-id route. Without it, conversation participation (granted to
+# every server member) is incorrectly treated as permission to delete, so a
+# member denied view on a private channel could still delete messages there.
+from .retrieve import _require_channel_view
 from .base import MessagesCRUDBase
 from .broadcast import BroadcastMixin
 
@@ -48,6 +56,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
         must be the message's actual channel: a mismatch returns the same
         404 a nonexistent message produces.
         """
+        # A bot token's user_id is its human owner; editing/deleting
+        # messages is an owner-scoped mutation. Reject bot credentials
+        # before any read/write, as transcript export and read receipts
+        # already do.
+        require_user_token(current_user)
         messaging = api.get_messaging()
         if not messaging:
             raise HTTPException(
@@ -60,7 +73,9 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
         try:
             try:
                 url_cid = parse_id(channel_id, "channel_id")
-                mid = int(message_id)
+                # The delete target is an untrusted snowflake; range-check it
+                # before resolving or mutating the message.
+                mid = require_snowflake(message_id, "message_id", "Invalid message ID")
             except ValueError:
                 raise HTTPException(
                     status_code=400,
@@ -79,6 +94,10 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                     url_cid, current_user.user_id, api.get_servers()
                 ),
             )
+            # Participation only proves server membership, not the right to
+            # view this channel. Enforce the live per-channel view gate before
+            # any mutation, exactly as the GET-by-id route does.
+            _require_channel_view(url_cid, current_user.user_id, api.get_servers())
 
             cid = int(getattr(msg, "conversation_id"))
 
@@ -90,6 +109,14 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                     metadata = json.loads(metadata)
                 except Exception:
                     metadata = None
+                # ``_message_to_response`` derives this same metadata
+                # projection again while building the tombstone response.
+                # Cache the one parsed dict back on the message so the delete
+                # request pays a single derivation per stored value (build
+                # stage here + projection in the serializer). The dict is a
+                # faithful projection of the stored JSON, so the tombstone
+                # response bytes and poll/authz decisions are unchanged.
+                _set_attr(msg, "metadata", metadata)
 
             if isinstance(metadata, dict) and metadata.get("poll_id"):
                 polls_module = api.get_polls()
@@ -236,6 +263,11 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
         so connected clients remove the messages from the view without a
         refresh.
         """
+        # A bot token's user_id is its human owner; editing/deleting
+        # messages is an owner-scoped mutation. Reject bot credentials
+        # before any read/write, as transcript export and read receipts
+        # already do.
+        require_user_token(current_user)
         messaging = api.get_messaging()
         if not messaging:
             raise HTTPException(
@@ -265,15 +297,27 @@ class DeleteMixin(BroadcastMixin, MessagesCRUDBase):
                         }
                     },
                 )
-            try:
-                message_ids = [int(m) for m in raw_ids]
-            except (TypeError, ValueError):
-                raise HTTPException(
-                    status_code=400,
-                    detail={"error": {"code": 400, "message": "Invalid message ID"}},
-                )
+            # SnowflakeID already checks numeric shape, but it admits 0 and
+            # imposes no 64-bit ceiling; range-check each id before passing the
+            # batch to the bulk delete path. This is a pure request-boundary
+            # check and must run BEFORE the channel-view gate's DB lookups: a
+            # negative/zero/oversized id is malformed whether or not the
+            # addressed channel exists, and validating after the gate let a 404
+            # from a missing/unwired channel mask the 400 and act as an
+            # absent-id oracle keyed on DB state.
+            message_ids = [
+                require_snowflake(m, "message_id", "Invalid message ID")
+                for m in raw_ids
+            ]
             if not message_ids:
                 return SuccessResponse(success=True, message=None)
+
+            # Bulk delete must not be a bypass of the single-delete view gate:
+            # being a participant in a server channel's conversation proves
+            # only server membership, not channels.view on a private channel.
+            # The id range check above runs first so a malformed id is a 400
+            # instead of a 404 that discloses whether the channel exists.
+            _require_channel_view(cid, current_user.user_id, api.get_servers())
 
             deleted = messaging.delete_messages_bulk(
                 current_user.user_id, cid, message_ids

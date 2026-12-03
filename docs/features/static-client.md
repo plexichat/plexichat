@@ -1,49 +1,30 @@
 # Static client serving
 
-Serve the official web client (`plexichat-client` Vite build) directly from the FastAPI backend. When you enable this feature, the backend downloads releases from GitLab, verifies the SHA-256 hash, and serves the files with correct cache headers, security headers, and rate limiting. You don't need a separate Nginx deployment for the client.
+Plexichat can download, verify, and serve the official web client (`plexichat-client` Vite build) from the FastAPI backend itself. With `static_client.enabled: true`, the `src/static_client` package fetches a release from the GitLab Releases API, installs it locally, and an ASGI middleware serves it for browser routes. You can run one process and one origin instead of deploying a separate static web server.
 
-## When to use this feature
+This page describes the runtime behavior implemented in `src/static_client` and `src/config_defaults.py`. For the complete key reference, see [Static client configuration](../deployment/configuration/config-static-client.md).
 
-*   **Single deployment surface.** Run one container, one domain, and one CORS configuration.
-*   **Automatic updates.** When you publish a new client tag, the backend picks it up on the next check. The delay is controlled by `auto_update_min_age_seconds`.
-*   **Integrity verification.** The backend verifies every `dist.zip` against the `dist.zip.sha256` sidecar that GitLab publishes alongside the release. A mismatch aborts the install.
-*   **Performance.** Hashed assets receive `Cache-Control: public, max-age=31536000, immutable`, ETag and `304 Not Modified` handling, and full HTTP Range support.
+## Components
 
-## How it works
+| Module | Responsibility |
+| --- | --- |
+| `config.py` | Typed `StaticClientConfig`; reads the `static_client` section of the central config store. |
+| `fetcher.py` | GitLab Releases API client, checksum verification, safe download and extraction. |
+| `manager.py` | Chooses the active version, installs it, writes the manifest and `config.js`, prunes old versions. |
+| `manifest.py` | Signed file-hash manifest, startup verification, key-epoch handling. |
+| `router.py` | `StaticClientMiddleware`: file serving, SPA fallback, headers, rate limits. |
+| `service.py` | Startup install and the background auto-update task. |
 
-1.  On startup, the backend reads the `static_client` configuration and the server version.
-2.  It selects the most recent release that matches the `version_pin` policy.
-3.  It downloads `dist.zip` and `dist.zip.sha256` from the GitLab Releases API.
-4.  It verifies the SHA-256 hash. If the hash doesn't match, the install stops.
-5.  It unpacks the zip into `<install_dir>/<version>/` and writes `current_version` with the active version string.
-6.  It writes `config.js` to the dist root with the detected server URL and version.
-7.  The static client middleware, the outermost ASGI layer, serves the active version for all non-API paths. The middleware applies ETag and Range handling, security headers, rate limiting, and SPA fallback.
+The FastAPI lifespan calls `run_static_client_initial_install()` and `start_static_client_service()` at startup and `stop_static_client_service()` at shutdown (`src/api/app.py`). The middleware is registered with `app.add_middleware(StaticClientMiddleware, ...)` by `install_static_client_middleware(app)`; that function returns `None` when the feature is disabled or `serve` is false.
 
-The version pin policies are defined in `src/config_defaults.py` and `src/static_client/config.py`:
+## When to use it
 
-*   `match_server` (canonical default): Install the highest build with the same stage, major version, and minor version as the server. This is the safest option.
-*   `latest`: Install the latest release for the same stage and major version, regardless of minor version.
-*   Explicit version such as `1.0.0a84`: Pin to that exact release.
+* **One deployment surface.** One process, one domain, one CORS configuration.
+* **Release-based updates.** New client tags are picked up by the update check; `auto_update_min_age_seconds` controls how long a release must exist before it is installed.
+* **Integrity checks.** Every download is verified against a `dist.zip.sha256` sidecar, and every installed file is hashed into a signed manifest that is checked on startup.
+* **SPA-friendly serving.** Hashed assets get long-lived cache headers; HTML is `no-store`; unknown browser paths fall back to `index.html`.
 
-## File layout
-
-```text
-~/.plexichat/client/
-├── current_version          # Single-line file with the active version string
-├── 1.0.0a233/               # Unpacked dist for this version
-│   ├── index.html
-│   ├── app.html
-│   ├── config.js            # Written by the backend after install
-│   ├── favicon.svg
-│   └── assets/
-└── ...
-```
-
-The install directory defaults to `~/.plexichat/client` (`src/config_defaults.py`). The loader in `src/static_client/config.py` expands `~` and falls back to that path when the configured value is not absolute. The backend retains only the active version and prunes older installs.
-
-## Configuration
-
-For the complete reference, see [Static client configuration](../deployment/configuration/config-static-client.md). The minimum configuration to enable the feature is:
+## Minimal setup
 
 ```yaml
 static_client:
@@ -52,159 +33,141 @@ static_client:
     project_id: 2
 ```
 
-Set the GitLab token in the environment before you start the server:
-
 ```bash
 export PLEXICHAT_GITLAB_TOKEN="glpat-xxxxxxxxxxxxxxxxxxxx"
 ```
 
-The loader reads the token with `os.environ.get(private_token_env)` (`src/static_client/config.py`). The default environment variable is `PLEXICHAT_GITLAB_TOKEN`.
+`GitLabConfig.resolved_token()` reads the environment variable named by `git_lab.private_token_env` (default `PLEXICHAT_GITLAB_TOKEN`) and sends it as the `PRIVATE-TOKEN` header. `project_id` must be greater than zero; otherwise no releases are considered. Restart the server after changing the configuration.
 
-Key settings:
+## How a version is chosen
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `enabled` | `false` | Master switch. Set to `true` to fetch releases and install middleware. |
-| `serve` | `true` | Serve files when enabled. Set to `false` to manage installs without serving. |
-| `install_dir` | `~/.plexichat/client` | Directory where releases are unpacked. |
-| `version_pin` | `match_server` | Version selection policy. |
-| `auto_update` | `false` | When `true`, a background task checks for new releases at `auto_update_check_interval_seconds`. |
-| `auto_update_min_age_seconds` | `3600` | Minimum age of a release before the backend installs it. |
-| `auto_update_check_interval_seconds` | `3600` | Interval between update checks. |
+1. The manager reads the running server version with `utils.version.current()`.
+2. `GitLabReleaseClient.list_release_assets_for_version(major, minor, patch)` lists releases for the configured project, paging up to 20 pages of 100 entries. It keeps tags matching `^<major>\.<minor>\.<patch>(?:[abrc]\d+)?$`, finds the `dist.zip` and `dist.zip.sha256` asset links, and sorts matches newest first (release tuple, then pre/post/dev components).
+3. `ensure_active()` walks that list from newest to oldest. It ignores versions older than the active one; when a candidate equals the active version it verifies the on-disk manifest before declaring the install current.
+4. With `auto_update` enabled, a release whose published timestamp is younger than `auto_update_min_age_seconds` (default `3600`) is skipped and the next older candidate is tried. If every newer release fails that check, the result carries `error="below_min_age"` and the current install is kept. With `auto_update` disabled, the age check is not applied.
 
-The typed config in `src/static_client/config.py` defaults `auto_update` to `true` when the key is absent. The canonical default in `src/config_defaults.py` is `false`. Declare the value explicitly in `config.yaml` to avoid ambiguity.
+> `version_pin` is present in configuration (`match_server` in `src/config_defaults.py`, `latest` in the typed loader in `src/static_client/config.py`), but the selection path in `manager.py` does not read it. Candidate releases are matched against the server's major/minor/patch triple. Set the key explicitly if your tooling expects a stable value, but do not rely on it to change which release is installed.
+
+## Download and verification pipeline
+
+`download_and_verify_release()` and `install_zip_at()` implement the following gates, in order:
+
+1. Files are written to a temporary directory prefixed `plexichat-client-` and removed if any step fails.
+2. The checksum asset (capped at 4096 bytes) is downloaded; its first token must be exactly 64 hexadecimal characters. A malformed checksum is rejected instead of silently disabling verification.
+3. If a release has no checksum asset and `git_lab.require_sha256` is true (the default), the install is refused. Legacy release pipelines can opt out with `git_lab.require_sha256: false`, which logs a warning that the install is proceeding without integrity verification.
+4. The zip is streamed with a hard cap of `max_zip_size_bytes` (default `104857600`, i.e. 100 MiB) and its SHA-256 is compared with the expected digest.
+5. Redirects are followed manually, at most five hops deep. Each target is rechecked by the shared outbound SSRF gate, and credential headers (`authorization`, `proxy-authorization`, `private-token`, `cookie`) are dropped when the origin changes.
+6. Before extraction, archive metadata is preflighted: absolute paths, drive letters, `..` traversal, and symlinks are rejected; the archive is limited to 20,000 entries; each member and the cumulative uncompressed total must fit `max_zip_size_bytes × 20`; and expansions over 256:1 are refused once declared output exceeds 8 MiB. A per-chunk budget guards against archives that lie about member sizes. Anything that fails removes the files created during extraction.
+
+On success the manager generates a signed manifest, writes runtime `config.js`, atomically replaces the `current_version` marker, and prunes old installs.
+
+## On-disk layout
+
+```text
+~/.plexichat/client/
+├── current_version          # single line: active version tag
+├── 1.0.0a240/               # unpacked dist for that version
+│   ├── index.html
+│   ├── config.js            # generated by the backend
+│   ├── manifest.json
+│   ├── manifest.json.hmac
+│   ├── manifest.json.epoch
+│   └── assets/
+├── .quarantine/             # untrusted installs moved aside
+└── ...
+```
+
+`StaticClientConfig.install_path()` expands `~` and falls back to `~/.plexichat/client` when the configured path is not absolute. `prune_old_versions()` retains the active version plus up to four of the newest remaining installs (five total) and deletes the rest. The `current_version` marker is treated as untrusted input: `current_install_path()` validates it with `parse_version()`, rejects separators and parent references, and confines the resolved path to the install directory before the middleware uses it as its root.
+
+## Manifest integrity and tamper response
+
+`manifest.json` stores SHA-256 hashes of installed files, excluding `config.js` and the manifest files themselves. It is signed with HMAC-SHA256 using a key HKDF-derived from the server KEK; if the KEK is unavailable, `get_signing_key()` returns `None` and manifest verification is skipped.
+
+On startup, when the active version matches a candidate release, `verify_manifest_detailed()` checks the HMAC, compares the signed file set with the files actually on disk, and rehashes every listed file. A missing file, a hash or file-set mismatch, or a parse error means the install is untrusted: it is moved to `<install_dir>/.quarantine/<tag>.untrusted-<epoch>-<status>` (deleted if the move fails) and downloaded again. Tampered bytes are never re-signed.
+
+An HMAC mismatch is re-signed only for a proven key rotation: the stored key epoch must differ from the current one **and** every file must still match the signed hashes and file set. Otherwise the install is quarantined and re-downloaded. `config.js` is excluded from verification because it is written after the manifest is signed; the router passes the configured filename as an extra exclusion.
+
+## Runtime `config.js`
+
+After installation, the `config_injection.content` template is rendered into `<dist>/config.js`. The `{origin}` and `{version}` placeholders are substituted with JSON-escaped values so a hostile `Host` header cannot break out of the JavaScript string literal. The on-disk copy uses `public_server_url` when set and otherwise falls back to `http://localhost:<server.port>`.
+
+For requests to the configured filename (default `config.js`), the middleware generates the file per request instead of reading it from disk. The origin is chosen in this order: configured `public_server_url`, the request `Origin` header, the request `Host` plus scheme, then the manager fallback. The response uses `Cache-Control: no-store, max-age=0` and the standard static security headers. Set `static_client.config_injection.enabled: false` to ship your own file. In Docker, `PLEXICHAT_PUBLIC_SERVER_URL` takes precedence over the YAML value (`src/static_client/config.py`).
+
+## Serving behavior
+
+`StaticClientMiddleware` handles HTTP `GET` and `HEAD` requests only. It first excludes the API prefix from `api.api_prefix` plus `/api/`, `/admin`, `/docs`, `/openapi.json`, `/redoc`, `/gateway`, `/health`, `/status`, `/static`, and `/public`, then claims static prefixes (`/assets/`, `/css/`, `/js/`, `/config.js`, `/robots.txt`, and others), hashed-extension files, HTML files, and — as a fallback — every other path. Unclaimed requests pass through to the application.
+
+* **SPA fallback.** Paths in `spa_routes` are matched longest-prefix-first (`/app` → `app.html`, `/settings` → `settings.html`, and so on); anything else that is not a real file is served `index.html`. Defaults include `/app`, `/settings`, `/register`, `/forgot-password`, `/reset-password`, `/oauth-callback`, `/error`, and `/invite`.
+* **Invites.** With `invite_redirect: true` (default), `/invite/{code}` responds `302` with `/app.html?invite={code}`; the code is percent-encoded so it cannot inject extra query parameters.
+* **Request hygiene.** `Authorization` is stripped from the ASGI scope for handled paths, and no `Access-Control-Allow-Origin` header is emitted for static assets.
+* **Conditional requests.** ETags are derived from file mtime and size; `If-None-Match` yields `304 Not Modified`. Single `bytes=` ranges and `If-Range` are supported; multi-range requests fall back to the full body, and an unsatisfiable range returns `416` with `Content-Range: bytes */<size>`.
+* **No active install.** If no valid install is available, the middleware sends its placeholder response rather than raising an error.
+
+Every served response includes `Content-Type`, `Cache-Control`, the security headers listed below, and `Vary: Accept-Encoding`. Rate-limit headers are forwarded to the client. See [API reference](../api/index.md) for the REST surface this middleware deliberately leaves alone.
 
 ## Cache-Control
 
-The backend sends different `Cache-Control` values by content type (`src/static_client/config.py`, `src/config_defaults.py`):
+The values come from `static_client.cache_control` (`src/config_defaults.py`):
 
-| Content type | Header value |
+| Content | Header |
 | --- | --- |
-| Hashed assets (`/assets/*` with a content hash) | `public, max-age=31536000, immutable` |
-| HTML entry points | `no-store, max-age=0` |
+| Hashed assets under `/assets/`, `/js/`, `/css/` with a content hash | `public, max-age=31536000, immutable` |
+| HTML entry points and generated `config.js` | `no-store, max-age=0` |
 | Everything else | `public, max-age=300` |
+
+Classification uses file extensions and hashed-name hints; a configured SPA route takes precedence over the suffix heuristic, so `/app/chunk.js` is served and rated as HTML rather than as a hashed asset.
 
 ## Security headers
 
-The backend adds the following headers to every static response (`src/static_client/config.py`, `src/config_defaults.py`):
+`static_client.security_headers` is applied to every static response (`src/config_defaults.py`, `src/static_client/config.py`):
 
-| Header | Value |
+| Header | Default |
 | --- | --- |
 | `X-Content-Type-Options` | `nosniff` |
 | `X-Frame-Options` | `SAMEORIGIN` |
 | `Referrer-Policy` | `strict-origin-when-cross-origin` |
 | `Permissions-Policy` | `geolocation=(), microphone=(self), camera=()` |
-| `Content-Security-Policy` | Configurable. The default in `src/config_defaults.py` allows only `self` (plus `data:` for fonts and media). |
+| `Content-Security-Policy` | Configurable; defaults to `self` sources with limited `data:`/`blob:` allowances. |
 
-The middleware also strips the `Authorization` header from the scope before it serves files, so a stray `Authorization: Bearer ...` header on a page request doesn't leak into the response chain.
+The canonical default in `src/config_defaults.py` and the typed dataclass in `src/static_client/config.py` differ slightly in their CSP string. Set `content_security_policy` explicitly in `config.yaml` if you depend on exact directive values.
 
 ## Rate limiting
 
-Two rate-limiting layers protect static routes. Both are per-IP.
+There are two independent layers, both keyed by client IP. `X-Forwarded-For` is only honoured from configured trusted proxies.
 
-### Layer 1: Global rate limiter (`rate_limiting.routes`)
-
-Defined in `src/config_defaults.py`:
-
-| Route | Requests per 60 s | Burst | Hourly limit |
+| Layer | Configuration | HTML | Assets |
 | --- | --- | --- | --- |
-| `static_client_html` (HTML pages and SPA fallback) | 300 | 100 | 6000 |
-| `static_client_assets` (JS, CSS, images, `config.js`) | 5000 | 1000 | 180000 |
+| Global route limiter | `rate_limiting.routes.static_client_html` / `static_client_assets` | 300 requests / 60 s, burst 100, hourly 6000 | 5000 requests / 60 s, burst 1000, hourly 180000 |
+| Static middleware | `static_client.rate_limit.html` / `.assets` | 300 requests / 60 s, burst 60 | 1200 requests / 60 s, burst 120 |
 
-Configure these limits under `rate_limiting.routes.static_client_html` and `rate_limiting.routes.static_client_assets` in `config.yaml`.
+The global defaults live in `src/config_defaults.py`; see [Rate limiting configuration](../deployment/configuration/config-rate-limiting.md) for the surrounding options. `static_client.rate_limit.enabled: false` disables only the middleware layer. Localhost requests (`127.0.0.1` or `::1`) that present a valid `X-Plexichat-Internal-Secret` header bypass the middleware check. If the shared limiter cannot answer, HTML requests fail closed with `429` while asset requests are allowed with a warning.
 
-### Layer 2: Static client middleware (`static_client.rate_limit`)
+## Background updates
 
-Defined in `src/config_defaults.py` and `src/static_client/config.py`:
-
-| Tier | Requests per 60 s | Burst |
-| --- | --- | --- |
-| `html` | 300 | 60 |
-| `assets` | 1200 | 120 |
-
-Configure this layer under `static_client.rate_limit.html` and `static_client.rate_limit.assets`. Set `static_client.rate_limit.enabled: false` to disable only this middleware layer without affecting the global limiter. Requests from `127.0.0.1` or `::1` with a valid `X-Plexichat-Internal-Secret` header bypass both layers.
-
-## SPA fallback
-
-The middleware serves the SPA fallback when all of the following are true:
-
-*   The path doesn't match an existing static file.
-*   The path isn't under an API prefix (`/api/v1`, `/admin`, `/docs`, `/redoc`, `/openapi.json`).
-*   The path isn't under a static asset prefix (`/assets/`, `/js/`, `/css/`).
-
-Behavior:
-
-*   If the path starts with a prefix in `spa_routes`, the backend serves the mapped HTML file. For example, `/app` serves `app.html` and `/settings` serves `settings.html`. The loader sorts routes longest-prefix-first and normalizes prefixes to start with `/` (`src/static_client/config.py`).
-*   For any other unknown path, the backend serves `index.html` so the client-side router handles navigation.
-*   When `invite_redirect` is `true` (the default), a request to `/invite/{code}` returns `302` to `/app.html?invite={code}`.
-
-Default `spa_routes` (`src/config_defaults.py`):
-
-```yaml
-spa_routes:
-  "/app": "app.html"
-  "/settings": "settings.html"
-  "/register": "register.html"
-  "/forgot-password": "forgot-password.html"
-  "/reset-password": "reset-password.html"
-  "/oauth-callback": "oauth-callback.html"
-  "/error": "error.html"
-  "/invite": "app.html"
-```
-
-## Config injection
-
-After each install, the backend writes a runtime `config.js` to the distribution root (`src/config_defaults.py`):
-
-```yaml
-static_client:
-  config_injection:
-    enabled: true
-    filename: "config.js"
-    public_server_url: ""
-    content: 'window.PLEXICHAT_CONFIG = { serverUrl: "{origin}", hideServerField: true, defaultTheme: "ocean", version: "{version}" };'
-```
-
-*   When `public_server_url` is empty, the backend derives `serverUrl` from the request `Host` or `Origin` header. The same build works on any hostname.
-*   Set `public_server_url` only when a proxy rewrites `Host` and you need to pin a specific origin.
-*   In Docker, set `PLEXICHAT_PUBLIC_SERVER_URL` (for example, `https://chat.example.com`). The loader in `src/static_client/config.py` prefers this environment variable over the YAML value.
-*   Placeholders `{origin}` and `{version}` are replaced at install time.
-*   Set `enabled: false` if you ship your own `config.js`.
-
-## GitLab source
-
-The backend pulls releases from the GitLab Releases API (`src/config_defaults.py`):
-
-```yaml
-static_client:
-  git_lab:
-    project_id: 2
-    api_url: "https://gitlab.plexichat.com/api/v4"
-    private_token_env: "PLEXICHAT_GITLAB_TOKEN"
-    verify_tls: true
-    request_timeout_seconds: 30
-```
-
-Create a GitLab access token with the `read_api` scope and set it in the environment before you start the server.
-
-## Limits and logging
-
-| Key | Default | Description |
-| --- | --- | --- |
-| `max_zip_size_bytes` | `104857600` (100 MiB) | The backend rejects the download if `Content-Length` exceeds this value and caps the in-memory buffer to the same size. |
-| `log_downloads` | `false` | Set to `true` to log each successful install with its version and path. |
-
-## CI integration
-
-The `plexichat-client` GitLab CI publishes `dist.zip.sha256` alongside `dist.zip` in the release assets. The backend fetches both files and rejects the install when the hashes don't match.
+`service.py` starts a single `asyncio` task when `enabled` is true and the source is a GitLab release. It calls `manager.maybe_check()` in a worker thread and waits at least 15 seconds between checks (`auto_update_check_interval_seconds`, default `3600`, sets the interval; 15 seconds is the hard floor). The initial install runs synchronously during startup so the first browser request is servable, and it also reissues `config.js` so template changes take effect even when no new install happens. The task is signalled and awaited during shutdown.
 
 ## Disable the feature
-
-To run Plexichat without the bundled client, for example behind a separate Nginx, set:
 
 ```yaml
 static_client:
   enabled: false
 ```
 
-When `enabled` is `false`, the middleware is not installed, no fetches run, and the fallback routes are not registered.
+With `enabled: false`, no manager is created, no fetch or background task runs, and no middleware is installed. To keep installs but serve the client from a separate reverse proxy, set `serve: false` while leaving `enabled: true`.
+
+## Verify a deployment
+
+```bash
+export BASE="https://chat.example.com"
+curl -sSI "$BASE/app.html" | grep -iE '^(HTTP/|cache-control|etag|content-security-policy|x-frame-options):'
+curl -sSI "$BASE/assets/" | grep -iE '^(HTTP/|cache-control|accept-ranges):'
+curl -sS "$BASE/config.js" | head -c 200
+```
+
+The first command should show HTML as `no-store` with an ETag and the security headers. `config.js` should contain `window.PLEXICHAT_CONFIG` with the origin you expect.
+
+## Related documentation
+
+* [Static client configuration](../deployment/configuration/config-static-client.md) — all configuration keys.
+* [Rate limiting configuration](../deployment/configuration/config-rate-limiting.md) — the global limiter used by the first layer.
+* [API reference](../api/index.md) — REST endpoints that the middleware intentionally excludes.

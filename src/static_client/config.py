@@ -14,6 +14,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import utils.config as _config
 
+from src.core.security.hardening import (
+    HardeningViolation,
+    require_http_url,
+)
+
 
 @dataclass(frozen=True)
 class GitLabConfig:
@@ -24,6 +29,31 @@ class GitLabConfig:
     private_token_env: str = "PLEXICHAT_GITLAB_TOKEN"
     verify_tls: bool = True
     request_timeout_seconds: int = 30
+    # Integrity gate for downloaded client code. A release without a matching
+    # ``dist.zip.sha256`` asset must not be installed silently: the zip becomes
+    # the web app served to every user, so an unverified download is a
+    # supply-chain hole. Operators with legacy releases that genuinely lack a
+    # checksum asset can opt out explicitly, but the secure default is to
+    # refuse.
+    require_sha256: bool = True
+
+    def __post_init__(self) -> None:
+        """Screen the configured GitLab API base URL through the shared gate.
+
+        ``static_client.git_lab.api_url`` is operator config, but it is the base
+        URL of the outbound HTTP client that performs the automatic update check
+        and sends the ``PRIVATE-TOKEN`` header. Without the shared shape gate a
+        value with embedded credentials, a backslash authority, control
+        characters or a non-http(s) scheme reaches ``requests`` verbatim, where
+        the parser and the HTTP client disagree about the host actually
+        contacted. Fail closed when the config is read.
+        """
+        try:
+            validated = require_http_url(self.api_url, "GitLab API URL")
+        except HardeningViolation as exc:
+            raise ValueError(f"Invalid GitLab API URL: {exc}") from exc
+        if validated != self.api_url:
+            object.__setattr__(self, "api_url", validated)
 
     def resolved_token(self) -> Optional[str]:
         """Return the configured private token from the environment, if any."""
@@ -154,6 +184,190 @@ def _coerce_str(value: Any, default: str) -> str:
     return value if isinstance(value, str) else default
 
 
+# Referrer-Policy values that cannot disclose a URL's path/query (which on the
+# SPA carry invite codes, password-reset tokens and session identifiers) to a
+# cross-origin destination via the ``Referer`` header. This mirrors the API
+# perimeter's canonical set in ``security_header_policy._REFERRER_SAFE``.
+#
+# The static-client middleware is installed OUTSIDE ``SecurityHeadersMiddleware``
+# and short-circuits it for every handled path, so the API's fail-closed header
+# stamper never touches an SPA response. This read is the ONLY boundary for the
+# Referrer-Policy on token-bearing pages (``/app.html?invite=CODE``,
+# ``/reset-password?token=...``), which load third-party fonts/images. Anything
+# weaker (``unsafe-url``, ``no-referrer-when-downgrade``,
+# ``origin-when-cross-origin``), empty, or comma-joined collapses to the strict
+# canonical value so an operator typo cannot silently leak credentials.
+_REFERRER_POLICY_DEFAULT = "strict-origin-when-cross-origin"
+_RESTRICTIVE_REFERRER_POLICIES = frozenset(
+    {
+        "no-referrer",
+        "origin",
+        "same-origin",
+        "strict-origin",
+        _REFERRER_POLICY_DEFAULT,
+    }
+)
+
+
+def _coerce_referrer_policy(value: Any, default: str = _REFERRER_POLICY_DEFAULT) -> str:
+    if isinstance(value, str):
+        candidate = value.strip().lower()
+        if candidate in _RESTRICTIVE_REFERRER_POLICIES:
+            return candidate
+    return default
+
+
+# The static-client middleware is outermost and short-circuits the API's
+# fail-closed security-header stamper for every SPA path, including the client's
+# authentication pages (login / registration / password reset).  Those are the
+# documents an attacker wants to frame, so the directive emitted here is the
+# ONLY effective X-Frame-Options boundary for them.  Only the two modern
+# framing directives that every mainstream browser honours are accepted.
+# ``ALLOW-FROM`` is obsolete (ignored by current Chromium/Firefox) and its
+# origin grammar is parser-differential territory, and anything empty,
+# comma-joined or arbitrary collapses to the canonical restrictive value so an
+# operator typo cannot silently reopen clickjacking / login-CSRF on the auth UI.
+_FRAME_OPTIONS_DEFAULT = "SAMEORIGIN"
+_RESTRICTIVE_FRAME_OPTIONS = frozenset({"DENY", "SAMEORIGIN"})
+
+
+def _coerce_frame_options(value: Any, default: str = _FRAME_OPTIONS_DEFAULT) -> str:
+    if isinstance(value, str):
+        candidate = value.strip().upper()
+        if candidate in _RESTRICTIVE_FRAME_OPTIONS:
+            return candidate
+    return default
+
+
+# The static-client middleware is outermost and short-circuits the API's
+# fail-closed response-policy stamper for every SPA path, so the API perimeter's
+# canonical CSP is never applied to an SPA response. This read is the ONLY CSP
+# boundary for the token-bearing auth pages. Before the fix it used a plain
+# ``_coerce_str``, so an operator typo or an over-permissive value
+# (``default-src *``, ``script-src ... 'unsafe-inline' 'unsafe-eval'``,
+# ``frame-ancestors *``) was stamped verbatim on every served document. Only
+# policies that keep a restrictive baseline are accepted; anything else
+# collapses to the canonical default so a misconfiguration cannot silently
+# reopen XSS / framing on the client surface.
+_CSP_RESTRICTIVE_DEFAULT_SOURCES = frozenset({"'self'", "'none'"})
+_CSP_RESTRICTIVE_FRAME_ANCESTORS = frozenset({"'none'", "'self'"})
+_CSP_SAFE_SCRIPT_SOURCES = frozenset({"'self'", "'none'", "'strict-dynamic'"})
+
+
+def _parse_csp_directives(value: str) -> Dict[str, frozenset]:
+    directives: Dict[str, frozenset] = {}
+    for chunk in value.split(";"):
+        tokens = chunk.strip().lower().split()
+        if tokens:
+            directives[tokens[0]] = frozenset(tokens[1:])
+    return directives
+
+
+def _is_script_source_safe(token: str) -> bool:
+    return token in _CSP_SAFE_SCRIPT_SOURCES or token.startswith(
+        ("'nonce-", "'sha256-", "'sha384-", "'sha512-")
+    )
+
+
+def _is_fail_closed_csp(value: str) -> bool:
+    directives = _parse_csp_directives(value)
+    default_src = directives.get("default-src", frozenset())
+    if not default_src or not default_src <= _CSP_RESTRICTIVE_DEFAULT_SOURCES:
+        return False
+    script_src = directives.get("script-src", default_src)
+    if not script_src or not all(_is_script_source_safe(t) for t in script_src):
+        return False
+    frame_ancestors = directives.get("frame-ancestors")
+    if frame_ancestors is not None and not (
+        frame_ancestors <= _CSP_RESTRICTIVE_FRAME_ANCESTORS
+    ):
+        return False
+    return True
+
+
+def _coerce_content_security_policy(value: Any, default: Optional[str] = None) -> str:
+    if default is None:
+        default = SecurityHeadersConfig().content_security_policy
+    if isinstance(value, str) and _is_fail_closed_csp(value):
+        return value
+    return default
+
+
+# ``permissions_policy`` is read by the outermost static-client middleware and
+# stamped on every SPA document, including the auth pages; the API perimeter's
+# canonical Permissions-Policy never reaches those responses. Before the fix it
+# used a plain ``_coerce_str``, so an operator value granting a capability to
+# ``*`` (``geolocation=*, camera=*``) was served verbatim. Only policies whose
+# every allowlist stays restrictive are accepted; anything else collapses to
+# the canonical default.
+
+
+def _parse_permissions_policy(value: str) -> Optional[List[Tuple[str, frozenset]]]:
+    """Split a Permissions-Policy into ``(feature, allowlist_tokens)`` pairs.
+
+    Directives are comma-separated, but allowlists may themselves contain
+    commas (multiple origins), so separators are only recognised outside
+    parentheses. ``None`` means the grammar is malformed and the caller must
+    fail closed.
+    """
+    parts: List[str] = []
+    buffer: List[str] = []
+    depth = 0
+    for char in value:
+        if char == "(":
+            depth += 1
+            buffer.append(char)
+        elif char == ")":
+            depth = max(depth - 1, 0)
+            buffer.append(char)
+        elif char in ",;" and depth == 0:
+            parts.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(char)
+    parts.append("".join(buffer))
+
+    parsed: List[Tuple[str, frozenset]] = []
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        name, separator, allowlist = chunk.partition("=")
+        name = name.strip().lower()
+        if not separator or not name or not name.replace("-", "").isalnum():
+            return None
+        allowlist = allowlist.strip()
+        if allowlist.startswith("(") and allowlist.endswith(")"):
+            allowlist = allowlist[1:-1]
+        elif "(" in allowlist or ")" in allowlist:
+            return None
+        tokens = frozenset(
+            token.strip().strip("\"'").lower()
+            for token in allowlist.replace(",", " ").split()
+        )
+        parsed.append((name, tokens))
+    return parsed or None
+
+
+def _is_fail_closed_permissions_policy(value: str) -> bool:
+    directives = _parse_permissions_policy(value)
+    if directives is None:
+        return False
+    # Inspect every directive instance, not just the last one for a feature:
+    # browsers disagree on duplicate handling, so a conflicting ``*`` anywhere
+    # is treated as a downgrade. An origin token can never legitimately contain
+    # ``*``, so any such token is likewise rejected.
+    return not any("*" in token for _feature, tokens in directives for token in tokens)
+
+
+def _coerce_permissions_policy(value: Any, default: Optional[str] = None) -> str:
+    if default is None:
+        default = SecurityHeadersConfig().permissions_policy
+    if isinstance(value, str) and _is_fail_closed_permissions_policy(value):
+        return value
+    return default
+
+
 def get_static_client_config() -> StaticClientConfig:
     """Load :class:`StaticClientConfig` from the central config store.
 
@@ -223,6 +437,7 @@ def get_static_client_config() -> StaticClientConfig:
             request_timeout_seconds=_coerce_int(
                 git_raw.get("request_timeout_seconds"), 30
             ),
+            require_sha256=_coerce_bool(git_raw.get("require_sha256"), True),
         ),
         cache_control=CacheControlConfig(
             hashed_assets=_coerce_str(
@@ -236,17 +451,13 @@ def get_static_client_config() -> StaticClientConfig:
             x_content_type_options=_coerce_str(
                 sec_raw.get("x_content_type_options"), "nosniff"
             ),
-            x_frame_options=_coerce_str(sec_raw.get("x_frame_options"), "SAMEORIGIN"),
-            referrer_policy=_coerce_str(
-                sec_raw.get("referrer_policy"), "strict-origin-when-cross-origin"
+            x_frame_options=_coerce_frame_options(sec_raw.get("x_frame_options")),
+            referrer_policy=_coerce_referrer_policy(sec_raw.get("referrer_policy")),
+            permissions_policy=_coerce_permissions_policy(
+                sec_raw.get("permissions_policy")
             ),
-            permissions_policy=_coerce_str(
-                sec_raw.get("permissions_policy"),
-                "geolocation=(), microphone=(self), camera=()",
-            ),
-            content_security_policy=_coerce_str(
-                sec_raw.get("content_security_policy"),
-                SecurityHeadersConfig().content_security_policy,
+            content_security_policy=_coerce_content_security_policy(
+                sec_raw.get("content_security_policy")
             ),
         ),
         rate_limit=StaticRateLimitConfig(

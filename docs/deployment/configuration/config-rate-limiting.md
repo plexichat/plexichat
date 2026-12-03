@@ -130,9 +130,9 @@ rate_limiting:
 
 | Field | Default | Description |
 |---|---|---|
-| `bot_multiplier` | `1.5` | Multiplier applied to the per-user limit for bot accounts. At `1.5`, a bot gets `15000` requests per minute when users get `10000`. |
+| `bot_multiplier` | `1.5` | Multiplier applied only to the message-send and reaction routes in `BOT_HIGHER_LIMIT_ROUTES`. At `1.5`, a bot gets `15` requests per `5` seconds on `POST /channels/{id}/messages` when users get `10`. |
 | `webhook_multiplier` | `1.0` | Multiplier for webhook delivery requests. |
-| `admin_bypass` | `true` | When `true`, users with admin permissions bypass per-user limits. Global and IP limits still apply. |
+| `admin_bypass` | `true` | When `true`, requests from admin users bypass rate limiting entirely: global, user, IP, and route buckets are all skipped because the bypass is checked before any bucket is evaluated in `src/core/ratelimit/manager/core.py`. |
 | `internal_bypass` | `true` | When `true`, internal service-to-service requests bypass rate limiting. |
 
 Do not use the stale values `bot_multiplier: 0.5` or `webhook_multiplier: 2.0` from older documentation. A multiplier below `1.0` restricts bots below user levels, which you rarely want.

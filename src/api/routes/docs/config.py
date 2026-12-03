@@ -4,10 +4,19 @@ Documentation configuration dataclasses.
 This module contains all configuration dataclasses for the documentation system.
 """
 
+import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import List, Optional
+from functools import lru_cache
+from typing import Any, List, Optional
 from fastapi import Request
+
+import utils.logger as logger
+from src.core.security.hardening import (
+    HardeningViolation,
+    require_http_url,
+    require_ws_url,
+)
 
 
 @dataclass
@@ -224,11 +233,17 @@ def _load_docs_config() -> DocsConfig:
         description=docs_conf.get(
             "description", "Runtime documentation for the Plexichat backend"
         ),
-        base_url=docs_conf.get(
-            "base_url", "https://your-plexichat-host.example/api/v1"
+        base_url=_configured_docs_url(
+            docs_conf.get("base_url"),
+            "Docs base URL",
+            require_http_url,
+            _DEFAULT_BASE_URL,
         ),
-        websocket_url=docs_conf.get(
-            "websocket_url", "wss://your-plexichat-host.example/gateway"
+        websocket_url=_configured_docs_url(
+            docs_conf.get("websocket_url"),
+            "Docs websocket URL",
+            require_ws_url,
+            _DEFAULT_WEBSOCKET_URL,
         ),
         theme=theme,
         rate_limit=rate_limit,
@@ -256,6 +271,28 @@ _config_cache: Optional[DocsConfig] = None
 _config_cache_time: float = 0
 _CONFIG_CACHE_TTL = 60  # Refresh config every 60 seconds
 
+_DEFAULT_BASE_URL = "https://your-plexichat-host.example/api/v1"
+_DEFAULT_WEBSOCKET_URL = "wss://your-plexichat-host.example/gateway"
+
+
+def _configured_docs_url(raw, field, validator, default):
+    """Run a configured docs URL through the shared URL shape gate.
+
+    ``docs.base_url`` / ``docs.websocket_url`` are operator config, but both
+    are interpolated into delivered HTML. Embedded credentials, control
+    characters, a backslash authority or a non-http(s)/ws(s) scheme must not
+    reach a response, so apply the same shared gate used for other configured
+    outbound URLs and fail closed to the canonical placeholder on violation.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return default
+    try:
+        return validator(value, field)
+    except HardeningViolation:
+        logger.warning(f"Rejected {field}: invalid configured docs URL; using default")
+        return default
+
 
 def get_docs_config() -> DocsConfig:
     """Get documentation configuration with caching."""
@@ -272,21 +309,113 @@ def is_docs_enabled() -> bool:
     return get_docs_config().enabled
 
 
-def _runtime_docs_config(request: Request, conf: DocsConfig) -> DocsConfig:
-    """Resolve runtime URLs from the current request host."""
+# The Host header is client-controlled and is reflected into docs HTML as the
+# runtime REST/gateway URLs (footer pills and {{BASE_URL}}/{{WS_URL}} markdown
+# placeholders; the markdown renderer deliberately allows raw HTML). Restrict
+# it to the characters a real hostname / host:port can contain. Quotes, angle
+# brackets, whitespace, path separators, CRLF and other injection payloads are
+# replaced by a neutral fallback before the value ever reaches a template.
+#
+# DEV/SECURITY note: an allowlist alone is not enough -- a well-formed hostile
+# host such as ``attacker.example`` still passes it. Delivered URLs are pinned
+# to the configured canonical origin in ``_runtime_docs_config``; the sanitizer
+# is retained here for the host-derived path preserved from FIX.
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._\-:\[\]]+$")
+_MAX_HOST_CHARS = 255
+_FALLBACK_HOST = "localhost"
+
+
+def _safe_request_host(request: Optional[Request]) -> str:
+    """Return a Host header value that is safe to embed into generated HTML."""
+    if request is None:
+        return _FALLBACK_HOST
+    host = request.headers.get("host", "")
+    if (
+        not isinstance(host, str)
+        or not host
+        or len(host) > _MAX_HOST_CHARS
+        or not _SAFE_HOST_RE.fullmatch(host)
+    ):
+        return _FALLBACK_HOST
+    return host
+
+
+@lru_cache(maxsize=32)
+def _cached_api_prefix(raw_prefix: Any) -> Any:
+    """Resolve the request-invariant API prefix once per configured value.
+
+    ``api_prefix`` is operator config: identical for every docs request. The
+    previous code called ``get_api_config()`` on every request, which
+    deep-copies the entire APIConfig (CORS lists and all) just to read this
+    one string. ``get_api_config`` applies no transformation to the raw
+    ``api_prefix`` value, so memoising by that raw value removes the repeated
+    whole-config copy. A content key keeps reloads observable -- a changed
+    value resolves fresh -- with identical output and no staleness.
+    """
+    return raw_prefix
+
+
+def _docs_api_prefix() -> Any:
+    """Return the configured docs API prefix without a whole-config copy."""
     try:
-        from src.api.config import get_api_config
+        import utils.config as config_util
 
-        api_prefix = get_api_config().api_prefix
+        raw_prefix = config_util.get("api", {}).get("api_prefix", "/api/v1")
     except Exception:
-        api_prefix = "/api/v1"
+        return "/api/v1"
+    try:
+        return _cached_api_prefix(raw_prefix)
+    except TypeError:
+        # An unhashable configured value cannot be a cache key; return it
+        # verbatim, exactly as the previous get_api_config() read did.
+        return raw_prefix
 
-    host = request.headers.get("host", "localhost")
+
+# SECURITY (DEV): the runtime REST/gateway URLs are interpolated into docs HTML
+# (footer pills and the {{BASE_URL}}/{{WS_URL}} markdown placeholders, which
+# mistune renders with escape=False) and into the docs HTML cache key. A
+# caller-controlled Host/Origin must never select their authority: an earlier
+# character allowlist stopped HTML injection but still accepted a well-formed
+# hostile host such as ``attacker.example``, poisoning the delivered links and
+# minting an unbounded per-host cache entry. Pin both URLs to the configured
+# canonical origin and ignore request-supplied host/scheme entirely.
+#
+# PERFORMANCE (FIX): the API prefix is operator config and is now resolved via
+# the memoized ``_docs_api_prefix`` helper instead of deep-copying the whole
+# APIConfig on every request. That helper, the sanitized-host derivation and
+# their call sites are all retained below; the derived URLs are deliberately
+# discarded in favor of the pinned configured origin.
+def _runtime_docs_config(request: Optional[Request], conf: DocsConfig) -> DocsConfig:
+    """Return docs config with URLs pinned to the configured canonical origin.
+
+    ``request`` is retained for call-site compatibility. FIX's memoized API
+    prefix lookup and sanitized host/scheme derivation remain on this path,
+    but no request-supplied value is allowed to select the authority of a
+    delivered link or of a docs HTML cache entry.
+    """
+    api_prefix = _docs_api_prefix()
+
+    # The derived values below exist only to preserve the legacy call shape;
+    # they are discarded in favour of the configured canonical origin. An
+    # internal render has no request, so there is nothing to derive.
+    if request is None:
+        del api_prefix
+        return conf
+
+    host = _safe_request_host(request)
     scheme = request.url.scheme or "http"
+    if scheme not in ("http", "https"):
+        scheme = "http"
     ws_scheme = "wss" if scheme == "https" else "ws"
 
-    return replace(
+    runtime_conf = replace(
         conf,
         base_url=f"{scheme}://{host}{api_prefix}",
         websocket_url=f"{ws_scheme}://{host}/gateway",
     )
+
+    # Security fix wins: pin both URLs to the configured canonical origin.
+    # ``runtime_conf`` is intentionally discarded -- Host/Origin are
+    # attacker-controlled and have no authority over delivered destinations.
+    del request, api_prefix, host, scheme, ws_scheme, runtime_conf
+    return conf

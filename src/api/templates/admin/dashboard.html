@@ -133,7 +133,7 @@
                         <div class="stat-card"><div class="stat-card-header"><span class="stat-card-label">Error Rate</span><svg class="stat-card-icon" style="color:var(--warning);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div><div class="stat-card-value" id="stat-error-rate">0.0%</div><div class="stat-card-change positive" id="stat-error-change">Below 1% threshold</div></div>
                     </div>
 
-                    <div class="grid-2" style="display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(500px,1fr));margin-bottom:24px;">
+                    <div class="grid-2" style="display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%, 500px),1fr));margin-bottom:24px;">
                         <div class="metric-tile"><div class="tile-header"><span class="tile-title">Transactions & DB Intensity</span></div><div class="tile-body"><canvas id="chart-tps"></canvas></div></div>
                         <div class="metric-tile"><div class="tile-header"><span class="tile-title">Response Latency (ms)</span></div><div class="tile-body"><canvas id="chart-latency"></canvas></div></div>
                     </div>
@@ -451,7 +451,7 @@
                                                 <button class="btn btn-outline btn-sm" data-click="regenerateAdminBackupCodes">Regenerate Backup Codes</button>
                                             </div>
                                             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                                                <input type="text" id="admin-disable-otp-code" placeholder="Current OTP or backup code" style="flex:1;min-width:200px;">
+                                                <input type="text" id="admin-disable-otp-code" placeholder="Current OTP or backup code" autocomplete="one-time-code" style="flex:1;min-width:200px;">
                                                 <button class="btn btn-danger btn-sm" data-click="disableAdminOtp">Disable 2FA</button>
                                             </div>
                                         </div>
@@ -461,7 +461,7 @@
                                                 <div style="display:flex;flex-direction:column;gap:8px;flex:1;min-width:200px;">
                                                     <div class="text-sm text-muted">Scan QR with authenticator, then verify.</div>
                                                     <div id="admin-otp-secret" class="font-mono" style="word-break:break-all;"></div>
-                                                    <input type="text" id="admin-otp-verify-code" placeholder="Authenticator code">
+                                                    <input type="text" id="admin-otp-verify-code" placeholder="Authenticator code" autocomplete="one-time-code">
                                                     <button class="btn btn-primary btn-sm" data-click="verifyAdminOtpSetup">Verify 2FA Setup</button>
                                                 </div>
                                             </div>
@@ -1011,7 +1011,7 @@
                 <div style="margin-bottom:12px;"><label>Username</label><input type="text" id="admin-user-username" placeholder="Username"></div>
                 <div style="margin-bottom:12px;"><label>Email</label><input type="email" id="admin-user-email" placeholder="Email address"></div>
                 <div style="margin-bottom:12px;"><label>Password</label><input type="password" id="admin-user-password" placeholder="Password" autocomplete="new-password"></div>
-                <div style="margin-bottom:12px;"><label>Role</label><select id="admin-user-role"><option value="admin">Admin</option><option value="moderator">Moderator</option><option value="support">Support</option></select></div>
+                <div style="margin-bottom:12px;"><label for="admin-user-role">Role</label><select id="admin-user-role"><option value="admin">Admin</option><option value="moderator">Moderator</option><option value="support">Support</option></select></div>
             </div>
             <div class="modal-footer"><button class="btn btn-secondary" data-click="closeAdminUserModal">Cancel</button><button class="btn btn-primary" data-click="saveAdminUser">Save</button></div>
         </div>

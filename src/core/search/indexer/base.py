@@ -5,8 +5,11 @@ Base indexer - Abstract interface for search indexers.
 from abc import ABC, abstractmethod
 import base64
 import json
+import math
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, field
+
+from src.core.security.hardening import HardeningViolation, reject_control_characters
 
 from ..models import (
     IndexedMessage,
@@ -16,6 +19,57 @@ from ..models import (
     UserSearchResult,
     ServerSearchResult,
 )
+
+# Search managers validate query length and result windows at their entry
+# points, but indexers are directly callable (rebuilds, tests, internal
+# callers) and every backend must stay safe on its own — the same defence the
+# SQLite FTS5 indexer applies locally via ``_bounded_page`` and its query caps.
+# A multi-KB needle burned CPU in MATCH/ILIKE/websearch planning and a huge
+# (or negative) LIMIT turns a single search into a full-index read.
+MAX_BACKEND_QUERY_CHARS = 256
+MAX_BACKEND_RESULTS = 1000
+MAX_BACKEND_OFFSET = 1_000_000
+
+
+def bounded_query(query: Any) -> str:
+    """Return a bounded string safe to hand to any search backend.
+
+    Truncation keeps normal queries untouched while making sure a hostile
+    caller cannot make the backend parse an arbitrarily large expression.
+
+    Control characters are rejected here as well as at the manager/HTTP
+    boundary. Indexers are directly callable (rebuilds, tests, internal
+    callers), so every backend must fail closed on its own: the SQLite FTS5
+    indexer already does this in ``_build_fts_query``, and a NUL in a bound
+    Postgres string raises a driver error that turns a search into a 500.
+    Refuse the whole class before the value reaches any backend.
+    """
+    return reject_control_characters(query, "search query")[:MAX_BACKEND_QUERY_CHARS]
+
+
+def bounded_page(limit: Any, offset: Any) -> Tuple[int, int]:
+    """Clamp LIMIT/OFFSET before they reach a search backend.
+
+    A huge limit turns one request into a full-index dump; a negative limit
+    reads as *unlimited* in SQLite and is rejected or ignored elsewhere.
+    Non-finite floats are rejected outright rather than silently clamped, and
+    bogus types fall back to conservative defaults.
+    """
+    for value, field_name in ((limit, "limit"), (offset, "offset")):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise HardeningViolation(f"{field_name} must be a finite number")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 25
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError, OverflowError):
+        offset = 0
+    return (
+        max(1, min(limit, MAX_BACKEND_RESULTS)),
+        max(0, min(offset, MAX_BACKEND_OFFSET)),
+    )
 
 
 @dataclass
@@ -376,7 +430,11 @@ class BaseIndexer(ABC):
         if payload.get("kind") != expected_kind:
             return None
         try:
-            offset = max(0, int(payload.get("offset", 0)))
-        except (TypeError, ValueError):
+            # Cursors are plain base64 JSON (not signed), so ``offset`` is
+            # caller-controlled. Clamp it at the trust boundary to the same
+            # ceiling the backends enforce; otherwise a forged 2**62 offset
+            # survives into the manager's page loop and forces a huge scan.
+            offset = max(0, min(int(payload.get("offset", 0)), MAX_BACKEND_OFFSET))
+        except (TypeError, ValueError, OverflowError):
             return None
         return {"offset": offset}

@@ -171,9 +171,17 @@ class TestAuthenticationBypass:
                 )
 
     def test_case_sensitivity_in_login(self, auth_manager, test_user):
-        """Test case sensitivity in login credentials."""
+        """Usernames resolve case-insensitively; the password does not.
+
+        Registration enforces one account per ``LOWER(username)``, so every
+        case spelling names the same principal and must resolve to it (and
+        spend its failure budget) rather than taking the unknown-user branch.
+        The password comparison stays case-sensitive.
+        """
+        result = auth_manager.login(test_user.username.upper(), "TestPass123!")
+        assert result.user.id == test_user.id
         with pytest.raises(Exception):
-            auth_manager.login(test_user.username.upper(), "TestPass123!")
+            auth_manager.login(test_user.username.upper(), "testpass123!")
 
     def test_empty_credentials_rejected(self, auth_manager):
         """Test that empty credentials are rejected."""

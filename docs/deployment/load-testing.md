@@ -5,7 +5,7 @@ This page documents the load-test scaffold and capacity figures for Plexichat. U
 ## Before you begin
 
 - Run load tests against an **isolated, non-production** instance. The default stack exercises Argon2 password hashing, encryption, FTS indexing, and ClamAV — all CPU/RAM intensive.
-- The “default recommended” Docker deployment is **1 backend container** (1 uvicorn asyncio process, no `workers`; `python main.py` / `src/server/lifecycle.py`), with **Postgres + Valkey + RustFS** and **ClamAV enabled** (`docker-compose.yml` defaults), **WebSocket compression on**, **`encrypt_messages` on**, and **write-time search indexing on**. Capacity is sensitive to these defaults.
+- The “default recommended” Docker deployment is **1 backend container** (1 uvicorn asyncio process, no `workers`; `python main.py` / `src/server/lifecycle.py`), with **Postgres + Valkey + RustFS** and **ClamAV enabled** (`docker/docker-compose.yml` defaults), **WebSocket compression on**, **`encrypt_messages` on**, and **write-time search indexing on**. Capacity is sensitive to these defaults.
 - Capacity depends on workload shape: channel/member size (fanout), read/write ratio, message length/tokens, attachments, login burst rate, and compression/indexing settings.
 
 ## Scaffold
@@ -19,7 +19,7 @@ The scaffold lives at `plexichat/loadtest/` (run from the `plexichat/` directory
 | `bench_primitives.py` | Component micro-benchmarks (Argon2, AESGCM, BLAKE2b blind index/token indexing, JSON+zlib fanout encode, local SQLite FTS/token-row pattern). Writes `results/primitives.json`. **Not** end-to-end stack throughput. |
 | `compute_envelope.py` | Derives a per-message CPU-primitive floor from `primitives.json` → `results/envelope.json`. **Not** end-to-end throughput. |
 | `login_load.py` | Scenario 01: login/verify throughput & latency (Argon2-bound). |
-| `ws_idle.py` | Scenario 02: connect `ws(s)://<host>/gateway` → HELLO → IDENTIFY (single-use `wst.*` ticket from `POST /api/v1/auth/ws-ticket`) → READY, heartbeat, hold idle connections. `PL_COMPRESS=1|0`. Max 5 connections/user. |
+| `ws_idle.py` | Scenario 02: connect `ws(s)://<host>/gateway` → HELLO → IDENTIFY (single-use `wst.*` ticket from `POST /api/v1/auth/ws-ticket`) → READY, heartbeat, hold idle connections. `PL_COMPRESS=1\|0`. Max 5 connections/user. |
 | `msg_send.py` | Scenario 03: receivers hold WS; sender posts `POST /api/v1/channels/{id}/messages` at fixed RPS. Measures send latency + WS `MESSAGE_CREATE` receipt (e2e) and fanout. Requires `PL_CHANNEL_ID`. Compare **DM/small channel vs large channel**. |
 | `docker_stats_sample.sh` | Sample `docker stats` during a run. |
 
@@ -67,7 +67,7 @@ PL_WS_URL=ws://localhost:8000/gateway PL_BASE_URL=http://localhost:8000/api/v1 \
 ## What drives cost (code paths)
 
 - **Per message (send):** access/filter checks; **AES-256-GCM encrypt** (`ENC:v:...`, AAD = message id) when encryption enabled; **BLAKE2b blind index** (whole content + per-token search indexes); DB transaction (insert message, update conversation, delete/insert token rows, insert status, attachments); **write-time search indexing** (FTS delete+insert) when enabled; notification scheduling; cache/Valkey updates (`src/core/messaging/services/message/send.py`, `repositories/message.py`, `core/search/indexer/sqlite_fts.py`). Fanout: server channels filter recipients by per-member `channels.view` permission (`messages_crud/broadcast._resolve_recipients`); the dispatcher sends per target connection with JSON serialize and, when enabled, per-connection zlib (`api/websocket/dispatcher.py`, `connection.py`).
-- **Per login:** Argon2id password verify (dominant CPU + 64 MiB transient per hash at defaults `t=3, m=65536 KiB, p=2`), plus blind-index lookups/throttle bookkeeping, session/token creation, device/IP tracking, audit (`src/core/auth/managers/session.py`, `utils/encryption`).
+- **Per login:** Argon2id password verify (dominant CPU + 64 MiB transient per hash at defaults `t=3, m=65536 KiB, p=2`), plus blind-index lookups/throttle bookkeeping, session/token creation, device/IP tracking, audit (`src/core/auth/managers/session/login.py`, `src/utils/encryption/core/password.py`).
 - **Per connected user:** 1–5 WS connections/user, heartbeat every 45 s, optional per-connection compression context; outbound budget 120 events/min/connection. Last disconnect persists offline and fans presence/typing updates to relevant users (`api/websocket/gateway.py`, `core/presence`).
 - **Default stack RAM sharing:** backend + Postgres + Valkey + RustFS + **ClamAV** (+ nginx/backup) share host memory; ClamAV signature DB is a notable baseline on small hosts.
 

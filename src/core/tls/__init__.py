@@ -22,6 +22,22 @@ from typing import Any, List, Optional, Tuple
 import utils.config as config
 import utils.logger as logger
 
+from src.runtime_paths import RuntimePathError, config_base_dir, resolve_config_path
+
+from .chain_validation import (
+    TLSChainError,
+    invalidate_validation_cache,
+    validate_certificate_file,
+)
+from .path_validation import TLSPathError, validate_config_path_tokens
+from .ssl_settings import (
+    SECURE_CIPHERS,
+    TLSHardeningError,
+    hardened_ssl_kwargs,
+    validate_cipher_string,
+    validate_min_tls_version,
+)
+
 try:
     import fcntl
 except ImportError:
@@ -37,28 +53,22 @@ class TLSConfigError(RuntimeError):
 
 
 def get_default_cert_dir() -> Path:
-    """Get the default certificate directory."""
-    return Path.home() / ".plexichat" / "certs"
+    """Get the default certificate directory (platform config base)."""
+    return config_base_dir() / "certs"
 
 
-def _normalize_path(path: str) -> str:
+def _normalize_path(path: str, key: str = "tls.path") -> str:
     raw = str(path)
-    expanded = os.path.expanduser(raw)
-    normalized = os.path.abspath(expanded)
-    # A bare relative filename (e.g. "cert.pem") resolves against the
-    # process working directory, which is fragile for a service: systemd and
-    # containers start with a different cwd than an interactive shell, so the
-    # certificate lands somewhere unexpected (Agent 33 F7). This is not a
-    # crash (``abspath`` always yields a non-empty parent), but surfacing the
-    # resolved location lets operators spot a misconfigured path instead of
-    # silently writing key material relative to a moving target.
-    if not os.path.isabs(expanded):
+    if not os.path.isabs(os.path.expanduser(raw)):
         logger.warning(
-            f"Relative TLS path '{raw}' resolved against the process working "
-            f"directory to '{normalized}'; prefer an absolute path or the "
-            f"default cert_dir so certificate locations do not depend on cwd."
+            f"Relative TLS path '{raw}' is resolved against the platform "
+            f"config directory, not the process working directory, so "
+            f"certificate locations stay stable under systemd and containers."
         )
-    return normalized
+    try:
+        return str(resolve_config_path(key, raw, base=config_base_dir()))
+    except RuntimePathError as exc:
+        raise TLSConfigError(str(exc)) from exc
 
 
 def _ensure_parent_dir(path: str) -> None:
@@ -154,15 +164,29 @@ def ensure_certificates(
 
     cert_source = cert_path or tls_config.get("cert_path")
     key_source = key_path or tls_config.get("key_path")
+    # Reject config-driven traversal/control tokens *before* abspath collapses
+    # them. Otherwise a 'tls.cert_path' of '../../etc/x.key' would silently
+    # direct key material to (or read it from) an arbitrary location.
+    for source, field in (
+        (cert_source, "tls.cert_path"),
+        (key_source, "tls.key_path"),
+    ):
+        if source is not None:
+            try:
+                validate_config_path_tokens(source, field=field)
+            except TLSPathError as exc:
+                raise TLSConfigError(str(exc)) from exc
     cert_path = _normalize_path(
         cert_source
         if isinstance(cert_source, str) and cert_source
-        else str(cert_dir / "server.crt")
+        else str(cert_dir / "server.crt"),
+        key="tls.cert_path",
     )
     key_path = _normalize_path(
         key_source
         if isinstance(key_source, str) and key_source
-        else str(cert_dir / "server.key")
+        else str(cert_dir / "server.key"),
+        key="tls.key_path",
     )
 
     validity_days = _validate_validity_days(tls_config.get("cert_days", validity_days))
@@ -189,6 +213,10 @@ def ensure_certificates(
         hostname,
         preserved_sans=preserved_sans,
     )
+    # A regenerated certificate must never be validated through an entry cached
+    # for the previous material at the same path. The content digest already
+    # changes the cache key; clearing makes the invalidation explicit.
+    invalidate_validation_cache()
 
     logger.warning("=" * 60)
     logger.warning("SECURITY WARNING: Using self-signed TLS certificate!")
@@ -413,28 +441,46 @@ def _generate_self_signed_cert(
     logger.info(f"Generated self-signed certificate valid for {validity_days} days")
 
 
-def get_ssl_context(cert_path: str, key_path: str):
+def get_ssl_context(
+    cert_path: str,
+    key_path: str,
+    *,
+    min_version: Any = None,
+    ciphers: Optional[str] = None,
+) -> dict:
     """
-    Create an SSL context for use with uvicorn.
+    Create hardened SSL settings for uvicorn.
 
     Args:
         cert_path: Path to certificate file
         key_path: Path to private key file
+        min_version: Optional minimum TLS version (must be TLS 1.2 or newer)
+        ciphers: Optional operator cipher list (weak ciphers are rejected)
 
     Returns:
-        SSL context dictionary for uvicorn
+        SSL settings dictionary for uvicorn. ``ssl_context_factory`` is the
+        part that actually enforces the TLS floor, server cipher preference,
+        disabled compression and the refusal of legacy renegotiation; uvicorn's
+        own context builder leaves those at insecure OpenSSL defaults.
     """
-    cert_path = _normalize_path(cert_path)
-    key_path = _normalize_path(key_path)
+    for source, field in ((cert_path, "tls.cert_path"), (key_path, "tls.key_path")):
+        try:
+            validate_config_path_tokens(source, field=field)
+        except TLSPathError as exc:
+            raise TLSConfigError(str(exc)) from exc
+    cert_path = _normalize_path(cert_path, key="tls.cert_path")
+    key_path = _normalize_path(key_path, key="tls.key_path")
     if not os.path.exists(cert_path):
         raise FileNotFoundError(f"Certificate not found: {cert_path}")
     if not os.path.exists(key_path):
         raise FileNotFoundError(f"Private key not found: {key_path}")
 
-    return {
-        "ssl_certfile": cert_path,
-        "ssl_keyfile": key_path,
-    }
+    try:
+        return hardened_ssl_kwargs(
+            cert_path, key_path, min_version=min_version, ciphers=ciphers
+        )
+    except TLSHardeningError as exc:
+        raise TLSConfigError(str(exc)) from exc
 
 
 def is_tls_enabled() -> bool:
@@ -470,15 +516,53 @@ def get_tls_config() -> dict:
                 "refusing to start without HTTPS"
             )
 
-        cert_path = _normalize_path(cert_path)
-        key_path = _normalize_path(key_path)
+        # Validate the *raw* config strings before abspath collapses '..'.
+        # get_ssl_context/validate_certificate_file run on the resolved path
+        # and would otherwise follow a traversal to an arbitrary file.
+        for source, field in (
+            (cert_path, "tls.cert_path"),
+            (key_path, "tls.key_path"),
+        ):
+            try:
+                validate_config_path_tokens(source, field=field)
+            except TLSPathError as exc:
+                raise TLSConfigError(str(exc)) from exc
+
+        cert_path = _normalize_path(cert_path, key="tls.cert_path")
+        key_path = _normalize_path(key_path, key="tls.key_path")
 
         if not os.path.isfile(cert_path):
             raise TLSConfigError(f"TLS certificate not found: {cert_path}")
         if not os.path.isfile(key_path):
             raise TLSConfigError(f"TLS private key not found: {key_path}")
 
-    return get_ssl_context(cert_path, key_path)
+    # A certificate that parses but cannot be verified is no identity at all.
+    # Validate the chain/SAN (and any configured pin) before startup continues;
+    # parse errors and malformed material are refusals, not warnings.
+    configured_hostname = tls_config.get("hostname")
+    raw_pins = tls_config.get("pins") or ()
+    pins = tuple(raw_pins) if isinstance(raw_pins, (list, tuple)) else ()
+    try:
+        validate_certificate_file(cert_path, hostname=configured_hostname, pins=pins)
+    except TLSChainError as exc:
+        raise TLSConfigError(f"TLS certificate failed validation: {exc}") from exc
+
+    # Validate protocol/cipher overrides from configuration before they reach
+    # the SSL context. A weak override aborts startup instead of silently
+    # lowering the floor (fail closed).
+    try:
+        min_version = validate_min_tls_version(tls_config.get("min_version"))
+        ciphers = (
+            validate_cipher_string(tls_config["ciphers"])
+            if "ciphers" in tls_config
+            else SECURE_CIPHERS
+        )
+    except TLSHardeningError as exc:
+        raise TLSConfigError(str(exc)) from exc
+
+    return get_ssl_context(
+        cert_path, key_path, min_version=min_version, ciphers=ciphers
+    )
 
 
 __all__ = [

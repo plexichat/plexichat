@@ -8,8 +8,15 @@ above 2^53, so the responses now carry decimal strings (project convention).
 
 import asyncio
 from types import SimpleNamespace
+from typing import cast
 
-BIG = 9007199254740993  # past 2^53: a JSON number would lose precision
+from fastapi import Request
+
+from src.api.schemas.common import SnowflakeIDParam
+
+BIG = SnowflakeIDParam(
+    9007199254740993
+)  # past 2^53: a JSON number would lose precision
 
 
 def test_reindex_conversation_stringifies_conversation_id(monkeypatch):
@@ -24,12 +31,18 @@ def test_reindex_conversation_stringifies_conversation_id(monkeypatch):
     monkeypatch.setattr(
         reindex_routes, "require_admin_permission", lambda request, perm: 1
     )
+    monkeypatch.setattr(
+        reindex_routes, "require_approved_request", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        reindex_routes, "require_destructive_confirmation", lambda *a, **k: None
+    )
     monkeypatch.setattr(reindex_routes, "_require_search_ready", lambda: None)
     monkeypatch.setattr(reindex_routes.search_module, "_manager", _Manager())
 
     body = asyncio.run(
         reindex_routes.reindex_conversation(
-            request=SimpleNamespace(), conversation_id=BIG, body=None
+            request=cast(Request, SimpleNamespace()), conversation_id=BIG, body=None
         )
     )
 
@@ -55,11 +68,14 @@ def test_get_feature_settings_stringifies_server_id(monkeypatch):
 
     monkeypatch.setattr(artifact_routes, "check_host_restriction", lambda request: None)
     monkeypatch.setattr(artifact_routes, "get_admin_from_token", lambda request: 1)
+    monkeypatch.setattr(
+        artifact_routes, "require_admin_permission", lambda request, perm: 1
+    )
     monkeypatch.setattr(artifact_routes, "_get_manager", _artifact_manager)
 
     body = asyncio.run(
         artifact_routes.admin_get_feature_settings(
-            feature="voice", server_id=BIG, request=SimpleNamespace()
+            feature="voice", server_id=BIG, request=cast(Request, SimpleNamespace())
         )
     )
 
@@ -81,7 +97,7 @@ def test_set_feature_settings_stringifies_server_id(monkeypatch):
         artifact_routes.admin_set_feature_settings(
             feature="voice",
             body={"server_id": BIG, "settings": {}},
-            request=SimpleNamespace(),
+            request=cast(Request, SimpleNamespace()),
         )
     )
 
@@ -110,7 +126,7 @@ def test_set_feature_settings_accepts_decimal_string_server_id(monkeypatch):
         artifact_routes.admin_set_feature_settings(
             feature="voice",
             body={"server_id": str(BIG), "settings": {}},
-            request=SimpleNamespace(),
+            request=cast(Request, SimpleNamespace()),
         )
     )
 

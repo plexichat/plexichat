@@ -7,7 +7,6 @@ allowed absolute http(s) URL or a strictly-shaped server-relative media path
 is rejected.
 """
 
-import ipaddress
 import unicodedata
 from typing import Optional
 from urllib.parse import urlparse, urlunparse
@@ -16,6 +15,8 @@ try:
     import utils.config as config
 except ImportError:
     config = None
+
+from src.core.security.hardening import HardeningViolation, require_http_url
 
 from .constants import (
     MAX_URL_LENGTH,
@@ -129,11 +130,17 @@ def validate_url(url: str, field_name: str = "url") -> str:
             return url
         url = base.rstrip("/") + url
 
-    # Must be http or https (absolute URLs only from here on)
-    if not (url.lower().startswith("http://") or url.lower().startswith("https://")):
+    # Must be http(s), absolute, with a host and no embedded credentials.
+    # Delegate to the shared hardening primitive so this rule cannot drift
+    # from the rest of the codebase (which already rejects user:pass@host).
+    try:
+        url = require_http_url(url, field_name)
+    except HardeningViolation as exc:
         raise InvalidUrlError(
-            f"URL must use http or https protocol in {field_name}", url
-        )
+            f"URL must be an absolute http(s) URL without credentials "
+            f"in {field_name}: {exc}",
+            url,
+        ) from exc
 
     # Normalise internationalised (non-ASCII) hostnames to punycode so IDN
     # sites pass the ASCII shape check and resolve correctly downstream.
@@ -162,63 +169,33 @@ def validate_url(url: str, field_name: str = "url") -> str:
     if not URL_PATTERN.match(url):
         raise InvalidUrlError(f"Invalid URL format in {field_name}", url)
 
-    # SSRF check: delegate to the centralised URLValidator which resolves
-    # DNS and blocks private/loopback/link-local/multicast/unspecified
-    # ranges. Strict fallback if the security module is unavailable.
+    # SSRF check: delegate the entire IP-range policy to the centralised
+    # URLValidator. It resolves DNS and rejects every non-public range:
+    # loopback, link-local, multicast, reserved, RFC 6598 CGNAT, deprecated
+    # IPv6 site-local, NAT64 and IPv4-mapped equivalents. Do not reimplement
+    # any of that policy here -- raw `ipaddress` predicates silently miss
+    # 100.64.0.0/10, 64:ff9b::/96 and ::ffff:100.64.0.1. If the central gate
+    # is unavailable (or rejects the URL), refuse the URL rather than falling
+    # back to a hand-rolled, divergent range check.
     try:
         from src.utils.security import URLValidator
-
-        URLValidator().validate_url_for_request(url)
-    except (ImportError, ModuleNotFoundError):
-        import utils.logger as _url_logger
-
+    except Exception as exc:
         try:
+            import utils.logger as _url_logger
+
             _url_logger.critical(
-                "src.utils.security.URLValidator unavailable; "
-                "falling back to raw IP literal block in embed "
-                "validation. Install src.utils.security to enable "
-                "DNS-based SSRF protection."
+                "src.utils.security.URLValidator unavailable; refusing URL "
+                "in embed validation. Install src.utils.security to enable "
+                "the central SSRF gate."
             )
-        except Exception as config_error:
-            # Fail closed on the DNS policy above; record why the config could
-            # not be read so the operator can fix it.
-            import utils.logger as logger
+        except Exception:
+            pass
+        raise InvalidUrlError(
+            f"SSRF gate unavailable for {field_name}; refusing URL", url
+        ) from exc
 
-            logger.debug(f"URL validation config unavailable: {config_error}")
-
-        _urlparse = urlparse
-        parsed_host = _urlparse(url).hostname or ""
-        if parsed_host:
-            # Strip IPv6 brackets if present.
-            bare = parsed_host.strip("[]")
-            try:
-                ip = ipaddress.ip_address(bare)
-                if (
-                    ip.is_private
-                    or ip.is_loopback
-                    or ip.is_link_local
-                    or ip.is_reserved
-                    or ip.is_multicast
-                    or ip.is_unspecified
-                ):
-                    raise InvalidUrlError(
-                        f"Private/reserved IP literal not allowed in {field_name}",
-                        url,
-                    )
-            except ValueError:
-                # Not an IP — likely a DNS hostname. Refuse tricky
-                # literal-looking names ourselves.
-                if bare.lower() in {
-                    "localhost",
-                    "localhost.localdomain",
-                    "local",
-                    "ip6-localhost",
-                    "ip6-loopback",
-                } or bare.lower().endswith((".local", ".internal")):
-                    raise InvalidUrlError(
-                        f"Localhost-like hostname not allowed in {field_name}",
-                        url,
-                    )
+    try:
+        URLValidator().validate_url_for_request(url)
     except ValueError as ssrf_exc:
         raise InvalidUrlError(f"URL failed SSRF check in {field_name}: {ssrf_exc}", url)
 

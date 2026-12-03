@@ -12,8 +12,22 @@ from typing import Optional, Tuple
 from .models import StorageBackend, SignedUrl
 from .exceptions import MediaError, SignatureInvalidError, SignatureExpiredError
 from .security import UrlSigner
+from .security.signing import MAX_SIGNED_URL_EXPIRY_SECONDS
+
+# This module logs through a plain ``logging.getLogger(__name__)`` logger, not
+# ``AppLogger``, so it never receives the on-disk ``SanitizingFilter``. The
+# ``file.filename`` logged on the S3-signing fallback path is caller-supplied
+# and upload sanitisation only drops C0/DEL, leaving U+0085 (NEL), U+2028/U+2029
+# and bidi controls intact. Those are line breaks / invisible direction changes
+# for log shippers and the admin log viewer, so one crafted filename can forge
+# extra entries in the captured disk/SIEM log (CWE-117). Install the same
+# sink-level guard ``AppLogger`` uses so every line from this module is
+# neutralised; the guard escapes control characters visibly rather than dropping
+# them, keeping audit content readable.
+from src.utils.common_utils.utils.logger.core import SanitizingFilter
 
 logger = logging.getLogger(__name__)
+logger.addFilter(SanitizingFilter())
 
 # Keys that must never be used to sign URLs - they are publicly known.
 _INSECURE_SIGNING_KEYS = {
@@ -76,6 +90,24 @@ class _SigningMixin:
         file = self.get_file(file_id)
         if not file:
             raise MediaError("File not found")
+
+        # A caller-supplied user_id means this URL MUST be bound to that
+        # viewer: the HMAC embeds uid and the media proxy route rechecks
+        # per-file access on every use. A native S3 presigned URL is an
+        # unbound bearer credential - it carries no uid and bypasses the
+        # app's access checks entirely, so anyone holding it gets the bytes.
+        # Never degrade a viewer-bound signing request to one. Route it
+        # through the proxy instead; native presigning stays available only
+        # for explicitly public (uid-less) callers such as remote transcription
+        # providers.
+        if user_id is not None:
+            return self._url_signer.sign_url(
+                f"/api/v1/media/attachments/{file.filename}",
+                file_id,
+                expires_in=expires_in,
+                user_id=user_id,
+            )
+
         storage = self._get_storage_by_backend(file.storage_backend.value)
         is_encrypted = storage.is_encrypted(file.storage_path)
 
@@ -87,8 +119,17 @@ class _SigningMixin:
 
         if file.storage_backend == StorageBackend.S3:
             if hasattr(storage, "generate_presigned_url"):
+                # Native presigned URLs are unbound bearer credentials:
+                # they bypass the proxy route's TTL gate entirely, so the
+                # ceiling has to be applied at mint time as well. Bound the
+                # native presign lifetime too: an unbounded ``expires_in``
+                # would mint a direct-to-S3 bearer credential valid for
+                # years. Only clamp downwards so a negative value still
+                # produces an already-expired URL.
+                requested_expiry = expires_in or 3600
+                presign_expiry = min(requested_expiry, MAX_SIGNED_URL_EXPIRY_SECONDS)
                 url = storage.generate_presigned_url(
-                    file.storage_path, expires_in or 3600, params=params
+                    file.storage_path, presign_expiry, params=params
                 )
                 if not url:
                     raise RuntimeError(
@@ -96,7 +137,7 @@ class _SigningMixin:
                     )
                 return SignedUrl(
                     url=url,
-                    expires_at=int(time.time() * 1000) + ((expires_in or 3600) * 1000),
+                    expires_at=int(time.time() * 1000) + (presign_expiry * 1000),
                     signature="native",
                     file_id=file_id,
                 )

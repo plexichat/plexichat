@@ -28,12 +28,18 @@ CREATE TABLE IF NOT EXISTS webhook_retry_queue (
     response_status INTEGER,
     delivered_at INTEGER,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- Bounded claim lease: owner token + expiry (see webhooks/retry.py).
+    claimed_by TEXT,
+    lease_expires_at INTEGER
 );
 
 -- Webhook retry queue indexes
 CREATE INDEX IF NOT EXISTS idx_wh_retry_webhook ON webhook_retry_queue(webhook_id);
 CREATE INDEX IF NOT EXISTS idx_wh_retry_next ON webhook_retry_queue(next_retry_at);
+-- Retry worker filters status and orders by next_retry_at.
+CREATE INDEX IF NOT EXISTS idx_wh_retry_status_next
+    ON webhook_retry_queue(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_wh_retry_status ON webhook_retry_queue(status);
 
 -- Push notification tokens table
@@ -58,7 +64,24 @@ CREATE TABLE IF NOT EXISTS push_tokens (
 -- Push tokens indexes
 CREATE INDEX IF NOT EXISTS idx_push_token_user ON push_tokens(user_id);
 CREATE INDEX IF NOT EXISTS idx_push_token_platform ON push_tokens(platform);
+-- Push fan-out filters platform and user.
+CREATE INDEX IF NOT EXISTS idx_push_token_platform_user
+    ON push_tokens(platform, user_id);
 CREATE INDEX IF NOT EXISTS idx_push_token_index ON push_tokens(token_index);
+
+-- Cross-node push delivery claims. delivery_key is a primary key, so an
+-- insert-or-ignore is an atomic single-winner claim shared by every
+-- worker using this database. expires_at is epoch MILLISECONDS: an
+-- undelivered lease is reclaimed once it lapses, while a completed claim
+-- is retained (then pruned) so a replayed event cannot re-deliver.
+CREATE TABLE IF NOT EXISTS push_delivery_claims (
+    delivery_key TEXT PRIMARY KEY,
+    claimed_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_push_delivery_claims_expires
+    ON push_delivery_claims(expires_at);
 
 -- Last chat tracking table
 CREATE TABLE IF NOT EXISTS user_last_chat (

@@ -260,6 +260,55 @@ class TestStashUploadRoute:
         )
         assert resp.status_code == 413, resp.text
 
+    def test_upload_caps_http_body_before_buffering(self, monkeypatch):
+        """The encoded ceiling must be enforced while streaming the body.
+
+        A Pydantic body parameter used to let FastAPI buffer the whole JSON
+        document (including an arbitrarily large base64 ``content`` field)
+        before the route's ceiling ran. Drive the handler with a streaming
+        request and prove it aborts at the first over-limit chunk instead of
+        draining the payload into memory.
+        """
+        import asyncio
+
+        from fastapi import HTTPException, Request
+
+        import src.api.routes.suite.stash as stash_pkg
+        from src.api.routes.suite.stash import uploads as uploads_mod
+
+        monkeypatch.setattr(stash_pkg, "MAX_UPLOAD_ENCODED_LEN", 128)
+        monkeypatch.setattr(uploads_mod, "_STASH_BODY_JSON_OVERHEAD", 64)
+        # HTTP body ceiling = 128 + 64 = 192 bytes.
+
+        chunks = [b"x" * 64] * 20
+        delivered = []
+
+        async def receive():
+            if len(delivered) >= len(chunks):
+                payload, more = b"", False
+            else:
+                payload, more = chunks[len(delivered)], True
+            delivered.append(payload)
+            return {"type": "http.request", "body": payload, "more_body": more}
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/suite/stash/upload",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+            },
+            receive,
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(uploads_mod.upload_file(request=request, current_user=None))
+        assert exc.value.status_code == 413
+        # Three 64-byte chunks reach the ceiling exactly; the fourth crosses
+        # it and aborts. The remaining body is never requested at all.
+        assert len(delivered) == 4
+
     def test_upload_rejects_oversized_base64_payload(
         self, stash_media_dir, test_client, stash_enabled, auth_manager, monkeypatch
     ):
@@ -286,6 +335,43 @@ class TestShareLinkDownloadRoute:
     """``POST /suite/stash/share-links/download`` wires share links into the
     existing download-ticket redeem flow, so a link granting ``download``
     actually lets a recipient fetch bytes."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_share_link_budgets(self, monkeypatch):
+        """Give the credential budgets a working, isolated shared counter.
+
+        Both the share-link verify gate and the download-ticket redeem gate
+        are fail-closed namespaces: with no Valkey backend in the test
+        process ``check_rate_limit`` denies every attempt, so these route
+        tests would see 429 rather than the download behaviour under test.
+        Install a per-test in-process shared-store double and let the real
+        limiter (real limits, real key derivation, real fail-closed logic)
+        run against it. Nothing is disabled or relaxed: a test that actually
+        exhausts the budget still gets 429.
+        """
+        from src.core.database.cache import rate_limit as rate_limit_mod
+
+        class _Counters:
+            def __init__(self):
+                self.values = {}
+
+            def eval_lua(self, script, keys, args):
+                key = keys[0]
+                self.values[key] = self.values.get(key, 0) + 1
+                return self.values[key]
+
+            def keys(self, pattern):
+                prefix = pattern[:-1] if pattern.endswith("*") else pattern
+                return [k for k in self.values if k.startswith(prefix)]
+
+            def delete(self, *keys):
+                for key in keys:
+                    self.values.pop(key, None)
+
+        counters = _Counters()
+        monkeypatch.setattr(rate_limit_mod, "get_client", lambda: counters)
+        monkeypatch.setattr(rate_limit_mod, "is_available", lambda: True)
+        yield
 
     def _create_link(self, test_client, token, item_id, **kwargs):
         resp = test_client.post(

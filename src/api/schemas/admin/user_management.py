@@ -5,6 +5,7 @@ User management schemas.
 from typing import List, Optional, Union
 from datetime import datetime
 from pydantic import BaseModel, Field, ConfigDict
+from ..common import SnowflakeID
 
 
 class UserTierUpdate(BaseModel):
@@ -136,7 +137,26 @@ class ScheduledDeletionListResponse(BaseModel):
 class ForceLogoutRequest(BaseModel):
     """Request to force logout a user."""
 
-    user_id: str = Field(..., description="User ID to logout")
+    user_id: SnowflakeID = Field(..., description="User ID to logout")
+    # Revoking another account's sessions disables it exactly like lock-user,
+    # so require the acting admin's current password just like the sibling
+    # access-token create/rotate routes in this module. Optional at the schema
+    # level so older clients receive a uniform 401 step-up error instead of a
+    # 422; the route enforces it server-side. Same 200-char ceiling as every
+    # other admin password field so no unbounded value reaches the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
+
+
+class LogoutAllRequest(BaseModel):
+    """Request to invalidate every active session on the platform."""
+
+    # The site-wide purge is at least as destructive as the per-user
+    # force-logout above, so it requires the same fresh-password step-up.
+    # Optional at the schema level so older clients that post no body (or an
+    # empty one) still parse and receive a uniform 401 step-up error instead
+    # of a 422; the route enforces it server-side. Same 200-char ceiling as
+    # every other admin password field so no unbounded value reaches the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class ForceUsernameChangeRequest(BaseModel):
@@ -151,9 +171,12 @@ class ForceUsernameChangeRequest(BaseModel):
 class UserLockRequest(BaseModel):
     """Request to lock/suspend a user account."""
 
-    user_id: str = Field(..., description="User ID to lock")
+    user_id: SnowflakeID = Field(..., description="User ID to lock")
     duration_seconds: Optional[int] = Field(
-        None, description="Lock duration in seconds (null for permanent)"
+        None,
+        ge=1,
+        le=31_536_000,
+        description="Lock duration in seconds (null for permanent, max one year)",
     )
 
 

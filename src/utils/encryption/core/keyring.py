@@ -48,6 +48,61 @@ _PEPPER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_RETRY_SECONDS = 0.02
 
+# A KEK change must NEVER invalidate the whole shared Valkey keyspace. Every
+# worker uses the same prefixed keyspace, so a bare ``*`` pattern SCANs
+# and DELs the coordination state of the entire fleet: Snowflake node-id leases
+# (``snowflake:node-lease:*``), distributed locks (``lock:*``), rate-limit
+# buckets (``ratelimit:*``), OTP replay claims (``admin_otp_claim:*``) and
+# gateway/presence leases. Losing those mid-rotation lets two workers claim the
+# same snowflake id, breaks mutual exclusion and drops live credentials. Only
+# read-cache namespaces that can hold decrypted key material are dropped; this
+# tuple is fixed and small, so no caller can widen the scope at runtime.
+_KEK_CACHE_INVALIDATION_PREFIXES = (
+    "cache:",
+    "token_verify:",
+    "user_data:",
+    "user_by_username:",
+    "user_profile:",
+    "current_user_api:",
+)
+
+
+# A KEK prefix is a literal namespace segment spliced into a shared Valkey
+# SCAN pattern. Bound its length and refuse glob metacharacters so a crafted
+# or misconfigured prefix cannot widen the keyspace or mint unbounded distinct
+# keys on every worker. ``prefix`` already ends in ``:``, so the pattern is
+# anchored to a complete literal namespace segment (no neighbour over-match).
+_MAX_KEK_CACHE_PREFIX_CHARS = 64
+_KEK_GLOB_METACHARS = frozenset("*?[]\\")
+
+
+def _kek_cache_prefix_pattern(prefix: str) -> str:
+    """Return a bounded, glob-safe, namespace-anchored KEK SCAN pattern."""
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("KEK cache prefix must be a non-empty string")
+    if len(prefix) > _MAX_KEK_CACHE_PREFIX_CHARS:
+        raise ValueError(f"KEK cache prefix too long: {prefix!r}")
+    if any(ch in prefix for ch in _KEK_GLOB_METACHARS):
+        raise ValueError(f"KEK cache prefix carries glob metacharacters: {prefix!r}")
+    if not prefix.endswith(":"):
+        raise ValueError(f"KEK cache prefix is not namespace-anchored: {prefix!r}")
+    return f"{prefix}*"
+
+
+def _invalidate_kek_bound_cache() -> int:
+    """Drop KEK-sensitive cache keys only, never the shared keyspace.
+
+    Returns the total number of entries invalidated. Cache invalidation is
+    best effort here: the decryption failure itself is the fail-closed
+    decision, so a partial failure still returns what was cleared.
+    """
+    from src.core.database import invalidate_pattern
+
+    total = 0
+    for prefix in _KEK_CACHE_INVALIDATION_PREFIXES:
+        total += int(invalidate_pattern(_kek_cache_prefix_pattern(prefix)) or 0)
+    return total
+
 
 class Keyring:
     """
@@ -349,11 +404,17 @@ class Keyring:
 
             # If keyring decryption fails, the server cannot operate safely.
             try:
-                from src.core.database import invalidate_pattern
+                # Drop ONLY the bounded, KEK-sensitive read-cache namespaces.
+                # A bare ``*`` pattern would SCAN/DEL the shared keyspace
+                # (Snowflake node-id leases, distributed locks, rate-limit
+                # buckets, OTP replay claims, gateway/presence leases) on every
+                # worker that sees a KEK mismatch mid-rotation. There is no
+                # full-keyspace fallback: the decryption failure itself is the
+                # fail-closed decision.
+                count = _invalidate_kek_bound_cache()
 
-                count = invalidate_pattern("*")
                 logger.warning(
-                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys."
+                    f"KEK change detected or keyring corrupted. Invalidated {count} cache keys in bounded cache namespaces."
                 )
             except Exception as ce:
                 logger.error(
@@ -651,7 +712,16 @@ class Keyring:
         return self._with_file_lock(_impl)
 
     def get_key(self, version: Optional[int] = None) -> Tuple[int, bytes]:
-        """Get a specific key version or the current one."""
+        """Get a specific key version or the current one.
+
+        Read-only fast path: once key material is loaded it is immutable
+        (rotation only adds new versions), so a plain dict lookup is enough.
+        Taking the thread + file lock here made every row of a batch decrypt
+        open and flock the lock file just to read an already-cached key.
+        """
+        v = version if version is not None and version != 0 else self.current_version
+        if self.keys and v in self.keys:
+            return v, self.keys[v]
 
         def _get_key_impl():
             if not self.keys:

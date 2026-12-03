@@ -20,6 +20,7 @@ from src.utils.encryption import EncryptionManager
 from src.core.base import timestamp_ms, generate_id
 
 from ._lazy import _get_auth_manager
+from .tokens import is_expired
 
 
 def generate_passkey_registration_options(
@@ -174,6 +175,23 @@ class AuthenticationOptions:
     options_dict: Dict[str, Any]
 
 
+def _is_genuine_challenge_owner(owner_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` owner id from the authoritative row proves owner.
+
+    ``verify_registration`` used a loose ``challenge_row["user_id"] != user_id``
+    comparison against the authoritative ``auth_passkey_challenges.user_id``
+    column. A malformed-but-coercible value there (a float id such as ``7.0``,
+    or ``True``) compares equal to a *different* caller's genuine integer id,
+    so that caller is treated as the challenge owner and can complete WebAuthn
+    registration on a challenge issued to somebody else. Require a genuine
+    integer from the row and fail closed otherwise. ``type()`` (not
+    ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(owner_id) is not int:
+        return False
+    return owner_id == int(user_id)
+
+
 class PasskeyManager:
     """Manages WebAuthn/FIDO2 passkey operations."""
 
@@ -188,6 +206,12 @@ class PasskeyManager:
         self._crypto = crypto if crypto is not None else EncryptionManager()
         self._config = config.get("authentication", {}).get("passkeys", {})
         self._challenge_ttl = self._config.get("challenge_ttl_seconds", 300)
+        # Schema bootstrap is a one-time cost: table/index DDL plus the two
+        # ``column_exists`` catalogue probes used to run on every challenge
+        # issuance (both the registration and authentication-options routes).
+        # The schema is process-lifetime stable, so remember the first success
+        # and skip the roundtrips on subsequent calls.
+        self._tables_ensured = False
 
         # Get RP configuration
         # SECURITY/CONFIG: rp_id and origin MUST be set explicitly for
@@ -233,8 +257,10 @@ class PasskeyManager:
         return WEBAUTHN_AVAILABLE
 
     def _ensure_tables(self) -> None:
-        """Ensure passkey tables exist."""
+        """Ensure passkey tables exist (once per manager instance)."""
         if not WEBAUTHN_AVAILABLE:
+            return
+        if self._tables_ensured:
             return
 
         self._db.execute(
@@ -304,6 +330,8 @@ class PasskeyManager:
                 logger.debug(
                     "Passkey column %s on auth_users left as-is", column, exc_info=True
                 )
+
+        self._tables_ensured = True
 
     def generate_registration_options(
         self,
@@ -408,10 +436,20 @@ class PasskeyManager:
         if not challenge_row:
             raise ValueError("Invalid or expired challenge")
 
-        if challenge_row["expires_at"] < self._get_timestamp():
+        # Fail closed on the stored expiry exactly like verify_email/reset_password:
+        # a raw ``<`` comparison treats a corrupt, units-mismatched (seconds
+        # instead of ms), non-numeric, or out-of-range (beyond the year-2100
+        # ceiling) expiry as "not yet expired", keeping a short-lived ceremony
+        # challenge live indefinitely (or raising a 500 on a non-numeric value).
+        # Route it through ``is_expired`` (bounded, fail-closed parse) instead.
+        if is_expired(challenge_row["expires_at"], self._get_timestamp()):
             raise ValueError("Challenge expired")
 
-        if challenge_row["user_id"] != user_id:
+        # SECURITY: a coercible-but-non-int owner id (7.0 / True) compares
+        # equal to a stranger's genuine int id and used to pass this
+        # challenge-ownership gate. Only a genuine int from the
+        # authoritative row may attest to challenge ownership.
+        if not _is_genuine_challenge_owner(challenge_row["user_id"], user_id):
             raise ValueError("Challenge user mismatch")
 
         challenge = challenge_row["challenge"]
@@ -435,7 +473,15 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        # SEC-221: bool is an int subclass. Without the explicit bool
+        # exclusion a wrapper reporting True fails open and registers a
+        # credential for a challenge that LOST the single-winner claim.
+        if (
+            not isinstance(consume_rowcount, int)
+            or isinstance(consume_rowcount, bool)
+            or consume_rowcount < 1
+        ):
             raise ValueError("Challenge already used")
 
         credential_id = self._base64url_encode(verification.credential_id)
@@ -530,8 +576,14 @@ class PasskeyManager:
         probe = username.strip() if isinstance(username, str) else username
         if probe:
             email_index = self._crypto.blind_index(probe, "user_email")
+            # Registration permits exactly one account per LOWER(username),
+            # and both password-login paths resolve the principal with
+            # LOWER(username) = LOWER(?). Match that rule here: a differently
+            # cased spelling of the same stored name must find its real
+            # passkeys instead of taking the unknown-user dummy-credential
+            # branch (which made discovery disagree with every other auth path).
             user_row = self._db.fetch_one(
-                "SELECT id, webauthn_user_handle FROM auth_users WHERE username = ? OR email_index = ?",
+                "SELECT id, webauthn_user_handle FROM auth_users WHERE LOWER(username) = LOWER(?) OR email_index = ?",
                 (probe, email_index),
             )
             if user_row:
@@ -631,7 +683,10 @@ class PasskeyManager:
         if not challenge_row:
             raise ValueError("Invalid or expired challenge")
 
-        if challenge_row["expires_at"] < self._get_timestamp():
+        # Fail closed on the stored expiry (same bounded ``is_expired`` gate as
+        # registration): a corrupt/out-of-range expiry must not leave an auth
+        # ceremony challenge live, and a non-numeric value must deny cleanly.
+        if is_expired(challenge_row["expires_at"], self._get_timestamp()):
             raise ValueError("Challenge expired")
 
         challenge = challenge_row["challenge"]
@@ -666,7 +721,15 @@ class PasskeyManager:
             "UPDATE auth_passkey_challenges SET used = 1 WHERE id = ? AND used = 0",
             (challenge_row["id"],),
         )
-        if cursor.rowcount == 0:
+        consume_rowcount = getattr(cursor, "rowcount", None)
+        # SEC-215: bool is an int subclass.  Without the explicit bool
+        # exclusion, a wrapper reporting True (rather than an affected-row
+        # count) fails open and authorizes a LOST single-winner claim.
+        if (
+            not isinstance(consume_rowcount, int)
+            or isinstance(consume_rowcount, bool)
+            or consume_rowcount < 1
+        ):
             raise ValueError("Challenge already used")
 
         new_sign_count = verification.new_sign_count

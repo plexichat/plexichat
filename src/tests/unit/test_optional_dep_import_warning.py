@@ -41,11 +41,18 @@ from pathlib import Path
 import pytest
 
 
-def _disable_logger(real_logger):
-    """Simulate an import before ``setup_logging()``; prove it took effect."""
-    real_logger._setup_called = False
-    with pytest.raises(RuntimeError):
-        real_logger.warning("precondition: unconfigured logger raises")
+def _disable_logger(monkeypatch, real_logger):
+    """Simulate an import before ``setup_logging()``; prove it took effect.
+
+    Assert on the guard itself rather than on ``warning``: a shared worker may
+    have replaced the public logging call with a recorder, which would make
+    this precondition pass vacuously even though the module would still crash
+    on an unconfigured logger. ``_ensure_setup`` is the guard every logging
+    call goes through, and it reads the flag we set here.
+    """
+    monkeypatch.setattr(real_logger, "_setup_called", False)
+    with pytest.raises(RuntimeError, match="Logger not configured"):
+        real_logger._ensure_setup()
 
 
 def _unconfigure_config(monkeypatch) -> None:
@@ -74,6 +81,7 @@ def _load_isolated(live_module: types.ModuleType) -> types.ModuleType:
     """
     package = live_module.__name__.rpartition(".")[0]
     probe_name = f"{package}._isolated_import_probe"
+    assert live_module.__file__ is not None
     path = Path(live_module.__file__).resolve()
     sys.modules.pop(probe_name, None)
     spec = importlib.util.spec_from_file_location(probe_name, path)
@@ -96,7 +104,7 @@ class TestOptionalDependencyImportWarnings:
         saved_flag = real_logger._setup_called
         monkeypatch.setitem(sys.modules, "webauthn", None)
         try:
-            _disable_logger(real_logger)
+            _disable_logger(monkeypatch, real_logger)
             reloaded = _load_isolated(passkeys)
             assert reloaded.WEBAUTHN_AVAILABLE is False
         finally:
@@ -111,7 +119,7 @@ class TestOptionalDependencyImportWarnings:
         monkeypatch.setitem(sys.modules, "aiortc.contrib", None)
         monkeypatch.setitem(sys.modules, "aiortc.contrib.media", None)
         try:
-            _disable_logger(real_logger)
+            _disable_logger(monkeypatch, real_logger)
             reloaded = _load_isolated(adapter)
             assert reloaded.AIORTC_AVAILABLE is False
             assert reloaded.AIORTC_RECORDING_AVAILABLE is False
@@ -128,7 +136,7 @@ class TestOptionalDependencyImportWarnings:
         monkeypatch.delenv("PLEXICHAT_SYSTEM_KEY", raising=False)
         _unconfigure_config(monkeypatch)
         try:
-            _disable_logger(real_logger)
+            _disable_logger(monkeypatch, real_logger)
             # The identity module owns the import-time secret resolution; the
             # package ``__init__`` is a shim whose relative imports would not
             # resolve under the probe's throwaway name.
@@ -147,7 +155,7 @@ class TestOptionalDependencyImportWarnings:
         saved_flag = real_logger._setup_called
         monkeypatch.setitem(sys.modules, "tpm2_pytss", None)
         try:
-            _disable_logger(real_logger)
+            _disable_logger(monkeypatch, real_logger)
             reloaded = _load_isolated(vault_module)
             assert reloaded.vault._tpm_available is False
         finally:

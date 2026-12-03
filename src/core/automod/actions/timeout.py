@@ -81,8 +81,24 @@ class TimeoutUserAction(BaseAction):
 
         # SECURITY: normally we don't allow moderating the owner,
         # but for AutoMod (system) we allow it if it's an automated action.
-        is_system = context and context.get("__system_context__")
-        if not is_system and server and server["owner_id"] == violation.user_id:
-            return False, "Cannot timeout server owner"
+        # A MANUAL action (trigger_action) also asserts the system-context flag
+        # for the other executors' raw-SQL fallbacks, so the flag alone cannot
+        # distinguish "automod rule fired" from "moderator timed out the owner":
+        # use the explicit manual marker to keep that escalation closed.
+        is_system = bool(context and context.get("__system_context__"))
+        is_manual = bool(context and context.get("__automod_manual__"))
+        owner_id = server["owner_id"] if server else None
+        # SECURITY: both ids are authoritative identities -- owner_id comes
+        # from the srv_servers row, violation.user_id from the rule violation.
+        # Loose ``==`` let a text/float encoded owner id ("5", 5.9) compare
+        # unequal to the genuine int target, skipping this protected-target
+        # rule and letting a manual automod action time out the server owner.
+        # Fail closed when identity cannot be proven; type() (not isinstance)
+        # also rejects bool, an int subclass. Mirrors ban.py/kick.py.
+        if not is_system or is_manual:
+            if type(owner_id) is not int or type(violation.user_id) is not int:
+                return False, "Cannot verify server owner identity"
+            if owner_id == violation.user_id:
+                return False, "Cannot timeout server owner"
 
         return True, None

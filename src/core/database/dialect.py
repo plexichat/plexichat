@@ -1,12 +1,26 @@
 import re
-import threading
+
+from src.core.bounded_lru import BoundedLRU
+from src.core.security.hardening import require_identifier
 
 # Regex pattern to match ? placeholders (not inside single or double quotes)
 _PLACEHOLDER_PATTERN = re.compile(r"""('(?:''|[^'])*'|"(?:""|[^"])*")|(\?)""")
 
-# Global cache for converted queries to avoid redundant regex processing
-_QUERY_CONVERSION_CACHE = {}
-_CACHE_LOCK = threading.Lock()
+# Process-local cache for converted queries. It used to be a plain dict with a
+# hard stop at 1000 entries: once full it silently stopped caching (so stale
+# entries were kept forever) and had no byte bound, letting a flood of large,
+# distinct query strings pin arbitrary memory. A bounded LRU keeps the hot
+# conversions while capping entries, bytes and staleness. Conversion is pure,
+# so eviction is safe -- a miss simply recomputes the identical statement; no
+# auth or security decision is cached here.
+_QUERY_CONVERSION_CACHE_MAX_ENTRIES = 1000
+_QUERY_CONVERSION_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_QUERY_CONVERSION_CACHE_TTL_SECONDS = 1800.0
+_QUERY_CONVERSION_CACHE = BoundedLRU(
+    max_entries=_QUERY_CONVERSION_CACHE_MAX_ENTRIES,
+    max_bytes=_QUERY_CONVERSION_CACHE_MAX_BYTES,
+    ttl_seconds=_QUERY_CONVERSION_CACHE_TTL_SECONDS,
+)
 
 
 def convert_placeholders(query: str, db_type: str) -> str:
@@ -19,9 +33,9 @@ def convert_placeholders(query: str, db_type: str) -> str:
 
     # Check cache first
     cache_key = f"{db_type}:{query}"
-    with _CACHE_LOCK:
-        if cache_key in _QUERY_CONVERSION_CACHE:
-            return _QUERY_CONVERSION_CACHE[cache_key]
+    cached = _QUERY_CONVERSION_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     # 1. Convert abs(random()) to floor(random() * ...) for PostgreSQL
     if "abs(random())" in query.lower():
@@ -61,10 +75,9 @@ def convert_placeholders(query: str, db_type: str) -> str:
     )
     converted_query = pattern.sub(replace, query)
 
-    # Store in cache (limit size to prevent memory growth)
-    with _CACHE_LOCK:
-        if len(_QUERY_CONVERSION_CACHE) < 1000:
-            _QUERY_CONVERSION_CACHE[cache_key] = converted_query
+    # Store in the bounded cache (entry, byte and TTL limits are enforced by
+    # BoundedLRU; an evicted entry is simply recomputed on the next call).
+    _QUERY_CONVERSION_CACHE.set(cache_key, converted_query)
 
     return converted_query
 
@@ -91,12 +104,28 @@ def sanitize_identifier(identifier: str, db_type: str) -> str:
     """
     Sanitize database identifiers (table/column names).
     Ensures safe identifier naming and applies engine-specific quoting.
+
+    The old local regex accepted names of any length; a 10k-character name
+    still produced a valid-looking (but planner-hostile) statement. Delegate
+    to the shared rule so the 63-character bound and the single definition of
+    "safe identifier" are enforced everywhere.
+
+    ``require_identifier`` checks the *underlying characters* of ``identifier``
+    but returns the caller's object unchanged. A ``str`` subclass can therefore
+    pass the regex on its real data while lying in ``__format__``/``__str__``;
+    the f-strings below would splice that lie (SQL) straight into the statement.
+    Rebuild a fresh plain ``str`` from the validated text before quoting, the
+    same way the query builder's ``sql_identifier`` does.
     """
-    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", identifier):
-        raise ValueError(f"Invalid database identifier: {identifier}")
+    validated = require_identifier(identifier, "database identifier")
+    # ``str.join`` reads each item's real Unicode buffer rather than any
+    # overridden dunder, so this is an exact copy of the text that was checked
+    # -- and a plain ``str``, not the caller's subclass. No lying
+    # ``__format__``/``__str__`` can reach the statement from here on.
+    safe = "".join((validated,))
 
     if db_type == "postgres":
-        return f'"{identifier}"'
+        return '"' + safe + '"'
     else:
         # SQLite uses backticks
-        return f"`{identifier}`"
+        return "`" + safe + "`"

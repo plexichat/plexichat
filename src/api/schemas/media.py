@@ -1,8 +1,21 @@
+import re
+
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import Optional, List
 
-from src.api.schemas.common import SnowflakeID, _reject_ui_text_chars
+from src.api.schemas.common import (
+    SnowflakeID,
+    _reject_ui_text_chars,
+    require_hex_digest,
+)
+from src.api.schemas.url_types import HttpUrl
 from src.core.security.outbound import resolve_outbound_url
+from src.core.telemetry.scrubbing import redact_secrets
+
+# A perceptual hash is a fixed-width hex digest (most algorithms emit 16 or 64
+# hex chars). Anchor the pattern so a value merely *containing* hex characters
+# cannot pass, and so no control/format character can enter the hash pipeline.
+_PHASH_HEX_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
 
 
 class HashReportRequest(BaseModel):
@@ -31,7 +44,7 @@ class HashReportRequest(BaseModel):
     message_id: Optional[SnowflakeID] = Field(
         None, description="Message ID containing the attachment"
     )
-    attachment_url: Optional[str] = Field(
+    attachment_url: Optional[HttpUrl] = Field(
         None, max_length=2000, description="URL of the attachment"
     )
     block_uploader: bool = Field(False, description="Request to block the uploader")
@@ -42,6 +55,33 @@ class HashReportRequest(BaseModel):
         if value is None:
             return value
         return _reject_ui_text_chars(value, info.field_name)
+
+    @field_validator("hash_value")
+    @classmethod
+    def _hash_value_is_hex(cls, value: str) -> str:
+        """Keep non-digest text out of a persisted hash and its queries.
+
+        ``hash_value`` is stored in ``media_hash_reports``, used as a lookup key
+        in ``is_hash_blocked`` / ``block_hash`` and rendered in admin review
+        views. Control/bidi characters alone are not enough to reject: a value
+        such as ``"xx<img src=x onerror=...>"`` is control-char clean but still
+        a valid-looking "hash" to the rest of the pipeline. Require an anchored
+        hex token; real SHA-256 and perceptual digests are unaffected.
+        """
+        # Only "" passes through (a required field never receives None).
+        return require_hex_digest(value, "hash_value") or ""
+
+    @field_validator("phash_value")
+    @classmethod
+    def _phash_is_hex(cls, value: Optional[str]) -> Optional[str]:
+        """A perceptual hash must be an anchored hex string (or empty to clear)."""
+        if not value:
+            return value
+        if not _PHASH_HEX_RE.fullmatch(value):
+            raise ValueError(
+                "phash_value must be an anchored hex string of at most 64 characters"
+            )
+        return value
 
     @field_validator("attachment_url")
     @classmethod
@@ -143,6 +183,15 @@ class HashStatusResponse(BaseModel):
     hash_value: str = Field(..., description="The hash value checked")
     is_blocked: bool = Field(..., description="Whether the hash is blocked")
     reason: Optional[str] = Field(None, description="Reason for blocking if blocked")
+
+    # Read-time scrub: the block reason is administrator-supplied free text
+    # stored in media_blocked_hashes. Write-time guards do not scrub a
+    # credential pasted into a legacy row, and the non-admin hash-status
+    # read would otherwise echo it verbatim to any caller.
+    @field_validator("reason", mode="after")
+    @classmethod
+    def _scrub_stored_reason(cls, value):
+        return redact_secrets(value) if value is not None else value
 
 
 class CompleteUploadResponse(BaseModel):

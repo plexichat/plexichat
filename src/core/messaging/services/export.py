@@ -23,11 +23,47 @@ from ..repositories.message import MessageRepository
 from ..repositories.participant import ParticipantRepository
 from .base import BaseService
 from src.core.base import SnowflakeID
+from src.core.security.hardening import reject_control_characters
 
 # Server-generated export IDs are always ``export_`` + base64url entropy.
 # The getters reject anything else so a crafted ``export_id`` can never
 # drive path construction (traversal) or probe bookkeeping.
-_EXPORT_ID_RE = re.compile(r"^export_[A-Za-z0-9_-]{16,}$")
+# ``\Z`` (not ``$``) pins the end of the string: Python's ``$`` also matches
+# just before a trailing newline, which let a crafted id such as
+# ``export_<entropy>\n`` pass the old ``re.match`` check even though it is
+# not a shape this service ever emits. The caller additionally uses
+# ``fullmatch`` so the value is consumed in full even if the pattern changes.
+_EXPORT_ID_RE = re.compile(r"^export_[A-Za-z0-9_-]{16,}\Z")
+
+# The only formats the generators emit. An unrecognised value falls back to
+# JSON for the *content*, so the same normalised value MUST drive the output
+# filename too: otherwise a caller that bypasses the route's allowlist can put
+# traversal/path text in ``export_format`` and have the JSON artifact written
+# outside the private session directory (the fallback only sanitised content,
+# not the path built from the raw string).
+_EXPORT_FORMATS = frozenset({"json", "csv", "txt", "html"})
+
+# Message content is untrusted free text: any user can author a message whose
+# text begins with a spreadsheet formula trigger. A CSV transcript opened in
+# Excel/Sheets evaluates a cell starting with one of these characters
+# (``=HYPERLINK(...)``, ``=cmd|...``, ``@SUM(...)``), so every data cell must be
+# rendered as a literal string before it reaches the CSV writer. Leading
+# whitespace/control characters are unsafe too because spreadsheets strip
+# them before evaluating the remainder.
+_CSV_FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value: Any) -> str:
+    """Render a value as a literal CSV cell, never as a spreadsheet formula."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return text
+    probe = text.lstrip(" \t\r\n")
+    if text[0] in _CSV_FORMULA_LEADS or (probe and probe[0] in _CSV_FORMULA_LEADS):
+        return "'" + text
+    return text
 
 
 def _resolve_date_zone(tz_name: Optional[str]):
@@ -113,7 +149,17 @@ class TranscriptExportService(BaseService):
     @staticmethod
     def _is_valid_export_id(export_id: Any) -> bool:
         """True only for server-shaped export IDs (traversal-safe)."""
-        return isinstance(export_id, str) and bool(_EXPORT_ID_RE.match(export_id))
+        if not isinstance(export_id, str):
+            return False
+        # Reject control characters explicitly before matching. The strict
+        # base64url class already excludes them, but spelling the rule out
+        # keeps the gate correct if the pattern is ever widened, and closes
+        # the trailing-newline bypass that ``$`` + ``match`` allowed.
+        try:
+            reject_control_characters(export_id, field="export_id")
+        except ValueError:
+            return False
+        return bool(_EXPORT_ID_RE.fullmatch(export_id))
 
     @staticmethod
     def _ensure_private_dir(path: Path) -> None:
@@ -182,6 +228,18 @@ class TranscriptExportService(BaseService):
         file_path: Optional[str] = None
         export_id: Optional[str] = None
         now = time.time()
+        # Bound the process-local registry on the WRITE path. Records carry a
+        # ``temporary_storage_hours`` expiry, but eviction used to run only from
+        # get_export_status/get_export_file_path -- a caller that created
+        # exports and never polled them (a bulk exporter, or an attacker
+        # churning accounts) grew ``_exports`` forever: the TTL was recorded
+        # but never enforced, so stale metadata and disk-file references pinned
+        # the worker's memory for its whole lifetime. Reclaiming expired
+        # entries before each insert makes the TTL a real bound. It is safe for
+        # correctness: only expired records are dropped (a live one is still
+        # served from the on-disk record/memory), and every failure path here
+        # remains fail-closed.
+        self._cleanup_expired(now)
         try:
             # AUTHORIZATION FIRST: a non-participant must never consume
             # rate-limit budget nor produce any artifact on disk, even when
@@ -247,15 +305,22 @@ class TranscriptExportService(BaseService):
                 timezone,
             )
 
-            if export_format == "json":
+            # Normalise once. Any value outside the emitted-format set resolves
+            # to "json", and that same value is used for the path and the
+            # persisted record so content, filename and metadata cannot drift
+            # apart (a raw string here used to reach os.path.join below).
+            effective_format = (
+                export_format if export_format in _EXPORT_FORMATS else "json"
+            )
+            if effective_format == "json":
                 content, mime = self._generate_json(messages, user_id)
-            elif export_format == "csv":
+            elif effective_format == "csv":
                 content, mime = self._generate_csv(messages, user_id)
-            elif export_format == "txt":
+            elif effective_format == "txt":
                 content, mime = self._generate_txt(messages, user_id)
-            elif export_format == "html":
+            elif effective_format == "html":
                 content, mime = self._generate_html(messages, user_id)
-            else:
+            else:  # pragma: no cover - effective_format is always allowlisted
                 content, mime = self._generate_json(messages, user_id)
 
             # Store in a private (0700) directory under the app data dir;
@@ -268,11 +333,11 @@ class TranscriptExportService(BaseService):
                 os.chmod(session_dir, 0o700)
             except OSError:
                 pass
-            file_path = os.path.join(session_dir, f"{export_id}.{export_format}")
+            file_path = os.path.join(session_dir, f"{export_id}.{effective_format}")
 
             self._write_private_file(file_path, content)
 
-            expiry = int(time.time()) + (
+            expiry = int(now) + (
                 export_config.get("temporary_storage_hours", 24) * 3600
             )
 
@@ -284,9 +349,9 @@ class TranscriptExportService(BaseService):
                 "file_path": file_path,
                 "file_url": f"/channels/{conversation_id}/messages/export/{export_id}/download",
                 "expires_at": expiry,
-                "created_at": time.time(),
+                "created_at": now,
                 "mime_type": mime,
-                "format": export_format,
+                "format": effective_format,
             }
             with self._lock:
                 self._exports[export_id] = export_info
@@ -372,7 +437,23 @@ class TranscriptExportService(BaseService):
                 return None
             if user_id and str(info.get("user_id", "")) != str(user_id):
                 return None
-            return info.get("file_path")
+            file_path = info.get("file_path")
+            if not file_path:
+                return None
+            # Records are hydrated from JSON written by other workers, so
+            # the artifact path is untrusted. Cleanup confines the same
+            # value with resolve()+relative_to(); apply the identical rule
+            # before the download route opens it via FileResponse. A
+            # tampered record or a planted symlink must never turn a
+            # download into a read of an arbitrary host file.
+            try:
+                storage_root = Path(self._storage_parent()).resolve()
+                artifact = Path(file_path).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return None
+            if not artifact.is_relative_to(storage_root):
+                return None
+            return str(artifact)
 
     @classmethod
     def _persist_record(cls, info: Dict[str, Any]) -> None:
@@ -457,10 +538,15 @@ class TranscriptExportService(BaseService):
                 logger.warning(f"Transcript export: record hydration failed: {e}")
             cls._hydrated = True
 
-    def _cleanup_expired(self) -> None:
-        """Remove expired exports from memory, records, and disk."""
+    def _cleanup_expired(self, now: Optional[float] = None) -> None:
+        """Remove expired exports from memory, records, and disk.
+
+        A caller that already captured an instant can pass ``now`` to avoid a
+        redundant clock read; callers without one keep the prior behaviour.
+        """
         self._hydrate()
-        now = time.time()
+        if now is None:
+            now = time.time()
         # Snapshot + pop under lock: iterating the live dict without the
         # lock races with concurrent request_export inserts and raises
         # "dictionary changed size during iteration".
@@ -471,13 +557,26 @@ class TranscriptExportService(BaseService):
                 if (info.get("expires_at") or 0) < now
             ]
             expired_infos = {eid: self._exports.pop(eid, None) for eid in expired_ids}
+        # Records can be hydrated from JSON written by other workers, so both
+        # the id and the artifact path in a record are untrusted. Confine the
+        # sweep to this service's own store: a tampered record must not turn a
+        # TTL cleanup into deletion of files outside the export directory.
+        storage_root = Path(self._storage_parent()).resolve()
         for eid in expired_ids:
+            # A traversal-shaped id must never reach the record-path build.
+            if not self._is_valid_export_id(eid):
+                continue
             info = expired_infos.get(eid)
             if info and info.get("file_path"):
                 try:
-                    os.remove(info["file_path"])
-                    os.rmdir(os.path.dirname(info["file_path"]))
-                except OSError:
+                    artifact = Path(info["file_path"]).resolve()
+                    # resolve() collapses ".." and follows symlinks, so a
+                    # planted symlink cannot redirect a delete outside the
+                    # private export store.
+                    if artifact.is_relative_to(storage_root):
+                        os.remove(str(artifact))
+                        os.rmdir(str(artifact.parent))
+                except (OSError, ValueError, RuntimeError):
                     pass
             try:
                 (self._records_dir() / f"{eid}.json").unlink(missing_ok=True)
@@ -581,12 +680,19 @@ class TranscriptExportService(BaseService):
         for msg in messages:
             writer.writerow(
                 [
-                    str(msg.get("id", "")),
-                    str(msg.get("author_id", "")),
-                    msg.get("content", ""),
-                    msg.get("created_at", 0),
-                    msg.get("edited_at", ""),
-                    str(msg.get("reply_to_id", "")) if msg.get("reply_to_id") else "",
+                    # SECURITY (CSV formula injection): message content and
+                    # ids are attacker-influenced. Render every cell through
+                    # _csv_cell so a leading =/+/-/@ (or tab/CR) cannot turn
+                    # the downloaded transcript into an executable payload
+                    # when opened in a spreadsheet.
+                    _csv_cell(msg.get("id", "")),
+                    _csv_cell(msg.get("author_id", "")),
+                    _csv_cell(msg.get("content", "")),
+                    _csv_cell(msg.get("created_at", 0)),
+                    _csv_cell(msg.get("edited_at", "")),
+                    _csv_cell(msg.get("reply_to_id", ""))
+                    if msg.get("reply_to_id")
+                    else "",
                 ]
             )
 

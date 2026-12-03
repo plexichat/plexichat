@@ -15,8 +15,13 @@ def build_brand_styles(conf: DocsConfig) -> str:
             --surface: #ffffff;
             --text: #18181b;
             --text-muted: #3f3f46;
+            --method-badge-ink: var(--text);
             --accent: #6366f1;
             --accent-hover: #4f46e5;
+            /* Ink for controls filled with --accent (active nav link, surface
+               badge, buttons). Swagger UI's own badge ink is handled
+               separately by --method-badge-ink. */
+            --accent-ink: #ffffff;
             --border: #e4e4e7;
             --border-light: #f4f4f5;
             --font-main: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif;
@@ -45,8 +50,13 @@ def build_brand_styles(conf: DocsConfig) -> str:
             --surface: #111827;
             --text: #f9fafb;
             --text-muted: #9ca3af;
+            --method-badge-ink: var(--code-bg);
             --accent: #818cf8;
             --accent-hover: #6366f1;
+            /* White ink on the light #818cf8 accent is only 2.98:1 -- below
+               the 4.5:1 WCAG AA minimum. Reuse the near-black page bg so the
+               filled controls stay legible in dark mode (6.42:1). */
+            --accent-ink: var(--bg);
             --border: #1f2937;
             --border-light: #1f2937;
             --code-bg: #000000;
@@ -77,7 +87,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         }
         .dark-mode-toggle:hover {
             background: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
             border-color: var(--accent);
         }
 
@@ -105,6 +115,28 @@ def build_brand_styles(conf: DocsConfig) -> str:
         textarea:focus-visible {
             outline: 2px solid var(--accent);
             outline-offset: 2px;
+        }
+
+        /* Keyboard skip link: the docs sidebar carries 100+ links before the
+           main content, so keyboard users need a way to bypass it on every
+           page load. Off-screen until focused, then pinned top-left above the
+           layout. Mirrors the app shell's .skip-link pattern. */
+        .skip-link {
+            position: fixed;
+            top: var(--spacing-md);
+            left: var(--spacing-md);
+            z-index: 10000;
+            padding: 8px 14px;
+            border-radius: var(--radius-md);
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid var(--accent);
+            transform: translateY(-200%);
+        }
+
+        .skip-link:focus,
+        .skip-link:focus-visible {
+            transform: translateY(0);
         }
 
         .docs-layout {
@@ -219,13 +251,13 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .nav-list a:hover {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         .nav-list a.active {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
             font-weight: 500;
         }
 
@@ -253,7 +285,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .surface-badge {
             background: var(--accent);
             border-radius: var(--radius-lg);
-            color: #fff;
+            color: var(--accent-ink);
             display: inline-flex;
             font-size: 0.75rem;
             font-weight: 600;
@@ -302,7 +334,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .surface-link.active {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         .content-container {
@@ -418,7 +450,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .copy-btn:hover {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         .table-wrapper {
@@ -439,6 +471,13 @@ def build_brand_styles(conf: DocsConfig) -> str:
             padding: var(--spacing-sm) var(--spacing-md);
             text-align: left;
             font-size: 0.9rem;
+            /* Parameter tables carry long descriptions with inline code paths.
+               Without wrapping, one unbreakable token sets the column's
+               min-content width and the whole table overflows its scroll
+               wrapper. Top alignment keeps short cells readable when a
+               neighbouring description wraps to several lines. */
+            overflow-wrap: anywhere;
+            vertical-align: top;
         }
 
         th {
@@ -494,7 +533,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .footer-runtime span.accent {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         .related-links {
@@ -533,7 +572,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .related-link:hover {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         /* OpenAPI overrides */
@@ -621,6 +660,20 @@ def build_brand_styles(conf: DocsConfig) -> str:
             border-left: 3px solid #ef4444;
         }
 
+        /* Swagger UI's CDN stylesheet paints method badges with white ink on
+           light fills -- GET #61affe 2.31:1, POST #49cc90 2.03:1 and DELETE
+           #f93e3e 3.63:1, all below the 4.5:1 WCAG AA minimum for their small
+           bold 12px labels. That stylesheet only flips to dark ink under
+           `html.dark-mode`, but this site toggles `[data-theme="dark"]`, so
+           the fallback never applies and the badges stay low-contrast in every
+           theme. Re-ink them with a theme-aware token: --method-badge-ink
+           resolves to the near-black body ink in light mode and to --code-bg
+           in dark mode, both reusing existing colors. */
+        .plexi-swagger-page .swagger-ui .opblock .opblock-summary-method {
+            color: var(--method-badge-ink);
+            text-shadow: none;
+        }
+
         .plexi-swagger-page .swagger-ui .opblock-body {
             background: var(--surface);
         }
@@ -646,7 +699,7 @@ def build_brand_styles(conf: DocsConfig) -> str:
         .plexi-swagger-page .swagger-ui .btn.execute {
             background: var(--accent);
             border-color: var(--accent);
-            color: #fff;
+            color: var(--accent-ink);
         }
 
         .plexi-swagger-page .swagger-ui .btn.authorize:hover,
@@ -782,6 +835,13 @@ def build_brand_styles(conf: DocsConfig) -> str:
         @media (max-width: 768px) {
             .shell-title {
                 font-size: 1.5rem;
+            }
+            /* Prose inline code holds unbreakable endpoint paths and fully
+               qualified config keys. Without wrapping, one token sets the
+               line's min-content width and the whole page scrolls sideways
+               at phone widths. Fenced code already scrolls inside <pre>. */
+            code {
+                overflow-wrap: break-word;
             }
             .docs-content {
                 padding: 0 var(--spacing-md);

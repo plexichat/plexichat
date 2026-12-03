@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import copy
+
+import pytest
+
 import utils.config as config
 
 from src.static_client.router import _parse_range, _scope_client_ip
+
+
+@pytest.fixture(autouse=True)
+def _restore_api_config():
+    """``config.set("api", ...)`` replaces the whole section; restore it."""
+    before = copy.deepcopy(config.get("api", {}))
+    yield
+    config.set("api", before)
 
 
 def _scope(client=None, headers=None):

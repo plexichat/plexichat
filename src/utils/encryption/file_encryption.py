@@ -23,11 +23,27 @@ from .core import Keyring
 # File format constants - Unified streaming format (v2)
 FILE_MAGIC = b"PXENC"  # Legacy format (deprecated for writes, still readable)
 STREAM_MAGIC = b"PXSTR"  # Unified streaming format (v2) - now the default
-FILE_VERSION = 2  # Bumped to v2 for unified format
+FILE_VERSION = 2  # Legacy non-streaming blob version (kept for compatibility)
+# v3 streaming blobs bind the declared total size AND the format version into
+# every chunk's AES-GCM AAD. v2 left the `original_size` header field
+# unauthenticated, so an attacker who could edit the stored blob could lower
+# it and drop trailing chunks: every surviving chunk still authenticated and
+# the shorter plaintext was returned with `verified=True`. v2 blobs remain
+# readable with their legacy AAD; only new writes use v3.
+STREAM_VERSION = 3
 CHUNK_SIZE = 256 * 1024  # 256KB chunks for streaming
 NONCE_SIZE = 12
 TAG_SIZE = 16
 KEY_SIZE = 32
+# Each chunk's ciphertext length lives in a 4-byte, *unauthenticated* length
+# prefix. The decrypt loop feeds that value straight to ``read_exactly()`` /
+# ``stream.read()``, so a corrupt or malicious blob could declare a ~4 GiB
+# chunk and force a multi-gigabyte allocation (or an unbounded blocking read)
+# before AES-GCM ever checks a tag. A chunk's ciphertext is at most one
+# plaintext chunk + the GCM tag; cap both the encrypt and decrypt sides well
+# above any sane streaming chunk size.
+MAX_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB plaintext chunk ceiling
+MAX_CHUNK_CIPHERTEXT_BYTES = MAX_CHUNK_SIZE + TAG_SIZE
 
 # Deprecation warning for legacy format
 _LEGACY_FORMAT_WARNING = "Legacy PXENC format detected. Files will be migrated to PXSTR v2 format on rewrite."
@@ -50,22 +66,40 @@ class DecryptionError(RuntimeError):
 _file_encryptor: Optional["FileEncryptor"] = None
 
 
+def _stream_chunk_aad(
+    version: int, original_size: int, chunk_index: int, aad: Optional[bytes]
+) -> bytes:
+    """Build the AAD for one encrypted chunk of a streaming blob.
+
+    Binding ``version`` and ``original_size`` makes the length metadata
+    tamper-evident: changing either in the (unencrypted) header breaks every
+    chunk's GCM tag check. ``version`` is included so an attacker cannot
+    downgrade a v3 blob to the legacy v2 AAD scheme to sidestep the check.
+    """
+    prefix = b"" if aad is None else aad
+    return prefix + struct.pack(">BQQ", version, original_size, chunk_index)
+
+
 def read_exactly(stream: BinaryIO, n: int) -> bytes:
     """
     Read exactly n bytes from a stream.
     Raises EOFError if the stream ends before n bytes are read.
     """
-    result = b""
-    while len(result) < n:
-        chunk = stream.read(n - len(result))
+    # Accumulate chunks in a list and join once. Repeated ``result += chunk``
+    # reallocated and copied the whole buffer on every read, making a
+    # many-chunk read quadratic. A single join keeps it linear while emitting
+    # byte-for-byte identical output, including the empty-input case.
+    chunks: list[bytes] = []
+    total = 0
+    while total < n:
+        chunk = stream.read(n - total)
         if not chunk:
-            if not result:
+            if not chunks:
                 return b""  # True EOF at start
-            raise EOFError(
-                f"Unexpected end of stream: got {len(result)} bytes, expected {n}"
-            )
-        result += chunk
-    return result
+            raise EOFError(f"Unexpected end of stream: got {total} bytes, expected {n}")
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 @dataclass
@@ -214,9 +248,10 @@ class FileEncryptor:
         wrap_nonce = os.urandom(NONCE_SIZE)
         wrapped_key = wrap_nonce + kek_cipher.encrypt(wrap_nonce, dek, b"")
 
-        # Write unified v2 header (PXSTR format)
+        # Write unified stream header (PXSTR format). New writes use v3 so
+        # the total size is authenticated; v2 blobs stay readable below.
         output_stream.write(STREAM_MAGIC)
-        output_stream.write(struct.pack(">B", FILE_VERSION))
+        output_stream.write(struct.pack(">B", STREAM_VERSION))
         output_stream.write(struct.pack(">I", version))
         output_stream.write(struct.pack(">H", len(wrapped_key)))
         output_stream.write(wrapped_key)
@@ -232,9 +267,7 @@ class FileEncryptor:
                 break
             checksum.update(chunk)
             chunk_nonce = os.urandom(NONCE_SIZE)
-            chunk_aad = struct.pack(">Q", chunk_index)
-            if aad:
-                chunk_aad = aad + chunk_aad
+            chunk_aad = _stream_chunk_aad(STREAM_VERSION, file_size, chunk_index, aad)
             encrypted_chunk = cipher.encrypt(chunk_nonce, chunk, chunk_aad)
             output_stream.write(chunk_nonce)
             output_stream.write(struct.pack(">I", len(encrypted_chunk)))
@@ -367,6 +400,10 @@ class StreamingFileEncryptor:
             Path.home() / ".plexichat" / "data" / "file_keyring.json",
             kek_env_var="PLEXICHAT_MEDIA_KEY",
         )
+        if not (0 < chunk_size <= MAX_CHUNK_SIZE):
+            raise ValueError(
+                f"chunk_size must be in 1..{MAX_CHUNK_SIZE}, got {chunk_size}"
+            )
         self.chunk_size = chunk_size
 
     def encrypt_stream(
@@ -384,7 +421,7 @@ class StreamingFileEncryptor:
         wrapped_key = wrap_nonce + kek_cipher.encrypt(wrap_nonce, dek, b"")
 
         output_stream.write(STREAM_MAGIC)
-        output_stream.write(struct.pack(">B", FILE_VERSION))
+        output_stream.write(struct.pack(">B", STREAM_VERSION))
         output_stream.write(struct.pack(">I", version))
         output_stream.write(struct.pack(">H", len(wrapped_key)))
         output_stream.write(wrapped_key)
@@ -397,9 +434,7 @@ class StreamingFileEncryptor:
             if not chunk:
                 break
             chunk_nonce = os.urandom(NONCE_SIZE)
-            chunk_aad = struct.pack(">Q", chunk_index)
-            if aad:
-                chunk_aad = aad + chunk_aad
+            chunk_aad = _stream_chunk_aad(STREAM_VERSION, file_size, chunk_index, aad)
             encrypted_chunk = cipher.encrypt(chunk_nonce, chunk, chunk_aad)
             output_stream.write(chunk_nonce)
             output_stream.write(struct.pack(">I", len(encrypted_chunk)))
@@ -462,6 +497,12 @@ class StreamingFileEncryptor:
         dek = encryptor._unwrap_key(header.wrapped_key, header.key_version)
         cipher = AESGCM(dek)
 
+        # v3 binds the declared size and format version into every chunk's
+        # AAD. Legacy v2 blobs keep their original AAD so existing encrypted
+        # media remains readable; both reject tampered length metadata (v3
+        # via the GCM tag check, v2 via the final size comparison below).
+        is_v3 = header.version >= STREAM_VERSION
+
         total_decrypted = 0
         chunk_index = 0
 
@@ -477,13 +518,30 @@ class StreamingFileEncryptor:
                     break
                 encrypted_len = struct.unpack(">I", len_bytes)[0]
 
+                # The length prefix is plaintext metadata controlled by whoever
+                # wrote the blob. Validate it before reading: an oversized value
+                # would otherwise make ``read_exactly`` attempt a huge (or
+                # unbounded) read, and a value below the GCM tag size can never
+                # be an authentic chunk. Fail closed with a clear error rather
+                # than letting the I/O layer allocate from attacker input.
+                if not (TAG_SIZE <= encrypted_len <= MAX_CHUNK_CIPHERTEXT_BYTES):
+                    raise DecryptionError(
+                        f"invalid encrypted chunk length {encrypted_len} "
+                        f"(expected {TAG_SIZE}..{MAX_CHUNK_CIPHERTEXT_BYTES})"
+                    )
+
                 encrypted_chunk = read_exactly(input_stream, encrypted_len)
                 if len(encrypted_chunk) < encrypted_len:
                     break  # Safety
 
-                chunk_aad = struct.pack(">Q", chunk_index)
-                if aad:
-                    chunk_aad = aad + chunk_aad
+                if is_v3:
+                    chunk_aad = _stream_chunk_aad(
+                        header.version, header.original_size, chunk_index, aad
+                    )
+                else:
+                    chunk_aad = struct.pack(">Q", chunk_index)
+                    if aad:
+                        chunk_aad = aad + chunk_aad
 
                 # ``InvalidTag`` (and any other crypto error) is deliberately
                 # NOT caught here — it must propagate so the caller fails

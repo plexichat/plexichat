@@ -7,10 +7,19 @@ def test_bookmark_access_reads_tuple_message_rows():
     from src.core.messaging.services.bookmarks import BookmarkService
 
     db = MagicMock()
+    # ``execute`` must model the DB cursor contract: the quota-guarded INSERT
+    # reads ``rowcount`` to tell a denied insert from an accepted one.
+    db.execute.return_value.rowcount = 1
     db.fetch_one.side_effect = [(77,), (1,), {"count": 0}, None, {"id": 5}]
+    # The guarded INSERT reports its affected rows through cursor.rowcount;
+    # a bare MagicMock here would make the `inserted <= 0` quota check fail
+    # with a TypeError instead of exercising the real success path.
+    db.execute.return_value.rowcount = 1
     service = BookmarkService(db)
     service._generate_id = lambda: 5
     result = service.add_bookmark(9, 10, 77)
+    insert_sql = db.execute.call_args.args[0].upper()
+    assert "COUNT(*)" in insert_sql  # the quota guard is part of the INSERT
     assert result == {"id": 5}
 
 

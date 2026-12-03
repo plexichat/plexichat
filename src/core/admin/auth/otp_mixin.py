@@ -3,6 +3,7 @@ OTP verification mixin providing verify_otp_setup and verify_otp.
 """
 
 import json
+import re
 import secrets
 import time
 
@@ -15,9 +16,95 @@ from .helpers import (
     _consume_otp_challenge,
     _validate_otp_challenge,
     _check_otp_attempt_limit,
+    _otp_challenge_fingerprint,
 )
 from .session_mixin import SessionMixin
 from .password_mixin import PasswordMixin
+from src.core.security.secrets import constant_time_compare
+
+
+# A correct password mints a fresh, single-use OTP challenge on every login,
+# and the successful password phase resets the IP login bucket. Bounding
+# guesses per challenge alone therefore does not bound guesses per account:
+# an attacker holding only the password can request unlimited challenges and
+# try one code against each. Every OTP verification entry point (setup, login,
+# and disable) shares this account-scoped budget so rotating challenges or
+# switching flows cannot extend it.
+ADMIN_OTP_MAX_ATTEMPTS = 5
+ADMIN_OTP_WINDOW_SECONDS = 900
+
+# pyotp's verifier NFKC-normalises its input before comparing, so a fullwidth
+# spelling of a TOTP code (e.g. "１２３４５６") verifies for the same secret as
+# the ASCII spelling. The single-use replay guard stores and compares the raw
+# presented code, so a homoglyph of an already-consumed code skipped both the
+# reuse pre-check and the conditional claim and minted a second session.
+# Pin TOTP codes to the canonical ASCII grammar the authenticator emits, as
+# ``src.core.auth.totp.verify_totp_code`` already does for user-facing 2FA.
+# Backup codes are handled by the separate branch below and keep their
+# XXXX-XXXX hex grammar.
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+
+
+def _is_canonical_totp_code(code: Any) -> bool:
+    """Whether ``code`` is an ASCII-digit TOTP code (fail closed otherwise)."""
+    return isinstance(code, str) and bool(_ASCII_DIGITS_RE.fullmatch(code))
+
+
+def _revoke_sessions_on_admin_otp_replay(db: Any, admin_id: int) -> None:
+    """Revoke the derived admin-session family after an authenticated replay.
+
+    A successful admin OTP verification mints a fresh bearer session in
+    ``admin_sessions``. With ``valid_window=1`` the consumed TOTP code is still
+    a live authentication secret for the remainder of its window, so presenting
+    it a second time means the credential leaked. Every admin session derived
+    from the first redemption must die with it, just as ``complete_2fa``
+    revokes the user session family on a consumed challenge replay.
+
+    This helper is only called after the presented code has been verified as a
+    currently-valid TOTP for this admin. A wrong secret therefore fails before
+    any revocation and cannot be used as an admin-wide logout primitive.
+    """
+    try:
+        db.execute("DELETE FROM admin_sessions WHERE admin_id = ?", (admin_id,))
+    except Exception as exc:
+        # Fail loud: a revocation failure must not silently leave the
+        # replay-derived admin session family live.
+        import utils.logger as logger
+
+        logger.warning(
+            f"Failed to revoke admin sessions on OTP replay for {admin_id}: {exc}",
+            exc_info=True,
+        )
+
+
+def _check_admin_otp_budget(admin_id: int) -> bool:
+    """Consume one account-wide OTP guess, independent of the challenge token."""
+    return _check_otp_attempt_limit(
+        f"admin_otp_account:{admin_id}",
+        max_attempts=ADMIN_OTP_MAX_ATTEMPTS,
+        window_seconds=ADMIN_OTP_WINDOW_SECONDS,
+    )
+
+
+def _same_otp_code(last_code: Any, presented_code: Any) -> bool:
+    """Whether a presented OTP equals the code recorded as last used.
+
+    The last-used code is still a live secret for the length of TOTP's
+    ``valid_window=1`` (±30s): it can authenticate until its window closes,
+    which is exactly why the reuse guard exists. Comparing it with ``==``
+    short-circuits at the first differing character and leaks a prefix oracle
+    to a timing observer. Route string comparisons through the shared
+    constant-time helper, matching the backup-code path below. Malformed
+    (non-string) values fail closed instead of taking a short-circuit ``==``
+    fallback, which would leak a prefix oracle for a still-live secret.
+    """
+    if not isinstance(last_code, str) or not isinstance(presented_code, str):
+        return False
+    # Route through the shared choke point (the same helper the backup-code
+    # paths below use): it encodes both operands to UTF-8 bytes before the
+    # constant-time compare, so malformed/non-string values fail closed here
+    # instead of falling back to a short-circuit ``==``.
+    return constant_time_compare(last_code, presented_code)
 
 
 class OTPMixin(SessionMixin, PasswordMixin):
@@ -33,7 +120,17 @@ class OTPMixin(SessionMixin, PasswordMixin):
             return AdminLoginResult(
                 success=False, error="Invalid or expired OTP challenge"
             )
-        if not _check_otp_attempt_limit(challenge_token):
+        if not isinstance(code, str):
+            return AdminLoginResult(success=False, error="Invalid OTP code")
+        # Account-scoped budget first: a new challenge must not restore the
+        # guesses already spent against this admin in another flow.
+        if not _check_admin_otp_budget(admin_id):
+            _consume_otp_challenge(challenge_token)
+            return AdminLoginResult(success=False, error="Too many OTP attempts")
+        # Scope the per-challenge budget to a one-way fingerprint: the raw
+        # challenge token is a live credential and must never become a
+        # rate-limit/cache key visible to cache operators.
+        if not _check_otp_attempt_limit(_otp_challenge_fingerprint(challenge_token)):
             _consume_otp_challenge(challenge_token)
             return AdminLoginResult(success=False, error="Too many OTP attempts")
         # OTP challenges are single-attempt credentials. Consuming the
@@ -43,8 +140,15 @@ class OTPMixin(SessionMixin, PasswordMixin):
         _consume_otp_challenge(challenge_token)
 
         db = self._db
+        # Read the whole admin_users row in one round trip: the TOTP secret and
+        # the last-used-code reuse guard live on the same row we already pay to
+        # read. Two separate SELECTs per verification were pure overhead on the
+        # admin login hot path. The single-use guarantee below is an atomic
+        # conditional UPDATE keyed on the presented code -- not on anything
+        # read here -- so fetching both columns in one snapshot cannot weaken it.
         row = db.fetch_one(
-            "SELECT totp_secret, totp_secret_encrypted FROM admin_users WHERE id = ?",
+            "SELECT totp_secret, totp_secret_encrypted, otp_last_used_code "
+            "FROM admin_users WHERE id = ?",
             (admin_id,),
         )
         if not row:
@@ -55,6 +159,11 @@ class OTPMixin(SessionMixin, PasswordMixin):
             else (row[1] if len(row) > 1 else None)
         )
         plaintext_secret = row.get("totp_secret") if isinstance(row, dict) else row[0]
+        last_code = (
+            row.get("otp_last_used_code")
+            if isinstance(row, dict)
+            else (row[2] if len(row) > 2 else None)
+        )
         secret = None
         if encrypted_secret:
             try:
@@ -71,22 +180,20 @@ class OTPMixin(SessionMixin, PasswordMixin):
         if not secret:
             return AdminLoginResult(success=False, error="OTP not configured")
 
-        last_row = db.fetch_one(
-            "SELECT otp_last_used_code, otp_last_used_at FROM admin_users WHERE id = ?",
-            (admin_id,),
+        # Verify the secret BEFORE interpreting a reuse. Only a code that is
+        # still a valid TOTP for this admin can constitute an authenticated
+        # replay; a wrong code never reaches the family revocation below.
+        totp_ok = _is_canonical_totp_code(code) and bool(
+            pyotp.TOTP(secret).verify(code, valid_window=1)
         )
-        if last_row:
-            last_code = (
-                last_row.get("otp_last_used_code")
-                if isinstance(last_row, dict)
-                else last_row[0]
+        if _same_otp_code(last_code, code):
+            if totp_ok:
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
+            return AdminLoginResult(
+                success=False, error="Code already used — wait for next code"
             )
-            if last_code == code:
-                return AdminLoginResult(
-                    success=False, error="Code already used — wait for next code"
-                )
 
-        if not pyotp.TOTP(secret).verify(code, valid_window=1):
+        if not totp_ok:
             return AdminLoginResult(success=False, error="Invalid OTP code")
 
         now_ms = int(time.time() * 1000)
@@ -96,6 +203,10 @@ class OTPMixin(SessionMixin, PasswordMixin):
             (code, now_ms, admin_id, code),
         )
         if getattr(cursor, "rowcount", 0) != 1:
+            # Another request won the single-use claim with the same verified
+            # code: an authenticated replay. Revoke the derived admin session
+            # family just as the explicit reuse branch does.
+            _revoke_sessions_on_admin_otp_replay(db, admin_id)
             return AdminLoginResult(
                 success=False, error="Code already used — wait for next code"
             )
@@ -130,7 +241,17 @@ class OTPMixin(SessionMixin, PasswordMixin):
             return AdminLoginResult(
                 success=False, error="Invalid or expired OTP challenge"
             )
-        if not _check_otp_attempt_limit(challenge_token):
+        if not isinstance(code, str):
+            return AdminLoginResult(success=False, error="Invalid OTP code")
+        # Account-scoped budget first: a fresh challenge obtained by another
+        # password phase must not restore the account's exhausted guess budget.
+        if not _check_admin_otp_budget(admin_id):
+            _consume_otp_challenge(challenge_token)
+            return AdminLoginResult(success=False, error="Too many OTP attempts")
+        # Scope the per-challenge budget to a one-way fingerprint: the raw
+        # challenge token is a live credential and must never become a
+        # rate-limit/cache key visible to cache operators.
+        if not _check_otp_attempt_limit(_otp_challenge_fingerprint(challenge_token)):
             _consume_otp_challenge(challenge_token)
             return AdminLoginResult(success=False, error="Too many OTP attempts")
         # OTP challenges are single-attempt credentials. Consuming the
@@ -140,8 +261,13 @@ class OTPMixin(SessionMixin, PasswordMixin):
         _consume_otp_challenge(challenge_token)
 
         db = self._db
+        # One round trip for the whole admin_users row (see verify_otp_setup).
+        # The secret, backup codes and the reuse guard are all columns of the
+        # same row; the atomic CAS below is the single-use authority.
         row = db.fetch_one(
-            "SELECT totp_secret, totp_secret_encrypted, backup_codes, backup_codes_hash FROM admin_users WHERE id = ?",
+            "SELECT totp_secret, totp_secret_encrypted, backup_codes, "
+            "backup_codes_hash, otp_last_used_code "
+            "FROM admin_users WHERE id = ?",
             (admin_id,),
         )
         if not row:
@@ -151,11 +277,13 @@ class OTPMixin(SessionMixin, PasswordMixin):
             plaintext_secret = row.get("totp_secret")
             backup_codes_plaintext = row.get("backup_codes")
             backup_codes_hashed = row.get("backup_codes_hash")
+            last_code = row.get("otp_last_used_code")
         else:
             encrypted_secret = row[1] if len(row) > 1 else None
             plaintext_secret = row[0]
             backup_codes_plaintext = row[2] if len(row) > 2 else None
             backup_codes_hashed = row[3] if len(row) > 3 else None
+            last_code = row[4] if len(row) > 4 else None
 
         secret = None
         if encrypted_secret:
@@ -173,22 +301,20 @@ class OTPMixin(SessionMixin, PasswordMixin):
         if not secret:
             return AdminLoginResult(success=False, error="OTP not configured")
 
-        last_row = db.fetch_one(
-            "SELECT otp_last_used_code, otp_last_used_at FROM admin_users WHERE id = ?",
-            (admin_id,),
+        # Verify the secret before the reuse decision so that only an
+        # authenticated replay (a still-valid code already consumed) can
+        # revoke the admin session family. A guessed secret never revokes.
+        totp_ok = _is_canonical_totp_code(code) and bool(
+            pyotp.TOTP(secret).verify(code, valid_window=1)
         )
-        if last_row:
-            last_code = (
-                last_row.get("otp_last_used_code")
-                if isinstance(last_row, dict)
-                else last_row[0]
+        if _same_otp_code(last_code, code):
+            if totp_ok:
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
+            return AdminLoginResult(
+                success=False, error="Code already used — wait for next code"
             )
-            if last_code == code:
-                return AdminLoginResult(
-                    success=False, error="Code already used — wait for next code"
-                )
 
-        if pyotp.TOTP(secret).verify(code, valid_window=1):
+        if totp_ok:
             # Single-use claim: the pre-check above is racy (two concurrent
             # logins both read the same "last used" value), so the UPDATE must
             # itself refuse a code another request already consumed. Mirror
@@ -201,6 +327,8 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 (code, now_ms, now_ms, admin_id, code),
             )
             if getattr(cursor, "rowcount", 0) != 1:
+                # Concurrent authenticated replay with the same verified code.
+                _revoke_sessions_on_admin_otp_replay(db, admin_id)
                 return AdminLoginResult(
                     success=False, error="Code already used — wait for next code"
                 )
@@ -227,7 +355,11 @@ class OTPMixin(SessionMixin, PasswordMixin):
                 hashed_list = []
             for i, hashed in enumerate(hashed_list):
                 hashed_str = str(hashed)
-                if candidate_sha256 == hashed_str or _verify_pwd(
+                # Backup-code digests are secret-derived values: compare them
+                # in constant time, matching the hardened core TOTP path
+                # (``src.core.auth.totp.verify_backup_code``). A plain ``==``
+                # leaks the stored digest through comparison timing.
+                if constant_time_compare(candidate_sha256, hashed_str) or _verify_pwd(
                     normalized.lower(), hashed_str
                 ):
                     hashed_list.pop(i)
@@ -259,8 +391,17 @@ class OTPMixin(SessionMixin, PasswordMixin):
                     )
         elif backup_codes_plaintext:
             codes = backup_codes_plaintext.split(",")
-            if normalized in codes:
-                codes.remove(normalized)
+            # Legacy plaintext backup codes are still secrets: scan the whole
+            # list with a constant-time comparator instead of the short-circuit
+            # ``in``/``==`` so neither the value nor its position leaks through
+            # comparison timing.
+            matched = -1
+            for i, stored in enumerate(codes):
+                hit = constant_time_compare(normalized, stored)
+                if hit and matched == -1:
+                    matched = i
+            if matched != -1:
+                codes.pop(matched)
                 hashed_remaining = [
                     hashlib.sha256(c.lower().encode()).hexdigest()
                     for c in codes

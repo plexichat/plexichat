@@ -3,11 +3,80 @@
 from src.core.security.hardening import require_https_url
 
 import json
+import re
+import threading
 from typing import Any, Dict, Optional
 
 import utils.logger as logger
 
 from .base import PushManagerBase
+
+# One connection-pooled HTTP/2 client is shared by every APNs send. The old
+# code built (and tore down) a fresh ``httpx.Client`` inside ``_send_apns`` for
+# EACH device token, so a bulk push to N iOS devices paid N separate TCP + TLS
+# + HTTP/2 handshakes to api.push.apple.com and threw away the warm connection
+# after every single POST. ``httpx.Client`` is safe for concurrent use, so a
+# single process-wide instance (guarded only at construction) is enough even
+# though push delivery fans out across worker threads. The construction counter
+# makes the coalescing measurable (N -> 1 per burst).
+_APNS_HTTP_CLIENT = None
+_APNS_HTTP_CLIENT_LOCK = threading.Lock()
+_APNS_TRANSPORT_STATS = {"client_constructions": 0, "sends": 0}
+
+
+def get_apns_transport_stats() -> Dict[str, int]:
+    """Counters for the shared APNs transport client (monitoring/tests)."""
+    with _APNS_HTTP_CLIENT_LOCK:
+        return dict(_APNS_TRANSPORT_STATS)
+
+
+def _reset_apns_http_client() -> None:
+    """Drop the cached client. Tests use this when swapping in a fake httpx."""
+    global _APNS_HTTP_CLIENT
+    with _APNS_HTTP_CLIENT_LOCK:
+        _APNS_HTTP_CLIENT = None
+
+
+def _get_apns_client():
+    """Return the shared, connection-pooled APNs HTTP/2 client."""
+    global _APNS_HTTP_CLIENT
+    client = _APNS_HTTP_CLIENT
+    if client is None:
+        with _APNS_HTTP_CLIENT_LOCK:
+            client = _APNS_HTTP_CLIENT
+            if client is None:
+                import httpx
+
+                client = httpx.Client(http2=True, timeout=10.0)
+                _APNS_HTTP_CLIENT = client
+                _APNS_TRANSPORT_STATS["client_constructions"] += 1
+    return client
+
+
+# The device token is concatenated into the APNs URL path. Characters that
+# are structural in a URL (``/ ? # @ : % \\``), whitespace and controls must
+# never appear in a token: they would let a malformed stored token rewrite
+# the request path/query or smuggle credentials. Legitimate APNs tokens are
+# opaque alphanumeric hex/ASCII strings, so this still admits every real one.
+_APNS_TOKEN_FORBIDDEN = re.compile(r"[\x00-\x20\x7f/?#@:%\\]")
+
+# APNs caps the whole custom-data section at ~4 KB. A single oversized value
+# from a caller would otherwise bloat every APNs request, so each coerced
+# value is bounded here (and dropped, like other uncoercible values).
+MAX_APNS_DATA_VALUE_LENGTH = 4096
+# Keys are caller-supplied too. ``aps`` is owned by APNs and holds the alert;
+# letting a custom key with that name through overwrites the whole payload.
+# Bound key length/count as well so a hostile data dict cannot bloat or reshape
+# the notification the server sends on a user's behalf.
+MAX_APNS_DATA_KEY_LENGTH = 256
+MAX_APNS_DATA_KEYS = 32
+
+
+def _safe_apns_token(token: Any) -> str:
+    value = str(token or "")
+    if not value or len(value) > 256 or _APNS_TOKEN_FORBIDDEN.search(value):
+        raise ValueError("invalid APNs device token")
+    return value
 
 
 class ApnsMixin(PushManagerBase):
@@ -50,12 +119,23 @@ class ApnsMixin(PushManagerBase):
         intact — an operator-side config problem must never destroy
         valid iOS device registrations).
         """
+        # The token is appended verbatim to the APNs URL path below. Reject
+        # tokens that could alter the URL's structure before it ever gets
+        # there; a malformed token is skipped (None), never deleted.
+        try:
+            token = _safe_apns_token(token)
+        except ValueError:
+            logger.warning("Refusing APNs push: invalid device token")
+            return None
+
         if not self._apns_available:
-            logger.debug(f"APNs not configured - would send push to {token[:16]}...")
+            # The device token is a bearer credential for the push service.
+            # This line has no credential keyword/key=value shape for the log
+            # sanitizer to mask, so never interpolate even a prefix (CWE-532).
+            logger.debug("APNs not configured - would send push (token omitted)")
             return None
 
         try:
-            import httpx  # already a project dep
             import jwt  # PyJWT, optional dep — see note below
             import time as _time
 
@@ -134,13 +214,32 @@ class ApnsMixin(PushManagerBase):
                 # anything that cannot be coerced is dropped with a debug
                 # log rather than silently, so missing keys are traceable.
                 for k, v in data.items():
+                    key = str(k)
+                    # ``aps`` is reserved by APNs and carries the alert itself:
+                    # a caller-supplied key of that name would overwrite it.
+                    # Reject it (and empty/oversized keys) before any coercion.
+                    if (
+                        not key
+                        or key == "aps"
+                        or len(key) > MAX_APNS_DATA_KEY_LENGTH
+                        or len(payload_dict) >= MAX_APNS_DATA_KEYS
+                    ):
+                        logger.debug(
+                            f"APNs payload key {k!r} dropped: reserved/invalid"
+                        )
+                        continue
                     try:
                         if isinstance(v, str):
-                            payload_dict[str(k)] = v
+                            coerced = v
                         elif isinstance(v, (dict, list)):
-                            payload_dict[str(k)] = json.dumps(v)
+                            coerced = json.dumps(v)
                         else:
-                            payload_dict[str(k)] = str(v)
+                            coerced = str(v)
+                        if len(coerced) > MAX_APNS_DATA_VALUE_LENGTH:
+                            raise ValueError(
+                                f"value exceeds {MAX_APNS_DATA_VALUE_LENGTH} chars"
+                            )
+                        payload_dict[key] = coerced
                     except Exception as e:
                         logger.debug(f"APNs payload key {k!r} dropped: {e}")
 
@@ -158,16 +257,21 @@ class ApnsMixin(PushManagerBase):
                 "apns-expiration": str(now_ts + ttl_seconds),
             }
 
-            # httpx >= 0.20 supports http2=True once the optional
-            # ``h2`` package is installed.  Plexichat's requirements
-            # already pin ``h2`` transitively via ``httpx[http2]``.
+            # Reuse ONE connection-pooled client for every device token in the
+            # burst (and across bursts) instead of constructing a new HTTP/2
+            # client per send. The ``sends``/``client_constructions`` counters in
+            # ``get_apns_transport_stats`` expose the coalescing ratio.
+            # ``httpx`` is imported lazily by ``_get_apns_client`` so a missing
+            # dependency still takes the ImportError path below.
             url = require_https_url(url, "APNs URL")
-            with httpx.Client(http2=True, timeout=10.0) as client:
-                response = client.post(url, json=payload_dict, headers=headers)
+            client = _get_apns_client()
+            with _APNS_HTTP_CLIENT_LOCK:
+                _APNS_TRANSPORT_STATS["sends"] += 1
+            response = client.post(url, json=payload_dict, headers=headers)
 
             if response.status_code == 200:
                 logger.debug(
-                    f"APNs push sent to {token[:16]}… ({response.status_code})"
+                    f"APNs push sent (status={response.status_code}, token omitted)"
                 )
                 return True
 
@@ -188,8 +292,8 @@ class ApnsMixin(PushManagerBase):
             )
             if response.status_code == 410 or reason in permanent_reasons:
                 logger.warning(
-                    f"APNs token permanently invalid for {token[:16]}… "
-                    f"(status={response.status_code}, reason={reason})"
+                    "APNs token permanently invalid "
+                    f"(status={response.status_code}, reason={reason}, token omitted)"
                 )
                 return False
 
@@ -198,8 +302,8 @@ class ApnsMixin(PushManagerBase):
             # return ``None`` and leave the subscription intact rather than
             # deleting a valid iOS push token on a transient APNs hiccup.
             logger.warning(
-                f"APNs push skipped (transient) for {token[:16]}… "
-                f"(status={response.status_code}, reason={reason})"
+                "APNs push skipped (transient) "
+                f"(status={response.status_code}, reason={reason}, token omitted)"
             )
             return None
 
@@ -208,5 +312,5 @@ class ApnsMixin(PushManagerBase):
             logger.error(f"APNs push unavailable — install PyJWT + httpx[http2]: {e}")
             return None
         except Exception as e:
-            logger.warning(f"APNs push skipped (transient) for {token[:16]}…: {e}")
+            logger.warning(f"APNs push skipped (transient) (token omitted): {e}")
             return None

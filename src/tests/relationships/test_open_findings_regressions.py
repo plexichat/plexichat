@@ -10,6 +10,8 @@ Covers:
   the sender is indistinguishable from a request to a nonexistent user.
 """
 
+from typing import Any, cast
+
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -90,10 +92,10 @@ class TestBlockOracleM3:
         relationships.send_friend_request.side_effect = send_side_effect
 
         handler = FriendRequestMixin()
-        handler._dispatch_relationship_event = AsyncMock()
-        handler._invalidate_relationship_list_cache = MagicMock()
+        cast(Any, handler)._dispatch_relationship_event = AsyncMock()
+        cast(Any, handler)._invalidate_relationship_list_cache = MagicMock()
 
-        body = FriendRequestCreate(user_id=target_id)
+        body = FriendRequestCreate(user_id=cast(Any, target_id))
         current_user = SimpleNamespace(user_id=123456789)
 
         with (
@@ -110,9 +112,16 @@ class TestBlockOracleM3:
                 "_check_friend_request_rate_limit",
                 return_value=None,
             ),
+            # This test is about the block/missing oracle, not the privacy
+            # gate. Stub the opt-out lookup as "unset" so the route reaches
+            # the manager; the privacy gate has its own dedicated tests.
+            patch(
+                "src.api.routes.relationships.friend_requests.api.get_settings",
+                return_value=SimpleNamespace(get=lambda uid, key: None),
+            ),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(handler.create_relationship(body, current_user))
+                asyncio.run(cast(Any, handler).create_relationship(body, current_user))
         return exc_info.value.status_code, exc_info.value.detail
 
     def test_blocked_and_missing_produce_same_response(self, rel_manager, two_users):

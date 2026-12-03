@@ -9,6 +9,30 @@ import time
 import logging
 import re
 
+from src.core.bounded_lru import BoundedLRU
+from src.core.security.hardening import (
+    SNOWFLAKE_MAX,
+    HardeningViolation,
+    bounded_int,
+    reject_control_characters,
+)
+
+from .audit import (
+    GENESIS_HASH,
+    AuditChain,
+    AuditChainError,
+    verify_audit_chain,
+    PRIVILEGED_ACTIONS,
+    record_privileged_action,
+    missing_privileged_actions,
+)
+from .scrubbing import (
+    REDACTED,
+    redact_secrets,
+    scrub_control_characters,
+    scrub_text,
+)
+
 logger = logging.getLogger(__name__)
 
 _db: Any = None
@@ -94,6 +118,11 @@ def create_tables(db: Any) -> None:
     db.execute(
         "CREATE INDEX IF NOT EXISTS idx_telemetry_method_endpoint ON telemetry_response_times(method, endpoint)"
     )
+    # Time-series queries filter method + endpoint and order by timestamp.
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_telemetry_method_endpoint_timestamp "
+        "ON telemetry_response_times(method, endpoint, timestamp)"
+    )
 
 
 def _create_tables() -> None:
@@ -145,10 +174,76 @@ _SEGMENT_PLACEHOLDERS = {
 
 OVERFLOW_BUCKET = "_other"
 
+# ``method`` is the second GROUP BY dimension (alongside ``endpoint``) in
+# ``get_endpoint_stats``. The endpoint allowlist/overflow bucket above only
+# bounds *endpoint* keys: leaving the method client-controlled let a single 100
+# entry flush mint 100 brand new ``(endpoint, method)`` aggregation keys even
+# when every endpoint was collapsed into ``_other``. HTTP methods are a small,
+# closed set, so anything outside it is folded into one overflow method instead
+# of becoming a new metric key. This keeps cardinality bounded no matter what a
+# hostile client puts in the field.
+KNOWN_HTTP_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"}
+)
+OVERFLOW_METHOD = "OTHER"
+
 _route_templates: List[str] = []
 _templates_registered = False
 _seen_endpoints: set = set()
 _cardinality_rejections = 0
+
+
+# ---------------------------------------------------------------------------
+# Bounded memoization of the pure endpoint-key computation.
+#
+# ``submit_response_times`` runs on an unauthenticated sink and normalizes +
+# allowlists every submitted endpoint. Normalization walks each path segment
+# with regexes; the allowlist scans *every* registered route template. With a
+# few hundred routes that is ~70us per entry, paid again and again for the same
+# handful of endpoints in a flush. Both computations are pure functions of a
+# short string plus module constants, so memoize them in bounded L0 caches:
+#
+# * hard entry/byte caps stop a flood of distinct (hostile) endpoint strings
+#   from growing the caches without limit;
+# * a TTL bounds staleness even if a registration hook is missed; and
+# * ``register_route_templates`` clears the allowlist cache, so a template
+#   reload can never leave a stale accept/reject verdict behind.
+#
+# Neither cache holds user data or gates a decision: the endpoint string is
+# already a shared metric key persisted in the DB, and the cardinality gate
+# below still runs on every entry. Caching only removes repeated CPU work.
+# ---------------------------------------------------------------------------
+
+_ENDPOINT_CACHE_MAX_ENTRIES = 512
+_ENDPOINT_CACHE_MAX_BYTES = 128 * 1024
+_ENDPOINT_CACHE_TTL_SECONDS = 300.0
+
+_MISS = object()
+
+_normalized_endpoint_cache = BoundedLRU(
+    max_entries=_ENDPOINT_CACHE_MAX_ENTRIES,
+    max_bytes=_ENDPOINT_CACHE_MAX_BYTES,
+    ttl_seconds=_ENDPOINT_CACHE_TTL_SECONDS,
+)
+_template_match_cache = BoundedLRU(
+    max_entries=_ENDPOINT_CACHE_MAX_ENTRIES,
+    max_bytes=_ENDPOINT_CACHE_MAX_BYTES,
+    ttl_seconds=_ENDPOINT_CACHE_TTL_SECONDS,
+)
+
+
+def clear_endpoint_caches() -> None:
+    """Drop both memo tiers (registration hook, tests, out-of-band reloads)."""
+    _normalized_endpoint_cache.clear()
+    _template_match_cache.clear()
+
+
+def get_endpoint_cache_stats() -> Dict[str, Dict[str, Any]]:
+    """Counters/size for both tiers (regression tests and observability)."""
+    return {
+        "normalized": _normalized_endpoint_cache.stats(),
+        "template": _template_match_cache.stats(),
+    }
 
 
 def _cfg(key: str, default):
@@ -160,6 +255,73 @@ def _cfg(key: str, default):
         return default
 
 
+#: Retention/cardinality settings are integers read from config and then used
+#: as buffer sizes and ``LIMIT`` clauses. A non-integer or an arbitrary-large
+#: value (e.g. ``10**30``) is a misconfiguration, not a request to retain
+#: unlimited data, and is rejected at the point of use.
+MAX_DISTINCT_ENDPOINTS = 100_000
+MAX_TOTAL_ROWS = 10_000_000
+MAX_PERCENTILE_SAMPLE_ROWS = 1_000_000
+
+
+def _bounded_cfg(key: str, default: int, minimum: int, maximum: int) -> int:
+    """Read an integer config value, refusing out-of-range/overflow values."""
+    return bounded_int(_cfg(key, default), key, minimum=minimum, maximum=maximum)
+
+
+# ── Event payload / field-size caps ─────────────────────────────────────────
+# A batch is untrusted client data. Bound both the number of events and the
+# size of every field before anything is normalised, stored or logged, so a
+# single hostile flush cannot allocate an arbitrary buffer or mint giant
+# GROUP BY keys.
+MAX_BATCH_ENTRIES = 100
+MAX_ENDPOINT_CHARS = 255
+MAX_METHOD_CHARS = 10
+MAX_CLIENT_ID_CHARS = 96
+MAX_TOTAL_PAYLOAD_CHARS = 16 * 1024
+MAX_RESPONSE_TIME_MS = 24 * 60 * 60 * 1000
+MAX_DB_TIME_MS = 24 * 60 * 60 * 1000
+MAX_DB_QUERIES = 1_000_000
+MAX_STATUS_CODE = 999
+
+# ── Query-window / aggregation bounds ───────────────────────────────────────
+# The admin surface bounds these in the route layer; the same limits must hold
+# for every internal caller of the core functions so a wide window or tiny
+# bucket cannot force an unbounded aggregation/scan.
+MAX_QUERY_HOURS = 8760  # one year
+MAX_BUCKET_MINUTES = 1440
+# The admin history query aggregates in SQL; cap the buckets it returns
+# (and therefore the rows fetched) so one request cannot scan the window.
+_MAX_HISTORY_BUCKETS = 1000
+MAX_ENDPOINT_FILTER_CHARS = 256
+MAX_CLIENT_FILTER_CHARS = 64
+MAX_PER_ENDPOINT_SAMPLES = 5000
+MAX_CLEANUP_DAYS = 36500
+
+
+def _bounded_metric(value: Any, field: str, maximum: float) -> float:
+    """Return a non-negative metric bounded by ``maximum``."""
+    number = float(value)
+    if number < 0 or number > maximum:
+        raise HardeningViolation(f"{field} is outside the allowed range")
+    return number
+
+
+def _bounded_window(hours: Any) -> int:
+    """Return a query window in hours, capped at one year."""
+    return bounded_int(hours, "hours", minimum=1, maximum=MAX_QUERY_HOURS)
+
+
+def _bounded_filter(value: Any, field: str, maximum: int) -> Optional[str]:
+    """Return a length-bounded, control-character-free query filter."""
+    if value is None:
+        return None
+    text = reject_control_characters(value, field)
+    if len(text) > maximum:
+        raise HardeningViolation(f"{field} exceeds the length limit")
+    return text
+
+
 def register_route_templates(paths) -> None:
     """Register server route templates used to allowlist client endpoints."""
     global _templates_registered
@@ -169,9 +331,13 @@ def register_route_templates(paths) -> None:
         if cleaned not in _route_templates:
             _route_templates.append(cleaned)
     _templates_registered = True
+    # The allowlist verdict depends on this list; no old verdict may survive a
+    # reload. Normalization depends only on constants, but clearing both keeps
+    # the invalidation hook simple and cheap (startup/test only).
+    clear_endpoint_caches()
 
 
-def _matches_registered_template(endpoint: str) -> bool:
+def _matches_registered_template_uncached(endpoint: str) -> bool:
     ep_parts = endpoint.split("/")
     for tpl in _route_templates:
         tp_parts = tpl.split("/")
@@ -182,17 +348,28 @@ def _matches_registered_template(endpoint: str) -> bool:
     return False
 
 
+def _matches_registered_template(endpoint: str) -> bool:
+    cached = _template_match_cache.get(endpoint, _MISS)
+    if cached is not _MISS:
+        return cached  # type: ignore[return-value]
+    verdict = _matches_registered_template_uncached(endpoint)
+    _template_match_cache.set(endpoint, verdict)
+    return verdict
+
+
 def get_cardinality_stats() -> Dict[str, Any]:
     """Expose cardinality-cap counters for admin dashboards/tests."""
     return {
         "distinct_endpoints": len(_seen_endpoints),
-        "max_distinct_endpoints": int(_cfg("telemetry.max_distinct_endpoints", 500)),
+        "max_distinct_endpoints": _bounded_cfg(
+            "telemetry.max_distinct_endpoints", 500, 1, MAX_DISTINCT_ENDPOINTS
+        ),
         "cardinality_rejections": _cardinality_rejections,
         "overflow_bucket": OVERFLOW_BUCKET,
     }
 
 
-def _normalize_endpoint(endpoint: str) -> str:
+def _normalize_endpoint_uncached(endpoint: str) -> str:
     if not endpoint:
         return endpoint
     endpoint = endpoint.split("?", 1)[0].rstrip("/") or "/"
@@ -222,6 +399,15 @@ def _normalize_endpoint(endpoint: str) -> str:
     return "/".join(normalized)
 
 
+def _normalize_endpoint(endpoint: str) -> str:
+    cached = _normalized_endpoint_cache.get(endpoint, _MISS)
+    if cached is not _MISS:
+        return cached  # type: ignore[return-value]
+    normalized = _normalize_endpoint_uncached(endpoint)
+    _normalized_endpoint_cache.set(endpoint, normalized)
+    return normalized
+
+
 def submit_response_times(
     entries: List[Dict[str, Any]], client_id: Optional[str] = None
 ) -> int:
@@ -238,7 +424,24 @@ def submit_response_times(
     db = _get_db()
     now = int(time.time() * 1000)
     batch_data = []
-    max_distinct = int(_cfg("telemetry.max_distinct_endpoints", 500))
+    max_distinct = _bounded_cfg(
+        "telemetry.max_distinct_endpoints", 500, 1, MAX_DISTINCT_ENDPOINTS
+    )
+
+    # Batch-level caps run before the per-entry loop so a hostile flush fails
+    # fast instead of building an arbitrarily large list of normalized keys.
+    if len(entries) > MAX_BATCH_ENTRIES:
+        raise HardeningViolation(f"telemetry batch exceeds {MAX_BATCH_ENTRIES} entries")
+    total_chars = sum(
+        len(str(entry.get("endpoint", ""))) + len(str(entry.get("method", "")))
+        for entry in entries
+    )
+    if total_chars > MAX_TOTAL_PAYLOAD_CHARS:
+        raise HardeningViolation("telemetry payload exceeds the size limit")
+    if client_id is not None:
+        client_id = reject_control_characters(client_id, "client_id")[
+            :MAX_CLIENT_ID_CHARS
+        ]
 
     try:
         from src.utils.encryption import generate_snowflake_id
@@ -251,13 +454,29 @@ def submit_response_times(
 
     for entry in entries:
         try:
-            endpoint = str(entry.get("endpoint", "")).strip()
+            endpoint = reject_control_characters(
+                str(entry.get("endpoint", "")).strip(), "endpoint"
+            )
             if not endpoint:
                 continue
+            if len(endpoint) > MAX_ENDPOINT_CHARS:
+                raise HardeningViolation("endpoint exceeds the length limit")
             response_time_ms = float(entry.get("response_time_ms", 0))
             if response_time_ms < 0:
                 continue
-            method = str(entry.get("method", "GET")).strip().upper()[:10]
+            if response_time_ms > MAX_RESPONSE_TIME_MS:
+                raise HardeningViolation("response_time_ms is out of range")
+            method = reject_control_characters(
+                str(entry.get("method", "GET")).strip().upper(), "method"
+            )
+            if len(method) > MAX_METHOD_CHARS:
+                raise HardeningViolation("method exceeds the length limit")
+            # A client-chosen method is a free-form metric label, not a trusted
+            # enum. Collapse anything outside the known HTTP method set into a
+            # single bucket so it cannot multiply the GROUP BY cardinality.
+            if method not in KNOWN_HTTP_METHODS:
+                method = OVERFLOW_METHOD
+                _cardinality_rejections += 1
 
             # Parse numeric status codes; fall back to a leading numeric
             # prefix, else classify as an error (>=400 semantics preserved)
@@ -269,6 +488,9 @@ def submit_response_times(
             except (ValueError, TypeError):
                 prefix_match = re.match(r"\s*(\d{3})", str(status_code_raw))
                 status_code = int(prefix_match.group(1)) if prefix_match else 500
+            status_code = bounded_int(
+                status_code, "status_code", minimum=0, maximum=MAX_STATUS_CODE
+            )
 
             normalized = _normalize_endpoint(endpoint)[:255]
             # Allowlist: when route templates are registered, anything that
@@ -289,7 +511,20 @@ def submit_response_times(
             # Missing timestamp defaults to server-now (documented) instead
             # of silently dropping the entry.
             raw_ts = entry.get("timestamp")
-            ts_val = now if raw_ts is None else int(raw_ts)
+            ts_val = (
+                now
+                if raw_ts is None
+                else bounded_int(raw_ts, "timestamp", minimum=0, maximum=SNOWFLAKE_MAX)
+            )
+            db_queries = bounded_int(
+                entry.get("db_queries", 0),
+                "db_queries",
+                minimum=0,
+                maximum=MAX_DB_QUERIES,
+            )
+            db_time_ms = _bounded_metric(
+                entry.get("db_time_ms", 0.0), "db_time_ms", MAX_DB_TIME_MS
+            )
 
             batch_data.append(
                 (
@@ -300,12 +535,20 @@ def submit_response_times(
                     status_code,
                     ts_val,
                     client_id,
-                    int(entry.get("db_queries", 0)),
-                    float(entry.get("db_time_ms", 0.0)),
+                    db_queries,
+                    db_time_ms,
                 )
             )
         except Exception as sample_error:
-            logger.debug(f"telemetry sample dropped: {sample_error}")
+            # A dropped sample's exception message can carry raw control
+            # characters from a hostile value. Logged verbatim, those would
+            # forge new lines / escape sequences in the file the admin viewer
+            # later reads. Keep secrets and controls out of the log sink just
+            # as they are kept out of the stored metrics.
+            logger.debug(
+                "telemetry sample dropped: %s",
+                scrub_control_characters(redact_secrets(str(sample_error))),
+            )
             continue
 
     if not batch_data:
@@ -324,7 +567,7 @@ def submit_response_times(
 
 def _enforce_total_row_cap(db: Any, incoming: int) -> None:
     """Hard-cap total stored rows by trimming the oldest measurements."""
-    max_rows = int(_cfg("telemetry.max_total_rows", 100000))
+    max_rows = _bounded_cfg("telemetry.max_total_rows", 100000, 0, MAX_TOTAL_ROWS)
     if max_rows <= 0:
         return
     try:
@@ -351,6 +594,13 @@ def get_endpoint_stats(
     client_id_filter: Optional[str] = None,
 ) -> List[EndpointStats]:
     """Get aggregated statistics using optimized SQL GROUP BY."""
+    hours = _bounded_window(hours)
+    endpoint_filter = _bounded_filter(
+        endpoint_filter, "endpoint_filter", MAX_ENDPOINT_FILTER_CHARS
+    )
+    client_id_filter = _bounded_filter(
+        client_id_filter, "client_id_filter", MAX_CLIENT_FILTER_CHARS
+    )
     db = _get_db()
     cutoff = int((time.time() - hours * 3600) * 1000)
 
@@ -420,8 +670,8 @@ def get_endpoint_stats(
 
     # ---- second pass: pull raw response_time_ms samples so the
     # percentiles below can be computed correctly.  Gated by a
-    # ``5000-sample cap per endpoint`` to bound memory on busy
-    # instances; if more than 5000 events landed in the window the
+    # per-endpoint sample cap to bound memory on busy instances; if more
+    # than MAX_PER_ENDPOINT_SAMPLES events landed in the window the
     # percentile distribution is still representative but we emit a
     # one-shot warning so operators know the cap was hit.
     raw_lookup = """
@@ -438,7 +688,9 @@ def get_endpoint_stats(
         raw_params.append(client_id_filter)
     # Bound the second pass in SQL so a busy window cannot materialize every
     # raw row in memory; the per-endpoint cap below still applies on top.
-    sample_budget = max(1, int(_cfg("telemetry.percentile_sample_rows", 25000)))
+    sample_budget = _bounded_cfg(
+        "telemetry.percentile_sample_rows", 25000, 1, MAX_PERCENTILE_SAMPLE_ROWS
+    )
     raw_lookup += f" LIMIT {sample_budget}"
 
     by_key: Dict[tuple, List[float]] = {}
@@ -454,7 +706,7 @@ def get_endpoint_stats(
                 raw["method"],
             )
             bucket = by_key.setdefault(key, [])
-            if len(bucket) < 5000:
+            if len(bucket) < MAX_PER_ENDPOINT_SAMPLES:
                 bucket.append(ms)
             else:
                 cap_hit = True
@@ -465,9 +717,11 @@ def get_endpoint_stats(
 
     if cap_hit:
         logger.warning(
-            "telemetry: per-endpoint sample cap (5000) reached; "
-            "p50/p95/p99 are computed over the first 5000 samples "
-            "in the window"
+            "telemetry: per-endpoint sample cap (%d) reached; "
+            "p50/p95/p99 are computed over the first %d samples "
+            "in the window",
+            MAX_PER_ENDPOINT_SAMPLES,
+            MAX_PER_ENDPOINT_SAMPLES,
         )
 
     stats = []
@@ -556,6 +810,12 @@ def get_response_time_history(
 
     Aggregates measurements into time-based buckets for trend visualization.
     """
+    hours = _bounded_window(hours)
+    bucket_minutes = bounded_int(
+        bucket_minutes, "bucket_minutes", minimum=1, maximum=MAX_BUCKET_MINUTES
+    )
+    endpoint = _bounded_filter(endpoint, "endpoint", MAX_ENDPOINT_FILTER_CHARS) or ""
+    method = _bounded_filter(method, "method", MAX_METHOD_CHARS) or "GET"
     db = _get_db()
     cutoff = int((time.time() - hours * 3600) * 1000)
     bucket_ms = bucket_minutes * 60 * 1000
@@ -566,34 +826,44 @@ def get_response_time_history(
         # matched literally, then swap the ``{param}`` placeholders for the
         # intended ``%`` wildcard (docs/admin-hardening.md).
         like_pattern = re.sub(r"\{[^/]+\}", "%", _escape_like(normalized_endpoint))
-        rows = db.fetch_all(
-            "SELECT timestamp, response_time_ms, status_code FROM telemetry_response_times WHERE endpoint LIKE ? ESCAPE '\\' AND method = ? AND timestamp > ? ORDER BY timestamp",
-            (like_pattern, method, cutoff),
-        )
+        where = "endpoint LIKE ? ESCAPE '\\' AND method = ? AND timestamp > ?"
+        scope = like_pattern
     else:
-        rows = db.fetch_all(
-            "SELECT timestamp, response_time_ms, status_code FROM telemetry_response_times WHERE endpoint = ? AND method = ? AND timestamp > ? ORDER BY timestamp",
-            (normalized_endpoint, method, cutoff),
-        )
+        where = "endpoint = ? AND method = ? AND timestamp > ?"
+        scope = normalized_endpoint
+
+    # One bounded aggregate pass replaces the old raw-row pull: SQL groups the
+    # measurements into time buckets and returns at most _MAX_HISTORY_BUCKETS
+    # rows, so a busy window can no longer materialize every telemetry row in
+    # Python. DESC + LIMIT keeps the most recent buckets; reversed() below
+    # restores ascending chart order.
+    sql = (
+        "SELECT (timestamp / ?) * ? AS bucket, "
+        "COUNT(*) AS count, AVG(response_time_ms) AS avg_ms, "
+        "SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors "
+        "FROM telemetry_response_times WHERE "
+        + where
+        + " GROUP BY bucket ORDER BY bucket DESC LIMIT ?"
+    )
+    params = (
+        bucket_ms,
+        bucket_ms,
+        scope,
+        method,
+        cutoff,
+        _MAX_HISTORY_BUCKETS,
+    )
+    rows = db.fetch_all(sql, params)
     if not rows:
         return []
-    buckets = {}
-    for r in rows:
-        bk = (r["timestamp"] // bucket_ms) * bucket_ms
-        if bk not in buckets:
-            buckets[bk] = {"times": [], "errors": 0}
-        buckets[bk]["times"].append(r["response_time_ms"])
-        if r["status_code"] >= 400:
-            buckets[bk]["errors"] += 1
-
     return [
         {
-            "timestamp": k,
-            "avg_ms": sum(v["times"]) / len(v["times"]),
-            "count": len(v["times"]),
-            "error_count": v["errors"],
+            "timestamp": int(r["bucket"]),
+            "avg_ms": float(r["avg_ms"] or 0.0),
+            "count": int(r["count"] or 0),
+            "error_count": int(r["errors"] or 0),
         }
-        for k, v in sorted(buckets.items())
+        for r in reversed(list(rows))
     ]
 
 
@@ -610,6 +880,7 @@ def cleanup_old_data(days: int = 30) -> int:
     """
     Remove telemetry measurements older than the specified number of days.
     """
+    days = bounded_int(days, "days", minimum=0, maximum=MAX_CLEANUP_DAYS)
     db = _get_db()
     cutoff = int((time.time() - days * 86400) * 1000)
     cursor = db.execute(
@@ -628,5 +899,17 @@ __all__ = [
     "cleanup_old_data",
     "register_route_templates",
     "get_cardinality_stats",
+    "clear_endpoint_caches",
+    "get_endpoint_cache_stats",
     "EndpointStats",
+    "GENESIS_HASH",
+    "AuditChain",
+    "AuditChainError",
+    "verify_audit_chain",
+    "PRIVILEGED_ACTIONS",
+    "record_privileged_action",
+    "missing_privileged_actions",
+    "REDACTED",
+    "redact_secrets",
+    "scrub_text",
 ]

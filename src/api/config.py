@@ -4,10 +4,12 @@ API configuration - Settings for the REST API.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 import os
-import time
+
+from src.core.config.snapshot import VersionedConfigSnapshot, file_version
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 # No manual path manipulation needed; import via standard paths.
@@ -17,10 +19,20 @@ try:
 except ImportError:
     config = None
 
-# Module-level cache for API config (read on every request by auth middleware)
-_api_config_cache: Optional[APIConfig] = None
-_api_config_cache_time: float = 0
-_API_CONFIG_CACHE_TTL = 300  # 5 minutes
+
+def _config_state() -> tuple:
+    """Cheap version token for the API config source.
+
+    Includes the identity of the live loader and the mtime/size of its config
+    file: a new ``config.setup()`` (common in tests and reload paths) or an
+    on-disk edit both produce a new token, while an untouched config keeps the
+    same token so the cached value is reused without another read.
+    """
+    if config is None:
+        return (None, ())
+    loader = getattr(config, "_config_instance", None)
+    path = getattr(loader, "config_path", None)
+    return (id(loader), file_version(path))
 
 
 @dataclass
@@ -68,28 +80,54 @@ class APIConfig:
     max_worker_threads: int = 16
 
 
-def get_api_config() -> APIConfig:
-    """Load API configuration from config file (cached for 5 minutes)."""
-    global _api_config_cache, _api_config_cache_time
-    now = time.time()
-    if (
-        _api_config_cache is not None
-        and (now - _api_config_cache_time) < _API_CONFIG_CACHE_TTL
-    ):
-        return _api_config_cache
+def _log_safe_api_conf(value: Any) -> Any:
+    """Return a copy of operator API config safe to interpolate in logs.
 
+    ``api.cors_origins`` is operator-supplied and may carry HTTP userinfo
+    (``https://user:password@origin``) or token-bearing query strings. Both
+    startup DEBUG records interpolated it verbatim, writing the credential to
+    the log sink. Redact only the URL-bearing field via the shared helper so
+    operators still see which origins were configured.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    if not isinstance(value, dict):
+        return value
+    safe = dict(value)
+    origins = safe.get("cors_origins")
+    if isinstance(origins, str):
+        safe["cors_origins"] = [redact_url(origins)]
+    elif isinstance(origins, (list, tuple)):
+        safe["cors_origins"] = [
+            redact_url(o if isinstance(o, str) else str(o)) for o in origins
+        ]
+    return safe
+
+
+def _log_safe_cors_origins(origins: Any) -> Any:
+    """Redact operator CORS origins before they reach a log record."""
+    from src.core.webhooks.url_safety import redact_url
+
+    if isinstance(origins, str):
+        return [redact_url(origins)]
+    if isinstance(origins, (list, tuple)):
+        return [redact_url(o if isinstance(o, str) else str(o)) for o in origins]
+    return origins
+
+
+def _build_api_config() -> APIConfig:
+    """Read, validate and materialise an :class:`APIConfig` from the source.
+
+    Only called by the versioned snapshot on a cache miss, so the relatively
+    expensive validation and version lookup run once per source change rather
+    than on a fixed timer.
+    """
     if config is None:
-        result = APIConfig()
-        _api_config_cache = result
-        _api_config_cache_time = now
-        return result
+        return APIConfig()
     try:
         api_conf = config.get("api", {})
     except RuntimeError:
-        result = APIConfig()
-        _api_config_cache = result
-        _api_config_cache_time = now
-        return result
+        return APIConfig()
 
     import utils.version as version
 
@@ -101,6 +139,19 @@ def get_api_config() -> APIConfig:
 
     # SECURITY: Validate CORS origins - reject wildcards unless explicitly allowed
     cors_origins = api_conf.get("cors_origins", [])
+    # Normalise the allowlist to literal strings BEFORE it reaches Starlette's
+    # CORSMiddleware. That middleware tests ``origin in allow_origins``; when
+    # the config value is a scalar string (a realistic YAML shorthand, already
+    # accepted by the CSRF and error-response CORS helpers) the membership test
+    # becomes a SUBSTRING match. A configured ``https://good.example`` would
+    # then also accept/reflect ``https://good`` with credentials. Non-string
+    # entries are dropped so a malformed allowlist fails closed.
+    if isinstance(cors_origins, str):
+        cors_origins = [cors_origins]
+    elif isinstance(cors_origins, (list, tuple)):
+        cors_origins = [o for o in cors_origins if isinstance(o, str) and o]
+    else:
+        cors_origins = []
     # Fallback to safe explicit origins if the config omitted them entirely
     # (an empty/None list would otherwise fail closed and break the browser
     # client, which is served from a different origin than the API).
@@ -112,18 +163,35 @@ def get_api_config() -> APIConfig:
             "https://www.plexichat.com",
         ]
     allow_wildcard = api_conf.get("allow_wildcard_cors", False)
+    # Credentials are opt-out here (secure default). Capture the value once so
+    # the wildcard/credentials cross-check and the final APIConfig agree.
+    allow_credentials = api_conf.get("cors_allow_credentials", True)
 
     import utils.logger as logger
 
-    logger.debug(f"Raw api_conf: {api_conf}")
-    logger.debug(f"cors_origins from conf: {cors_origins}")
+    logger.debug(f"Raw api_conf: {_log_safe_api_conf(api_conf)}")
+    logger.debug(f"cors_origins from conf: {_log_safe_cors_origins(cors_origins)}")
     logger.debug(f"allow_wildcard from conf: {allow_wildcard}")
 
-    if (cors_origins == ["*"] or "*" in cors_origins) and not allow_wildcard:
-        logger.error(
-            "SECURITY ERROR: CORS wildcard '*' is not allowed. Configure explicit origins."
-        )
-        cors_origins = []  # Fail closed - no CORS allowed
+    if cors_origins == ["*"] or "*" in cors_origins:
+        if not allow_wildcard:
+            logger.error(
+                "SECURITY ERROR: CORS wildcard '*' is not allowed. Configure explicit origins."
+            )
+            cors_origins = []  # Fail closed - no CORS allowed
+        elif allow_credentials:
+            # Starlette's CORSMiddleware MUST reflect the request Origin when
+            # allow_origins contains '*' and credentials are enabled (it cannot
+            # send the literal '*' alongside Allow-Credentials: true). That
+            # combination lets ANY site make credentialed cross-origin calls
+            # and read the responses -- a full CSRF/data-theft primitive. The
+            # operator opt-in for wildcards never implied opting into that, so
+            # fail closed rather than build an unsafe middleware.
+            logger.error(
+                "SECURITY ERROR: CORS wildcard '*' cannot be combined with "
+                "credentialed requests; refusing wildcard origins."
+            )
+            cors_origins = []  # Fail closed - no CORS allowed
 
     # SECURITY: Reject wildcard methods/headers
     cors_methods = api_conf.get(
@@ -169,7 +237,7 @@ def get_api_config() -> APIConfig:
         api_prefix=api_conf.get("api_prefix", "/api/v1"),
         debug=api_conf.get("debug", False),
         cors_origins=cors_origins,
-        cors_allow_credentials=api_conf.get("cors_allow_credentials", True),
+        cors_allow_credentials=allow_credentials,
         cors_allow_methods=cors_methods,
         cors_allow_headers=cors_headers,
         cors_expose_headers=cors_expose_headers,
@@ -180,16 +248,48 @@ def get_api_config() -> APIConfig:
         max_request_body_size=api_conf.get("max_request_body_size", 10 * 1024 * 1024),
         max_worker_threads=api_conf.get("max_worker_threads", 16),
     )
-    _api_config_cache = result
-    _api_config_cache_time = now
-    return result
+    # The CORS method/header/expose lists above come straight from the config
+    # dict. Detach them so the cached snapshot owns its values and an in-place
+    # edit of the source config cannot silently rewrite a memoized verdict.
+    return deepcopy(result)
+
+
+# A single versioned snapshot replaces the old five-minute TTL cache.  The
+# TTL paid the full read/validate cost on every expiry and hid on-disk edits
+# for up to five minutes; the snapshot reuses the value until the source
+# actually changes and observes edits on the next access.
+#
+# ``get_api_config`` sits on the per-request middleware path, so even the
+# version check (which stats the config file via ``_config_state``) is too
+# expensive to repeat on every request.  A short staleness ceiling throttles
+# that stat to at most once per window; repeated reads inside the window are
+# served straight from memory.  Version identity still governs rebuilds, and
+# ``config.setup()`` (a new loader id) or an on-disk edit (new mtime/size)
+# moves the version so the next check rebuilds -- no validation is relaxed.
+_API_CONFIG_MAX_AGE_SECONDS = 5.0
+
+_api_config_snapshot = VersionedConfigSnapshot(
+    cast(Callable[[], Dict[str, Any]], _build_api_config),
+    version_fn=_config_state,
+    max_age=_API_CONFIG_MAX_AGE_SECONDS,
+)
+
+
+def get_api_config() -> APIConfig:
+    """Return the current API config from the versioned snapshot.
+
+    ``APIConfig`` is a mutable dataclass with mutable list fields (CORS
+    origins/methods/headers and ``access_token_required``) that drive the
+    CORS and access-token gates on every request. The snapshot is process-wide
+    and keyed only by config version, so hand out a detached copy: a caller
+    editing its copy must never widen the gate for every later request.
+    """
+    return deepcopy(cast(APIConfig, _api_config_snapshot.snapshot()))
 
 
 def clear_api_config_cache() -> None:
-    """Clear the cached API config so the next call re-reads from disk.
+    """Drop the cached API config so the next call re-reads from source.
 
     Useful for tests and admin config-reload operations.
     """
-    global _api_config_cache, _api_config_cache_time
-    _api_config_cache = None
-    _api_config_cache_time = 0
+    _api_config_snapshot.invalidate()

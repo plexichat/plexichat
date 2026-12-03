@@ -18,6 +18,33 @@ from fastapi import HTTPException
 from src.core.reactions import InvalidEmojiError
 
 
+def _view_ok_servers():
+    """Wired store with no server-channel alias so the view gate passes.
+
+    The reaction route fails closed when the servers module is unwired; these
+    tests pin the InvalidEmojiError -> 400 mapping, so wire a store that lets
+    the request reach that mapping instead of stopping at the gate.
+    """
+    return SimpleNamespace(get_channel_by_conversation=lambda conversation_id: None)
+
+
+def test_module_exposes_message_conversation_lookup(monkeypatch):
+    """The reaction routes resolve a message's conversation on the module.
+
+    Manager stubs in the route tests define the method themselves, so a
+    missing module-level wrapper only surfaced as a live 500 on every
+    add/remove reaction.
+    """
+    from src.core import reactions
+
+    manager = SimpleNamespace(get_conversation_id_from_message=lambda mid: 99)
+    monkeypatch.setattr(reactions, "_manager", manager)
+    monkeypatch.setattr(reactions, "_setup_complete", True)
+
+    assert callable(reactions.get_conversation_id_from_message)
+    assert reactions.get_conversation_id_from_message(123) == 99
+
+
 class TestEmojiTableMigration:
     """M2: the custom-emoji schema migration must actually run."""
 
@@ -79,6 +106,7 @@ class TestRemoveReactionInvalidEmoji:
         current_user = SimpleNamespace(user_id=1)
         with (
             patch("src.api.get_reactions", return_value=fake),
+            patch("src.api.get_servers", return_value=_view_ok_servers()),
             patch(
                 "src.api.routes.reactions.ratelimit.acheck_rate_limit",
                 new=AsyncMock(return_value=SimpleNamespace(allowed=True)),
@@ -103,6 +131,7 @@ class TestRemoveReactionInvalidEmoji:
         current_user = SimpleNamespace(user_id=1)
         with (
             patch("src.api.get_reactions", return_value=fake),
+            patch("src.api.get_servers", return_value=_view_ok_servers()),
             patch(
                 "src.api.routes.reactions.ratelimit.acheck_rate_limit",
                 new=AsyncMock(return_value=SimpleNamespace(allowed=True)),

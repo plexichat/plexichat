@@ -10,6 +10,8 @@ import asyncio
 from abc import ABC, abstractmethod
 from typing import Callable, Optional, List, Dict, Any
 
+from ..exceptions import RateLimitStoreUnavailable
+
 
 class RateLimitStorage(ABC):
     """Abstract base class for rate limit storage.
@@ -233,11 +235,21 @@ class RateLimitStorage(ABC):
             mutate_fn: Callable that mutates the state dict in place.
             ttl: Optional TTL to apply when writing back.
         """
-        token: Optional[str] = None
+        # SECURITY: an unlocked read-modify-write is a double-spend primitive.
+        # If the distributed lock cannot be acquired (timeout, backend error),
+        # two workers can both read the same snapshot and the later write
+        # clobbers the earlier deduction. Refuse to touch the bucket at all;
+        # the manager turns the raised error into a fail-closed denial.
         try:
             token = self.acquire_lock(key, timeout=5.0)
-        except Exception:
-            token = None
+        except Exception as exc:
+            raise RateLimitStoreUnavailable(
+                f"could not acquire rate-limit lock for {key!r}: {exc}"
+            ) from exc
+        if not token:
+            raise RateLimitStoreUnavailable(
+                f"could not acquire rate-limit lock for {key!r}"
+            )
         try:
             state = self.get_bucket(key) or {}
             mutate_fn(state)
@@ -251,6 +263,55 @@ class RateLimitStorage(ABC):
                     import utils.logger as logger
 
                     logger.debug(f"rate limit lock release failed: {release_error}")
+
+    def eval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        """Spend a token and apply hourly/daily quotas as one logical check.
+
+        Backends that can fuse this into a single atomic operation (e.g. the
+        Valkey Lua path) override it. The default composes the two historic
+        calls; its behaviour is IDENTICAL to the old manager-level sequence,
+        including the fail-closed ``applied`` verdict. Returns
+        ``(allowed, remaining, reset_after, applied)``.
+
+        ``apply_secondary(state)`` is the in-process mutation backends without
+        a fused primitive use to update the quota counters; it returns a
+        reset-after value when a secondary limit denies, else ``None``.
+        """
+        allowed, remaining, reset_after = self.eval_token_bucket(
+            key, capacity, refill_rate, cost, ttl
+        )
+        if not allowed or not (hourly_limit or daily_limit):
+            return allowed, remaining, reset_after, True
+
+        if apply_secondary is None:
+            # Cannot verify the quota mutation -> fail closed.
+            return allowed, remaining, reset_after, False
+
+        outcome: Dict[str, Any] = {"applied": False, "denied": None}
+
+        def _mutate(state: Dict[str, Any]) -> None:
+            outcome["denied"] = apply_secondary(state)
+            outcome["applied"] = True
+
+        self.update_bucket(key, _mutate, ttl=86400)
+        if not outcome["applied"]:
+            return allowed, remaining, reset_after, False
+        if outcome["denied"] is not None:
+            allowed = False
+            reset_after = outcome["denied"]
+        return allowed, remaining, reset_after, True
 
     def close(self) -> None:
         """Close storage connection (optional override)."""
@@ -316,6 +377,48 @@ class RateLimitStorage(ABC):
         ttl: Optional[float] = None,
     ) -> None:
         await asyncio.to_thread(self.update_bucket, key, mutate_fn, ttl)
+
+    async def aeval_token_bucket_with_secondary(
+        self,
+        key: str,
+        capacity: int,
+        refill_rate: float,
+        cost: int,
+        hourly_limit: Optional[int],
+        daily_limit: Optional[int],
+        unix_now: float,
+        effective_limit: int,
+        ttl: int = 86400,
+        apply_secondary: Optional[Callable[[Dict[str, Any]], Optional[float]]] = None,
+    ) -> tuple:
+        """Awaitable counterpart of :meth:`eval_token_bucket_with_secondary`.
+
+        The default awaits the backend's own ``a*`` primitives so an
+        in-process backend (MemoryStorage) never hops threads; a backend with
+        a fused primitive overrides this method entirely.
+        """
+        allowed, remaining, reset_after = await self.aeval_token_bucket(
+            key, capacity, refill_rate, cost, ttl
+        )
+        if not allowed or not (hourly_limit or daily_limit):
+            return allowed, remaining, reset_after, True
+
+        if apply_secondary is None:
+            return allowed, remaining, reset_after, False
+
+        outcome: Dict[str, Any] = {"applied": False, "denied": None}
+
+        def _mutate(state: Dict[str, Any]) -> None:
+            outcome["denied"] = apply_secondary(state)
+            outcome["applied"] = True
+
+        await self.aupdate_bucket(key, _mutate, ttl=86400)
+        if not outcome["applied"]:
+            return allowed, remaining, reset_after, False
+        if outcome["denied"] is not None:
+            allowed = False
+            reset_after = outcome["denied"]
+        return allowed, remaining, reset_after, True
 
     async def aclose(self) -> None:
         """Async counterpart of :meth:`close`."""

@@ -28,6 +28,8 @@ from typing import Optional, Dict, Any, Tuple
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
 
+from ..tokens import is_expired
+
 
 # Default configuration values
 DEFAULT_STATE_TTL_SECONDS = 600  # 10 minutes
@@ -35,6 +37,112 @@ DEFAULT_STATE_TOKEN_BYTES = 32
 DEFAULT_NONCE_TOKEN_BYTES = 32
 DEFAULT_CLEANUP_ON_VERIFY = True
 DEFAULT_MAX_STATES_PER_IP = 10
+
+# A state token is a login-CSRF bearer credential and an OIDC nonce binds the
+# ID token to the authorization request; both must carry at least 128 bits of
+# CSPRNG entropy. These are floors, not defaults: a legacy/typo'd configured
+# byte count is clamped UP, and an unusable value falls back to the safe default
+# instead of silently weakening the token. Mirrors the invite/webhook/API-token
+# generator floors so a bad config entry cannot undermine the whole flow.
+_MIN_STATE_TOKEN_BYTES = 16
+_MIN_NONCE_TOKEN_BYTES = 16
+
+
+# Authoritative, race-free enforcement of ``max_states_per_ip``. The previous
+# code did a plain ``SELECT COUNT(*) ... >= max`` (_check_ip_rate_limit) and a
+# separate INSERT later in create_state(). Under concurrency two creators could
+# both observe ``count == max - 1`` and both insert, exceeding the cap by the
+# number of racing workers. Folding the count guard into the INSERT makes the
+# compare and the "increment" a single statement: the database serialises the
+# check with the write, so exactly ``max`` states can be pending at once.
+# ``?`` placeholders are converted to ``%s`` for PostgreSQL by the Database
+# layer (same as every other query in this module).
+_ATOMIC_STATE_INSERT_SQL = """
+INSERT INTO auth_oauth_states
+    (id, state_hash, provider, redirect_uri, created_at, expires_at,
+     nonce_hash, pkce_challenge, ip_address, cookie_issued)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (
+    SELECT COUNT(*) FROM auth_oauth_states
+    WHERE ip_address = ? AND used = 0 AND expires_at > ?
+) < ?
+"""
+
+
+def _state_ip_bucket(ip_address: Optional[str]) -> Optional[str]:
+    """Canonical pending-state bucket key for a client IP.
+
+    The trusted-proxy resolver hands back the *wire* spelling of an
+    X-Forwarded-For hop verbatim. Counting pending states with that raw string
+    lets one host rotate equivalent spellings (IPv6 compressed/expanded/upper
+    case, IPv4-mapped forms, zone ids) and get a fresh ``max_states_per_ip``
+    budget for every spelling. Fold every source through the shared principal
+    normalizer instead, and collapse anything unusable onto
+    ``UNKNOWN_IP_PRINCIPAL`` so malformed input cannot select a caller-chosen
+    bucket either.
+
+    A genuinely absent IP (``None``) keeps the historic "no IP, no cap, NULL
+    column" behaviour; an empty string is malformed and lands in the shared
+    bucket. This helper MUST be applied symmetrically -- both when the row is
+    written and when the pending-state count is read -- because a canonical
+    query cannot see raw-spelled rows and vice versa.
+
+    Pre-fix rows that were written with a raw non-canonical spelling age out
+    with their TTL; all newly minted rows share one canonical bucket.
+    """
+    # Imported lazily: src.core.ratelimit.__init__ reads app config at import
+    # time, which is not set up when this module is imported by the auth stack.
+    from src.core.auth.rate_limit_ip_principal import UNKNOWN_IP_PRINCIPAL
+    from src.core.ratelimit.manager.principals import (
+        INVALID_IP_PRINCIPAL,
+        normalise_ip_address,
+    )
+
+    if ip_address is None:
+        return None
+    normalised = normalise_ip_address(ip_address)
+    if normalised in (None, INVALID_IP_PRINCIPAL):
+        return UNKNOWN_IP_PRINCIPAL
+    return normalised
+
+
+def _ip_advisory_lock_pair(ip_address: str) -> Tuple[int, int]:
+    """Stable int4 pair for ``pg_advisory_xact_lock(int, int)``.
+
+    The per-IP pending-state cap must be serialised under PostgreSQL's READ
+    COMMITTED isolation: two concurrent INSERTs would otherwise evaluate the
+    guard subquery against the same snapshot before either commits. A hash of
+    the IP keeps unrelated IPs from contending; collisions only over-serialise.
+    """
+    digest = hashlib.sha256(ip_address.encode("utf-8")).digest()
+    value = int.from_bytes(digest[:8], "big")
+    return (value & 0x7FFFFFFF, (value >> 31) & 0x7FFFFFFF)
+
+
+def _state_ip_principal(ip_address: Optional[str]) -> Optional[str]:
+    """Canonical principal that charges the per-IP pending-state cap.
+
+    ``ip_address`` comes from the trusted-proxy resolver, so a caller behind a
+    trusted proxy controls its spelling through ``X-Forwarded-For``. Keying the
+    pending-state cap on the raw string let one host rotate case / IPv6
+    zero-compression / IPv4-mapped aliases / whitespace / junk and mint a fresh
+    set of pending states for every spelling. Route every provided value
+    through :func:`canonical_rate_limit_ip`: parseable spellings of one host
+    collapse to one principal, and unparseable text folds onto the shared
+    ``UNKNOWN_IP_PRINCIPAL`` bucket instead of a per-string bucket. A genuinely
+    absent IP remains unmetered, as before.
+
+    This is composed with :func:`_state_ip_bucket` at every call site: the
+    bucket normalizer (DEV) and the rate-limit principal (FIX) must agree on a
+    single key so the advisory check, the advisory lock, the row write and the
+    guarded COUNT all charge the same pending-state budget.
+    """
+    # Use the exact key the row itself is stored under. Canonicalising twice
+    # (once through the bucket normalizer, again through the rate-limit
+    # principal, which maps the sentinel itself to "unknown") would store and
+    # count different keys, so rotated junk spellings would each get a fresh
+    #     budget instead of sharing the shared unknown-IP floor.
+    return _state_ip_bucket(ip_address)
 
 
 @dataclass
@@ -116,6 +224,22 @@ class OAuthStateManager:
     def _get_config(self, key: str, default: Any) -> Any:
         """Get configuration value with default."""
         return self._config.get(key, default)
+
+    @staticmethod
+    def _bounded_token_bytes(value: Any, floor: int, default: int) -> int:
+        """Clamp a configured CSPRNG byte count up to a hard entropy floor.
+
+        Fail closed: a malformed value (bool, string junk, None) resolves to
+        the safe default rather than a short draw, and any integer below the
+        floor is raised to it. Both defaults already exceed the floor.
+        """
+        if isinstance(value, bool) or value is None:
+            return default
+        try:
+            num_bytes = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(floor, num_bytes)
 
     def _ensure_table(self) -> None:
         """Create the OAuth states table if it doesn't exist."""
@@ -224,20 +348,28 @@ class OAuthStateManager:
         """
         max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
 
-        if max_states <= 0 or not ip_address:
-            return True  # No limit or no IP
+        # Canonicalize the count key exactly as create_state canonicalizes the
+        # stored ip_address (DEV bucket normalizer), then fold it through the
+        # rate-limit principal (FIX). Passing a raw resolver spelling here would
+        # make the guard blind to rows stored under any equivalent spelling.
+        bucket_ip = _state_ip_bucket(ip_address)
+        principal = _state_ip_principal(
+            bucket_ip if bucket_ip is not None else ip_address
+        )
+        if max_states <= 0 or bucket_ip is None or principal is None:
+            return True  # No limit or no usable IP
 
         now = self._current_time()
         row = self._db.fetch_one(
             """SELECT COUNT(*) as count FROM auth_oauth_states 
                WHERE ip_address = ? AND used = 0 AND expires_at > ?""",
-            (ip_address, now),
+            (principal, now),
         )
 
         count = row["count"] if row else 0
         if count >= max_states:
             logger.warning(
-                f"OAuth state rate limit exceeded for IP {ip_address}: {count} pending states"
+                f"OAuth state rate limit exceeded for IP {principal}: {count} pending states"
             )
             return False
 
@@ -270,8 +402,29 @@ class OAuthStateManager:
             OAuthState with state_token set (only available on creation),
             or None if rate limited.
         """
-        # Check IP rate limit
-        if not self._check_ip_rate_limit(ip_address):
+        # The per-IP pending-state cap is enforced AUTHORITATIVELY by the
+        # guarded INSERT below. _check_ip_rate_limit used to be a separate
+        # SELECT here; combined with the later plain INSERT it was a
+        # check-then-write TOCTOU (N racing creators could all observe
+        # `count == max - 1` and all insert). Keep it as a cheap advisory
+        # fast-fail only -- the guarded write is the one that counts.
+        max_states = self._get_config("max_states_per_ip", DEFAULT_MAX_STATES_PER_IP)
+        try:
+            max_states = int(max_states)
+        except (TypeError, ValueError):
+            max_states = DEFAULT_MAX_STATES_PER_IP
+        # One canonical key for the advisory check, the advisory lock, the row
+        # write and the guarded count. DEV normalizes through the ratelimit
+        # bucket helper; FIX folds that through canonical_rate_limit_ip so
+        # rotated X-Forwarded-For spellings cannot mint a fresh budget.
+        # Canonicalizing only some of those sides reopens the per-IP cap.
+        bucket_ip = _state_ip_bucket(ip_address)
+        principal = _state_ip_principal(
+            bucket_ip if bucket_ip is not None else ip_address
+        )
+        # The advisory check canonicalizes again internally; passing the
+        # already-canonical bucket keeps both call sites consistent.
+        if max_states > 0 and not self._check_ip_rate_limit(bucket_ip):
             return None
 
         state_id = self._generate_id()
@@ -288,12 +441,18 @@ class OAuthStateManager:
 
         expires_at = now + (ttl_seconds * 1000)
 
-        # Get token entropy from config
-        state_token_bytes = self._get_config(
-            "state_token_bytes", DEFAULT_STATE_TOKEN_BYTES
+        # Get token entropy from config, clamped to a >=128-bit floor. An
+        # undersized or malformed configured byte count can never shorten a
+        # login-CSRF state or an OIDC nonce below the entropy the flow assumes.
+        state_token_bytes = self._bounded_token_bytes(
+            self._get_config("state_token_bytes", DEFAULT_STATE_TOKEN_BYTES),
+            _MIN_STATE_TOKEN_BYTES,
+            DEFAULT_STATE_TOKEN_BYTES,
         )
-        nonce_token_bytes = self._get_config(
-            "nonce_token_bytes", DEFAULT_NONCE_TOKEN_BYTES
+        nonce_token_bytes = self._bounded_token_bytes(
+            self._get_config("nonce_token_bytes", DEFAULT_NONCE_TOKEN_BYTES),
+            _MIN_NONCE_TOKEN_BYTES,
+            DEFAULT_NONCE_TOKEN_BYTES,
         )
 
         # Generate state token
@@ -307,25 +466,84 @@ class OAuthStateManager:
             nonce_value = secrets.token_urlsafe(nonce_token_bytes)
             nonce_hash = self._hash_token(nonce_value)
 
-        # Store in database
-        self._db.execute(
-            """INSERT INTO auth_oauth_states
-               (id, state_hash, provider, redirect_uri, created_at, expires_at,
-                nonce_hash, pkce_challenge, ip_address, cookie_issued)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                state_id,
-                state_hash,
-                provider,
-                redirect_uri,
-                now,
-                expires_at,
-                nonce_hash,
-                pkce_challenge,
-                ip_address,
-                1 if cookie_issued else 0,
-            ),
-        )
+        # Store in database. The per-IP cap guard lives IN the INSERT, so the
+        # compare and the "increment" cannot be split by another worker.
+        # PostgreSQL READ COMMITTED needs an explicit per-IP advisory xact lock
+        # so two INSERTs cannot both evaluate the guard against one snapshot;
+        # SQLite's single-writer transaction already serialises the statement.
+        # Both the stored column and the guard's COUNT predicate use the SAME
+        # canonical principal: a canonical query cannot see raw-spelled rows
+        # (and vice versa), so canonicalizing only one side would reopen the
+        # per-IP cap to rotated X-Forwarded-For spellings.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        guarded = principal is not None and max_states > 0
+        if is_postgres and guarded:
+            self._db.begin_transaction()
+        try:
+            if is_postgres and guarded and principal is not None:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    _ip_advisory_lock_pair(principal),
+                )
+            if guarded:
+                cursor = self._db.execute(
+                    _ATOMIC_STATE_INSERT_SQL,
+                    (
+                        state_id,
+                        state_hash,
+                        provider,
+                        redirect_uri,
+                        now,
+                        expires_at,
+                        nonce_hash,
+                        pkce_challenge,
+                        principal,
+                        1 if cookie_issued else 0,
+                        # Guard params: count still-pending states for this IP.
+                        principal,
+                        now,
+                        max_states,
+                    ),
+                )
+                inserted = getattr(cursor, "rowcount", 0) == 1
+            else:
+                self._db.execute(
+                    """INSERT INTO auth_oauth_states
+                       (id, state_hash, provider, redirect_uri, created_at, expires_at,
+                        nonce_hash, pkce_challenge, ip_address, cookie_issued)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        state_id,
+                        state_hash,
+                        provider,
+                        redirect_uri,
+                        now,
+                        expires_at,
+                        nonce_hash,
+                        pkce_challenge,
+                        principal,
+                        1 if cookie_issued else 0,
+                    ),
+                )
+                inserted = True
+            if is_postgres and guarded:
+                self._db.commit()
+        except Exception:
+            if is_postgres and guarded:
+                try:
+                    self._db.rollback()
+                except Exception as rollback_error:
+                    logger.debug(
+                        f"oauth state insert rollback failed: {rollback_error}"
+                    )
+            raise
+
+        if not inserted:
+            logger.warning(
+                f"OAuth state rate limit exceeded for IP {principal}: "
+                f"{max_states} pending states"
+            )
+            return None
 
         logger.debug(
             f"Created OAuth state for {provider}, expires in {ttl_seconds}s, IP={ip_address}"
@@ -341,7 +559,7 @@ class OAuthStateManager:
             used=False,
             nonce=nonce_hash,
             pkce_challenge=pkce_challenge,
-            ip_address=ip_address,
+            ip_address=principal,
             cookie_issued=cookie_issued,
             state_token=state_token,
             nonce_value=nonce_value,
@@ -395,8 +613,13 @@ class OAuthStateManager:
             logger.warning(f"OAuth state replay attempt detected for state {row['id']}")
             return False, None, "State token already used"
 
-        # Check expiration
-        if row["expires_at"] < now:
+        # Check expiration through the bounded, fail-closed helper (same gate as
+        # verify_email/reset_password and the passkey/API-token paths). A raw
+        # ``<`` here treats a corrupt, units-mismatched, non-numeric or
+        # out-of-range (post-year-2100) expiry as "not yet expired", keeping a
+        # 10-minute login CSRF state live indefinitely (or raising a 500 on a
+        # non-numeric value). ``is_expired`` denies all of those cases.
+        if is_expired(row["expires_at"], now):
             logger.warning(f"OAuth state expired for state {row['id']}")
             return False, None, "State token expired"
 
@@ -418,8 +641,26 @@ class OAuthStateManager:
             (row["id"],),
         )
 
-        # Check if we actually updated (handles race condition)
-        if hasattr(result, "rowcount") and result.rowcount == 0:
+        # SECURITY: fail closed. The ``used`` read above is only a fast-fail —
+        # two concurrent callbacks can both read ``used = 0`` before either
+        # writes. The conditional UPDATE plus its rowcount is what makes state
+        # consumption single-use. If the driver does not report rowcount we
+        # cannot prove the guard fired, so verification MUST fail rather than
+        # risk replaying the state (login CSRF / code-interception). This
+        # mirrors the atomic-consume guards in the applications OAuth code
+        # exchange and refresh paths.
+        rowcount = getattr(result, "rowcount", None)
+        # Strict fail-closed guard: a DB-API driver may report ``None`` or
+        # ``-1`` when it cannot say how many rows the conditional UPDATE
+        # affected. Neither proves a single-winner claim -- treating either as
+        # a win lets a second callback replay the state (login CSRF / code
+        # interception). ``bool`` is an ``int`` subclass but is never a rowcount.
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 0:
+            logger.warning(
+                f"OAuth state could not be atomically consumed for state {row['id']}"
+            )
+            return False, None, "OAuth state could not be atomically consumed"
+        if rowcount == 0:
             logger.warning(f"OAuth state race condition for state {row['id']}")
             return False, None, "State token already used"
 

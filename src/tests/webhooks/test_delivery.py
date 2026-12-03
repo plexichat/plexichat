@@ -434,6 +434,14 @@ class TestWebhookDeliveryJob:
         assert job._thread is None
 
     def test_run_once_delivers_due_records(self, db, retry_queue):
+        # The scheduled worker re-authorizes the webhook owner at execution
+        # time; seed the (active) owner row for the fixture's webhook id 1.
+        db.execute(
+            "INSERT OR IGNORE INTO webhook_webhooks "
+            "(id, channel_id, server_id, creator_id, name, webhook_type, "
+            "token_hash, created_at, updated_at) "
+            "VALUES (1, 1, 1, 1, 'fixture', 'incoming', 'x', 0, 0)"
+        )
         record = _enqueue(retry_queue)
         job = WebhookDeliveryJob(db, {"delivery_interval_seconds": 30})
 
@@ -456,6 +464,14 @@ class TestWebhookDeliveryJob:
         assert row["status"] == "delivered"
 
     def test_run_once_isolates_bad_records(self, db, retry_queue):
+        # The scheduled worker re-authorizes the webhook owner at execution
+        # time; seed the (active) owner row for the fixture's webhook id 1.
+        db.execute(
+            "INSERT OR IGNORE INTO webhook_webhooks "
+            "(id, channel_id, server_id, creator_id, name, webhook_type, "
+            "token_hash, created_at, updated_at) "
+            "VALUES (1, 1, 1, 1, 'fixture', 'incoming', 'x', 0, 0)"
+        )
         # A record whose delivery raises must not stop the cycle.
         bad = _enqueue(retry_queue, url="https://example.com/bad")
         good = _enqueue(retry_queue, url="https://example.com/good")

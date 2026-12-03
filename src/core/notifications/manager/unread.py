@@ -7,6 +7,13 @@ from ..models import UnreadCount
 from .protocol import NotificationProtocol
 
 
+# Bound the IN clause of the bulk counter decrement. A single "mark channel /
+# server / thread read" can span thousands of conversations on a busy server;
+# one bind variable per conversation would blow SQLite's variable cap (and
+# Postgres' parameter limit) just like the other bulk lookups in this codebase.
+_BULK_DECREMENT_CHUNK_SIZE = 400
+
+
 class UnreadMixin(NotificationProtocol):
     def _update_unread_count(
         self,
@@ -19,21 +26,37 @@ class UnreadMixin(NotificationProtocol):
         now = self._get_timestamp()
 
         existing = self._db.fetch_one(
-            "SELECT id, unread_count, mention_count FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
+            "SELECT id FROM notif_unread WHERE user_id = ? AND conversation_id = ?",
             (user_id, conversation_id),
         )
 
+        mention_delta = 1 if is_mention else 0
         if existing:
-            new_unread = existing["unread_count"] + 1
-            new_mention = existing["mention_count"] + (1 if is_mention else 0)
+            # Increment in SQL, never from a value fetched earlier. The old
+            # read-modify-write computed the new totals in Python from a stale
+            # SELECT and wrote them back absolutely: under --scale backend=N
+            # two workers bumping the same (user, conversation) row could read
+            # the same snapshot and the second UPDATE silently overwrote the
+            # first worker's increment (a lost update on the shared badge).
+            # ``col = col + N`` is atomic on the row, matching the bulk fan-out
+            # path (_bump_unread_counts_bulk). Scope the write by user AND
+            # conversation so a row reassigned between the read and the write
+            # is a no-op.
             self._db.execute(
-                "UPDATE notif_unread SET unread_count = ?, mention_count = ?, updated_at = ? WHERE id = ?",
-                (new_unread, new_mention, now, existing["id"]),
+                "UPDATE notif_unread SET unread_count = unread_count + 1, "
+                "mention_count = mention_count + ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ? AND conversation_id = ?",
+                (mention_delta, now, existing["id"], user_id, conversation_id),
             )
         else:
             unread_id = self._generate_id()
+            # INSERT OR IGNORE (translated to ON CONFLICT DO NOTHING on
+            # Postgres) closes the check-then-insert race: if another worker
+            # created the row after our SELECT, its increment stands rather
+            # than a duplicate row or an IntegrityError. Same rule as the
+            # bulk path -- a rare undercount is safe, a cross-user write is not.
             self._db.execute(
-                """INSERT INTO notif_unread
+                """INSERT OR IGNORE INTO notif_unread
                    (id, user_id, conversation_id, server_id, channel_id, unread_count, mention_count, updated_at)
                    VALUES (?, ?, ?, ?, ?, 1, ?, ?)""",
                 (
@@ -42,7 +65,7 @@ class UnreadMixin(NotificationProtocol):
                     conversation_id,
                     server_id,
                     channel_id,
-                    1 if is_mention else 0,
+                    mention_delta,
                     now,
                 ),
             )
@@ -83,9 +106,77 @@ class UnreadMixin(NotificationProtocol):
             (max(0, row["unread_count"] - amount), row["id"]),
         )
 
-    def get_unread_count(
+    def _decrement_unread_conversation_counts(
+        self,
+        user_id: SnowflakeID,
+        conversation_amounts: Dict[SnowflakeID, tuple],
+    ) -> None:
+        """Clamp-decrement both counters for many conversations in bounded queries.
+
+        ``conversation_amounts`` maps ``conversation_id -> (mention_amount,
+        unread_amount)``. The old per-conversation loops in the mark-read paths
+        called ``_decrement_mention_count`` and ``_decrement_unread_count``, each
+        of which did its own SELECT + UPDATE: 4 statements per conversation, so
+        "mark this channel read" degraded linearly with the number of
+        conversations a recipient had unread messages in. Both counters live on
+        the same ``notif_unread`` row, so one scoped read and one batched write
+        are enough.
+
+        Ownership is enforced on BOTH sides: the SELECT restricts rows to
+        ``user_id`` (so a foreign conversation can never be read), and every
+        UPDATE carries ``AND user_id = ?`` as well as the row id (so a row
+        reassigned between the read and the write is a no-op). A caller can
+        therefore only ever adjust counts for its own conversations. Values are
+        clamped in Python, matching the single-row helpers and staying portable
+        to PostgreSQL (which rejects SQLite's two-argument ``MAX``).
+        """
+        if not conversation_amounts:
+            return
+
+        items = list(conversation_amounts.items())
+        updates = []
+        for start in range(0, len(items), _BULK_DECREMENT_CHUNK_SIZE):
+            chunk = items[start : start + _BULK_DECREMENT_CHUNK_SIZE]
+            conv_ids = [conversation_id for conversation_id, _ in chunk]
+            placeholders = ",".join("?" for _ in conv_ids)
+            rows = self._db.fetch_all(
+                "SELECT id, conversation_id, mention_count, unread_count "
+                f"FROM notif_unread WHERE user_id = ? AND conversation_id IN ({placeholders})",
+                (user_id, *conv_ids),
+            )
+            by_conversation = {row["conversation_id"]: row for row in rows}
+            for conversation_id, (mention_amount, unread_amount) in chunk:
+                row = by_conversation.get(conversation_id)
+                if row is None:
+                    continue
+                updates.append(
+                    (
+                        max(0, row["mention_count"] - mention_amount),
+                        max(0, row["unread_count"] - unread_amount),
+                        row["id"],
+                        user_id,
+                    )
+                )
+
+        if updates:
+            self._db.execute_many(
+                "UPDATE notif_unread SET mention_count = ?, unread_count = ? "
+                "WHERE id = ? AND user_id = ?",
+                updates,
+            )
+
+    def get_unread_totals(
         self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
     ) -> UnreadCount:
+        """Return both user-scoped unread aggregates in a single read.
+
+        Listing callers historically fetched the mention counter and the
+        unread counter with two near-identical queries against ``notif_unread``.
+        Both aggregates are user-scoped (optionally server-scoped) and encode
+        the same read-state counters, so one grouped SELECT is enough. Keeping
+        the scope predicate identical to the legacy helpers is what prevents a
+        batched read from leaking another user's counters.
+        """
         if server_id:
             row = self._db.fetch_one(
                 """SELECT COALESCE(SUM(unread_count), 0) as total, COALESCE(SUM(mention_count), 0) as mentions
@@ -106,6 +197,11 @@ class UnreadMixin(NotificationProtocol):
             mention_count=row["mentions"] if row else 0,
             server_id=server_id,
         )
+
+    def get_unread_count(
+        self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
+    ) -> UnreadCount:
+        return self.get_unread_totals(user_id, server_id)
 
     def get_unread_counts(self, user_id: SnowflakeID) -> Dict[SnowflakeID, UnreadCount]:
         rows = self._db.fetch_all(
@@ -131,15 +227,4 @@ class UnreadMixin(NotificationProtocol):
     def get_mention_count(
         self, user_id: SnowflakeID, server_id: Optional[SnowflakeID] = None
     ) -> int:
-        if server_id:
-            row = self._db.fetch_one(
-                "SELECT COALESCE(SUM(mention_count), 0) as count FROM notif_unread WHERE user_id = ? AND server_id = ?",
-                (user_id, server_id),
-            )
-        else:
-            row = self._db.fetch_one(
-                "SELECT COALESCE(SUM(mention_count), 0) as count FROM notif_unread WHERE user_id = ?",
-                (user_id,),
-            )
-
-        return row["count"] if row else 0
+        return self.get_unread_totals(user_id, server_id).mention_count

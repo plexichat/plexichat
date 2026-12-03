@@ -1,111 +1,247 @@
-# OAuth integration guide
+# OAuth integration
 
-> **Note:** Plexichat does not currently operate as an OAuth 2.0 authorization server. There are no `/oauth2/authorize` or `/oauth2/token` endpoints, so Plexichat cannot issue OAuth 2.0 access tokens to third-party apps, support "Add to server" bot authorization URLs, or accept authorization-code or refresh-token grants. Everything in the [roadmap](#roadmap-plexichat-as-an-oauth-20-authorization-server) section is a design sketch for a future release. What is available today is inbound identity-provider sign-in with Google, GitHub, Microsoft, or GitLab. See [Inbound provider sign-in](#inbound-provider-sign-in-implemented).
+Plexichat uses OAuth 2.0 in two distinct roles. They are easy to confuse, so this guide keeps them separate:
 
-## Overview
+1. **Plexichat as an OAuth/OIDC client.** Users sign in to Plexichat with Google, GitHub, Microsoft, or GitLab. This is a public HTTP API implemented in `src/api/routes/auth/oauth.py` and backed by `src/core/auth/oauth/`.
+2. **Plexichat as an OAuth 2.0 authorization server.** A third-party application obtains an access token acting for a Plexichat user. The authorization-code and refresh-token grants are implemented by `OAuth2Flow` in `src/core/applications/oauth/flows.py` and are reachable through the application layer in Python.
 
-OAuth integration with Plexichat means one of two things:
+> **Current state.** `src/api/routes/` does not expose `GET /oauth2/authorize` or `POST /oauth2/token`. The string `/oauth2/authorize` is the default value of the `authorization_endpoint` config key used to **build** an authorization URL (`src/core/applications/manager/base.py`); it is not a served route. Do not send clients to it. The "Application authorization" section below is a Python API, not an HTTP endpoint.
 
-1.  **Inbound identity-provider sign-in (implemented).** Plexichat acts as an OAuth 2.0 client and lets users sign in with an external provider (Google, GitHub, Microsoft, or GitLab).
-2.  **OAuth 2.0 authorization server (not implemented).** Plexichat would act as the authorization server and issue tokens to third-party apps. This does not exist yet.
+## Inbound provider sign-in (HTTP API)
 
-## Inbound provider sign-in (implemented)
+All paths below are relative to the API prefix (`/api/v1` by default), so the full login route is `GET /api/v1/auth/oauth/{provider}/login`. The complete request and response schemas are also documented in the [Authentication API](../api/authentication.md).
 
-Users sign in through an external provider. Plexichat performs the code-to-token exchange internally, so your app never handles provider tokens.
+### Supported providers and requested scopes
 
+The provider endpoints and scopes are defined in `src/api/routes/auth/oauth_config.py`:
+
+| Provider | Authorization URL | Token URL | Scopes requested | PKCE | OIDC nonce |
+|---|---|---|---|---|---|
+| `google` | `https://accounts.google.com/o/oauth2/v2/auth` | `https://oauth2.googleapis.com/token` | `openid email profile` | Yes | Yes |
+| `github` | `https://github.com/login/oauth/authorize` | `https://github.com/login/oauth/access_token` | `read:user user:email` | Yes | No |
+| `microsoft` | `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` | `https://login.microsoftonline.com/common/oauth2/v2.0/token` | `openid email profile User.Read` | Yes | Yes |
+| `gitlab` | `https://gitlab.com/oauth/authorize` | `https://gitlab.com/oauth/token` | `read_user openid profile email` | Yes | Yes |
+
+These are the scopes Plexichat asks the **identity provider** for during sign-in. They are unrelated to the application authorization scopes catalogued on the [OAuth scopes](../oauth-scopes.md) page.
+
+### Configure a provider
+
+Credentials and security settings live under `oauth` in `config.yaml`. The defaults shown here come from `src/config_defaults.py`; only the `client_id`/`client_secret` values and the redirect allow-list are deployment-specific.
+
+```yaml
+oauth:
+  state_ttl_seconds: 600
+  state_token_bytes: 32
+  nonce_token_bytes: 32
+  cleanup_on_verify: true
+  max_states_per_ip: 10
+  state_cookie_required: true
+  pkce_enabled: true
+  pkce:
+    verifier_length: 64
+    min_verifier_length: 43
+    max_verifier_length: 128
+  allow_localhost_redirects: false
+  google:
+    client_id: "your-google-client-id"
+    client_secret: "your-google-client-secret"
+    allowed_redirect_uris:
+      - "https://app.example.com/oauth/callback"
+  github:
+    client_id: "your-github-client-id"
+    client_secret: "your-github-client-secret"
+    allowed_redirect_uris:
+      - "https://app.example.com/oauth/callback"
 ```
-GET  /api/v1/auth/oauth/{provider}/login    →  { url, auth_url, state }
-POST /api/v1/auth/oauth/{provider}/callback →  LoginResponse
+
+Add `microsoft:` (and `gitlab:`, which has no default credential block) with the same keys. Register the **exact** callback URL you will send as `redirect_uri` at the provider and in `allowed_redirect_uris`.
+
+### The redirect URI allow-list
+
+`_redirect_uri_is_allowed()` in `src/api/routes/auth/oauth.py` uses literal string equality against `oauth.<provider>.allowed_redirect_uris`. There is no trailing-slash folding, case folding, prefix or substring matching, and entries containing wildcard characters (`*[]{}()|\^$+`) are never treated as patterns. The same check runs on login init and on callback. Loopback origins (`http://127.0.0.1:8000`, `http://localhost:8000` and their `https` forms) are added only when `oauth.allow_localhost_redirects` is explicitly enabled.
+
+### Step 1 — create a PKCE pair in the client
+
+The browser (public client) generates the verifier and keeps it secret. The server only stores the challenge. `generate_pkce_pair()` in `src/core/auth/oauth/pkce.py` returns a `PKCEChallenge` whose challenge is `BASE64URL(SHA256(verifier))` with `code_challenge_method = "S256"`:
+
+```python
+from src.core.auth.oauth import generate_pkce_pair
+
+pair = generate_pkce_pair()
+print(pair.code_challenge)        # send to the login endpoint
+print(pair.code_challenge_method) # S256
+print(pair.code_verifier)         # keep in the browser; send only at callback
 ```
 
-Replace `{provider}` with `google`, `github`, `microsoft`, or `gitlab`. For full request and response shapes, see the [authentication API](../api/authentication.md#sign-in-with-oauth).
+A verifier is 43–128 unreserved characters (`A-Z a-z 0-9 - . _ ~`); a S256 challenge is exactly 43 such characters. `generate_pkce_pair()` draws 64 random bytes by default (clamped to 32–96) and base64url-encodes them without padding.
 
-Plexichat uses PKCE toward the provider when enabled. The `state` value is single-use and short-lived (10 minutes). Mark it used after you verify it on callback.
+### Step 2 — start the flow
 
-### Google setup
+```bash
+curl -iG 'http://localhost:8000/api/v1/auth/oauth/google/login' \
+  --data-urlencode 'redirect_uri=https://app.example.com/oauth/callback' \
+  --data-urlencode 'code_challenge=<pair.code_challenge>' \
+  --data-urlencode 'code_challenge_method=S256'
+```
 
-1.  Create an OAuth 2.0 client in Google Cloud Console.
-2.  Add the authorized redirect URI that matches your deployment's callback route (`/api/v1/auth/oauth/google/callback`).
-3.  Add credentials to `config/config.yaml`:
+| Query parameter | Required | Notes |
+|---|---|---|
+| `redirect_uri` | Yes | Must exactly match an allow-list entry for this provider. |
+| `code_challenge` | Yes when PKCE is enabled | S256 challenge, 43–128 unreserved characters. All four built-in providers support PKCE and `oauth.pkce_enabled` defaults to `true`. |
+| `code_challenge_method` | No | `S256` if supplied; anything else returns `400`. |
+| `code_verifier` | Never | Sending it at init returns `400`; the verifier is a client secret. |
 
-    ```yaml
-    oauth:
-      google:
-        client_id: "your_google_client_id"
-        client_secret: "your_google_client_secret"
-    ```
+The response is an `OAuthLoginResponse`:
 
-### GitHub setup
+```json
+{
+  "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...&response_type=code&scope=openid+email+profile&state=...",
+  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...&response_type=code&scope=openid+email+profile&state=...",
+  "state": "the-raw-state-token"
+}
+```
 
-1.  Create an OAuth app in GitHub Developer Settings.
-2.  Configure the callback URL for your deployment.
-3.  Add credentials under `oauth.github` using the same keys as the Google example.
+`url` and `auth_url` are identical; `auth_url` is the field web clients consume. The endpoint also sets a short-lived cookie named `plexichat_oauth_state` with `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/api/v1/auth/oauth` and `Max-Age` equal to `oauth.state_ttl_seconds` (600 by default). The state token travels to the provider as the `state` parameter, and for OIDC providers a `nonce` parameter is included too.
 
-### Microsoft setup
+### Step 3 — complete the flow
 
-1.  Register an app in Microsoft Entra ID (Azure portal).
-2.  Configure the redirect URI for your deployment.
-3.  Add credentials under `oauth.microsoft`.
+The provider redirects the browser to your `redirect_uri` with `code` and `state`. Post those values back, along with the original `redirect_uri` and the client-held verifier:
 
-The exact redirect URI depends on how your instance exposes `/api/v1/auth/oauth/{provider}/callback`. Configure the same URI at the provider.
+```bash
+curl -i -X POST 'http://localhost:8000/api/v1/auth/oauth/google/callback' \
+  -H 'Content-Type: application/json' \
+  -H 'Cookie: plexichat_oauth_state=<the-raw-state-token>' \
+  -H 'X-Plexichat-Token-Mode: bearer' \
+  -d '{
+        "code": "<code from the provider>",
+        "state": "<the-raw-state-token>",
+        "redirect_uri": "https://app.example.com/oauth/callback",
+        "code_verifier": "<pair.code_verifier>"
+      }'
+```
 
-## Roadmap: Plexichat as an OAuth 2.0 authorization server
+A browser sends the state cookie automatically; the explicit `Cookie` header above is only for reproducing the request with `curl`. Omit `X-Plexichat-Token-Mode: bearer` in a browser: the session is then delivered solely as an HttpOnly `plexichat_token` cookie.
 
-The following capabilities have no implementation and no routes today. Do not target them; requests fail because the routes do not exist.
+The callback checks, in order: field size and verifier alphabet bounds; the redirect URI allow-list; the stored state (provider, redirect URI, expiry, atomic single-use consumption); the state cookie via `hmac.compare_digest` when `state_cookie_required` is true; the PKCE verifier via `verify_pkce()`; then it exchanges the code at the provider's token endpoint, verifies the OIDC ID token and nonce, fetches user info, requires a verified email address, and calls the auth layer. A successful response is a `LoginResponse`:
 
-- `GET /oauth2/authorize` authorization endpoint with a consent screen
-- `POST /oauth2/token` token endpoint (authorization-code grant, refresh grant)
-- PKCE (S256) for public clients
-- Bot or "add to server" authorization flows (`scope=bot&permissions=...`)
-- Enforcement of scopes such as `identify`, `email`, `guilds`, `guilds.join`, and `bot`
+```json
+{
+  "status": "success",
+  "token": null,
+  "user": { "...": "..." },
+  "expires_in": 3600
+}
+```
 
-Until this work ships, any guide that shows live examples against these endpoints is out of date.
+`token` is `null` in cookie mode and carries the raw session token only with the bearer opt-in header. If the user still needs a second factor, the response instead has `status: "two_factor_required"`, `challenge_token`, `methods` and `expires_in` (the 300-second challenge lifetime).
 
-## Custom inbound provider
+### Error responses
 
-To add another inbound provider for sign-in, follow the pattern of the built-in handlers in `src/api/routes/auth/oauth.py`:
+Errors use the standard envelope `{"detail": {"error": {"code": ..., "message": "..."}}}`.
 
-1.  Implement a handler that builds the authorization URL, exchanges the code, and fetches user info.
-2.  Register `GET /api/v1/auth/oauth/{provider}/login` and `POST /api/v1/auth/oauth/{provider}/callback` routes that reuse the existing state management.
+| Status | Cause |
+|---|---|
+| `400` | Unknown/malformed `redirect_uri`, missing or malformed `code_challenge`, non-`S256` method, `code_verifier` at init, an unverified provider email, or a state/state-cookie/PKCE failure (uniform message `Security verification failed`). |
+| `401` | Token exchange, user-info fetch, ID-token validation, or nonce mismatch failure. |
+| `404` | Provider is not one of `google`, `github`, `microsoft`, `gitlab`. |
+| `429` | Too many pending states for this IP (`oauth.max_states_per_ip`, default 10). |
+| `500` | Provider credentials not configured, or the auth module is unavailable. |
 
-This extends sign-in only. It does not make Plexichat an authorization server.
+## Application authorization (core Python API)
 
-## Security considerations
+`OAuth2Flow` in `src/core/applications/oauth/flows.py` implements the OAuth 2.0 authorization-code grant and refresh-token rotation. It operates on the `app_applications`, `app_oauth_codes` and `app_oauth_tokens` tables and is instantiated by `ApplicationManager` with the `applications.oauth` config block (`token_expiry_seconds: 604800`, `code_expiry_seconds: 600`, `refresh_enabled: true`, and an opt-in `pkce_enabled` that defaults to `false` for this flow — note this is a different key from the inbound `oauth.pkce_enabled`).
 
-These practices apply to the implemented inbound flow and to the future authorization-server design.
+### Scopes
 
-### State token
+An application requests a subset of the ten scopes defined in `src/core/applications/oauth/scopes.py`: `identify`, `email`, `guilds`, `guilds.join`, `guilds.members.read`, `bot`, `applications.commands`, `applications.commands.update`, `messages.read`, `webhook.incoming`. `guilds.members.read` and `messages.read` are privileged; `bot` is the bot-install scope. See [OAuth scopes](../oauth-scopes.md) for descriptions. A request must contain at least one and at most 20 scopes, and every scope must be both globally valid and inside the application's own `allowed_scopes` ceiling.
 
-- Generate state with a cryptographically secure random source (32 bytes or more).
-- Store state server-side with a short TTL (10 minutes).
-- Verify state on callback and mark it used after a single use.
+### Redirect URIs
 
-### PKCE
+An application registers `redirect_uris`; authorization requests and code issuance both require an exact literal match against that list (`require_exact_redirect_match()` in `src/core/applications/validation.py`). `require_oauth_redirect_url()` requires HTTPS except for loopback HTTP hosts, rejects fragments and userinfo-bearing URLs, and wildcard entries are ignored rather than expanded.
 
-- Use SHA-256 for the code challenge (`S256`).
-- Generate code verifiers with at least 32 bytes of entropy.
-- Never include the code verifier in the authorization URL.
+### Tokens and the token response
 
-### Client secrets
+`src/core/applications/oauth/tokens.py` formats credentials as `<type>.<id>.<secret>`: `auth.` for codes, `access.` for access tokens, `refresh.` for refresh tokens and `int.` for interaction tokens. Only the random secret is SHA-256 hashed for storage; verification uses `secrets.compare_digest`. `ApplicationManager.exchange_code()` and `refresh_token()` return the same shape:
 
-- Never expose secrets in client-side code.
-- Store secrets in environment variables or your system keyring.
-- Rotate secrets periodically.
+```json
+{
+  "access_token": "access.<id>.<secret>",
+  "refresh_token": "refresh.<id>.<secret>",
+  "token_type": "Bearer",
+  "expires_in": 604800,
+  "scope": "identify email"
+}
+```
 
-### Redirect URI validation
+`refresh_token` is omitted when `applications.oauth.refresh_enabled` is false. Codes and refresh tokens are single-use: the conditional `UPDATE ... WHERE used = 0` / `WHERE revoked = 0` must report a real row count or the exchange fails closed. `verify_access_token()` verifies the secret hash before expiry, updates `last_used_at`, and returns `token_id`, `application_id`, `user_id`, `scopes` and `expires_at`.
 
-- Register every valid redirect URI and validate it strictly.
-- Use HTTPS for redirect URIs in production.
-- Prevent open redirects.
+### Example: authorization code with PKCE
 
-### Token storage
+There are no HTTP routes for this flow. The following uses the authoritative `OAuth2Flow` object (the `db` handle is the application database instance):
 
-- Store session tokens securely. Use `HttpOnly` cookies where possible.
-- Handle expiration and re-authentication.
+```python
+from src.core.applications.oauth import OAuth2Flow
+from src.core.auth.oauth import generate_pkce_pair
 
-## Related docs
+flow = OAuth2Flow(db, {
+    "code_expiry_seconds": 600,
+    "token_expiry_seconds": 604800,
+    "refresh_enabled": True,
+    "pkce_enabled": True,
+    "authorization_endpoint": "/oauth2/authorize",
+})
+pair = generate_pkce_pair()
+
+# Build the URL you send to the user's browser.
+url = flow.generate_authorization_url(
+    application_id=123,
+    redirect_uri="https://client.example.com/oauth/callback",
+    scopes=["identify", "email"],
+    state="random-csrf-string",
+    code_challenge=pair.code_challenge,
+    code_challenge_method="S256",
+)
+
+# After the user consents, create the code bound to that challenge.
+code = flow.create_authorization_code(
+    application_id=123,
+    user_id=456,
+    redirect_uri="https://client.example.com/oauth/callback",
+    scopes=["identify", "email"],
+    code_challenge=pair.code_challenge,
+    code_challenge_method="S256",
+)
+
+# Exchange it; the verifier is mandatory for a PKCE-bound code.
+tokens = flow.exchange_code(
+    application_id=123,
+    client_secret="<client secret>",
+    code=code.code,
+    redirect_uri="https://client.example.com/oauth/callback",
+    code_verifier=pair.code_verifier,
+)
+info = flow.verify_access_token(tokens.access_token)
+```
+
+Once a challenge is bound to a code there is no downgrade path: exchange requires the verifier even if `pkce_enabled` is later turned off. The module-level helpers in `src.core.applications` (`generate_oauth_url`, `exchange_code`, `refresh_token`, `revoke_token`) wrap the same manager but do not expose the PKCE arguments; use `OAuth2Flow` or `ApplicationManager` when you need PKCE.
+
+## Security model
+
+These properties are enforced in code, not just recommended:
+
+- **State.** `create_oauth_state()` generates 32 random bytes with `secrets.token_urlsafe`, stores only the SHA-256 hash in `auth_oauth_states`, binds it to one provider and one `redirect_uri`, expires it after 600 seconds, and consumes it with an atomic `UPDATE ... WHERE used = 0` that fails closed on an unknown row count. Pending states are capped per IP, with the check folded into the INSERT so concurrent callers cannot exceed the cap.
+- **State cookie.** The browser that started the flow must present the matching `plexichat_oauth_state` cookie. Comparisons are constant time and failures return a single uniform message so an attacker cannot probe state validity.
+- **PKCE.** Only `S256` is accepted; `plain` is rejected. The verifier is never minted or stored by the server, never accepted at login init, and is hashed and compared in constant time at callback or code exchange.
+- **OIDC ID tokens.** Only `RS256`, `ES256` and `PS256` are accepted; `iss`, `aud`/`azp`, `exp`, `iat`, `nbf` and `sub` are bounded and checked, and the bound `nonce` must match the ID token claim before login proceeds.
+- **Secrets and tokens.** Provider and client secrets, authorization codes, access tokens and refresh tokens are compared as SHA-256 digests with `secrets.compare_digest`. Revocation requires the real token secret and optionally verifies ownership.
+
+## Related pages
 
 - [Authentication API](../api/authentication.md)
 - [API reference](../api/index.md)
-- [OAuth 2.0 RFC 6749](https://tools.ietf.org/html/rfc6749)
-- [PKCE RFC 7636](https://tools.ietf.org/html/rfc7636)
+- [OAuth scopes](../oauth-scopes.md)
+- [Client development index](index.md)
+- [Authentication configuration](../deployment/configuration/config-authentication.md)
+- [Permissions](../end-user/permissions.md)
+- [RFC 6749 — OAuth 2.0](https://tools.ietf.org/html/rfc6749)
+- [RFC 7636 — PKCE](https://tools.ietf.org/html/rfc7636)

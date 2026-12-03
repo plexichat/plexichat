@@ -10,12 +10,14 @@ from src.core.security.hardening import parse_id
 
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends, Body
+from fastapi import APIRouter, HTTPException, Depends, Body, Query
 from pydantic import BaseModel, Field
 
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
+from src.core.telemetry.scrubbing import redact_secrets
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
 from src.api.schemas.threads import (
     ThreadCreateRequest,
@@ -51,7 +53,7 @@ def _thread_to_response(thread) -> ThreadResponse:
         channel_id=SnowflakeID(thread.channel_id),
         server_id=SnowflakeID(thread.server_id),
         owner_id=SnowflakeID(thread.owner_id),
-        name=thread.name,
+        name=redact_secrets(thread.name),
         thread_type=thread_type,
         state=state,
         parent_message_id=(
@@ -151,9 +153,26 @@ def _parse_type(threads_mod, value: str):
         )
 
 
+#: Auto-archive is a fixed set of durations, not an arbitrary integer.
+MAX_AUTO_ARCHIVE_MINUTES = 10080
+ALLOWED_AUTO_ARCHIVE_MINUTES = frozenset({60, 1440, 4320, 10080})
+
+
 def _parse_duration(threads_mod, value: int):
     try:
-        return threads_mod.AutoArchiveDuration(int(value))
+        minutes = int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid auto-archive duration"}},
+        )
+    if minutes < 60 or minutes > MAX_AUTO_ARCHIVE_MINUTES:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid auto-archive duration"}},
+        )
+    try:
+        return threads_mod.AutoArchiveDuration(minutes)
     except (ValueError, KeyError):
         raise HTTPException(
             status_code=400,
@@ -225,6 +244,12 @@ def _map_thread_exception(e: Exception) -> Optional[HTTPException]:
 )
 async def list_channel_threads(
     channel_id: str,
+    # SECURITY: thread_threads is attacker-growable (one row per created
+    # thread) and this route loaded/serialized every active thread in a
+    # channel on each request. Bound both the page size and how deep a
+    # caller may page. Internal no-limit callers are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> List[ThreadResponse]:
     threads_mod = _get_threads()
@@ -236,7 +261,9 @@ async def list_channel_threads(
             detail={"error": {"code": 400, "message": "Invalid channel ID"}},
         )
     try:
-        threads = threads_mod.get_active_threads(current_user.user_id, cid)
+        threads = threads_mod.get_active_threads(
+            current_user.user_id, cid, limit=limit, offset=offset
+        )
         return [_thread_to_response(t) for t in (threads or [])]
     except HTTPException:
         raise
@@ -285,9 +312,28 @@ async def create_channel_thread(
 
     try:
         if body.parent_message_id is not None:
+            # ``SnowflakeID`` bounds the numeric value but its str validator
+            # still uses ``int()``, which accepts underscores and Unicode
+            # digits. A handler called directly (or a schema change) must not
+            # let those spellings resolve to a different message id than the
+            # caller wrote, so re-parse through the ASCII-only guard.
+            try:
+                parent_message_id = parse_id(
+                    str(body.parent_message_id), "parent_message_id"
+                )
+            except (ValueError, TypeError):
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": {
+                            "code": 400,
+                            "message": "Invalid parent message ID",
+                        }
+                    },
+                )
             thread = threads_mod.create_thread_from_message(
                 current_user.user_id,
-                int(body.parent_message_id),
+                parent_message_id,
                 body.name,
                 thread_type,
                 duration,
@@ -338,7 +384,7 @@ async def get_thread(
 ) -> ThreadResponse:
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -385,7 +431,7 @@ async def update_thread(
 ) -> ThreadResponse:
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -435,7 +481,7 @@ async def delete_thread(
 ) -> SuccessResponse:
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -484,7 +530,7 @@ async def join_thread(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -526,7 +572,7 @@ async def leave_thread(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -559,7 +605,7 @@ async def list_thread_members(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -598,8 +644,8 @@ async def add_thread_member(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
-        uid = int(user_id)
+        tid = parse_id(thread_id, "thread_id")
+        uid = parse_id(user_id, "user_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400, detail={"error": {"code": 400, "message": "Invalid ID"}}
@@ -641,8 +687,8 @@ async def remove_thread_member(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
-        uid = int(user_id)
+        tid = parse_id(thread_id, "thread_id")
+        uid = parse_id(user_id, "user_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400, detail={"error": {"code": 400, "message": "Invalid ID"}}
@@ -674,7 +720,7 @@ async def archive_thread_ep(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -706,7 +752,7 @@ async def unarchive_thread_ep(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -738,7 +784,7 @@ async def lock_thread_ep(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -770,7 +816,7 @@ async def unlock_thread_ep(
 ):
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
@@ -829,10 +875,23 @@ async def list_archived_threads(
 )
 async def list_my_threads(
     current_user: TokenInfo = Depends(get_current_user),
+    # SECURITY: thread_threads is attacker-growable (one row per created
+    # thread) and this /@me route loaded/serialized every thread the caller
+    # had joined on each request. Bound both the page size and how deep a
+    # caller may page. Internal no-limit callers are intact.
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ):
+    # A bot token user_id is its human owner (bot id lives in account_id).
+    # This /@me handler returns threads for current_user.user_id, so without
+    # the gate a bot credential would read its owner private thread list.
+    require_user_token(current_user)
+
     threads_mod = _get_threads()
     try:
-        threads = threads_mod.get_user_threads(current_user.user_id)
+        threads = threads_mod.get_user_threads(
+            current_user.user_id, limit=limit, offset=offset
+        )
         return [_thread_to_response(t) for t in (threads or [])]
     except Exception as e:
         mapped = _map_thread_exception(e)
@@ -852,22 +911,27 @@ async def list_my_threads(
 )
 async def get_thread_messages(
     thread_id: str,
-    limit: int = 50,
-    before_id: Optional[str] = None,
-    after_id: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=100),
+    before_id: Optional[str] = Query(None, max_length=32),
+    after_id: Optional[str] = Query(None, max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
 ):
     threads_mod = _get_threads()
+    # Parse the thread id and both pagination cursors through the shared
+    # snowflake guard. A bare ``int()`` accepted negatives, zero, identifiers
+    # past 2**63-1 and Unicode/underscore digits, and a non-numeric cursor
+    # raised out of the manager call as a 500 instead of the documented 400.
+    # All three reach SQL lookups, so validate them at the route boundary.
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
+        before = parse_id(before_id, "before_id") if before_id else None
+        after = parse_id(after_id, "after_id") if after_id else None
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": "Invalid thread ID"}},
+            detail={"error": {"code": 400, "message": "Invalid thread or cursor ID"}},
         )
     try:
-        before = int(before_id) if before_id else None
-        after = int(after_id) if after_id else None
         msgs = threads_mod.get_messages(
             current_user.user_id, tid, limit=limit, before_id=before, after_id=after
         )
@@ -893,9 +957,14 @@ async def send_thread_message(
     body: ThreadMessageRequest = Body(...),
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    # A bot token's user_id is its human owner (bot id lives in
+    # account_id). Thread replies are authored as that id, so a delegated
+    # credential would post as the owner. Reject it before any backend
+    # access, mirroring the owner-scoped message send/edit/delete routes.
+    require_user_token(current_user)
     threads_mod = _get_threads()
     try:
-        tid = int(thread_id)
+        tid = parse_id(thread_id, "thread_id")
     except (ValueError, TypeError):
         raise HTTPException(
             status_code=400,

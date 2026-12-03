@@ -33,6 +33,28 @@ from ..exceptions import (
 )
 
 
+# One statement re-checks the per-server event capacity at the instant of the
+# insert. The old flow ran a separate ``SELECT COUNT(*)`` quota check
+# (``_count_active_events``) and only then issued a bare ``INSERT``; two
+# concurrent creators could both read a below-cap count and both insert,
+# pushing a server over ``max_events_per_server`` (a TOCTOU quota bypass).
+# The guard subquery sees the table state *before* the new row exists, so
+# exactly the callers that still fit get a row, and ``rowcount == 0`` is an
+# authoritative "limit reached" signal. SQLite serialises this single statement
+# with its write lock; PostgreSQL's READ COMMITTED snapshot would let two
+# statements both pass, so create_event() additionally takes an advisory xact
+# lock (see there).
+_ATOMIC_EVENT_INSERT_SQL = """
+INSERT INTO srv_scheduled_events
+    (id, server_id, creator_id, name, description, event_type, channel_id,
+     location, start_time, end_time, timezone, status, image_url, rrule,
+     created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM srv_scheduled_events
+       WHERE server_id = ? AND status IN ('scheduled', 'active')) < ?
+"""
+
+
 class ScheduledEventManager:
     """Manages scheduled server events."""
 
@@ -73,6 +95,30 @@ class ScheduledEventManager:
         """Generate a new Snowflake ID."""
         return generate_snowflake_id()
 
+    def _count_active_events(self, server_id: int) -> int:
+        """Count a server's non-terminal scheduled events, failing closed.
+
+        ``max_events_per_server`` is a configured capacity bound, but it was
+        loaded in :meth:`_load_config` and never applied: any actor with
+        ``events.manage`` could insert unbounded event rows (and
+        ``generate_recurring_instances`` multiplied that further). Only
+        ``scheduled``/``active`` rows consume capacity so that completed and
+        cancelled events do not permanently exhaust a server. A missing or
+        malformed count denies creation rather than treating it as zero.
+        """
+        row = self._db.fetch_one(
+            "SELECT COUNT(*) AS count FROM srv_scheduled_events "
+            "WHERE server_id = ? AND status IN ('scheduled', 'active')",
+            (server_id,),
+        )
+        if row is None:
+            raise ScheduledEventError("Cannot verify scheduled event capacity")
+        try:
+            value = row["count"] if isinstance(row, dict) else row[0]
+            return int(value)
+        except (KeyError, TypeError, ValueError, IndexError):
+            raise ScheduledEventError("Cannot verify scheduled event capacity")
+
     def create_event(
         self,
         user_id: int,
@@ -94,6 +140,15 @@ class ScheduledEventManager:
             raise ServerNotFoundError("Server not found")
 
         self._server_manager.require_permission(user_id, server_id, "events.manage")
+
+        # Enforce the configured per-server capacity before any write. Without
+        # this, ``max_events_per_server`` was dead config and callers could
+        # grow the event table without bound.
+        max_events = int(self._config.get("max_events_per_server", 100))
+        if self._count_active_events(server_id) >= max_events:
+            raise ScheduledEventError(
+                f"Maximum {max_events} scheduled events per server"
+            )
 
         name = name.strip()
         if not name:
@@ -138,35 +193,75 @@ class ScheduledEventManager:
 
         event_id = self._generate_id()
 
-        self._db.execute(
-            """INSERT INTO srv_scheduled_events 
-               (id, server_id, creator_id, name, description, event_type, channel_id, 
-                location, start_time, end_time, timezone, status, image_url, rrule, 
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event_id,
-                server_id,
-                user_id,
-                name,
-                description,
-                event_type.value,
-                channel_id,
-                location,
-                start_time,
-                end_time,
-                timezone_str,
-                ScheduledEventStatus.SCHEDULED.value,
-                image_url,
-                rrule,
-                now,
-                now,
-            ),
-        )
+        # The _count_active_events() check above is advisory fast-fail only:
+        # two concurrent creators can both read a below-cap count. The
+        # authoritative guard is the atomic INSERT below, which re-checks
+        # capacity at the instant of the write.
+        #
+        # PostgreSQL READ COMMITTED would let two concurrent guarded INSERTs
+        # both see a stale count. Serialise per server with an advisory xact
+        # lock. Namespace 140 stays clear of the invite (1/2), emoji (100/101),
+        # sticker (102), soundboard (120), webhook (130) and role (141) quota
+        # locks; masking to 30 bits keeps the second key in signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (140, int(server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
 
-        self._log_audit(
-            server_id, user_id, AuditLogAction.EVENT_CREATE, "event", event_id
-        )
+            cursor = self._db.execute(
+                _ATOMIC_EVENT_INSERT_SQL,
+                (
+                    event_id,
+                    server_id,
+                    user_id,
+                    name,
+                    description,
+                    event_type.value,
+                    channel_id,
+                    location,
+                    start_time,
+                    end_time,
+                    timezone_str,
+                    ScheduledEventStatus.SCHEDULED.value,
+                    image_url,
+                    rrule,
+                    now,
+                    now,
+                    server_id,
+                    max_events,
+                ),
+            )
+            # rowcount 0 means the count guard found the server already at (or
+            # over) its cap at insert time -- a concurrent creator lost the
+            # race. Roll back and surface the same quota error the advisory
+            # check would have raised.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise ScheduledEventError(
+                    f"Maximum {max_events} scheduled events per server"
+                )
+            # The audit row is part of the same state transition as the event.
+            # Database.execute() auto-commits outside an explicit transaction,
+            # so writing the audit after commit() left a scheduled event with
+            # no trail whenever the audit INSERT failed. Keep both writes in
+            # this transaction so a failed audit rolls the event back too.
+            self._log_audit(
+                server_id, user_id, AuditLogAction.EVENT_CREATE, "event", event_id
+            )
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
+
         logger.debug(f"Created scheduled event {event_id} in server {server_id}")
 
         result = self.get_event(event_id, user_id)
@@ -328,7 +423,37 @@ class ScheduledEventManager:
             set_params.append(now)
             set_clause = ", ".join(f"{col} = ?" for col in set_columns)
             query = "UPDATE srv_scheduled_events SET " + set_clause + " WHERE id = ?"
-            self._db.execute(query, (*set_params, event_id))
+
+            # SECURITY: the ``events.manage`` verdict above was computed BEFORE
+            # any transaction/lock. Role/permission changes (``update_role``)
+            # take advisory namespaces 142/143, which are NOT shared with the
+            # create-event quota namespace 140, so a revocation can land in the
+            # check->write gap and still let a de-authorized actor rewrite a
+            # scheduled event. Hold the per-server 142 guard already used by
+            # ``delete_event`` across an authoritative re-check and the write,
+            # and fail closed on a revoked grant.
+            is_postgres = getattr(self._db, "type", "") == "postgres"
+            if is_postgres:
+                self._db.begin_transaction()
+                try:
+                    self._db.execute(
+                        "SELECT pg_advisory_xact_lock(?, ?)",
+                        (142, int(event.server_id) & 0x3FFFFFFF),
+                    )
+                except Exception:
+                    self._db.rollback()
+                    raise
+            try:
+                if not is_postgres:
+                    self._db.begin_transaction()
+                self._server_manager.require_permission(
+                    user_id, event.server_id, "events.manage"
+                )
+                self._db.execute(query, (*set_params, event_id))
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
 
             self._log_audit(
                 event.server_id,
@@ -349,12 +474,60 @@ class ScheduledEventManager:
         if not event:
             raise ScheduledEventNotFoundError("Event not found")
 
+        # Original gate, kept intact: fail fast on every backend before doing
+        # any transaction work.
         self._server_manager.require_permission(
             user_id, event.server_id, "events.manage"
         )
 
-        self._db.execute("DELETE FROM srv_event_rsvps WHERE event_id = ?", (event_id,))
-        self._db.execute("DELETE FROM srv_scheduled_events WHERE id = ?", (event_id,))
+        # This gate resolves role JSON + the owner shortcut + channel overrides,
+        # so it cannot be re-asserted with a WHERE predicate on the DELETE the
+        # way the creator/owner guards are. Re-run it under a per-server advisory
+        # lock and hold that lock through both deletes, closing the window in
+        # which a concurrent role/permission change could land between the
+        # authoritative check and the write.
+        #
+        # SQLite serialises the write with its own write lock; PostgreSQL READ
+        # COMMITTED needs the advisory lock. Namespace 142 is reserved for the
+        # scheduled-event *permission* guard: it stays clear of the
+        # create_event quota namespace 140 and the role quota namespace 141.
+        # Masking to 30 bits keeps the second key in signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (142, int(event.server_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            # Authoritative re-check under the lock.
+            self._server_manager.require_permission(
+                user_id, event.server_id, "events.manage"
+            )
+
+            self._db.execute(
+                "DELETE FROM srv_event_rsvps WHERE event_id = ?", (event_id,)
+            )
+            cursor = self._db.execute(
+                "DELETE FROM srv_scheduled_events WHERE id = ?", (event_id,)
+            )
+            # Fail closed if the event was removed concurrently: a lost race
+            # must not be reported as a successful delete.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise ScheduledEventNotFoundError(
+                    "Event changed concurrently; refusing to delete"
+                )
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
 
         self._log_audit(
             event.server_id, user_id, AuditLogAction.EVENT_DELETE, "event", event_id
@@ -496,6 +669,12 @@ class ScheduledEventManager:
 
         max_instances = self._config.get("max_recurring_instances", 50)
         count = min(count, max_instances)
+        # Generated instances are scheduled events too; cap them by the
+        # remaining per-server capacity so the recurrence path cannot bypass
+        # the same bound enforced by create_event.
+        max_events = int(self._config.get("max_events_per_server", 100))
+        remaining = max_events - self._count_active_events(event.server_id)
+        count = max(0, min(count, remaining))
 
         if rrulestr is None:
             raise ScheduledEventError("Recurring events require python-dateutil")
@@ -510,20 +689,24 @@ class ScheduledEventManager:
         except Exception:
             raise ScheduledEventError("Invalid RRULE format")
 
-        instances: List[ScheduledEvent] = []
         duration = (event.end_time - event.start_time) if event.end_time else 3600000
 
+        # All instances of one fan-out share a single request timestamp:
+        # created_at/updated_at are bookkeeping fields, not security state,
+        # so re-reading the clock per row only scaled syscall cost.
+        now = self._get_timestamp()
+
+        instance_ids: List[int] = []
         for i, dt in enumerate(rule):
             if i == 0:
                 continue
-            if len(instances) >= count:
+            if len(instance_ids) >= count:
                 break
 
             start_ms = int(dt.timestamp() * 1000)
             end_ms = start_ms + duration
 
             instance_id = self._generate_id()
-            now = self._get_timestamp()
 
             self._db.execute(
                 """INSERT INTO srv_scheduled_events 
@@ -550,9 +733,32 @@ class ScheduledEventManager:
                     now,
                 ),
             )
-            instance = self.get_event(instance_id, user_id)
-            if instance:
-                instances.append(instance)
+            instance_ids.append(instance_id)
+
+        # Bounded batch read: the old loop called get_event() once per inserted
+        # instance (a SELECT plus a member lookup), so the read count grew
+        # linearly with ``count``.  Every generated row shares the parent's
+        # server/creator and the same requesting user, so the membership gate
+        # is identical for all of them: one SELECT and one membership check
+        # are enough.  Rows are mapped back by id to keep rrule order.
+        instances: List[ScheduledEvent] = []
+        if instance_ids:
+            placeholders = ", ".join("?" for _ in instance_ids)
+            rows = (
+                self._db.fetch_all(
+                    "SELECT * FROM srv_scheduled_events WHERE id IN ("
+                    + placeholders
+                    + ")",
+                    tuple(instance_ids),
+                )
+                or []
+            )
+            by_id = {row["id"]: row for row in rows}
+            if self._server_manager.get_member(event.server_id, user_id) is not None:
+                for instance_id in instance_ids:
+                    row = by_id.get(instance_id)
+                    if row is not None:
+                        instances.append(self._row_to_event(row))
 
         return instances
 

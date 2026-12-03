@@ -13,6 +13,13 @@ from typing import Any, Dict
 
 import utils.logger as logger
 
+from .config import legally_required_pii_fields
+from .privacy import (
+    redact_internal_fields,
+    scrub_third_party_pii,
+    verify_export_scope,
+)
+
 from .collectors import (
     ApplicationsCollector,
     AutomodCollector,
@@ -46,8 +53,12 @@ class DataCollector:
     Maintains the same public API as the original monolithic collector.
     """
 
-    def __init__(self, db):
+    def __init__(self, db, config=None):
+        # ``config`` is an optional resolved DSAR config snapshot (see
+        # get_dsar_config). Generation callers resolve it once and pass it down
+        # so the privacy scrubber does not re-read/re-merge the config tree.
         self._db = db
+        self._config = config
         self._collectors = {
             "identity": IdentityCollector(db),
             "sessions": SessionsCollector(db),
@@ -88,13 +99,29 @@ class DataCollector:
             "export_version": export_version,
         }
 
-        # Delegate to each collector
         warnings: list = []
-        for category, collector in self._collectors.items():
-            result[category] = collector.collect(user_id)
+        items = list(self._collectors.items())
+        if not items:
+            return result
+
+        # Run collectors on the calling thread, reusing its already-open
+        # database connection. The previous per-export ThreadPoolExecutor
+        # handed every worker its own connection; opening a SQLite connection
+        # parses the whole schema, so eight fresh workers dominated generation
+        # latency (measured: collect_all ~8x slower with a fresh 8-thread pool
+        # than sequentially on the warm connection). Collection is read-only,
+        # so sequential execution produces the identical payload - now with a
+        # deterministic category order - and keeps the same per-collector
+        # error/warning semantics below.
+        for name, collector in items:
+            try:
+                result[name] = collector.collect(user_id)
+            except Exception as e:
+                collector.record_error(str(e))
+                result[name] = {}
             if getattr(collector, "collection_errors", None):
                 for err in collector.collection_errors:
-                    warnings.append(f"{category}: {err}")
+                    warnings.append(f"{name}: {err}")
                 collector.collection_errors.clear()
 
         # Surface incomplete-export warnings in the export metadata so a
@@ -110,7 +137,28 @@ class DataCollector:
                 "warnings": warnings,
             }
 
-        return result
+        # SECURITY: never hand back a payload that carries another data
+        # subject's rows. A collector that lost its ownership predicate is a
+        # cross-user PII breach; fail before any bytes are serialized.
+        verify_export_scope(result, user_id)
+
+        # Recursively redact third-party identifiers (friend/reporter
+        # usernames and emails) introduced by relationship-style collectors.
+        # An operator may opt a field back in when disclosure is legally
+        # required; the default is always to scrub. Reuse the caller's config
+        # snapshot when one was supplied; otherwise keep the zero-argument
+        # call (also preserves callers/tests that patch this helper).
+        legally_required = (
+            legally_required_pii_fields(self._config)
+            if self._config is not None
+            else legally_required_pii_fields()
+        )
+        scrubbed = scrub_third_party_pii(result, legally_required=legally_required)
+        # Final fail-closed gate: a collector that projects ``SELECT *`` must
+        # never smuggle a secret hash, token, or server storage path into the
+        # artifact. Applies to every category (and both generation paths —
+        # manual admin and harvester — which share this orchestrator).
+        return redact_internal_fields(scrubbed)
 
     def count_records(self, user_id: int) -> Dict[str, int]:
         """
@@ -280,9 +328,11 @@ class DataCollector:
                 """
                 SELECT id, initiator_id, consented_participants
                 FROM voice_calls
-                WHERE initiator_id = ? OR consented_participants IS NOT NULL
+                WHERE initiator_id = ?
+                   OR (consented_participants IS NOT NULL
+                       AND consented_participants LIKE '%' || ? || '%')
                 """,
-                (user_id,),
+                (user_id, str(user_id)),
             )
             count = 0
             for row in rows or []:

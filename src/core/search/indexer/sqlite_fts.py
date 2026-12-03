@@ -5,12 +5,14 @@ This is the default indexer that works out of the box with no external dependenc
 """
 
 import json
+import math
 import re
 from typing import List, Dict, Any, Optional
 
 import utils.logger as logger
 
-from src.core.security.hardening import require_identifier
+from src.core.database.builder.sql_safety import sql_identifier, sql_placeholders
+from src.core.security.hardening import HardeningViolation, reject_control_characters
 
 from .base import BaseIndexer, IndexerConfig
 from ..models import (
@@ -27,6 +29,62 @@ from ..exceptions import SearchIndexError, SearchBackendError
 # table with a different layout (e.g. created by an older schema) cannot be
 # altered in place by CREATE VIRTUAL TABLE IF NOT EXISTS, so it is detected
 # at bootstrap and reported as an actionable, once-per-startup failure.
+# The search manager validates these limits at its entry points, but the
+# indexer is also callable directly (rebuilds, tests, internal callers). Bound
+# the MATCH expression here too so an unbounded string can never reach SQLite:
+# a multi-KB needle or thousands of OR'd terms make FTS5 planning expensive
+# regardless of the result LIMIT.
+_FTS_MAX_QUERY_CHARS = 256
+_FTS_MAX_TERMS = 16
+_FTS_MAX_TERM_CHARS = 64
+_FTS_MAX_RESULTS = 1000
+_FTS_MAX_OFFSET = 1_000_000
+
+# Prefix queries are the expensive shape in FTS5: ``"a"*`` forces a scan of
+# the whole term dictionary and a merge of every posting list whose term starts
+# with that prefix, regardless of the result LIMIT. The length/term caps above
+# bound the *size* of the MATCH expression but not that dictionary scan, so a
+# query of 1-2 character terms (e.g. ``a b c ... p``) still turns one request
+# into a full-index prefix merge. Terms shorter than this are matched exactly
+# (no trailing ``*``) instead; real prefix searching is preserved for terms of
+# 3+ characters, which select a tiny slice of the dictionary.
+_FTS_MIN_PREFIX_TERM_CHARS = 3
+
+# Shared by the single-row and batched write paths. The batched path collapses
+# the per-message DELETE + INSERT pair into one executemany of each statement,
+# so keeping the SQL text in one place guarantees both paths write identical
+# values in identical columns.
+_DELETE_MESSAGE_SQL = "DELETE FROM search_messages_fts WHERE message_id = ?"
+_INSERT_MESSAGE_SQL = """INSERT INTO search_messages_fts
+   (message_id, content, author_id, author_username, conversation_id,
+    server_id, channel_id, created_at, has_attachments, has_embeds,
+    has_links, mentions, is_pinned, attachment_types)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+
+
+def _bounded_page(limit, offset):
+    """Clamp LIMIT/OFFSET to safe ranges before they reach SQLite.
+
+    A limit of 10**9 turns a single search into a full-index dump; a negative
+    limit reads as *unlimited* in SQLite. Both are capped here at the indexer
+    boundary even though the manager validates them at its entry points.
+    """
+    # int(inf) raises OverflowError (not ValueError), and nan would flow into
+    # the bound parameter; reject both explicitly before clamping.
+    for value, field in ((limit, "limit"), (offset, "offset")):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise HardeningViolation(f"{field} must be a finite number")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        limit = 25
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError, OverflowError):
+        offset = 0
+    return max(1, min(limit, _FTS_MAX_RESULTS)), max(0, min(offset, _FTS_MAX_OFFSET))
+
+
 _FTS_EXPECTED_COLUMNS = {
     "search_messages_fts": [
         "message_id",
@@ -161,43 +219,42 @@ class SQLiteFTS5Indexer(BaseIndexer):
         """Close the indexer."""
         self._initialized = False
 
+    @staticmethod
+    def _message_insert_params(message: IndexedMessage) -> tuple:
+        """Build the FTS5 INSERT tuple for one message.
+
+        Extracted from ``index_message`` so the single-row and batched write
+        paths convert fields (None -> "", bools -> "0"/"1", mentions ->
+        JSON, attachment types -> space-joined text) identically.
+        """
+        mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
+        return (
+            str(message.message_id),
+            message.content or "",
+            str(message.author_id),
+            message.author_username or "",
+            str(message.conversation_id),
+            str(message.server_id) if message.server_id else "",
+            str(message.channel_id) if message.channel_id else "",
+            str(message.created_at),
+            "1" if message.has_attachments else "0",
+            "1" if message.has_embeds else "0",
+            "1" if message.has_links else "0",
+            mentions_json,
+            "1" if message.is_pinned else "0",
+            " ".join(message.attachment_types) if message.attachment_types else "",
+        )
+
     def index_message(self, message: IndexedMessage) -> bool:
         """Index a single message."""
         try:
             self._ensure_initialized()
 
             self._db.execute(
-                "DELETE FROM search_messages_fts WHERE message_id = ?",
+                _DELETE_MESSAGE_SQL,
                 (str(message.message_id),),
             )
-
-            mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
-
-            self._db.execute(
-                """INSERT INTO search_messages_fts
-                   (message_id, content, author_id, author_username, conversation_id,
-                    server_id, channel_id, created_at, has_attachments, has_embeds,
-                    has_links, mentions, is_pinned, attachment_types)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    str(message.message_id),
-                    message.content or "",
-                    str(message.author_id),
-                    message.author_username or "",
-                    str(message.conversation_id),
-                    str(message.server_id) if message.server_id else "",
-                    str(message.channel_id) if message.channel_id else "",
-                    str(message.created_at),
-                    "1" if message.has_attachments else "0",
-                    "1" if message.has_embeds else "0",
-                    "1" if message.has_links else "0",
-                    mentions_json,
-                    "1" if message.is_pinned else "0",
-                    " ".join(message.attachment_types)
-                    if message.attachment_types
-                    else "",
-                ),
-            )
+            self._db.execute(_INSERT_MESSAGE_SQL, self._message_insert_params(message))
 
             return True
 
@@ -207,16 +264,73 @@ class SQLiteFTS5Indexer(BaseIndexer):
                 f"Failed to index message: {e}", item_id=message.message_id
             )
 
+    def _execute_many(self, query: str, params_list) -> None:
+        """Run a batch of writes in as few DB round trips as possible.
+
+        The real ``Database`` exposes ``execute_many`` (one driver
+        ``executemany`` plus a single commit for the whole batch). Lightweight
+        DB-shaped doubles used in tests may only implement ``execute``; keep
+        working with those by falling back to a plain loop while production
+        gets the batched path.
+        """
+        execute_many = getattr(self._db, "execute_many", None)
+        if callable(execute_many):
+            execute_many(query, list(params_list))
+        else:
+            for params in params_list:
+                self._db.execute(query, params)
+
     def index_messages_batch(self, messages: List[IndexedMessage]) -> int:
-        """Index multiple messages in batch."""
-        indexed = 0
+        """Index multiple messages in as few DB round trips as possible.
+
+        ``index_message`` issues a DELETE plus an INSERT per message. Reindex
+        (the main caller) feeds it thousands of messages, so those two
+        statements per row -- each acquiring a pooled connection, being
+        monitored and committed on its own -- dominate wall time. Collapse
+        them into one batched DELETE and one batched INSERT via ``execute_many``.
+
+        Semantics are preserved:
+
+        * each id ends with exactly one row holding its latest content (a
+          duplicate id in the batch is deduplicated keeping the last document,
+          matching the old delete-then-insert-per-occurrence behaviour);
+        * the return value is the number of input messages, as before;
+        * if the backend rejects a batched statement, fall back to the original
+          per-row loop so one bad row cannot discard the whole page.
+        """
+        if not messages:
+            return 0
+
+        # Per-row indexing applied last-write-wins for repeated ids. Keep the
+        # last occurrence of each id so a batched DELETE + batched INSERT
+        # cannot leave two FTS rows for the same message.
+        latest_by_id = {}
         for message in messages:
-            try:
-                if self.index_message(message):
-                    indexed += 1
-            except SearchIndexError:
-                continue
-        return indexed
+            latest_by_id[str(message.message_id)] = message
+
+        delete_params = [(message_id,) for message_id in latest_by_id]
+        insert_params = [
+            self._message_insert_params(message) for message in latest_by_id.values()
+        ]
+
+        try:
+            self._ensure_initialized()
+            self._execute_many(_DELETE_MESSAGE_SQL, delete_params)
+            self._execute_many(_INSERT_MESSAGE_SQL, insert_params)
+            return len(messages)
+        except Exception as e:
+            logger.warning(
+                f"Batched message indexing failed ({e}); "
+                "falling back to per-message indexing"
+            )
+            indexed = 0
+            for message in messages:
+                try:
+                    if self.index_message(message):
+                        indexed += 1
+                except SearchIndexError:
+                    continue
+            return indexed
 
     def remove_message(self, message_id: int) -> bool:
         """Remove a message from the index."""
@@ -252,6 +366,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
             if not query or not query.strip():
                 return []
 
+            limit, offset = _bounded_page(limit, offset)
             fts_query = self._build_fts_query(query)
 
             sql = """
@@ -265,23 +380,19 @@ class SQLiteFTS5Indexer(BaseIndexer):
             params: List[Any] = [fts_query]
 
             if conversation_ids:
-                placeholders = ",".join("?" * len(conversation_ids))
-                sql += f" AND conversation_id IN ({placeholders})"
+                sql += f" AND conversation_id IN ({sql_placeholders(len(conversation_ids))})"
                 params.extend(str(cid) for cid in conversation_ids)
 
             if server_ids:
-                placeholders = ",".join("?" * len(server_ids))
-                sql += f" AND server_id IN ({placeholders})"
+                sql += f" AND server_id IN ({sql_placeholders(len(server_ids))})"
                 params.extend(str(sid) for sid in server_ids)
 
             if channel_ids:
-                placeholders = ",".join("?" * len(channel_ids))
-                sql += f" AND channel_id IN ({placeholders})"
+                sql += f" AND channel_id IN ({sql_placeholders(len(channel_ids))})"
                 params.extend(str(chid) for chid in channel_ids)
 
             if author_ids:
-                placeholders = ",".join("?" * len(author_ids))
-                sql += f" AND author_id IN ({placeholders})"
+                sql += f" AND author_id IN ({sql_placeholders(len(author_ids))})"
                 params.extend(str(aid) for aid in author_ids)
 
             sql += " ORDER BY rank LIMIT ? OFFSET ?"
@@ -314,7 +425,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Search failed: {e}")
@@ -376,6 +487,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
             if not query or not query.strip():
                 return []
 
+            limit, offset = _bounded_page(limit, offset)
             fts_query = self._build_fts_query(query)
 
             rows = self._db.fetch_all(
@@ -401,7 +513,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"User search failed: {e}")
@@ -471,6 +583,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
             if not query or not query.strip():
                 return []
 
+            limit, offset = _bounded_page(limit, offset)
             fts_query = self._build_fts_query(query)
 
             sql = """
@@ -511,7 +624,7 @@ class SQLiteFTS5Indexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Server search failed: {e}")
@@ -522,25 +635,28 @@ class SQLiteFTS5Indexer(BaseIndexer):
             )
 
     def get_stats(self) -> Dict[str, Any]:
-        """Get indexer statistics."""
+        """Get indexer statistics in a single aggregate round trip.
+
+        The three totals were three separate ``SELECT COUNT(*)`` reads. They
+        are unconditional counts of the same three FTS tables, so one statement
+        with scalar subqueries returns the identical integers in one pass;
+        ``COUNT`` always yields a row, so an empty index still reports zeroes.
+        """
         try:
             self._ensure_initialized()
 
-            msg_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_messages_fts"
-            )
-            user_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_users_fts"
-            )
-            server_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_servers_fts"
+            row = self._db.fetch_one(
+                """SELECT
+                     (SELECT COUNT(*) FROM search_messages_fts) AS message_count,
+                     (SELECT COUNT(*) FROM search_users_fts) AS user_count,
+                     (SELECT COUNT(*) FROM search_servers_fts) AS server_count"""
             )
 
             return {
                 "backend": "sqlite_fts5",
-                "message_count": msg_count["count"] if msg_count else 0,
-                "user_count": user_count["count"] if user_count else 0,
-                "server_count": server_count["count"] if server_count else 0,
+                "message_count": int(row["message_count"]) if row else 0,
+                "user_count": int(row["user_count"]) if row else 0,
+                "server_count": int(row["server_count"]) if row else 0,
                 "healthy": True,
             }
 
@@ -560,10 +676,11 @@ class SQLiteFTS5Indexer(BaseIndexer):
         """Return the first FTS5 table whose live columns don't match the
         expected schema, or None when every table lines up."""
         for table, expected in _FTS_EXPECTED_COLUMNS.items():
+            # Validate before the try: a HardeningViolation is a programming
+            # error, not a probe failure to be swallowed as "schema mismatch".
+            safe_table = sql_identifier(table, "table name")
             try:
-                rows = self._db.fetch_all(
-                    f"PRAGMA table_info({require_identifier(table, 'table name')})"
-                )
+                rows = self._db.fetch_all(f"PRAGMA table_info({safe_table})")
             except Exception:
                 return table
             live = []
@@ -579,8 +696,19 @@ class SQLiteFTS5Indexer(BaseIndexer):
         return None
 
     def _build_fts_query(self, query: str) -> str:
-        """Build FTS5 query from user query."""
-        query = query.strip()
+        """Build FTS5 query from user query (bounded in length and terms)."""
+        # Control characters must never reach the MATCH expression. The
+        # manager rejects them at its HTTP entry points, but indexers are also
+        # called directly (rebuilds, tests, internal callers): a NUL embedded
+        # in even a single quoted phrase survives into the bound MATCH string
+        # where sqlite3 raises "unterminated string", turning a search into a
+        # 500. Fail closed here too rather than trusting every caller.
+        query = reject_control_characters(query, "fts query")
+
+        # Cap before any tokenization: a hostile caller cannot make SQLite
+        # parse an arbitrarily large MATCH expression. Truncation keeps normal
+        # queries untouched and avoids turning a search into an error.
+        query = query.strip()[:_FTS_MAX_QUERY_CHARS]
 
         special_chars = ["(", ")", "*", ":", "-", "+", "^", "~"]
         clean_query = query
@@ -595,14 +723,30 @@ class SQLiteFTS5Indexer(BaseIndexer):
         terms = [t.strip() for t in remaining.split() if t.strip()]
 
         all_tokens = []
+        # ONE shared budget for quoted phrases and bare terms. Applying
+        # ``_FTS_MAX_TERMS`` only to bare terms let a 256-char needle composed
+        # of '"a" "b" ...' produce dozens of phrase tokens, defeating the cap
+        # and multiplying FTS5 query-planning work on every search.
+        budget = _FTS_MAX_TERMS
         for phrase in phrases:
-            safe_phrase = phrase.replace('"', "")
+            if budget <= 0:
+                break
+            safe_phrase = phrase.replace('"', "")[:_FTS_MAX_TERM_CHARS]
             if safe_phrase:
                 all_tokens.append(f'"{safe_phrase}"')
+                budget -= 1
         for term in terms:
-            safe_term = term.replace('"', "")
+            if budget <= 0:
+                break
+            safe_term = term.replace('"', "")[:_FTS_MAX_TERM_CHARS]
             if safe_term:
-                all_tokens.append(f'"{safe_term}"*')
+                # Only emit a prefix (*) query for terms long enough to keep
+                # the FTS5 term-dictionary scan cheap. Short terms are matched
+                # exactly so a burst of 1-2 character tokens cannot force a
+                # full-index prefix merge (see _FTS_MIN_PREFIX_TERM_CHARS).
+                prefix = "*" if len(safe_term) >= _FTS_MIN_PREFIX_TERM_CHARS else ""
+                all_tokens.append(f'"{safe_term}"{prefix}')
+                budget -= 1
 
         if not all_tokens:
             return '""'

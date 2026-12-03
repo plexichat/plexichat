@@ -9,14 +9,24 @@ Covers:
 Both the shared helper and the login/register route propagation are pinned.
 """
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from fastapi import Request
 from fastapi.responses import Response
+import pytest
 
 import utils.config as config
 from src.utils.net import get_client_ip
+
+
+@pytest.fixture(autouse=True)
+def _restore_api_config():
+    """``config.set("api", ...)`` replaces the whole section; restore it."""
+    before = copy.deepcopy(config.get("api", {}))
+    yield
+    config.set("api", before)
 
 
 def _make_request(client_host, x_forwarded_for=None):

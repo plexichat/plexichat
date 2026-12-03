@@ -5,8 +5,10 @@ import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 from src.core.database import invalidate_user_servers
+from src.core.security.hardening import parse_id
 
 import utils.logger as logger
+from .members import _invalidate_member_access_caches
 
 router = APIRouter()
 
@@ -35,7 +37,7 @@ async def leave_server(
 
     try:
         try:
-            sid = int(server_id)
+            sid = parse_id(server_id, "server ID")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
@@ -44,6 +46,9 @@ async def leave_server(
 
         servers_mod.leave_server(current_user.user_id, sid)
         invalidate_user_servers(current_user.user_id)
+        # Leaving revokes membership just like a kick; clear the per-viewer
+        # response caches so the former member cannot keep reading them.
+        _invalidate_member_access_caches()
         return SuccessResponse(success=True, message=None)
     except HTTPException:
         raise
@@ -95,7 +100,7 @@ async def get_my_permissions(
 
     try:
         try:
-            sid = int(server_id)
+            sid = parse_id(server_id, "server ID")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,

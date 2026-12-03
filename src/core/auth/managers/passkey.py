@@ -4,7 +4,10 @@ from ..models import AuditEventType
 from ..exceptions import UserNotFoundError, InvalidCredentialsError, AccountLockedError
 from ..models import AuthStatus, User, AccountType, AuthResult
 from ..permissions import permissions_from_json
+from src.core.database import invalidate_pattern
+from ..gateway_revocation import close_user_gateway_connections
 
+import utils.logger as logger
 
 from .protocol import AuthManagerProtocol
 
@@ -53,6 +56,19 @@ class PasskeyMixin(AuthManagerProtocol):
         )
 
         if not credential:
+            # A rejected WebAuthn registration ceremony is a security-
+            # relevant refusal (forged/replayed/malformed attestation).
+            # Every other passkey outcome writes an audit row, and the
+            # public route collapses this refusal into a uniform 400 with
+            # only a log line, leaving no operator-trail record. Emit a
+            # failed PASSKEY_REGISTERED row with a fixed reason only: no
+            # submitted challenge/credential, no email and no raw IP.
+            self._log_audit(
+                AuditEventType.PASSKEY_REGISTERED,
+                user_id,
+                False,
+                details={"reason": "passkey_registration_failed"},
+            )
             return None
 
         self._log_audit(
@@ -101,6 +117,23 @@ class PasskeyMixin(AuthManagerProtocol):
         )
 
         if not result:
+            # A rejected WebAuthn assertion on the public passkey-login
+            # route is a security-relevant refusal (a stolen/lost key or
+            # credential-stuffing attempt). Every other passkey outcome
+            # writes an audit row, and the route collapses this refusal
+            # into one uniform 401 with only a log line, so the operator
+            # trail had no record of the failure. Emit a failed
+            # PASSKEY_AUTHENTICATED row with a fixed reason only: no
+            # submitted assertion, no credential id and no raw IP in
+            # details. A failed assertion has no authenticated user, so
+            # the row is unattributed, matching an unknown-user login
+            # failure.
+            self._log_audit(
+                AuditEventType.PASSKEY_AUTHENTICATED,
+                None,
+                False,
+                details={"reason": "passkey_verification_failed"},
+            )
             raise InvalidCredentialsError("Passkey authentication failed")
 
         user_id = result["user_id"]
@@ -222,9 +255,64 @@ class PasskeyMixin(AuthManagerProtocol):
         if not self.passkeys.is_available():
             return False
 
-        result = self.passkeys.revoke_passkey(user_id, passkey_id)
+        # The passkey-state write and the session revocation are ONE credential
+        # transition. SQLite runs with isolation_level=None (each execute()
+        # commits immediately), so the old code wrote the credential's revoked
+        # flag (and, for the last remaining key, passkey_enabled = 0) through
+        # the PasskeyManager and then revoked every session in a separate
+        # autocommit write. A failure or crash between them left a
+        # half-transition: a lost/stolen key marked revoked while its bearer
+        # sessions stayed live, defeating the remediation. Hold all of the
+        # writes in one transaction so a failure in any rolls the whole removal
+        # back. Fall back to legacy autocommit only for DB doubles / drivers
+        # that do not expose transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
+        )
+        revoked_ids: List[int] = []
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            result = self.passkeys.revoke_passkey(user_id, passkey_id)
+
+            if result:
+                # A passkey is a first-factor credential: disabling it only blocks
+                # NEW logins. Sessions carry no credential-version binding, so a
+                # token minted from this key (a lost/stolen security key, or a
+                # passkey synced into a compromised account) would otherwise stay
+                # valid until natural expiry and defeat the user's remediation.
+                # Retire every session as part of the credential removal, exactly
+                # as password change/reset, email change and 2FA changes do.
+                # Capture the exact sessions being retired so the
+                # cross-worker revocation can close only those sockets.
+                revoked_rows = self._db.fetch_all(
+                    "SELECT id FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+                    (user_id,),
+                )
+                revoked_ids = [int(row["id"]) for row in revoked_rows]
+                self._db.execute(
+                    "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?", (user_id,)
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "Passkey revoke rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
 
         if result:
+            # A just-revoked session must not keep answering from a warm
+            # ``token_verify:*`` verdict for the length of the verify TTL.
+            invalidate_pattern("token_verify:*")
             self._log_audit(
                 AuditEventType.PASSKEY_REVOKED,
                 user_id,
@@ -232,6 +320,21 @@ class PasskeyMixin(AuthManagerProtocol):
                 ip_address,
                 details={"passkey_id": passkey_id},
             )
+            # DB sessions and the verify verdict are gone, but an
+            # already-authenticated gateway socket survives until the
+            # server closes it. Close local sockets and publish the
+            # cross-worker revocation so every worker drops its own copy.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id,
+                    "session_revoked",
+                    detail={"revoke": True, "session_ids": revoked_ids},
+                )
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug(f"passkey-revoke session_revoked alert not emitted: {exc}")
+            close_user_gateway_connections(user_id, "Passkey revoked")
 
         return result
 

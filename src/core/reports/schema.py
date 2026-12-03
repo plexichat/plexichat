@@ -43,11 +43,43 @@ CREATE TABLE IF NOT EXISTS reports (
 
 -- Unified reports indexes
 CREATE INDEX IF NOT EXISTS idx_reports_reporter ON reports(reporter_id);
+-- Reporter history lists a reporter's reports newest-first.
+CREATE INDEX IF NOT EXISTS idx_reports_reporter_created ON reports(reporter_id, created_at);
+-- Reporter history filtered by status.
+CREATE INDEX IF NOT EXISTS idx_reports_reporter_status ON reports(reporter_id, status);
+-- Reporter history filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_reports_reporter_priority ON reports(reporter_id, priority);
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
 CREATE INDEX IF NOT EXISTS idx_reports_target ON reports(target_id);
+-- Target history lists reports against a user newest-first.
+CREATE INDEX IF NOT EXISTS idx_reports_target_created ON reports(target_id, created_at);
+-- Target queue filters target_id + status.
+CREATE INDEX IF NOT EXISTS idx_reports_target_status ON reports(target_id, status);
+-- Target queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_reports_target_priority ON reports(target_id, priority);
 CREATE INDEX IF NOT EXISTS idx_reports_server ON reports(server_id);
+-- Server-scoped report lists order by created_at.
+CREATE INDEX IF NOT EXISTS idx_reports_server_created ON reports(server_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_reports_assigned ON reports(assigned_to);
+-- Assigned-queue filters assigned_to + status.
+CREATE INDEX IF NOT EXISTS idx_reports_assigned_status ON reports(assigned_to, status);
+-- Assigned-queue recency within a status.
+CREATE INDEX IF NOT EXISTS idx_reports_assigned_created
+    ON reports(assigned_to, created_at);
+-- Assigned queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_reports_assigned_priority
+    ON reports(assigned_to, priority);
 CREATE INDEX IF NOT EXISTS idx_reports_priority ON reports(priority);
+-- Priority queues filter priority + status.
+CREATE INDEX IF NOT EXISTS idx_reports_priority_status ON reports(priority, status);
+-- Status-first queues order by priority.
+CREATE INDEX IF NOT EXISTS idx_reports_status_priority ON reports(status, priority);
+-- Priority queues order by priority then recency.
+CREATE INDEX IF NOT EXISTS idx_reports_priority_created ON reports(priority, created_at);
+-- The moderator queue filters on status and orders by created_at DESC. A
+-- composite index lets that query read in order instead of sorting every row.
+CREATE INDEX IF NOT EXISTS idx_reports_status_created ON reports(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at);
 
 -- A reporter may have only one active report for a target. This partial
 -- index is supported by SQLite and PostgreSQL and closes concurrent duplicate
@@ -84,11 +116,45 @@ CREATE TABLE IF NOT EXISTS message_reports (
 
 -- Message reports indexes
 CREATE INDEX IF NOT EXISTS idx_message_reports_status ON message_reports(status);
+CREATE INDEX IF NOT EXISTS idx_message_reports_status_priority
+    ON message_reports(status, priority);
+CREATE INDEX IF NOT EXISTS idx_message_reports_status_at
+    ON message_reports(status, reported_at);
 CREATE INDEX IF NOT EXISTS idx_message_reports_reporter ON message_reports(reporter_id);
+CREATE INDEX IF NOT EXISTS idx_message_reports_reporter_at
+    ON message_reports(reporter_id, reported_at);
+-- Reporter history filtered by status.
+CREATE INDEX IF NOT EXISTS idx_message_reports_reporter_status
+    ON message_reports(reporter_id, status);
 CREATE INDEX IF NOT EXISTS idx_message_reports_reported ON message_reports(reported_user_id);
+CREATE INDEX IF NOT EXISTS idx_message_reports_reported_at
+    ON message_reports(reported_user_id, reported_at);
+-- Reports against a user filtered by status.
+CREATE INDEX IF NOT EXISTS idx_message_reports_reported_status
+    ON message_reports(reported_user_id, status);
+-- Reported-user queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_message_reports_reported_priority
+    ON message_reports(reported_user_id, priority);
 CREATE INDEX IF NOT EXISTS idx_message_reports_message ON message_reports(message_id);
+CREATE INDEX IF NOT EXISTS idx_message_reports_message_at
+    ON message_reports(message_id, reported_at);
+-- Per-message queue filtered by status.
+CREATE INDEX IF NOT EXISTS idx_message_reports_message_status
+    ON message_reports(message_id, status);
 CREATE INDEX IF NOT EXISTS idx_message_reports_priority ON message_reports(priority);
+CREATE INDEX IF NOT EXISTS idx_message_reports_priority_at
+    ON message_reports(priority, reported_at);
 CREATE INDEX IF NOT EXISTS idx_message_reports_assigned ON message_reports(assigned_to);
+CREATE INDEX IF NOT EXISTS idx_message_reports_assigned_at
+    ON message_reports(assigned_to, reported_at);
+-- Assigned queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_message_reports_assigned_priority
+    ON message_reports(assigned_to, priority);
+-- Assigned queue filtered by status.
+CREATE INDEX IF NOT EXISTS idx_message_reports_assigned_status
+    ON message_reports(assigned_to, status);
+-- Moderation queues order by reported_at.
+CREATE INDEX IF NOT EXISTS idx_message_reports_reported_at ON message_reports(reported_at);
 
 -- User reports
 CREATE TABLE IF NOT EXISTS user_reports (
@@ -114,10 +180,35 @@ CREATE TABLE IF NOT EXISTS user_reports (
 
 -- User reports indexes
 CREATE INDEX IF NOT EXISTS idx_user_reports_status ON user_reports(status);
+CREATE INDEX IF NOT EXISTS idx_user_reports_status_priority
+    ON user_reports(status, priority);
+CREATE INDEX IF NOT EXISTS idx_user_reports_status_at
+    ON user_reports(status, reported_at);
 CREATE INDEX IF NOT EXISTS idx_user_reports_reporter ON user_reports(reporter_id);
+CREATE INDEX IF NOT EXISTS idx_user_reports_reporter_at
+    ON user_reports(reporter_id, reported_at);
+-- Reporter history filtered by status.
+CREATE INDEX IF NOT EXISTS idx_user_reports_reporter_status
+    ON user_reports(reporter_id, status);
 CREATE INDEX IF NOT EXISTS idx_user_reports_reported ON user_reports(reported_user_id);
+CREATE INDEX IF NOT EXISTS idx_user_reports_reported_at
+    ON user_reports(reported_user_id, reported_at);
+-- User reports against a user filtered by status.
+CREATE INDEX IF NOT EXISTS idx_user_reports_reported_status
+    ON user_reports(reported_user_id, status);
+-- Reported-user queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_user_reports_reported_priority
+    ON user_reports(reported_user_id, priority);
 CREATE INDEX IF NOT EXISTS idx_user_reports_priority ON user_reports(priority);
+CREATE INDEX IF NOT EXISTS idx_user_reports_priority_at
+    ON user_reports(priority, reported_at);
 CREATE INDEX IF NOT EXISTS idx_user_reports_assigned ON user_reports(assigned_to);
+CREATE INDEX IF NOT EXISTS idx_user_reports_assigned_at
+    ON user_reports(assigned_to, reported_at);
+-- Assigned queue filtered by priority.
+CREATE INDEX IF NOT EXISTS idx_user_reports_assigned_priority
+    ON user_reports(assigned_to, priority);
+CREATE INDEX IF NOT EXISTS idx_user_reports_reported_at ON user_reports(reported_at);
 """
 
 

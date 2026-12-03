@@ -1,10 +1,14 @@
-from typing import List
-from fastapi import APIRouter, Request, HTTPException, Depends
+from typing import List, Optional
+from fastapi import APIRouter, Request, HTTPException, Depends, Query
 from fastapi.responses import Response
 
 import src.api as api
 import utils.logger as logger
-from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.middleware.authentication import (
+    AuthenticationMiddleware,
+    get_current_user,
+    TokenInfo,
+)
 from src.api.schemas.auth import (
     LoginResponse,
     SessionResponse,
@@ -13,6 +17,7 @@ from src.api.schemas.auth import (
     WsTicketResponse,
 )
 from src.api.schemas.common import SnowflakeID, ErrorResponse, SuccessResponse
+from src.api.routes.users.helpers import require_user_token
 from .helpers import _user_to_response
 from .cookies import (
     clear_session_cookie,
@@ -26,7 +31,79 @@ from src.core.auth.exceptions import (
 )
 from src.utils.net import get_client_ip
 
+from src.core.auth.gateway_revocation import close_user_gateway_connections
+
+
+def _cookie_csrf_allowed(request: Request) -> bool:
+    """Fail-closed cookie-CSRF policy for the session-rotation endpoint."""
+    # Duplicated fetch metadata is ambiguous (``get`` returns only the first
+    # value) and is a known header-smuggling vector: fail closed on it.
+    # Fall back to a single lookup for plain header mappings (unit tests).
+    headers = request.headers
+    getlist = getattr(headers, "getlist", None)
+    if getlist is not None:
+        sec_fetch_sites = list(getlist("Sec-Fetch-Site"))
+    else:
+        value = headers.get("Sec-Fetch-Site")
+        sec_fetch_sites = [value] if value else []
+    if len(sec_fetch_sites) > 1:
+        return False
+    sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
+    if sec_fetch_site == "cross-site":
+        return False
+    # A claimed ``same-origin`` hint is not proof of origin: it is absent for
+    # non-browser clients and can be supplied by a header-rewriting proxy.
+    # Any presented Origin/Referer must still match the exact CORS allowlist,
+    # so a forged header cannot waive the gate. With neither header present
+    # the helper returns True, preserving genuine same-origin callers.
+    return AuthenticationMiddleware._origin_allowed(request)
+
+
 router = APIRouter()
+
+
+def _unambiguous_authorization(request: Request) -> Optional[str]:
+    """Return ``Authorization`` only when the request carries exactly one value.
+
+    ``AuthenticationMiddleware`` fails closed on an ambiguous Authorization
+    header: two headers, or one comma-joined value, set ``auth_error`` and no
+    bearer identity is installed. Starlette's ``Headers.get`` instead returns
+    ONLY THE FIRST value. This route reads the credential itself (it does not
+    depend on ``get_current_user``), so without the same rule a smuggled
+    duplicate would rotate a token the perimeter explicitly refused to trust.
+    Mirroring the middleware here keeps validation and action consistent.
+    """
+    headers = request.headers
+    getlist = getattr(headers, "getlist", None)
+    if getlist is not None:
+        values = list(getlist("Authorization"))
+    else:
+        value = headers.get("Authorization") if hasattr(headers, "get") else None
+        values = [value] if value is not None else []
+        # Request doubles may expose ASGI headers without a getlist method.
+        scope = getattr(request, "scope", None)
+        raw = scope.get("headers") if isinstance(scope, dict) else None
+        if raw is not None:
+            raw_values = [
+                v.decode("latin-1")
+                for k, v in raw
+                if isinstance(k, (bytes, bytearray))
+                and k.lower() == b"authorization"
+                and isinstance(v, (bytes, bytearray))
+            ]
+            if raw_values:
+                values = raw_values
+    if len(values) > 1 or any(isinstance(v, str) and "," in v for v in values):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": {
+                    "code": 401,
+                    "message": "Multiple Authorization headers",
+                }
+            },
+        )
+    return values[0] if values else None
 
 
 @router.post(
@@ -44,6 +121,7 @@ def logout(
     response: Response,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -62,6 +140,10 @@ def logout(
             logger.debug(
                 f"Failed to revoke session {current_user.session_id} during logout: {e}"
             )
+
+        # An explicit logout ends the user's presence: a cookie clear does not
+        # touch an already-open socket, which stays authenticated server-side.
+        close_user_gateway_connections(current_user.user_id, "Logged out")
 
     # Always clear the HttpOnly cookie so the browser forgets the credential.
     clear_session_cookie(response)
@@ -87,6 +169,7 @@ async def create_ws_ticket(
     Lets the browser authenticate the WebSocket without exposing its
     long-lived bearer token; the ticket is consumed on first use.
     """
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -137,7 +220,7 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
             detail={"error": {"code": 500, "message": "Auth module not available"}},
         )
 
-    auth_header = request.headers.get("Authorization")
+    auth_header = _unambiguous_authorization(request)
     cookie_token = None
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header[7:]
@@ -148,7 +231,10 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
         from .cookies import get_session_token_from_cookies
 
         token = cookie_token = get_session_token_from_cookies(request.cookies)
-        if cookie_token and request.headers.get("X-Plexichat-Request") != "1":
+        if cookie_token and (
+            request.headers.get("X-Plexichat-Request") != "1"
+            or not _cookie_csrf_allowed(request)
+        ):
             raise HTTPException(
                 status_code=403,
                 detail={"error": {"code": 403, "message": "CSRF validation failed"}},
@@ -170,7 +256,11 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
         # (``X-Plexichat-Token-Mode: bearer``); cookie flows get only the
         # marker plus the session lifetime, with the credential in the
         # re-issued HttpOnly cookie.
-        new_token = auth.refresh_session(token)
+        # Thread the request context into rotation so a stolen refresh bearer
+        # used from another host cannot force a rotation (N644). When binding
+        # is enabled the manager re-checks the presented token's IP/UA against
+        # the session's bound indexes before consuming the old token.
+        new_token = auth.refresh_session(token, ip_address, user_agent)
         if not new_token:
             raise TokenInvalidError("Invalid or expired session")
         from .cookies import set_session_cookie as _set_cookie
@@ -179,6 +269,19 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
         # Max-Age can track the real session expiry (a trusted device's row
         # outlives the shared expire_hours default).
         token_info = auth.verify_token(new_token, ip_address, user_agent)
+
+        # SEC-226: defense in depth for the cookie-issuance half. verify_token
+        # reports the owner's live state on the verdict (get_current_user
+        # rejects locked/frozen accounts on every other route), but this route
+        # reads the credential itself instead of using that dependency. A
+        # suspended / being-deleted owner must never receive a freshly minted
+        # bearer AND a new HttpOnly cookie from a refresh, even if the manager
+        # gate is bypassed by an alternate auth provider. Fail closed on an
+        # unknown deletion state, matching the verifier and gateway paths.
+        if token_info.account_locked or str(
+            token_info.deletion_status or "active"
+        ).lower() not in ("active", "none", ""):
+            raise TokenInvalidError("Account is not active")
 
         user = auth.get_user(token_info.user_id)
         if not user:
@@ -218,7 +321,15 @@ async def refresh_session(request: Request, response: Response) -> LoginResponse
 )
 async def get_sessions_list(
     current_user: TokenInfo = Depends(get_current_user),
+    # SECURITY: the session table is attacker-growable (every login
+    # mints a row) and each row's IP/UA is decrypted for the response.
+    # Bound both the page size and how deep a caller may page so one
+    # listing cannot materialize every session. The no-limit internal
+    # path used by revoke-all is untouched.
+    limit: int = Query(200, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ) -> List[SessionResponse]:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -228,7 +339,7 @@ async def get_sessions_list(
         )
 
     try:
-        sessions = auth.get_sessions(current_user.user_id)
+        sessions = auth.get_sessions(current_user.user_id, limit=limit, offset=offset)
         return [
             SessionResponse(
                 id=SnowflakeID(s.id),
@@ -267,6 +378,7 @@ async def get_sessions_list(
 async def revoke_session(
     session_id: SnowflakeID, current_user: TokenInfo = Depends(get_current_user)
 ) -> SuccessResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -312,6 +424,7 @@ async def revoke_all_sessions(
     response: Response,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> RevokeAllSessionsResponse:
+    require_user_token(current_user)
     auth = api.get_auth()
     if not auth:
         logger.error("Auth module not available")
@@ -324,22 +437,37 @@ async def revoke_all_sessions(
 
     try:
         sessions = auth.get_sessions(current_user.user_id)
-        revoked = 0
-        for s in sessions:
-            if except_current and s.id == current_user.session_id:
-                continue
-            try:
-                auth.revoke_session(current_user.user_id, s.id)
-                revoked += 1
-            except Exception as e:
-                logger.debug(
-                    f"Failed to revoke session {s.id} for user {current_user.user_id}: {e}"
-                )
+        bulk_revoke = getattr(auth, "revoke_sessions_bulk", None)
+        if bulk_revoke is not None:
+            # One UPDATE + one cache invalidation + one audit/alert for the
+            # whole batch instead of repeating those writes per session.
+            revoked = bulk_revoke(
+                current_user.user_id,
+                [s.id for s in sessions],
+                except_session_id=(current_user.session_id if except_current else None),
+            )
+        else:  # pragma: no cover - fallback for alternate auth providers
+            revoked = 0
+            for s in sessions:
+                if except_current and s.id == current_user.session_id:
+                    continue
+                try:
+                    auth.revoke_session(current_user.user_id, s.id)
+                    revoked += 1
+                except Exception as e:
+                    logger.debug(
+                        f"Failed to revoke session {s.id} for user {current_user.user_id}: {e}"
+                    )
 
         logger.info(
             f"User {current_user.user_id} revoked {revoked} sessions (except_current={except_current})"
         )
         if not except_current or not current_user.session_id:
+            # Every session was revoked: close their live gateway sockets too.
+            # With except_current plus a real current session the surviving
+            # socket cannot be distinguished (connections record only a gateway
+            # session id, not the auth-session id), so do not blanket-close it.
+            close_user_gateway_connections(current_user.user_id, "All sessions revoked")
             # The current session was revoked — drop the browser cookie too.
             clear_session_cookie(response)
         return RevokeAllSessionsResponse(success=True, revoked_count=revoked)

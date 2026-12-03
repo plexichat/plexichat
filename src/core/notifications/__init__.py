@@ -74,12 +74,15 @@ __all__ = [
     "get_notifications",
     "mark_notification_read",
     "mark_all_read",
+    "mark_channels_read",
     "mark_channel_read",
+    "mark_channels_read_bulk",
     "mark_server_read",
     "mark_thread_read",
     "delete_notification",
     # Unread counts
     "get_unread_count",
+    "get_unread_totals",
     "get_unread_counts",
     "get_mention_count",
     # Notification feed
@@ -181,9 +184,15 @@ def create_notifications_for_message(
     )
 
 
-def get_notification(notification_id: int) -> Optional[Notification]:
-    """Get a notification by ID."""
-    return _get_manager().get_notification(notification_id)
+def get_notification(
+    notification_id: int, user_id: Optional[int] = None
+) -> Optional[Notification]:
+    """Get a notification by ID, scoped to ``user_id`` when supplied.
+
+    Callers handling a user-provided id should always pass ``user_id`` so the
+    lookup cannot return another user's notification.
+    """
+    return _get_manager().get_notification(notification_id, user_id)
 
 
 def get_notifications(
@@ -206,9 +215,19 @@ def mark_all_read(user_id: int) -> int:
     return _get_manager().mark_all_read(user_id)
 
 
+def mark_channels_read(user_id: int, channel_ids) -> int:
+    """Mark all unread notifications for several channels as read (bounded)."""
+    return _get_manager().mark_channels_read(user_id, channel_ids)
+
+
 def mark_channel_read(user_id: int, channel_id: int) -> int:
     """Mark all notifications in a channel as read."""
     return _get_manager().mark_channel_read(user_id, channel_id)
+
+
+def mark_channels_read_bulk(user_id: int, channel_ids: List[int]) -> Dict[int, int]:
+    """Mark notifications read in many channels with bounded DB work."""
+    return _get_manager().mark_channels_read_bulk(user_id, channel_ids)
 
 
 def mark_server_read(user_id: int, server_id: int) -> int:
@@ -232,6 +251,11 @@ def delete_notification(user_id: int, notification_id: int) -> bool:
 def get_unread_count(user_id: int, server_id: Optional[int] = None) -> UnreadCount:
     """Get unread count for a user, optionally filtered by server."""
     return _get_manager().get_unread_count(user_id, server_id)
+
+
+def get_unread_totals(user_id: int, server_id: Optional[int] = None) -> UnreadCount:
+    """Get unread and mention totals in a single user-scoped read."""
+    return _get_manager().get_unread_totals(user_id, server_id)
 
 
 def get_unread_counts(user_id: int) -> Dict[int, UnreadCount]:

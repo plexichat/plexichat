@@ -2,29 +2,292 @@
 Presence handlers - Handle presence-related opcodes (presence_update, typing).
 """
 
-import time
 from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
+from collections import OrderedDict
+import asyncio
+import threading
+import time
 
 import utils.logger as logger
 from starlette.concurrency import run_in_threadpool
 
+from src.api.websocket.boundaries import parse_snowflake, validate_presence_payload
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode
+from src.core.events.recipient_cache import RecipientResolutionCache
+from src.core.presence.typing_audience import TypingAudienceCache
 
 if TYPE_CHECKING:
     from src.core.presence.manager import PresenceManager
 
-# F12: the typing-event audience for a server channel is a per-channel
-# property, not a per-sender one, so a typing burst in a large server used
-# to re-run a per-member permission sweep for every frame. The resolved
-# audience is cached per (server_id, channel_id) for a short TTL — the
-# finding's "cached member list" — turning each subsequent event into a
-# dict lookup. Typing indicators are ephemeral, and the cache is only ever
-# consulted for the next few seconds, so a just-revoked member may receive
-# at most one stale burst before the entry expires.
+# F12 (hardened): a channel's typing audience is a per-channel property, not a
+# per-sender one, so a typing burst in a large server used to re-run a
+# per-member permission sweep for every frame. The resolved *viewer set* is
+# cached per (server_id, channel_id) for a short TTL, turning subsequent events
+# into a dict lookup. The cached value is sender-agnostic — it holds every user
+# who may view the channel, and the current sender is removed at read time — so
+# one resolution is safely shared by every sender without cross-user leakage.
+# The cache is a bounded, epoch-expiring LRU (see TypingAudienceCache), so a
+# flood of distinct channels cannot grow it without limit and a membership or
+# permission change propagates within one TTL window.
 _TYPING_AUDIENCE_TTL_S = 10.0
 _MAX_TYPING_AUDIENCE_ENTRIES = 4096
-_typing_audience_cache: Dict[Tuple[int, int], Tuple[float, Tuple[int, ...]]] = {}
+_typing_audience_cache = TypingAudienceCache(
+    max_entries=_MAX_TYPING_AUDIENCE_ENTRIES,
+    ttl_seconds=_TYPING_AUDIENCE_TTL_S,
+)
+
+
+# A DM conversation's participant list used to be reloaded (a SELECT * over
+# every msg_participants row plus full model hydration) on EVERY typing frame.
+# Like the server-channel audience above it is a per-conversation property, so
+# memoize the user-id projection for a short bounded window. The caller's id is
+# part of the key because ``get_participants`` is actor-gated: a user who is not
+# a participant must never inherit another caller's audience. The messaging
+# object itself is held in the key (not just id()) so its identity cannot be
+# recycled while the entry is warm. The two-way block filter still runs on
+# every read, so a warm list never widens visibility.
+_TYPING_DM_PARTICIPANTS_TTL_S = 1.0
+_MAX_TYPING_DM_PARTICIPANTS = 4096
+_typing_dm_participants_cache = RecipientResolutionCache(
+    max_entries=_MAX_TYPING_DM_PARTICIPANTS,
+    ttl_seconds=_TYPING_DM_PARTICIPANTS_TTL_S,
+)
+
+
+def clear_typing_dm_participant_cache() -> None:
+    """Drop memoized DM participant lists after an audience-changing write."""
+    _typing_dm_participants_cache.clear()
+
+
+def invalidate_typing_audience_cache(
+    server_id: Optional[int] = None, channel_id: Optional[int] = None
+) -> int:
+    """Drop warm typing audiences after a presence/membership change.
+
+    Called on presence transitions (e.g. disconnect) so a stale viewer set
+    cannot survive a write. Narrows to matching scopes when ids are supplied;
+    with no arguments clears the whole process-local cache. Returns the number
+    of entries removed.
+    """
+    # A membership / presence transition can change a DM participant set too.
+    _typing_dm_participants_cache.clear()
+    return _typing_audience_cache.invalidate(server_id, channel_id)
+
+
+# TYPING_START is emitted on every keystroke pause. Building its payload needs
+# only the sender's ``username``, but the old path called ``auth.get_user`` for
+# every frame: a threadpool round-trip plus a full ``User`` rebuild (encrypted
+# field decryption + permission parsing) to read one string. The name is stable
+# for minutes, so memoize it per user for a short window. Like the audience
+# cache this is a bounded, epoch-expiring LRU: a flood of distinct senders
+# cannot grow it without limit, and a rename propagates within one TTL.
+_TYPING_USERNAME_TTL_S = 10.0
+_MAX_TYPING_USERNAMES = 4096
+_USERNAME_MISSING = object()
+
+
+class _TypingUsernameCache:
+    """Bounded, short-TTL LRU of ``user_id -> username`` for typing frames."""
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_TYPING_USERNAMES,
+        ttl_seconds: float = _TYPING_USERNAME_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        self._entries: "OrderedDict[tuple, str]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def _key(self, user_id: int) -> tuple:
+        return (int(self._clock() / self._ttl), int(user_id))
+
+    def get(self, user_id: int) -> Any:
+        """Return the cached username (or ``_USERNAME_MISSING`` on a miss)."""
+        key = self._key(user_id)
+        with self._lock:
+            value = self._entries.get(key, _USERNAME_MISSING)
+            if value is not _USERNAME_MISSING:
+                self._hits += 1
+                self._entries.move_to_end(key)
+            else:
+                self._misses += 1
+            return value
+
+    def put(self, user_id: int, username: str) -> None:
+        key = self._key(user_id)
+        with self._lock:
+            # Exact expiry: drop every entry from an earlier epoch on write.
+            for stale in [k for k in self._entries if k[0] != key[0]]:
+                self._entries.pop(stale, None)
+            self._entries[key] = username
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
+_typing_username_cache = _TypingUsernameCache()
+
+
+def get_typing_username_cache_stats() -> Dict[str, int]:
+    """Expose username-memo hit/miss counters for observability and tests."""
+    return _typing_username_cache.stats()
+
+
+# A PRESENCE_UPDATE frame used to call ``presence.set_status`` unconditionally.
+# set_status rewrites the status/last_seen row, rehydrates the full presence row
+# (with its custom-status and activity joins) and refreshes the cache -- even
+# when a client merely re-asserts the status it already published (reconnect or
+# periodic sync). Collapse identical frames inside a short, bounded per-user
+# window. The memo is keyed by user id only (never a token/permission decision),
+# is LRU-bounded so a flood of user ids cannot grow it, and stores the persisted
+# status so any change forces the next frame through the real write path. It is
+# process-local, like the heartbeat/typing coalescers: a cross-worker status
+# change is observable on the next write or after this brief window.
+_PRESENCE_STATUS_TTL_S = 1.0
+_MAX_PRESENCE_STATUS_ENTRIES = 4096
+
+
+class _PresenceStatusMemo:
+    """Bounded, short-window memo of the last status persisted for a user."""
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_PRESENCE_STATUS_ENTRIES,
+        ttl_seconds: float = _PRESENCE_STATUS_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # user_id -> (monotonic time of the persisted write, status string)
+        self._entries: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def matches(self, user_id: int, status: str) -> bool:
+        """True when ``user_id`` already persisted ``status`` in this window."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(uid)
+            if entry is not None:
+                if (now - entry[0]) >= self._ttl:
+                    del self._entries[uid]
+                elif entry[1] == str(status):
+                    self._hits += 1
+                    self._entries.move_to_end(uid)
+                    return True
+            self._misses += 1
+            return False
+
+    def put(self, user_id: int, status: str) -> None:
+        """Record a completed status write for ``user_id``."""
+        uid = int(user_id)
+        now = self._clock()
+        with self._lock:
+            self._entries[uid] = (now, str(status))
+            self._entries.move_to_end(uid)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+
+def _exclude_blocked_recipients(actor_id: int, recipients: List[int]) -> List[int]:
+    """Drop recipients who have a block relationship with ``actor_id``.
+
+    Typing frames are published with an *explicit* recipient list, so the
+    gateway router's DM block filter (which only applies to implicit routing)
+    never sees them. Server-channel viewers are resolved from ``channels.view``
+    permission alone, and a blocked pair can still share a server -- without
+    this gate a blocked user keeps receiving the other's typing frames.
+    ``get_all_blocked_ids`` is the authoritative two-way block set. A failed
+    lookup fails closed: withhold the whole audience. Applied per actor at read
+    time (like sender exclusion) so the shared per-channel cache stays
+    sender-agnostic.
+    """
+    if not recipients:
+        return recipients
+    import src.api as api
+
+    relationships = api.get_relationships()
+    if not relationships:
+        return recipients
+    # An uninitialized relationships module has no block data at all (the
+    # optional module is simply not wired in this deployment). Match the DM
+    # helper: leave the audience unchanged so typing still works, rather than
+    # treating "no source" as a failed lookup. Once wired, a lookup failure
+    # below fails closed.
+    if (
+        getattr(relationships, "_setup_complete", None) is False
+        and getattr(relationships, "_manager", None) is None
+    ):
+        return recipients
+    try:
+        blocked_ids = {int(x) for x in relationships.get_all_blocked_ids(actor_id)}
+    except Exception as e:
+        logger.debug(f"typing audience block lookup failed: {e}")
+        return []
+    return [uid for uid in recipients if int(uid) not in blocked_ids]
 
 
 def _get_channel_recipients(
@@ -47,6 +310,7 @@ def _get_channel_recipients(
 
     servers_mod = api.get_servers()
     if servers_mod:
+        channel = None
         try:
             # CORRECTNESS FIX: resolve the channel ONCE for the sender, then
             # filter members with cached permission checks. Previously every
@@ -57,52 +321,105 @@ def _get_channel_recipients(
                 sid = getattr(channel, "server_id", None)
                 if sid:
                     server_id = sid
-                    cache_key = (int(sid), int(channel_id))
-                    now = time.monotonic()
-                    cached = _typing_audience_cache.get(cache_key)
-                    if cached is not None and now - cached[0] < _TYPING_AUDIENCE_TTL_S:
-                        return list(cached[1]), server_id
+                    viewers = _typing_audience_cache.get(int(sid), int(channel_id))
+                    if viewers is not None:
+                        # Warm hit: strip the current sender at read time. The
+                        # cached set is shared across senders, so baking one
+                        # sender's exclusion into it would leak their audience
+                        # into another user's typing event. Apply the two-way
+                        # block filter here too, for the same reason.
+                        audience = [uid for uid in viewers if int(uid) != int(user_id)]
+                        return _exclude_blocked_recipients(user_id, audience), server_id
 
-                    member_user_ids = servers_mod.get_member_user_ids(
-                        sid, exclude_user_id=user_id
-                    )
+                    # Cold path: resolve the FULL set of users who may view the
+                    # channel. Deliberately do NOT exclude ``user_id`` here —
+                    # keeping the value sender-agnostic is what makes one cache
+                    # entry safe to reuse for every sender in a burst.
+                    member_user_ids = servers_mod.get_member_user_ids(sid)
                     has_perm = getattr(servers_mod, "has_permission", None)
+                    allowed: List[int] = []
                     for member_user_id in member_user_ids:
                         try:
+                            # SECURITY: get_member_user_ids() is the raw
+                            # srv_members.user_id projection with no type
+                            # filtering. has_permission() coerces with
+                            # int(user_id), so a malformed-but-coercible value
+                            # ("05"->5, " 8 "->8, True->1, 5.9->5) can pass the
+                            # channels.view gate. Appending it raw then lets
+                            # int() at the cache boundary (typing_audience.put)
+                            # or in dispatch_event launder it into a principal
+                            # that never proved view rights, admitting the wrong
+                            # viewer to TYPING_START/STOP fan-out. type() also
+                            # rejects bool; genuine integer members preserved.
+                            if type(member_user_id) is not int:
+                                continue
                             if callable(has_perm):
                                 if has_perm(
                                     member_user_id, sid, "channels.view", channel_id
                                 ):
-                                    user_ids.append(member_user_id)
+                                    allowed.append(member_user_id)
                             elif servers_mod.get_channel(channel_id, member_user_id):
-                                user_ids.append(member_user_id)
+                                allowed.append(member_user_id)
                         except Exception as member_error:
                             logger.debug(
                                 f"typing audience member check failed: {member_error}"
                             )
                             continue
 
-                    # Cache the resolved audience; bound the map so a flood of
-                    # distinct channels cannot grow it without limit.
-                    if len(_typing_audience_cache) >= _MAX_TYPING_AUDIENCE_ENTRIES:
-                        _typing_audience_cache.clear()
-                    _typing_audience_cache[cache_key] = (now, tuple(user_ids))
+                    _typing_audience_cache.put(int(sid), int(channel_id), allowed)
+                    user_ids = [uid for uid in allowed if int(uid) != int(user_id)]
         except Exception as audience_error:
             logger.debug(f"typing audience resolution failed: {audience_error}")
+
+        # FAIL CLOSED on an unverifiable channel. ``get_channel`` returns None
+        # for a DM, a deleted channel, a failed lookup, AND a real server
+        # channel this sender can no longer view. Without a membership-agnostic
+        # probe the DM fallback below would resolve the linked server
+        # conversation's participants via ``is_participant`` -- which grants
+        # every member of the server regardless of ``channels.view`` -- and
+        # deliver TYPING_START/STOP into a channel the emitting socket cannot
+        # see. The REST typing route applies the same ``channel_exists`` gate;
+        # mirror it here so the gateway path cannot be used to bypass it. A
+        # raising probe is treated as "channel exists" and withholds delivery.
+        if not user_ids and channel is None:
+            channel_exists = getattr(servers_mod, "channel_exists", None)
+            if callable(channel_exists):
+                try:
+                    is_server_channel = bool(channel_exists(channel_id))
+                except Exception as probe_error:
+                    logger.debug(
+                        f"typing channel-existence probe failed: {probe_error}"
+                    )
+                    is_server_channel = True
+                if is_server_channel:
+                    return [], None
 
     if not user_ids:
         messaging = api.get_messaging()
         if messaging:
-            try:
-                participants = messaging.get_participants(user_id, channel_id)
-                if participants:
-                    user_ids = [p.user_id for p in participants if p.user_id != user_id]
-            except Exception as participant_error:
-                logger.debug(
-                    f"typing conversation participants failed: {participant_error}"
+            # DM participants are a per-conversation property. The old path
+            # reloaded every participant row -- and rehydrated a Participant
+            # model for each -- on every TYPING_START / TYPING_STOP frame.
+            # Memoize the id projection across a keystroke burst; the actor is
+            # in the key so this stays actor-gated, and the block filter below
+            # is still applied at read time.
+            audience_key = (int(user_id), int(channel_id), messaging)
+            participant_ids = _typing_dm_participants_cache.get(audience_key)
+            if participant_ids is None:
+                try:
+                    participants = messaging.get_participants(user_id, channel_id)
+                except Exception as participant_error:
+                    logger.debug(
+                        f"typing conversation participants failed: {participant_error}"
+                    )
+                    participants = None
+                participant_ids = (
+                    [p.user_id for p in participants] if participants else []
                 )
+                _typing_dm_participants_cache.put(audience_key, participant_ids)
+            user_ids = [p for p in participant_ids if p != user_id]
 
-    return user_ids, server_id
+    return _exclude_blocked_recipients(user_id, user_ids), server_id
 
 
 class PresenceHandler:
@@ -116,6 +433,7 @@ class PresenceHandler:
             presence_module: Presence module for status updates
         """
         self._presence: Optional["PresenceManager"] = presence_module
+        self._status_memo = _PresenceStatusMemo()
 
     async def handle_presence_update(
         self,
@@ -129,10 +447,17 @@ class PresenceHandler:
         if not data or not self._presence:
             return None, None, None
 
-        status = data.get("status", "online")
-        custom_status = data.get("custom_status")
-        custom_emoji = data.get("custom_emoji")
-        activities = data.get("activities", [])
+        try:
+            fields = validate_presence_payload(data)
+        except ValueError as exc:
+            logger.warning(
+                f"User {connection.user_id} sent invalid presence payload: {exc}"
+            )
+            return None, None, int(GatewayCloseCode.DECODE_ERROR)
+        status = fields["status"]
+        custom_status = fields["custom_status"]
+        custom_emoji = fields["custom_emoji"]
+        activities = fields["activities"]
 
         try:
             from src.core.presence import UserStatus
@@ -165,7 +490,17 @@ class PresenceHandler:
         try:
             assert connection.user_id is not None
             uid = connection.user_id
-            await run_in_threadpool(self._presence.set_status, uid, status_enum)
+            # A reconnect/periodic re-assert repeats the same status. Skip the
+            # unconditional row rewrite + full presence rehydration for frames
+            # inside the memo window; the event below still goes out on every
+            # frame, and a changed status always takes the real write path.
+            if self._status_memo.matches(uid, status_enum.value):
+                status_presence = None
+            else:
+                status_presence = await run_in_threadpool(
+                    self._presence.set_status, uid, status_enum
+                )
+                self._status_memo.put(uid, status_enum.value)
 
             if activity:
                 activity_name = activity.get("name", "").strip()
@@ -209,7 +544,13 @@ class PresenceHandler:
                     await run_in_threadpool(self._presence.clear_custom_status, uid)
             else:
                 try:
-                    pres = await run_in_threadpool(self._presence.get_presence, uid)
+                    # set_status returned a freshly rehydrated presence; reuse
+                    # it so a presence-update frame does not reload the full
+                    # row twice. Coalesced frames have no fresh object, so they
+                    # fall back to the cached lookup for the broadcast fields.
+                    pres = status_presence
+                    if pres is None:
+                        pres = await run_in_threadpool(self._presence.get_presence, uid)
                     if pres and pres.custom_status:
                         cs_text = pres.custom_status.text
                         cs_emoji = pres.custom_status.emoji
@@ -249,34 +590,71 @@ class PresenceHandler:
         if not channel_id:
             return None, None, None
 
+        # A bare int() accepted negatives and arbitrarily large ids, which
+        # then reached the channel/participant lookups and the fan-out. Bound
+        # the id at the gateway boundary like every other snowflake.
         try:
-            channel_id = int(channel_id)
+            channel_id = parse_snowflake(channel_id, "channel_id")
         except (ValueError, TypeError):
             return None, None, None
 
         assert connection.user_id is not None
 
-        # Resolve the channel and its viewers first. This doubles as channel
-        # validation: typing must never be recorded for a channel the user
-        # cannot access (CORRECTNESS FIX).
-        recipients, server_id = await run_in_threadpool(
+        # The channel-audience read and (on a cold username cache) the
+        # sender's user read are independent: both are keyed only by ids
+        # already authorized at the gateway boundary -- the authenticated
+        # connection's user id and the parsed channel id -- they fill disjoint
+        # fields (viewer list/server scope vs display name), and neither
+        # consults the other's result. Resolve them together so a cold-cache
+        # typing frame does not pay two serialized threadpool hops. Each keeps
+        # its own fallback: an empty audience still suppresses the event (the
+        # channel view gate), and a failed user lookup still falls back to the
+        # anonymous "Someone" below.
+        audience_task = run_in_threadpool(
             _get_channel_recipients, connection.user_id, channel_id
         )
+
+        # Resolve the sender's username for the typing event. A burst emits one
+        # frame per keystroke pause; resolving the name on every frame paid a
+        # threadpool hop plus a full ``User`` rebuild just to read one string.
+        # Memoize per user for a short bounded window (see
+        # ``_typing_username_cache``) so the burst resolves it once.
+        username = _typing_username_cache.get(connection.user_id)
+        username_task = None
+        if username is _USERNAME_MISSING:
+            username = None
+            import src.api as api
+
+            auth = api.get_auth()
+            if auth:
+
+                async def _resolve_username() -> Optional[str]:
+                    # Snapshot the id: the connection may be unbound by the
+                    # time this coroutine runs.
+                    user_id = connection.user_id
+                    if user_id is None:
+                        return None
+                    try:
+                        user = await run_in_threadpool(auth.get_user, user_id)
+                        if user and user.username:
+                            name = user.username
+                            _typing_username_cache.put(user_id, name)
+                            return name
+                    except Exception as user_error:
+                        logger.debug(f"typing user lookup failed: {user_error}")
+                    return None
+
+                username_task = _resolve_username()
+
+        if username_task is None:
+            recipients, server_id = await audience_task
+        else:
+            (recipients, server_id), username = await asyncio.gather(
+                audience_task, username_task
+            )
+
         if not recipients:
             return None, None, None
-
-        # Get username for the typing event
-        username = None
-        import src.api as api
-
-        auth = api.get_auth()
-        if auth:
-            try:
-                user = await run_in_threadpool(auth.get_user, connection.user_id)
-                if user:
-                    username = user.username
-            except Exception as user_error:
-                logger.debug(f"typing user lookup failed: {user_error}")
 
         # Record typing in presence module
         if self._presence:
@@ -315,8 +693,11 @@ class PresenceHandler:
         if not channel_id:
             return None, None, None
 
+        # A bare int() accepted negatives and arbitrarily large ids, which
+        # then reached the channel/participant lookups and the fan-out. Bound
+        # the id at the gateway boundary like every other snowflake.
         try:
-            channel_id = int(channel_id)
+            channel_id = parse_snowflake(channel_id, "channel_id")
         except (ValueError, TypeError):
             return None, None, None
 
@@ -361,9 +742,13 @@ class PresenceHandler:
             from src.api.routes.presence import (
                 _get_presence_targets,
                 _build_presence_event_data,
+                _presence_recipients_live_authorized,
             )
 
-            target_user_ids = _get_presence_targets(user_id)
+            # Cached audience is a snapshot; re-authorize LIVE at delivery.
+            target_user_ids = _presence_recipients_live_authorized(
+                user_id, _get_presence_targets(user_id)
+            )
 
             if not target_user_ids:
                 return
@@ -380,7 +765,21 @@ class PresenceHandler:
                         user_id, status, custom_status, custom_emoji
                     ),
                 )
-                await dispatcher.dispatch_event(event, list(target_user_ids))
+                # Cross-node fan-out: EventManager.dispatch() is the ONLY path
+                # that publishes to the cross-worker Valkey channel. The old
+                # direct dispatcher.dispatch_event() call reached just this
+                # process's sockets, so a friend connected to a sibling node
+                # never saw the presence transition. The gateway dispatcher is
+                # registered as a critical subscriber, so routing via the
+                # manager still delivers locally exactly once (no duplicate).
+                from src.core import events as events_module
+
+                if events_module.is_setup():
+                    events_module.dispatch(event, user_ids=list(target_user_ids))
+                else:
+                    # Standalone/test scaffolding without the events manager
+                    # keeps the historical local-only behaviour.
+                    await dispatcher.dispatch_event(event, list(target_user_ids))
                 logger.debug(
                     f"Dispatched presence update for user {user_id} to {len(target_user_ids)} users"
                 )
@@ -437,6 +836,19 @@ class PresenceHandler:
                     channel_id=channel_id,
                 )
 
-            await dispatcher.dispatch_event(event, recipients)
+            # Cross-node fan-out: the local dispatcher reaches only sockets
+            # attached to THIS process. Route through EventManager.dispatch()
+            # when the shared broker is available so a viewer connected to a
+            # sibling worker sees the typing indicator too; the dispatcher is
+            # a critical subscriber, so local delivery still happens exactly
+            # once (no duplicate). Single-node / standalone scaffolding keeps
+            # the historical direct-dispatch path.
+            from src.core import events as events_module
+            from src.core.database import valkey_available
+
+            if events_module.is_setup() and valkey_available():
+                events_module.dispatch(event, user_ids=list(recipients))
+            else:
+                await dispatcher.dispatch_event(event, recipients)
         except Exception as e:
             logger.debug(f"Failed to dispatch typing event: {e}")

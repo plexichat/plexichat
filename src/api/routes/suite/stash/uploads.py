@@ -1,9 +1,14 @@
 """Stash file uploads and the upload size ceilings."""
 
 import src.api as api
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from src.api.request_guards import read_body_capped
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashFileUploadRequest,
@@ -23,6 +28,12 @@ from .serializers import (
 # so the media boundary remains the authoritative gate.
 MAX_UPLOAD_ENCODED_LEN = 70_000_000
 MAX_UPLOAD_DECODED_BYTES = 50 * 1024 * 1024
+
+# The JSON envelope around the base64 ``content`` field carries a handful of
+# small metadata fields (title, filename, description, tags). Leave generous
+# headroom for them so the body ceiling cannot reject an otherwise valid upload,
+# but derive it from the encoded cap so a lowered cap takes effect here too.
+_STASH_BODY_JSON_OVERHEAD = 64 * 1024
 
 
 def _limits() -> tuple[int, int]:
@@ -44,19 +55,34 @@ def _limits() -> tuple[int, int]:
     },
 )
 async def upload_file(
-    body: StashFileUploadRequest,
+    request: Request,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashItemResponse:
+    require_user_token(current_user)
     """Upload file bytes to Stash: store a media object, then reference it.
 
     The bytes go through the existing media storage boundary (which owns
     content-type detection, sanitization, and size limits) and the Stash item
     references the returned media object id. No filesystem path is accepted.
     """
+    # SECURITY: a Pydantic body parameter makes FastAPI buffer the *entire*
+    # JSON document via ``request.body()`` before this handler runs, so a
+    # multi-gigabyte base64 ``content`` field was fully materialised in memory
+    # before the encoded-size ceiling below could be checked. Read the body
+    # incrementally instead and fail the instant the ceiling is crossed.
+    max_encoded, max_decoded = _limits()
+    raw_body = await read_body_capped(request, max_encoded + _STASH_BODY_JSON_OVERHEAD)
+    try:
+        body = StashFileUploadRequest.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request body"}},
+        ) from exc
+
     try:
         import base64 as base64_module
 
-        max_encoded, max_decoded = _limits()
         raw = body.content
         if raw.startswith("data:"):
             comma = raw.find(",")
@@ -91,7 +117,10 @@ async def upload_file(
         media = api.get_media()
         if media is None:
             raise HTTPException(status_code=503, detail="Media storage is unavailable")
-        upload = media.upload_file(
+        # Media upload performs blocking filesystem/database I/O; keep it
+        # off the event loop like the other upload routes do.
+        upload = await run_in_threadpool(
+            media.upload_file,
             current_user.user_id,
             data,
             body.filename,

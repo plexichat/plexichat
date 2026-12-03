@@ -8,6 +8,7 @@ class DSARStatus(Enum):
     APPROVED = "approved"
     DENIED = "denied"
     GENERATING = "generating"
+    EXPIRING = "expiring"
     READY = "ready"
     EXPIRED = "expired"
     DOWNLOADED = "downloaded"

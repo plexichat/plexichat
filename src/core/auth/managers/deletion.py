@@ -4,6 +4,7 @@ from typing import Optional
 
 import utils.logger as logger
 from src.core.database import invalidate_pattern
+from src.core.database.cache.session import _glob_safe_id
 
 from ..exceptions import (
     UserNotFoundError,
@@ -14,6 +15,30 @@ from .. import totp as totp_module
 
 
 from .protocol import AuthManagerProtocol
+
+
+def _invalidate_user_data_cache(user_id: int) -> None:
+    """Drop one user's cached rows without evicting numeric-prefix neighbours.
+
+    The old ``user_data:*<uid>*`` glob used the id as a *substring*: scheduling
+    or purging user 42 also evicted every cached entry whose id contained
+    ``42`` (4, 142, 420, ...). On a scaled fleet one deletion turned into a
+    fleet-wide re-fetch of a high-cardinality namespace, and the glob never
+    cleared the real ``user_data:int:<uid>`` row key. Anchor the id to a
+    complete segment, clear the row key and the plain/typed tiers, and refuse
+    ids carrying glob metacharacters.
+    """
+    uid = _glob_safe_id(user_id)
+    if uid is None:
+        logger.warning(
+            "Refusing to build user-data cache invalidation pattern from "
+            "non-numeric user id %r",
+            user_id,
+        )
+        return
+    invalidate_pattern(f"user_data:int:{uid}")
+    invalidate_pattern(f"user_data:{uid}")
+    invalidate_pattern(f"user_data:{uid}:*")
 
 
 class DeletionMixin(AuthManagerProtocol):
@@ -33,6 +58,16 @@ class DeletionMixin(AuthManagerProtocol):
         if row["totp_enabled"]:
             if not totp_code:
                 raise TwoFactorInvalidError("2FA code required")
+
+            # This is a 6-digit TOTP step-up just like complete_2fa /
+            # confirm_2fa / disable_2fa, so it must charge the same shared,
+            # account-scoped guessing budget. Without it the deletion step-up
+            # was the only TOTP-verifying entry point with no brute-force
+            # guard at all: a caller holding a valid session and the account
+            # password could guess the second factor without limit. The
+            # limiter is fail-closed -- it raises TwoFactorInvalidError on a
+            # backend fault rather than letting verification proceed.
+            self._check_and_record_2fa_attempt(user_id)
 
             # The secret is stored by ``setup_2fa`` via
             # ``totp_module.encrypt_totp_secret`` (no AAD context); decrypt it
@@ -57,25 +92,88 @@ class DeletionMixin(AuthManagerProtocol):
         # previously made 30-day grace periods expire in ~43 minutes.
         deletion_at = now + (grace_days * 86400 * 1000)
 
-        self._db.execute(
-            "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? WHERE id = ?",
-            (deletion_at, user_id),
-        )
-
         record_id = self._generate_id()
         identifier = row["username"]
 
-        self._db.execute(
-            "INSERT INTO auth_deletion_records (id, user_id, identifier_hash, status, scheduled_at) VALUES (?, ?, ?, ?, ?)",
-            (
-                record_id,
-                user_id,
-                hashlib.sha256(identifier.encode()).hexdigest(),
-                "frozen",
-                now,
-            ),
+        # SECURITY: freezing the account (the state write plus its deletion
+        # record) and retiring every auth session (``self.logout_all``) are ONE
+        # credential transition. SQLite runs with isolation_level=None (each
+        # execute() commits immediately), so the old back-to-back autocommit
+        # writes left a half-transition: a crash or a failed session revoke
+        # AFTER the freeze left a "frozen" account whose pre-schedule bearer
+        # sessions still had full access, while a mid-sequence failure left a
+        # deletion record for an account that was never frozen. Hold every DB
+        # write in ONE transaction so a failure anywhere rolls the whole
+        # transition back. Fall back to legacy autocommit only for DB
+        # doubles/drivers without transaction control.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            # SEC-185: the SELECT above is an authority snapshot. The verified
+            # password/2FA credential and the account's deletion status can rotate
+            # or be claimed by a sibling worker between that read and this write,
+            # so an unconditional ``UPDATE ... WHERE id`` let a stale caller freeze
+            # an account whose credentials had changed, or let two callers both
+            # schedule (and both insert a record for) the same deletion. Recompute
+            # the predicate inside the UPDATE (compare-and-swap) and fail closed on
+            # a zero or untrustworthy rowcount. The guarded write runs BEFORE the
+            # deletion record is inserted, so a lost race cannot leave an orphan
+            # record behind.
+            cursor = self._db.execute(
+                "UPDATE auth_users SET deletion_status = 'frozen', deletion_at = ? "
+                "WHERE id = ? AND deletion_status = 'active' "
+                "AND password_hash = ? "
+                "AND COALESCE(totp_enabled, 0) = COALESCE(?, 0) "
+                "AND COALESCE(totp_secret_encrypted, '') = COALESCE(?, '')",
+                (
+                    deletion_at,
+                    user_id,
+                    row["password_hash"],
+                    row["totp_enabled"],
+                    row["totp_secret_encrypted"],
+                ),
+            )
+            rowcount = getattr(cursor, "rowcount", None)
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                raise InvalidCredentialsError(
+                    "Account credentials changed concurrently; retry"
+                )
 
+            self._db.execute(
+                "INSERT INTO auth_deletion_records (id, user_id, identifier_hash, status, scheduled_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    record_id,
+                    user_id,
+                    hashlib.sha256(identifier.encode()).hexdigest(),
+                    "frozen",
+                    now,
+                ),
+            )
+            self.logout_all(user_id)
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                try:
+                    self._db.rollback()
+                except Exception as rb_exc:  # pragma: no cover - driver failure
+                    logger.critical(
+                        "account deletion scheduling rollback failed for user %s: %s",
+                        user_id,
+                        rb_exc,
+                    )
+            raise
+        # Record the audit event only after the transition commits, so a
+        # rolled-back schedule cannot leave a phantom SCHEDULED event behind.
         self.deletion_log.log_event(
             user_id,
             "SCHEDULED",
@@ -83,11 +181,8 @@ class DeletionMixin(AuthManagerProtocol):
             {"scheduled_at": now, "deletion_at": deletion_at},
         )
 
-        self.logout_all(user_id)
-
         invalidate_pattern(f"user_profile:{user_id}")
-        invalidate_pattern(f"user_data:*{user_id}*")
-
+        _invalidate_user_data_cache(user_id)
         logger.info(
             f"Account scheduled for deletion: user_id={user_id}, scheduled_at={now}, deletion_at={deletion_at}"
         )
@@ -185,12 +280,28 @@ class DeletionMixin(AuthManagerProtocol):
         if not row:
             raise UserNotFoundError("User not found")
 
-        self.deletion_log.log_event(
+        # AUDIT-FIRST: an irreversible purge must never proceed without a
+        # tamper-evident deletion-audit row. ``DeletionLog.log_event`` reports
+        # a failed append (missing chain key or write error) by returning
+        # ``None`` rather than raising, so its result MUST be checked before
+        # any erasure side effect -- the same invariant
+        # ``force_password_change_target`` enforces for the admin audit log.
+        # The approval gate only authorizes the action; it is not an audit
+        # sink and has a single-admin bypass.
+        audit_checksum = self.deletion_log.log_event(
             user_id,
             "FORCE_PURGED",
             row["username"],
             {"admin_id": admin_id, "reason": "Admin force purge"},
         )
+        if not audit_checksum:
+            logger.error(
+                "AUDIT-MISMATCH: force_purge_account could not write the "
+                "deletion audit row for user %s (admin %s); refusing erasure",
+                user_id,
+                admin_id,
+            )
+            raise RuntimeError("Deletion audit log unavailable; force purge refused")
 
         from src.core.auth.reaper import AccountReaper
 
@@ -198,7 +309,54 @@ class DeletionMixin(AuthManagerProtocol):
         # the reaper's optional auth hook (e.g. logout_all during rollback
         # protection) expects that module, not a config dict.
         reaper = AccountReaper(self._db, self)
-        reaper.purge_user(user_id, row["username"])
+        # REAPER_PURGE_POSTCONDITION_GUARD -- fail closed when the reaper
+        # did not actually erase the account. AccountReaper.purge_user
+        # catches erasure errors internally and returns no success signal,
+        # so the only reliable post-condition is that its final
+        # DELETE FROM auth_users removed the row. Publishing
+        # deletion_status='purged' and dropping the deletion record while
+        # the account still exists would be a false terminal state: the
+        # reaper would no longer retry it on the next harvest cycle and the
+        # transition would be unaudited.
+        try:
+            reaper.purge_user(user_id, row["username"])
+        except Exception as purge_exc:
+            self.deletion_log.log_event(
+                user_id,
+                "PURGE_FAILED",
+                row["username"],
+                {"admin_id": admin_id, "reason": str(purge_exc)},
+            )
+            logger.error(
+                "Force purge: reaper refused/failed to erase user %s (admin %s): %s",
+                user_id,
+                admin_id,
+                purge_exc,
+            )
+            raise
+
+        if (
+            self._db.fetch_one("SELECT id FROM auth_users WHERE id = ?", (user_id,))
+            is not None
+        ):
+            self.deletion_log.log_event(
+                user_id,
+                "PURGE_FAILED",
+                row["username"],
+                {
+                    "admin_id": admin_id,
+                    "reason": "Reaper returned without erasing the account",
+                },
+            )
+            logger.error(
+                "Force purge: user %s still present after reaper purge "
+                "(admin %s); refusing to mark purged",
+                user_id,
+                admin_id,
+            )
+            raise RuntimeError(
+                "Account purge did not complete; deletion left for reaper retry"
+            )
 
         self._db.execute(
             "UPDATE auth_users SET deletion_status = 'purged', deletion_at = ? WHERE id = ?",
@@ -212,7 +370,25 @@ class DeletionMixin(AuthManagerProtocol):
         )
 
         invalidate_pattern(f"user_profile:{user_id}")
-        invalidate_pattern(f"user_data:*{user_id}*")
+        _invalidate_user_data_cache(user_id)
+        # A force purge is immediate; unlike the reaper's frozen-account
+        # harvest (whose sessions were revoked at scheduling time) a
+        # bearer/cookie token used moments before this call still has a warm
+        # ``token_verify:*`` verdict carrying the deleted user's id, permissions
+        # and account flags. Without dropping it, the credential keeps
+        # authenticating from cache after the account and session rows are gone.
+        # Clear the auth/authorization caches so the next verify does a fresh
+        # lookup, finds no session row and fails closed.
+        try:
+            from src.core.auth.privilege_cache import invalidate_privilege_caches
+
+            invalidate_privilege_caches()
+        except Exception as cache_exc:  # pragma: no cover - best effort
+            logger.warning(
+                "Force purge: auth privilege cache invalidation failed for %s: %s",
+                user_id,
+                cache_exc,
+            )
         logger.warning(
             f"Account force purged: user_id={user_id}, purged_by={admin_id or 'system'}"
         )

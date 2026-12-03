@@ -12,6 +12,7 @@ from src.api.schemas.admin import (
     ScheduledDeletionResponse,
 )
 from ..utils import check_host_restriction, require_admin_permission
+from .._audit import log_admin_mutation
 from .base import AdminUsersRouterProtocol
 import utils.logger as logger
 
@@ -30,12 +31,25 @@ class SearchMixin(AdminUsersRouterProtocol):
         Supports matching by username or email and provides paginated results.
         """
         check_host_restriction(request)
-        require_admin_permission(request, "users.read")
+        admin_id = require_admin_permission(request, "users.read")
 
         from src.core import admin
 
         try:
             users_data = admin.search_users(q, limit, offset)
+
+            # SECURITY: this endpoint returns sensitive fields (email, tier,
+            # badges, deletion state). Record the server-authoritative actor
+            # together with the query so the access is auditable; never trust
+            # a client-supplied identity for the actor.
+            log_admin_mutation(
+                request,
+                admin_id,
+                "user.search",
+                "user",
+                details={"query": q, "limit": limit, "offset": offset},
+            )
+
             return UserSearchListResponse(
                 users=[
                     UserSearchResponse(
@@ -58,9 +72,19 @@ class SearchMixin(AdminUsersRouterProtocol):
                 detail={"error": {"code": 500, "message": "User search failed"}},
             )
 
-    async def admin_list_scheduled_deletions(self, request: Request):
+    async def admin_list_scheduled_deletions(
+        self,
+        request: Request,
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0, le=1000000),
+    ):
         """
-        List all accounts currently in the 30-day grace period for deletion.
+        List accounts currently in the 30-day grace period for deletion.
+
+        Bounded with ``LIMIT ? OFFSET ?``: accounts are frozen for a 30-day
+        grace period and the frozen set can grow without limit, so returning
+        every row in a single unbounded query was a memory/latency hazard.
+        Page through it with ``limit``/``offset`` instead.
         """
         check_host_restriction(request)
         require_admin_permission(request, "users.read")
@@ -69,7 +93,10 @@ class SearchMixin(AdminUsersRouterProtocol):
         grace_days = 30
 
         rows = db.fetch_all(
-            "SELECT id, username, deletion_at FROM auth_users WHERE deletion_status = 'frozen' ORDER BY deletion_at ASC"
+            "SELECT id, username, deletion_at FROM auth_users "
+            "WHERE deletion_status = 'frozen' ORDER BY deletion_at ASC "
+            "LIMIT ? OFFSET ?",
+            (limit, offset),
         )
 
         # Account lifecycle timestamps are stored in milliseconds. Keep all

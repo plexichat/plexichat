@@ -1,371 +1,318 @@
 # Operations guide
 
-This guide describes how to operate a Plexichat deployment, including daily, weekly, and monthly tasks, incident response, backups, and monitoring.
+This guide covers day-to-day operation of a Plexichat deployment: health checks, routine maintenance, backups, database migrations, monitoring, upgrades, and incident response. Commands assume the Docker Compose stack unless a source-install alternative is noted; Compose service names come from the [Docker Compose stack](../../docker/README.md). Keep the [admin index](index.md) open for related topics.
 
 ## Before you begin
 
-- Ensure you have an admin account with the appropriate role assignments.
-- Familiarize yourself with the [RBAC guide](rbac.md) and the [security guide](security.md).
-- Keep the [versioning and updates guide](../deployment/versioning.md) handy for upgrades and rollbacks.
+- Use an admin account with the permissions the task needs. Admin API routes also enforce host restriction, so call them from an allowed host (see the [RBAC guide](rbac.md) and the [security guide](security.md)).
+- Keep these references handy: [versioning and updates](../deployment/versioning.md), [disaster recovery](../deployment/disaster-recovery.md), [migration management](../migrations.md), and [troubleshooting](troubleshooting.md).
+- Know where state lives. Defaults from `src/config_defaults.py`:
+  - Config: `~/.plexichat/config/config.yaml` (or `./config/config.yaml`; override with `python main.py --config PATH`).
+  - Logs: `$XDG_STATE_HOME/plexichat/logs` (legacy installs keep `~/.plexichat/logs`; `media.logs_dir`).
+  - Data, media, temp: `~/.plexichat/data`, `~/.plexichat/media`, `~/.plexichat/temp`.
+  - In Docker the config is `/app/config/docker-config.yaml`; the backup container sees `~/.plexichat` as `/plexichat-home` and RustFS storage as `/rustfs-data`.
+- Know the API shape: the API prefix is `/api/v1` by default (`config.api_prefix`), and both `GET /api/v1/health` and `GET /health` are served (`src/api/routes/health.py`, `src/api/app.py`).
 
-## Daily operations
+## Check health
 
-### Check system health
+### Probes
 
-Complete this checklist each morning:
+`src/api/routes/health.py` exposes two different probes:
 
-- Verify that all services are running.
-- Check CPU, memory, and disk usage.
-- Review error logs for critical issues.
-- Verify database connectivity.
+| Probe | Meaning | Use |
+|---|---|---|
+| `GET /api/v1/ready` | Pure liveness: returns `200` with `{"status":"ready"}` as soon as the HTTP server is bound. No database, Valkey, or filesystem check. Sets `Cache-Control: no-store`. | Docker/Kubernetes readiness and startup ordering. |
+| `GET /api/v1/health` | Deep health: returns `status` (`"healthy"`), `version`, and advisory `events_metrics`, `is_queue_recreate_pending`, and `cross_worker_listener` fields. Each advisory metric is wrapped so a failure there does not take the endpoint down; on an internal error it returns HTTP 500. | Investigation, not load balancing. |
 
-### Review security signals
+`GET /health` mirrors the deep probe through a route in `src/api/app.py`. The version string comes from `utils.version.current_string()` (backed by `src/server/lifecycle.py`), not from a hardcoded value.
 
-- Review failed login attempts from the last 24 hours.
-- Check for new admin accounts or permission changes.
-- Verify that two-factor authentication (2FA) compliance is intact.
+### Quick checks
 
-### Check performance
+```bash
+# Liveness (what Docker polls)
+curl -sf http://127.0.0.1:8000/api/v1/ready
+# Expected: {"status":"ready"}
 
-- Review API response times and database query times.
-- Monitor memory usage and disk space.
-- Verify that background jobs and the database connection pool are healthy.
+# Deep health
+curl -sf http://127.0.0.1:8000/api/v1/health | python3 -m json.tool
 
-### Monitor key metrics
+# Compose service health summary
+docker compose ps
+```
 
-Track these metrics daily:
+`events_metrics` reports dropped events, subscribers, queue size/max, and critical subscribers; `is_queue_recreate_pending` flags an uvicorn reload or closed-loop drift before the next dispatch migrates the queue. Treat these as diagnostics: a non-empty degraded metric is worth investigating, but the contract clients rely on is `status` + `version`.
 
-| Metric | What to look for |
-|--------|------------------|
-| Active users | Unexpected spikes or drops |
-| Message volume | Throughput trends |
-| API response time | p95 under 500 ms |
-| Error rate | Under 1% |
-| Database connection pool | No exhaustion or long wait times |
-| System resources | CPU and memory under 80%, disk under 70% |
+### Per-service checks
 
-### Respond to alerts
+Full healthcheck definitions, intervals, and failure playbooks are in [Docker healthchecks](../deployment/docker/healthchecks.md). The essentials:
 
-**Critical alerts — respond immediately:**
+```bash
+docker compose exec db pg_isready -U plexichat -d plexichat
+docker compose exec valkey sh -c 'REDISCLI_AUTH="$VALKEY_PASSWORD" redis-cli ping'
+docker compose exec rustfs sh -c 'curl -f http://127.0.0.1:9000/health && curl -f http://127.0.0.1:9001/rustfs/console/health'
+docker compose exec clamav sh -c 'echo PING | nc -w 2 localhost 3310 | grep PONG'
+docker exec plexichat-backup-1 /scripts/healthcheck.sh; echo "backup health exit=$?"
+```
 
-- A service is down.
-- Database connectivity has failed.
-- A security breach is detected.
-- Disk usage is critical (less than 10% free).
-- Memory is exhausted.
+The backup healthcheck (`docker/backup/scripts/healthcheck.sh`) passes only when supercronic is running **and** either a successful-backup marker is newer than 48 hours or the container is still inside its 48-hour first-run grace window. It therefore catches dead cron loops, broken mounts, an empty `BACKUP_RESTIC_PASSWORD`, and failed backup runs.
 
-**Warning alerts — respond within 4 hours:**
+## Routine operations
 
-- Elevated error rates.
-- Performance degradation.
-- Unusual activity patterns.
-- Resource limits are approaching.
+These are suggested cadences, not product contracts. Adapt them to your SLO and alerting.
 
-## Weekly operations
+### Daily
 
-### Audit access and configuration
+```bash
+docker compose ps                                   # all services up/healthy
+curl -sf http://127.0.0.1:8000/api/v1/ready
+curl -sf http://127.0.0.1:8000/api/v1/health | python3 -m json.tool
+docker compose logs backend --tail 200               # scan for errors/exceptions
+docker compose exec db pg_isready -U plexichat -d plexichat
+docker exec plexichat-backup-1 /scripts/healthcheck.sh
+docker exec plexichat-backup-1 /scripts/backup.sh list
+```
 
-- Review the admin account list and remove unused accounts.
-- Verify role assignments and recent permission changes.
-- Review audit logs for sensitive actions and unusual patterns.
-- Verify that approval-workflow and audit-logging settings are correct.
-- Verify RBAC settings under `admin_ui.rbac`.
+- Review failed logins, new admin accounts, and permission changes in the audit log.
+- Confirm the latest restic snapshot exists and the backup container is healthy.
+- Watch resource trends: CPU, memory, disk, API response time, error rate, and connection-pool saturation. Set your own thresholds (for example p95 response time well under one second and low single-digit error rate); the numbers in older runbooks are examples, not enforced limits.
 
-### Review performance
+### Weekly
 
-- Review response-time trends and slow queries.
-- Check cache hit rates and database index performance.
-- Review growth trends and plan capacity upgrades.
+- Review admin accounts and role assignments; remove unused accounts ([RBAC](rbac.md)).
+- Review audit logs for sensitive actions and unusual patterns; verify approval-workflow and audit-logging settings.
+- Check response-time and slow-query trends, cache hit rate, and capacity growth.
+- Verify log rotation and log file sizes; archive old logs if your retention policy requires it. Check database size, index health, and bloat.
 
-### Perform maintenance
+### Monthly
 
-- Verify that log rotation is working and check log file sizes.
-- Archive old logs if needed and verify log backups completed.
-- Check database size, index performance, and table bloat.
-
-## Monthly operations
-
-### Assess security and compliance
-
-- Run vulnerability scans and review dependency updates and security advisories.
-- Certify admin access: review all admin accounts, remove unnecessary access, and document decisions.
-- Verify audit-trail completeness and policy compliance.
-
-### Maintain the system
-
-- Review available updates, test them in staging, and schedule production updates.
-- Verify that backups completed and test restoring a backup.
-- Review retention settings and update backup procedures.
-- Identify and implement performance optimizations and document changes.
-
-### Report status
-
-Include the following in your monthly report:
-
-- System availability
-- Performance metrics
-- Security incidents
-- Capacity utilization
-- Summary of changes
-
-## Respond to incidents
-
-### Classify the incident
-
-| Severity | Description | Example |
-|----------|-------------|---------|
-| P1 - Critical | System is down, data is lost, or a breach occurred | Outage, data loss |
-| P2 - High | Major functionality is degraded | Significant performance impact |
-| P3 - Medium | Minor functionality is affected | Moderate performance impact |
-| P4 - Low | Cosmetic issue | Minimal user impact |
-
-### Follow the incident process
-
-1.  **Detect and identify.** Monitor alerts, determine severity and affected systems, and estimate impact.
-2.  **Contain.** Isolate affected systems, apply temporary workarounds, and protect unaffected systems.
-3.  **Eradicate.** Identify the root cause, remove the threat or fix the issue, and verify resolution.
-4.  **Recover.** Restore affected systems, verify functionality, and monitor for recurrence.
-5.  **Learn.** Document details, run a post-mortem, implement preventive measures, and update procedures.
-
-### Communicate
-
-**Internal communication:**
-
-- Notify the technical team immediately.
-- Provide regular status updates and escalate to management when needed.
-- Document all communication.
-
-**External communication (if required):**
-
-- Prepare user notifications with status and estimated resolution time.
-- Follow up after the incident is resolved.
+- Run vulnerability scans, review dependency updates and security advisories, and re-certify admin access.
+- Verify backups and test a restore in staging (see below); review retention settings and off-site replication.
+- Review available updates, test them in staging, and schedule production updates ([versioning](../deployment/versioning.md)).
+- Produce a status report: availability, performance, security incidents, capacity, and changes.
 
 ## Back up and restore
 
-The Docker Compose stack includes a `backup` service that uses restic and runs on a schedule (default: daily at 02:00). For full configuration options, see `docker/README.md`.
+The Compose stack includes a `backup` service that uses restic to make deduplicated, encrypted snapshots. Its behaviour is defined in `docker/backup/scripts/common.sh`, `backup.sh`, and `entrypoint.sh`; the full variable list is in the [Docker stack README](../../docker/README.md) and [disaster recovery](../deployment/disaster-recovery.md).
+
+### What a snapshot contains
+
+| Path in snapshot | Source | Contents |
+|---|---|---|
+| `tmp/backup/db/plexichat.sql.gz` | `pg_dump` of PostgreSQL | Full database dump |
+| `plexichat-home/` | `/plexichat-home` volume | Config, keyrings, `.machine_key` |
+| `rustfs-data/` | `/rustfs-data` volume | Uploaded media and attachments |
+
+Each path is controlled by `BACKUP_INCLUDE_DB`, `BACKUP_INCLUDE_HOME`, and `BACKUP_INCLUDE_MEDIA` (all default `true`).
 
 ### Schedule and retention
 
-| Frequency | Retention | Environment variable |
-|-----------|-----------|----------------------|
-| Daily (02:00 by default) | 7 daily snapshots | `BACKUP_KEEP_DAILY` |
-| Weekly | 4 weekly snapshots | `BACKUP_KEEP_WEEKLY` |
-| Monthly | 6 monthly snapshots | `BACKUP_KEEP_MONTHLY` |
+`BACKUP_SCHEDULE` is a cron expression run by supercronic; the default is `0 2 * * *` (daily at 02:00). Retention is applied after each backup with `restic forget ... --prune`:
 
-Snapshots use block-level deduplication, so retaining weeks or months of history uses minimal extra storage.
+| Variable | Default | Meaning |
+|---|---|---|
+| `BACKUP_KEEP_DAILY` | `7` | Daily snapshots to keep |
+| `BACKUP_KEEP_WEEKLY` | `4` | Weekly snapshots to keep |
+| `BACKUP_KEEP_MONTHLY` | `6` | Monthly snapshots to keep |
+| `BACKUP_KEEP_YEARLY` | `0` | Yearly snapshots to keep |
 
-### What is backed up
+Set `BACKUP_SECONDARY_REPO` (and `BACKUP_SECONDARY_PASSWORD`) to replicate to a second restic repository off-site, for example `s3:...`, `sftp:...`, `b2:...`, or a local path. `BACKUP_SUCCESS_HOOK` and `BACKUP_FAILURE_HOOK` are shell commands run with `HOOK_STATUS`/`HOOK_TIME` set, for alerting.
 
-Each snapshot contains:
-
-- `tmp/backup/db/plexichat.sql.gz` — full PostgreSQL dump
-- `plexichat-home/` — server configuration, `.machine_key`, and keyrings
-- `rustfs-data/` — uploaded media and attachments
-
-### Restore
+### Commands
 
 ```bash
-# List available snapshots
+# List snapshots
 docker exec plexichat-backup-1 /scripts/backup.sh list
+
+# Run a backup now
+docker exec plexichat-backup-1 /scripts/backup.sh run
+
+# Show repository statistics
+docker exec plexichat-backup-1 /scripts/backup.sh stats
+
+# Verify repository integrity
+docker exec plexichat-backup-1 /scripts/backup.sh check
 
 # Restore the database from the latest snapshot
 docker exec plexichat-backup-1 /scripts/backup.sh restore-db latest
 
-# Restore files to /tmp/restore
+# Restore every file from a snapshot (defaults to /restore inside the container)
 docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore
+
+# Restore only specific paths
+docker exec plexichat-backup-1 /scripts/backup.sh restore latest /tmp/restore --include /plexichat-home
+
+# Remove stale locks if a run was interrupted
+docker exec plexichat-backup-1 /scripts/backup.sh unlock
 ```
 
-### Verify backups
+`restore-db` streams the dump through `gunzip` into `psql -h db ... -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME"`, so run it from the backup container (which is on the Compose network). `restore` calls `restic restore` and accepts extra restic options such as `--include`.
 
-Verify snapshot integrity periodically:
+**Verify restores, not just snapshots.** Run `check` regularly and perform a full restore into staging before relying on production backups. Keys supplied only as environment variables (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MESSAGE_KEY`, `PLEXICHAT_MEDIA_KEY`) are **not** in the restic snapshot; store them in a secrets manager. See [disaster recovery](../deployment/disaster-recovery.md) for a fresh-host restore and KEK guidance.
+
+## Database migrations
+
+Plexichat applies pending migrations on startup in version order when `database.migrations.auto_migrate` is `true` (the default); failed migrations prevent startup. For blue-green or manual control, set it to `false` and run the CLI. Details are in [migration management](../migrations.md) and the [migration reference](../migration-reference.md).
+
+### Run and inspect
 
 ```bash
-docker exec plexichat-backup-1 /scripts/backup.sh check
+# From the project root (source install)
+python main.py migrate-db
+python main.py migrate-db --dry-run
+
+# Module CLI: list, apply, validate, roll back one version
+python -m src.core.migrations.cli list_migrations
+python -m src.core.migrations.cli apply_migrations
+python -m src.core.migrations.cli apply_migrations --dry-run
+python -m src.core.migrations.cli validate_migrations
+python -m src.core.migrations.cli rollback_migration 001
+
+# Docker (service name from the Compose stack)
+docker compose exec backend python -m src.core.migrations.cli list_migrations
+docker compose exec backend python main.py migrate-db --dry-run
 ```
 
-Test a full restore in a staging environment before you rely on production backups, and document test results in your incident-response runbook.
+`migrate-db` prints applied/pending counts, applies pending versions, and exits `0` on success or `1` on failure; `--dry-run` lists what would be applied without writing changes. State lives in database tables (`migrations_history`, `migration_logs`, `migration_uptime`, `emergency_override_tokens`, `migration_lock`), not in the filesystem, and already-applied versions are skipped, so re-running is safe. Concurrency is guarded by `migration_lock`.
+
+### Safety notes
+
+- Back up first, especially before an irreversible migration: `docker exec plexichat-backup-1 /scripts/backup.sh run`.
+- Each migration has a recorded checksum; a changed file blocks the run unless a valid emergency override token (`EMERGENCY_MIGRATION_OVERRIDE`, minted by `POST /api/v1/admin/migrations/emergency-override`) is consumed. Do not delete rows from `migrations_history` to skip a version.
+- Irreversible migrations honour `database.migrations.irreversible_migration_delay_days` (default `7`) via an uptime gate. There is no `migrations.minimum_uptime_hours` key.
+- Destructive rollback of migration `000` is refused unless `MIGRATIONS_ALLOW_DESTRUCTIVE_ROLLBACK=1` and should only be used on disposable databases.
+- A "gap in applied migration versions" warning is informational: version `037` is an intentional no-op used by self-tests.
+- Moving from SQLite to PostgreSQL is a separate procedure: see [Migrate a SQLite database to PostgreSQL](../deployment/postgres-migration.md) and `src/core/migrations/README.md` (`python -m src.core.migrations.cli migrate_to_postgres --sqlite-path data/plexichat.db`).
+
+## Automatic maintenance sweeps
+
+Several retention tasks run as background loops from the app lifespan, so they do not depend on request traffic (`src/api/media_maintenance.py`, `src/api/telemetry_maintenance.py`):
+
+- Chunked-upload sessions: expired sessions and their temp files are reaped by `media_maintenance_sweep_loop`; interval from `media.chunked_upload.cleanup_interval` (code default 300 s, clamped to 30–86400 s).
+- DM-spam events: pruned by `antispam.event_retention_hours` (code default 168 h).
+- Telemetry: rows older than `telemetry.retention_days` (code default 30) are deleted by `telemetry_retention_sweep_loop`; interval from `telemetry.retention_sweep_interval_seconds` (code default 3600 s, clamped to 60–86400 s).
+- Webhook retry-queue cleanup piggybacks on the delivery worker cycle (see below), deliberately not duplicated here.
+
+These are automatic; "maintenance" for an operator is verifying they run (log lines such as `Chunked-upload sweep removed ...` / `Telemetry retention sweep deleted ...`) and tuning the knobs in [configuration](../configuration.md) / [default configuration](../default-config.md) when retention needs to change.
 
 ## Monitor webhook delivery retries
 
-Outbound webhook deliveries use a persistent retry queue with exponential backoff. The system does not use fire-and-forget delivery.
+Outbound webhook deliveries are persisted and retried; they are not fire-and-forget (`src/core/webhooks/retry.py`, `src/core/webhooks/delivery.py`, `src/api/routes/webhooks.py`).
 
 ### How retries work
 
-- When the first delivery attempt fails (non-`2xx` response or transport error), the system enqueues the delivery in `webhook_retry_queue`.
-- The `WebhookDeliveryJob` worker drains due records every `webhooks.delivery_interval_seconds` (default `30`; set to `<= 0` to disable). The server initializer starts the worker automatically after webhook setup.
-- The system retries with exponential backoff and jitter: `WebhookRetryQueue.BASE_DELAY_MS` (`1s`) doubles per attempt, capped at `MAX_DELAY_MS` (`60s`), plus up to `JITTER_MS` (`500 ms`) of random jitter. After `WebhookRetryQueue.MAX_RETRIES` (`5`) failed attempts, or once the 24-hour retry window has passed, the delivery moves to the dead-letter queue (`status = 'dead_letter'`) and is no longer retried automatically. Those values are code constants in `src/core/webhooks/retry.py`; there is no `webhooks.max_retries` config key.
-- Successful deliveries are recorded as `status = 'delivered'` with the HTTP status.
-- You can retry dead-letter entries manually through the retry-queue API. The system cleans up delivered and dead-letter records after the retention window.
+- A failed first attempt (non-`2xx` response or transport error) is written to `webhook_retry_queue` with status `pending` and an immediate `next_retry_at`.
+- `WebhookDeliveryJob` (a daemon thread started by `src/server/initializer.py`) drains due rows every `webhooks.delivery_interval_seconds` (default `30`; `<= 0` disables it; capped at 86400). Concurrency is `webhooks.delivery_concurrency` (default `8`, capped at `16`). Each cycle also reaps expired rows.
+- Backoff is `BASE_DELAY_MS` (1000 ms) doubled per attempt and capped at `MAX_DELAY_MS` (60000 ms), plus up to `JITTER_MS` (500 ms) of random jitter. The retry budget is the code constant `MAX_RETRIES = 5` (stored per row as `max_attempts`); there is **no** `webhooks.max_retries` config key. A delivery that exhausts its budget, or passes the 24-hour `RETRY_WINDOW_MS`, moves to `status = 'dead_letter'` and is no longer retried automatically.
+- Successful deliveries become `status = 'delivered'` with the HTTP status recorded. Delivered and dead-letter rows are deleted after the 24-hour window; stale `delivering` claims are reclaimed as `pending`.
 
-### Monitor the queue
+### What to watch
 
-The admin dashboard exposes these metrics:
+`GET /api/v1/admin/dashboard` (requires `metrics.read` plus host restriction) reports `webhook_retries_pending`, `webhook_retries_retrying`, and `webhook_retries_dead_letter` from `webhook_retry_queue`. Delivery cycles also log `Webhook delivery cycle: N due, X delivered, Y failed`.
 
-| Metric | Meaning |
-|--------|---------|
-| `webhook_retries_pending` | Deliveries that are due or not yet attempted |
-| `webhook_retries_retrying` | Deliveries in the backoff window |
-| `webhook_retries_dead_letter` | Deliveries that failed permanently |
+| Signal | Interpretation |
+|---|---|
+| Growing `webhook_retries_pending` / `retrying` | Throughput problem or a slow/dead downstream endpoint; check `delivery_interval_seconds` and the endpoint. |
+| Growing `webhook_retries_dead_letter` | A downstream endpoint is persistently rejecting deliveries (`4xx`/`5xx`) or is unreachable; fix the receiver. |
 
-A growing `webhook_retries_dead_letter` count indicates that a downstream endpoint is persistently rejecting deliveries (HTTP `4xx`/`5xx` or unreachable) and needs attention.
-
-### Operational tasks
-
-- **Investigate dead letters.** List dead-letter entries, inspect `last_error` and `response_status`, fix the downstream endpoint, then trigger a manual retry.
-- **Tune delivery cadence.** Lower `delivery_interval_seconds` for faster retries on critical webhooks, or raise `max_retries` for long outages. Restart the server to apply changes.
+Inspect individual rows with `last_error` and `response_status` in `webhook_retry_queue`. Dead-letter rows can be requeued with `WebhookRetryQueue.retry_dead_letter(retry_id)`; stale signing headers are stripped and the delivery worker re-signs with a fresh timestamp. See the [webhooks API guide](../api/webhooks.md) for webhook management.
 
 ## Monitor performance
 
-### Track key indicators
+### Signals
 
-**System metrics:**
+- **System:** CPU, memory, disk, network I/O.
+- **Application:** response time (p50/p95/p99), error rate, throughput, database query time, cache hit rate. The admin dashboard includes per-endpoint telemetry stats (count, average/min/max/p50/p95/p99 response time, error rate/count, average queries and query time) from `telemetry.get_endpoint_stats(hours=24)`.
+- **Business:** active users, message volume, growth.
 
-- CPU utilization (under 80%)
-- Memory utilization (under 80%)
-- Disk utilization (under 70%)
-- Network throughput and I/O
+Pick thresholds from your own SLO. Example starting points (tune them): response-time p95 under 500 ms, error rate under 1%, CPU/memory under 80%, disk under 70%. These are targets, not values enforced by the server.
 
-**Application metrics:**
+### Tools and tuning
 
-- Response time (p95 under 500 ms)
-- Error rate (under 1%)
-- Throughput (requests per second)
-- Database query time (p95 under 100 ms)
-- Cache hit rate (over 90%)
+- Use system monitoring plus log aggregation, APM, and database monitoring; see [performance tuning](../performance.md) and [deployment overview](../deployment/overview.md).
+- Database: optimize indexes and queries, tune the connection pool, review caching.
+- Application/infrastructure: improve caching, configure load balancing, right-size servers, use a CDN where appropriate. When running multiple backend replicas, Valkey is required for cross-worker events, sessions, and rate limiting — see the scaling notes in the [Docker stack README](../../docker/README.md).
 
-**Business metrics:**
+## Security operations
 
-- Active users
-- Message volume
-- Server count
-- User growth rate
+- **Daily:** review failed logins, new admin accounts and permission changes, and unusual activity.
+- **Weekly:** review security logs, run vulnerability scans, and verify access/compliance.
+- **Monthly:** run a security audit, review policies, and rehearse incident response.
+- Follow the [security guide](security.md) for hardening and the [RBAC guide](rbac.md) for role assignments.
 
-### Use monitoring tools
+For a security incident: prepare (team, channels, escalation), detect (alerts, logs, severity), respond (contain, eradicate, recover, document). Coordinate with the [disaster recovery](../deployment/disaster-recovery.md) scenario playbooks.
 
-- **System monitoring:** CPU, memory, disk, network, processes, service health, and log aggregation.
-- **Application monitoring:** Application performance monitoring (APM), database performance, API response times, and error rates.
-- **Business monitoring:** User activity, feature usage, growth trends, and engagement.
+## Upgrade and roll back
 
-### Tune performance
+See [versioning and updates](../deployment/versioning.md) for the version scheme, release flow, channels, and full upgrade notes.
 
-- **Database:** Optimize indexes and queries, tune the connection pool, and review caching.
-- **Application:** Optimize code, improve caching, configure load balancing, and allocate resources.
-- **Infrastructure:** Right-size servers, optimize networking and storage, and configure your CDN.
+### Before you upgrade
 
-## Perform security operations
+- Review release notes and breaking changes; test in staging.
+- Back up the database, config, and media (`docker exec plexichat-backup-1 /scripts/backup.sh run`), and record the current version from `python main.py version` or `GET /api/v1/version`.
+- Prepare a rollback plan and schedule a maintenance window.
 
-### Daily
+### Upgrade
 
-- Review failed login attempts.
-- Check for new admin accounts and permission changes.
-- Monitor for unusual activity and verify security controls.
+Source install (paths from `docs/deployment/versioning.md`):
 
-### Weekly
+```bash
+sudo systemctl stop plexichat
+cd /opt/plexichat
+git stash
+git pull origin main
+source .venv/bin/activate
+pip install --upgrade pip
+pip install --require-hashes -r requirements/base.txt
+python -m src.core.migrations.cli apply_migrations
+sudo systemctl start plexichat
+curl https://your-server.com/api/v1/version
+```
 
-- Review security logs.
-- Run vulnerability scans.
-- Review access and verify compliance.
+Docker:
 
-### Monthly
+```bash
+docker pull plexichat:latest
+docker compose down
+# Update the compose file if the release notes list new variables.
+docker compose up -d
+docker compose exec backend python -m src.core.migrations.cli apply_migrations
+docker compose exec backend curl -sf http://localhost:8000/api/v1/version
+```
 
-- Run a security audit.
-- Run penetration tests.
-- Provide security training.
-- Review policies and run an incident-response drill.
+Verify afterwards: version endpoint, `/health` and `/api/v1/status`, admin panel errors, a test message, file upload, and WebSocket connectivity. Compare your `config/config.yaml` with the default reference and restart after changing environment variables.
 
-### Respond to security incidents
+### Roll back
 
-1.  **Prepare.** Designate an incident-response team, define communication channels, and document escalation paths.
-2.  **Detect.** Monitor alerts, analyze logs, investigate anomalies, and assess severity.
-3.  **Respond.** Contain the incident, eradicate the threat, recover systems, and document lessons learned.
+- Source: stop the service, `git checkout <previous-commit-hash>`, restore the pre-update database backup, start, and validate.
+- Docker: set the previous image tag in the compose file, `docker compose up -d`, and restore the database from backup if needed.
+- Some migrations are irreversible and require the confirmation phrase `THE DATABASE IS BACKED UP` plus the `irreversible_migration_delay_days` gate; prefer a backup-based rollback over a schema rollback.
 
-## Upgrade
+## Respond to incidents
 
-For versioning, upgrade steps, and rollback strategies, see the [Versioning and updates guide](../deployment/versioning.md).
+| Severity | Meaning | Example |
+|---|---|---|
+| P1 — Critical | Outage, data loss, or breach | System down, confirmed compromise |
+| P2 — High | Major functionality degraded | Significant performance impact |
+| P3 — Medium | Minor functionality affected | Limited degradation |
+| P4 — Low | Cosmetic or routine issue | Minimal user impact |
 
-### Quick reference
-
-**Before you upgrade:**
-
-- Review upgrade notes and breaking changes.
-- Test the upgrade in staging.
-- Back up the database, configuration, and media.
-- Prepare a rollback plan.
-- Schedule a maintenance window and notify stakeholders.
-
-**Basic upgrade steps:**
-
-1.  Stop services.
-2.  Apply updates (`git pull`, `docker pull`, or manual install).
-3.  Run database migrations.
-4.  Start services.
-5.  Verify functionality.
-
-**When to roll back:**
-
-- Critical functionality is broken.
-- Data corruption is detected.
-- Performance is severely degraded.
-- A security issue is identified.
-
-**How to roll back:**
-
-1.  Stop services.
-2.  Restore from backup.
-3.  Verify system state.
-4.  Restart services.
-5.  Validate functionality and document the rollback.
+Process: detect and classify, contain, eradicate, recover, then run a post-mortem and update procedures. Notify the technical team immediately, give regular status updates, escalate when needed, and document communications. The [disaster recovery guide](../deployment/disaster-recovery.md) has detailed scenario playbooks and severity/response targets.
 
 ## Recover from disaster
 
-### Plan
+The [disaster recovery guide](../deployment/disaster-recovery.md) defines the documented objectives (for example critical API/gateway RTO 4 h; database RPO 15 min, media 1 h, config 5 min) and covers failover, fresh-host restore, KEK handling, and restoration drills. In brief:
 
-**Scope:** System failures, data corruption, security breaches, natural disasters, and human errors.
+1. Assess damage and activate the recovery team.
+2. Restore from the appropriate restic snapshot (`restore-db` for the database, `restore` for files) or fail over to a standby.
+3. Verify integrity and functionality, then resume and monitor.
+4. Test the plan quarterly and run a full drill annually; update this guide with lessons learned.
 
-**Objectives:**
+## Maintain this guide
 
-- Recovery time objective (RTO): 4 hours (1 hour for critical systems)
-- Recovery point objective (RPO): 1 hour (15 minutes for critical systems)
+Update this guide when procedures change, systems are added, contacts change, or an incident teaches a lesson. Review quarterly and perform a major revision annually. Record your own emergency and vendor contacts below — placeholders are intentional:
 
-### Recover
-
-**System recovery:**
-
-1.  Assess damage.
-2.  Activate the recovery team.
-3.  Restore from backups.
-4.  Verify system integrity.
-5.  Resume operations and monitor for issues.
-
-**Data recovery:**
-
-1.  Identify data loss.
-2.  Select the appropriate backup.
-3.  Restore data and verify integrity.
-4.  Update applications and validate functionality.
-
-### Test the plan
-
-- **Quarterly:** Test backup restoration, verify recovery procedures, update documentation, and train the recovery team.
-- **Annually:** Run a full disaster-recovery drill, including an offsite recovery test and complete system restoration, then update the plan.
-
-## Maintain documentation
-
-Update this guide when procedures change, new systems are added, contact information changes, you learn lessons from an incident, or regulatory requirements change.
-
-Review the guide quarterly and perform a major revision annually. After any incident, update the guide based on lessons learned.
-
-## Get help
-
-**Emergency contacts:**
-
-- Primary sysadmin: [contact]
-- Secondary sysadmin: [contact]
-- Management: [contact]
-- Security team: [contact]
-
-**Vendor contacts:**
-
-- Hosting provider: [contact]
-- Database support: [contact]
-- Security vendor: [contact]
+- Primary sysadmin: `[contact]`
+- Secondary sysadmin: `[contact]`
+- Management: `[contact]`
+- Security team: `[contact]`
+- Hosting / database / security vendor: `[contact]`

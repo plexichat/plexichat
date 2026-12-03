@@ -38,6 +38,9 @@ def federation_headers(shared_key: str, body: bytes):
     """Build the x-plexijoin-* header set for *body*."""
     signature, timestamp, nonce = sign_federation_payload(shared_key, body)
     return {
+        # The inbound federation routes reject a payload unless it declares
+        # JSON, and the signature covers the raw body rather than the type.
+        "Content-Type": "application/json",
         "x-plexijoin-signature": signature,
         "x-plexijoin-timestamp": timestamp,
         "x-plexijoin-nonce": nonce,
@@ -115,7 +118,11 @@ class FederationMixin(EndpointTesterBase):
             jr_payload = _json.dumps(
                 {
                     "instance_id": remote_id,
-                    "remote_url": "https://remote.example.invalid",
+                    # The intake gate resolves ``remote_url`` and rejects
+                    # names that do not resolve (``example.invalid`` never
+                    # does, and CI runners may have no DNS at all). A public
+                    # IP literal reaches the same SSRF rules without a lookup.
+                    "remote_url": "https://93.184.216.34",
                     "requested_by": "selftest",
                     "note": "self-test federation",
                 }

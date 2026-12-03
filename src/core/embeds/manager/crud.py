@@ -15,6 +15,21 @@ from src.core.embeds.models import Embed, EmbedType
 from .protocol import EmbedManagerProtocol
 
 
+def _is_embed_creator(creator_id: Any, user_id: Any) -> bool:
+    """Only a genuine ``int`` creator id from the authoritative row proves ownership.
+
+    ``_row_to_embed`` copies ``embed_embeds.created_by`` verbatim, so a
+    malformed-but-coercible value (a float id such as ``7.0``, or ``True``)
+    compares equal to a *different* caller's genuine integer id. The loose
+    ``!=`` owner checks let a stranger rewrite or delete somebody else's
+    embed. Fail closed when the row cannot attest to an integer creator.
+    ``type()`` (not ``isinstance``) also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(creator_id) is not int:
+        return False
+    return creator_id == int(user_id)
+
+
 class EmbedCRUDMixin(EmbedManagerProtocol):
     """
     Mixin providing create, update, and delete operations for embeds.
@@ -159,19 +174,27 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
             ),
         )
 
-        for i, field in enumerate(sanitized.get("fields", [])):
-            field_id = self._generate_id()
-            self._db.execute(
+        # Build every field row up front and hand the batch to the database in
+        # one statement. The old per-field loop issued one INSERT per field
+        # (up to MAX_FIELDS=25 round trips per create). execute_many shares a
+        # single prepare/connection round trip and keeps the exact row values
+        # and positional ordering the loop produced.
+        field_rows = [
+            (
+                self._generate_id(),
+                embed_id,
+                field["name"],
+                field["value"],
+                1 if field.get("inline") else 0,
+                i,
+            )
+            for i, field in enumerate(sanitized.get("fields", []))
+        ]
+        if field_rows:
+            self._db.execute_many(
                 """INSERT INTO embed_fields (id, embed_id, name, value, inline, position)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    field_id,
-                    embed_id,
-                    field["name"],
-                    field["value"],
-                    1 if field.get("inline") else 0,
-                    i,
-                ),
+                field_rows,
             )
 
         logger.debug(f"Embed {embed_id} created by user {user_id}")
@@ -237,7 +260,7 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
         if not embed:
             raise EmbedNotFoundError("Embed not found")
 
-        if embed.created_by != user_id:
+        if not _is_embed_creator(embed.created_by, user_id):
             raise PermissionDeniedError("Can only update own embeds")
 
         embed_data = {
@@ -384,19 +407,24 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
 
         self._db.execute("DELETE FROM embed_fields WHERE embed_id = ?", (embed_id,))
 
-        for i, field in enumerate(sanitized.get("fields", [])):
-            field_id = self._generate_id()
-            self._db.execute(
+        # Same batched insert as create_embed: one statement instead of one
+        # INSERT per field (see the create path for the rationale).
+        field_rows = [
+            (
+                self._generate_id(),
+                embed_id,
+                field["name"],
+                field["value"],
+                1 if field.get("inline") else 0,
+                i,
+            )
+            for i, field in enumerate(sanitized.get("fields", []))
+        ]
+        if field_rows:
+            self._db.execute_many(
                 """INSERT INTO embed_fields (id, embed_id, name, value, inline, position)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    field_id,
-                    embed_id,
-                    field["name"],
-                    field["value"],
-                    1 if field.get("inline") else 0,
-                    i,
-                ),
+                field_rows,
             )
 
         logger.debug(f"Embed {embed_id} updated by user {user_id}")
@@ -424,7 +452,7 @@ class EmbedCRUDMixin(EmbedManagerProtocol):
         if not embed:
             raise EmbedNotFoundError("Embed not found")
 
-        if embed.created_by != user_id:
+        if not _is_embed_creator(embed.created_by, user_id):
             raise PermissionDeniedError("Can only delete own embeds")
 
         self._db.execute("DELETE FROM embed_fields WHERE embed_id = ?", (embed_id,))

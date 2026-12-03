@@ -8,8 +8,18 @@ from typing import Optional
 
 import utils.logger as logger
 
+from src.core.security.hardening import HardeningViolation, bounded_int
+
 from .base import PresenceManagerBase
+from ..exceptions import InvalidStatusError
 from ..models import Presence, CustomStatus
+from ..validation import MAX_STATUS_TEXT_CHARS, validate_emoji, validate_status_text
+
+# Custom-status expiry is an epoch-millisecond value persisted as a DB integer
+# and later coerced with ``int()`` on the read path. Refuse anything outside a
+# signed 64-bit range (and non-integers) so a hostile value cannot overflow the
+# column or crash presence reads with a ValueError.
+_MAX_EXPIRES_AT = 2**63 - 1
 
 
 class CustomStatusMixin(PresenceManagerBase):
@@ -49,20 +59,28 @@ class CustomStatusMixin(PresenceManagerBase):
         # whitespace-only ``text`` is only treated as "clear" when there is no
         # emoji either. With an emoji present we keep an emoji-only status
         # (storing an empty ``text``), which previously was silently dropped.
-        normalized_text = (text or "").strip()
-        emoji = (emoji or "").strip() if emoji else None
-        if emoji and len(emoji) > 64:
-            emoji = emoji[:64]
+        max_len = bounded_int(
+            self._config.get("max_custom_status_length", 128),
+            "max_custom_status_length",
+            minimum=1,
+            maximum=MAX_STATUS_TEXT_CHARS,
+        )
+        normalized_text = validate_status_text(text, max_len)
+        emoji = validate_emoji(emoji)
+
+        if expires_at is not None:
+            try:
+                expires_at = bounded_int(
+                    expires_at,
+                    "expires_at",
+                    minimum=0,
+                    maximum=_MAX_EXPIRES_AT,
+                )
+            except HardeningViolation as exc:
+                raise InvalidStatusError("Invalid custom status expiry") from exc
 
         if not normalized_text and not emoji:
             return self.clear_custom_status(user_id)
-
-        if not normalized_text:
-            normalized_text = ""
-
-        max_len = self._config.get("max_custom_status_length", 128)
-        if len(normalized_text) > max_len:
-            normalized_text = normalized_text[:max_len]
 
         now = self._get_timestamp()
 

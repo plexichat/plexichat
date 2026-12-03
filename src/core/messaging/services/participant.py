@@ -2,7 +2,7 @@
 Participant service - Business logic for conversation participants.
 """
 
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from ..models import Participant, ParticipantRole
 from ..repositories.participant import ParticipantRepository
@@ -10,9 +10,34 @@ from ..exceptions import (
     ConversationAccessDeniedError,
     ParticipantNotFoundError,
     ParticipantExistsError,
+    ParticipantLimitError,
 )
 from .base import BaseService
 from src.core.base import SnowflakeID
+
+
+def _invalidate_dm_participant_audience() -> None:
+    """Retire the gateway's memoized DM/group participant audiences.
+
+    ``EventRouter._dm_participant_cache`` memoizes the fully filtered recipient
+    set of a DM/group conversation for a short epoch. A membership write must
+    retire that set at once: otherwise a user just removed from the conversation
+    remains in the cached audience and private events (message bodies, typing,
+    reactions) keep being routed to them until the cache TTL lapses -- a cached
+    participant set outliving the removal.
+
+    Lazy import keeps ``core.messaging`` decoupled from ``core.events`` (and
+    avoids an import cycle). Invalidation is best-effort: a failure is logged
+    but never turns an otherwise successful DB removal into an error.
+    """
+    import utils.logger as logger
+
+    try:
+        from src.core.events.router import clear_dm_participant_cache
+
+        clear_dm_participant_cache()
+    except Exception as e:
+        logger.debug(f"DM participant audience cache invalidation failed: {e}")
 
 
 class ParticipantService(BaseService):
@@ -27,18 +52,54 @@ class ParticipantService(BaseService):
         conversation_id: SnowflakeID,
         user_id: SnowflakeID,
         role: ParticipantRole,
+        max_count: Optional[int] = None,
         auto_commit: bool = True,
     ) -> Participant:
-        """Add a participant to a conversation."""
+        """Add a participant to a conversation.
+
+        ``max_count`` is the conversation's authoritative ``max_participants``
+        cap. When a caller does not supply it, the cap is read from the
+        conversation row so every call path (including group creation)
+        enforces the real per-conversation value. A caller's advisory
+        ``participant_count`` read is deliberately NOT trusted: the guarded
+        INSERT below re-counts inside the statement and fails closed on a
+        ``rowcount == 0`` rejection, so two concurrent adds can never push a
+        conversation past its cap.
+        """
         if self._repo.exists(conversation_id, user_id):
             raise ParticipantExistsError("User is already a participant")
+
+        if max_count is None:
+            conv_row = self._db.fetch_one(
+                "SELECT max_participants FROM msg_conversations "
+                "WHERE id = ? AND deleted = 0",
+                (conversation_id,),
+            )
+            max_count = (
+                int(conv_row["max_participants"])
+                if conv_row and conv_row.get("max_participants") is not None
+                else int(self._get_config("max_group_participants", 100))
+            )
+        max_count = max(1, int(max_count))
 
         now = self._get_timestamp()
         part_id = self._generate_id()
 
-        self._repo.create(
-            part_id, conversation_id, user_id, role, now, auto_commit=auto_commit
+        inserted = self._repo.create_within_quota(
+            part_id,
+            conversation_id,
+            user_id,
+            role,
+            now,
+            max_count=max_count,
+            auto_commit=auto_commit,
         )
+        if inserted <= 0:
+            raise ParticipantLimitError(
+                "Conversation has reached maximum participants",
+                max_count,
+                max_count,
+            )
 
         # ORPHAN-FIX: we no longer use the ``@cached`` decorator on
         # ``get_participant_ids`` (audit-trail: prior session dropped
@@ -105,6 +166,9 @@ class ParticipantService(BaseService):
         # ``invalidate_pattern(f"participant_ids:*{cid}*")`` loop.
         for cid in conversation_ids:
             self._cache_invalidate((cid, user_id))
+        # A removal must not leave the removed user in the gateway's memoized
+        # DM/group participant audience (server kicks/bans reach this path).
+        _invalidate_dm_participant_audience()
 
     def remove_participant(
         self,
@@ -115,6 +179,10 @@ class ParticipantService(BaseService):
         """Remove a participant from a conversation."""
         self._repo.delete(conversation_id, user_id, auto_commit=auto_commit)
         self._cache_invalidate((conversation_id, user_id))
+        # A removal must retire the gateway's memoized DM/group participant
+        # audience so the removed user cannot keep receiving private events
+        # routed with the pre-removal participant set.
+        _invalidate_dm_participant_audience()
         # ORPHAN-FIX (see add_participant): drop the now-unreachable
         # ``invalidate_pattern(f"participant_ids:*{conversation_id}*")``.
 
@@ -157,6 +225,26 @@ class ParticipantService(BaseService):
     ) -> bool:
         """Check if user is a participant (with caching and server membership check)."""
         cache_key = (conversation_id, user_id)
+
+        # Fail closed on a tombstoned conversation. Deleting a server channel
+        # marks its linked conversation ``deleted = 1`` but deliberately leaves
+        # the per-member participant rows, and the channel view gate's reverse
+        # lookup (get_channel_by_conversation) filters ``deleted = 0``. The
+        # linked conversation id therefore arrives here looking like a DM, and
+        # either the stale direct-participant row OR the server-membership
+        # fallback (still true for a current member) would grant access to a
+        # deleted channel's history. Check liveness BEFORE the cache so a grant
+        # cached while the channel was alive cannot outlive its deletion.
+        try:
+            _conv = self._repo._fetch_one(
+                "SELECT deleted FROM msg_conversations WHERE id = ?",
+                (conversation_id,),
+            )
+        except Exception:
+            _conv = None
+        if _conv is not None and bool(_conv.get("deleted")):
+            self._cache_set(cache_key, False)
+            return False
 
         # Check cache first
         cached = self._cache_get(cache_key)
@@ -220,6 +308,173 @@ class ParticipantService(BaseService):
         )
         self._cache_set(cache_key, False)
         return False
+
+    # Every IN clause below is built from at most this many ids.  The list
+    # endpoints that use this helper are page-capped (well under the limit),
+    # but the bound keeps the method safe for any future caller.
+    _BULK_PARTICIPATION_CHUNK = 256
+
+    def are_participants_bulk(
+        self, conversation_ids, user_id: SnowflakeID
+    ) -> Dict[int, bool]:
+        """Bulk counterpart of :meth:`is_participant` for list endpoints.
+
+        The single-participant check resolves a conversation in up to four
+        round trips (direct row, conversation metadata, ``srv_channels``
+        fallback, server membership). ``get_recent_chats`` used to call it once
+        per row, so a ten-row page cost ten independent rounds from a cold
+        cache. This method mirrors that decision tree but collapses it into a
+        bounded number of ``IN`` queries, and writes every result back into the
+        same per-pair cache so a later single check cannot disagree with it.
+
+        Only the *data shape* of the answer differs: a mapping of conversation
+        id to the same yes/no decision ``is_participant`` would return. Callers
+        that cannot supply a checker still fall back to the original per-row
+        path, so no authorization decision is skipped when this helper is not
+        available.
+        """
+        unique: List[int] = []
+        seen = set()
+        for value in conversation_ids:
+            try:
+                cid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if cid not in seen:
+                seen.add(cid)
+                unique.append(cid)
+        if not unique:
+            return {}
+
+        allowed: Dict[int, bool] = {}
+        pending: List[int] = []
+        for cid in unique:
+            cached = self._cache_get((cid, user_id))
+            if cached is not None:
+                allowed[cid] = bool(cached)
+            else:
+                pending.append(cid)
+
+        for start in range(0, len(pending), self._BULK_PARTICIPATION_CHUNK):
+            chunk = pending[start : start + self._BULK_PARTICIPATION_CHUNK]
+            in_clause, params = self._repo._build_in_clause(chunk)
+            rows = self._repo._fetch_all(
+                "SELECT conversation_id FROM msg_participants "
+                f"WHERE user_id = ? AND conversation_id IN {in_clause}",
+                (user_id, *params),
+            )
+            direct = set()
+            for row in rows:
+                try:
+                    conv_id = row["conversation_id"]
+                except (KeyError, TypeError):
+                    continue
+                # SECURITY: only a genuine integer id from the live
+                # participant row proves participation. Coercing a
+                # malformed-but-coercible value with int() ("05"->5, 5.9->5,
+                # True->1) would admit a conversation the row does not attest
+                # to. Fail closed (type() also rejects bool).
+                if type(conv_id) is int:
+                    direct.add(conv_id)
+
+            remaining: List[int] = []
+            for cid in chunk:
+                if cid in direct:
+                    allowed[cid] = True
+                    self._cache_set((cid, user_id), True)
+                else:
+                    remaining.append(cid)
+            if not remaining:
+                continue
+
+            # Same server-membership fallback as is_participant, batched.
+            # Conversation metadata wins where present; srv_channels is only
+            # consulted for conversations whose metadata has no server_id.
+            in_clause, params = self._repo._build_in_clause(remaining)
+            meta_rows = self._repo._fetch_all(
+                f"SELECT id, metadata FROM msg_conversations WHERE id IN {in_clause}",
+                params,
+            )
+            meta_by_conv: Dict[int, Dict[str, Any]] = {}
+            for row in meta_rows:
+                meta = self._repo._json_loads(row.get("metadata"))
+                if not isinstance(meta, dict):
+                    continue
+                try:
+                    meta_by_conv[int(row["id"])] = meta
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+            missing_meta = [
+                cid
+                for cid in remaining
+                if not (meta_by_conv.get(cid) or {}).get("server_id")
+            ]
+            by_channel_id: Dict[int, int] = {}
+            by_conversation_id: Dict[int, int] = {}
+            if missing_meta:
+                in_clause, params = self._repo._build_in_clause(missing_meta)
+                channel_rows = self._repo._fetch_all(
+                    "SELECT id, conversation_id, server_id FROM srv_channels "
+                    f"WHERE conversation_id IN {in_clause} OR id IN {in_clause}",
+                    params + params,
+                )
+                for row in channel_rows:
+                    raw_server_id = row.get("server_id")
+                    if not raw_server_id:
+                        continue
+                    try:
+                        server_id = int(raw_server_id)
+                    except (TypeError, ValueError):
+                        continue
+                    for column, target in (
+                        ("id", by_channel_id),
+                        ("conversation_id", by_conversation_id),
+                    ):
+                        try:
+                            target.setdefault(int(row[column]), server_id)
+                        except (KeyError, TypeError, ValueError):
+                            continue
+
+            server_by_conv: Dict[int, int] = {}
+            server_ids = set()
+            for cid in remaining:
+                meta = meta_by_conv.get(cid) or {}
+                server_id = (
+                    meta.get("server_id")
+                    or by_channel_id.get(cid)
+                    or by_conversation_id.get(cid)
+                )
+                if not server_id:
+                    continue
+                try:
+                    server_by_conv[cid] = int(server_id)
+                    server_ids.add(int(server_id))
+                except (TypeError, ValueError):
+                    # A non-numeric server id can never match a membership row;
+                    # is_participant also denies in this case.
+                    continue
+
+            member_servers = set()
+            if server_ids:
+                in_clause, params = self._repo._build_in_clause(sorted(server_ids))
+                member_rows = self._repo._fetch_all(
+                    f"SELECT server_id FROM srv_members WHERE user_id = ? "
+                    f"AND server_id IN {in_clause}",
+                    (user_id, *params),
+                )
+                for row in member_rows:
+                    try:
+                        member_servers.add(int(row["server_id"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
+            for cid in remaining:
+                permitted = server_by_conv.get(cid) in member_servers
+                allowed[cid] = permitted
+                self._cache_set((cid, user_id), permitted)
+
+        return allowed
 
     def update_role(
         self,

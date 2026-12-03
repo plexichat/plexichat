@@ -1,8 +1,10 @@
 """Workbook CRUD, templates, pinning, and archival."""
 
+from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumCreateFromTemplateRequest,
@@ -12,6 +14,7 @@ from src.api.schemas.sum import (
     SumWorkbookListResponse,
     SumWorkbookResponse,
 )
+from src.core.telemetry.scrubbing import redact_secrets
 from .helpers import _error, resolve_manager as _manager
 from .router import router
 
@@ -44,7 +47,12 @@ async def list_workbooks(
             search=search.strip() or None,
         )
         return SumWorkbookListResponse(
-            items=[SumWorkbookResponse.model_validate(item) for item in items],
+            items=[
+                SumWorkbookResponse.model_validate(
+                    {**item, "title": redact_secrets(item.get("title"))}
+                )
+                for item in items
+            ],
             total=total,
             has_more=offset + len(items) < total,
         )
@@ -67,6 +75,9 @@ async def create_workbook(
     body: SumWorkbookCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().create_workbook(
             current_user.user_id,
@@ -95,6 +106,9 @@ async def create_from_template(
     body: SumCreateFromTemplateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().create_from_template(
             current_user.user_id,
@@ -125,9 +139,12 @@ async def set_pinned(
     body: SumPinRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().set_pinned(
-            current_user.user_id, int(workbook_id), body.pinned
+            current_user.user_id, parse_id(workbook_id, "workbook_id"), body.pinned
         )
         return SumWorkbookResponse.model_validate(workbook)
     except (ValueError, TypeError) as exc:
@@ -151,9 +168,12 @@ async def set_template(
     body: SumTemplateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         workbook = _manager().set_template(
-            current_user.user_id, int(workbook_id), body.is_template
+            current_user.user_id, parse_id(workbook_id, "workbook_id"), body.is_template
         )
         return SumWorkbookResponse.model_validate(workbook)
     except (ValueError, TypeError) as exc:
@@ -177,8 +197,11 @@ async def get_workbook(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
     try:
+        workbook = _manager().get_workbook(
+            current_user.user_id, parse_id(workbook_id, "workbook_id")
+        )
         return SumWorkbookResponse.model_validate(
-            _manager().get_workbook(current_user.user_id, int(workbook_id))
+            {**workbook, "title": redact_secrets(workbook.get("title"))}
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid workbook id") from exc
@@ -200,8 +223,13 @@ async def delete_workbook(
     workbook_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
-        _manager().delete_workbook(current_user.user_id, int(workbook_id))
+        _manager().delete_workbook(
+            current_user.user_id, parse_id(workbook_id, "workbook_id")
+        )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid workbook id") from exc
     except Exception as exc:
@@ -222,9 +250,14 @@ async def restore_workbook(
     workbook_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumWorkbookResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumWorkbookResponse.model_validate(
-            _manager().restore_workbook(current_user.user_id, int(workbook_id))
+            _manager().restore_workbook(
+                current_user.user_id, parse_id(workbook_id, "workbook_id")
+            )
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid workbook id") from exc

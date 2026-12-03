@@ -2,12 +2,18 @@
 Search routes - Unified search and discovery endpoints.
 """
 
+import asyncio
+import copy
+import time
+from collections import OrderedDict
 from dataclasses import asdict
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Depends, Query
+from starlette.concurrency import run_in_threadpool
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.api.schemas.search import (
     MessageSearchPageResponse,
@@ -17,11 +23,123 @@ from src.api.schemas.search import (
 )
 from src.api.schemas.common import ErrorResponse
 from src.core.search.exceptions import SearchError, SearchBackendError
+from src.core.security.hardening import HardeningViolation, parse_id
 
 
 import utils.logger as logger
 
 router = APIRouter(prefix="/search", tags=["Search"])
+
+#: Opaque pagination cursors are short signed tokens; never accept an
+#: unbounded blob as a cursor key.
+MAX_SEARCH_CURSOR_LENGTH = 512
+
+#: Snowflake ids are at most 19 decimal digits. Bounding the raw text first
+#: stops a hostile query parameter from making ``int`` churn on a huge blob.
+MAX_SEARCH_ID_LENGTH = 32
+
+
+def _parse_search_id(raw: str, field: str) -> int:
+    """Parse an id filter as a positive snowflake, not an arbitrary integer.
+
+    Bare ``int()`` accepted negatives, zero, values past 2**63-1 and exotic
+    forms (``1_2``, ``+12``). Those then flowed into backend lookup queries as
+    though they were real conversation/user/channel ids. Route every id through
+    the shared snowflake guard and surface a ValueError so the endpoint's
+    existing 400 contract applies before any search backend access.
+    """
+    if len(raw) > MAX_SEARCH_ID_LENGTH or not raw.isdigit():
+        raise ValueError(f"{field} is not a valid snowflake")
+    try:
+        return parse_id(raw, field)
+    except HardeningViolation as exc:
+        raise ValueError(str(exc)) from exc
+
+
+# Autocomplete fires on every keystroke, so the same (user, prefix) is asked
+# repeatedly within seconds. Each miss runs a filter scan plus a GROUP BY over
+# the user's search history. Memoize recent answers for a short TTL to bound
+# that work; the cache is size-capped and keyed only on the request inputs.
+# Keys carry the authenticated user id, so one credential can never read
+# another's suggestions, and the route runs its auth gate plus the per-user
+# rate limit before consulting the cache.
+_SUGGESTION_CACHE_TTL_SECONDS = 2.0
+_SUGGESTION_CACHE_MAX_ENTRIES = 256
+_suggestion_cache: "OrderedDict[Tuple[int, str, int], Tuple[float, List[str]]]" = (
+    OrderedDict()
+)
+
+
+def _clear_suggestion_cache() -> None:
+    """Drop memoized suggestions (tests / explicit invalidation)."""
+    _suggestion_cache.clear()
+
+
+#: Autocomplete fires on every keystroke, but the memoization above only
+#: collapses *identical* prefixes. A caller can cycle through distinct
+#: prefixes so every request misses and runs a GROUP BY over their whole
+#: search history — an unbounded read amplifier. Bound requests per user in
+#: the shared cache tier (300/min tolerates even very fast typing).
+SUGGESTION_RATE_LIMIT = 300
+
+
+def _check_suggestion_rate_limit(user_id: int) -> None:
+    """Throttle autocomplete; fail open if the cache tier is unavailable."""
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"search:suggestions:{user_id}", SUGGESTION_RATE_LIMIT, 60
+        )
+    except Exception as exc:
+        logger.debug(f"Suggestion rate-limit unavailable: {exc}")
+        return
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={"error": {"code": 429, "message": "Too many requests"}},
+        )
+
+
+def _suggestions(search_mod, user_id: int, q: str, limit: int) -> List[str]:
+    """Return suggestions, computing at most once per key per TTL window.
+
+    The backing store is a bounded LRU. Reaching the cap evicts only the
+    least-recently-used key and expired keys are pruned first, so a burst of
+    distinct prefixes does not discard every other user's still-fresh answer
+    and force a fresh GROUP BY for each of them.
+    """
+    key = (user_id, q, limit)
+    now = time.monotonic()
+    cached = _suggestion_cache.get(key)
+    if cached is not None:
+        if (now - cached[0]) < _SUGGESTION_CACHE_TTL_SECONDS:
+            _suggestion_cache.move_to_end(key)
+            return cached[1]
+        # Expired entries are never served; drop this one before recomputing.
+        _suggestion_cache.pop(key, None)
+
+    suggestions = search_mod.get_search_suggestions(
+        user_id=user_id,
+        partial_query=q,
+        limit=limit,
+    )
+
+    # Reclaim expired keys before any live entry so staleness cannot consume
+    # the capacity reserved for hot answers. TTLs are short (seconds), so there
+    # are at most a few hundred entries to inspect.
+    for stale in [
+        k
+        for k, (stored, _) in _suggestion_cache.items()
+        if (now - stored) >= _SUGGESTION_CACHE_TTL_SECONDS
+    ]:
+        _suggestion_cache.pop(stale, None)
+    # One-at-a-time LRU eviction keeps the rest of the working set warm.
+    while len(_suggestion_cache) >= _SUGGESTION_CACHE_MAX_ENTRIES:
+        _suggestion_cache.popitem(last=False)
+
+    _suggestion_cache[key] = (now, suggestions)
+    return suggestions
 
 
 @router.get(
@@ -36,12 +154,22 @@ router = APIRouter(prefix="/search", tags=["Search"])
 )
 async def search_messages(
     query: str = Query(..., max_length=256, description="Search query"),
-    conversation_id: Optional[str] = Query(None, description="Limit to conversation"),
-    server_id: Optional[str] = Query(None, description="Limit to server"),
-    channel_id: Optional[str] = Query(None, description="Limit to channel"),
-    author_id: Optional[str] = Query(None, description="Limit to author"),
+    conversation_id: Optional[str] = Query(
+        None, max_length=32, description="Limit to conversation"
+    ),
+    server_id: Optional[str] = Query(
+        None, max_length=32, description="Limit to server"
+    ),
+    channel_id: Optional[str] = Query(
+        None, max_length=32, description="Limit to channel"
+    ),
+    author_id: Optional[str] = Query(
+        None, max_length=32, description="Limit to author"
+    ),
     limit: int = Query(default=25, ge=1, le=100),
-    cursor: Optional[str] = Query(None, description="Cursor for pagination"),
+    cursor: Optional[str] = Query(
+        None, max_length=MAX_SEARCH_CURSOR_LENGTH, description="Cursor for pagination"
+    ),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> MessageSearchPageResponse:
     """
@@ -53,11 +181,15 @@ async def search_messages(
         raise HTTPException(status_code=500, detail="Search module not available")
 
     try:
-        # Convert IDs to int
-        conv_id = int(conversation_id) if conversation_id else None
-        srv_id = int(server_id) if server_id else None
-        chan_id = int(channel_id) if channel_id else None
-        auth_id = int(author_id) if author_id else None
+        # Convert IDs to validated snowflakes before any lookup
+        conv_id = (
+            _parse_search_id(conversation_id, "conversation_id")
+            if conversation_id
+            else None
+        )
+        srv_id = _parse_search_id(server_id, "server_id") if server_id else None
+        chan_id = _parse_search_id(channel_id, "channel_id") if channel_id else None
+        auth_id = _parse_search_id(author_id, "author_id") if author_id else None
 
         page = search_mod.search_messages_page(
             user_id=current_user.user_id,
@@ -76,10 +208,47 @@ async def search_messages(
         # to the conversation id; coercing the raw record directly left
         # ``channel_id`` null and raised a validation error, turning every DM
         # search into a 400.
-        from src.api.routes.messages.helpers import _message_to_response
+        from src.api.routes.messages.helpers import (
+            _message_to_response,
+            batch_embed_suppressed_ids,
+            batch_poll_results,
+        )
+
+        # Resolve embed suppression for the whole page in ONE query. Without
+        # this, `_message_to_response` falls back to a per-message
+        # `are_embeds_suppressed()` lookup, so a single 100-hit search issued
+        # 100 near-identical SQL queries just to learn that none were
+        # suppressed. The batch helper is bounded (chunked IN clauses) and
+        # falls back to the exact per-id semantics if the batch query is
+        # unavailable, so suppression can never be silently dropped.
+        # Suppression is a property of the message, not of the viewer, so
+        # folding it into the response does not weaken the (already applied)
+        # per-user search authorization or introduce a cross-user leak.
+        # Both reads are keyed only by the already-authorized hit set (and the
+        # verified viewer id for the poll map), fill disjoint values and keep
+        # their own per-field fallbacks. Overlap them so a slow embeds query
+        # no longer serializes behind poll hydration.
+        suppressed_ids, poll_results_map = await asyncio.gather(
+            run_in_threadpool(
+                batch_embed_suppressed_ids,
+                [getattr(result, "id", None) for result in page.results],
+                embeds_mod=api.get_embeds(),
+            ),
+            run_in_threadpool(
+                batch_poll_results,
+                page.results,
+                current_user.user_id,
+                polls_mod=api.get_polls(),
+            ),
+        )
 
         results = [
-            _message_to_response(result, viewer_user_id=current_user.user_id)
+            _message_to_response(
+                result,
+                viewer_user_id=current_user.user_id,
+                suppress_embeds=getattr(result, "id", None) in suppressed_ids,
+                poll_results_data=poll_results_map,
+            )
             for result in page.results
         ]
 
@@ -115,9 +284,13 @@ async def search_messages(
 )
 async def search_users(
     query: str = Query(..., max_length=256, description="Username or display name"),
-    server_id: Optional[str] = Query(None, description="Limit to server members"),
+    server_id: Optional[str] = Query(
+        None, max_length=32, description="Limit to server members"
+    ),
     limit: int = Query(default=25, ge=1, le=100),
-    cursor: Optional[str] = Query(None, description="Cursor for pagination"),
+    cursor: Optional[str] = Query(
+        None, max_length=MAX_SEARCH_CURSOR_LENGTH, description="Cursor for pagination"
+    ),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> UserSearchPageResponse:
     """Search for users across the platform or within a specific server."""
@@ -126,7 +299,7 @@ async def search_users(
         raise HTTPException(status_code=500, detail="Search module not available")
 
     try:
-        srv_id = int(server_id) if server_id else None
+        srv_id = _parse_search_id(server_id, "server_id") if server_id else None
 
         page = search_mod.search_users_page(
             user_id=current_user.user_id,
@@ -168,6 +341,11 @@ async def search_users(
             results=items,
             next_cursor=page.next_cursor,
         )
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request"}},
+        )
     except SearchBackendError as e:
         logger.error(f"Search backend unavailable (users): {e}")
         raise HTTPException(
@@ -198,7 +376,9 @@ async def search_servers(
         None, max_length=64, description="Filter by category"
     ),
     limit: int = Query(default=25, ge=1, le=100),
-    cursor: Optional[str] = Query(None, description="Cursor for pagination"),
+    cursor: Optional[str] = Query(
+        None, max_length=MAX_SEARCH_CURSOR_LENGTH, description="Cursor for pagination"
+    ),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ServerSearchPageResponse:
     """Search for public servers to join."""
@@ -235,6 +415,42 @@ async def search_servers(
     except Exception as e:
         logger.error(f"Search servers failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal search error")
+
+
+# Indexer ``get_stats()`` implementations put ``str(exc)`` under ``error`` when
+# their backend probe fails (postgres/sqlite_fts5/meilisearch/elasticsearch).
+# That text can embed a DSN with an embedded password, a backend hostname, a
+# filesystem path, or query text. ``/search/health`` is readable by any
+# authenticated user, so relay only known scalar health facts and drop every
+# other key -- including ``error`` -- rather than echoing raw backend detail.
+_ALLOWED_SEARCH_BACKENDS = frozenset(
+    {"sqlite_fts5", "postgres", "elasticsearch", "meilisearch"}
+)
+_MAX_SEARCH_STAT_COUNT = 10**12
+
+
+def _safe_search_stats(stats: Any) -> Dict[str, Any]:
+    """Project indexer stats down to bounded, launcher-safe scalars.
+
+    Fail closed: anything not explicitly allowlisted (notably the raw
+    ``error`` string from a failed backend) is omitted from the response.
+    """
+    if not isinstance(stats, dict):
+        return {}
+    safe: Dict[str, Any] = {}
+    backend = stats.get("backend")
+    if isinstance(backend, str) and backend in _ALLOWED_SEARCH_BACKENDS:
+        safe["backend"] = backend
+    for key in ("message_count", "user_count", "server_count"):
+        value = stats.get(key)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and 0 <= value <= _MAX_SEARCH_STAT_COUNT
+        ):
+            safe[key] = value
+    safe["healthy"] = bool(stats.get("healthy", False))
+    return safe
 
 
 @router.get(
@@ -318,11 +534,17 @@ async def search_health(
             "backend": backend,
             "indexer": indexer_name,
             "healthy": healthy,
-            "stats": stats,
+            # SECURITY: indexer failure stats embed raw str(exc) under
+            # "error" (DSNs/passwords, hostnames, paths). Project to safe
+            # scalars before returning this to any authenticated caller.
+            "stats": _safe_search_stats(stats),
         }
     except Exception as e:
         logger.error(f"Search health failed: {e}", exc_info=True)
-        return {"enabled": True, "healthy": False, "error": str(e)}
+        # Do not reflect the raw exception: it can carry backend hostnames,
+        # credentials or query text into a response any authenticated user
+        # can read. Keep the diagnostic shape, omit the detail.
+        return {"enabled": True, "healthy": False}
 
 
 @router.get(
@@ -330,6 +552,7 @@ async def search_health(
     summary="Get search suggestions",
     responses={
         401: {"model": ErrorResponse, "description": "Not authenticated"},
+        429: {"model": ErrorResponse, "description": "Too many requests"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -339,15 +562,19 @@ async def get_search_suggestions(
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """Get search suggestions for autocomplete (filter names + history)."""
+    # A bot token's user_id is its human owner (the bot id lives in
+    # account_id). The rate-limit bucket and the suggestion cache below are
+    # both keyed on that id, so without this gate a bot credential would spend
+    # the owner's search:suggestions quota, evade its own, and read the
+    # owner's autocomplete history. Reject bots before either lookup.
+    require_user_token(current_user)
     search_mod = api.get_search()
     if not search_mod:
         raise HTTPException(status_code=500, detail="Search module not available")
+    # Outside the try below: a throttle 429 must never be rewrapped as a 500.
+    _check_suggestion_rate_limit(current_user.user_id)
     try:
-        suggestions = search_mod.get_search_suggestions(
-            user_id=current_user.user_id,
-            partial_query=q,
-            limit=limit,
-        )
+        suggestions = _suggestions(search_mod, current_user.user_id, q, limit)
         return {"suggestions": suggestions}
     except SearchBackendError as e:
         logger.error(f"Search backend unavailable (suggestions): {e}")
@@ -396,6 +623,40 @@ async def list_public_servers(
         raise HTTPException(status_code=500, detail="Internal search error")
 
 
+# Discovery categories are platform-wide (not user-scoped), so a single entry
+# suffices. Rebuilding them runs a GROUP BY over the whole server-listing table
+# via ``update_category_counts`` on every request; a burst of catalogue reads
+# turns into repeated full scans. Memoize the computed list briefly. The short
+# TTL is the invalidation window for listing changes, and the helper lets
+# writers/tests drop it explicitly when a listing is (un)listed.
+_CATEGORIES_CACHE_TTL_SECONDS = 2.0
+_categories_cache: Optional[Tuple[float, List[Any]]] = None
+
+
+def _clear_categories_cache() -> None:
+    """Drop memoized discovery categories (tests / explicit invalidation)."""
+    global _categories_cache
+    _categories_cache = None
+
+
+def _server_categories(search_mod) -> List[Any]:
+    """Return discovery categories, recomputing at most once per TTL window.
+
+    Returned rows are deep copies: callers (and the response serializer) must
+    never be able to mutate the memoized ``ServerCategory`` objects, which
+    would corrupt both this cache and the search manager's own cache.
+    """
+    global _categories_cache
+    now = time.monotonic()
+    if _categories_cache is not None:
+        stored_at, cached = _categories_cache
+        if (now - stored_at) < _CATEGORIES_CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached)
+    fresh = search_mod.get_server_categories()
+    _categories_cache = (now, fresh)
+    return copy.deepcopy(fresh)
+
+
 @router.get(
     "/discovery/categories",
     summary="Get server discovery categories",
@@ -408,7 +669,7 @@ async def get_server_categories(
     if not search_mod:
         raise HTTPException(status_code=500, detail="Search module not available")
     try:
-        categories = search_mod.get_server_categories()
+        categories = _server_categories(search_mod)
         return {"categories": categories}
     except Exception as e:
         logger.error(f"Get categories failed: {e}", exc_info=True)

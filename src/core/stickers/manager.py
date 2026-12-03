@@ -4,10 +4,16 @@ Sticker manager - Core business logic for sticker operations.
 
 import json
 import re
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import utils.config as config
 import utils.logger as logger
+from src.core.avatars.manager.upload_guard import (
+    UploadContentError,
+    sanitize_upload_filename,
+    verify_upload_content,
+)
+from src.core.avatars.manager.url_guard import is_safe_media_url
 from src.core.base import timestamp_ms, generate_id
 
 from ._discovery import StickerUsageDiscoveryMixin
@@ -29,6 +35,69 @@ from .exceptions import (
     PermissionDeniedError,
     ServerNotFoundError,
 )
+
+
+class _QuotaGuard(NamedTuple):
+    """The atomic INSERT plus the quota/lock values that guard it.
+
+    Only pack types with a quota install a guard; keeping the parts together
+    means the guarded path never reads a value that the branch that installed
+    the guard did not set.
+    """
+
+    sql: str
+    params: tuple
+    lock_ns: int
+    lock_key: int
+    max_packs: int
+    message: str
+
+
+# One statement re-checks the per-pack sticker cap at the instant of the
+# insert. The old flow ran a ``SELECT COUNT(*)`` quota check and only then
+# issued a separate bare INSERT; two concurrent creators could both read a
+# below-cap count and both insert, pushing the pack over ``max_stickers_per_pack``
+# (a TOCTOU quota bypass of the same class already fixed for custom emoji). The
+# guard subquery sees the table state *before* the new row exists, so exactly the
+# callers that still fit get a row and ``rowcount == 0`` is an authoritative
+# "limit reached" signal. SQLite serialises this single statement with its write
+# lock; PostgreSQL needs the advisory xact lock in ``add_sticker`` because READ
+# COMMITTED would let two statements both see a stale count.
+_ATOMIC_STICKER_INSERT_SQL = """
+INSERT INTO sticker_stickers
+    (id, pack_id, name, format, description, tags, related_emoji, url, size,
+     width, height, created_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM sticker_stickers WHERE pack_id = ?) < ?
+"""
+
+
+# The pack-level quotas (packs per server / packs per user) had the same
+# check-then-insert TOCTOU: ``create_pack`` read ``SELECT COUNT(*)`` and only
+# then issued a bare INSERT, so two concurrent creators could both observe a
+# below-cap count and both insert, pushing the server/user past the cap. The
+# guard subqueries see table state *before* the new row exists, so exactly the
+# callers that still fit get a row and ``rowcount == 0`` is an authoritative
+# "limit reached" signal. The two guards count disjoint buckets: a SERVER pack
+# always has a server_id and counts toward that server; a PERSONAL pack has a
+# NULL server_id and counts toward its creator (including legacy SERVER-typed
+# rows with NULL server_id). SQLite serialises these single statements with its
+# write lock; PostgreSQL needs the advisory xact locks in ``create_pack``.
+_ATOMIC_SERVER_PACK_INSERT_SQL = """
+INSERT INTO sticker_packs
+    (id, name, description_encrypted, pack_type, server_id, created_by, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM sticker_packs WHERE server_id = ?) < ?
+"""
+
+_ATOMIC_PERSONAL_PACK_INSERT_SQL = """
+INSERT INTO sticker_packs
+    (id, name, description_encrypted, pack_type, server_id, created_by, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?
+WHERE (SELECT COUNT(*) FROM sticker_packs
+       WHERE created_by = ? AND (pack_type = ? OR
+             (pack_type = ? AND server_id IS NULL))) < ?
+"""
 
 
 class StickerManager(StickerUsageDiscoveryMixin):
@@ -153,6 +222,17 @@ class StickerManager(StickerUsageDiscoveryMixin):
                 f"Unsupported content type: {content_type}", content_type, allowed
             )
 
+        # DEEP: reject polyglots and payloads carrying active markup even when
+        # the leading magic bytes matched (e.g. a PNG followed by <script>).
+        try:
+            verify_upload_content(content_type, image_data, expected_mime=content_type)
+        except UploadContentError as exc:
+            raise InvalidStickerFormatError(
+                "Sticker bytes failed content verification",
+                content_type,
+                ["png", "apng", "json"],
+            ) from exc
+
         # Reject oversized uploads before contacting storage.
         max_size = self._config.get("max_sticker_size", 524288)
         if len(image_data) > max_size:
@@ -176,7 +256,9 @@ class StickerManager(StickerUsageDiscoveryMixin):
                 "Missing permission to manage server", "server.manage"
             )
 
-        filename = f"sticker_{name}.{content_type.split('/')[-1]}"
+        # DEEP: confine the generated filename to a single safe component.
+        ext = sanitize_upload_filename(content_type.split("/")[-1], default="bin")
+        filename = f"sticker_{sanitize_upload_filename(name, default='sticker')}.{ext}"
 
         # Upload
         result = self._media.upload_file(user_id, image_data, filename, content_type)
@@ -231,8 +313,16 @@ class StickerManager(StickerUsageDiscoveryMixin):
         return self._servers.has_permission(user_id, server_id, "server.manage")
 
     def _user_owns_pack(self, user_id: int, pack: "StickerPack") -> bool:
-        """True when ``user_id`` created the pack (personal / purchased packs)."""
-        return pack.created_by == user_id
+        """True when ``user_id`` created the pack (personal / purchased packs).
+
+        SECURITY: ``created_by`` is DB-sourced. A malformed-but-coercible
+        value (``7.0``, ``True``, ``"7"``) must never attest to ownership;
+        require a genuine int (``type()`` also rejects ``bool``).
+        """
+        creator_id = pack.created_by
+        if type(creator_id) is not int:
+            return False
+        return creator_id == int(user_id)
 
     def _is_server_member(self, user_id: int, server_id: int) -> bool:
         """Check server membership for pack visibility/usage.
@@ -267,6 +357,11 @@ class StickerManager(StickerUsageDiscoveryMixin):
             description = description[
                 : self._config.get("max_pack_description_length", 200)
             ]
+        # The COUNT reads below are advisory feedback only (skip a wasted
+        # transaction for an obviously-full bucket). The atomic guarded INSERT
+        # at commit time is authoritative: two concurrent creators can both see
+        # a stale below-cap count, but only one can insert the last slot.
+        quota: Optional[_QuotaGuard] = None
         if pack_type == PackType.SERVER:
             if not server_id:
                 raise ServerNotFoundError("Server ID required for server packs")
@@ -285,6 +380,17 @@ class StickerManager(StickerUsageDiscoveryMixin):
                     max_packs,
                     count_row["count"],
                 )
+            # Namespace 121 stays clear of the soundboard (120), sticker-sticker
+            # (102), reaction (103), emoji (100/101) and invite (1/2) lock
+            # namespaces; masking to 30 bits keeps the key in signed int4 range.
+            quota = _QuotaGuard(
+                _ATOMIC_SERVER_PACK_INSERT_SQL,
+                (server_id, max_packs),
+                121,
+                server_id,
+                max_packs,
+                f"Server has reached maximum of {max_packs} sticker packs",
+            )
         elif pack_type == PackType.PERSONAL:
             # Personal packs were previously created as SERVER packs with a NULL
             # server_id and therefore bypassed the per-server limit entirely,
@@ -306,6 +412,20 @@ class StickerManager(StickerUsageDiscoveryMixin):
                     max_packs,
                     count_row["count"],
                 )
+            # Namespace 122 is disjoint from every other quota lock namespace.
+            quota = _QuotaGuard(
+                _ATOMIC_PERSONAL_PACK_INSERT_SQL,
+                (
+                    user_id,
+                    PackType.PERSONAL.value,
+                    PackType.SERVER.value,
+                    max_packs,
+                ),
+                122,
+                user_id,
+                max_packs,
+                f"User has reached maximum of {max_packs} personal sticker packs",
+            )
         now = self._get_timestamp()
         pack_id = self._generate_id()
 
@@ -328,19 +448,70 @@ class StickerManager(StickerUsageDiscoveryMixin):
                 # description encryption.
                 description_encrypted = description
 
-        self._db.execute(
-            "INSERT INTO sticker_packs (id, name, description_encrypted, pack_type, server_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                pack_id,
-                name,
-                description_encrypted,
-                pack_type.value,
-                server_id,
-                user_id,
-                now,
-                now,
-            ),
+        insert_params = (
+            pack_id,
+            name,
+            description_encrypted,
+            pack_type.value,
+            server_id,
+            user_id,
+            now,
+            now,
         )
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if quota is not None and is_postgres:
+            # PostgreSQL READ COMMITTED would let two concurrent guarded
+            # INSERT..SELECT statements both see a stale count. Serialise per
+            # quota bucket with an advisory xact lock inside the transaction.
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (quota.lock_ns, quota.lock_key & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if quota is not None and not is_postgres:
+                self._db.begin_transaction()
+            # SECURITY: the ``server.manage`` verdict computed by the early
+            # ``_check_server_permission`` call was derived BEFORE this
+            # transaction/lock. Role/permission changes run on advisory
+            # namespaces 141/142/143, disjoint from this pack quota lock
+            # (121/122), so the actor can lose the grant in the check->write
+            # gap and still mint a pack. Re-derive the verdict under the held
+            # transaction/lock and fail closed.
+            if (
+                pack_type == PackType.SERVER
+                and server_id is not None
+                and not self._check_server_permission(user_id, server_id)
+            ):
+                raise PermissionDeniedError(
+                    "Missing permission to manage server", "server.manage"
+                )
+            if quota is not None:
+                cursor = self._db.execute(quota.sql, insert_params + quota.params)
+                # rowcount 0 means the authoritative guard found the bucket
+                # already at (or over) its cap at insert time — a concurrent
+                # creator won the last slot. Fail closed with the usual quota
+                # error instead of silently creating an over-cap pack.
+                if getattr(cursor, "rowcount", 0) == 0:
+                    raise PackLimitError(
+                        quota.message, quota.max_packs, quota.max_packs
+                    )
+            else:
+                # DEFAULT packs are not quota-bound; keep the plain insert.
+                self._db.execute(
+                    "INSERT INTO sticker_packs (id, name, description_encrypted, pack_type, server_id, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    insert_params,
+                )
+            if quota is not None:
+                self._db.commit()
+        except Exception:
+            if quota is not None:
+                self._db.rollback()
+            raise
         result = self.get_pack(pack_id, user_id)
         assert result is not None  # Should exist since we just created it
         return result
@@ -379,6 +550,30 @@ class StickerManager(StickerUsageDiscoveryMixin):
         )
         return [self._row_to_pack(row) for row in rows]
 
+    def get_server_pack(self, user_id: int, server_id: int) -> Optional[StickerPack]:
+        """Return the server's sticker pack using one bounded query.
+
+        ``get_server_packs`` materialises every pack for the server so the
+        sticker-upload route can pick one with ``next(...)``. That selection
+        is a WHERE/ORDER/LIMIT decision: push it into SQL so the hot path
+        reads at most one row. The server-membership gate and the
+        ``created_at DESC`` ordering are identical to ``get_server_packs``;
+        a missing row returns ``None`` so callers keep the fail-closed
+        "create the default pack" behaviour.
+        """
+        if not self._is_server_member(user_id, server_id):
+            raise PermissionDeniedError("Not a member of this server")
+        row = self._db.fetch_one(
+            "SELECT p.*, COUNT(s.id) as sticker_count FROM sticker_packs p "
+            "LEFT JOIN sticker_stickers s ON p.id = s.pack_id "
+            "WHERE p.server_id = ? AND p.pack_type = ? GROUP BY p.id "
+            "ORDER BY p.created_at DESC LIMIT 1",
+            (server_id, PackType.SERVER.value),
+        )
+        if not row:
+            return None
+        return self._row_to_pack(row)
+
     def _purge_sticker_media(self, user_id: int, url: Optional[str]) -> None:
         """Best-effort deletion of the media file backing a sticker's URL.
 
@@ -389,7 +584,11 @@ class StickerManager(StickerUsageDiscoveryMixin):
         """
         if not url or not self._media:
             return
-        filename = url.rsplit("/", 1)[-1] if "/" in url else url
+        # DEEP: resolve only a single safe filename component; a stored URL
+        # must never be able to drive a path outside the media namespace.
+        filename = sanitize_upload_filename(
+            url.rsplit("/", 1)[-1] if "/" in url else url, default=""
+        )
         if not filename:
             return
         try:
@@ -423,8 +622,33 @@ class StickerManager(StickerUsageDiscoveryMixin):
         sticker_rows = self._db.fetch_all(
             "SELECT url FROM sticker_stickers WHERE pack_id = ?", (pack_id,)
         )
-        self._db.execute("DELETE FROM sticker_stickers WHERE pack_id = ?", (pack_id,))
-        self._db.execute("DELETE FROM sticker_packs WHERE id = ?", (pack_id,))
+        # SECURITY: the sticker rows (and their cascaded message-usage rows)
+        # and the pack row are ONE logical delete. SQLite runs with
+        # isolation_level=None (every execute() autocommits), so the old
+        # back-to-back autocommit DELETEs left a half-deleted pack when the
+        # second DELETE failed: the stickers were already gone while the pack
+        # row stayed live. Hold both DELETEs in ONE transaction and roll the
+        # whole pack back on any failure. Fall back to legacy autocommit only
+        # for DB doubles/drivers without transaction control.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "DELETE FROM sticker_stickers WHERE pack_id = ?", (pack_id,)
+            )
+            self._db.execute("DELETE FROM sticker_packs WHERE id = ?", (pack_id,))
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
+        # Drop the resolved pack ids of every sticker that just disappeared.
+        self._sticker_pack_id_cache().invalidate_pack(pack_id)
         for row in sticker_rows:
             self._purge_sticker_media(user_id, row["url"])
         return True
@@ -456,18 +680,14 @@ class StickerManager(StickerUsageDiscoveryMixin):
         name = self._validate_sticker_name(name)
         # M4: sticker URLs render into <img src> contexts — reject active
         # schemes (javascript:, data:, vbscript:, ...) and only allow
-        # http(s) or schemeless (relative) URLs.
-        if isinstance(url, str):
-            _scheme = url.strip().split(":", 1)[0].lower() if ":" in url else ""
-            if _scheme in ("javascript", "data", "vbscript", "file", "ftp") or (
-                ":" in url and _scheme not in ("http", "https", "")
-            ):
-                # A bare ':' with an unknown scheme (or no '://') is not an
-                # http(s) URL — reject. Schemeless relative values pass.
-                if _scheme not in ("http", "https"):
-                    raise InvalidStickerNameError(
-                        "Sticker URL must be an http(s) URL or site-relative path"
-                    )
+        # http(s) or schemeless (relative) URLs. The scheme is derived from a
+        # browser-normalised copy of the value so entity-encoded or
+        # control-character-obfuscated schemes (``javascript&#58;``) cannot
+        # slip past the raw-string check once rendered into HTML.
+        if not is_safe_media_url(url):
+            raise InvalidStickerNameError(
+                "Sticker URL must be an http(s) URL or site-relative path"
+            )
         allowed = self._config.get("allowed_formats", ["png", "apng", "json"])
         if format.value not in allowed:
             raise InvalidStickerFormatError(
@@ -478,6 +698,10 @@ class StickerManager(StickerUsageDiscoveryMixin):
             raise StickerTooLargeError(
                 f"Sticker exceeds maximum size of {max_size} bytes", max_size, size
             )
+        # Advisory early feedback only (avoids an expensive media upload for an
+        # obviously-full pack). It is NOT the authoritative check: two concurrent
+        # creators can both pass it, so the atomic guarded INSERT below enforces
+        # the cap.
         count_row = self._db.fetch_one(
             "SELECT COUNT(*) as count FROM sticker_stickers WHERE pack_id = ?",
             (pack_id,),
@@ -494,26 +718,65 @@ class StickerManager(StickerUsageDiscoveryMixin):
         # L1: the ``description`` column was declared in the schema but never
         # written — persist the (plaintext) sticker description so the column
         # is not dead schema and the model field round-trips.
-        self._db.execute(
-            "INSERT INTO sticker_stickers (id, pack_id, name, format, description, tags, related_emoji, url, size, width, height, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                sticker_id,
-                pack_id,
-                name,
-                format.value,
-                description,
-                json.dumps(tags) if tags else None,
-                related_emoji,
-                url,
-                size,
-                width,
-                height,
-                now,
-            ),
-        )
-        self._db.execute(
-            "UPDATE sticker_packs SET updated_at = ? WHERE id = ?", (now, pack_id)
-        )
+
+        # PostgreSQL READ COMMITTED would let two concurrent guarded INSERT
+        # statements both see a stale count. Serialise per pack with an advisory
+        # xact lock inside the transaction. Namespace 102 stays clear of the
+        # custom-emoji (100/101) and invite (1/2) quota locks; masking to 30 bits
+        # keeps the second key in signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (102, int(pack_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            if not is_postgres:
+                self._db.begin_transaction()
+
+            cursor = self._db.execute(
+                _ATOMIC_STICKER_INSERT_SQL,
+                (
+                    sticker_id,
+                    pack_id,
+                    name,
+                    format.value,
+                    description,
+                    json.dumps(tags) if tags else None,
+                    related_emoji,
+                    url,
+                    size,
+                    width,
+                    height,
+                    now,
+                    pack_id,
+                    max_stickers,
+                ),
+            )
+            # rowcount 0 means the count guard found the pack already at (or
+            # over) its cap at insert time — a concurrent creator lost the race.
+            # Roll back and surface the same quota error the advisory check would
+            # have raised.
+            if getattr(cursor, "rowcount", 0) == 0:
+                raise StickerLimitError(
+                    f"Pack has reached maximum of {max_stickers} stickers",
+                    max_stickers,
+                    max_stickers,
+                )
+
+            self._db.execute(
+                "UPDATE sticker_packs SET updated_at = ? WHERE id = ?", (now, pack_id)
+            )
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
+
         result = self.get_sticker(sticker_id)
         assert result is not None  # Should exist since we just created it
         return result
@@ -595,11 +858,33 @@ class StickerManager(StickerUsageDiscoveryMixin):
                 )
         elif not self._user_owns_pack(user_id, pack):
             raise PermissionDeniedError("Can only remove stickers from own packs")
-        self._db.execute("DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,))
-        self._db.execute(
-            "UPDATE sticker_packs SET updated_at = ? WHERE id = ?",
-            (self._get_timestamp(), pack.id),
+        # SECURITY: removing a sticker and stamping its parent pack are ONE
+        # logical delete. SQLite autocommits every execute(), so a failure on
+        # the pack UPDATE after the sticker DELETE left the sticker gone while
+        # the pack metadata still claimed it was current. Hold both writes in
+        # ONE transaction and roll the sticker removal back on any failure.
+        # Fall back to legacy autocommit only for DB doubles without transaction
+        # control.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute("DELETE FROM sticker_stickers WHERE id = ?", (sticker_id,))
+            self._db.execute(
+                "UPDATE sticker_packs SET updated_at = ? WHERE id = ?",
+                (self._get_timestamp(), pack.id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
+        # Evict the warm verdict before any caller can reuse the deleted id.
+        self._sticker_pack_id_cache().invalidate_sticker(sticker_id)
         self._purge_sticker_media(user_id, sticker.url)
         logger.debug("Sticker %s deleted by user %s", sticker_id, user_id)
         return True

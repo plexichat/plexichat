@@ -13,6 +13,7 @@ single client 429 the whole deployment.
 """
 
 import asyncio
+import copy
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,14 @@ from fastapi.testclient import TestClient
 import utils.config as config
 from src.api.routes import telemetry as telemetry_mod
 from src.api.schemas.telemetry import ResponseTimeEntry, TelemetrySubmission
+
+
+@pytest.fixture(autouse=True)
+def _restore_api_config():
+    """``config.set("api", ...)`` replaces the whole section; restore it."""
+    before = copy.deepcopy(config.get("api", {}))
+    yield
+    config.set("api", before)
 
 
 def _valid_entry(**overrides):
@@ -166,7 +175,9 @@ def _admin_telemetry_client(is_setup: bool):
     client = TestClient(app)
     patchers = (
         patch.object(admin_telemetry_routes, "check_host_restriction"),
-        patch.object(admin_telemetry_routes, "get_admin_from_token", return_value=1),
+        patch.object(
+            admin_telemetry_routes, "require_admin_permission", return_value=1
+        ),
         patch.object(telemetry_core, "is_setup", return_value=is_setup),
     )
     for patcher in patchers:

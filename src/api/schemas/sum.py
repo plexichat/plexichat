@@ -2,10 +2,31 @@
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from .policy_types import UIText
 
 from .common import SnowflakeID
+
+
+def _check_cell_range(
+    row_start: int, row_end: int, column_start: int, column_end: int
+) -> None:
+    """Reject a range whose upper bound is not strictly above its lower bound.
+
+    A permission, validation or format rule over rows ``5..2`` or columns
+    ``9..3`` is meaningless; the field-level ``ge`` checks cannot see that the
+    two bounds contradict each other.
+    """
+    if row_start >= row_end:
+        raise ValueError("row_end must be greater than row_start")
+    if column_start >= column_end:
+        raise ValueError("column_end must be greater than column_start")
+
+
+#: Base64 payload ceiling shared by the workbook/XLSX upload routes (70M
+#: encoded characters ~ 50 MiB decoded). Declaring it on the field rejects an
+#: oversized body at validation, before it is decoded into memory.
+MAX_BASE64_UPLOAD_CHARS = 70_000_000
 
 
 class SumWorkbookCreateRequest(BaseModel):
@@ -173,6 +194,12 @@ class SumSortRequest(BaseModel):
     direction: str = Field("asc", pattern="^(asc|desc)$")
     base_revision: int = Field(..., ge=0)
 
+    @model_validator(mode="after")
+    def _row_range_is_ordered(self) -> "SumSortRequest":
+        if self.start_row >= self.end_row:
+            raise ValueError("end_row must be greater than start_row")
+        return self
+
 
 class SumSortResponse(BaseModel):
     operation_id: str
@@ -261,6 +288,14 @@ class SumGrantRequest(BaseModel):
     permissions: List[str] = Field(..., min_length=1, max_length=8)
     expires_at: Optional[int] = None
 
+    @field_validator("permissions")
+    @classmethod
+    def _permission_shape(cls, value: List[str]) -> List[str]:
+        for permission in value:
+            if not isinstance(permission, str) or len(permission) > 32:
+                raise ValueError("permissions must be strings of at most 32 characters")
+        return value
+
 
 class SumGrantResponse(BaseModel):
     id: SnowflakeID
@@ -282,6 +317,13 @@ class SumRangePermissionRequest(BaseModel):
     column_start: int = Field(..., ge=0)
     column_end: int = Field(..., ge=1)
     permission: str = Field(..., pattern="^(read_only|editable)$")
+
+    @model_validator(mode="after")
+    def _ranges_are_ordered(self) -> "SumRangePermissionRequest":
+        _check_cell_range(
+            self.row_start, self.row_end, self.column_start, self.column_end
+        )
+        return self
 
 
 class SumRangePermissionResponse(BaseModel):
@@ -308,7 +350,11 @@ class SumWorkbookFileResponse(BaseModel):
 
 
 class SumWorkbookUploadRequest(BaseModel):
-    content: str = Field(..., description="Base64-encoded .plexisum file bytes")
+    content: str = Field(
+        ...,
+        max_length=MAX_BASE64_UPLOAD_CHARS,
+        description="Base64-encoded .plexisum file bytes",
+    )
     base_revision: Optional[int] = Field(None, ge=0)
 
 
@@ -343,6 +389,13 @@ class SumValidationRequest(BaseModel):
     allow_blank: bool = True
     message: Optional[str] = Field(None, max_length=300)
 
+    @model_validator(mode="after")
+    def _ranges_are_ordered(self) -> "SumValidationRequest":
+        _check_cell_range(
+            self.row_start, self.row_end, self.column_start, self.column_end
+        )
+        return self
+
 
 class SumValidationResponse(BaseModel):
     id: SnowflakeID
@@ -371,6 +424,13 @@ class SumConditionalFormatRequest(BaseModel):
     column_end: int = Field(..., ge=1)
     criteria: Dict[str, Any] = Field(default_factory=dict)
     style: Dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _ranges_are_ordered(self) -> "SumConditionalFormatRequest":
+        _check_cell_range(
+            self.row_start, self.row_end, self.column_start, self.column_end
+        )
+        return self
 
 
 class SumConditionalFormatResponse(BaseModel):
@@ -424,19 +484,23 @@ class SumXlsxExportResponse(BaseModel):
 
 
 class SumXlsxImportRequest(BaseModel):
-    content: str = Field(..., description="Base64-encoded XLSX file bytes")
+    content: str = Field(
+        ...,
+        max_length=MAX_BASE64_UPLOAD_CHARS,
+        description="Base64-encoded XLSX file bytes",
+    )
     base_revision: int = Field(..., ge=0)
 
 
 class SumFeatureCreateRequest(BaseModel):
     feature_type: str = Field(..., pattern="^(chart|pivot|sparkline)$")
     definition: Dict[str, Any] = Field(default_factory=dict)
-    sheet_id: Optional[str] = None
+    sheet_id: Optional[SnowflakeID] = None
 
 
 class SumFeatureUpdateRequest(BaseModel):
     definition: Optional[Dict[str, Any]] = None
-    sheet_id: Optional[str] = None
+    sheet_id: Optional[SnowflakeID] = None
 
 
 class SumFeatureResponse(BaseModel):

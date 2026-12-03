@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 import src.api as api
 import utils.logger as logger
@@ -27,6 +27,14 @@ from src.api.schemas.common import ErrorResponse
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.utils.encryption.channel_ratchet import ChannelRatchetManager
 from src.utils.encryption.channel_ratchet.gate import ratchet_encryption_licensed
+
+from .helpers import (
+    RATCHET_SORT_FIELDS,
+    require_channel_snowflake,
+    require_order,
+    require_pagination,
+    require_sort,
+)
 
 
 def _resolve_manager(db: Any) -> Optional[ChannelRatchetManager]:
@@ -43,7 +51,7 @@ def _resolve_manager(db: Any) -> Optional[ChannelRatchetManager]:
             return None
         return ChannelRatchetManager(db)
     except Exception as exc:  # pragma: no cover - defensive
-        logger.debug(f"Failed to build ChannelRatchetManager: {exc}")
+        logger.debug(f"Failed to build ChannelRatchetManager: {type(exc).__name__}")
         return None
 
 
@@ -59,17 +67,73 @@ def _stringify_ids(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _parse_channel_id(channel_id: str) -> int:
-    try:
-        return int(channel_id)
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": {"code": 400, "message": "Invalid channel ID"}},
-        )
+    # The ratchet endpoints used a bare int(), so negative and oversized ids
+    # reached the lookup layer and key derivation. Delegate to the channel
+    # boundary helper, which uses the shared snowflake range guard.
+    return require_channel_snowflake(channel_id)
+
+
+def _channel_server_id(channel: Any) -> Any:
+    """Return the parent server id carried by a channel returned by the servers module."""
+    if isinstance(channel, dict):
+        return channel.get("server_id")
+    return getattr(channel, "server_id", None)
+
+
+def _conversation_server_id(servers_mod: Any, cid: int) -> Any:
+    """Reverse-map a conversation-addressed ratchet id to its parent server id.
+
+    Clients also address the ratchet endpoint by the linked conversation id
+    (the ratchet alias). Deleting a server does not tombstone its channels, so
+    the membership-agnostic reverse lookup still resolves and yields the server
+    id that must be checked for liveness. A genuine DM has no server channel
+    and returns ``None``.
+    """
+    by_conversation = getattr(servers_mod, "get_channel_by_conversation", None)
+    if not callable(by_conversation):
+        return None
+    mapping = by_conversation(cid)
+    if not mapping:
+        return None
+    if isinstance(mapping, dict):
+        return mapping.get("server_id")
+    return getattr(mapping, "server_id", None)
+
+
+def _server_is_tombstoned(servers_mod: Any, server_id: Any) -> bool:
+    """True when the parent server is gone (``srv_servers.deleted = 1``).
+
+    Deleting a server only flips its ``deleted`` flag: the channel row and its
+    linked messaging conversation stay live, and the membership/permission
+    caches behind ``get_channel`` (or the participant row behind
+    ``get_conversation``) can keep granting after the server is tombstoned.
+    ``server_exists`` is the membership-agnostic helper that filters
+    ``deleted = 0``; consult it before serving a wrapped ratchet key. A
+    channel/conversation with no parent server (a DM) has no id to test and is
+    left to the existing live-authority decision.
+    """
+    if server_id is None:
+        return False
+    exists_probe = getattr(servers_mod, "server_exists", None)
+    if not callable(exists_probe):
+        return False
+    return not bool(exists_probe(server_id))
 
 
 def _require_channel_access(cid: int, user_id: int) -> None:
-    """Raise ``HTTPException`` unless ``user_id`` can see the channel."""
+    """Raise ``HTTPException`` unless ``user_id`` can still see the channel.
+
+    Fail-closed live-authority gate for both ratchet key reads. ``get_channel``
+    re-checks server membership and ``channels.view`` on every call, but a
+    viewer who loses that grant usually remains a *participant* in the linked
+    conversation (participation is seeded on join and is not a view grant).
+    Treating a denied channel read as "maybe this is a DM" and falling through
+    to ``get_conversation`` would hand the wrapped interval key -- and with it
+    the ability to decrypt past messages -- to a revoked viewer on the strength
+    of that stale participation verdict. Probe ``channel_exists`` so a genuine
+    channel denial is final, and never let a warm membership/role cache stand
+    in for the live decision.
+    """
     messaging = api.get_messaging()
     servers_mod = api.get_servers()
     if messaging is None and servers_mod is None:
@@ -83,28 +147,64 @@ def _require_channel_access(cid: int, user_id: int) -> None:
             },
         )
 
-    has_access = False
     try:
         if servers_mod is not None and hasattr(servers_mod, "get_channel"):
             channel = servers_mod.get_channel(cid, user_id)
             if channel is not None:
-                has_access = True
-    except Exception as exc:
-        logger.debug(f"channel access probe failed: {exc}")
+                # A live channel view is not enough: the parent server may have
+                # been deleted while the channel row and its caches stayed
+                # live. Fail closed when the server is tombstoned.
+                if _server_is_tombstoned(servers_mod, _channel_server_id(channel)):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={"error": {"code": 404, "message": "Channel not found"}},
+                    )
+                return
+            # The channel row exists but the live membership/view probe denied.
+            # That verdict is authoritative: do not fall through to the
+            # participation-based DM path, where a stale participant row can
+            # still grant access after the role was revoked.
+            exists_probe = getattr(servers_mod, "channel_exists", None)
+            if callable(exists_probe) and exists_probe(cid):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": 403, "message": "Channel access denied"}},
+                )
 
-    if not has_access and messaging is not None:
-        try:
+        if messaging is not None and hasattr(messaging, "get_conversation"):
             conv = messaging.get_conversation(cid, user_id)
             if conv is not None:
-                has_access = True
-        except Exception as exc:
-            logger.debug(f"conversation probe failed: {exc}")
+                # Conversation-addressed ratchet reads can resolve a server
+                # channel that outlived its parent server (deletion does not
+                # tombstone the conversation). Reverse-map to the channel's
+                # server and deny when it is gone; a DM has no such mapping.
+                if servers_mod is not None and _server_is_tombstoned(
+                    servers_mod, _conversation_server_id(servers_mod, cid)
+                ):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={"error": {"code": 404, "message": "Channel not found"}},
+                    )
+                return
 
-    if not has_access:
         raise HTTPException(
             status_code=404,
             detail={"error": {"code": 404, "message": "Channel not found"}},
         )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A failing live probe must never be read as a grant.
+        logger.debug(f"channel access probe failed: {type(exc).__name__}")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {
+                    "code": 500,
+                    "message": "Failed to verify channel access",
+                }
+            },
+        ) from exc
 
 
 def _resolve_db() -> Any:
@@ -150,6 +250,10 @@ async def get_channel_ratchet(
 
 async def get_channel_ratchet_intervals(
     channel_id: str,
+    limit: Optional[int] = Query(None, ge=1, le=200),
+    offset: Optional[int] = Query(None, ge=0, le=100_000),
+    sort: Optional[str] = Query(None, max_length=32),
+    order: Optional[str] = Query(None, max_length=16),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Return every ratchet interval for a channel, newest first.
@@ -159,6 +263,9 @@ async def get_channel_ratchet_intervals(
     resolve historical ciphertext. Each entry carries the same fields as
     the active-interval endpoint's ``interval``.
     """
+    safe_limit, safe_offset = require_pagination(limit, offset)
+    safe_sort = require_sort(sort, RATCHET_SORT_FIELDS)
+    safe_order = require_order(order)
     cid = _parse_channel_id(channel_id)
     _require_channel_access(cid, current_user.user_id)
 
@@ -166,9 +273,19 @@ async def get_channel_ratchet_intervals(
     enabled = ratchet_encryption_licensed()
     manager = _resolve_manager(db)
     intervals = manager.snapshot_list(cid) if manager is not None else []
+    # stringify_snowflake_ids only converts id fields with str(), so ordering
+    # the raw snapshots by str(field) is identical to ordering the serialized
+    # ones. Sort first, then serialize only the requested page: a small page
+    # no longer rebuilds every fetched snapshot's dicts.
+    if safe_sort:
+        intervals.sort(
+            key=lambda item: str(item.get(safe_sort, "")),
+            reverse=(safe_order == "desc"),
+        )
+    page = intervals[safe_offset : safe_offset + safe_limit]
     return {
         "channel_id": str(cid),
-        "intervals": [_stringify_ids(item) for item in intervals],
+        "intervals": [_stringify_ids(item) for item in page],
         "enabled": enabled,
     }
 

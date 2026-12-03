@@ -30,12 +30,16 @@ from src.api.schemas.common import (
 )
 from src.core.events.snowflakes import stringify_snowflake_ids
 from .utils import check_host_restriction, require_admin_permission
+from ._audit import log_admin_mutation
 from src.core.dsar import (
     get_admin_requests,
     approve_request,
     deny_request,
     generate_manual,
 )
+from src.core.dsar.security import InvalidExportInput, validate_export_id
+
+from src.core.telemetry.scrubbing import redact_secrets
 
 router = APIRouter()
 
@@ -57,10 +61,37 @@ REQUEST_RESPONSE_COLUMNS = (
     "error_message",
 )
 
+# The detail read used ``SELECT *``, pulling ``storage_path`` (server
+# filesystem layout), ``checksum`` and ``metadata`` into the process on every
+# view even though ``_serialize_request`` never emits them. Project exactly the
+# allowlisted columns at the SQL boundary: fewer bytes off disk and no needless
+# copy of internal-only fields into the admin response path. Derived from the
+# allowlist so the projection can never drift from what the route serializes.
+_REQUEST_DETAIL_SQL = (
+    "SELECT " + ", ".join(REQUEST_RESPONSE_COLUMNS) + " FROM dsar_requests"
+)
+
+
+# Free-text columns served by both DSAR admin reads. Write-time scrubbing only
+# protects rows written after it landed; an older row can still carry a pasted
+# credential in its denial reason or processing error. Redact these fields on
+# read so a historical row cannot leak a secret to an authorized reviewer.
+# ``denial_reason`` is admin-entered free text and ``error_message`` is the
+# raw exception text of a failed generation. Both are stored verbatim, so a
+# credential in a historical row would survive write-time scrubbing and reach
+# every admin holding ``data_export.read``. Redact them on read, at the single
+# serializer shared by the list, detail and generate responses.
+_RESPONSE_TEXT_FIELDS = ("denial_reason", "error_message")
+
 
 def _serialize_request(row: dict) -> dict:
     record = dict(row or {})
     serialized = {key: record.get(key) for key in REQUEST_RESPONSE_COLUMNS}
+    for field in _RESPONSE_TEXT_FIELDS:
+        # Keep both guards: DEV checked allowlist membership, FIX skipped
+        # null values so the scrubber never receives ``None``.
+        if field in serialized and serialized[field] is not None:
+            serialized[field] = redact_secrets(serialized[field])
     # ``dsar_requests`` ids are 64-bit snowflakes (``generate_snowflake_id``),
     # so ``id``/``user_id``/``admin_id`` must cross the wire as decimal
     # strings — a JS Number rounds them past 2**53 and the admin UI would
@@ -79,7 +110,7 @@ def _get_request_or_404(request_id: int) -> dict:
             status_code=500,
             detail={"error": {"code": 500, "message": "Database not available"}},
         )
-    row = db.fetch_one("SELECT * FROM dsar_requests WHERE id = ?", (request_id,))
+    row = db.fetch_one(_REQUEST_DETAIL_SQL + " WHERE id = ?", (request_id,))
     if not row:
         raise HTTPException(
             status_code=404,
@@ -93,6 +124,22 @@ def _handle_value_error(exc: ValueError) -> HTTPException:
         status_code=400,
         detail={"error": {"code": 400, "message": str(exc)}},
     )
+
+
+def _handle_mutation_error(request_id: int, exc: ValueError) -> HTTPException:
+    """Map a DSAR mutation error to HTTP, preserving the 404 contract.
+
+    The DSAR core raises ``ValueError("DSAR request <id> not found")`` for a
+    missing row. The old route pre-flighted every mutation with a separate
+    ``SELECT *`` just to turn that into a 404; detecting it here keeps the same
+    status codes while removing one database round trip per mutation.
+    """
+    if f"DSAR request {request_id} not found" in str(exc):
+        return HTTPException(
+            status_code=404,
+            detail={"error": {"code": 404, "message": "Request not found"}},
+        )
+    return _handle_value_error(exc)
 
 
 @router.get(
@@ -112,7 +159,18 @@ async def list_data_exports(
     check_host_restriction(request)
     require_admin_permission(request, "data_export.read")
     try:
-        items = get_admin_requests(status=status, limit=limit, offset=offset)
+        # Project only the columns the response actually emits. Without this
+        # the list read was ``SELECT *`` and dragged ``storage_path``,
+        # ``checksum`` and ``metadata`` (server filesystem/object layout and
+        # integrity internals) across the DB boundary for every row, only for
+        # ``_serialize_request`` to discard them. Same allowlist as the detail
+        # read, so the projection cannot drift from the response shape.
+        items = get_admin_requests(
+            status=status,
+            limit=limit,
+            offset=offset,
+            columns=REQUEST_RESPONSE_COLUMNS,
+        )
     except Exception as e:
         logger.error(f"Admin data-export listing failed: {e}", exc_info=True)
         raise HTTPException(
@@ -146,21 +204,45 @@ async def approve_data_export(request: Request, request_id: SnowflakeIDParam):
     """Approve a pending DSAR request so the harvester can process it."""
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "data_export.process")
-    _get_request_or_404(int(request_id))
+    # The sibling GET binds this path id with ``parse_id`` and GENERATE with
+    # ``validate_export_id`` (also a parse_id gate). These destructive handlers
+    # used a bare ``int()`` instead: Python's int accepts Unicode decimal
+    # homoglyphs ("٤٢" -> 42), PEP 515 separators ("1_2" -> 12), signs,
+    # bools/floats and unbounded integers, so the same path segment was
+    # reinterpreted as a different id here than at every other step of the
+    # approval workflow. Bind through the one canonical ASCII snowflake gate
+    # before any mutation (fail closed).
     try:
-        await run_in_threadpool(approve_request, int(request_id), int(admin_id))
+        req_id = parse_id(request_id, "request_id")
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request ID"}},
+        )
+    try:
+        await run_in_threadpool(approve_request, req_id, int(admin_id))
     except ValueError as e:
-        raise _handle_value_error(e)
+        raise _handle_mutation_error(req_id, e)
     except Exception as e:
         logger.error(
-            f"Admin data-export approve failed for {request_id}: {e}",
+            f"Admin data-export approve failed for {req_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
-    logger.info(f"Admin {admin_id} approved data-export request {request_id}")
+    logger.info(f"Admin {admin_id} approved data-export request {req_id}")
+    # A DSAR approval is a privileged decision over another user's personal
+    # data: leave a queryable admin_audit_log row in addition to the DSAR
+    # hash-chained event written by the core.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.approve",
+        "dsar_request",
+        req_id,
+    )
     return SuccessResponse(success=True, message="Request approved")
 
 
@@ -171,23 +253,38 @@ async def deny_data_export(
     """Deny a pending DSAR request with a reason."""
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "data_export.process")
-    _get_request_or_404(int(request_id))
+    # Same boundary gate as approve/get/generate: never let bare ``int()``
+    # reinterpret a homoglyph/separator/signed/oversized id at this destructive
+    # endpoint. See approve_data_export for the full rationale.
     try:
-        await run_in_threadpool(
-            deny_request, int(request_id), int(admin_id), body.reason
+        req_id = parse_id(request_id, "request_id")
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request ID"}},
         )
+    try:
+        await run_in_threadpool(deny_request, req_id, int(admin_id), body.reason)
     except ValueError as e:
-        raise _handle_value_error(e)
+        raise _handle_mutation_error(req_id, e)
     except Exception as e:
         logger.error(
-            f"Admin data-export deny failed for {request_id}: {e}",
+            f"Admin data-export deny failed for {req_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
-    logger.info(f"Admin {admin_id} denied data-export request {request_id}")
+    logger.info(f"Admin {admin_id} denied data-export request {req_id}")
+    # Same forced privileged audit trail for the denial decision.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.deny",
+        "dsar_request",
+        req_id,
+    )
     return SuccessResponse(success=True, message="Request denied")
 
 
@@ -196,13 +293,19 @@ async def generate_data_export(request: Request, request_id: SnowflakeIDParam):
     """Manually trigger export generation for a pending/approved request."""
     check_host_restriction(request)
     admin_id = require_admin_permission(request, "data_export.process")
-    _get_request_or_404(int(request_id))
+    # Fail closed on the export id before doing any generation work: the core
+    # additionally binds the fetched row to this id (IDOR defence).
     try:
-        result = await run_in_threadpool(
-            generate_manual, int(request_id), int(admin_id)
+        req_id = validate_export_id(request_id, "request id")
+    except InvalidExportInput:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid request ID"}},
         )
+    try:
+        result = await run_in_threadpool(generate_manual, req_id, int(admin_id))
     except ValueError as e:
-        raise _handle_value_error(e)
+        raise _handle_mutation_error(req_id, e)
     except Exception as e:
         logger.error(
             f"Admin data-export generation failed for {request_id}: {e}",
@@ -217,4 +320,14 @@ async def generate_data_export(request: Request, request_id: SnowflakeIDParam):
             status_code=500,
             detail={"error": {"code": 500, "message": "Export generation failed"}},
         )
+    # Manual generation produces the full DSAR payload for a user: a bulk
+    # export must never complete without an attributable privileged-action
+    # row in the queryable admin audit trail.
+    log_admin_mutation(
+        request,
+        admin_id,
+        "data_export.generate",
+        "dsar_request",
+        req_id,
+    )
     return {"success": True, "request": _serialize_request(result)}

@@ -4,6 +4,7 @@ Markdown to HTML renderer using mistune.
 This module handles all markdown rendering with proper syntax highlighting.
 """
 
+import html as html_module
 import re
 from typing import List, Optional
 
@@ -33,17 +34,26 @@ except ImportError:  # pragma: no cover - exercises the fallback renderer only
 
 def _replace_dynamic_placeholders(text: str, conf: DocsConfig) -> str:
     """Replace dynamic placeholders in documentation content."""
+    # These values can originate from the client-controlled Host header and
+    # the substituted markdown is rendered with mistune's ``escape=False``
+    # (raw HTML allowed). HTML-escape them so a hostile value cannot inject
+    # markup/script into the rendered page. Normal URLs are unchanged.
+    base_url = html_module.escape(conf.base_url, quote=True)
+    websocket_url = html_module.escape(conf.websocket_url, quote=True)
+
     # Replace API base URL placeholders
-    text = text.replace("{{BASE_URL}}", conf.base_url)
-    text = text.replace("{{API_BASE_URL}}", conf.base_url)
+    text = text.replace("{{BASE_URL}}", base_url)
+    text = text.replace("{{API_BASE_URL}}", base_url)
 
     # Replace WebSocket URL placeholders
-    text = text.replace("{{WEBSOCKET_URL}}", conf.websocket_url)
-    text = text.replace("{{WS_URL}}", conf.websocket_url)
+    text = text.replace("{{WEBSOCKET_URL}}", websocket_url)
+    text = text.replace("{{WS_URL}}", websocket_url)
 
     if "{{VERSION}}" in text:
         app_config = get_app_config()
-        text = text.replace("{{VERSION}}", app_config["version"])
+        text = text.replace(
+            "{{VERSION}}", html_module.escape(str(app_config["version"]), quote=True)
+        )
 
     rate_limit_tokens = (
         "{{RATE_LIMIT_DEFAULT_ROWS}}",
@@ -132,6 +142,42 @@ def _replace_dynamic_placeholders(text: str, conf: DocsConfig) -> str:
     return text
 
 
+# The fallback renderer resolves bare link targets (e.g. "config-api.md")
+# against this fixed map. It is request-invariant but was rebuilt inside the
+# per-link callback -- one dict allocation per link on every fallback render.
+# Hoisted to module scope; every use is a read-only lookup, so rendered output
+# is byte-for-byte unchanged.
+_FALLBACK_PATH_MAPPINGS = {
+    "getting-started": "/getting-started",
+    "configuration": "/configuration",
+    "default-config": "/default-config",
+    "config-authentication": "/config-authentication",
+    "config-database": "/config-database",
+    "config-valkey": "/config-valkey",
+    "config-media": "/config-media",
+    "config-voice": "/config-voice",
+    "config-websocket": "/config-websocket",
+    "config-search": "/config-search",
+    "config-rate-limiting": "/config-rate-limiting",
+    "config-api": "/config-api",
+    "deployment": "/deployment",
+    "features": "/features",
+    "permissions": "/permissions",
+    "security": "/security",
+    "performance": "/performance",
+    "admin-access-tokens": "/admin-access-tokens",
+    "oauth-scopes": "/oauth-scopes",
+    "rate-limits": "/rate-limits",
+    "errors": "/errors",
+    "data-types": "/data-types",
+    "security-logout": "/security-logout",
+    "access-blocked": "/access-blocked",
+    "api/index": "/reference",
+    "websocket/index": "/websocket",
+    "end-user/getting-started": "/end-user/getting-started",
+}
+
+
 def _convert_markdown_links(text: str, conf: DocsConfig, current_path: str = "") -> str:
     """Convert markdown links to proper HTML links."""
     link_pattern = r"\[([^\]]+)\]\(([^)]+)\)"
@@ -159,38 +205,8 @@ def _convert_markdown_links(text: str, conf: DocsConfig, current_path: str = "")
         if link_url.startswith("/"):
             return f'<a href="{conf.path}{link_url}">{link_text}</a>'
 
-        path_mappings = {
-            "getting-started": "/getting-started",
-            "configuration": "/configuration",
-            "default-config": "/default-config",
-            "config-authentication": "/config-authentication",
-            "config-database": "/config-database",
-            "config-valkey": "/config-valkey",
-            "config-media": "/config-media",
-            "config-voice": "/config-voice",
-            "config-websocket": "/config-websocket",
-            "config-search": "/config-search",
-            "config-rate-limiting": "/config-rate-limiting",
-            "config-api": "/config-api",
-            "deployment": "/deployment",
-            "features": "/features",
-            "permissions": "/permissions",
-            "security": "/security",
-            "performance": "/performance",
-            "admin-access-tokens": "/admin-access-tokens",
-            "oauth-scopes": "/oauth-scopes",
-            "rate-limits": "/rate-limits",
-            "errors": "/errors",
-            "data-types": "/data-types",
-            "security-logout": "/security-logout",
-            "access-blocked": "/access-blocked",
-            "api/index": "/reference",
-            "websocket/index": "/websocket",
-            "end-user/getting-started": "/end-user/getting-started",
-        }
-
-        if normalized_link in path_mappings:
-            link_url = path_mappings[normalized_link]
+        if normalized_link in _FALLBACK_PATH_MAPPINGS:
+            link_url = _FALLBACK_PATH_MAPPINGS[normalized_link]
         elif normalized_link.startswith("api/"):
             link_url = f"/reference/{normalized_link[4:]}"
         elif normalized_link.startswith("websocket/"):
@@ -241,17 +257,31 @@ def _demote_title_heading(text: str) -> str:
 LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 
 
+# The routes are fixed once the docs router is imported. ``_rewrite_doc_links``
+# resolves every markdown link on a page, so rebuilding this set (~100 routes
+# plus a router import) per link was the dominant cost of a cold page render.
+# Cache the first non-empty result; an empty result (router not yet importable)
+# is deliberately not cached so a later render can retry.
+_known_routes_cache: Optional[set[str]] = None
+
+
 def _known_doc_routes() -> set[str]:
     """Paths the docs router actually serves, or empty when unavailable."""
+    global _known_routes_cache
+    if _known_routes_cache is not None:
+        return _known_routes_cache
     try:
         from .router import router as docs_router
     except Exception:  # the renderer must stay usable without the router
         return set()
-    return {
+    routes = {
         route.path
         for route in getattr(docs_router, "routes", [])
         if getattr(route, "path", "").startswith("/")
     }
+    if routes:
+        _known_routes_cache = routes
+    return routes
 
 
 _ROUTE_TEMPLATES: dict[str, re.Pattern[str]] = {}
@@ -418,6 +448,60 @@ def _rewrite_doc_links(text: str, conf: DocsConfig, source_dir: str = "") -> str
     return "\n".join(lines)
 
 
+# Building a mistune Markdown instance wires up all the plugins and their
+# regexes on every call. It is safe to reuse one instance for every render, so
+# construct it once lazily instead of per page.
+_markdown_renderer = None
+
+
+def _get_markdown_renderer():
+    """Return the shared mistune renderer, creating it on first use."""
+    global _markdown_renderer
+    if not MISTUNE_AVAILABLE:
+        return None
+    if _markdown_renderer is None:
+        assert mistune is not None
+        from mistune.renderers.html import escape_text, safe_entity
+
+        class _CopyButtonRenderer(mistune.HTMLRenderer):
+            """Add the copy affordance the fallback renderer already emits.
+
+            Every curl/JSON example on the API reference pages is a fenced code
+            block. The fallback path wraps those in ``.code-block`` with a
+            ``.copy-btn`` button (styled in theme.py and wired up in
+            serving.py), but mistune -- the path actually used in production --
+            emitted a bare ``<pre><code>``. That left the samples without a
+            copy button and the existing CSS/JS handler with nothing to act on.
+            Keep mistune's own escaping so a fence can never inject markup.
+            """
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._code_block_id = 0
+
+            def block_code(self, code, info=None):
+                lang = safe_entity(info.strip()).split(None, 1)[0] if info else ""
+                # A shared, monotonically increasing counter keeps ids unique
+                # both within a page and across the cached renderer's lifetime,
+                # so data-target always resolves to exactly one code block.
+                self._code_block_id += 1
+                code_id = f"code-{self._code_block_id}"
+                lang_class = f' class="language-{lang}"' if lang else ""
+                return (
+                    '<div class="code-block">'
+                    f'<button class="copy-btn" data-target="{code_id}">Copy</button>'
+                    f'<pre><code id="{code_id}"{lang_class}>'
+                    f"{escape_text(code)}</code></pre></div>\n"
+                )
+
+        _markdown_renderer = mistune.create_markdown(
+            escape=False,  # pages embed generated HTML rows
+            renderer=_CopyButtonRenderer(escape=False),
+            plugins=["strikethrough", "footnotes", "table", "task_lists"],
+        )
+    return _markdown_renderer
+
+
 def markdown_to_html(
     markdown_content: str,
     title: str,
@@ -444,10 +528,7 @@ def markdown_to_html(
         # while looking like a styling problem. create_markdown accepts these
         # string names and raises on an unknown one, so this cannot fail
         # silently again.
-        markdown = mistune.create_markdown(
-            escape=False,  # pages embed generated HTML rows
-            plugins=["strikethrough", "footnotes", "table", "task_lists"],
-        )
+        markdown = _get_markdown_renderer()
         html_content = markdown(markdown_content)
     else:
         # Fallback to basic rendering if mistune is not available

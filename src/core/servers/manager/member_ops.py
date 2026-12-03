@@ -8,21 +8,70 @@ from ..exceptions import (
     ServerNotFoundError,
     OwnerCannotLeaveError,
     MemberNotFoundError,
+    ServerAccessDeniedError,
 )
 from .protocol import ServerProtocol
+
+# The per-viewer roster page is one of the hottest member reads: presence,
+# gateway fan-out, websocket handlers and REST all page the same server roster
+# many times in a single request.  Memoise that page briefly, with a key that
+# is explicitly partitioned by the requesting credential.
+#
+# Three invariants shape this cache (pinned by
+# tests/servers/test_core_roster_read_cache.py):
+#  * the membership gate runs on EVERY call, OUTSIDE and BEFORE the cached
+#    loader.  A warm (even poisoned) page can never turn a would-be denial
+#    into a 200 for a user who is not a member.
+#  * the key carries ``user_id`` as its own bounded segment, so one viewer's
+#    page is never replayed to another credential.
+#  * every roster-changing mutation drops this namespace immediately through
+#    ``CacheOpsMixin._invalidate_roster_caches`` instead of waiting out the
+#    short TTL.
+_ROSTER_CACHE_PREFIX = "srv_roster"
+_ROSTER_CACHE_TTL = 20
+
+
+def _roster_cache_key(
+    _self: "MemberOpsMixin",
+    user_id: SnowflakeID,
+    server_id: SnowflakeID,
+    limit: int = 100,
+    after_id: Optional[SnowflakeID] = None,
+) -> str:
+    """Build a bounded, credential-partitioned key for a roster page.
+
+    The ``@cached`` decorator passes the bound instance first to custom
+    builders; ``self`` is intentionally ignored so entries are shared across
+    manager instances (the credential lives in ``user_id``, not the object).
+    """
+    return (
+        f"{_ROSTER_CACHE_PREFIX}:{int(user_id)}:{int(server_id)}:"
+        f"{int(limit)}:{int(after_id) if after_id else 0}"
+    )
 
 
 class MemberOpsMixin(ServerProtocol):
     """Mixin for member operations."""
 
     def _is_member(self, server_id: SnowflakeID, user_id: SnowflakeID) -> bool:
+        from .member_presence_cache import (
+            _MISS as _PRESENCE_MISS,
+            get_cached_is_member,
+            prime_is_member,
+        )
+
+        cached = get_cached_is_member(self._db, server_id, user_id)
+        if cached is not _PRESENCE_MISS:
+            return cached
+
         row = self._db.fetch_one(
             "SELECT 1 FROM srv_members WHERE server_id = ? AND user_id = ?",
             (server_id, user_id),
         )
-        return row is not None
+        verdict = row is not None
+        prime_is_member(self._db, server_id, user_id, verdict)
+        return verdict
 
-    @cached(ttl=30, prefix="server_members")
     def get_members(
         self,
         user_id: SnowflakeID,
@@ -30,11 +79,30 @@ class MemberOpsMixin(ServerProtocol):
         limit: int = 100,
         after_id: Optional[SnowflakeID] = None,
     ) -> List[Member]:
+        """Return a page of the server roster to an authorized member.
+
+        The membership check is deliberately OUTSIDE the cached loader: it is
+        an authorization boundary and must run on every call before any cache
+        tier is consulted.  A cached page therefore cannot keep granting roster
+        access to a user who has since left or been removed from the server.
+        """
         if not self._is_member(server_id, user_id):
-            from ..exceptions import ServerAccessDeniedError
-
             raise ServerAccessDeniedError("Not a member of this server")
+        return self._get_members_cached(user_id, server_id, limit, after_id)
 
+    @cached(
+        ttl=_ROSTER_CACHE_TTL,
+        prefix=_ROSTER_CACHE_PREFIX,
+        key_builder=_roster_cache_key,
+        single_flight=True,
+    )
+    def _get_members_cached(
+        self,
+        user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        limit: int,
+        after_id: Optional[SnowflakeID],
+    ) -> List[Member]:
         # Clamp from below too: SQLite treats LIMIT -1 as *unlimited*, so a
         # negative limit would bypass the page cap and dump the whole list.
         limit = max(0, min(limit, 999))
@@ -79,6 +147,26 @@ class MemberOpsMixin(ServerProtocol):
         server_id: SnowflakeID,
         exclude_user_id: Optional[SnowflakeID] = None,
     ) -> List[SnowflakeID]:
+        """Return the server's member user ids, memoized for the fan-out burst.
+
+        Gateway routing, presence/typing, voice and REST call this for the same
+        server many times per event.  A bounded, short-TTL L0 collapses the
+        repeated reads; the key carries both the server and the exclude filter
+        so one audience can never be served for another.  A miss (or any cache
+        error) recomputes from the authoritative ``srv_members`` table, so the
+        cache can never synthesize or widen a recipient set.  Every membership
+        mutation drops the namespace through the shared funnel.
+        """
+        from .member_id_cache import (
+            _MISS as _MEMBER_IDS_MISS,
+            get_cached_member_user_ids,
+            prime_member_user_ids,
+        )
+
+        cached = get_cached_member_user_ids(server_id, exclude_user_id)
+        if cached is not _MEMBER_IDS_MISS:
+            return cached
+
         query = "SELECT user_id FROM srv_members WHERE server_id = ?"
         params: List[SnowflakeID] = [server_id]
 
@@ -87,9 +175,31 @@ class MemberOpsMixin(ServerProtocol):
             params.append(exclude_user_id)
 
         rows = self._db.fetch_all(query, tuple(params))
-        return [row["user_id"] for row in rows]
+        result = [row["user_id"] for row in rows]
+        prime_member_user_ids(server_id, exclude_user_id, result)
+        return result
 
     def get_all_shared_member_ids(self, user_id: SnowflakeID) -> List[SnowflakeID]:
+        """Return every user sharing a server with ``user_id``, memoized.
+
+        Presence broadcasts, the presence-read gate, disconnect typing cleanup
+        and profile visibility all ask for this same audience for the same
+        subject in a burst.  The answer only changes on a membership write, so
+        a bounded short-TTL L0 collapses the repeated self-join.  The key is the
+        subject alone (the query has no other input), so one user's audience can
+        never be served for another; a miss/error recomputes from the
+        authoritative ``srv_members`` table and never widens the set.
+        """
+        from .shared_member_cache import (
+            _MISS as _SHARED_MEMBERS_MISS,
+            get_cached_shared_member_ids,
+            prime_shared_member_ids,
+        )
+
+        cached = get_cached_shared_member_ids(user_id)
+        if cached is not _SHARED_MEMBERS_MISS:
+            return cached
+
         rows = self._db.fetch_all(
             """SELECT DISTINCT m2.user_id
                FROM srv_members m1
@@ -97,7 +207,9 @@ class MemberOpsMixin(ServerProtocol):
                WHERE m1.user_id = ? AND m2.user_id != ?""",
             (user_id, user_id),
         )
-        return [row["user_id"] for row in rows]
+        result = [row["user_id"] for row in rows]
+        prime_shared_member_ids(user_id, result)
+        return result
 
     def is_timed_out(self, user_id: SnowflakeID, server_id: SnowflakeID) -> bool:
         member = self.get_member(server_id, user_id)
@@ -120,15 +232,34 @@ class MemberOpsMixin(ServerProtocol):
         if not member:
             raise MemberNotFoundError("Not a member of this server")
 
-        self._db.execute(
-            "DELETE FROM srv_member_roles WHERE member_id = ?",
-            (member.id,),
+        # SECURITY: the role-grant deletion and the membership deletion used
+        # to be separate autocommit writes (SQLite runs with isolation_level=None).
+        # A failure after the role grants were deleted left the member in the
+        # server with none of their grants -- a half-applied leave. Hold both
+        # deletions in ONE transaction so a failed write rolls both back. DB
+        # doubles without transaction control keep the legacy autocommit path.
+        supports_txn = (
+            hasattr(self._db, "begin_transaction")
+            and hasattr(self._db, "commit")
+            and hasattr(self._db, "rollback")
         )
-
-        self._db.execute(
-            "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
-            (server_id, user_id),
-        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            self._db.execute(
+                "DELETE FROM srv_member_roles WHERE member_id = ?",
+                (member.id,),
+            )
+            self._db.execute(
+                "DELETE FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (server_id, user_id),
+            )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
         if self._messaging:
             try:

@@ -8,6 +8,8 @@ F6: Redeeming an exhausted invite (uses >= max_uses) must return
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -106,8 +108,8 @@ async def test_f5_delete_falls_back_to_zero_only_when_invite_has_none(caplog):
     assert emitted["server_id"] == 0
 
 
-async def test_f6_exhausted_invite_join_returns_410_generic():
-    """Exhausted invite via the join route maps to 410, generic body (F6)."""
+async def test_f6_exhausted_invite_join_returns_uniform_404():
+    """Exhausted invite via the join route is indistinguishable from missing."""
     mixin = _mixin()
 
     class FakeServers:
@@ -118,33 +120,49 @@ async def test_f6_exhausted_invite_join_returns_410_generic():
                 current_uses=5,
             )
 
-    with patch.object(api, "get_servers", return_value=FakeServers()):
+    # The shared guess budget fails closed when no limiter store is wired up;
+    # a 429 here would mask the invite-state mapping under test. Stub the
+    # budget to allow so the exhausted-code 404 is actually exercised.
+    with (
+        patch.object(api, "get_servers", return_value=FakeServers()),
+        patch(
+            "src.api.routes.channels.invites.check_rate_limit",
+            return_value=(True, 10),
+        ),
+    ):
         with pytest.raises(HTTPException) as ei:
             await mixin._join_server_via_invite("EXHAUST1", _user())
 
-    assert ei.value.status_code == 410
-    body = ei.value.detail
-    assert body["error"]["code"] == 410
-    assert body["error"]["message"] == "Invite is no longer usable"
+    assert ei.value.status_code == 404
+    body = cast(dict[str, Any], ei.value.detail)
+    assert body["error"]["code"] == 404
+    assert body["error"]["message"] == "Invite not found or expired"
     # No internal counters or raw exception text leaked.
     assert "5" not in body["error"]["message"]
     assert "max" not in body["error"]["message"].lower()
 
 
 async def test_f6_sibling_invite_errors_map_honestly():
-    """Revoked/not-found -> 404, expired -> 410, all with generic bodies."""
+    """Every unusable invite state maps to the same 404, generic body."""
     from src.api.routes.exception_mapping import map_invite_join_error
 
     with pytest.raises(HTTPException) as ei:
         map_invite_join_error(srv.InviteNotFoundError("Invite not found"))
     assert ei.value.status_code == 404
-    assert ei.value.detail["error"]["message"] == "Invite not found or expired"
+    assert (
+        cast(dict[str, Any], ei.value.detail)["error"]["message"]
+        == "Invite not found or expired"
+    )
 
     with pytest.raises(HTTPException) as ei:
         map_invite_join_error(
             srv.InviteExpiredError("Invite has expired", expired_at=12345)
         )
-    assert ei.value.status_code == 410
+    assert ei.value.status_code == 404
+    assert (
+        cast(dict[str, Any], ei.value.detail)["error"]["message"]
+        == "Invite not found or expired"
+    )
     assert "12345" not in str(ei.value.detail)
 
 

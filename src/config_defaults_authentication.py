@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any, Dict
 
 
-def get_authentication_defaults(home_dir: Path) -> Dict[str, Any]:
+def get_authentication_defaults(data_dir: Path) -> Dict[str, Any]:
     """Return the default ``authentication`` configuration block.
 
     Args:
-        home_dir: The application home directory, used as the base path for
-            log files and export storage.
+        data_dir: The platform data base directory used for log files and
+            export storage.
 
     Returns:
         A dictionary containing all authentication configuration defaults.
@@ -44,7 +44,7 @@ def get_authentication_defaults(home_dir: Path) -> Dict[str, Any]:
             "hard_freeze": True,
             "anonymize_content": True,
             "audit_log": {
-                "file_path": str(home_dir / "data" / "deletion_log.jsonl"),
+                "file_path": str(data_dir / "deletion_log.jsonl"),
                 "hash_chain_enabled": True,
                 "backup_to_s3": True,
                 "s3_backup_path": "audit/deletions/log_backup.jsonl",
@@ -75,14 +75,14 @@ def get_authentication_defaults(home_dir: Path) -> Dict[str, Any]:
             "max_export_size_mb": 500,
             "retention_days": 7,
             "pending_expiry_days": 30,
-            "local_path": str(home_dir / "data" / "exports" / "dsar"),
+            "local_path": str(data_dir / "exports" / "dsar"),
             "s3_path_prefix": "dsar-exports",
             "rate_limit": {
                 "requests": 1,
                 "window_seconds": 86400,
             },
             "audit_log": {
-                "file_path": str(home_dir / "data" / "dsar_audit_log.jsonl"),
+                "file_path": str(data_dir / "dsar_audit_log.jsonl"),
                 "hash_chain_enabled": True,
                 "backup_to_s3": True,
                 "s3_backup_path": "audit/dsar/log_backup.jsonl",
@@ -105,6 +105,9 @@ def get_authentication_defaults(home_dir: Path) -> Dict[str, Any]:
         "sessions": {
             "token_bytes": 32,
             "expire_hours": 168,
+            # Absolute ceiling from session creation. Idle extension may
+            # move expires_at forward, but no session may outlive this.
+            "absolute_timeout_hours": 720,
             "max_per_user": 10,
             "extend_on_activity": True,
             "extend_threshold_hours": 24,

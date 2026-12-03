@@ -206,7 +206,9 @@ class TestTelemetryModule:
 
         sql, params = mock_db.fetch_all.call_args.args
         assert "endpoint LIKE ? ESCAPE '\\'" in sql
-        assert params[0] == "/api/v1/users/%/a\\_b"
+        # The bucket-size parameters precede the endpoint filter in the
+        # aggregate query, so check the escaped value is present anywhere.
+        assert "/api/v1/users/%/a\\_b" in params
 
     def test_get_response_time_history_empty(self, telemetry_module, mock_db):
         """Test getting history when no data exists."""
@@ -225,18 +227,11 @@ class TestTelemetryModule:
         boundary = 1704067200000
         bucket_ms = 5 * 60 * 1000  # 5 minutes
 
+        # The SQL query returns one aggregate row per bucket (newest first),
+        # not the raw measurements that used to be bucketed in Python.
         mock_db.fetch_all.return_value = [
-            {"timestamp": boundary, "response_time_ms": 10, "status_code": 200},
-            {
-                "timestamp": boundary + 1000,
-                "response_time_ms": 20,
-                "status_code": 200,
-            },
-            {
-                "timestamp": boundary + bucket_ms,
-                "response_time_ms": 30,
-                "status_code": 200,
-            },
+            {"bucket": boundary + bucket_ms, "count": 1, "avg_ms": 30.0, "errors": 0},
+            {"bucket": boundary, "count": 2, "avg_ms": 15.0, "errors": 0},
         ]
 
         history = telemetry_module.get_response_time_history(

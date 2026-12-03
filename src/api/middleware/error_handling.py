@@ -17,6 +17,9 @@ import utils.logger as logger
 
 from src.core.security.errors import SecurityRejection
 
+from .request_context import cached_is_self_test
+from .logging import _safe_log_path
+
 try:
     from utils.logger import sanitize_log_message
 except ImportError:
@@ -162,9 +165,7 @@ def _debug_detail_allowed(request: Any) -> bool:
     except Exception:
         return False
     try:
-        import src.api as api
-
-        return bool(api.is_self_test_request(request))
+        return bool(cached_is_self_test(request))
     except Exception:
         return False
 
@@ -215,6 +216,33 @@ def _safe_error_message(
     return _generic_message_for_exception(exc, status_code)
 
 
+def _redact_validation_error_inputs(errors: Any) -> list:
+    """Return Pydantic validation errors safe to write to the server log.
+
+    ``exc.errors()`` embeds the rejected request value under ``input``.  On
+    auth endpoints that value is a password, reset token or 2FA code.  The
+    shared ``sanitize_log_message`` keyword patterns cannot mask it because
+    the dict key is ``input`` (not ``password``/``token``), so the raw secret
+    would otherwise be persisted verbatim (CWE-532).  Drop the submitted value
+    while keeping the diagnostic ``type``/``loc``/``msg`` fields.  ``ctx`` can
+    echo the same value via a custom validator, so it is scrubbed too; any
+    unexpected shape is omitted outright rather than logged verbatim (fail
+    closed).
+    """
+    safe: list = []
+    if not isinstance(errors, (list, tuple)):
+        return safe
+    for error in errors:
+        if not isinstance(error, dict):
+            continue
+        scrubbed = dict(error)
+        for key in ("input", "ctx"):
+            if key in scrubbed:
+                scrubbed[key] = "<redacted>"
+        safe.append(scrubbed)
+    return safe
+
+
 def _merge_error_headers(
     cors_headers: Dict[str, str], exc_headers: Optional[Mapping[str, str]]
 ) -> Dict[str, str]:
@@ -230,52 +258,101 @@ def format_error_response(code: int, message: str, debug: bool = False) -> dict:
     return {"error": {"code": code, "message": safe_message}}
 
 
+# Mirrors the safe fallback in ``src.api.config.get_api_config``: an omitted
+# allowlist is never treated as "allow any origin".
+_DEFAULT_ERROR_CORS_ORIGINS = [
+    "https://plexichat.com",
+    "https://app.plexichat.com",
+    "https://api.plexichat.com",
+    "https://www.plexichat.com",
+]
+_DEFAULT_ERROR_CORS_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "Accept",
+    "X-API-Access-Token",
+    "X-Plexichat-Request",
+]
+_DEFAULT_ERROR_CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+
 def _get_cors_headers(request: Request) -> dict:
-    """Get CORS headers for error responses."""
-    cors_allow_headers = [
-        "Authorization",
-        "Content-Type",
-        "Accept",
-        "X-API-Access-Token",
-        "X-Plexichat-Request",
-    ]
-    cors_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    """Build CORS headers for error responses using the configured policy.
+
+    Error responses must obey the same CORS rules as successful responses.
+    The old helper defaulted an omitted ``cors_origins`` to ``["*"]`` and
+    reflected whatever was listed verbatim, so a deployment that never set an
+    allowlist granted ``Access-Control-Allow-Origin: *`` *together with*
+    ``Access-Control-Allow-Credentials: true`` on every 4xx/5xx -- the exact
+    combination the API config rejects at build time. Apply the same wildcard
+    hardening here and fail closed whenever the effective policy is unclear.
+    """
+    cors_origins = list(_DEFAULT_ERROR_CORS_ORIGINS)
+    cors_allow_headers = list(_DEFAULT_ERROR_CORS_HEADERS)
+    cors_methods = list(_DEFAULT_ERROR_CORS_METHODS)
+    allow_credentials = False  # fail closed until configuration says otherwise
+    allow_wildcard = False
     try:
-        api_conf = config.get("api", {})
-        cors_origins = api_conf.get("cors_origins", ["*"])
-        cors_allow_headers = api_conf.get(
-            "cors_allow_headers",
-            [
-                "Authorization",
-                "Content-Type",
-                "Accept",
-                "X-API-Access-Token",
-                "X-Plexichat-Request",
-            ],
-        )
-        cors_methods = api_conf.get(
-            "cors_allow_methods", ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
-        )
+        api_conf = config.get("api", {}) or {}
+        raw_origins = api_conf.get("cors_origins")
+        if raw_origins:
+            # A string is a single origin; a sequence is the allowlist. Any
+            # other shape is treated as empty (fail closed).
+            if isinstance(raw_origins, str):
+                cors_origins = [raw_origins]
+            elif isinstance(raw_origins, (list, tuple)):
+                cors_origins = list(raw_origins)
+            else:
+                cors_origins = []
+        configured_headers = api_conf.get("cors_allow_headers")
+        if configured_headers:
+            cors_allow_headers = list(configured_headers)
+        configured_methods = api_conf.get("cors_allow_methods")
+        if configured_methods:
+            cors_methods = list(configured_methods)
+        allow_credentials = bool(api_conf.get("cors_allow_credentials", True))
+        allow_wildcard = bool(api_conf.get("allow_wildcard_cors", False))
     except Exception:
         # Error handling must fail closed if configuration cannot be read;
         # reflecting an arbitrary Origin with credentials would weaken the
         # authentication/CSRF boundary precisely during failures.
         cors_origins = []
+        allow_credentials = False
 
-    origin = request.headers.get("origin", "")
+    # Mirror ``get_api_config``'s wildcard hardening: a wildcard is useless
+    # unless explicitly opted into, and may never carry credentials (it would
+    # otherwise let any site read credentialed error responses cross-origin).
+    has_wildcard = any(isinstance(o, str) and o.strip() == "*" for o in cors_origins)
+    if has_wildcard and (not allow_wildcard or allow_credentials):
+        return {}
+    if has_wildcard:
+        allow_credentials = False
 
-    # Wildcard origins are never reflected when credentials are enabled.
-    # Only an explicitly configured origin may receive credentialed errors.
-    is_allowed = bool(origin) and origin in cors_origins
+    allowed = {
+        o.strip().rstrip("/")
+        for o in cors_origins
+        if isinstance(o, str) and o.strip() and o.strip() != "*"
+    }
 
-    if is_allowed:
-        return {
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-            "Access-Control-Allow-Methods": ", ".join(cors_methods),
-            "Access-Control-Allow-Headers": ", ".join(cors_allow_headers),
-        }
-    return {}
+    raw_origin = request.headers.get("origin", "")
+    if not raw_origin or not isinstance(raw_origin, str):
+        return {}
+    origin = raw_origin.strip().rstrip("/")
+
+    common_headers = {
+        "Access-Control-Allow-Methods": ", ".join(cors_methods),
+        "Access-Control-Allow-Headers": ", ".join(cors_allow_headers),
+    }
+    if has_wildcard:
+        # Anonymous wildcard: a literal '*' is safe precisely because no
+        # credentials are attached.
+        return {"Access-Control-Allow-Origin": "*", **common_headers}
+    if origin not in allowed:
+        return {}
+    headers = {"Access-Control-Allow-Origin": origin, **common_headers}
+    if allow_credentials:
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return headers
 
 
 class ErrorHandlingMiddleware:
@@ -395,10 +472,8 @@ class ErrorHandlingMiddleware:
             # Check for self-test debug mode (uses centralized validation)
             include_traceback = False
 
-            import src.api as api
-
             selftest_config = config.get("selftest", {})
-            is_selftest = api.is_self_test_request(request)
+            is_selftest = cached_is_self_test(request)
 
             if selftest_config.get("capture_stack_traces", True) and is_selftest:
                 if request.headers.get("X-Plexichat-SelfTest-Debug") == "true":
@@ -432,8 +507,13 @@ def setup_exception_handlers(app: FastAPI):
         address, so it goes to the log and never to the client.
         """
         headers = _get_cors_headers(request)
+        # SECURITY: the resolved path can carry a credential in a path segment
+        # (notably the live webhook token in ``POST /webhooks/{id}/{token}``).
+        # Route it through the same redactor the access log uses so an error
+        # handler can never write that secret to the log sink.
         logger.warning(
-            f"Security rejection on {request.method} {request.url.path}: "
+            f"Security rejection on {request.method} "
+            f"{_safe_log_path(request.scope, request.url.path)}: "
             f"{type(exc).__name__} code={exc.code} detail={exc}"
         )
         error: Dict[str, Any] = {
@@ -512,8 +592,19 @@ def setup_exception_handlers(app: FastAPI):
 
         # Log validation detail server-side only; clients get a generic,
         # stable message (M6) so field names/paths/validators never leak.
+        # SECURITY: exc.errors()['input'] holds the raw rejected value (a
+        # password/token/code on auth routes). Redact it before logging so the
+        # credential never reaches the log sink.
+        # SECURITY: ``request.url.path`` is the *resolved* path. A rejected
+        # webhook execution carries the live webhook token in its final path
+        # segment; writing it verbatim here bypasses the access-log redactor
+        # and leaks the credential on every validation failure. Use the shared
+        # redactor (route template when available, token segment masked when
+        # not) so this error path fails closed as well.
         logger.warning(
-            f"Validation error on {request.method} {request.url.path}: {errors}"
+            f"Validation error on {request.method} "
+            f"{_safe_log_path(request.scope, request.url.path)}: "
+            f"{_redact_validation_error_inputs(errors)}"
         )
         # SECURITY: Do not read/log full request body to avoid memory DOS
 

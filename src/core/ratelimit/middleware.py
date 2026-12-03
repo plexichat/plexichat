@@ -5,6 +5,8 @@ FastAPI middleware for rate limiting.
 import hashlib
 import re
 import threading
+import time
+from functools import lru_cache
 from typing import Optional, Dict, Callable, Any
 
 from fastapi import Request
@@ -12,7 +14,24 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp
 
 import utils.config as config
+from src.core.config import VersionedConfigSnapshot, config_source_version
 from src.utils.net import get_client_ip
+
+from .manager.principals import resolve_credential_principal
+from .manager.results import create_store_unavailable_result
+
+
+def _log_limiter_failure(exc: Exception) -> None:
+    """Report a limiter-wide failure; never break the denial path."""
+    try:
+        import utils.logger as logger
+
+        logger.critical(
+            "rate-limit decision failed, failing closed (denying request): %s",
+            exc,
+        )
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +65,12 @@ _UUID_RE = re.compile(
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _HEXISH_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+
+# ``extract_route_info`` normalizes attacker-controlled paths on every
+# rate-limited request (often twice, in both the auth and limiter middleware).
+# The duplicate-slash pattern and flags never vary, so compile it once at
+# import instead of paying a regex-cache lookup on each request.
+_DUPLICATE_SLASH_RE = re.compile(r"/{2,}")
 
 _unknown_lock = threading.Lock()
 # Insertion-ordered set of distinct normalized unknown routes (py3.7+ dict).
@@ -94,6 +119,52 @@ def _register_unknown_route(candidate: str, method: str) -> str:
 
 _DEFAULT_API_PREFIX = "/api/v1"
 
+# ``extract_route_info`` runs on every rate-limited request (frequently twice:
+# once in the auth middleware and once in the rate-limit middleware). The API
+# prefix is static until configuration changes, but resolving it used to read
+# ``utils.config`` and rebuild the normalized string on each of those calls.
+# Serve it from a versioned snapshot keyed on the config loader identity plus
+# the config file's mtime/size (``config_source_version``), with a short
+# staleness ceiling so the hot path skips even the version-check stat between
+# checks. A ``config.setup()`` or an on-disk edit moves the version; the raw
+# setting is folded in too so in-memory reloads are observed within the ceiling.
+_API_PREFIX_MAX_AGE_SECONDS = 5.0
+
+
+def _api_prefix_setting() -> str:
+    """Return the raw configured prefix (defensive, never raises)."""
+    try:
+        prefix = config.get("api", {}).get("api_prefix", _DEFAULT_API_PREFIX)
+        return prefix or _DEFAULT_API_PREFIX
+    except Exception:
+        return _DEFAULT_API_PREFIX
+
+
+def _load_api_prefix() -> str:
+    """Normalize the configured prefix once per config version (cache miss)."""
+    try:
+        prefix = config.get("api", {}).get("api_prefix", _DEFAULT_API_PREFIX)
+        return (prefix or _DEFAULT_API_PREFIX).rstrip("/") or _DEFAULT_API_PREFIX
+    except Exception:
+        return _DEFAULT_API_PREFIX
+
+
+def _api_prefix_version():
+    """Version token: loader identity, file mtime/size, and the raw setting."""
+    return config_source_version(repr(_api_prefix_setting()))
+
+
+_api_prefix_snapshot = VersionedConfigSnapshot(
+    _load_api_prefix,
+    version_fn=_api_prefix_version,
+    max_age=_API_PREFIX_MAX_AGE_SECONDS,
+)
+
+
+def invalidate_api_prefix_cache() -> None:
+    """Drop the cached prefix so the next access resolves it again."""
+    _api_prefix_snapshot.invalidate()
+
 
 def _resolve_api_prefix() -> str:
     """Resolve the configurable API prefix, falling back to the default.
@@ -101,13 +172,11 @@ def _resolve_api_prefix() -> str:
     ``extract_route_info``'s route tables are keyed on the default prefix.
     An operator that renames ``api.api_prefix`` would otherwise miss every
     strict per-route cap (login/register/2FA/password-reset) and silently
-    fall back to the generic default limit.
+    fall back to the generic default limit. The value is served from a
+    versioned snapshot: a new ``config.setup()`` or an on-disk config edit
+    moves the version and forces a rebuild on the next check.
     """
-    try:
-        prefix = config.get("api", {}).get("api_prefix", _DEFAULT_API_PREFIX)
-        return (prefix or _DEFAULT_API_PREFIX).rstrip("/") or _DEFAULT_API_PREFIX
-    except Exception:
-        return _DEFAULT_API_PREFIX
+    return _api_prefix_snapshot.snapshot()
 
 
 # Common routes for fast lookup (without regex)
@@ -248,7 +317,7 @@ def extract_route_info(path: str, method: str) -> tuple:
     if not path.startswith("/"):
         path = "/" + path
     # Collapse duplicate slashes and drop a trailing slash (except root).
-    path = re.sub(r"/{2,}", "/", path)
+    path = _DUPLICATE_SLASH_RE.sub("/", path)
     if len(path) > 1 and path.endswith("/"):
         path = path[:-1]
     # Hard cap on raw path length before any further processing.
@@ -289,6 +358,38 @@ def extract_route_info(path: str, method: str) -> tuple:
         normalized = normalized[:MAX_ROUTE_LENGTH]
     candidate = f"{method} {normalized}"
     return _register_unknown_route(candidate, method), resource_id, webhook_id
+
+
+# ``extract_route_info`` scans the whole compiled-route table (and, for unknown
+# paths, contends on the process-wide unknown-route lock). The ASGI middleware
+# used to pay that cost on *every* request even though the answer is a pure
+# function of (path, method, api_prefix). The manager boundary already memoizes
+# its own re-canonicalization (``route_keys``); this is the missing first half.
+#
+# The raw ASGI path is attacker-controlled and embeds ids/query strings, so the
+# memo is bounded -- a crafted flood of distinct paths can never grow it past
+# ``ROUTE_INFO_CACHE_MAXSIZE``. The effective API prefix participates in the key
+# so a renamed prefix is observed on the next check rather than serving a route
+# derived from the old one. The returned tuple is immutable (str/int/None) and
+# holds no user/credential data, so sharing it across requests leaks nothing.
+ROUTE_INFO_CACHE_MAXSIZE = 4096
+
+
+@lru_cache(maxsize=ROUTE_INFO_CACHE_MAXSIZE)
+def _extract_route_info_cached(path: str, method: str, api_prefix: str) -> tuple:
+    # ``api_prefix`` is key-only: extract_route_info resolves its own prefix,
+    # so the two can never disagree on the value used to build the route.
+    return extract_route_info(path, method)
+
+
+def route_info_for_request(path: str, method: str) -> tuple:
+    """Resolve (route, resource_id, webhook_id) for one request, memoized."""
+    return _extract_route_info_cached(path, method, _resolve_api_prefix())
+
+
+def clear_route_info_cache() -> None:
+    """Drop memoized request route info (tests / config-reload callers)."""
+    _extract_route_info_cached.cache_clear()
 
 
 class RateLimitMiddlewareASGI:
@@ -362,9 +463,10 @@ class RateLimitMiddlewareASGI:
 
             if hasattr(request.state, "user") and request.state.user:
                 user = request.state.user
-                user_info["user_id"] = getattr(user, "user_id", None) or getattr(
-                    user, "id", None
-                )
+                # A bot token's ``user_id`` is its OWNER (the bot id lives in
+                # ``account_id``). Key the bot's bucket on its own account and
+                # fail closed to an IP key when no distinct bot account exists.
+                user_info["user_id"] = resolve_credential_principal(user)
                 user_info["is_bot"] = getattr(user, "token_type", "") == "bot"
                 permissions = getattr(user, "permissions", {})
                 user_info["is_admin"] = permissions.get(
@@ -394,22 +496,31 @@ class RateLimitMiddlewareASGI:
             elif getattr(request.state, "is_internal", False):
                 user_info["is_internal"] = True
 
-        route, resource_id, webhook_id = extract_route_info(path, method)
+        route, resource_id, webhook_id = route_info_for_request(path, method)
         if webhook_id is not None:
             user_info["is_webhook"] = True
             user_info["webhook_id"] = webhook_id
 
-        result = await ratelimit.acheck_rate_limit(
-            user_id=user_info.get("user_id"),
-            ip_address=user_info.get("ip_address"),
-            route=route,
-            resource_id=resource_id,
-            is_bot=user_info.get("is_bot", False),
-            is_webhook=user_info.get("is_webhook", False),
-            is_admin=user_info.get("is_admin", False),
-            is_internal=user_info.get("is_internal", False),
-            webhook_id=user_info.get("webhook_id"),
-        )
+        try:
+            result = await ratelimit.acheck_rate_limit(
+                user_id=user_info.get("user_id"),
+                ip_address=user_info.get("ip_address"),
+                route=route,
+                resource_id=resource_id,
+                is_bot=user_info.get("is_bot", False),
+                is_webhook=user_info.get("is_webhook", False),
+                is_admin=user_info.get("is_admin", False),
+                is_internal=user_info.get("is_internal", False),
+                webhook_id=user_info.get("webhook_id"),
+            )
+        except Exception as exc:
+            # A limiter that cannot produce a decision (store outage, poisoned
+            # config, unexpected backend exception) must never degrade into an
+            # unlimited pass-through. Convert to a fail-closed 429 below.
+            _log_limiter_failure(exc)
+            result = create_store_unavailable_result(
+                ratelimit.get_default_config(), time.time()
+            )
 
         if not result.allowed:
             headers = ratelimit.get_headers(result)

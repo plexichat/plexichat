@@ -4,8 +4,14 @@ Provides the baseline settings used when no configuration file is found.
 """
 
 import secrets
-from pathlib import Path
 from typing import Any, Dict, Optional
+
+from src.runtime_paths import (
+    cache_base_dir,
+    config_base_dir,
+    data_base_dir,
+    logs_base_dir,
+)
 
 try:
     from .config_defaults_artifacts import get_artifacts_defaults
@@ -59,7 +65,13 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
     if version is None:
         version = default_version()
 
-    home_dir = Path.home() / ".plexichat"
+    # Runtime paths follow the platform base directories (XDG on Linux).
+    # An existing ``~/.plexichat`` install keeps its layout; the authoritative
+    # resolver and source-tree guard live in ``src.runtime_paths``.
+    data_dir = data_base_dir()
+    config_dir = config_base_dir()
+    logs_dir = logs_base_dir()
+    temp_dir = cache_base_dir()
 
     return {
         "application": {
@@ -78,7 +90,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
         },
         "database": {
             "type": "sqlite",
-            "path": str(home_dir / "data" / "plexichat.db"),
+            "path": str(data_dir / "plexichat.db"),
             "postgres": {
                 "host": "${POSTGRES_HOST:-localhost}",
                 "port": 5432,
@@ -103,7 +115,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             },
             "migrations": {
                 "auto_migrate": True,
-                "migration_dir": str(home_dir / "migrations"),
+                "migration_dir": str(config_dir / "migrations"),
                 "irreversible_migration_delay_days": 7,
             },
         },
@@ -122,7 +134,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "ttl": {"session": 1800, "presence": 300, "cache": 60},
             "cache_max_items": 1000,
         },
-        "authentication": _authentication_defaults(home_dir),
+        "authentication": _authentication_defaults(data_dir),
         "api": {
             "title": "Plexichat API",
             "description": "REST API for the Plexichat messaging platform",
@@ -191,13 +203,13 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "reservation_ttl_seconds": 900,
         },
         "media": {
-            "data_dir": str(home_dir / "data"),
-            "logs_dir": str(home_dir / "logs"),
-            "media_dir": str(home_dir / "media"),
-            "temp_dir": str(home_dir / "temp"),
+            "data_dir": str(data_dir),
+            "logs_dir": str(logs_dir),
+            "media_dir": str(data_dir / "media"),
+            "temp_dir": str(temp_dir),
             "storage_backend": "local",
             "encrypt_at_rest": True,
-            "local_path": str(home_dir / "media"),
+            "local_path": str(data_dir / "media"),
             "local_url": "/media",
             "s3_bucket": "${S3_BUCKET:-}",
             "s3_access_key": "${S3_ACCESS_KEY:-}",
@@ -566,7 +578,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "capture_stack_traces": True,
             "retry_on_failure": True,
             "enable_admin_tests": True,
-            "journal_path": str(home_dir / "data" / "selftest_artifact_journal.json"),
+            "journal_path": str(data_dir / "selftest_artifact_journal.json"),
             "retry_non_idempotent": False,
             "excluded_endpoints": ["/api/v1/auth/logout", "/api/v1/admin/logout"],
             "test_user": {
@@ -638,8 +650,8 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
         "tls": {
             "enabled": False,
             "auto_generate_self_signed": False,
-            "cert_path": str(home_dir / "certs" / "server.crt"),
-            "key_path": str(home_dir / "certs" / "server.key"),
+            "cert_path": str(config_dir / "certs" / "server.crt"),
+            "key_path": str(config_dir / "certs" / "server.key"),
             "hostname": "localhost",
             "cert_days": 365,
         },
@@ -743,7 +755,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
                 "requests_per_minute": 60,
             },
         },
-        "artifacts": _artifacts_defaults(home_dir),
+        "artifacts": _artifacts_defaults(data_dir),
         "bots": {
             "enabled": True,
             "max_per_server": 10,
@@ -877,14 +889,14 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "max_export_size_mb": 500,
             "retention_days": 7,
             "pending_expiry_days": 30,
-            "local_path": str(home_dir / "data" / "exports" / "dsar"),
+            "local_path": str(data_dir / "exports" / "dsar"),
             "s3_path_prefix": "dsar-exports",
             "rate_limit": {
                 "requests": 1,
                 "window_seconds": 86400,
             },
             "audit_log": {
-                "file_path": str(home_dir / "data" / "dsar_audit_log.jsonl"),
+                "file_path": str(data_dir / "dsar_audit_log.jsonl"),
                 "hash_chain_enabled": True,
                 "backup_to_s3": True,
                 "s3_backup_path": "audit/dsar/log_backup.jsonl",
@@ -902,7 +914,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
         "static_client": {
             "enabled": False,
             "serve": True,
-            "install_dir": str(home_dir / "client"),
+            "install_dir": str(data_dir / "client"),
             "source": "gitlab_release",
             "version_pin": "match_server",
             "auto_update": False,

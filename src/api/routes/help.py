@@ -6,22 +6,50 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, FileResponse, PlainTextResponse
 from pathlib import Path
 
+from src.core.security.hardening.paths import safe_join
+
 router = APIRouter(tags=["Help"])
 robots_router = APIRouter()
 
 _FALLBACK_ROBOTS_TXT = "User-agent: *\nDisallow: /\n"
 
+# Help pages are static HTML with inline styles and no scripts. Refuse MIME
+# sniffing and lock the document down so a future edit cannot introduce a
+# script or form sink without an explicit policy change.
+_NOSNIFF = {"X-Content-Type-Options": "nosniff"}
+_HELP_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+)
+
 
 def _resolve_robots_txt() -> Path | None:
-    """Locate robots.txt independent of the process working directory."""
-    candidates = [
-        Path(__file__).resolve().parent.parent.parent.parent / "static" / "robots.txt",
-        Path.cwd() / "static" / "robots.txt",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    """Locate robots.txt within a trusted static directory.
+
+    The old CWD-based candidate let a process started from a hostile directory
+    serve an arbitrary ``static/robots.txt``. Resolve the file through the
+    shared confinement helper so the served path can never leave the shipped
+    static tree.
+    """
+    static_dir = Path(__file__).resolve().parent.parent.parent.parent / "static"
+    # ``safe_join`` already realpaths both the base and the candidate; reuse
+    # those canonical results instead of resolving the same robots.txt path a
+    # second time for the confinement check. Each ``Path.resolve()`` walks the
+    # path with ``os.lstat``, so the old pattern paid two metadata syscalls on
+    # this asset on every /robots.txt request.
+    resolved_static_dir = static_dir.resolve()
+    try:
+        candidate = Path(safe_join(str(resolved_static_dir), "robots.txt"))
+    except ValueError:
+        return None
+    # Allowlisted basename plus resolved-path confinement: the file served is
+    # exactly the shipped robots.txt, never a symlink or a sibling with the
+    # same prefix. nosniff on the response prevents content-type confusion.
+    if candidate.name != "robots.txt" or not candidate.is_file():
+        return None
+    if not candidate.is_relative_to(resolved_static_dir):
+        return None
+    return candidate
 
 
 @robots_router.get("/robots.txt", include_in_schema=False)
@@ -29,8 +57,10 @@ async def robots_txt():
     """Serve robots.txt."""
     static_path = _resolve_robots_txt()
     if static_path is None:
-        return PlainTextResponse(_FALLBACK_ROBOTS_TXT, media_type="text/plain")
-    return FileResponse(static_path, media_type="text/plain")
+        return PlainTextResponse(
+            _FALLBACK_ROBOTS_TXT, media_type="text/plain", headers=_NOSNIFF
+        )
+    return FileResponse(static_path, media_type="text/plain", headers=_NOSNIFF)
 
 
 def _get_help_style():
@@ -111,7 +141,10 @@ async def security_logout_help():
     </body>
     </html>
     """
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html,
+        headers={**_NOSNIFF, "Content-Security-Policy": _HELP_CSP},
+    )
 
 
 @router.get(
@@ -150,4 +183,7 @@ async def access_blocked_help():
     </body>
     </html>
     """
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html,
+        headers={**_NOSNIFF, "Content-Security-Policy": _HELP_CSP},
+    )

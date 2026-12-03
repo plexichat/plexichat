@@ -27,7 +27,11 @@ class MessagingMixin:
         )
 
     def check_channel_slowmode(
-        self, user_id: SnowflakeID, channel_id: SnowflakeID
+        self,
+        user_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        channel: Optional[Any] = None,
+        permissions: Optional[Dict[str, bool]] = None,
     ) -> Optional[float]:
         """Return the seconds *user_id* must wait before posting, or None.
 
@@ -36,8 +40,26 @@ class MessagingMixin:
         ``getattr`` came back empty and a member could ignore a slow channel
         entirely. The interval and the staff exemptions come from the
         sub-manager, so both send paths stay identical.
+
+        ``channel`` is the already-resolved channel the REST send path
+        carries. It is forwarded only when supplied so older two-argument
+        manager stubs keep working; the sub-manager validates its id. The
+        same applies to ``permissions``: both are optional and both are
+        forwarded to the manager when the REST path provides them.
         """
-        return self._manager.check_channel_slowmode(user_id, channel_id)
+        if channel is None and permissions is None:
+            return self._manager.check_channel_slowmode(user_id, channel_id)
+        if permissions is None:
+            return self._manager.check_channel_slowmode(
+                user_id, channel_id, channel=channel
+            )
+        if channel is None:
+            return self._manager.check_channel_slowmode(
+                user_id, channel_id, permissions=permissions
+            )
+        return self._manager.check_channel_slowmode(
+            user_id, channel_id, channel=channel, permissions=permissions
+        )
 
     def get_channel_messages(
         self,

@@ -14,7 +14,7 @@ import hashlib
 import secrets
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, status
 
@@ -25,6 +25,22 @@ router = APIRouter(prefix="/public/license", tags=["Public License"])
 _MAX_NONCE_LEN = 128
 _MAX_SIGNATURE_LEN = 512
 _DEFAULT_TTL_SECONDS = 300
+
+# ``/public/license/challenge`` is unauthenticated and mints a fresh random
+# nonce on every call. Without a cap, a single client can pump the challenge
+# endpoint in a tight loop and grow the nonce store without bound (an
+# in-process dict or thousands of Valkey keys), exhausting memory / the shared
+# cache tier. Cap the number of outstanding challenges; issuing beyond the cap
+# fails closed with 503 instead of accepting an unbounded write.
+_MAX_OUTSTANDING_NONCES = 10_000
+
+# Purging expired nonces is pure memory hygiene: ``consume()`` already rejects
+# an expired entry, so correctness never depends on sweeping eagerly. Doing a
+# full dict scan on every issue() made the challenge endpoint O(n) in the
+# number of outstanding challenges. Amortize the sweep instead: only after a
+# threshold of stored nonces AND at most once per interval.
+_PURGE_MIN_INTERVAL_SECONDS = 5.0
+_PURGE_MIN_NONCES = 64
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +79,7 @@ class NonceStore:
         self._nonces: Dict[str, float] = {}
         self._valkey = None
         self._valkey_checked = False
+        self._last_purge = 0.0
 
     def _get_valkey(self):
         """Return the configured Valkey client, or ``None`` if unavailable.
@@ -104,6 +121,15 @@ class NonceStore:
 
     def issue(self) -> Tuple[str, int]:
         """Generate a new nonce, store it, and return ``(nonce, ttl)``."""
+        # Fail closed once the store is saturated. ``len(self)`` reads the
+        # authoritative count from Valkey when it is the active backend and
+        # the in-process count otherwise, so the cap holds in both modes.
+        if len(self) >= _MAX_OUTSTANDING_NONCES:
+            logger.error("License challenge nonce store is at capacity")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="License challenge store is at capacity",
+            )
         raw = secrets.token_bytes(32)
         nonce = base64.b64encode(raw).decode("ascii")
         valkey_client = self._get_valkey()
@@ -120,10 +146,18 @@ class NonceStore:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="License challenge store is unavailable",
                 )
-        expires_at = time.time() + self._ttl_seconds
+        now = time.time()
         with self._lock:
-            self._purge_expired_locked()
-            self._nonces[nonce] = expires_at
+            # Amortized sweep: only when enough nonces have accumulated and
+            # not more than once per interval. Expired nonces are still
+            # rejected by ``consume`` even if they linger in the dict.
+            if (
+                len(self._nonces) >= _PURGE_MIN_NONCES
+                and (now - self._last_purge) >= _PURGE_MIN_INTERVAL_SECONDS
+            ):
+                self._purge_expired_locked(now)
+                self._last_purge = now
+            self._nonces[nonce] = now + self._ttl_seconds
         return nonce, self._ttl_seconds
 
     def consume(self, nonce: str) -> bool:
@@ -163,8 +197,9 @@ class NonceStore:
                 return False
             return True
 
-    def _purge_expired_locked(self) -> None:
-        now = time.time()
+    def _purge_expired_locked(self, now: Optional[float] = None) -> None:
+        if now is None:
+            now = time.time()
         expired = [k for k, v in self._nonces.items() if v < now]
         for k in expired:
             del self._nonces[k]
@@ -198,8 +233,46 @@ nonce_store = NonceStore(ttl_seconds=_DEFAULT_TTL_SECONDS)
 
 
 # ---------------------------------------------------------------------------
+# Public info cache
+# ---------------------------------------------------------------------------
+
+# ``/info`` is an unauthenticated reachability check whose payload is derived
+# entirely from license state. That state changes rarely and never mid-request,
+# so recomputing every field on every call is wasted work. Cache the assembled
+# (secret-free) payload for a short TTL: bursts collapse to one computation,
+# while ``valid`` still refreshes quickly enough to track license expiry.
+_INFO_CACHE_TTL_SECONDS = 5.0
+_info_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+_info_cache_lock = threading.Lock()
+
+
+def _copy_info(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a detached copy so callers cannot mutate the cached payload."""
+    copied = dict(payload)
+    hosts = copied.get("allowed_hosts")
+    if isinstance(hosts, list):
+        copied["allowed_hosts"] = list(hosts)
+    return copied
+
+
+def _clear_info_cache() -> None:
+    """Drop the cached info payload (used by license hot-swaps and tests)."""
+    global _info_cache
+    with _info_cache_lock:
+        _info_cache = None
+
+
+# ---------------------------------------------------------------------------
 # Public key loading
 # ---------------------------------------------------------------------------
+
+
+# The public key is fixed for the lifetime of a licensing setup. Decode it
+# once and reuse it across challenge/info/export requests; keying by the raw
+# base64 string means a hot-swap decodes the new key transparently. Bounded so
+# a pathological key rotation cannot grow the cache without limit.
+_MAX_CACHED_PUBLIC_KEYS = 8
+_public_key_cache: Dict[str, bytes] = {}
 
 
 def _get_public_key_bytes() -> Optional[bytes]:
@@ -214,6 +287,9 @@ def _get_public_key_bytes() -> Optional[bytes]:
                 "did licensing.setup() run at startup?"
             )
             return None
+        cached = _public_key_cache.get(key_b64)
+        if cached is not None:
+            return cached
         try:
             raw = base64.b64decode(key_b64, validate=True)
         except Exception as e:
@@ -224,6 +300,9 @@ def _get_public_key_bytes() -> Optional[bytes]:
                 f"Configured license public key is {len(raw)} bytes, expected 32"
             )
             return None
+        if len(_public_key_cache) >= _MAX_CACHED_PUBLIC_KEYS:
+            _public_key_cache.clear()
+        _public_key_cache[key_b64] = raw
         return raw
     except Exception as e:
         logger.error(f"Failed to load license public key: {e}")
@@ -398,10 +477,17 @@ async def license_info() -> dict:
     Returns only booleans and counts; no key material, no license body.
     Useful as a reachability check.
     """
+    global _info_cache
+    now = time.time()
+    with _info_cache_lock:
+        cached = _info_cache
+    if cached is not None and (now - cached[0]) < _INFO_CACHE_TTL_SECONDS:
+        return _copy_info(cached[1])
+
     try:
         from src.utils import licensing as licensing_module
 
-        return {
+        result = {
             "available": True,
             "free_tier": licensing_module.is_free_tier(),
             "valid": licensing_module.is_valid(),
@@ -414,6 +500,10 @@ async def license_info() -> dict:
     except Exception as e:
         logger.debug(f"license_info error: {e}")
         return {"available": False}
+
+    with _info_cache_lock:
+        _info_cache = (now, result)
+    return _copy_info(result)
 
 
 __all__ = ["router", "NonceStore", "nonce_store"]

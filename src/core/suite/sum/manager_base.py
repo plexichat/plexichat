@@ -8,8 +8,12 @@ import time
 import utils.config as config
 from typing import Any, Dict, List, Optional
 
+from src.core.database.cache.request_local import coalesced_cache_get
+from src.runtime_paths import data_base_dir, resolve_config_path
+
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
+    GRANT_ISSUER_ACTIVE_SQL,
     LocalBlobStore,
     MediaBlobStore,
     SumNotFoundError,
@@ -20,6 +24,28 @@ from ._shared import (
     _WORKBOOK_PRESENCE,
     _prune_presence,
 )
+
+# ``_extract_mentions`` runs once per workbook comment body. Compile the
+# literal mention pattern once at import instead of paying ``re``'s internal
+# cache lookup on every call.
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]{2,32})")
+
+# A single comment body may contribute well over a thousand @mentions
+# (max_length=5000, tokens as short as three characters). Binding one
+# placeholder per token crossed SQLite's variable ceiling and silently
+# dropped every mention toast. Bind in bounded chunks instead; de-duping
+# the case-folded names preserves the exact IN result set.
+_MENTION_LOOKUP_CHUNK_SIZE = 500
+
+#: Request-local coalescing keys for the workbook-listing viewer authority.
+#: ``list_workbooks`` projects ``my_permissions`` once per row; for rows from
+#: one server the viewer id and server id are identical, so the membership
+#: lookup and the ``server.manage`` verdict are the same question N times.
+#: Both memos carry the full (viewer, server) identity, live only in the ASGI
+#: request cache (bounded LRU, no cross-request survival), and are never
+#: shared with another viewer or server.
+_SUM_VIEWER_MEMBER_KEY = "sum-viewer-server-member:"
+_SUM_VIEWER_MANAGE_KEY = "sum-viewer-server-manage:"
 
 
 class SumManagerBase(SumManagerProtocol):
@@ -54,7 +80,16 @@ class SumManagerBase(SumManagerProtocol):
                 raise SumStorageError(
                     "PlexiSum requires the configured media storage adapter"
                 )
-            base_dir = storage_dir or os.path.join(os.getcwd(), "data", "sum")
+            # The dev/test opt-in redirects to a dedicated directory under
+            # the data root; it never resolves against the process CWD or the
+            # source checkout.
+            base_dir = str(
+                resolve_config_path(
+                    "plexisum.storage_dir",
+                    storage_dir or "sum",
+                    base=data_base_dir() / "dev",
+                )
+            )
             self._blob = LocalBlobStore(base_dir)
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -97,11 +132,21 @@ class SumManagerBase(SumManagerProtocol):
         try:
             rows = self._db.fetch_all(
                 "SELECT subject_id FROM sum_grants WHERE workbook_id = ? "
-                "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+                "AND " + GRANT_ISSUER_ACTIVE_SQL,
                 (int(workbook["id"]), int(time.time() * 1000)),
             )
             for row in rows:
-                ids[int(row["subject_id"])] = None
+                # SECURITY: only a genuine integer id from the authoritative
+                # sum_grants.subject_id row may attest a grant subject. int()
+                # laundering of a malformed value ("07"->7, 7.9->7, " 8 "->8,
+                # True->1) would admit the wrong principal to the authorized
+                # viewer audience (WORKBOOK_UPDATE realtime fan-out) even
+                # though no valid grant was ever made to them. type() also
+                # rejects bool. Legitimate genuine-int grants are preserved.
+                subject_id = row["subject_id"]
+                if type(subject_id) is int:
+                    ids[subject_id] = None
         except Exception:
             import utils.logger as logger
 
@@ -120,7 +165,18 @@ class SumManagerBase(SumManagerProtocol):
                 for member_id in (
                     self._servers.get_member_user_ids(int(server_id)) or []
                 ):
-                    ids[int(member_id)] = None
+                    # SECURITY: only a genuine integer id from the authoritative
+                    # srv_members roster may attest a viewer of a server-scoped
+                    # workbook. get_member_user_ids() returns the raw
+                    # srv_members.user_id projection with no type filtering, so
+                    # int() laundering of a malformed-but-coercible value
+                    # ("07"->7, " 8 "->8, 7.9->7, True->1) would admit the wrong
+                    # principal to the authorized-viewer audience (WORKBOOK_UPDATE
+                    # realtime fan-out) even though no genuine membership for
+                    # that id was ever proven. type() also rejects bool.
+                    # Legitimate genuine-int members are preserved.
+                    if type(member_id) is int:
+                        ids[member_id] = None
             except Exception:
                 import utils.logger as logger
 
@@ -206,7 +262,7 @@ class SumManagerBase(SumManagerProtocol):
     @staticmethod
     def _extract_mentions(body: Optional[str]) -> List[str]:
         """Pull ``@username`` tokens from comment text (2-32 char usernames)."""
-        return re.findall(r"@([A-Za-z0-9_.-]{2,32})", str(body or ""))
+        return _MENTION_RE.findall(str(body or ""))
 
     def _notify_comment_mentions(
         self,
@@ -229,19 +285,32 @@ class SumManagerBase(SumManagerProtocol):
             usernames = self._extract_mentions(comment.get("body"))
             if not usernames:
                 return mentioned_ids
-            placeholders = ",".join("?" for _ in usernames)
-            rows = self._db.fetch_all(
-                f"SELECT id FROM auth_users WHERE LOWER(username) IN ({placeholders}) "
-                "AND deletion_status = 'active'",
-                [name.lower() for name in usernames],
-            )
-            author_id = int(comment.get("author_id") or 0)
-
-            for row in rows:
-                target_id = int(row["id"])
-                if target_id == author_id:
+            # De-duplicate case-folded names in first-seen order: IN is
+            # set-based, so repeated tokens cannot add result rows but used to
+            # inflate the bind count. Then bind in bounded chunks so a single
+            # attacker-composed comment cannot exceed the backend bind cap.
+            seen = set()
+            unique_names: List[str] = []
+            for name in usernames:
+                lowered = name.lower()
+                if lowered in seen:
                     continue
-                mentioned_ids.append(target_id)
+                seen.add(lowered)
+                unique_names.append(lowered)
+            author_id = int(comment.get("author_id") or 0)
+            for start in range(0, len(unique_names), _MENTION_LOOKUP_CHUNK_SIZE):
+                chunk = unique_names[start : start + _MENTION_LOOKUP_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._db.fetch_all(
+                    f"SELECT id FROM auth_users WHERE LOWER(username) IN ({placeholders}) "
+                    "AND deletion_status = 'active'",
+                    chunk,
+                )
+                for row in rows:
+                    target_id = int(row["id"])
+                    if target_id == author_id:
+                        continue
+                    mentioned_ids.append(target_id)
         except Exception:
             import utils.logger as logger
 
@@ -250,6 +319,12 @@ class SumManagerBase(SumManagerProtocol):
 
     @staticmethod
     def _json(value: Any, fallback: Any = None) -> str:
+        # A bounded workspace dict already carries the exact compact JSON the
+        # size gate computed. Persist those bytes instead of re-serializing the
+        # same (potentially large) style for every cell in a write batch.
+        canonical = getattr(value, "canonical_json", None)
+        if isinstance(canonical, str):
+            return canonical
         try:
             return json.dumps(
                 value if value is not None else fallback, separators=(",", ":")
@@ -274,53 +349,166 @@ class SumManagerBase(SumManagerProtocol):
         except Exception:
             return False
 
+    @staticmethod
+    def _decode_grant_cell(value: Optional[str]) -> set:
+        """Decode one ``sum_grants.permissions`` cell.
+
+        Kept as the single decoder for both the per-workbook and the batched
+        grant lookups so their permission semantics cannot drift.
+        """
+        perms = SumManagerBase._decode(value, [])
+        if isinstance(perms, list):
+            return {p for p in perms if isinstance(p, str)}
+        if isinstance(perms, str):
+            return set(perms.split(","))
+        return set()
+
+    def _grant_permissions(self, workbook_id: int, user_id: int) -> frozenset:
+        """All live grant permissions for ``user_id`` on ``workbook_id``.
+
+        The authorization and viewer-permission paths used to probe the same
+        grant rows two or three times per request (``edit``, then ``view``,
+        then ``edit`` again), each with a fresh ``now`` so the database query
+        cache could not collapse them. Resolve the rows once and decode every
+        permission string with the same list/comma handling ``_has_grant``
+        used, so permission semantics stay identical while the hot path issues
+        a single grant query per check.
+        """
+        now = int(time.time() * 1000)
+        rows = self._db.fetch_all(
+            "SELECT permissions FROM sum_grants WHERE workbook_id = ? AND subject_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL,
+            (int(workbook_id), int(user_id), now),
+        )
+        permissions: set = set()
+        for row in rows:
+            permissions.update(self._decode_grant_cell(row.get("permissions")))
+        return frozenset(permissions)
+
+    def _grant_permissions_bulk(
+        self, workbook_ids: List[int], user_id: int, now: Optional[int] = None
+    ) -> Dict[int, frozenset]:
+        """Live grant permissions for one viewer across many workbooks.
+
+        Used by workbook listing, which needs the same ``my_permissions``
+        projection as ``get_workbook`` for every row on the page. Resolving
+        each row separately made a page of N shared workbooks issue N grant
+        queries; this issues one query keyed to BOTH the requesting viewer and
+        the page's workbook ids. Grant rows for other subjects, revoked rows,
+        and expired rows are filtered in SQL with the same predicates as
+        ``_grant_permissions``, so the result is fail-closed and cannot leak a
+        third party's grants. Callers may pass the listing's own ``now`` so the
+        permission projection is consistent with the visibility filter.
+        """
+        ids = [int(workbook_id) for workbook_id in workbook_ids]
+        if not ids:
+            return {}
+        if now is None:
+            now = int(time.time() * 1000)
+        placeholders = ",".join("?" for _ in ids)
+        rows = self._db.fetch_all(
+            "SELECT workbook_id, permissions FROM sum_grants "
+            "WHERE subject_id = ? AND revoked_at IS NULL "
+            "AND (expires_at IS NULL OR expires_at > ?) "
+            "AND " + GRANT_ISSUER_ACTIVE_SQL + " "
+            f"AND workbook_id IN ({placeholders})",
+            (int(user_id), int(now), *ids),
+        )
+        by_workbook: Dict[int, set] = {}
+        for row in rows:
+            workbook_id = int(row["workbook_id"])
+            by_workbook.setdefault(workbook_id, set()).update(
+                self._decode_grant_cell(row.get("permissions"))
+            )
+        return {
+            workbook_id: frozenset(permissions)
+            for workbook_id, permissions in by_workbook.items()
+        }
+
     def _has_grant(
         self, workbook_id: int, user_id: int, permission: str = "view"
     ) -> bool:
-        now = int(time.time() * 1000)
-        rows = self._db.fetch_all(
-            "SELECT permissions FROM sum_grants WHERE workbook_id = ? AND subject_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-            (int(workbook_id), int(user_id), now),
-        )
-        if not rows:
-            return False
-        for row in rows:
-            perms = self._decode(row.get("permissions"), [])
-            if isinstance(perms, list) and permission in perms:
-                return True
-            if isinstance(perms, str) and permission in perms.split(","):
-                return True
-        return False
+        return permission in self._grant_permissions(workbook_id, user_id)
+
+    @staticmethod
+    def _is_workbook_owner(workbook: Dict[str, Any], user_id: int) -> bool:
+        """Only a genuine ``int`` owner id from the authoritative row proves ownership.
+
+        Every owner-level gate coerced the authoritative
+        ``sum_workbooks.owner_id`` column to an int before comparing it with
+        the caller id. A
+        malformed-but-coercible value there (``7.0``, ``True``, ``"7"``,
+        ``5.9``) coerced to a non-owner's id and was treated as the owner,
+        granting workbook delete/restore, ACL changes and owner-level edit
+        access. ``type()`` (not ``isinstance``) also rejects ``bool``.
+        """
+        owner_id = workbook.get("owner_id")
+        return type(owner_id) is int and owner_id == int(user_id)
+
+    def _require_workbook_owner(self, workbook: Dict[str, Any], user_id: int) -> None:
+        """Require owner-level authority for destructive/lifecycle changes.
+
+        ``_authorize(..., mutation=True)`` deliberately lets any ``edit``
+        grantee mutate cells, but lifecycle transitions (delete/restore) and
+        ACL changes are more powerful than cell editing: a workbook only has
+        ``view``/``edit`` grants, so an editor must never be able to delete or
+        resurrect a workbook they do not own.  Only the owner -- or a server
+        manager for a server-scoped workbook -- may perform these acts, and a
+        missing/failing server module fails closed.
+        """
+        uid = int(user_id)
+        if self._is_workbook_owner(workbook, uid):
+            return
+        server_id = workbook.get("server_id")
+        if workbook.get("scope") == "server" and server_id is not None:
+            try:
+                if self._servers and self._servers.has_permission(
+                    uid, int(server_id), "server.manage"
+                ):
+                    return
+            except Exception:
+                pass
+        raise SumPermissionError("Not authorized to manage this workbook")
 
     def _authorize(
         self, workbook: Dict[str, Any], user_id: int, mutation: bool = False
     ) -> None:
-        if int(workbook["owner_id"]) == int(user_id):
+        uid = int(user_id)
+        if self._is_workbook_owner(workbook, uid):
             return
-        if self._has_grant(int(workbook["id"]), int(user_id), "edit"):
+        wb_id = int(workbook["id"])
+        grants = self._grant_permissions(wb_id, uid)
+        if "edit" in grants:
             return
-        if not mutation and self._has_grant(int(workbook["id"]), int(user_id), "view"):
+        if not mutation and "view" in grants:
             return
         server_id = workbook.get("server_id")
-        if (
-            workbook["scope"] == "server"
-            and server_id is not None
-            and self._is_member(user_id, int(server_id))
-        ):
-            if not mutation:
-                return
-            try:
-                if self._servers and self._servers.has_permission(
-                    user_id, int(server_id), "server.manage"
-                ):
+        if workbook["scope"] == "server" and server_id is not None:
+            # Single-item gates run this authorize path and the viewer
+            # projection back to back with the same (viewer, server) pair.
+            # Share one request-local membership verdict with
+            # ``_viewer_permissions`` instead of reading the backing member
+            # row twice; the key and freshness bounds are identical, so a
+            # different viewer/server or a later request still rechecks.
+            member = coalesced_cache_get(
+                f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{int(server_id)}",
+                loader=lambda: bool(self._is_member(uid, int(server_id))),
+            )
+            if member:
+                if not mutation:
                     return
-            except Exception as permission_error:
-                import utils.logger as logger
+                try:
+                    if self._servers and self._servers.has_permission(
+                        uid, int(server_id), "server.manage"
+                    ):
+                        return
+                except Exception as permission_error:
+                    import utils.logger as logger
 
-                logger.debug(
-                    f"sum workbook permission probe failed: {permission_error}"
-                )
-        if mutation and self._has_grant(int(workbook["id"]), int(user_id), "view"):
+                    logger.debug(
+                        f"sum workbook permission probe failed: {permission_error}"
+                    )
+        if mutation and "view" in grants:
             raise SumPermissionError("You have view-only access to this workbook")
         raise SumPermissionError("Not authorized to access this workbook")
 
@@ -342,6 +530,7 @@ class SumManagerBase(SumManagerProtocol):
         workbook_id: int,
         sheet_id: Optional[int] = None,
         workbook: Optional[Dict[str, Any]] = None,
+        grants: Optional[frozenset] = None,
     ) -> Dict[str, Any]:
         """Effective access for ``user_id`` on a workbook.
 
@@ -350,44 +539,81 @@ class SumManagerBase(SumManagerProtocol):
         editing without trusting client-supplied capability labels. The owner
         bypasses range protections; every other authorized user (including
         edit grantees) is blocked inside ranges the owner locked read-only.
+
+        ``grants`` may carry a precomputed grant set for this same viewer and
+        workbook (used by the batched listing path). When omitted, it is
+        resolved locally with one grant query.
         """
         if workbook is None:
             workbook = self._workbook(user_id, workbook_id)
         wb_id = int(workbook["id"])
-        is_owner = int(workbook["owner_id"]) == int(user_id)
+        uid = int(user_id)
+        is_owner = self._is_workbook_owner(workbook, uid)
+        # One grant read per check replaces the up-to-three ``_has_grant``
+        # probes this method used to make (edit, view, then edit again).
+        # Batched callers (workbook listing) pass the viewer's grants for this
+        # workbook so a whole page costs one query instead of one per row.
+        # The owner always bypasses the grant table regardless of what a caller
+        # passes, so this remains fail-closed for direct callers too.
+        if is_owner:
+            grants = frozenset()
+        elif grants is None:
+            grants = self._grant_permissions(wb_id, uid)
 
-        can_edit = is_owner
-        if not can_edit and self._has_grant(wb_id, int(user_id), "edit"):
-            can_edit = True
-        if not can_edit:
-            server_id = workbook.get("server_id")
-            if (
-                workbook.get("scope") == "server"
-                and server_id is not None
-                and self._is_member(int(user_id), int(server_id))
-            ):
-                try:
-                    if self._servers and self._servers.has_permission(
-                        int(user_id), int(server_id), "server.manage"
-                    ):
-                        can_edit = True
-                except Exception as grant_error:
-                    import utils.logger as logger
+        can_edit = is_owner or "edit" in grants
+        server_id = workbook.get("server_id")
+        member: Optional[bool] = None
 
-                    logger.debug(f"sum edit grant probe failed: {grant_error}")
+        def is_server_member() -> bool:
+            nonlocal member
+            if member is None:
+                # The viewer/server pair is fixed for every workbook from
+                # the same server on this page. Coalesce the backing
+                # membership lookup so N rows cost one get_member, keyed by
+                # the full (viewer, server) identity; a different viewer or
+                # server never borrows the verdict and a revocation is seen
+                # on the next request.
+                sid = int(server_id) if server_id is not None else None
+                if workbook.get("scope") == "server" and sid is not None:
+                    server_key = sid
+                    member = bool(
+                        coalesced_cache_get(
+                            f"{_SUM_VIEWER_MEMBER_KEY}{uid}:{server_key}",
+                            loader=lambda: bool(self._is_member(uid, server_key)),
+                        )
+                    )
+                else:
+                    member = False
+            return bool(member)
+
+        if not can_edit and is_server_member():
+            try:
+                sid = int(server_id) if server_id is not None else 0
+                # Same request-invariant (viewer, server, permission) gate as
+                # the membership lookup above. Coalesce it in the request-local
+                # store so a page of view-only workbooks from one server pays
+                # one permission walk instead of one per row. Exceptions are
+                # never memoised (coalesced_cache_get only stores loader
+                # results), so the surrounding fail-closed arm is unchanged.
+                if self._servers and bool(
+                    coalesced_cache_get(
+                        f"{_SUM_VIEWER_MANAGE_KEY}{uid}:{sid}",
+                        loader=lambda: bool(
+                            self._servers.has_permission(uid, sid, "server.manage")
+                        ),
+                    )
+                ):
+                    can_edit = True
+            except Exception as grant_error:
+                import utils.logger as logger
+
+                logger.debug(f"sum edit grant probe failed: {grant_error}")
 
         reason = None
         if not can_edit:
-            has_view = self._has_grant(wb_id, int(user_id), "view") or self._has_grant(
-                wb_id, int(user_id), "edit"
-            )
+            has_view = "view" in grants or "edit" in grants
             if not has_view:
-                server_id = workbook.get("server_id")
-                has_view = (
-                    workbook.get("scope") == "server"
-                    and server_id is not None
-                    and self._is_member(int(user_id), int(server_id))
-                )
+                has_view = is_server_member()
             # Unreachable via the public API (``_workbook`` already authorized
             # view access), but kept explicit for defensive callers.
             reason = None if has_view else "not_authorized"

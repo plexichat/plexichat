@@ -93,7 +93,11 @@ class TestPollResponseIds:
         import src.api.routes.polls as polls_module
 
         class _Polls:
-            def get_voters(self, poll_id, user_id):
+            def get_voters(self, poll_id, user_id, limit=None, offset=0):
+                # The voters route bounds and pages this attacker-growable
+                # roster; accept those forwarded params so the double matches
+                # the live route signature. Called directly (no DI), so the
+                # values are FastAPI Query defaults rather than ints here.
                 return [BIG, BIG + 1]
 
         monkeypatch.setattr(polls_module.api, "get_polls", lambda: _Polls())
@@ -167,6 +171,10 @@ class TestAdminTicketResponseIds:
             admin_core, "get_feedback_tickets", lambda *a, **k: [ticket]
         )
         monkeypatch.setattr(admin_core, "get_ticket", lambda tid: ticket)
+        # The notes listing gates on a ``SELECT 1`` existence probe (pinned by
+        # test_ticket_notes_list_existence_probe); this test is about id
+        # serialization, so it stubs the probe instead of standing up a DB.
+        monkeypatch.setattr(tickets_module, "_ticket_exists", lambda tid: True)
         return tickets_module
 
     def test_ticket_list_stringifies_ids(self, monkeypatch):

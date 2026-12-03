@@ -2,6 +2,8 @@
 Tests for invite operations.
 """
 
+import hashlib
+
 import pytest
 
 
@@ -16,7 +18,8 @@ class TestCreateInvite:
 
         assert invite is not None
         assert invite.code is not None
-        assert len(invite.code) == 8
+        # 128-bit CSPRNG floor: token_urlsafe(16) -> 22 urlsafe characters.
+        assert len(invite.code) >= 22
         assert invite.server_id == server.id
         assert invite.channel_id == general.id
 
@@ -139,8 +142,10 @@ class TestGetInvites:
         invites = servers.get_invites(owner.id, server.id)
 
         codes = [i.code for i in invites]
-        assert invite1.code in codes
-        assert invite2.code in codes
+        assert hashlib.sha256(invite1.code.encode("utf-8")).hexdigest() in codes
+        assert hashlib.sha256(invite2.code.encode("utf-8")).hexdigest() in codes
+        # Non-vacuity: the bearer codes themselves are not stored/listed.
+        assert invite1.code not in codes and invite2.code not in codes
 
     def test_get_invites_without_permission_fails(self, server_with_channels):
         """Test that getting invites without permission fails."""

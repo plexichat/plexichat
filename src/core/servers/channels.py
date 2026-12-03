@@ -58,6 +58,11 @@ def get_channel(channel_id: SnowflakeID, user_id: SnowflakeID) -> Optional[Chann
     return _get_manager().get_channel(channel_id, user_id)
 
 
+def channel_row_visible(channel_row: Any, user_id: SnowflakeID) -> bool:
+    """Reuse an already-loaded srv_channels row for the visibility gate."""
+    return _get_manager().channel_row_visible(channel_row, user_id)
+
+
 def get_channel_conversation_id(channel_id: SnowflakeID) -> Optional[SnowflakeID]:
     """Membership-agnostic lookup of the conversation linked to a channel."""
     return _get_manager().get_channel_conversation_id(channel_id)
@@ -76,6 +81,17 @@ def get_channel_by_conversation(
     Returns ``{"id": <channel_id>, "server_id": <server_id>}`` or ``None``.
     """
     return _get_manager().get_channel_by_conversation(conversation_id)
+
+
+def get_channels_by_conversations(
+    conversation_ids: Any,
+) -> Dict[SnowflakeID, Optional[Dict[str, Any]]]:
+    """Bulk form of ``get_channel_by_conversation`` for page reads.
+
+    One ``IN`` query answers the whole page; ids with no backing channel map
+    to ``None``, exactly as the single lookup reports.
+    """
+    return _get_manager().get_channels_by_conversations(conversation_ids)
 
 
 def channel_exists(channel_id: SnowflakeID) -> bool:

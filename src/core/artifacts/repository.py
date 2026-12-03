@@ -10,6 +10,8 @@ constrained to an explicit allow-list so no user input is interpolated into SQL.
 import json
 import threading
 import time
+from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
@@ -47,6 +49,12 @@ _COLUMNS = (
 # Repository-level default page size applied when a caller omits ``limit``
 # (L7): prevents unbounded full-table materialization by internal callers.
 _DEFAULT_LIST_LIMIT = 200
+# Hard ceiling for an *explicit* limit. SQLite reads a negative ``LIMIT`` as
+# unlimited and a very large positive one as "up to N", so neither value may
+# reach ``LIMIT ? OFFSET ?`` unchecked. This mirrors the manager's page cap and
+# keeps the repository safe for direct callers that bypass the manager.
+_MAX_LIST_LIMIT = 2000
+_MAX_LIST_OFFSET = 10_000_000
 
 
 # Allow-list of columns that may be used in ORDER BY. `duration` is a synthetic
@@ -64,6 +72,14 @@ def _json_dumps(value: Any) -> Optional[str]:
         return None
     if isinstance(value, str):
         return value
+    # A create-request payload already carries the exact default-form JSON
+    # derived by the schema's 1 MB size gate. Persist those bytes instead of
+    # serializing the same (up to 1 MB) payload a second time. The attribute
+    # is artifact-specific, so a canonical dict from another subsystem (which
+    # may use compact separators) cannot leak a different representation here.
+    canonical = getattr(value, "artifact_persisted_json", None)
+    if isinstance(canonical, str):
+        return canonical
     return json.dumps(value)
 
 
@@ -174,6 +190,88 @@ def get_artifact(db, artifact_id: SnowflakeID) -> Optional[Artifact]:
     if not row:
         return None
     return row_to_artifact(row)
+
+
+def get_artifact_gate_scope(db, artifact_id: SnowflakeID) -> Optional[SimpleNamespace]:
+    """Fetch only the columns an artifact authorization gate actually reads.
+
+    ``get_artifact`` selects every column and parses the ``payload``,
+    ``summary`` and ``retention_policy`` JSON blobs, which can be megabytes of
+    user-authored text. A WebSocket subscription re-authorization pass runs
+    once per live subscription on every artifact opcode and only needs the
+    artifact's existence, scope, owner id and type. Read exactly those four
+    columns instead of the whole row, keeping the missing-row and legacy-type
+    semantics (unknown types fall back to ``FUTURE``) so the gate stays
+    fail-closed without loading the large columns.
+    """
+    row = db.fetch_one(
+        "SELECT conversation_id, server_id, author_id, artifact_type "
+        "FROM artifacts WHERE id = ?",
+        (artifact_id,),
+    )
+    if not row:
+        return None
+    if isinstance(row, dict):
+        conversation_id = row.get("conversation_id")
+        server_id = row.get("server_id")
+        author_id = row.get("author_id")
+        raw_type = row.get("artifact_type")
+    else:
+        # Defensive: positional adapters use this column order.
+        conversation_id, server_id, author_id, raw_type = (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+        )
+    try:
+        artifact_type = ArtifactType(raw_type)
+    except ValueError:
+        artifact_type = ArtifactType.FUTURE
+    return SimpleNamespace(
+        conversation_id=conversation_id,
+        server_id=server_id,
+        author_id=author_id,
+        artifact_type=artifact_type,
+    )
+
+
+# Maximum number of ids a single batched hydration query may carry. Conversion
+# batches are capped well below this, but the repository is also called by
+# other domains and must never build an unbounded ``IN (...)`` clause.
+_MAX_ID_BATCH = 256
+
+
+def get_artifacts_by_ids(db, ids) -> Dict[SnowflakeID, Artifact]:
+    """Fetch many artifacts in one bounded query, keyed by numeric id.
+
+    Conversion used to resolve every newly created row with its own SELECT.
+    Callers that already hold a set of ids can now hydrate them in a single
+    round trip instead.
+    """
+    unique: List[SnowflakeID] = []
+    seen = set()
+    for value in ids:
+        try:
+            artifact_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if artifact_id not in seen:
+            seen.add(artifact_id)
+            unique.append(artifact_id)
+    if not unique:
+        return {}
+    if len(unique) > _MAX_ID_BATCH:
+        raise ValueError(f"Cannot fetch more than {_MAX_ID_BATCH} artifacts at once")
+    placeholders = ", ".join("?" for _ in unique)
+    rows = db.fetch_all(
+        f"SELECT * FROM artifacts WHERE id IN ({placeholders})", tuple(unique)
+    )
+    return {
+        int(row["id"]): row_to_artifact(row)
+        for row in rows
+        if row and row.get("id") is not None
+    }
 
 
 # Columns that may never be rewritten directly through ``update_artifact``:
@@ -394,16 +492,31 @@ def list_artifacts(db, filters: Optional[Dict[str, Any]] = None) -> List[Artifac
     # L7: an omitted limit used to return the ENTIRE table (only the HTTP
     # route clamped). Cap the repository default so internal callers can never
     # accidentally materialize unbounded result sets; callers that need a
-    # larger page pass an explicit limit.
+    # larger page pass an explicit limit (up to ``_MAX_LIST_LIMIT``).
+    #
+    # Clamp the explicit value too: the manager's ``list_with_filters`` already
+    # does this, but ``list_artifacts`` is a public core API and callers can (and
+    # do, e.g. suite feeds) reach it directly. SQLite treats ``LIMIT -1`` as
+    # *unlimited*, so a negative limit from a computed/config value would dump
+    # the whole artifact table here despite the documented repository invariant.
     if limit is None:
         limit = _DEFAULT_LIST_LIMIT
+    else:
+        try:
+            limit = max(0, min(int(limit), _MAX_LIST_LIMIT))
+        except (TypeError, ValueError):
+            limit = 0
+    try:
+        offset = max(0, min(int(offset), _MAX_LIST_OFFSET))
+    except (TypeError, ValueError):
+        offset = 0
 
     query = (
         f"SELECT a.* FROM artifacts a{joins}{where} ORDER BY {sort_column} {sort_order}"
     )
     if limit is not None:
         query += " LIMIT ? OFFSET ?"
-        params.extend((int(limit), int(offset)))
+        params.extend((limit, offset))
 
     rows = db.fetch_all(query, tuple(params))
     return [row_to_artifact(row) for row in rows]
@@ -441,18 +554,85 @@ _MAX_ARTIFACT_OP_BYTES = 256 * 1024
 # SELECT-MAX/INSERT race window between threads of this process so the
 # UNIQUE-retry loop below (which still arbitrates cross-process races)
 # almost never has to fire more than once.
+#
+# The registry is process-global and keyed by artifact id. Without a bound,
+# every artifact ever appended to would pin a mutex here forever — a steady
+# in-process memory leak as artifacts accumulate. Entries are LRU-ordered and
+# evicted once idle. A lock that still has live guards is *never* evicted:
+# otherwise a second thread could receive a different mutex for the same
+# artifact while the first is mid-append, defeating the serialization this
+# registry exists to provide. ``_ArtifactLockGuard`` owns the refcount and
+# must be used as a context manager (the sole caller already is).
+_APPEND_LOCKS_MAX = 1024
 _APPEND_LOCKS_GUARD = threading.Lock()
-_APPEND_LOCKS: Dict[Any, threading.Lock] = {}
+_APPEND_LOCKS: "OrderedDict[Any, _ArtifactLock]" = OrderedDict()
 
 
-def _append_lock(artifact_id: SnowflakeID) -> threading.Lock:
-    """Return the process-wide mutex serializing appends to one artifact."""
+class _ArtifactLock:
+    __slots__ = ("lock", "refs")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refs = 0
+
+
+class _ArtifactLockGuard:
+    """Acquire a per-artifact mutex on enter; release and drop its ref on exit."""
+
+    __slots__ = ("_key", "_entry")
+
+    def __init__(self, key: Any, entry: _ArtifactLock) -> None:
+        self._key = key
+        self._entry = entry
+
+    def __enter__(self):
+        self._entry.lock.acquire()
+        return self._entry.lock
+
+    def __exit__(self, exc_type, exc, tb):
+        self._entry.lock.release()
+        with _APPEND_LOCKS_GUARD:
+            self._entry.refs -= 1
+            _prune_append_locks_locked()
+        return False
+
+
+def _prune_append_locks_locked() -> None:
+    """Evict idle LRU locks until the registry is back under its cap.
+
+    Caller holds ``_APPEND_LOCKS_GUARD``. Locks with live guards are skipped:
+    evicting one would hand the next caller a different mutex and break the
+    serialization guarantee. When every retained lock is in use the registry
+    may temporarily exceed the cap, but that is bounded by concurrency, not
+    by the lifetime number of artifacts.
+    """
+    while len(_APPEND_LOCKS) > _APPEND_LOCKS_MAX:
+        for key, entry in _APPEND_LOCKS.items():
+            if entry.refs == 0:
+                del _APPEND_LOCKS[key]
+                break
+        else:
+            break  # all retained locks are currently in use
+
+
+def _append_lock(artifact_id: SnowflakeID) -> _ArtifactLockGuard:
+    """Return a context manager serializing appends to one artifact."""
     with _APPEND_LOCKS_GUARD:
-        lock = _APPEND_LOCKS.get(artifact_id)
-        if lock is None:
-            lock = threading.Lock()
-            _APPEND_LOCKS[artifact_id] = lock
-        return lock
+        entry = _APPEND_LOCKS.get(artifact_id)
+        if entry is None:
+            entry = _ArtifactLock()
+            _APPEND_LOCKS[artifact_id] = entry
+        else:
+            _APPEND_LOCKS.move_to_end(artifact_id)
+        entry.refs += 1
+        _prune_append_locks_locked()
+        return _ArtifactLockGuard(artifact_id, entry)
+
+
+def _reset_append_locks() -> None:
+    """Drop every per-artifact lock (tests / explicit reclamation only)."""
+    with _APPEND_LOCKS_GUARD:
+        _APPEND_LOCKS.clear()
 
 
 def _fetch_next_seq(db, artifact_id: SnowflakeID) -> int:
@@ -501,9 +681,14 @@ def append_artifact_op(
     if op_type in _TRANSIENT_OP_TYPES:
         return None
     try:
+        # Measure the exact representation persisted below (``_json_dumps`` ->
+        # ``json.dumps`` with default ``ensure_ascii=True``). Measuring a more
+        # compact form (e.g. ``ensure_ascii=False``) would let non-ASCII payloads
+        # pass the cap while being stored at nearly twice the allowed size.
+        data_json = _json_dumps(data)
         if (
-            len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
-            > _MAX_ARTIFACT_OP_BYTES
+            data_json is not None
+            and len(data_json.encode("utf-8")) > _MAX_ARTIFACT_OP_BYTES
         ):
             logger.warning(
                 "Artifact op rejected for %s: payload too large", artifact_id
@@ -517,7 +702,6 @@ def append_artifact_op(
     if get_artifact(db, artifact_id) is None:
         return None
     now = int(time.time() * 1000)
-    data_json = _json_dumps(data)
     # Atomic seq allocation: in-process threads serialize on the per-artifact
     # mutex while ``UNIQUE(artifact_id, seq)`` (schema.py) arbitrates races
     # from other processes/connections — a colliding loser retries with a
@@ -859,6 +1043,25 @@ def set_feature_setting(
         )
         return
 
+    # PERF-ZA142: an admin re-save that leaves the stored value unchanged used
+    # to run an unconditional UPDATE, bumping updated_at on every request.
+    # The feature-settings endpoint writes one row per key, so a panel that
+    # re-submits identical config on each load/retry rewrote every row. Read
+    # the stored value first and skip the write when it already matches; a
+    # genuine change still falls through to the UPDATE-first conditional
+    # upsert below, so the concurrent-INSERT race guard is unchanged.
+    existing = db.fetch_one(
+        "SELECT setting_value FROM server_artifact_feature_settings "
+        "WHERE server_id = ? AND feature = ? AND setting_key = ?",
+        (server_id, feature, key),
+    )
+    if existing is not None:
+        current = (
+            existing["setting_value"] if isinstance(existing, dict) else existing[0]
+        )
+        if current == value:
+            return
+
     # Conditional upsert (see set_server_retention_days): avoids the
     # SELECT-then-INSERT race where two concurrent writers both miss the
     # SELECT and one INSERT dies on UNIQUE(server_id, feature, setting_key).
@@ -886,19 +1089,60 @@ def set_feature_setting(
         )
 
 
+# A bulk save used to call ``set_feature_setting`` once per key (one UPDATE,
+# plus an INSERT for every miss). The whole non-null batch now goes through a
+# single ``execute_many`` upsert keyed on the table's existing UNIQUE
+# constraint, and cleared keys go through one scoped DELETE. 500 is the same
+# bind-variable bound other bulk helpers in this tree use; the HTTP route caps
+# a request at 50 keys, so normal batches issue exactly one DELETE.
+_FEATURE_SETTINGS_KEY_CHUNK_SIZE = 500
+
+_FEATURE_SETTING_UPSERT_SQL = (
+    "INSERT INTO server_artifact_feature_settings "
+    "(server_id, feature, setting_key, setting_value, created_at, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT (server_id, feature, setting_key) DO UPDATE SET "
+    "setting_value = excluded.setting_value, updated_at = excluded.updated_at"
+)
+
+
 def set_feature_settings_bulk(
     db, server_id: SnowflakeID, feature: str, settings: Dict[str, Optional[str]]
 ) -> Dict[str, str]:
     """Set or clear multiple feature settings atomically.
 
+    The replaced loop paid ``set_feature_setting`` (1-2 statements) per key.
+    All non-null values are folded into one ``execute_many`` upsert; the
+    conflict target preserves an existing row's ``id``/``created_at`` just as
+    the old UPDATE did and closes the SELECT/INSERT race without a per-key
+    retry. Cleared keys are removed with one server/feature-scoped DELETE.
+    Validation stays in the route and the caller still emits exactly one
+    audit/change event per request, so no per-key side effect is lost.
     Returns the full effective settings after the operation.
     """
     in_trans = getattr(db, "in_transaction", False)
     if not in_trans:
         db.begin_transaction()
     try:
-        for key, value in settings.items():
-            set_feature_setting(db, server_id, feature, key, value)
+        now = int(time.time() * 1000)
+        to_set = [
+            (server_id, feature, key, value, now, now)
+            for key, value in settings.items()
+            if value is not None
+        ]
+        if to_set:
+            db.execute_many(_FEATURE_SETTING_UPSERT_SQL, to_set)
+
+        to_clear = [key for key, value in settings.items() if value is None]
+        for start in range(0, len(to_clear), _FEATURE_SETTINGS_KEY_CHUNK_SIZE):
+            chunk = to_clear[start : start + _FEATURE_SETTINGS_KEY_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            db.execute(
+                "DELETE FROM server_artifact_feature_settings "
+                "WHERE server_id = ? AND feature = ? "
+                f"AND setting_key IN ({placeholders})",
+                (server_id, feature, *chunk),
+            )
         if not in_trans:
             db.commit()
     except Exception:

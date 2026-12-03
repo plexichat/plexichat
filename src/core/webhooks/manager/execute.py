@@ -2,6 +2,7 @@
 Webhook execution mixin.
 """
 
+import html
 import re
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +20,7 @@ from src.core.webhooks.exceptions import (
 
 from .base import WebhookManagerTrait
 from .constants import MAX_EMBEDS_PER_MESSAGE, USERNAME_OVERRIDE_MAX_LENGTH
+from .crud import verify_webhook_owner_active
 
 # F12 fail-safe default: applied when ``rate_limit_per_minute`` is absent
 # or unparseable so a config regression can never disable limiting.
@@ -64,6 +66,83 @@ class WebhookExecutionMixin(WebhookManagerTrait):
 
         if not self._verify_token(parsed["secret"], row["token_hash"]):
             raise InvalidWebhookTokenError("Invalid webhook token")
+
+        # The token hash alone is not an authorization decision. An admin
+        # lock/suspend or deletion freeze of the webhook's creator is a
+        # cross-worker revocation: the admin toggle-status/freezing paths write
+        # auth_users directly and never touch webhook rows, so re-read the
+        # owner's live state from the authoritative DB on EVERY execution.
+        # Fail closed on a missing owner row or a DB error.
+        verify_webhook_owner_active(self._db, row["creator_id"])
+
+        # SECURITY: the token hash and the owner's account state are not the
+        # whole authorization decision -- the DELIVERY TARGET's authority is
+        # stale too. The async retry path re-checks it at fire time in
+        # ``filter_authorized_deliveries``; the synchronous inbound path must
+        # do the same. Channel/server deletion only tombstones
+        # ``srv_channels``/``srv_servers`` (no cascade to webhook rows), and
+        # kick/leave/ban removes ``srv_members`` without touching the webhook.
+        # Without this re-check a token holder keeps posting into a channel
+        # its creator can no longer access. Fail closed on a VERIFIED removal
+        # or a lookup error; an ambiguous missing row (legacy fixtures) is
+        # left alone, exactly as in the async path.
+        try:
+            channel_state = self._db.fetch_one(
+                "SELECT deleted FROM srv_channels WHERE id = ?",
+                (row["channel_id"],),
+            )
+            if channel_state is not None:
+                channel_deleted = (
+                    channel_state["deleted"]
+                    if hasattr(channel_state, "get")
+                    else channel_state[0]
+                )
+                if channel_deleted:
+                    raise InvalidWebhookContentError(
+                        "Webhook delivery channel is no longer active",
+                        ["invalid_channel"],
+                    )
+
+            server_state = self._db.fetch_one(
+                "SELECT deleted FROM srv_servers WHERE id = ?",
+                (row["server_id"],),
+            )
+            if server_state is not None:
+                server_deleted = (
+                    server_state["deleted"]
+                    if hasattr(server_state, "get")
+                    else server_state[0]
+                )
+                if server_deleted:
+                    raise InvalidWebhookContentError(
+                        "Webhook delivery server is no longer active",
+                        ["invalid_server"],
+                    )
+
+            member_row = self._db.fetch_one(
+                "SELECT id FROM srv_members WHERE server_id = ? AND user_id = ?",
+                (row["server_id"], row["creator_id"]),
+            )
+            if not member_row:
+                any_member = self._db.fetch_one(
+                    "SELECT 1 FROM srv_members WHERE server_id = ? LIMIT 1",
+                    (row["server_id"],),
+                )
+                if any_member:
+                    raise InvalidWebhookContentError(
+                        "Webhook creator is no longer a server member",
+                        ["invalid_owner"],
+                    )
+        except InvalidWebhookContentError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                f"Webhook {webhook_id} target re-authorization failed: {exc}"
+            )
+            raise InvalidWebhookContentError(
+                "Webhook delivery target could not be authorized",
+                ["invalid_target"],
+            )
 
         if not content and not embeds:
             raise InvalidWebhookContentError(
@@ -129,25 +208,117 @@ class WebhookExecutionMixin(WebhookManagerTrait):
                     ["username_too_long"],
                 )
             username = re.sub(r"<[^>]*>", "", username)
+            # SECURITY: the tag-strip above is a blacklist, not an encoder.
+            # Input with no closing '>' (e.g. '<img src=x onerror=alert(1)')
+            # or a bare attribute breakout ('" onmouseover="alert(1)')
+            # survives it and is reflected verbatim in WebhookMessage.username
+            # and the execute API response. Escape HTML metacharacters so the
+            # override cannot become markup in a client that renders it raw.
+            username = html.escape(username, quote=True)
 
         if avatar_url:
             avatar_url = self._validate_avatar_url(avatar_url)
 
+        # Resolve the webhook's delivery channel and the optional thread target
+        # in ONE query. Each execution used to issue two separate srv_channels
+        # reads (channel, then thread) that select the same columns and run
+        # back-to-back on the hot path. Batching them into a single
+        # ``WHERE id IN (...)`` halves the channel-resolution round-trips
+        # whenever a thread target is supplied. Both rows are still checked
+        # independently below, so the cross-tenant guarantees are unchanged --
+        # no mutable state is cached here.
         channel_id_for_conv = row["channel_id"]
         conversation_id = channel_id_for_conv
-        channel_row = self._db.fetch_one(
-            "SELECT conversation_id FROM srv_channels WHERE id = ?",
-            (channel_id_for_conv,),
+        resolution_ids: List[Any] = [channel_id_for_conv]
+        if thread_id and thread_id not in resolution_ids:
+            resolution_ids.append(thread_id)
+        placeholders = ",".join("?" for _ in resolution_ids)
+        resolved_rows = self._db.fetch_all(
+            "SELECT id, server_id, conversation_id FROM srv_channels "
+            f"WHERE id IN ({placeholders})",
+            tuple(resolution_ids),
         )
+        resolved_by_id: Dict[int, Dict[str, Any]] = {}
+        for resolved in resolved_rows:
+            if resolved.get("id") is not None:
+                resolved_by_id[int(resolved["id"])] = resolved
+
+        def _resolved(channel_id: Any) -> Optional[Dict[str, Any]]:
+            try:
+                return resolved_by_id.get(int(channel_id))
+            except (TypeError, ValueError):
+                return None
+
+        channel_row = _resolved(channel_id_for_conv)
+        # SECURITY: ``row["channel_id"]`` is the webhook's delivery target. It
+        # must resolve to a channel on the SAME server as the webhook. Without
+        # this check, a webhook record whose channel_id points at another
+        # guild's channel (a stale/migrated/partially-updated row) silently
+        # posts into that foreign guild's conversation -- cross-tenant message
+        # injection by anyone holding the webhook token. Mirror the thread
+        # target check below and fail closed on a mismatch.
+        if channel_row and int(channel_row["server_id"]) != int(row["server_id"]):
+            raise InvalidWebhookContentError(
+                "Webhook channel does not belong to the webhook's server",
+                ["invalid_channel"],
+            )
         if channel_row and channel_row["conversation_id"]:
             conversation_id = channel_row["conversation_id"]
 
         if thread_id:
-            thread_row = self._db.fetch_one(
-                "SELECT conversation_id FROM srv_channels WHERE id = ?",
-                (thread_id,),
-            )
+            # SECURITY: ``thread_id`` comes from the webhook caller. Letting an
+            # arbitrary channel row redirect the delivery to its
+            # ``conversation_id`` allowed a webhook bound to guild A to post
+            # into a channel belonging to guild B (cross-tenant message
+            # injection). A resolved target must belong to the SAME server as
+            # the webhook. Ids that resolve to no channel never move the
+            # conversation and are left untouched (they are only recorded on
+            # the webhook_messages tracking row).
+            thread_row = _resolved(thread_id)
+            if thread_row and int(thread_row["server_id"]) != int(row["server_id"]):
+                raise InvalidWebhookContentError(
+                    "Thread does not belong to the webhook's server",
+                    ["invalid_thread"],
+                )
             if thread_row and thread_row["conversation_id"]:
+                # SECURITY (channel scope): the server check above alone let a
+                # token holder redirect a webhook bound to channel A into a
+                # thread of SIBLING channel B on the same server (e.g. a
+                # private/admin-only channel), bypassing the webhook's channel
+                # scope. A thread's authoritative parent is the DB row in
+                # ``thread_threads`` (``channel_id`` = the channel that owns
+                # the thread). Whenever this target would move the delivery
+                # conversation, require that parent to be the webhook's own
+                # channel -- otherwise fail closed. Ids that resolve to no
+                # channel never move the conversation and are left untouched.
+                try:
+                    thread_pk = int(thread_id)
+                    webhook_channel_pk = int(row["channel_id"])
+                except (TypeError, ValueError):
+                    raise InvalidWebhookContentError(
+                        "Invalid thread target for this webhook", ["invalid_thread"]
+                    )
+                if thread_pk != webhook_channel_pk:
+                    parent_channel: Optional[int] = None
+                    try:
+                        parent_row = self._db.fetch_one(
+                            "SELECT channel_id FROM thread_threads WHERE id = ?",
+                            (thread_pk,),
+                        )
+                        if parent_row and parent_row.get("channel_id") is not None:
+                            parent_channel = int(parent_row["channel_id"])
+                    except Exception as exc:
+                        # No authoritative parent -> we cannot prove the
+                        # thread belongs to this webhook's channel.
+                        logger.warning(
+                            f"Webhook thread scope lookup failed for {thread_pk}: {exc}"
+                        )
+                        parent_channel = None
+                    if parent_channel != webhook_channel_pk:
+                        raise InvalidWebhookContentError(
+                            "Thread does not belong to the webhook's channel",
+                            ["invalid_thread"],
+                        )
                 conversation_id = thread_row["conversation_id"]
 
         now = self._get_timestamp()
@@ -173,40 +344,22 @@ class WebhookExecutionMixin(WebhookManagerTrait):
             ]
 
         if self._messaging:
-            try:
-                msg = self._messaging.send_message(
-                    user_id=row["creator_id"],
-                    conversation_id=conversation_id,
-                    content=content or "",
-                    embeds=safe_embeds,
-                    webhook_id=webhook_id,
-                )
-                message_id = msg.id
-            except Exception as e:
-                logger.error(
-                    f"Failed to send webhook message via messaging module: {e}"
-                )
-                fallback_id = self._generate_id()
-                try:
-                    self._db.execute(
-                        """INSERT INTO msg_messages
-                           (id, conversation_id, author_id, content, created_at, updated_at,
-                            deleted, edited, webhook_id)
-                           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)""",
-                        (
-                            fallback_id,
-                            conversation_id,
-                            row["creator_id"],
-                            content or "",
-                            now,
-                            now,
-                            webhook_id,
-                        ),
-                    )
-                    message_id = fallback_id
-                except Exception as fe:
-                    logger.error(f"Fallback webhook message insert also failed: {fe}")
-                    raise
+            # SECURITY: fail CLOSED if the messaging layer rejects the send.
+            # The old code swallowed *every* exception here (including
+            # ``ConversationAccessDeniedError`` and ``InvalidContentError``)
+            # and inserted a raw row straight into ``msg_messages``. That
+            # fallback let a webhook post into a conversation its creator was
+            # no longer authorized to write, and persist content the normal
+            # send path's XSS/SQLi filter had rejected. A rejected send must
+            # propagate instead of being laundered through a raw insert.
+            msg = self._messaging.send_message(
+                user_id=row["creator_id"],
+                conversation_id=conversation_id,
+                content=content or "",
+                embeds=safe_embeds,
+                webhook_id=webhook_id,
+            )
+            message_id = msg.id
 
         self._db.execute(
             """INSERT INTO webhook_messages

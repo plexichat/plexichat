@@ -4,17 +4,20 @@ Base query classes for the type-safe SQL query builder.
 Provides the foundational Query ABC and TableQuery intermediate class.
 """
 
-import re
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 import utils.logger as logger
 from utils.logger import sanitize_data
+from src.core.security.hardening import HardeningViolation
+from src.core.telemetry.scrubbing import redact_secrets
 
 from .protocol import QueryBuilderProtocol
+from .sql_safety import sql_identifier
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -114,15 +117,19 @@ class Query(ABC, QueryBuilderProtocol):
     def _validate_identifier(
         self, identifier: str, identifier_type: str = "column"
     ) -> str:
-        """Validate and sanitize an identifier (table or column name)."""
-        if not re.match(
-            r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?$", identifier
-        ):
+        """Validate and sanitize an identifier (table or column name).
+
+        Delegates to the shared :func:`require_identifier` rule (via
+        ``sql_identifier``) so the builder cannot drift from the rule every
+        other SQL call site uses.  ``SQLInjectionError`` is kept as the public
+        exception type so existing callers/handlers are unaffected.
+        """
+        try:
+            return sql_identifier(identifier, identifier_type)
+        except HardeningViolation as exc:
             raise SQLInjectionError(
-                f"Invalid {identifier_type} name: {identifier}. "
-                f"Must start with letter/underscore and contain only alphanumeric/underscore characters."
-            )
-        return identifier
+                f"Invalid {identifier_type} name: {identifier}"
+            ) from exc
 
     def _validate_identifiers_list(
         self, identifiers: List[str], identifier_type: str = "column"
@@ -141,6 +148,45 @@ class Query(ABC, QueryBuilderProtocol):
         self._validation_model = model
         return self
 
+    def _validated_data(self, model: Type[T], data: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate ``data`` against ``model`` and return the validated values.
+
+        ``model(**data)`` alone is not a safe gate for values that are about to
+        become SQL:
+
+        * Pydantic ignores unknown keys by default, so a key the model never
+          declared would pass validation yet still be written to the statement
+          by ``build()`` (which uses the original dict). Unknown keys are
+          refused here rather than silently trusted.
+        * The validated model must be the source of truth. Before-validators and
+          field coercion (e.g. ``EmailStr`` normalization, numeric bounds) were
+          previously thrown away because the original, unvalidated dict was
+          executed. Only fields the caller actually supplied are returned, so
+          model defaults cannot silently turn into SQL assignments.
+        """
+        try:
+            validated = model(**data)
+        except ValidationError as exc:
+            raise ValidationModelError(f"Validation failed: {exc}") from exc
+
+        # Accept field names and any declared (validation) aliases so a model
+        # using aliases is not falsely rejected. Anything else is an
+        # unvalidated key and must never reach the generated SQL.
+        declared = set()
+        for name, field in model.model_fields.items():
+            declared.add(name)
+            if field.alias:
+                declared.add(field.alias)
+            if field.validation_alias and isinstance(field.validation_alias, str):
+                declared.add(field.validation_alias)
+        extra = [str(key) for key in data if key not in declared]
+        if extra:
+            raise ValidationModelError(
+                "Validation failed: unexpected field(s): " + ", ".join(sorted(extra))
+            )
+
+        return validated.model_dump(exclude_unset=True)
+
     def execute(self) -> Any:
         """Execute the query and return results."""
         # Imported here (not at module level) to avoid a circular import:
@@ -149,11 +195,24 @@ class Query(ABC, QueryBuilderProtocol):
 
         sql, params = self.build()
 
-        # Sanitize params for logging
-        sanitized_params = [
-            sanitize_data(p.value if isinstance(p, Parameter) else p) for p in params
-        ]
-        logger.debug(f"Executing query: {sql} with params: {sanitized_params}")
+        # Sanitize params for logging only when a DEBUG record will actually be
+        # emitted. This base executor serves UPDATE and DELETE, whose params
+        # are a bare list of bound values with no column names attached, so the
+        # shared sanitizer's sensitive-key rules cannot fire and credentials in
+        # a bound value reached the debug log. Apply the canonical recursive
+        # redactor to the values too (the INSERT path logs a column-keyed dict
+        # and is already covered by sanitize_data()). Building that redacted
+        # copy on every query was pure overhead while DEBUG was off: guard it
+        # with isEnabledFor and pass the values as lazy %-style logger args so
+        # the rendered message stays byte-for-byte identical.
+        if logging.getLogger("AppLogger").isEnabledFor(logging.DEBUG):
+            sanitized_params = redact_secrets(
+                [
+                    sanitize_data(p.value if isinstance(p, Parameter) else p)
+                    for p in params
+                ]
+            )
+            logger.debug("Executing query: %s with params: %s", sql, sanitized_params)
 
         try:
             if self.db_type == "sqlite":

@@ -1,4 +1,4 @@
-from typing import Optional, List, Dict
+from typing import Callable, Iterable, Optional, List, Dict, cast
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
@@ -13,14 +13,77 @@ from ..models import (
 )
 from .helpers import (
     get_blocked_user_ids,
+    get_conversation_participants,
+    get_role,
     get_role_members,
     get_server_members,
     get_online_members,
+    role_covers_all_members,
+    sanitize_notification_content,
     truncate_content,
 )
 
 
 from .protocol import NotificationProtocol
+
+
+# Bound the ``user_id IN (...)`` fan-out of a bulk unread bump. A role/everyone
+# mention is not capped by this module: one message can hand thousands of ids
+# to the fan-out. Keeping each statement to this many binds avoids the backend
+# variable ceiling and keeps the notification write transaction short-lived.
+_UNREAD_BULK_CHUNK_SIZE = 500
+
+# Bound the ``role_id IN (...)`` hydration below so a message packing many
+# role mentions still issues statements under the backend bind-variable cap.
+_ROLE_MEMBER_CHUNK = 500
+
+
+def get_role_members_bulk(db, role_ids) -> Dict[SnowflakeID, List[SnowflakeID]]:
+    """Resolve ``role_id -> member user ids`` with bounded ``IN`` queries.
+
+    This is the set-based twin of :func:`get_role_members`: it uses the exact
+    same tables and join (``srv_member_roles`` joined to ``srv_members`` on
+    ``member_id``) and the same lack of extra predicates, so a member is
+    returned for a role here if and only if ``get_role_members(db, role)``
+    would have returned them. The only difference is that all distinct role
+    ids are resolved together instead of one SELECT per role (an N+1 on any
+    message that mentions several roles).
+
+    Security: the ``role_id IN (...)`` set is built exclusively from the ids
+    the caller already decided to hydrate, so a member of an *unmentioned*
+    role can never enter the result. Ids that are not integers are skipped —
+    such a value could not match an integer role id in the per-row query
+    either. No viewer/organisation column exists on this join, so batching
+    widens nothing: the predicate is role-id equality in both forms.
+    """
+    unique: List[int] = []
+    seen = set()
+    for rid in role_ids:
+        try:
+            key = int(rid)
+        except (TypeError, ValueError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            unique.append(key)
+
+    by_role: Dict[SnowflakeID, List[SnowflakeID]] = {}
+    for start in range(0, len(unique), _ROLE_MEMBER_CHUNK):
+        chunk = unique[start : start + _ROLE_MEMBER_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.fetch_all(
+            f"""SELECT mr.role_id, m.user_id FROM srv_member_roles mr
+                JOIN srv_members m ON mr.member_id = m.id
+                WHERE mr.role_id IN ({placeholders})""",
+            tuple(chunk),
+        )
+        for row in rows or []:
+            try:
+                role_id = int(row["role_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            by_role.setdefault(role_id, []).append(row["user_id"])
+    return by_role
 
 
 def _encrypt_content_preview(preview: Optional[str], notif_id: int) -> Optional[str]:
@@ -80,8 +143,134 @@ class NotificationCreatorMixin(NotificationProtocol):
 
         users_to_notify = set()
         mention_types = {}
+        # SECURITY: recipients reached by an @everyone-equivalent mass ping
+        # (a literal @everyone/@here, a self-channel <#this-channel> mention,
+        # or a mention of a role held by every server member) must honour the
+        # recipient's ``suppress_everyone`` preference just like a plain
+        # @everyone. Their MentionType is CHANNEL/ROLE, which the generic
+        # preference gate does not treat as a mass mention, so track them
+        # explicitly here.
+        mass_ping_recipients = set()
+        # SECURITY: likewise, every member reached by a role mention must
+        # honour ``suppress_roles`` even if a *different* mention in the same
+        # message wins the recipient de-duplication and assigns them a
+        # CHANNEL/EVERYONE/HERE/USER MentionType. ``_should_notify_user_optimized``
+        # consults ``suppress_roles`` only for the literal ROLE spelling, so
+        # tracking the audience semantically (rather than by the raw stored
+        # type) is the only way to fail closed. See the ROLE branch below.
+        role_ping_recipients = set()
 
         blocked_users = get_blocked_user_ids(self._relationships, self._db, author_id)
+
+        # A single message can carry both a self-channel mention and an
+        # @everyone, both of which expand the same full server roster. Resolve
+        # that roster once per fan-out instead of issuing the identical
+        # srv_members scan once per roster-based mention. Every roster branch
+        # below shares this one lazy, request-local memo (PERF-129): the
+        # branches previously kept separate caches, so a message carrying both
+        # mention kinds read the identical roster twice. The memo is keyed by
+        # server id, so a different scope still reads its own roster. No
+        # recipient filtering or fail-closed path changes here -- this only
+        # decides where the single roster read happens.
+        server_members_by_id: Dict[SnowflakeID, List[SnowflakeID]] = {}
+
+        def _server_members(sid: SnowflakeID) -> List[SnowflakeID]:
+            if sid not in server_members_by_id:
+                server_members_by_id[sid] = get_server_members(self._db, sid)
+            return server_members_by_id[sid]
+
+        # Same shape for ``@here``: the fan-out used to call
+        # ``get_online_server_members`` once per @here mention, so a message
+        # carrying several @here tokens paid for the identical presence scan N
+        # times. The online roster is fixed for a fan-out (presence store and
+        # server id do not change mid-call), so resolve it once per server id.
+        # This only decides where the single roster read happens; every
+        # per-recipient decision below is unchanged.
+        online_members_by_id: Dict[SnowflakeID, List[SnowflakeID]] = {}
+
+        def _online_members(sid: SnowflakeID) -> List[SnowflakeID]:
+            if sid not in online_members_by_id:
+                online_members_by_id[sid] = get_online_members(
+                    self._presence, self._db, sid
+                )
+            return online_members_by_id[sid]
+
+        # A message can mention the same role more than once. The fan-out used
+        # to re-run ``get_role`` and ``role_covers_all_members`` for every ROLE
+        # mention; the latter issues two full ``srv_members`` count scans (total
+        # vs role-covered, author excluded), so N mentions of one role paid for
+        # the same roster scan N times. Memoize both lookups for this call only,
+        # keyed by role id (server/author are fixed for a fan-out). Validation
+        # already memoizes the same verdict; the fan-out was the odd one out.
+        # Per-recipient decisions are unchanged: the verdict is a pure function
+        # of (role, server, author) and nothing in the mention loop mutates any
+        # of those inputs.
+        role_rows_by_id: Dict[SnowflakeID, Optional[dict]] = {}
+        everyone_verdicts_by_role: Dict[SnowflakeID, bool] = {}
+
+        def _role_row(role_id: SnowflakeID) -> Optional[dict]:
+            if role_id not in role_rows_by_id:
+                try:
+                    role_rows_by_id[role_id] = get_role(self._db, role_id)
+                except Exception:
+                    role_rows_by_id[role_id] = None
+            return role_rows_by_id[role_id]
+
+        def _role_is_everyone_equivalent(role_id) -> bool:
+            """Whether a ROLE mention fans out to the whole @everyone audience.
+
+            The verdict MUST match the permission gate in
+            ``MentionValidationMixin.validate_mentions`` and the fan-out below:
+            the fan-out always skips the author, so a role held by every OTHER
+            member reaches exactly the @everyone audience (N783). Delegating to
+            the SAME ``role_covers_all_members`` helper with ``author_id``
+            excluded keeps the ``suppress_everyone`` audience in lockstep with
+            the gate -- an ad-hoc "role covers N of N members" count missed the
+            all-except-author shape and leaked a mass ping to opted-out users.
+            """
+            if not server_id:
+                return False
+            if role_id in everyone_verdicts_by_role:
+                return everyone_verdicts_by_role[role_id]
+            role = _role_row(role_id)
+            if role is not None and role.get("server_id") == server_id:
+                if role.get("is_default"):
+                    everyone_verdicts_by_role[role_id] = True
+                    return True
+            # Fail closed: the shared helper treats an unverifiable audience as
+            # covering everyone, which can only WIDEN suppression here. It also
+            # excludes the author from both counts, matching the fan-out.
+            try:
+                verdict = role_covers_all_members(
+                    self._db, role_id, server_id, author_id
+                )
+            except Exception:
+                verdict = True
+            everyone_verdicts_by_role[role_id] = verdict
+            return verdict
+
+        # ROLE-member hydration N+1: a message mentioning several roles used to
+        # issue one ``SELECT ... srv_member_roles JOIN srv_members WHERE
+        # role_id = ?`` per role. Resolve every distinct valid role id with a
+        # single bounded ``IN`` query + in-memory map first, then reuse it in
+        # the fan-out below. The map preserves each role's member list, so the
+        # per-recipient decisions (author/blocked/type de-dup) are unchanged.
+        role_ids = [
+            m.target_id
+            for m in validated
+            if m.valid
+            and m.mention_type == MentionType.ROLE
+            and m.target_id is not None
+        ]
+        role_members_by_id = None  # None => per-role fallback (exact old path)
+        if role_ids:
+            try:
+                role_members_by_id = get_role_members_bulk(self._db, role_ids)
+            except Exception as e:
+                # A legacy/stub DB without the set-based query keeps the
+                # original per-role behaviour rather than losing the ping.
+                logger.debug(f"bulk role-member hydration failed: {e}")
+                role_members_by_id = None
 
         for mention in validated:
             if not mention.valid:
@@ -96,12 +285,29 @@ class NotificationCreatorMixin(NotificationProtocol):
             elif mention.mention_type == MentionType.ROLE:
                 if mention.target_id is None:
                     continue
-                role_members = get_role_members(self._db, mention.target_id)
+                if role_members_by_id is None:
+                    role_members = get_role_members(self._db, mention.target_id)
+                else:
+                    try:
+                        role_members = role_members_by_id.get(
+                            int(mention.target_id), []
+                        )
+                    except (TypeError, ValueError):
+                        role_members = []
+                role_is_everyone = _role_is_everyone_equivalent(mention.target_id)
                 for member_id in role_members:
                     if member_id != author_id and member_id not in blocked_users:
+                        # Record every role-ping audience member regardless of
+                        # the de-dup outcome: if an earlier @everyone/self-channel
+                        # mention already claimed this recipient, ``mention_type``
+                        # will not be ROLE and the type-based suppress_roles gate
+                        # would otherwise let the content preview through.
+                        role_ping_recipients.add(member_id)
                         if member_id not in mention_types:
                             users_to_notify.add(member_id)
                             mention_types[member_id] = MentionType.ROLE
+                        if role_is_everyone:
+                            mass_ping_recipients.add(member_id)
 
             elif mention.mention_type == MentionType.CHANNEL:
                 # Channel mentions notify members who have access to the channel
@@ -110,7 +316,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 if channel_id and mention.target_id == channel_id:
                     # Get members who can view this channel
                     if server_id:
-                        server_members = get_server_members(self._db, server_id)
+                        server_members = _server_members(server_id)
                         for member_id in server_members:
                             if (
                                 member_id != author_id
@@ -119,26 +325,29 @@ class NotificationCreatorMixin(NotificationProtocol):
                                 if member_id not in mention_types:
                                     users_to_notify.add(member_id)
                                     mention_types[member_id] = MentionType.CHANNEL
+                                # A self-channel mention pings every viewer:
+                                # an @everyone equivalent for suppression.
+                                mass_ping_recipients.add(member_id)
 
             elif mention.mention_type == MentionType.EVERYONE:
                 if server_id:
-                    server_members = get_server_members(self._db, server_id)
+                    server_members = _server_members(server_id)
                     for member_id in server_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
                                 users_to_notify.add(member_id)
                                 mention_types[member_id] = MentionType.EVERYONE
+                            mass_ping_recipients.add(member_id)
 
             elif mention.mention_type == MentionType.HERE:
                 if server_id:
-                    online_members = get_online_members(
-                        self._presence, self._db, server_id
-                    )
+                    online_members = _online_members(server_id)
                     for member_id in online_members:
                         if member_id != author_id and member_id not in blocked_users:
                             if member_id not in mention_types:
                                 users_to_notify.add(member_id)
                                 mention_types[member_id] = MentionType.HERE
+                            mass_ping_recipients.add(member_id)
 
         # SECURITY: never notify (or leak content_preview to) users who
         # cannot view the channel the message was posted in. This filters
@@ -146,6 +355,17 @@ class NotificationCreatorMixin(NotificationProtocol):
         users_to_notify = self._filter_recipients_by_channel_view(
             users_to_notify, server_id, channel_id
         )
+
+        # SECURITY: a DM has no server/channel context, so the channel-view
+        # filter above is a no-op there. A mention alone is NOT authority to
+        # read a DM: only actual participants of the conversation may receive
+        # a notification carrying its private content preview (and, on push
+        # dispatch, a push payload). Without this gate a caller could mention
+        # an unrelated user in a DM and leak the private body to them.
+        if server_id is None:
+            users_to_notify = self._filter_recipients_by_conversation(
+                users_to_notify, conversation_id
+            )
 
         now = self._get_timestamp()
         preview = truncate_content(content, self._config)
@@ -156,6 +376,32 @@ class NotificationCreatorMixin(NotificationProtocol):
         if channel_id:
             all_overrides = self.get_channel_overrides_bulk(user_ids_list, channel_id)
 
+        # The only presence field this fan-out consumes is the recipient's
+        # focused-channel id (to suppress a ping when they are already looking
+        # at the channel). Hydrate the whole audience with ONE bulk read instead
+        # of one ``get_presence`` call per recipient: ``get_presences`` resolves
+        # cache hits with an MGET and cache misses with chunked ``IN (...)``
+        # queries, so a role/everyone mention no longer pays 2-3 round trips
+        # per user. For a DM (no channel) focus is never consulted, so skip the
+        # lookup entirely.
+        presences_by_user: dict = {}
+        if self._presence and channel_id and user_ids_list:
+            try:
+                presences_by_user = {
+                    int(getattr(p, "user_id", uid)): p
+                    for uid, p in zip(
+                        user_ids_list,
+                        self._presence.get_presences(user_ids_list),
+                    )
+                    if p is not None
+                }
+            except Exception as e:
+                # Fail open (deliver the ping): a broken presence store must
+                # neither crash the send path nor suppress notifications based
+                # on stale/garbage focus data. Never fall back to per-user
+                # reads here — that would restore the N+1 on the failure path.
+                logger.debug(f"Bulk focus hydration failed: {e}")
+
         final_users_to_notify = []
         for user_id in user_ids_list:
             mention_type = mention_types.get(user_id)
@@ -165,6 +411,26 @@ class NotificationCreatorMixin(NotificationProtocol):
             settings = all_settings.get(user_id)
             override = all_overrides.get(user_id)
 
+            # A recipient reached by an @everyone-equivalent mass ping opted
+            # out via ``suppress_everyone`` must not receive the notification
+            # (or its content preview). Fail closed: an unverifiable settings
+            # row is treated as opted in by the bulk resolver's defaults, so
+            # only an explicit opt-out suppresses here.
+            if (
+                user_id in mass_ping_recipients
+                and settings
+                and settings.suppress_everyone
+            ):
+                continue
+
+            # A recipient reached by a role mention opted out via
+            # ``suppress_roles`` must not receive the notification (or its
+            # content preview) just because another mention in the message
+            # retyped them as CHANNEL/EVERYONE/HERE/USER. Apply the preference
+            # to the semantic role-ping audience, not the raw MentionType.
+            if user_id in role_ping_recipients and settings and settings.suppress_roles:
+                continue
+
             if self._should_notify_user_optimized(
                 user_id,
                 author_id,
@@ -173,6 +439,8 @@ class NotificationCreatorMixin(NotificationProtocol):
                 mention_type,
                 settings,
                 override,
+                presences_by_user=presences_by_user,
+                is_mention=True,
             ):
                 final_users_to_notify.append(user_id)
 
@@ -236,6 +504,24 @@ class NotificationCreatorMixin(NotificationProtocol):
 
         servers = getattr(self, "_servers", None)
         has_permission = getattr(servers, "has_permission", None)
+        get_viewers = getattr(servers, "get_channel_view_user_ids", None)
+
+        # PERF: resolve the whole audience with ONE batched permission query
+        # (bounded IN chunks) instead of one has_permission call -- and thus
+        # one owner/member/role/override read storm -- per recipient. The
+        # batched resolver reuses the exact same permission helpers and fail
+        # -closed rules as the per-user path, so the allowed set is identical.
+        if callable(get_viewers):
+            resolve = cast(Callable[..., Iterable[SnowflakeID]], get_viewers)
+            try:
+                return set(resolve(list(recipients), server_id, channel_id))
+            except Exception as e:
+                logger.debug(
+                    "Batched channel-view resolution failed; excluding all "
+                    f"recipients from fan-out (fail closed): {e}"
+                )
+                return set()
+
         if not callable(has_permission):
             logger.warning(
                 "Notification fan-out skipped: channel-scoped recipients "
@@ -243,6 +529,8 @@ class NotificationCreatorMixin(NotificationProtocol):
             )
             return set()
 
+        # Legacy/fake servers modules without the batched API keep the old
+        # per-recipient behaviour.
         allowed = set()
         for user_id in recipients:
             try:
@@ -255,6 +543,50 @@ class NotificationCreatorMixin(NotificationProtocol):
                 )
         return allowed
 
+    def _filter_recipients_by_conversation(
+        self, user_ids: set, conversation_id: SnowflakeID
+    ) -> set:
+        """Keep only recipients who participate in ``conversation_id``.
+
+        Used for DM / group-DM contexts (``server_id is None``), where there is
+        no channel to authorize against and the channel-view gate is a no-op.
+        Conversation membership is the only authority for receiving a DM's
+        private content preview. The lookup is fail-closed: an error, an
+        unavailable participant store, or an empty participant set excludes
+        every recipient, so an unverifiable DM audience can never be notified.
+        """
+        recipients = set(user_ids)
+        if not recipients:
+            return recipients
+
+        def _as_int(value):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            participants = get_conversation_participants(self._db, conversation_id)
+        except Exception as e:
+            logger.warning(
+                "DM mention fan-out skipped: conversation participants could "
+                f"not be resolved (conversation {conversation_id}): {e}"
+            )
+            return set()
+
+        allowed = {
+            pid
+            for pid in (_as_int(uid) for uid in (participants or []))
+            if pid is not None
+        }
+        if not allowed:
+            logger.warning(
+                "DM mention fan-out skipped: no participants resolved for "
+                f"conversation {conversation_id}"
+            )
+            return set()
+        return {uid for uid in recipients if _as_int(uid) in allowed}
+
     def _should_notify_user_optimized(
         self,
         user_id: SnowflakeID,
@@ -264,17 +596,26 @@ class NotificationCreatorMixin(NotificationProtocol):
         mention_type: MentionType,
         settings: Optional["NotificationSettings"],
         override: Optional["ChannelNotificationOverride"],
+        presences_by_user: Optional[dict] = None,
+        *,
+        is_mention: bool = False,
     ) -> bool:
-        # Check if user is currently focused on this channel
-        if self._presence:
+        # Check if user is currently focused on this channel. ``presences_by_user``
+        # is the fan-out's single bulk hydration; direct callers (e.g. automod
+        # alerts) leave it unset and keep the legacy single-user lookup.
+        if self._presence and channel_id:
             try:
-                presence = self._presence.get_presence(user_id)
-                focused_id = getattr(presence, "current_channel_id", None)
-                if focused_id and channel_id and int(focused_id) == int(channel_id):
-                    logger.debug(
-                        f"Suppressing notification for user {user_id} - already focused on channel {channel_id}"
-                    )
-                    return False
+                if presences_by_user is not None:
+                    presence = presences_by_user.get(int(user_id))
+                else:
+                    presence = self._presence.get_presence(user_id)
+                if presence is not None:
+                    focused_id = getattr(presence, "current_channel_id", None)
+                    if focused_id and int(focused_id) == int(channel_id):
+                        logger.debug(
+                            f"Suppressing notification for user {user_id} - already focused on channel {channel_id}"
+                        )
+                        return False
             except Exception as e:
                 logger.debug(
                     f"Failed to check user focus during notification logic: {e}"
@@ -283,7 +624,13 @@ class NotificationCreatorMixin(NotificationProtocol):
         if override:
             now = self._get_timestamp()
             is_mute_active = override.muted_until is None or override.muted_until > now
-            if override.level == NotificationLevel.MUTED and is_mute_active:
+            # A muted channel still COUNTS mentions: let genuine mention
+            # fan-outs through while regular muted traffic stays suppressed.
+            if (
+                override.level == NotificationLevel.MUTED
+                and is_mute_active
+                and not is_mention
+            ):
                 return False
             if override.level == NotificationLevel.NOTHING:
                 return False
@@ -336,12 +683,15 @@ class NotificationCreatorMixin(NotificationProtocol):
         created_at: int,
     ) -> Optional[Notification]:
         notif_id = self._generate_id()
-        content_preview_encrypted = _encrypt_content_preview(content_preview, notif_id)
+        # Direct callers (e.g. automod alerts) bypass ``truncate_content``, so
+        # sanitize here too before the preview is encrypted/stored/dispatched.
+        safe_preview = sanitize_notification_content(content_preview)
+        content_preview_encrypted = _encrypt_content_preview(safe_preview, notif_id)
 
-        if content_preview_encrypted and content_preview_encrypted != content_preview:
+        if content_preview_encrypted and content_preview_encrypted != safe_preview:
             content_preview_to_store = ""
         else:
-            content_preview_to_store = content_preview
+            content_preview_to_store = safe_preview
             content_preview_encrypted = None
 
         # Idempotent on UNIQUE(user_id, message_id): a duplicate insert is a
@@ -367,7 +717,12 @@ class NotificationCreatorMixin(NotificationProtocol):
             ),
         )
 
-        notification = self.get_notification(notif_id)
+        # Scope the read-back to the owner. An unscoped lookup here is an IDOR
+        # primitive: if the generated id collides with an existing row (e.g.
+        # after a DB import/restore), the unscoped read would hand back that
+        # other user's notification and its decrypted preview, which is then
+        # dispatched to ``user_id`` over the websocket and push channels.
+        notification = self.get_notification(notif_id, user_id)
         if notification:
             self._dispatch_notification_event(
                 user_id,
@@ -384,6 +739,13 @@ class NotificationCreatorMixin(NotificationProtocol):
                         server_id, channel_id, message_id
                     ),
                     "sender_id": str(notification.author_id),
+                    # Authoritative scope for the notification delivery
+                    # boundary's LIVE recipient re-check (and the gateway's
+                    # live/replay gate). The link above is a display path, not
+                    # a verifiable scope; these ids are what access is checked
+                    # against. DM frames carry None and are left unscoped.
+                    "server_id": str(server_id) if server_id is not None else None,
+                    "channel_id": str(channel_id) if channel_id is not None else None,
                 },
             )
             self._queue_push_delivery([notification])
@@ -412,6 +774,86 @@ class NotificationCreatorMixin(NotificationProtocol):
         if server_id:
             return f"/channels/{server_id}/{message_id}"
         return None
+
+    def _bump_unread_counts_bulk(
+        self,
+        user_ids: List[SnowflakeID],
+        conversation_id: SnowflakeID,
+        server_id: Optional[SnowflakeID],
+        channel_id: Optional[SnowflakeID],
+        is_mention: bool = True,
+    ) -> None:
+        """Bump unread counters for a whole fan-out in bounded SQL batches.
+
+        The old bulk path called ``_update_unread_count`` once per recipient.
+        That helper issues a SELECT followed by an UPDATE or INSERT, so a
+        role/everyone mention in a large server held the notification write
+        transaction open for ``2 * N`` round trips. Both counters live on one
+        ``notif_unread`` row per (user, conversation), so one scoped read plus
+        two ``execute_many`` batches per bounded chunk is enough.
+
+        Increments are applied in SQL (``col = col + 1``) rather than computed
+        in Python from the read values. Two workers can therefore bump the same
+        row concurrently without either losing the other's increment -- a
+        read-modify-write would overwrite it. Every statement carries both the
+        caller's ``conversation_id`` and an explicit user-id chunk, so a
+        recipient can only ever have its own counters changed. A missing row is
+        inserted with ``INSERT OR IGNORE``: if another worker inserted it in
+        between, that worker's increment stands (a rare undercount is safe;
+        a cross-user write is not).
+        """
+        ids = list(dict.fromkeys(int(uid) for uid in user_ids))
+        if not ids:
+            return
+        now = self._get_timestamp()
+        mention_delta = 1 if is_mention else 0
+
+        for start in range(0, len(ids), _UNREAD_BULK_CHUNK_SIZE):
+            chunk = ids[start : start + _UNREAD_BULK_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.fetch_all(
+                "SELECT id, user_id FROM notif_unread "
+                f"WHERE conversation_id = ? AND user_id IN ({placeholders})",
+                (conversation_id, *chunk),
+            )
+            existing_ids = {int(row["user_id"]): row["id"] for row in rows or []}
+
+            updates = [
+                (1, mention_delta, now, existing_ids[uid], conversation_id)
+                for uid in chunk
+                if uid in existing_ids
+            ]
+            inserts = [
+                (
+                    self._generate_id(),
+                    uid,
+                    conversation_id,
+                    server_id,
+                    channel_id,
+                    mention_delta,
+                    now,
+                )
+                for uid in chunk
+                if uid not in existing_ids
+            ]
+
+            if updates:
+                self._db.execute_many(
+                    "UPDATE notif_unread SET unread_count = unread_count + ?, "
+                    "mention_count = mention_count + ?, updated_at = ? "
+                    "WHERE id = ? AND conversation_id = ?",
+                    updates,
+                    auto_commit=False,
+                )
+            if inserts:
+                self._db.execute_many(
+                    "INSERT OR IGNORE INTO notif_unread "
+                    "(id, user_id, conversation_id, server_id, channel_id, "
+                    "unread_count, mention_count, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                    inserts,
+                    auto_commit=False,
+                )
 
     def create_notifications_bulk(
         self,
@@ -478,10 +920,9 @@ class NotificationCreatorMixin(NotificationProtocol):
                 notifications_to_insert,
             )
 
-            for uid in user_ids:
-                self._update_unread_count(
-                    uid, conversation_id, server_id, channel_id, is_mention=True
-                )
+            self._bump_unread_counts_bulk(
+                user_ids, conversation_id, server_id, channel_id, is_mention=True
+            )
 
             self._db.commit()
         except Exception:
@@ -491,20 +932,11 @@ class NotificationCreatorMixin(NotificationProtocol):
         results = []
 
         for data in notifications_to_insert:
-            notif_preview = data[9]
-            if data[10]:
-                try:
-                    from src.utils.encryption import decrypt_data
-
-                    notif_preview = decrypt_data(
-                        data[10], context=f"notification:{data[0]}"
-                    )
-                except Exception as decrypt_error:
-                    # Fall back to the stored plaintext body below.
-                    logger.debug(
-                        f"notification body decryption failed: {decrypt_error}"
-                    )
-
+            # ``content_preview`` is the exact plaintext that was encrypted
+            # into ``data[10]`` for storage. Decrypting it here would be O(N)
+            # redundant crypto work on a role/everyone fan-out (one decrypt
+            # per recipient) purely to rebuild the in-memory result and event
+            # payload. Reuse the caller's already-sanitized preview instead.
             notif = Notification(
                 id=data[0],
                 user_id=data[1],
@@ -515,7 +947,7 @@ class NotificationCreatorMixin(NotificationProtocol):
                 channel_id=data[6],
                 thread_id=data[7],
                 mention_type=MentionType(data[8]),
-                content_preview=notif_preview,
+                content_preview=content_preview,
                 read=False,
                 created_at=data[12],
             )
@@ -538,6 +970,14 @@ class NotificationCreatorMixin(NotificationProtocol):
                         notif.server_id, notif.channel_id, notif.message_id
                     ),
                     "sender_id": str(notif.author_id),
+                    # Authoritative channel scope for the delivery-boundary
+                    # LIVE recipient re-check; None for DM/user-only frames.
+                    "server_id": (
+                        str(notif.server_id) if notif.server_id is not None else None
+                    ),
+                    "channel_id": (
+                        str(notif.channel_id) if notif.channel_id is not None else None
+                    ),
                 },
             )
 

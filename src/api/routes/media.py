@@ -7,14 +7,26 @@ Provides endpoints for:
 - Compression status
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File
-from typing import Optional
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    status,
+    Request,
+    UploadFile,
+    File,
+    Query,
+)
+from typing import Any, Dict, Optional
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
 import utils.logger as logger
 import src.api as api
+from src.api.lru_cache import LRUCache
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
+from src.core.config.snapshot import VersionedConfigSnapshot, file_version
 from src.api.schemas.media import (
     HashReportRequest,
     HashReportResponse,
@@ -35,6 +47,188 @@ from src.core.media.exceptions import (
 )
 
 router = APIRouter(prefix="/media", tags=["Media"])
+
+
+def _proxy_log_url(url: str) -> str:
+    """Log-safe proxy URL: scheme://host/path, no userinfo/query/fragment.
+
+    The import is deliberately lazy: the webhooks package initialiser pulls
+    in the delivery/retry/manager modules and must not join the API route
+    import graph. redact_url() itself is the canonical shared helper.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url)
+
+
+# === Hash-report abuse controls ===
+#
+# ``media.report_hash`` auto-blocks a hash once ``auto_block_threshold``
+# *pending* reports exist for it (default 5, see the deduplication manager).
+# The count used to include every row from every reporter, so a single
+# authenticated account could report the same hash five times and silently
+# block that hash for the whole instance — a content-DoS primitive — and could
+# otherwise flood the moderation queue without bound. Mirror the per-user
+# throttle used by the other report routes and dedup at the trust boundary so
+# the threshold reflects *distinct* reporters.
+MAX_HASH_REPORTS_PER_MINUTE = 10
+HASH_REPORT_WINDOW_SECONDS = 60
+
+
+def _check_hash_report_rate_limit(user_id: int) -> None:
+    """Charge a per-user bucket for hash-report submissions (fail closed)."""
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"media:hash_report:{user_id}",
+            MAX_HASH_REPORTS_PER_MINUTE,
+            HASH_REPORT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Hash-report rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Hash reporting temporarily unavailable",
+                }
+            },
+        )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many hash reports submitted. Please slow down.",
+                }
+            },
+        )
+
+
+def _existing_pending_hash_report(user_id: int, hash_value: str):
+    """Return this reporter's pending report id for ``hash_value``, if any.
+
+    A reporter may not push a single hash past the auto-block threshold on
+    their own; the moderation signal must come from distinct accounts. The
+    database is the source of truth, and an unavailable database fails closed
+    so dedup cannot be skipped by taking the storage tier down.
+    """
+    db = api.get_db()
+    if db is None:
+        logger.error("Hash-report dedup unavailable: database not configured")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Hash reporting temporarily unavailable",
+                }
+            },
+        )
+    row = db.fetch_one(
+        "SELECT id FROM media_hash_reports "
+        "WHERE reporter_id = ? AND hash_value = ? AND status = 'pending' "
+        "ORDER BY reported_at ASC LIMIT 1",
+        (user_id, hash_value),
+    )
+    if not row:
+        return None
+    return row["id"] if isinstance(row, dict) else row[0]
+
+
+# === Proxy request policy (parsed once per config version) ===
+
+
+# The proxy policy is read on every uncached proxy fetch, so the version token
+# must stay cheap.  Its in-memory parts (loader identity + ``repr`` of the tiny
+# ``proxy_rate_limit`` mapping) already catch a new ``config.setup()`` and any
+# in-place edit made by tests/admin reloads on the very next access.  Only the
+# ``os.stat`` of the config file is genuinely expensive; memoise just that
+# piece behind a short staleness ceiling.  Unlike a blanket snapshot ceiling,
+# this keeps immediate detection of in-memory changes while cutting the stat
+# traffic on the hot path to at most once per window.
+_PROXY_FILE_VERSION_MAX_AGE_SECONDS = 5.0
+_proxy_file_version_cache: dict[str, Any] = {"at": 0.0, "version": None}
+
+
+def _proxy_config_version() -> tuple:
+    """Version token for the cached proxy policy, with a throttled file stat.
+
+    A new loader instance (``config.setup`` in tests/reload paths) or a direct
+    in-place change to the small ``proxy_rate_limit`` mapping is reflected by
+    the cheap in-memory parts of the token on the very next access.  The
+    ``file_version`` component (an ``os.stat``) is memoised for a short window
+    so an on-disk edit is still observed, but at most once per ceiling rather
+    than on every proxy request.
+    """
+    import time as _time
+
+    import utils.config as _config
+
+    loader = getattr(_config, "_config_instance", None)
+    path = getattr(loader, "config_path", None)
+    try:
+        rate_cfg = _config.get("media", {}).get("proxy_rate_limit", {})
+    except Exception:
+        rate_cfg = {}
+
+    cached = _proxy_file_version_cache
+    now = _time.monotonic()
+    if (
+        cached["version"] is None
+        or (now - cached["at"]) >= _PROXY_FILE_VERSION_MAX_AGE_SECONDS
+    ):
+        cached["version"] = file_version(path)
+        cached["at"] = now
+    return (id(loader), cached["version"], repr(rate_cfg))
+
+
+def _load_proxy_policy() -> Dict[str, Any]:
+    """Read and validate the proxy rate-limit settings once per version."""
+    import utils.config as _config
+
+    rate_cfg = _config.get("media", {}).get("proxy_rate_limit", {})
+    return {
+        "requests_per_window": int(rate_cfg.get("requests_per_window", 120)),
+        "window_seconds": int(rate_cfg.get("window_seconds", 60)),
+    }
+
+
+# The snapshot checks its version on every access so the cheap in-memory parts
+# of the token (loader id + ``repr(rate_cfg)``) are seen immediately.  The
+# expensive ``os.stat`` inside that token is throttled separately (see
+# ``_proxy_config_version``).
+_proxy_policy_snapshot = VersionedConfigSnapshot(
+    _load_proxy_policy, version_fn=_proxy_config_version
+)
+
+
+def _proxy_rate_limit_params() -> tuple[int, int]:
+    """Return ``(requests_per_window, window_seconds)`` from the snapshot."""
+    policy = _proxy_policy_snapshot.snapshot()
+    return policy["requests_per_window"], policy["window_seconds"]
+
+
+# The route-level scheme check is a pure function of the URL string. Cache its
+# verdict so repeated renders of the same remote image do not re-run urlparse
+# on the event loop. The core proxy still performs its full SSRF validation on
+# every fetch; this cache only short-circuits the cheap early-reject check.
+_proxy_url_verdict_cache = LRUCache(maxsize=2048)
+
+
+def _is_allowed_proxy_url(url: str) -> bool:
+    """Whether ``url`` uses an http(s) scheme (memoised by exact URL)."""
+    cached = _proxy_url_verdict_cache.get(url)
+    if cached is not None:
+        return cached
+    from urllib.parse import urlparse
+
+    verdict = urlparse(url).scheme in ("http", "https")
+    _proxy_url_verdict_cache[url] = verdict
+    return verdict
 
 
 # === Content Reporting ===
@@ -61,9 +255,26 @@ async def report_content_hash(
     Multiple reports on the same hash may trigger automatic blocking.
     Supports both SHA-256 and perceptual hashes for image similarity detection.
     """
+    # A bot token's ``user_id`` is its human owner. Reject bot credentials
+    # before charging the owner's ``media:hash_report:<id>`` bucket.
+    require_user_token(user)
     from src.core import media
 
+    # Per-user throttle and reporter-level dedup run BEFORE any moderation
+    # write. Each report would otherwise move the hash closer to the global
+    # auto-block threshold, so an unthrottled caller could block arbitrary
+    # content simply by reporting the same hash repeatedly.
+    _check_hash_report_rate_limit(user.user_id)
+
     try:
+        existing = _existing_pending_hash_report(user.user_id, report.hash_value)
+        if existing is not None:
+            return HashReportResponse(
+                success=True,
+                report_id=str(existing),
+                message="Report already submitted",
+            )
+
         report_id = media.report_hash(
             hash_value=report.hash_value,
             reporter_id=user.user_id,
@@ -85,6 +296,9 @@ async def report_content_hash(
             report_id=str(report_id),
             message="Report submitted successfully",
         )
+    except HTTPException:
+        # A fail-closed 503 from the dedup gate must not be rewrapped as a 500.
+        raise
     except Exception as e:
         logger.error(
             f"Failed to submit hash report for user {user.user_id}: {e}", exc_info=True
@@ -204,6 +418,20 @@ async def create_upload_session(
         )
 
 
+# A failed chunk write is returned as ``ChunkUploadResult.error`` by the
+# chunked-upload manager (``error=f"Write failed: {e}"``) and was copied
+# verbatim into ``ChunkUploadResponse.error``. That exception text carries an
+# internal filesystem path (and can embed SQL/DSN fragments), readable by any
+# authenticated uploader (CWE-209). Keep the detail in the server log; return
+# a stable, non-sensitive value to clients.
+_CLIENT_CHUNK_UPLOAD_ERROR = "Chunk upload failed"
+
+
+def _safe_chunk_upload_error(error: object) -> str | None:
+    """Return a client-safe chunk error value, never raw exception text."""
+    return _CLIENT_CHUNK_UPLOAD_ERROR if error else None
+
+
 @router.post(
     "/upload/chunk/{session_id}",
     response_model=ChunkUploadResponse,
@@ -263,7 +491,7 @@ async def upload_chunk(
             total_chunks=result.total_chunks,
             progress_percent=result.progress_percent,
             is_complete=result.is_complete,
-            error=result.error,
+            error=_safe_chunk_upload_error(result.error),
         )
     except ValueError as e:
         logger.warning(
@@ -420,16 +648,17 @@ async def cancel_upload_session(
     },
 )
 async def get_user_upload_sessions(
+    limit: int = Query(200, ge=1, le=200, description="Max sessions to return"),
     user: TokenInfo = Depends(get_current_user),
 ) -> UploadSessionsResponse:
-    """Get all active upload sessions for the current user."""
+    """Get a bounded page of the current user's active upload sessions."""
 
     # Access the chunked manager directly
     from src.core import media as media_module
 
     try:
         manager = media_module._get_chunked_manager()
-        sessions = manager.get_user_sessions(user.user_id)
+        sessions = manager.get_user_sessions(user.user_id, limit=limit)
         logger.debug(f"User {user.user_id} retrieved {len(sessions)} upload sessions")
 
         return UploadSessionsResponse(
@@ -458,6 +687,22 @@ async def get_user_upload_sessions(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
+
+
+def _log_safe_proxy_url(url: object) -> str:
+    """Return a caller-supplied proxy URL safe to interpolate in a log.
+
+    ``/media/proxy`` accepts an arbitrary caller-supplied URL. Its failure
+    handlers used to write that URL verbatim into WARNING/ERROR records. A
+    full URL can carry HTTP userinfo (``user:password@host``) plus
+    token-bearing query parameters, so persisting it writes live secrets to
+    the log sink (CWE-532). The shared webhook redactor strips
+    userinfo/query/fragment while keeping scheme, host and path so operators
+    still see which endpoint failed.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(url if isinstance(url, str) else str(url or ""))
 
 
 # ==================== External URL Proxy ====================
@@ -494,16 +739,16 @@ async def get_proxied_content(
     rejection) and served to the client so the origin never learns the
     client's address. Results are cached by the media proxy.
     """
+    # A bot token's ``user_id`` is its human owner. Reject bot credentials
+    # before charging the owner's ``media:proxy:user:<id>`` bucket.
+    require_user_token(user)
     if not url or len(url) > 2048:
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid URL"}},
         )
 
-    from urllib.parse import urlparse
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
+    if not _is_allowed_proxy_url(url):
         raise HTTPException(
             status_code=400,
             detail={
@@ -521,11 +766,7 @@ async def get_proxied_content(
     # traffic is unaffected.
     from src.core.database.cache import check_rate_limit
 
-    import utils.config as _config
-
-    _proxy_cfg = _config.get("media", {}).get("proxy_rate_limit", {})
-    _limit = int(_proxy_cfg.get("requests_per_window", 120))
-    _window = int(_proxy_cfg.get("window_seconds", 60))
+    _limit, _window = _proxy_rate_limit_params()
 
     allowed, _remaining = check_rate_limit(
         f"media:proxy:user:{user.user_id}", _limit, _window
@@ -542,6 +783,8 @@ async def get_proxied_content(
             },
         )
 
+    # Defence in depth: both log-safe helpers are applied here so caller URLs
+    # (``_proxy_log_url(url)`` / ``_log_safe_proxy_url(url)``) never reach logs raw.
     try:
         media_mod = api.get_media()
         if not media_mod:
@@ -562,20 +805,24 @@ async def get_proxied_content(
     except HTTPException:
         raise
     except (ProxyFetchError,) as e:
-        logger.warning(f"Proxy fetch failed for {url}: {e}")
+        logger.warning(
+            f"Proxy fetch failed for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}"
+        )
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except (ProxyError, MediaError) as e:
-        logger.warning(f"Proxy error for {url}: {e}")
+        logger.warning(
+            f"Proxy error for {_proxy_log_url(_log_safe_proxy_url(url))}: {e}"
+        )
         raise HTTPException(
             status_code=400,
             detail={"error": {"code": 400, "message": "Invalid request"}},
         )
     except Exception as e:
         logger.error(
-            f"Unexpected error proxying {url} for user {user.user_id}: {e}",
+            f"Unexpected error proxying {_proxy_log_url(_log_safe_proxy_url(url))} for user {user.user_id}: {e}",
             exc_info=True,
         )
         raise HTTPException(

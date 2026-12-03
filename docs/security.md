@@ -1,40 +1,67 @@
-# Security best practices
+# Security guide
 
-This guide describes the security model for Plexichat and the configuration and operational practices that protect your deployment and users.
+This page describes the security behaviour implemented by the Plexichat server
+and the configuration an operator should apply to keep a deployment hardened.
+Every default quoted below comes from the committed configuration source of
+truth, `src/config_defaults.py` together with
+`src/config_defaults_authentication.py`; every enforcement detail names the
+module that implements it. Obsolete key names such as
+`authentication.sessions.session_lifetime_seconds`, `require_2fa` and
+`allow_origins` do not exist and are silently ignored — do not copy them from
+older deployment notes.
 
-## Authentication
+> Scope: this page covers the server. For web-client and admin-panel incident
+> procedures see [Security logout](end-user/security-logout.md) and
+> [Access blocked](end-user/access-blocked.md).
 
-### Session tokens
+## 1. Source of truth and review workflow
 
-Plexichat uses bearer-token authentication for REST API and WebSocket connections:
+Configuration defaults live in two modules:
 
-*   **User sessions** — `Authorization: Bearer <token>` — Generated on login and validated on every request.
-*   **Bot tokens** — `Authorization: Bot <token>` — Long-lived tokens that are scoped to bot permissions.
-*   **Admin access token** — `X-API-Access-Token: <token>` — Optional gate for closed deployments. See [Access tokens](deployment/configuration/config-api.md).
+* `src/config_defaults.py` — API, media, rate limiting, OAuth, encryption,
+  admin UI, TLS, telemetry and static-client defaults.
+* `src/config_defaults_authentication.py` — the entire `authentication`
+  block: sessions, password policy, lockout, TOTP, passkeys and KEK policy.
 
-#### Session configuration
+Enforcement lives beside the feature it protects (for example
+`src/core/auth/managers/session/lifecycle.py` for sessions,
+`src/core/security/secrets.py` for token hygiene and
+`src/utils/security.py` for outbound URLs). When you change a default, update
+these modules first and then this page; do not treat a value in a deployment
+example as authoritative. Generated configuration stamps the running server
+version, so a config file from another build is not a reliable reference.
+
+## 2. Production checklist
+
+The following overrides the development defaults where a production
+deployment needs a decision. Everything not shown keeps its safe default.
 
 ```yaml
+application:
+  environment: production          # default: development
+
+api:
+  debug: false                     # default: true
+  trusted_proxies: ["10.0.0.0/8"]  # default: [] — set behind a reverse proxy
+  trust_x_forwarded_for: true      # default: false — only with trusted_proxies
+  cors_origins: ["https://chat.example.com"]  # replace the localhost defaults
+  cors_allow_credentials: true
+
 authentication:
   sessions:
-    token_bytes: 32          # 256 bits of entropy
-    expire_hours: 168        # 7 days
-    max_per_user: 10         # Concurrent sessions
-    extend_on_activity: true # Auto-extend on use
+    expire_hours: 168              # 7 days (default)
+    absolute_timeout_hours: 720    # hard ceiling from session creation
+    max_per_user: 10
+    extend_on_activity: true
     extend_threshold_hours: 24
-```
-
-Recommendations:
-
-*   **Token bytes** — Keep the default `32`. Values below `16` weaken entropy. Values above `32` give diminishing returns.
-*   **Session expiry** — The key is `expire_hours`, not `session_lifetime_seconds`. The default is `168` hours (7 days). For high-security deployments, use `24–48` hours.
-*   **Session extension** — When `extend_on_activity` is `true`, active users stay logged in. The session extends when the user was active within the threshold.
-*   **Max per user** — When the limit is exceeded, the oldest session is invalidated. This prevents credential reuse across many devices.
-
-### Password policy
-
-```yaml
-authentication:
+    trusted_expire_hours: 720
+  security:
+    max_failed_attempts: 5
+    lockout_duration_minutes: 15
+    lockout_min_distinct_ips: 2
+    token_verify_rate_limit: 100
+    token_binding: false           # true only on controlled networks
+    session_cookie_secure: true
   password:
     min_length: 12
     max_length: 128
@@ -42,315 +69,224 @@ authentication:
     require_lowercase: true
     require_digit: true
     require_special: true
-```
-
-Keep all four complexity requirements enabled in production. The 12-character minimum exceeds current NIST minimums. The 128-character maximum accommodates passphrases and password managers.
-
-Password hashing uses Argon2id:
-
-```yaml
-encryption:
-  argon2:
-    time_cost: 3
-    memory_cost: 65536      # 64 MB
-    parallelism: 2
-    hash_length: 32
-    salt_length: 16
-```
-
-Do not reduce `memory_cost` or `time_cost` in production. If login performance is a concern, increase `parallelism` instead of reducing memory. See `src/config_defaults.py`.
-
-### Account lockout
-
-```yaml
-authentication:
-  security:
-    max_failed_attempts: 5
-    lockout_duration_minutes: 15
-    lockout_min_distinct_ips: 2
-    failed_login_window_minutes: 15
-    token_cache_ttl: 30
-    token_verify_rate_limit: 100
-    token_binding: false
-```
-
-*   Use `max_failed_attempts` (not `max_login_attempts`) and `lockout_duration_minutes` (not `lockout_duration_seconds`).
-*   `lockout_min_distinct_ips` requires failures from at least 2 distinct IPs within the window, which prevents a single host from denying service to a known username.
-*   `token_binding` — When `true`, sessions are bound to the client IP. This prevents token theft from a different network but breaks for users with rotating IPs (mobile, VPNs). Enable only on controlled networks.
-*   `token_cache_ttl` — How long verified tokens stay cached. Lower values improve security but add database load. `30` seconds is a good balance.
-
-### Bootstrap administrator credentials
-
-The first-boot `admin` password is generated server-side and printed once to
-the operator console. Plaintext bootstrap credentials are never written to
-disk or log files by default; only the Argon2id hash is stored. Headless
-deployments may set `PLEXICHAT_SAVE_ADMIN_CREDENTIALS=1` to opt in to a
-mode-`0600` credential file created atomically under `~/.plexichat/` — a
-failed secure write aborts startup rather than degrading. See
-[Admin security](admin/security.md#bootstrap-administrator-credentials) for
-the full lifecycle (capture, rotate on first login, enable 2FA).
-
-### Two-factor authentication
-
-Plexichat supports TOTP-based 2FA:
-
-```yaml
-authentication:
+  encryption:
+    require_secure_source: true
   totp:
     issuer: "Plexichat"
     digits: 6
     interval: 30
-    backup_code_count: 10
-    backup_code_length: 8
-```
 
-*   Require 2FA for all admin accounts. The admin UI requires OTP by default (`admin_ui.require_otp: true`).
-*   Make 2FA optional for regular users, but encourage adoption through UI prompts.
-*   The key is `require_otp`, not `require_2fa`. See `src/config_defaults.py`.
-
-## Encryption
-
-### Message and media encryption
-
-```yaml
-messaging:
-  encrypt_messages: true
-  encrypt_attachments: true
-
-media:
-  encrypt_at_rest: true
-  signing_key: "CHANGE_THIS_SIGNING_KEY"
-  signing_expiry: 3600
-```
-
-*   When `encrypt_messages` is `true` (the default), message content and attachments are encrypted before storage with the dedicated `message_keyring.json`.
-*   When `encrypt_at_rest` is `true` (the default), media files on disk are encrypted.
-*   `signing_key` generates time-limited, tamper-proof media URLs. Change it from the default in production. The server auto-generates it with `secrets.token_hex(32)` and persists it to `config/config.yaml` on first startup if it is still `CHANGE_THIS_SIGNING_KEY`. See `src/cli/main.py`.
-*   `signing_expiry: 3600` means media URLs expire after 1 hour. Reduce for higher security or increase for caching convenience.
-
-### Key rotation
-
-```yaml
-encryption:
-  key_rotation_days: 180
-  aes_gcm:
-    key_length: 32
-    nonce_length: 12
-    tag_length: 16
-```
-
-Keys rotate every 180 days by default. Existing data is re-encrypted on read (lazy rotation). AES-256-GCM provides authenticated encryption.
-
-### Key encryption keys (KEKs)
-
-Plexichat uses a hierarchical system with Key Encryption Keys to protect keyrings that store encryption keys.
-
-#### Keyring architecture
-
-Plexichat maintains three keyrings in `~/.plexichat/data/`:
-
-*   `system_keyring.json` — System-level keys.
-*   `message_keyring.json` — Message encryption keys.
-*   `file_keyring.json` — File and media encryption keys.
-
-Each keyring is encrypted with a KEK and supports versioned key rotation.
-
-#### KEK sources (priority order)
-
-1.  **Environment variable** (highest priority):
-    *   `PLEXICHAT_SYSTEM_KEY` — KEK for `system_keyring.json`.
-    *   `PLEXICHAT_MESSAGE_KEY` — KEK for `message_keyring.json`.
-    *   `PLEXICHAT_MEDIA_KEY` — KEK for `file_keyring.json`.
-2.  **HSM (Hardware Security Module)** — PKCS#11 devices with non-extractable AES-256 keys.
-3.  **TPM 2.0** — Machine-local hardware security.
-4.  **Machine-local file** (fallback) — `~/.plexichat/data/.machine_key`. Used only when no other source is available.
-
-If a keyring-specific KEK is not set, the system falls back to `PLEXICHAT_SYSTEM_KEY` for that keyring.
-
-#### HSM configuration
-
-```yaml
-encryption:
-  hsm:
-    enabled: false
-    library_path: "/usr/lib/softhsm/libsofthsm2.so"
-    slot_id: 0
-    pin: ""
-    key_label: "plexichat_kek"
-```
-
-#### Set KEKs
-
-Set KEKs as Base64-encoded 32-byte keys:
-
-```bash
-export PLEXICHAT_SYSTEM_KEY="<64-character-hex-system-kek>"
-export PLEXICHAT_MESSAGE_KEY="<64-character-hex-message-kek>"
-export PLEXICHAT_MEDIA_KEY="<64-character-hex-media-kek>"
-```
-
-#### Require secure sources
-
-For production, enforce secure KEK sources:
-
-```yaml
-authentication:
-  encryption:
-    require_secure_source: true
-```
-
-When enabled, the server fails to start if no TPM, HSM, or environment-variable KEK is available.
-
-#### Migrate KEKs
-
-When you change KEKs, use the built-in migration tool:
-
-```bash
-# Validate current keyrings
-python main.py migrate-kek --kek-validate --kek-all
-
-# Migrate a keyring from the shared system KEK to a dedicated KEK
-python main.py migrate-kek --kek-keyring message_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY
-
-# Migrate all keyrings to dedicated KEKs
-python main.py migrate-kek --kek-keyring system_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_SYSTEM_KEY
-python main.py migrate-kek --kek-keyring message_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY
-python main.py migrate-kek --kek-keyring file_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MEDIA_KEY
-
-# Dry run
-python main.py migrate-kek --kek-keyring message_keyring.json --kek-old-env PLEXICHAT_SYSTEM_KEY --kek-new-env PLEXICHAT_MESSAGE_KEY --kek-dry-run
-
-# Rollback
-python main.py migrate-kek --kek-rollback --kek-keyring message_keyring.json
-```
-
-The tool creates automatic backups, validates both KEKs, supports dry runs, provides rollback, and logs all operations.
-
-#### Backup and recovery
-
-The Docker `backup` container (restic-based) includes `~/.plexichat/` in every snapshot. See `docker/README.md`.
-
-Backup strategy:
-
-1.  **Restic snapshots** — Daily snapshots that contain `~/.plexichat/` (including keyrings).
-2.  **KEK backup** — Store KEK values in a password manager. They are not inside restic snapshots.
-3.  **Secondary repository** — Configure `BACKUP_SECONDARY_REPO` for off-site replication.
-4.  **Test restores** — Periodically restore keyrings from snapshots.
-5.  **Migration backups** — The migration tool creates timestamped backups during rotation.
-
-To recover:
-
-1.  Restore keyrings from the latest snapshot:
-
-    ```bash
-    docker exec plexichat-backup-1 /scripts/backup.sh restore-latest /tmp/restore
-    # Copy keyrings from /tmp/restore/plexichat-home/data/
-    ```
-
-2.  Set KEK environment variables.
-3.  Run `python main.py migrate-kek --kek-validate --kek-all`.
-4.  If validation fails, re-encrypt with current KEKs.
-
-Best practices for KEKs:
-
-*   Never commit KEKs to version control. Use environment variables or a secret manager.
-*   Rotate KEKs every 6–12 months with the migration tool.
-*   Generate 32-byte keys with cryptographic randomness.
-*   Use different KEKs for development, staging, and production.
-*   Limit KEK access to authorized personnel.
-*   Log KEK access and migration events.
-
-### Transport encryption
-
-```yaml
-tls:
-  enabled: false
-```
-
-Most deployments terminate TLS at a reverse proxy (nginx, Caddy, Traefik). Keep `tls.enabled: false` and configure TLS on the proxy. If Plexichat serves TLS directly, set `enabled: true` and provide certificate paths. Never serve production traffic over unencrypted HTTP.
-
-### Encryption-at-rest defaults
-
-*   **Argon2id** uses `time_cost: 3` (OWASP 2024 minimum), `memory_cost: 65536` (64 MiB), `parallelism: 2`, `hash_length: 32`, and `salt_length: 16`. See `src/config_defaults.py`.
-*   **`*_encrypted` columns** for medium-sensitivity user data (email, phone, display name, bio) hold AES-256-GCM ciphertext from the system keyring. Legacy plaintext columns remain for backward compatibility.
-*   **`media.signing_key`** is auto-generated with `secrets.token_hex(32)` and persisted on first startup if it is still `CHANGE_THIS_SIGNING_KEY`.
-*   **Message content** is encrypted at rest when `messaging.encrypt_messages: true` (the default).
-*   **Media files** are encrypted at rest when `media.encrypt_at_rest: true` (the default). Media URLs are signed and expire after `media.signing_expiry` seconds.
-
-### CORS
-
-```yaml
-api:
-  cors_origins:
-    - "https://your-app.example.com"
-  cors_allow_credentials: true
-```
-
-*   The key is `cors_origins`, not `allow_origins`. The default is an explicit list, not `["*"]`.
-*   When `cors_allow_credentials` is `true`, browsers reject wildcard origins.
-*   List only domains that host your web client. See `api.cors_origins` in `src/config_defaults.py`.
-
-## Admin UI
-
-### Configuration
-
-```yaml
 admin_ui:
   enabled: true
   path: "/admin"
   require_otp: true
   host_restriction:
     enabled: true
-    allowed_hosts: ["127.0.0.1", "localhost", "::1"]
+    allowed_hosts: ["127.0.0.1", "::1", "10.0.0.100"]  # your admin workstation
   rate_limit:
     max_attempts: 5
     window_seconds: 300
     lockout_seconds: 900
-```
 
-### Deployment considerations
-
-*   **OTP requirement** — `require_otp: true` (not `require_2fa`) requires admins to provide a one-time password for admin panel access in addition to their session token.
-*   **Host restriction** — By default, only localhost can access the admin panel. For remote admin access, add your administrative IP:
-
-    ```yaml
-    admin_ui:
-      host_restriction:
-        enabled: true
-        allowed_hosts:
-          - "127.0.0.1"
-          - "::1"
-          - "10.0.0.100"  # Admin workstation
-    ```
-
-    Never set `allowed_hosts: ["0.0.0.0/0"]`.
-
-*   **Rate limiting** — The admin panel has separate rate limiting from the API. `max_attempts: 5` within `window_seconds: 300` (5 minutes) triggers `lockout_seconds: 900` (15 minutes). These limits are independent of `authentication.security`.
-
-## Rate limiting and abuse protection
-
-### Configuration
-
-```yaml
 rate_limiting:
   enabled: true
-  bot_multiplier: 1.5
-  webhook_multiplier: 1.0
   admin_bypass: true
   internal_bypass: true
+
+messaging:
+  encrypt_messages: true
+  encrypt_attachments: true
+
+media:
+  encrypt_at_rest: true
+  signing_key: "REPLACE_WITH_A_RANDOM_64_CHAR_HEX_VALUE"  # default: CHANGE_THIS_SIGNING_KEY
+  signing_expiry: 3600
+
+tls:
+  enabled: false                   # terminate TLS at the proxy, or set true
+
+encryption:
+  argon2:
+    time_cost: 3
+    memory_cost: 65536
+    parallelism: 2
+    hash_length: 32
+    salt_length: 16
+  key_rotation_days: 180
+
+selftest:
+  enabled: false
 ```
 
-*   `bot_multiplier: 1.5` — Bots get 1.5× user limits so they can process events for subscribers.
-*   `webhook_multiplier: 1.0` — Webhooks get standard limits.
-*   Internal services bypass limits with the runtime-generated internal secret (`X-Plexichat-Internal-Secret`) or `X-RateLimit-Bypass` with `hmac.compare_digest` verification. See `src/api/middleware/rate_limiting.py`.
+Verify at minimum:
 
-Clients should respect `429 Too Many Requests`, use exponential backoff, avoid retry storms, and cache responses where practical.
+* `api.debug: false`, an explicit `api.cors_origins` list (never `*`), and a
+  populated `api.trusted_proxies` when a proxy rewrites client addresses.
+* TLS terminated at a trusted reverse proxy, or `tls.enabled: true` with
+  operator-managed certificates. See
+  [Transport security](#11-transport-security-tls).
+* All four `authentication.password.*` complexity flags left enabled.
+* `admin_ui.require_otp: true` and a narrow
+  `admin_ui.host_restriction.allowed_hosts`; the default is
+  `["127.0.0.1", "localhost", "::1"]`.
+* `authentication.encryption.require_secure_source: true` with KEKs from a
+  secure source. See [Encryption at rest](#12-encryption-at-rest-and-key-material).
+* `media.signing_key` replaced with a random value shared by every replica.
 
-For full limits and route-level caps, see [Rate limits](rate-limits.md) and [Rate limiting configuration](deployment/configuration/config-rate-limiting.md).
+## 3. Credentials and trust boundaries
 
-## OAuth and third-party login
+`src/core/auth/tokens.py` mints every bearer credential with a strict
+`[prefix.]<id>.<secret>` grammar. `parse_token` rejects non-strings, bodies
+longer than 512 characters, non-canonical ids (only positive decimal integers
+up to `2**63-1`), secrets that are not base64url of 8–128 characters, and
+unknown prefixes; a rejected credential becomes an authentication denial,
+never a partial token.
 
-### Configuration
+| Credential | Shape / presentation | Used for |
+| --- | --- | --- |
+| User session token | `<id>.<secret>`, sent as `Authorization: Bearer <token>` | REST and WebSocket client sessions |
+| Bot token | `bot.<id>.<secret>`, sent as `Authorization: Bot <token>` | Bot accounts; permissions delegated by the owner |
+| Gateway ticket | `wst.<id>.<secret>` | One-time WebSocket handshake credential |
+| Email / 2FA challenge token | `email.<id>.<secret>` / `2fa.<id>.<secret>` | Verification and challenge flows |
+| Admin access token | `X-API-Access-Token: <token>` | Optional closed-deployment gate |
+
+Only the secret is stored for verification: `hash_token` produces a SHA-256
+hex digest and `verify_token_hash` compares it in constant time after
+validating both operands. The cache key for a verified verdict is itself a
+SHA-256 digest of the presented token (`safe_token_cache_key`), so live tokens
+do not sit in a shared cache keyspace.
+
+Example authenticated call:
+
+```bash
+TOKEN="<session token from login>"
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  https://chat.example.com/api/v1/users/@me
+```
+
+Admin access tokens are created with a `scope_mode` (the creation API defaults
+to `none`); rotation and usage tracking go through the admin token API. See
+[API authentication](api/authentication.md) and
+[API and server configuration](deployment/configuration/config-api.md).
+
+## 4. Sessions: creation, verification, rotation, revocation
+
+Defaults in `src/config_defaults_authentication.py`:
+
+```yaml
+sessions:
+  token_bytes: 32          # 256 bits of entropy
+  expire_hours: 168        # 7 days
+  absolute_timeout_hours: 720
+  max_per_user: 10
+  extend_on_activity: true
+  extend_threshold_hours: 24
+  trusted_expire_hours: 720
+  trusted_extend_threshold_hours: 168
+```
+
+The behaviour below is implemented by
+`src/core/auth/managers/session/lifecycle.py`:
+
+* A session row stores only `token_hash`, never the plaintext secret. Trust is
+  looked up server-side from `auth_devices.trusted` by the session's device id,
+  never from a client-supplied fingerprint. A trusted device uses
+  `trusted_expire_hours`; all other sessions use `expire_hours`.
+* `absolute_timeout_hours` is a ceiling measured from session creation. Idle
+  extension may move `expires_at` forward, but a session can never outlive the
+  absolute timeout.
+* `max_per_user` is enforced *after* the new row is inserted, with one guarded
+  `UPDATE` that revokes exactly the oldest excess sessions by `last_activity`.
+  Concurrent logins therefore converge on the cap instead of overshooting it;
+  evicted sessions have their gateway connections closed.
+* Verification refreshes `last_activity`. With `extend_on_activity: true`, a
+  session whose remaining lifetime is inside `extend_threshold_hours` is
+  re-armed to the full duration; trusted devices use their own threshold and
+  duration.
+* Verified verdicts are memoised for a short window (the `_verify_token`
+  decorator uses a 10-second TTL). The cache is skipped entirely for malformed
+  input, for `wst.` tickets, and whenever `token_binding` or
+  `token_verify_rate_limit` is enabled, so those controls cannot be bypassed by
+  a cached verdict. Revocation invalidates the `token_verify:` namespace.
+* Refresh rotates the secret, records the pre-rotation token in a replay guard
+  and revokes the session when that token is presented again. It also applies
+  the absolute ceiling and re-checks binding context before changing state.
+* Gateway tickets expire after 60 seconds, are bound to the issuing session,
+  and are consumed with a single guarded `UPDATE`; a ticket whose `used` flag
+  is already set, or whose row count cannot be confirmed, is rejected.
+* A bot token is a delegation of its owner's authority. On every verification
+  its permissions are intersected with the owner's *current* grants, and the
+  token is denied if the owner is locked or in a non-active deletion state.
+
+Keep `token_bytes` at or above 16; values above 32 add no practical strength.
+See [WebSocket connection](websocket/connection.md) for the gateway handshake.
+
+## 5. Passwords, hashing, 2FA and passkeys
+
+Password policy defaults: minimum length 12, maximum 128, and all four
+complexity flags (`require_uppercase`, `require_lowercase`, `require_digit`,
+`require_special`) enabled. The admin UI has its own policy under
+`admin_ui.security.password_policy` (also 12, with a
+`prevent_common_passwords` flag).
+
+Passwords receive a server-side pepper before Argon2id:
+`encryption.password_pepper` is enabled by default with `current_id: v1` and a
+single keyring-backed pepper. Old pepper ids remain verifiable after rotation,
+and a successful login with a stale-pepper hash is transparently rehashed.
+Argon2 parameters come from `encryption.argon2`: `time_cost: 3`,
+`memory_cost: 65536` (64 MiB), `parallelism: 2`, `hash_length: 32`,
+`salt_length: 16`. Do not lower `memory_cost` or `time_cost` to speed up login;
+scale `parallelism` or add caching instead. See
+[Password guidance](end-user/password-guidance.md).
+
+TOTP defaults are `issuer: "Plexichat"`, `digits: 6`, `interval: 30`,
+`backup_code_count: 10`, `backup_code_length: 8`. Require a second factor for
+every admin account with `admin_ui.require_otp: true` — the key is
+`require_otp`, not `require_2fa`. See
+[Two-factor authentication](end-user/two-factor-authentication.md).
+
+Passkeys are enabled by default under `authentication.passkeys`
+(`challenge_ttl_seconds: 300`, with `rp_id` and `origin` populated from
+environment variables). See [Passkeys](end-user/passkeys.md).
+
+## 6. Authorization: admin RBAC and OAuth scopes
+
+### 6.1 Admin RBAC
+
+The admin panel uses role-based access control implemented in
+`src/core/admin/permissions.py`; `admin_ui.rbac.enabled` defaults to `true`
+with `default_role: super_admin`.
+
+* `PERMISSION_SCOPES` is the closed vocabulary of admin scopes, for example
+  `users.read`, `users.force_purge`, `servers.delete`, `config.security`,
+  `admin.security.tokens` and `admin.audit.read`. Wildcards (`*` and
+  `scope.*`) are reserved for seeded system roles.
+* `DELEGABLE_PERMISSIONS` excludes wildcards, and
+  `validate_delegable_permissions` rejects wildcard keys, unknown scopes,
+  non-string keys and non-boolean values in role create/update payloads.
+* Only an explicit JSON `true` grants a scope (`_is_granted`). `"false"`, `1`
+  and `[]` fail closed, so a malformed role payload grants nothing.
+* Hierarchy checks use role position: an admin can manage only admins or roles
+  strictly below its own highest position, and system roles require a
+  super-admin. Privilege mutations invalidate the request-scoped role,
+  position and grant caches so a revoked scope takes effect immediately.
+* Destructive actions in `APPROVAL_REQUIRED_ACTIONS` (user/server deletion,
+  `config.security`, role changes, migrations, bulk reindex and artifact
+  force-delete) require approval. Operators may extend but never shrink that
+  set through `admin_ui.approval_workflows.require_approval_for`.
+* Admin sessions are separate from user sessions: `require_otp: true` demands a
+  one-time password, `session_timeout_minutes` defaults to 480 and
+  `max_concurrent_sessions` to 3. `admin_ui.audit` logs to both file and
+  database, and privileged mutations are forced to the database audit table.
+
+See [Admin RBAC](admin/rbac.md), [Admin security](admin/security.md) and
+[Audit logging](admin/audit-logging.md). A worked deployment is in
+[Hardened deployment](deployment/hardened.md).
+
+### 6.2 OAuth and application scopes
+
+`src/core/applications/oauth/scopes.py` defines the scope model. Defaults in
+`src/config_defaults.py` under `oauth`:
 
 ```yaml
 oauth:
@@ -359,133 +295,266 @@ oauth:
     verifier_length: 64
     min_verifier_length: 43
     max_verifier_length: 128
-  google:
-    client_id: ""
-    client_secret: ""
-  github:
-    client_id: ""
-    client_secret: ""
-  microsoft:
-    client_id: ""
-    client_secret: ""
+  state_ttl_seconds: 600
+  state_token_bytes: 32
+  nonce_token_bytes: 32
+  cleanup_on_verify: true
+  max_states_per_ip: 10
+  state_cookie_required: true
 ```
 
-### Security considerations
+* Valid scopes are the fixed `VALID_SCOPES` set: `identify`, `email`,
+  `guilds`, `guilds.join`, `guilds.members.read`, `bot`,
+  `applications.commands`, `applications.commands.update`, `messages.read` and
+  `webhook.incoming`. `guilds.members.read` and `messages.read` are the
+  privileged scopes.
+* A request may carry at most 20 scopes and each must match
+  `^[a-z][a-z0-9._-]{0,63}$`. An application's `allowed_scopes` ceiling is
+  validated the same way and requested scopes must be a subset of it.
+* State has a 600-second TTL, a per-IP cap and browser binding via an
+  `HttpOnly` cookie when `state_cookie_required` is true. PKCE is on by
+  default.
 
-*   **PKCE** — Keep `pkce_enabled: true` (the default). PKCE prevents authorization-code interception. See `src/api/routes/auth/oauth.py`.
-*   **State management**:
+`oauth.google/github/microsoft.client_id` and `client_secret` are empty by
+default; never commit real secrets. See [OAuth scopes](oauth-scopes.md) and
+[OAuth integration](client-development/oauth-integration.md).
 
-    ```yaml
-    oauth:
-      state_ttl_seconds: 600
-      state_token_bytes: 32
-      nonce_token_bytes: 32
-      cleanup_on_verify: true
-      max_states_per_ip: 10
-      state_cookie_required: true
-    ```
+## 7. Secret handling and log redaction
 
-    *   `max_states_per_ip: 10` prevents state-token flooding.
-    *   `cleanup_on_verify: true` removes used state tokens to prevent replay.
-    *   `state_ttl_seconds: 600` (10 minutes) limits the attack window.
-    *   `state_cookie_required: true` binds the OAuth state to the browser with an `HttpOnly` cookie. See `src/api/routes/auth/oauth.py`.
+Plexichat treats comparison, transient secret bytes and log output as separate
+problems, each with one shared implementation:
 
-*   **Client secrets** — Store secrets securely with environment-variable interpolation:
+* **Constant-time comparison.** `src/core/security/secrets.py` exposes
+  `constant_time_compare` (UTF-8 encoded for `hmac.compare_digest`), plus
+  `sign_token` / `verify_token` (HMAC-SHA256, fixed-length 64-character hex,
+  constant-time). Token keys outside 16–256 bytes are refused.
+* **Scrubbing.** `SecretBuffer` keeps secret material in a mutable `bytearray`,
+  zeroes it on `clear()` and on context exit, and raises if used after
+  scrubbing. Immutable `str`/`bytes` cannot be reliably erased, so
+  `scrub_secret` returns `False` for them rather than pretending to erase.
+* **Audit fields.** `src/core/security/audit.py` bounds records to 50 fields of
+  512 characters each, strips control characters (including Unicode line
+  separators and bidi controls) and redacts secret-bearing keys such as
+  `password`, `token`, `client_secret`, `session_id` and `bypass_secret`, as
+  well as Bearer, Basic and `key=value` patterns to `[REDACTED]`.
+* **Free-form redaction.** `src/core/telemetry/scrubbing.py` recursively walks
+  log, audit and export data, bounded to 12 levels, 4,096 items and 64 KiB. It
+  replaces JWTs, PEM private keys, `Bearer`/`Basic` values and provider key
+  prefixes, and neutralises ANSI escapes and control characters so a forged
+  log line cannot repaint a terminal.
+* **Config secrets.** Use environment interpolation (`${VAR}` / `${VAR:-}`)
+  for database credentials, OAuth secrets, S3 keys and KEKs. See
+  [Configuration overview](configuration.md). Never commit secret material.
 
-    ```yaml
-    oauth:
-      google:
-        client_id: "${GOOGLE_OAUTH_CLIENT_ID}"
-        client_secret: "${GOOGLE_OAUTH_CLIENT_SECRET}"
-    ```
+Generate a random KEK-like value with:
 
-    Never commit OAuth secrets to version control.
+```bash
+openssl rand -hex 32
+```
 
-*   **Redirect URI allow-list** — The server enforces an exact-match allow-list for `redirect_uri` (`src/api/routes/auth/oauth.py`). Configure `oauth.<provider>.allowed_redirect_uris` and enable `oauth.allow_localhost_redirects` only for development.
+## 8. Abuse controls and rate limiting
 
-## Self-test infrastructure
-
-### Configuration
+`src/config_defaults.py` is the single source of truth for documented
+defaults; enforcement reads runtime config and keeps its fallbacks aligned.
 
 ```yaml
-selftest:
-  enabled: false
-  run_on_startup: false
-  exit_on_failure: false
-  capture_stack_traces: true
-  excluded_endpoints:
-    - "/api/v1/auth/logout"
-    - "/api/v1/admin/logout"
+rate_limiting:
+  enabled: true
+  global: { requests: 25000, window_seconds: 60, burst: 5000 }
+  user:   { requests: 10000, window_seconds: 60, burst: 2500, hourly_limit: 300000, daily_limit: 5000000 }
+  ip:     { requests: 5000,  window_seconds: 60, burst: 1500, hourly_limit: 150000,  daily_limit: 1000000 }
+  bot_multiplier: 1.5
+  webhook_multiplier: 1.0
+  admin_bypass: true
+  internal_bypass: true
 ```
 
-*   Self-test is production-safe. It uses long, randomly generated passwords and only creates and deletes its own test users (`selftest_admin` / `selftest_admin_other`). It never touches real admin accounts. All test resources are cleaned up through API calls. See `src/config_defaults.py`.
-*   `exit_on_failure: false` prevents shutdown on self-test failure, which avoids denial-of-service.
-*   `capture_stack_traces: true` is useful in development. Set it to `false` in production to avoid revealing implementation details.
-*   Self-test cleanup is strictly non-destructive: it only removes rows owned by its `selftest_%` accounts and resources recorded by the current run. There are no whole-table wipes and no disposable-database escape hatch; the suite is safe to run on a live deployment at any time. See `src/core/selftest/services/cleanup.py`.
+* Limits are scoped globally, per user, per IP and per route (the committed
+  defaults include route caps for static HTML and assets). Bots receive a
+  higher ceiling through `bot_multiplier`.
+* `authentication.security` adds login-oriented controls:
+  `max_failed_attempts: 5`, `lockout_duration_minutes: 15`,
+  `lockout_min_distinct_ips: 2` and `failed_login_window_minutes: 15`.
+  Requiring failures from two distinct IPs stops one host from locking out a
+  known username.
+* `token_verify_rate_limit: 100` applies a per-IP, 60-second budget to token
+  verification in `lifecycle.py` (`check_rate_limit`).
+* `token_binding: true` binds a session to the client IP and User-Agent via
+  blind indexes compared with `hmac.compare_digest`. Binding is mandatory when
+  enabled: missing or corrupt binding material is rejected, not allowed
+  through. Expect mobile and VPN users to break, so enable it only on
+  controlled networks.
 
-## Sensitive information handling
+Clients should honour `429 Too Many Requests` and `Retry-After`, back off with
+jitter and avoid retry storms:
 
-Never expose the following in documentation, client bundles, or public repositories:
+```bash
+for attempt in 1 2 3 4; do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer $TOKEN" \
+    https://chat.example.com/api/v1/channels/123/messages)
+  [ "$code" = 429 ] || break
+  sleep $((2 ** attempt))
+done
+```
 
-*   Encryption keys and secret material (`PLEXICHAT_SYSTEM_KEY`, `PLEXICHAT_MEDIA_KEY`, signing keys).
-*   Database credentials and connection strings.
-*   OAuth client secrets.
-*   Internal infrastructure details (proxy IPs, firewall rules).
+See [Rate limits](rate-limits.md),
+[Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
+and [Authentication configuration](deployment/configuration/config-authentication.md).
 
-Use environment-variable interpolation (`${VAR_NAME}`) in config files. See [Configuration overview](configuration.md).
+## 9. Outbound URLs and SSRF
 
-## Production security checklist
+Any URL the server resolves or fetches on a user's behalf should pass through
+`URLValidator` in `src/utils/security.py`:
 
-Before you go live, verify:
+* **Scheme allow-list:** `http` and `https` only.
+* **Host rules:** the built-in blocked set covers `localhost`, `127.0.0.1`,
+  `::1`, `0.0.0.0`, `localhost.localdomain` and `local`; `.local` and
+  `.internal` suffixes are also rejected.
+* **IP rules:** private, loopback, link-local, reserved, multicast and
+  unspecified addresses are rejected, together with CGNAT (`100.64.0.0/10`),
+  NAT64 (`64:ff9b::/96`), deprecated site-local (`fec0::/10`) and IPv4-mapped
+  forms. Every DNS answer is checked, not just the first.
+* **Parser differentials:** a literal backslash in the authority is rejected
+  before DNS, because `urlparse` and browser/curl-style clients otherwise
+  disagree about which host is contacted.
+* **DNS rebinding:** the validator returns `(hostname, resolved_ip)`. Callers
+  must connect to the pinned IP and send the original hostname as `Host` (and
+  as TLS SNI); `pinned_request_target` builds exactly that request tuple and
+  drops any embedded userinfo. Only successful public answers are memoised in
+  a short-TTL resolution cache; failures are never cached.
 
-*   `api.debug: false`
-*   `authentication.sessions.expire_hours: 24–168`
-*   `authentication.password.*` — All requirements enabled.
-*   `admin_ui.require_otp: true`
-*   `admin_ui.host_restriction.enabled: true`
-*   `api.cors_origins` — Explicit list, no `*`.
-*   TLS — Reverse proxy or `tls.enabled: true`.
-*   `rate_limiting.enabled: true`
-*   `messaging.encrypt_messages: true`
-*   `media.signing_key` — Changed from default.
-*   `selftest.enabled: true` is safe for production (random passwords, API cleanup, no admin data loss).
-*   `api.trusted_proxies` — Configured when behind a proxy.
-*   `oauth.pkce_enabled: true`
-*   `authentication.encryption.require_secure_source: true` — Enforce TPM, HSM, or environment-variable KEKs.
+The self-test harness temporarily allows loopback literals when the
+`PLEXICHAT_SELF_TEST` environment variable is set; without it those URLs stay
+blocked. Media fetching is governed by `media.proxy_enabled` (default `true`)
+and `media.proxy_max_size` (10 MiB); see
+[Media configuration](deployment/configuration/config-media.md).
 
-## Security fixes and hardening
+## 10. Uploads and path confinement
 
-### Media proxy SSRF mitigation
+Uploaded filenames and storage keys are attacker-influenced data and are never
+joined to a trusted base directory blindly. `safe_join` in
+`src/core/security/hardening/paths.py` resolves the candidate with `realpath`
+and rejects anything outside the base, so `..` components, sibling prefixes
+such as `<base>-evil`, and symlink escapes all fail.
 
-The media proxy previously disabled SSL verification for HTTP URLs, which created an SSRF risk where a man-in-the-middle attacker on an internal network could modify proxied content. SSL verification is now enforced for all proxied URLs (`verify=True`). See `src/core/media/security/proxy.py`.
+Uploaded content is bounded by `media.size_limits` (images 10 MiB, video
+100 MiB, audio 50 MiB, documents 25 MiB, avatars 5 MiB, others 10 MiB) and
+declared types are checked against the `media.allowed_types` lists; the image
+list is `image/jpeg`, `image/png`, `image/gif` and `image/webp`. An optional
+scanner is off by default (`media.scanner_enabled: false`). Signed media URLs
+are configured with `media.signing_key` and `media.signing_expiry: 3600`;
+treat a signed URL as a bearer credential and share one signing key across all
+replicas.
 
-Additional mitigations:
+## 11. Transport security (TLS)
 
-*   DNS resolution with IP filtering to prevent DNS rebinding.
-*   No redirects (`allow_redirects=False`).
-*   Content-type validation (image types only).
-*   Size limits (max 10 MB).
-*   Hash verification on cached content.
+Most deployments should terminate TLS at a reverse proxy. If Plexichat serves
+HTTPS directly:
 
-### Admin panel XSS hardening
+```yaml
+tls:
+  enabled: true
+  auto_generate_self_signed: false
+  cert_path: /etc/plexichat/certs/server.crt
+  key_path: /etc/plexichat/certs/server.key
+  hostname: chat.example.com
+  cert_days: 365
+```
 
-Admin templates previously used `innerHTML` inconsistently when rendering user-provided data. All `innerHTML` usage in `src/api/templates/admin/dashboard.html` now uses `escapeHtml()` for user-provided data, including user IDs, migration details, ticket data, search results, badge names, report data, token details, and AutoMod rule names.
+* `tls.enabled` defaults to `false`; `auto_generate_self_signed` defaults to
+  `false` as well and is for development only.
+* `src/core/tls/ssl_settings.py` enforces a hard TLS 1.2 floor (TLS 1.3
+  preferred), an AEAD/forward-secret cipher suite with server preference,
+  compression disabled and legacy renegotiation refused. Operator cipher
+  strings are validated: RC4, 3DES, SHA-1 MACs, export ciphers, `@` directives
+  and broad aliases such as `ALL` or `DEFAULT` are rejected, and a certificate
+  or key that cannot be loaded aborts startup rather than falling back to
+  plaintext.
+* Set `api.trusted_proxies` when behind a proxy so client-address-based
+  decisions use the real address from `X-Forwarded-For`. `trust_x_forwarded_for`
+  defaults to `false` and must not be enabled without trusted proxies.
+* The bundled documentation server applies its own response headers
+  (`static_client.security_headers`): a content security policy,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`,
+  Referrer-Policy and Permissions-Policy.
 
-The migrations template (`src/api/templates/admin/migrations.html`) uses `createElement`, `appendChild`, and `textContent`, which are safe from XSS.
+## 12. Encryption at rest and key material
 
-### SQLite operational readiness
+```yaml
+messaging:
+  encrypt_messages: true
+  encrypt_attachments: true
+media:
+  encrypt_at_rest: true
+  signing_key: "REPLACE_WITH_A_RANDOM_64_CHAR_HEX_VALUE"
+  signing_expiry: 3600
+encryption:
+  aes_gcm: { key_length: 32, nonce_length: 12, tag_length: 16 }
+  key_rotation_days: 180
+  password_pepper: { enabled: true, current_id: "v1" }
+  hsm: { enabled: false }
+  tpm: { enabled: true, label: "PLEXICHAT_KEK_V2" }
+authentication:
+  encryption:
+    require_secure_source: true
+    hardware_root_of_trust:
+      mode: any_secure        # any_secure | require_hardware | prefer_hardware
+      require_hardware: false
+      allow_env_fallback: true
+    kek_validation:
+      enabled: true
+      min_entropy_bits_per_byte: 7.0
+```
 
-The database engine exposes SQLite monitoring metrics such as database size, WAL size, page count, and type. See `src/core/database/monitoring.py` and `src/core/database/core/metrics.py`.
+* Message content and attachments are encrypted before storage when
+  `messaging.encrypt_messages` / `encrypt_attachments` are true (both default
+  true); media files on disk are encrypted when `media.encrypt_at_rest` is true.
+* `media.signing_key` ships as `CHANGE_THIS_SIGNING_KEY`; set it explicitly in
+  production so every replica signs and verifies with the same value.
+* Keys rotate every `encryption.key_rotation_days` (180) by default. The
+  `encryption.aes_gcm` defaults (32-byte key, 12-byte nonce, 16-byte tag) use
+  authenticated encryption.
+* Keyring material is protected by Key Encryption Keys (KEKs). Sources are
+  configured under `authentication.encryption` and `encryption.hsm` /
+  `encryption.tpm` (with the default TPM label `PLEXICHAT_KEK_V2`), and KEK
+  entropy is validated before use. `require_secure_source: true` fails startup
+  when no secure KEK source is available. See [Keyrings](keyrings.md) for the
+  full lifecycle, including rotation.
 
-Monitor file growth, check WAL size (`PRAGMA wal_checkpoint(TRUNCATE)` when large), track lock contention through busy-timeout occurrences, and run `pytest src/tests/test_sqlite_load.py` to validate concurrency.
+## 13. Operational practices
 
-Migrate to PostgreSQL when you see frequent lock timeouts, degraded peak performance, need for horizontal scaling, or sustained write volume above ~10 writes per second.
+* **CORS:** `api.cors_origins` is an explicit list rather than `["*"]`, and
+  credentials are allowed only for those origins
+  (`api.cors_allow_credentials: true`). List only hosts that serve your client.
+* **Admin panel:** keep `admin_ui.host_restriction.enabled: true` and restrict
+  `allowed_hosts` to your administrative addresses. Never use a
+  catch-all address. Require OTP and keep
+  `force_password_change_first_login: true`.
+* **Self-test:** `selftest.enabled` defaults to `false`. `capture_stack_traces`
+  defaults to `true` and `exit_on_failure` to `false`; keep those settings in
+  production unless you explicitly need different behaviour. See
+  [CLI overview](cli/overview.md).
+* **Templates:** do not reintroduce raw `innerHTML` with untrusted values in
+  the admin UI. See [Admin hardening](admin-hardening.md).
+* **Database:** monitor file/WAL growth and lock contention, and migrate to
+  PostgreSQL when you see frequent lock timeouts. See
+  [Database](database.md) and
+  [Database configuration](deployment/configuration/config-database.md).
+* **Deployment:** hardened compose/nginx examples live in
+  [Hardened deployment](deployment/hardened.md) and
+  [Production setup](deployment/docker/production-setup.md).
 
-## Related documentation
+## 14. Related documentation
 
-*   [Authentication configuration](deployment/configuration/config-authentication.md)
-*   [API and server configuration](deployment/configuration/config-api.md)
-*   [Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
-*   [Access tokens](admin/index.md#access-tokens)
-*   [Security logout](end-user/security-logout.md)
-*   [Access blocked](end-user/access-blocked.md)
+* [Authentication configuration](deployment/configuration/config-authentication.md)
+* [API and server configuration](deployment/configuration/config-api.md)
+* [Rate limiting configuration](deployment/configuration/config-rate-limiting.md)
+* [Media configuration](deployment/configuration/config-media.md)
+* [Rate limits](rate-limits.md)
+* [Admin security](admin/security.md)
+* [Admin RBAC](admin/rbac.md)
+* [Audit logging](admin/audit-logging.md)
+* [OAuth scopes](oauth-scopes.md)
+* [Keyrings](keyrings.md)
+* [Configuration overview](configuration.md)

@@ -7,6 +7,8 @@ installed, but all tests stub ``RTCPeerConnection`` so no network or
 event-loop stack is exercised.
 """
 
+from typing import Any, cast
+
 import os
 
 import pytest
@@ -41,8 +43,8 @@ ADAPTER_SDP = (
     "t=0 0\r\n"
     "a=ice-ufrag:abc123\r\n"
     "a=ice-pwd:xyz789\r\n"
-    "a=candidate:found1 1 udp 2113937151 192.168.1.5 52100 typ host\r\n"
-    "a=candidate:found2 2 udp 2113937151 192.168.1.5 52101 typ srflx\r\n"
+    "a=candidate:found1 1 udp 2113937151 8.8.4.4 52100 typ host\r\n"
+    "a=candidate:found2 2 udp 2113937151 8.8.4.4 52101 typ srflx\r\n"
     "a=fingerprint:sha-256 1A:2B:3C:4D:5E:6F:70:11:22:33:44:55:66:77:88:99\r\n"
     "a=fingerprint:sha-1 12:34:56:78:9A:BC:DE:F0:12:34:56:78\r\n"
 )
@@ -217,7 +219,7 @@ class TestParseIceCandidates:
             "component": 1,
             "protocol": "udp",
             "priority": 2113937151,
-            "ip": "192.168.1.5",
+            "ip": "8.8.4.4",
             "port": 52100,
             "type": "host",
         }
@@ -681,8 +683,8 @@ class TestRoomInfo:
         await adapter.join_room("room-info", "peer-2")
         await adapter.produce("room-info", "peer-1", "t", MediaKind.AUDIO, {})
         info = await adapter.get_room_info("room-info")
-        assert sorted(info.peers) == ["peer-1", "peer-2"]
-        assert len(info.producers) == 1
+        assert sorted(cast(Any, info).peers) == ["peer-1", "peer-2"]
+        assert len(cast(Any, info).producers) == 1
 
     @pytest.mark.asyncio
     async def test_set_preferred_layers_reports_not_applied(self):

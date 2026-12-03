@@ -33,7 +33,10 @@ def send_channel_message(
 
 
 def check_channel_slowmode(
-    user_id: SnowflakeID, channel_id: SnowflakeID
+    user_id: SnowflakeID,
+    channel_id: SnowflakeID,
+    channel: Optional[Any] = None,
+    permissions: Optional[Dict[str, bool]] = None,
 ) -> Optional[float]:
     """Return the seconds *user_id* must wait before posting, or None.
 
@@ -41,8 +44,24 @@ def check_channel_slowmode(
     the gate has to be proxied here as well as defined on the manager. When
     only the manager had it, the route's ``getattr`` probe found nothing and
     a member could post as fast as they liked in a slow channel.
+
+    ``channel`` is forwarded unchanged so a send path that already resolved
+    the channel does not make the gate resolve it again. ``permissions`` is
+    forwarded unchanged as well, so a caller that already resolved the
+    member's permissions does not make the gate resolve them again.
     """
-    return _get_manager().check_channel_slowmode(user_id, channel_id)
+    gate = _get_manager().check_channel_slowmode
+    # Only forward the pre-resolved channel / permissions when they were
+    # actually supplied, so manager implementations (and test doubles) that
+    # predate the optional arguments keep working through this proxy.
+    if channel is None and permissions is None:
+        return gate(user_id, channel_id)
+    kwargs: Dict[str, Any] = {}
+    if channel is not None:
+        kwargs["channel"] = channel
+    if permissions is not None:
+        kwargs["permissions"] = permissions
+    return gate(user_id, channel_id, **kwargs)
 
 
 def get_channel_messages(

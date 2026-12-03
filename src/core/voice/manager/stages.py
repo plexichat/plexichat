@@ -62,6 +62,7 @@ class StageOpsMixin(VoiceProtocol):
                 "UPDATE voice_states SET suppress = 0, last_activity = ? WHERE user_id = ?",
                 (now, user_id),
             )
+            self._invalidate_voice_state(user_id)
 
         logger.debug(f"Stage started in channel {channel_id} by user {user_id}")
 
@@ -100,6 +101,9 @@ class StageOpsMixin(VoiceProtocol):
             "UPDATE voice_states SET suppress = 1, last_activity = ? WHERE channel_id = ?",
             (now, channel_id),
         )
+        # This UPDATE touches every member of the channel, not one known user.
+        # Drop all cached states rather than try to enumerate affected ids.
+        self._invalidate_all_lookups()
 
         self._db.execute(
             "DELETE FROM voice_stage_instances WHERE channel_id = ?", (channel_id,)
@@ -215,6 +219,17 @@ class StageOpsMixin(VoiceProtocol):
             moderator_id, server_id, "voice.mute_members", channel_id
         )
 
+        # SECURITY (member-target hierarchy): inviting someone to speak changes
+        # that member's stage role, so the same role-hierarchy gate that guards
+        # voice.mute_members/deafen_members/move_members in ModerationMixin must
+        # apply here. Without it a moderator holding voice.mute_members could
+        # promote the server owner or a peer ranked at or above them into a
+        # speaker. Check before the state/suppress lookups so the denial is
+        # deterministic regardless of the target's current audience state.
+        self._require_can_moderate_member(
+            moderator_id, target_user_id, server_id, "voice.mute_members"
+        )
+
         state = self.get_voice_state(target_user_id)
         if not state or state.channel_id != channel_id:
             raise UserNotInChannelError(
@@ -234,6 +249,7 @@ class StageOpsMixin(VoiceProtocol):
             "UPDATE voice_states SET suppress = 0, last_activity = ? WHERE user_id = ?",
             (now, target_user_id),
         )
+        self._invalidate_voice_state(target_user_id)
 
         logger.debug(f"User {target_user_id} invited to speak by {moderator_id}")
 
@@ -263,6 +279,17 @@ class StageOpsMixin(VoiceProtocol):
             self._require_permission(
                 moderator_id, server_id, "voice.mute_members", channel_id
             )
+            # SECURITY (member-target hierarchy): moving a speaker to the
+            # audience strips their ability to broadcast, i.e. it is a
+            # moderation action against another member. voice.mute_members
+            # alone must not let a moderator strip the server owner or a peer
+            # ranked at or above them. This mirrors the kick/ban and
+            # mute/deafen/move/disconnect hierarchy gates. Self-demotion stays
+            # a no-permission self-service action, so the check is skipped for
+            # ``is_self``.
+            self._require_can_moderate_member(
+                moderator_id, target_user_id, server_id, "voice.mute_members"
+            )
 
         state = self.get_voice_state(target_user_id)
         if not state or state.channel_id != channel_id:
@@ -278,6 +305,7 @@ class StageOpsMixin(VoiceProtocol):
             "UPDATE voice_states SET suppress = 1, last_activity = ? WHERE user_id = ?",
             (now, target_user_id),
         )
+        self._invalidate_voice_state(target_user_id)
 
         logger.debug(f"User {target_user_id} moved to audience by {moderator_id}")
 

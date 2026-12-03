@@ -23,6 +23,8 @@ import threading
 import utils.logger as logger
 from src.core.events.snowflakes import stringify_snowflake_ids
 
+from src.api.websocket.boundaries import subscription_allowed
+from src.api.websocket.subscription_index import SubscriptionIndex
 from src.api.websocket.opcodes import GatewayOpcode
 from src.api.websocket.connection import Connection
 from src.api.websocket.session import SessionManager
@@ -41,17 +43,50 @@ class ArtifactSubscriptionRegistry:
         # subscriptions belonging to another tab.
         self._connection_subs: Dict[str, Set[int]] = {}
         self._connection_users: Dict[str, int] = {}
+        # (user_id, artifact_id) -> number of that user's connections holding
+        # the subscription. O(1) "last tab" check; replaces a full scan of
+        # _connection_subs on every unsubscribe.
+        self._index = SubscriptionIndex()
         self._lock = threading.Lock()
+
+    def connection_count(self, user_id: int, artifact_id: int) -> int:
+        """Number of ``user_id``'s connections subscribed to ``artifact_id``."""
+        with self._lock:
+            return self._index.count(user_id, artifact_id)
 
     def subscribe(
         self, user_id: int, artifact_id: int, connection_id: Optional[str] = None
-    ) -> None:
-        """Subscribe a user/connection to an artifact."""
+    ) -> bool:
+        """Subscribe a user/connection to an artifact.
+
+        Returns False (and does nothing) when the connection is already at its
+        subscription cap and this is a new artifact. Re-subscribing to an
+        already-held artifact is always allowed.
+        """
         with self._lock:
-            self._subs.setdefault(artifact_id, set()).add(user_id)
+            uid = int(user_id)
+            held = (
+                self._connection_subs.get(connection_id, set())
+                if connection_id
+                else set()
+            )
+            if connection_id and not subscription_allowed(len(held), artifact_id, held):
+                return False
+            self._subs.setdefault(artifact_id, set()).add(uid)
             if connection_id:
+                previous_user = self._connection_users.get(connection_id)
+                already_held = artifact_id in held
+                if previous_user is not None and previous_user != uid and already_held:
+                    # Defensive: a connection id should belong to one user, but
+                    # if it is rebound, move the hold in the index too.
+                    self._index.discard(previous_user, artifact_id)
+                    self._index.add(uid, artifact_id)
+                elif not already_held:
+                    self._index.add(uid, artifact_id)
                 self._connection_subs.setdefault(connection_id, set()).add(artifact_id)
-                self._connection_users[connection_id] = int(user_id)
+                self._connection_users[connection_id] = uid
+                self._index.add_connection(uid, connection_id)
+        return True
 
     def unsubscribe(
         self, user_id: int, artifact_id: int, connection_id: Optional[str] = None
@@ -69,15 +104,16 @@ class ArtifactSubscriptionRegistry:
             uid = int(user_id)
             if connection_id:
                 artifacts = self._connection_subs.get(connection_id)
-                if artifacts is not None:
+                if artifacts is not None and artifact_id in artifacts:
                     artifacts.discard(artifact_id)
+                    self._index.discard(uid, artifact_id)
                     if not artifacts:
                         self._connection_subs.pop(connection_id, None)
                         self._connection_users.pop(connection_id, None)
-            still_subscribed = bool(connection_id) and any(
-                artifact_id in conn_artifacts
-                and self._connection_users.get(conn) == uid
-                for conn, conn_artifacts in self._connection_subs.items()
+                        self._index.discard_connection(uid, connection_id)
+            # Indexed O(1) lookup replaces the former O(all connections) scan.
+            still_subscribed = (
+                bool(connection_id) and self._index.count(uid, artifact_id) > 0
             )
             if not still_subscribed:
                 subs = self._subs.get(artifact_id)
@@ -91,18 +127,32 @@ class ArtifactSubscriptionRegistry:
         with self._lock:
             return set(self._subs.get(artifact_id, set()))
 
+    def get_connection_subscriptions(self, connection_id: str) -> Set[int]:
+        """Artifact ids currently held by one connection (copy).
+
+        Exposed so a gateway handler can re-authorize *every* live
+        subscription on each op instead of trusting the decision made once at
+        subscribe time.
+        """
+        if not connection_id:
+            return set()
+        with self._lock:
+            return set(self._connection_subs.get(connection_id, set()))
+
     def unsubscribe_all(self, user_id: int) -> None:
         """Remove a user from every artifact subscription."""
         with self._lock:
+            # Only this user's connections are visited (indexed), not every
+            # connection held by the process.
+            connection_ids = self._index.drop_user(user_id)
             for artifact_id in list(self._subs):
                 subs = self._subs[artifact_id]
                 subs.discard(user_id)
                 if not subs:
                     self._subs.pop(artifact_id, None)
-            for connection_id, artifacts in list(self._connection_subs.items()):
-                if self._connection_users.get(connection_id) == int(user_id):
-                    self._connection_subs.pop(connection_id, None)
-                    self._connection_users.pop(connection_id, None)
+            for connection_id in connection_ids:
+                self._connection_subs.pop(connection_id, None)
+                self._connection_users.pop(connection_id, None)
 
     def unsubscribe_connection(
         self, connection_id: str, user_id: Optional[int] = None
@@ -112,19 +162,21 @@ class ArtifactSubscriptionRegistry:
             artifact_ids = self._connection_subs.pop(connection_id, set())
             tracked_user_id = self._connection_users.pop(connection_id, None)
             effective_user_id = user_id if user_id is not None else tracked_user_id
+            if effective_user_id is not None:
+                self._index.discard_connection(int(effective_user_id), connection_id)
             for artifact_id in artifact_ids:
+                if effective_user_id is not None:
+                    euid = int(effective_user_id)
+                    self._index.discard(euid, artifact_id)
+                    still_subscribed = self._index.count(euid, artifact_id) > 0
+                else:
+                    euid = None
+                    still_subscribed = False
                 subs = self._subs.get(artifact_id)
                 if subs is None:
                     continue
-                if effective_user_id is not None:
-                    still_subscribed = any(
-                        artifact_id in other_artifacts
-                        and self._connection_users.get(other_connection)
-                        == int(effective_user_id)
-                        for other_connection, other_artifacts in self._connection_subs.items()
-                    )
-                    if not still_subscribed:
-                        subs.discard(int(effective_user_id))
+                if euid is not None and not still_subscribed:
+                    subs.discard(euid)
                 if not subs:
                     self._subs.pop(artifact_id, None)
 
@@ -161,6 +213,46 @@ def cap_snapshot_payload(payload: Dict[str, object]) -> tuple:
 def get_artifact_subscription_registry() -> ArtifactSubscriptionRegistry:
     """Return the process-wide artifact subscription registry."""
     return _artifact_subscription_registry
+
+
+def prune_unauthorized_subscriptions(
+    registry: ArtifactSubscriptionRegistry,
+    connection_id: str,
+    user_id: int,
+    is_authorized,
+) -> list:
+    """Drop this connection's subscriptions that fail ``is_authorized``.
+
+    A subscription is a routing hint, not a durable capability: a role or
+    conversation grant can be revoked while the socket stays open. Callers
+    invoke this on *every* artifact opcode so permission changes take effect
+    on the next op rather than at connect/subscribe time. ``is_authorized`` is
+    supplied by the handler (where the permission policy lives); an exception
+    or a falsey result denies and prunes, never fails open.
+
+    Returns the sorted list of artifact ids that were removed.
+    """
+    if not connection_id or not user_id:
+        return []
+    try:
+        held = registry.get_connection_subscriptions(connection_id)
+    except Exception as exc:  # defensive: an unreadable registry denies all
+        logger.debug(f"Cannot read subscriptions for {connection_id}: {exc}")
+        return []
+    revoked = []
+    for artifact_id in sorted(held):
+        try:
+            allowed = bool(is_authorized(artifact_id))
+        except Exception as exc:
+            logger.debug(
+                f"Subscription re-authorization failed for artifact "
+                f"{artifact_id} (connection {connection_id}): {exc}"
+            )
+            allowed = False
+        if not allowed:
+            registry.unsubscribe(user_id, artifact_id, connection_id)
+            revoked.append(artifact_id)
+    return revoked
 
 
 async def relay_artifact_op(
@@ -205,12 +297,24 @@ async def relay_artifact_op(
     # recipient's current capability/scope before every relay so access changes
     # take effect without waiting for a reconnect.
     import src.api as api
+    import utils.config as config
     from src.core.artifacts.repository import get_artifact
     from src.core.artifacts.capabilities import capability_allows_artifact
 
     db = api.get_db()
     artifact = get_artifact(db, artifact_id) if db is not None else None
-    if artifact is None or not capability_allows_artifact(artifact.artifact_type):
+    if artifact is None:
+        return 0
+    # PERF-38: the capability verdict depends only on the artifact type and
+    # the global config, never on the recipient. It used to be evaluated here
+    # (without config) and again inside ``_has_artifact_access`` for every
+    # distinct viewer. Resolve the config-explicit verdict once for the whole
+    # event, use it as the fail-closed gate, and let each viewer's scope check
+    # reuse it. Membership / ownership is still verified per viewer (L35).
+    capability_verdict = capability_allows_artifact(
+        artifact.artifact_type, config.get("artifacts", {}) or {}
+    )
+    if not capability_verdict:
         return 0
 
     subscribers = registry.get_subscribers(artifact_id)
@@ -250,16 +354,19 @@ async def relay_artifact_op(
         "d": stringify_snowflake_ids(d),
     }
 
-    sent = 0
     from src.api.websocket.handlers.artifacts import ArtifactHandler
 
     access_checker = ArtifactHandler()
+    # PERF-38: hand the single event-wide verdict to the checker so its
+    # per-viewer scope checks do not re-evaluate it (see note above).
+    access_checker._event_capability_verdict = capability_verdict
     # L35: the artifact row is already fetched once above; the remaining cost
     # was a fresh permission check PER CONNECTION even though access is a
     # property of the USER (one user with three tabs = three module calls per
     # op). Memoize per user_id so a relay does at most one access check per
     # distinct user, then filters their connections in memory.
     access_cache: dict = {}
+    eligible = []
     for conn in connections:
         uid = getattr(conn, "user_id", None)
         if uid in access_cache:
@@ -281,16 +388,27 @@ async def relay_artifact_op(
                 f"Artifact op rate limited for user {getattr(conn, 'user_id', 'unknown')}, connection {conn.connection_id}"
             )
             continue
+        eligible.append(conn)
+
+    # PERF: each send is independently bounded by the 5s wait_for. Issuing
+    # them serially made one slow/hung recipient stall the whole fan-out for
+    # up to 5s *per connection* (O(N * 5s)). Start every eligible send at once
+    # so the bound is a single timeout window (O(5s)); a failed send is still
+    # isolated to itself and cannot stop the other recipients.
+    async def _send(conn) -> bool:
         try:
             result = await asyncio.wait_for(
                 dispatcher._send_to_connection(conn, payload),
                 timeout=5,
             )
-            if result is True:
-                sent += 1
+            return result is True
         except Exception as send_error:
             # One unreachable member must not stop the fan-out.
             logger.debug(f"artifact broadcast to member failed: {send_error}")
+            return False
+
+    results = await asyncio.gather(*(_send(conn) for conn in eligible))
+    sent = sum(results)
 
     logger.debug(
         f"Relayed ARTIFACT_OP for artifact {artifact_id} from {actor_id} "

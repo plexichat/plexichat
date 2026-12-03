@@ -4,14 +4,13 @@ DSAR (Data Subject Access Request) mixin - Data export route handlers.
 
 from src.core.security.hardening import parse_id
 
-from typing import Optional
-
-from fastapi import HTTPException, Depends, Request
+from fastapi import HTTPException, Depends, Request, Query
 from fastapi.responses import StreamingResponse
 
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.common import SuccessResponse
 from src.core.security.hardening import (
     content_disposition,
@@ -30,43 +29,66 @@ from src.core.dsar import (
     get_export_file,
     mark_export_downloaded,
 )
+from src.core.dsar.manager import export_expired as dsar_export_expired
 from src.core.ratelimit.decorators import custom_rate_limit
 from src.core.ratelimit.models import RateLimitConfig
+from .helpers import require_user_token
 
 
 class DataExportMixin:
+    @staticmethod
+    def _cross_site_state_change_blocked(request) -> bool:
+        """Reject a cross-site GET to the DSAR download state change.
+
+        ``GET /@me/data-export/{request_id}/download`` calls
+        ``mark_export_downloaded`` after streaming the bytes: a persistent
+        ``UPDATE dsar_requests SET status = 'downloaded'`` plus a DOWNLOADED
+        audit event. It is a write behind a read verb. The session cookie is
+        SameSite=Lax (still sent on a top-level cross-site navigation) and the
+        middleware's cookie-CSRF gate skips GET entirely, so a hostile page
+        could downgrade the victim's export with a mere navigation.
+        ``Sec-Fetch-Site`` is set by the browser and cannot be forged by the
+        attacking page, so denying only the ``cross-site`` value closes that
+        navigation path while leaving same-origin fetches and non-browser
+        clients (which send no fetch metadata) untouched.
+        """
+        if request is None:
+            return False
+        try:
+            value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        except Exception:
+            return False
+        return value == "cross-site"
+
     def _verify_password(self, user_id: int, password: str) -> bool:
-        auth = api.get_auth()
-        if not auth:
+        # Auth must be available (same 500 contract as the rest of the route).
+        if not api.get_auth():
             raise HTTPException(
                 status_code=500,
                 detail={"error": {"code": 500, "message": "Auth module not available"}},
             )
 
-        user = auth.get_user(user_id)
-        if not user:
+        # Presence and password hash come from a SINGLE query. The previous
+        # implementation called auth.get_user() (a full user fetch + PII
+        # decryption) only to test existence, then issued a second SELECT for
+        # the hash that get_user() never populates. Both checks are about the
+        # same auth_users row, so one lookup covers them.
+        db = api.get_db()
+        row = (
+            db.fetch_one(
+                "SELECT password_hash FROM auth_users WHERE id = ?",
+                (user_id,),
+            )
+            if db
+            else None
+        )
+        if not row:
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": 404, "message": "User not found"}},
             )
 
-        # The User model's password_hash is not populated by get_user()
-        # (it is only set on specific operations like login). Query the
-        # hash directly from the database so DSAR verification works
-        # without requiring a prior login in the same process.
-        password_hash: Optional[str] = getattr(user, "password_hash", None)
-        if not password_hash:
-            db = api.get_db()
-            if db:
-                row = db.fetch_one(
-                    "SELECT password_hash FROM auth_users WHERE id = ?",
-                    (user_id,),
-                )
-                if row:
-                    password_hash = (
-                        row["password_hash"] if isinstance(row, dict) else row[0]
-                    )
-
+        password_hash = row["password_hash"] if isinstance(row, dict) else row[0]
         if not password_hash:
             raise HTTPException(
                 status_code=400,
@@ -89,6 +111,7 @@ class DataExportMixin:
         request: Request,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> SuccessResponse:
+        require_user_token(current_user)
         auth = api.get_auth()
         if not auth:
             logger.error("Auth module not available")
@@ -133,11 +156,18 @@ class DataExportMixin:
 
     async def get_data_export_requests(
         self,
+        # SECURITY: dsar_requests is attacker-growable (one row per
+        # export request) and this /@me route loaded/serialized every
+        # row the caller had ever made on each request. Bound both the
+        # page size and walk depth; internal no-limit callers intact.
+        limit: int = Query(100, ge=1, le=200),
+        offset: int = Query(0, ge=0, le=1_000_000),
         current_user: TokenInfo = Depends(get_current_user),
     ) -> DSARRequestListResponse:
+        require_user_token(current_user)
         try:
             user_id = int(current_user.user_id)
-            requests = get_user_requests(user_id)
+            requests = get_user_requests(user_id, limit=limit, offset=offset)
 
             request_responses = []
             for req in requests:
@@ -172,6 +202,7 @@ class DataExportMixin:
         request_id: str,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> DSARRequestResponse:
+        require_user_token(current_user)
         try:
             user_id = int(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
@@ -215,6 +246,7 @@ class DataExportMixin:
         request_id: str,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> SuccessResponse:
+        require_user_token(current_user)
         try:
             user_id = int(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
@@ -269,8 +301,20 @@ class DataExportMixin:
     async def download_data_export(
         self,
         request_id: str,
+        request: Request = MISSING_REQUEST,
         current_user: TokenInfo = Depends(get_current_user),
     ):
+        require_user_token(current_user)
+        if self._cross_site_state_change_blocked(request):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "code": 403,
+                        "message": "Cross-site state-changing request rejected",
+                    }
+                },
+            )
         try:
             user_id = int(current_user.user_id)
             req_id = parse_id(request_id, "request_id")
@@ -298,10 +342,7 @@ class DataExportMixin:
                     },
                 )
 
-            from time import time
-
-            expires_at = request_data.get("expires_at")
-            if expires_at and expires_at < int(time()):
+            if dsar_export_expired(request_data.get("expires_at")):
                 raise HTTPException(
                     status_code=410,
                     detail={

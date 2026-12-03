@@ -1,6 +1,8 @@
 """Connection management mixin for SignalingManager."""
 
 import asyncio
+import hashlib
+import hmac
 import secrets
 from typing import TYPE_CHECKING, List, Dict, Any, Optional
 
@@ -8,12 +10,38 @@ import utils.logger as logger
 
 from ..exceptions import AlreadyConnectedError, NotConnectedError
 from ...exceptions import PermissionDeniedError
+from ...boundaries import validate_session_id
 from ..models import SignalingState, VoiceServerInfo, VoiceConnection
 
 
 # Default lifetime for minted media-plane tokens (4 hours). Tokens issued
 # with VoiceServerInfo must be re-obtained after expiry.
 MEDIA_TOKEN_TTL_MS = 4 * 60 * 60 * 1000
+
+# Cap the in-process media-token registry. ``get_voice_server_info`` mints a
+# fresh bearer token on EVERY call, including the read-only
+# ``GET /channels/{id}/info`` route (which does not even return the token to
+# the client). Tokens were otherwise only removed when explicitly validated
+# or revoked, so an authenticated caller could repeatedly request voice info
+# and grow ``_media_tokens`` without bound -- a memory-exhaustion vector.
+# Expired entries are reclaimed on each mint; once the cap is reached the
+# oldest issuances are evicted first.
+MAX_MEDIA_TOKENS = 4096
+
+
+# A media-plane bearer token is a live capability, but the shared in-process
+# registry must not copy that secret into its keyspace (or into any introspection
+# dump). Sibling credential caches retain only one-way, keyed fingerprints. The
+# HMAC key is drawn once per process; this registry is process-local, so the key
+# never has to cross a worker boundary.
+_MEDIA_TOKEN_KEY = secrets.token_bytes(32)
+
+
+def _media_token_fingerprint(token: str) -> str:
+    """Keyed one-way fingerprint used as the registry key for a media token."""
+    if not isinstance(token, str) or not token:
+        return ""
+    return hmac.new(_MEDIA_TOKEN_KEY, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class ConnectionManagementMixin:
@@ -43,8 +71,15 @@ class ConnectionManagementMixin:
         sentinel channel 0 used by /voice/ice-servers) are skipped here
         and handled by the caller's own channel lookup.
 
+        An unresolvable channel is a fail-closed condition: if the lookup
+        itself raises (DB error, malformed row), the permission cannot be
+        evaluated, so deny rather than issue credentials on an unevaluable
+        guard. Only a *successful* lookup that returns no row is deferred to
+        the caller's own channel lookup (e.g. DM voice channels).
+
         Raises:
-            PermissionDeniedError: If the user lacks voice.connect.
+            PermissionDeniedError: If the user lacks voice.connect or the
+                check could not be evaluated.
         """
         manager = self._voice_manager()
         if manager is None:
@@ -68,7 +103,14 @@ class ConnectionManagementMixin:
             logger.warning(
                 f"Could not resolve channel {channel_id} for connect check: {e}"
             )
-            return
+            # Fail closed. An exception here means the guard could not be
+            # evaluated; returning would hand out voice credentials without
+            # ever checking voice.connect. Preserve the strict policy already
+            # applied above when the helpers are missing.
+            raise PermissionDeniedError(
+                "Cannot verify voice.connect for this channel",
+                permission="voice.connect",
+            ) from e
 
         if not channel:
             # Unknown/non-voice channel: defer to the caller's own
@@ -134,19 +176,27 @@ class ConnectionManagementMixin:
         # only roomId/peerId with NO auth material. Mint a bearer token,
         # persist it for later verification, and attach it to the endpoint so
         # the media plane can authenticate the bearer.
-        token = secrets.token_urlsafe(32)
         now = self._get_timestamp()
-        self._media_tokens[token] = {
+        token = secrets.token_urlsafe(32)
+        fingerprint = _media_token_fingerprint(token)
+        self._media_tokens[fingerprint] = {
+            "token_fingerprint": fingerprint,
             "user_id": user_id,
             "channel_id": channel_id,
             "session_id": session_id,
             "issued_at": now,
             "expires_at": now + MEDIA_TOKEN_TTL_MS,
         }
+        # Reclaim expired tokens and enforce the registry cap right after
+        # minting so repeated info requests cannot grow the registry without
+        # limit. The freshly minted token is the newest and always survives.
+        self._prune_media_tokens(now)
 
         from urllib.parse import urlencode
 
         endpoint = f"{mediasoup_url}/?{urlencode({'roomId': f'voice_{channel_id}', 'peerId': f'user_{user_id}', 'token': token})}"
+
+        session_id = validate_session_id(session_id, "session_id")
 
         return VoiceServerInfo(
             endpoint=endpoint,
@@ -157,6 +207,30 @@ class ConnectionManagementMixin:
             user_id=user_id,
             bitrate=bitrate,
         )
+
+    def _prune_media_tokens(self, now: int) -> None:
+        """Reclaim expired tokens and cap the registry at MAX_MEDIA_TOKENS.
+
+        Called on every token mint. Expired entries are always dropped; if the
+        registry is still over budget the oldest issuances are evicted first
+        (they are the least likely to still back a live media session). This
+        keeps repeated read-only voice-info requests from exhausting memory.
+        """
+        registry = self._media_tokens
+        for token in [
+            token
+            for token, entry in registry.items()
+            if entry.get("expires_at", 0) < now
+        ]:
+            registry.pop(token, None)
+        overflow = len(registry) - MAX_MEDIA_TOKENS
+        if overflow <= 0:
+            return
+        oldest_first = sorted(
+            registry.items(), key=lambda item: item[1].get("issued_at", 0)
+        )
+        for token, _ in oldest_first[:overflow]:
+            registry.pop(token, None)
 
     def validate_media_token(
         self,
@@ -179,19 +253,44 @@ class ConnectionManagementMixin:
         if not token:
             return False
 
-        entry = self._media_tokens.get(token)
+        fingerprint = _media_token_fingerprint(token)
+        if not fingerprint:
+            return False
+        entry = self._media_tokens.get(fingerprint)
         if not entry:
+            return False
+        # The index is a lookup structure, not the credential check. Re-check
+        # the entry's fingerprint against the presented token in constant time
+        # so a corrupted/mismatched row can never authenticate.
+        if not hmac.compare_digest(
+            str(entry.get("token_fingerprint", "")), fingerprint
+        ):
             return False
 
         now = self._get_timestamp()
         if entry.get("expires_at", 0) < now:
             # Expired tokens are garbage collected on sight.
-            self._media_tokens.pop(token, None)
+            self._media_tokens.pop(fingerprint, None)
             return False
 
         if user_id is not None and entry.get("user_id") != user_id:
             return False
         if channel_id is not None and entry.get("channel_id") != channel_id:
+            return False
+
+        # Issuance gates this bearer token on a LIVE ``voice.connect`` grant,
+        # but the token is embedded in the media-plane URL and remains usable
+        # for its whole TTL. Re-run the same live permission check at
+        # redemption using the token's authoritative bindings: a member kicked
+        # from the server or denied voice.connect after issuance must not keep
+        # joining the room. An unevaluable grant denies.
+        bound_user = entry.get("user_id")
+        bound_channel = entry.get("channel_id")
+        if bound_user is None or bound_channel is None:
+            return False
+        try:
+            self._require_connect_permission(bound_user, bound_channel)
+        except Exception:
             return False
 
         return True
@@ -200,7 +299,10 @@ class ConnectionManagementMixin:
         """Revoke a previously issued media-plane token."""
         if not token:
             return False
-        return self._media_tokens.pop(token, None) is not None
+        fingerprint = _media_token_fingerprint(token)
+        if not fingerprint:
+            return False
+        return self._media_tokens.pop(fingerprint, None) is not None
 
     def create_voice_connection(self, user_id: int, channel_id: int) -> VoiceServerInfo:
         """

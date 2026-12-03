@@ -2,6 +2,8 @@
 Server database schema - Table definitions for server module.
 """
 
+import hashlib
+
 import utils.logger as logger
 
 from src.core.database.core.schema_splitter import split_sql_statements
@@ -75,6 +77,12 @@ CREATE INDEX IF NOT EXISTS idx_srv_channels_server ON srv_channels(server_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_category ON srv_channels(category_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_conversation ON srv_channels(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_srv_channels_deleted ON srv_channels(deleted);
+-- The channel list scopes by server_id + deleted and orders by position on
+-- every guild/channel view (get_channels/_get_channels_cached). The
+-- single-column indexes leave a temporary B-tree for that sort; this composite
+-- serves the filter and the order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_srv_channels_server_deleted_position
+    ON srv_channels(server_id, deleted, position);
 
 -- Roles table
 CREATE TABLE IF NOT EXISTS srv_roles (
@@ -157,7 +165,8 @@ CREATE TABLE IF NOT EXISTS srv_channel_overrides (
 CREATE INDEX IF NOT EXISTS idx_srv_overrides_channel ON srv_channel_overrides(channel_id);
 CREATE INDEX IF NOT EXISTS idx_srv_overrides_target ON srv_channel_overrides(target_type, target_id);
 
--- Invites table
+-- Invites table. ``code`` holds a SHA-256 digest of the bearer code, never
+-- the raw code itself (same digest as src.core.auth.tokens.hash_token).
 CREATE TABLE IF NOT EXISTS srv_invites (
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
@@ -248,6 +257,11 @@ CREATE INDEX IF NOT EXISTS idx_srv_events_server ON srv_scheduled_events(server_
 CREATE INDEX IF NOT EXISTS idx_srv_events_status ON srv_scheduled_events(status);
 CREATE INDEX IF NOT EXISTS idx_srv_events_start ON srv_scheduled_events(start_time);
 CREATE INDEX IF NOT EXISTS idx_srv_events_parent ON srv_scheduled_events(parent_event_id);
+-- The server event list is also read without a status filter (every event,
+-- paged by start_time). The (server_id, status, start_time) index cannot give
+-- an ordered start_time when status is unconstrained, so it temp-sorts; this
+-- leading-prefix index serves that path in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_srv_events_server_start ON srv_scheduled_events(server_id, start_time);
 
 -- Event RSVPs table
 CREATE TABLE IF NOT EXISTS srv_event_rsvps (
@@ -264,6 +278,9 @@ CREATE TABLE IF NOT EXISTS srv_event_rsvps (
 -- Event RSVPs indexes
 CREATE INDEX IF NOT EXISTS idx_srv_rsvps_event ON srv_event_rsvps(event_id);
 CREATE INDEX IF NOT EXISTS idx_srv_rsvps_user ON srv_event_rsvps(user_id);
+-- RSVP lists are paged oldest-first by created_at; the single-column event
+-- index finds the rows but forces a temporary sort B-tree on every read.
+CREATE INDEX IF NOT EXISTS idx_srv_event_rsvps_event_created ON srv_event_rsvps(event_id, created_at);
 
 -- Server templates table
 CREATE TABLE IF NOT EXISTS srv_templates (
@@ -373,6 +390,38 @@ def _server_member_column_exists(db, column: str) -> bool:
     return column in {row["name"] for row in rows}
 
 
+def hash_legacy_invite_codes(db) -> None:
+    """Hash pre-existing plaintext ``srv_invites.code`` values in place.
+
+    A digest is 64 lowercase hex characters; legacy codes are urlsafe tokens
+    (22 characters, or the older 8-12 character shapes), so length is an
+    unambiguous discriminator and the pass is idempotent. Because every
+    lookup hashes the presented code, links already issued with a plaintext
+    code keep working once their row is converted.
+    """
+    if not callable(getattr(db, "fetch_all", None)) or not callable(
+        getattr(db, "execute", None)
+    ):
+        return
+    try:
+        rows = db.fetch_all("SELECT id, code FROM srv_invites WHERE length(code) <> 64")
+    except Exception as exc:
+        logger.debug(f"srv_invites.code hash migration skipped: {exc}")
+        return
+    for row in rows or []:
+        try:
+            raw = row["code"]
+            if not isinstance(raw, str) or len(raw) == 64:
+                continue
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            db.execute(
+                "UPDATE srv_invites SET code = ? WHERE id = ? AND code = ?",
+                (digest, row["id"], raw),
+            )
+        except Exception as exc:
+            logger.debug(f"srv_invites.code hash migration row skipped: {exc}")
+
+
 def create_tables(db):
     """Create all server tables."""
     statements = split_sql_statements(SCHEMA)
@@ -406,5 +455,8 @@ def create_tables(db):
             )
         except Exception as e:
             logger.debug(f"srv_members.is_temporary migration skipped: {e}")
+
+    # Convert any plaintext invite codes written by older builds. Idempotent.
+    hash_legacy_invite_codes(db)
 
     logger.info("Server tables created successfully")

@@ -14,24 +14,42 @@ import src.api as api
 from src.core.auth.models import TokenInfo
 from src.core.auth.exceptions import AuthError
 
+from .policy_cache import get_admin_paths, get_cors_origins, get_static_policy
+from .logging import _safe_log_path
+from .request_context import (
+    bind_current_context,
+    cached_client_ip,
+    cached_is_self_test,
+    get_request_user,
+    lookup_token_result,
+    remember_token_result,
+    reset_current_context,
+    set_request_user,
+)
+
 import utils.logger as logger
 
 security = HTTPBearer(auto_error=False)
 
+# Only genuine reads may skip the cookie-authenticated CSRF gate. A whitelist
+# of *mutating* verbs is fail-open: any method outside it (a non-standard
+# verb, a differently-cased verb, or a verb rewritten to ``GET`` by an
+# upstream method-override shim) was silently treated as a safe read. Derive
+# the decision from the closed set of safe reads instead, so an unknown verb
+# can never downgrade a write past the marker/Origin checks.
+_CSRF_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
-def _resolve_api_prefix() -> str:
-    """Resolve the configurable API prefix, falling back to the default.
+# Headers that ask a stack to reinterpret the wire method. When one is
+# present the effective method may have been rewritten to a safe read, so the
+# request must still satisfy the CSRF gate. Read from the raw ASGI scope:
+# ``request.headers`` would hide duplicates and is not needed here.
+_METHOD_OVERRIDE_HEADERS = frozenset({b"x-http-method-override", b"x-method-override"})
 
-    Request-path comparisons in this middleware must follow
-    ``api.api_prefix``; hardcoded ``/api/v1`` literals break as soon as an
-    operator renames the prefix.
-    """
-    try:
-        from src.api.config import get_api_config
-
-        return get_api_config().api_prefix.rstrip("/") or "/api/v1"
-    except Exception:
-        return "/api/v1"
+# ``re.fullmatch(pattern_string, ...)`` rebuilds the cache key and routes
+# through the module-level wrapper on every call. Keep the compiled pattern
+# once; the restrictive Bearer/Bot grammar itself still lives inside
+# ``_extract_token`` so it stays auditable at the point of use.
+_TOKEN_PATTERN_CACHE: dict = {}
 
 
 class AuthenticationMiddleware:
@@ -41,6 +59,17 @@ class AuthenticationMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Bind this request's cache to the current task so dependencies (even
+        # helpers that only receive a token, such as media signing) reuse the
+        # token/IP checks resolved here. Reset in ``finally`` so a worker task
+        # never carries one request's facts into the next.
+        ctx_token = bind_current_context(scope)
+        try:
+            await self._process(scope, receive, send)
+        finally:
+            reset_current_context(ctx_token)
+
+    async def _process(self, scope: Scope, receive: Receive, send: Send) -> None:
         cookie_token: Optional[str] = None
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
@@ -54,11 +83,17 @@ class AuthenticationMiddleware:
             # Create request from scope ONLY to avoid consuming the 'receive' stream
             request = Request(scope)
             path = scope.get("path", "")
+            # SECURITY: AuthenticationMiddleware runs before routing, so
+            # scope["route"] is absent here. _safe_log_path still fails closed
+            # for credential-bearing paths (webhook token, invite code, push
+            # token) by masking the secret segment. Use this for ALL path
+            # logs below; never interpolate the raw resolved ``path``.
+            log_path = _safe_log_path(scope, path)
 
             # Use centralized self-test validation which enforces:
             # 1. Request originates from localhost (127.0.0.1 or ::1)
             # 2. X-Plexichat-Internal-Secret matches via hmac.compare_digest
-            is_internal = api.is_self_test_request(request)
+            is_internal = cached_is_self_test(request)
 
             if is_internal:
                 scope["state"]["is_internal"] = True
@@ -74,7 +109,7 @@ class AuthenticationMiddleware:
                         if auth:
                             from src.utils.net import get_client_ip
 
-                            ip = get_client_ip(request)
+                            ip = cached_client_ip(request, resolver=get_client_ip)
                             ua = request.headers.get("User-Agent")
 
                             def _verify_token(token_str, client_ip, user_agent):
@@ -87,21 +122,29 @@ class AuthenticationMiddleware:
 
                             from fastapi.concurrency import run_in_threadpool
 
+                            def _verify_token_cached():
+                                found, cached = lookup_token_result(token, obj=scope)
+                                if found:
+                                    return cached
+                                result = _verify_token(token, ip, ua)
+                                remember_token_result(token, result, obj=scope)
+                                return result
+
                             try:
                                 token_info = await run_in_threadpool(
-                                    _verify_token, token, ip, ua
+                                    _verify_token_cached
                                 )
 
                                 if token_info:
-                                    scope["state"]["user"] = token_info
+                                    set_request_user(scope, token_info)
                             except Exception as e:
                                 if isinstance(e, AuthError):
                                     logger.warning(
-                                        f"Auth: Internal token verification AuthError for path {path}: {e}"
+                                        f"Auth: Internal token verification AuthError for path {log_path}: {e}"
                                     )
                                 else:
                                     logger.error(
-                                        f"Auth: Internal system error during token verification for path {path}: {e}",
+                                        f"Auth: Internal system error during token verification for path {log_path}: {e}",
                                         exc_info=True,
                                     )
 
@@ -114,78 +157,59 @@ class AuthenticationMiddleware:
         if scope["type"] == "http":
             request = Request(scope)
             path = scope.get("path", "")
+            # SECURITY: AuthenticationMiddleware runs before routing, so
+            # scope["route"] is absent here. _safe_log_path still fails closed
+            # for credential-bearing paths (webhook token, invite code, push
+            # token) by masking the secret segment. Use this for ALL path
+            # logs below; never interpolate the raw resolved ``path``.
+            log_path = _safe_log_path(scope, path)
 
-            # Skip for admin routes which manage their own sessions, and public status/health routes
-            admin_paths = ["/admin"]
-            admin_path = "/admin"
-            api_prefix = _resolve_api_prefix()
-            try:
-                import utils.config as config
+            # Derived routing policy (prefix, public endpoints, docs path) is
+            # static until configuration changes. Build it once and cache it
+            # with safe invalidation instead of rebuilding per request. The
+            # prefix-independent entries stay literal; admin paths are still
+            # resolved here because they may be patched at runtime.
+            policy = get_static_policy()
+            api_prefix = policy.api_prefix
 
-                admin_path = config.get("admin_ui", {}).get("path", "/admin")
-            except Exception:
-                admin_path = "/admin"
-            if not admin_path.startswith("/"):
-                admin_path = f"/{admin_path}"
-            admin_paths.append(admin_path)
-            if api_prefix:
-                admin_paths.append(f"{api_prefix}{admin_path}")
+            # Fast path: every gate below is scoped to the API prefix (the
+            # access-token gate, bearer verification and the cookie fallback
+            # all require it), so a non-API route that presents no credentials
+            # cannot be authenticated here. Skip the admin/docs/config work
+            # for static assets and other non-API traffic.
+            if not path.startswith(api_prefix) and not request.headers.get(
+                "Authorization"
+            ):
+                await self.app(scope, receive, send)
+                return
+
+            # Skip for admin routes which manage their own sessions. The
+            # configured admin path and its prefix-scoped form are static until
+            # configuration changes, so take them from the cached, version-keyed
+            # snapshot instead of re-reading config and rebuilding the candidate
+            # tuple on every request.
             is_admin_path = any(
                 path == candidate or path.startswith(f"{candidate}/")
-                for candidate in admin_paths
+                for candidate in get_admin_paths()
             )
 
-            # M3: these paths must follow the CONFIGURABLE api_prefix. The old
-            # hardcoded /api/v1 literals stopped matching as soon as an
-            # operator changed api_prefix, silently locking users out of
-            # login/register (or, worse, turning the endpoint list into a
-            # permissive no-op if the prefix was renamed). Prefix-independent
-            # health/docs entries stay literal.
-            public_endpoints = [
-                f"{api_prefix}/auth/login",
-                f"{api_prefix}/auth/register",
-                f"{api_prefix}/auth/verify-email",
-                f"{api_prefix}/auth/resend-verification",
-                f"{api_prefix}/status",
-                f"{api_prefix}/health",
-                f"{api_prefix}/capabilities",
-                f"{api_prefix}/version",
-                f"{api_prefix}/auth/password-requirements",
-                f"{api_prefix}/telemetry/csp-report",
-                f"{api_prefix}/public/license/info",
-                f"{api_prefix}/public/license/challenge",
-                f"{api_prefix}/public/license/export",
-                "/health",
-                "/status",
-                "/docs",
-                "/redoc",
-                "/openapi.json",
-                "/",
-            ]
-            is_docs_path = False
-            try:
-                from src.api.routes.docs import get_docs_config
-
-                docs_path = get_docs_config().path or "/docs/api"
-                docs_path = docs_path if docs_path.startswith("/") else f"/{docs_path}"
-                docs_path = docs_path.rstrip("/")
-                if path == docs_path or path.startswith(f"{docs_path}/"):
-                    is_docs_path = True
-            except Exception:
-                is_docs_path = False
+            docs_path = policy.docs_path
+            is_docs_path = bool(
+                docs_path and (path == docs_path or path.startswith(f"{docs_path}/"))
+            )
 
             path_parts = path.split("/")
             is_webhook_execute = (
                 scope.get("method") == "POST"
-                and path.startswith(f"{api_prefix}/webhooks/")
+                and path.startswith(policy.webhook_execute_prefix)
                 and len(path_parts) == 6
                 and path_parts[-1] != "regenerate-token"
             )
 
             is_public_endpoint = (
-                path in public_endpoints
+                path in policy.public_endpoints
                 or is_docs_path
-                or path.startswith(f"{api_prefix}/auth/password-requirements")
+                or path.startswith(policy.password_requirements_prefix)
                 or is_webhook_execute
             )
 
@@ -230,7 +254,7 @@ class AuthenticationMiddleware:
 
                         from src.utils.net import get_client_ip
 
-                        client_ip = get_client_ip(request)
+                        client_ip = cached_client_ip(request, resolver=get_client_ip)
                         client_user_agent = request.headers.get("User-Agent")
                         request_path = request.url.path
                         request_method = request.method
@@ -308,7 +332,7 @@ class AuthenticationMiddleware:
                             # SECURITY: Use hardened utility to extract real client IP from trusted proxies
                             from src.utils.net import get_client_ip
 
-                            ip = get_client_ip(request)
+                            ip = cached_client_ip(request, resolver=get_client_ip)
                             ua = request.headers.get("User-Agent")
 
                             # Verify token in a threadpool to avoid blocking the event loop
@@ -323,18 +347,30 @@ class AuthenticationMiddleware:
 
                             from fastapi.concurrency import run_in_threadpool
 
+                            def _verify_with_cache(token_str, client_ip, user_agent):
+                                found, cached = lookup_token_result(
+                                    token_str, obj=scope
+                                )
+                                if found:
+                                    return cached
+                                result = _verify_with_cleanup(
+                                    token_str, client_ip, user_agent
+                                )
+                                remember_token_result(token_str, result, obj=scope)
+                                return result
+
                             token_info = await run_in_threadpool(
-                                _verify_with_cleanup, token, ip, ua
+                                _verify_with_cache, token, ip, ua
                             )
 
                             if token_info:
-                                scope["state"]["user"] = token_info
+                                set_request_user(scope, token_info)
                                 logger.debug(
-                                    f"Auth: Successfully authenticated user {token_info.user_id} for path {path}"
+                                    f"Auth: Successfully authenticated user {token_info.user_id} for path {log_path}"
                                 )
                             else:
                                 logger.warning(
-                                    f"Auth: verify_token returned None for path {path}"
+                                    f"Auth: verify_token returned None for path {log_path}"
                                 )
                                 scope["state"]["auth_error"] = "Invalid token"
                         except Exception as e:
@@ -342,26 +378,28 @@ class AuthenticationMiddleware:
                             if isinstance(e, AuthError):
                                 # This is a legitimate authentication failure (invalid/expired token)
                                 logger.debug(
-                                    f"Authentication failed for path {path}: {e}"
+                                    f"Authentication failed for path {log_path}: {e}"
                                 )
                                 scope["state"]["auth_error"] = str(e)
                             else:
                                 # This is likely a database or system error
                                 # We should log it as an error and potentially return a 500 instead of 401
                                 logger.error(
-                                    f"System error during authentication for path {path}: {e}",
+                                    f"System error during authentication for path {log_path}: {e}",
                                     exc_info=True,
                                 )
                                 scope["state"]["system_error"] = str(e)
                     else:
-                        logger.error(f"Auth: Auth module NOT AVAILABLE for path {path}")
+                        logger.error(
+                            f"Auth: Auth module NOT AVAILABLE for path {log_path}"
+                        )
                         scope["state"]["system_error"] = "Auth module not available"
                 else:
                     from utils.logger import mask_string
 
                     masked_header = mask_string(auth_header)
                     logger.debug(
-                        f"Auth: Failed to extract token from header '{masked_header}' for path {path}"
+                        f"Auth: Failed to extract token from header '{masked_header}' for path {log_path}"
                     )
                     scope["state"]["auth_error"] = "Invalid Authorization header"
             # Cookie fallback: runs when no Authorization header was sent OR
@@ -392,31 +430,49 @@ class AuthenticationMiddleware:
                 # if a CORS misconfiguration let the marker header through.
                 # Non-browser clients omit Sec-Fetch-Site entirely; for those,
                 # the marker-header requirement still applies.
-                sec_fetch_site = request.headers.get("Sec-Fetch-Site")
-                if sec_fetch_site == "cross-site":
-                    csrf_ok = False
-                elif sec_fetch_site in ("same-origin", "same-site", "none"):
-                    # ``same-origin``/``same-site`` cannot be forged by a
-                    # cross-origin page; ``none`` marks direct user agent
-                    # navigation (no fetch initiator).
-                    csrf_ok = True
+                # Fetch metadata is just a client-supplied HTTP header at this
+                # boundary. It may only DENY (``cross-site``); it must never
+                # GRANT trust, because any caller that can set headers (a
+                # header-injecting proxy/extension or permissive forwarder) can
+                # forge ``Sec-Fetch-Site: same-origin``. Treating that forged
+                # value as proof let a cookie-authenticated mutation skip the
+                # ``X-Plexichat-Request`` marker and the Origin/Referer gate.
+                # Duplicated values are ambiguous (``get`` returns only the
+                # first), so fail closed on those too.
+                _hdr = request.headers
+                _getlist = getattr(_hdr, "getlist", None)
+                if _getlist is not None:
+                    sec_fetch_sites = list(_getlist("Sec-Fetch-Site"))
                 else:
-                    # M2: browsers that do not implement Sec-Fetch-* (or
-                    # non-browser clients) fall through to the marker
-                    # header PLUS an Origin/Referer allowlist check — the
-                    # marker alone is a static, guessable constant, so a
-                    # CORS misconfiguration or header-injecting plugin
-                    # would otherwise complete a cross-site write.
-                    csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
-                    if csrf_ok and not self._origin_allowed(request):
+                    _single = _hdr.get("Sec-Fetch-Site")
+                    sec_fetch_sites = [_single] if _single else []
+                if len(sec_fetch_sites) > 1:
+                    csrf_ok = False
+                else:
+                    sec_fetch_site = sec_fetch_sites[0] if sec_fetch_sites else None
+                    if sec_fetch_site == "cross-site":
                         csrf_ok = False
+                    else:
+                        # Both fixes apply here: the marker is ALWAYS required,
+                        # because fetch metadata may only DENY (``cross-site``)
+                        # and can never GRANT trust -- ``same-origin`` is a
+                        # client-supplied value a header-injecting proxy can
+                        # forge.  The Origin/Referer allowlist is therefore
+                        # checked even for a claimed ``same-origin`` value;
+                        # it still returns True when neither header is present,
+                        # preserving genuine non-browser same-origin callers.
+                        # ``same-site`` is not a CSRF boundary (a sibling
+                        # subdomain) and ``none``/unknown/missing are unproven.
+                        csrf_ok = request.headers.get("X-Plexichat-Request") == "1"
+                        if csrf_ok and not self._origin_allowed(request):
+                            csrf_ok = False
                 cookie_token = request.cookies.get("plexichat_token")
                 if cookie_token:
-                    mutating = scope.get("method") in ("POST", "PUT", "PATCH", "DELETE")
+                    mutating = self._csrf_mutating(scope)
                     if mutating and not csrf_ok:
                         scope["state"]["auth_error"] = "CSRF validation failed"
                         logger.warning(
-                            f"Auth: Cookie-authenticated mutating request missing X-Plexichat-Request header at {path}"
+                            f"Auth: Cookie-authenticated mutating request missing X-Plexichat-Request header at {log_path}"
                         )
                     else:
                         auth = api.get_auth()
@@ -425,7 +481,7 @@ class AuthenticationMiddleware:
                                 from src.utils.net import get_client_ip
                                 from fastapi.concurrency import run_in_threadpool
 
-                                ip = get_client_ip(request)
+                                ip = cached_client_ip(request, resolver=get_client_ip)
                                 ua = request.headers.get("User-Agent")
 
                                 def _verify_cookie(token_str, client_ip, user_agent):
@@ -435,26 +491,36 @@ class AuthenticationMiddleware:
                                         user_agent=user_agent,
                                     )
 
+                                def _verify_cookie_cached(token_str, client_ip, ua):
+                                    found, cached = lookup_token_result(
+                                        token_str, obj=scope
+                                    )
+                                    if found:
+                                        return cached
+                                    result = _verify_cookie(token_str, client_ip, ua)
+                                    remember_token_result(token_str, result, obj=scope)
+                                    return result
+
                                 token_info = await run_in_threadpool(
-                                    _verify_cookie, cookie_token, ip, ua
+                                    _verify_cookie_cached, cookie_token, ip, ua
                                 )
                                 if token_info:
-                                    scope["state"]["user"] = token_info
+                                    set_request_user(scope, token_info)
                                     scope["state"]["cookie_auth"] = True
                                     # Bearer fallback succeeded: a stale bearer no
                                     # longer shadows the valid cookie session (F1).
                                     scope["state"].pop("auth_error", None)
                                     logger.debug(
-                                        f"Auth: Cookie-authenticated user {token_info.user_id} for path {path} (bearer fallback)"
+                                        f"Auth: Cookie-authenticated user {token_info.user_id} for path {log_path} (bearer fallback)"
                                         if _bearer_failed
-                                        else f"Auth: Cookie-authenticated user {token_info.user_id} for path {path}"
+                                        else f"Auth: Cookie-authenticated user {token_info.user_id} for path {log_path}"
                                     )
                             except AuthError as e:
-                                logger.debug(f"Cookie auth failed for {path}: {e}")
+                                logger.debug(f"Cookie auth failed for {log_path}: {e}")
                                 scope["state"]["auth_error"] = str(e)
                             except Exception as e:
                                 logger.error(
-                                    f"System error during cookie authentication for path {path}: {e}",
+                                    f"System error during cookie authentication for path {log_path}: {e}",
                                     exc_info=True,
                                 )
                                 scope["state"]["system_error"] = str(e)
@@ -477,6 +543,28 @@ class AuthenticationMiddleware:
         await self.app(scope, receive, send)
 
     @staticmethod
+    def _csrf_mutating(scope: Scope) -> bool:
+        """Whether a cookie-authenticated request must pass the CSRF gate.
+
+        Fail closed: only the exact, closed set of read-only methods is safe.
+        Every other verb — including non-standard and oddly-cased ones — is
+        treated as state-changing. A method-override header is itself proof
+        that the request wanted to reinterpret its verb, so it is mutating
+        even when the scope already says ``GET``; that closes the downgrade
+        where a proxy rewrites a browser POST to a safe-looking read.
+        """
+        method = scope.get("method")
+        if not isinstance(method, str) or method not in _CSRF_SAFE_METHODS:
+            return True
+        for name, _value in scope.get("headers", ()) or ():
+            if (
+                isinstance(name, (bytes, bytearray))
+                and bytes(name).lower() in _METHOD_OVERRIDE_HEADERS
+            ):
+                return True
+        return False
+
+    @staticmethod
     def _origin_allowed(request) -> bool:
         """Validate the ``Origin``/``Referer`` against the CORS allowlist.
 
@@ -492,11 +580,9 @@ class AuthenticationMiddleware:
         - either header's scheme+host matches a configured CORS origin.
         """
         try:
-            import utils.config as config
-
-            cors_origins = config.get("api", {}).get("cors_origins", []) or []
+            cors_origins = get_cors_origins()
         except Exception:
-            cors_origins = []
+            cors_origins = ()
         if isinstance(cors_origins, str):
             cors_origins = [cors_origins]
 
@@ -522,7 +608,16 @@ class AuthenticationMiddleware:
                 # ``urlsplit`` raises only for a malformed authority (bad port,
                 # unbalanced IPv6 bracket). Such a header cannot name an
                 # allowed origin, so it simply contributes no candidate.
-                logger.debug(f"ignoring unparsable Referer origin: {referer!r}")
+                # SECURITY: a Referer is a full URL whose path/query can carry
+                # live credentials (password-reset ``code``, OAuth ``code``,
+                # signed-URL ``sig``, session tokens). Logging the raw value
+                # wrote those straight to the rotated log files and the console
+                # sink; the shared SanitizingFilter only masks a fixed set of
+                # ``key=value`` names, so ``code=``/``sig=`` secrets survived
+                # verbatim (CWE-532). Keep the diagnostic -- an unparsable
+                # Referer was ignored for origin matching -- but never persist
+                # the attacker-controlled URL, query string included.
+                logger.debug("ignoring unparsable Referer origin (value omitted)")
 
         allowed = {str(o).rstrip("/") for o in cors_origins if o}
         return any(c in allowed for c in candidates)
@@ -570,7 +665,12 @@ class AuthenticationMiddleware:
         return wrapped_send
 
     def _extract_token(self, auth_header: str) -> Optional[str]:
-        match = re.fullmatch(r"(Bearer|Bot) ([A-Za-z0-9._-]+)", auth_header)
+        pattern = r"(Bearer|Bot) ([A-Za-z0-9._-]+)"
+        compiled = _TOKEN_PATTERN_CACHE.get(pattern)
+        if compiled is None:
+            compiled = re.compile(pattern)
+            _TOKEN_PATTERN_CACHE[pattern] = compiled
+        match = compiled.fullmatch(auth_header)
         if match:
             return match.group(2)
         return None
@@ -586,14 +686,32 @@ class AuthenticationMiddleware:
         """
         try:
             from src.core import ratelimit
+            from src.core.ratelimit.middleware import extract_route_info
             from src.utils.net import get_client_ip
 
             if not ratelimit.is_setup():
                 return None
+            # The main RateLimitMiddleware normalizes the request path into a
+            # bounded route key with ``extract_route_info`` before it ever
+            # reaches the storage backend (the F8 keyspace hardening). This
+            # fallback charges the same backend but used to key on the RAW
+            # ``method + path``: an attacker flooding bad
+            # ``X-API-Access-Token`` requests at unique paths
+            # (``/api/v1/evil/1``, ``/api/v1/evil/2`` ...) created a brand-new
+            # persistent bucket row per path, bypassing the bounded keyspace
+            # and exhausting rate-limit storage (DoS). Reuse the very same
+            # normalization so the fallback cannot re-open that hole.
+            route, resource_id, webhook_id = extract_route_info(
+                request.url.path, request.method
+            )
             result = await ratelimit.acheck_rate_limit(
                 user_id=None,
-                ip_address=get_client_ip(request) or "unknown",
-                route=f"{request.method} {request.url.path}",
+                ip_address=cached_client_ip(request, resolver=get_client_ip)
+                or "unknown",
+                route=route,
+                resource_id=resource_id,
+                is_webhook=webhook_id is not None,
+                webhook_id=webhook_id,
             )
             if not result.allowed:
                 return JSONResponse(
@@ -610,7 +728,7 @@ class AuthenticationMiddleware:
 async def get_current_user(request: Request) -> TokenInfo:
     """Dependency for mandatory authentication."""
 
-    user = request.scope.get("state", {}).get("user")
+    user = get_request_user(request)
 
     if not user:
         # Check if there was a system error (DB failed) vs auth error (invalid token)
@@ -633,8 +751,15 @@ async def get_current_user(request: Request) -> TokenInfo:
             "auth_error", "Authentication required"
         )
 
+        # SECURITY: request.url.path is the RESOLVED path. Authenticated routes
+        # can carry a credential in a path segment (e.g. a push token at
+        # /features/push/tokens/{token_value}); logging it verbatim on a failed
+        # auth check bypasses the access-log redactor and writes that secret to
+        # the sink. Route it through the shared redactor, which fails closed by
+        # emitting the matched route template when routing metadata is present.
         logger.debug(
-            f"get_current_user: No user in state for path {request.url.path}. Error: {error}"
+            f"get_current_user: No user in state for path "
+            f"{_safe_log_path(request.scope, request.url.path)}. Error: {error}"
         )
 
         raise HTTPException(
@@ -644,10 +769,14 @@ async def get_current_user(request: Request) -> TokenInfo:
 
     # Enforce account status (Locked or Forced Username Change)
     path = request.url.path
+    # These are dependencies (post-routing), so scope["route"] carries the
+    # matched template and _safe_log_path returns it. Never log the raw
+    # resolved path: it can embed a credential (e.g. a push token).
+    log_path = _safe_log_path(request.scope, path)
 
     # Account Lock check (returns 403)
     if user.account_locked:
-        logger.warning(f"403 account_locked=True for user {user.user_id} at {path}")
+        logger.warning(f"403 account_locked=True for user {user.user_id} at {log_path}")
         raise HTTPException(
             status_code=403,
             detail={
@@ -661,7 +790,9 @@ async def get_current_user(request: Request) -> TokenInfo:
 
     # Account Deletion check (Hard Freeze)
     if getattr(user, "deletion_status", "active") == "frozen":
-        logger.warning(f"403 deletion_status=frozen for user {user.user_id} at {path}")
+        logger.warning(
+            f"403 deletion_status=frozen for user {user.user_id} at {log_path}"
+        )
         raise HTTPException(
             status_code=403,
             detail={
@@ -676,11 +807,11 @@ async def get_current_user(request: Request) -> TokenInfo:
     # Forced Username Change check
     if user.force_username_change:
         logger.warning(
-            f"403 force_username_change=True for user {user.user_id} at {path}"
+            f"403 force_username_change=True for user {user.user_id} at {log_path}"
         )
         # Allow GET @me (to see current status) and PATCH @me (to fix the username)
         # Also allow logout
-        _api_prefix = _resolve_api_prefix()
+        _api_prefix = get_static_policy().api_prefix
         is_me_path = path == f"{_api_prefix}/users/@me"
         is_allowed_me_method = request.method in ("GET", "PATCH")
 
@@ -705,10 +836,32 @@ async def get_current_user(request: Request) -> TokenInfo:
     return user
 
 
-async def get_token_info(token: str) -> Optional[TokenInfo]:
-    """Verify a raw token string and return token info when valid."""
+async def get_token_info(
+    token: str,
+    *,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> Optional[TokenInfo]:
+    """Verify a raw token string and return token info when valid.
+
+    When called during a request that already went through
+    ``AuthenticationMiddleware`` the token was verified there; reuse that
+    result instead of verifying the same credential a second time (signed
+    media URLs call this after the auth middleware has run).
+
+    The IP/User-Agent binding context MUST be forwarded on the cache-miss path.
+    This helper used to call ``verify_token(token, None, None)``, skipping
+    binding entirely: a credential the auth middleware rejected for a binding
+    mismatch could be replayed against a signed media URL and accepted here.
+    Callers handling a request pass the same context the middleware uses, so a
+    miss re-verifies under that context and fails closed on a mismatch.
+    """
     if not token:
         return None
+
+    found, cached = lookup_token_result(token)
+    if found:
+        return cached
 
     auth = api.get_auth()
     if not auth:
@@ -717,10 +870,12 @@ async def get_token_info(token: str) -> Optional[TokenInfo]:
     from fastapi.concurrency import run_in_threadpool
 
     def _verify_token(token_str: str):
-        return auth.verify_token(token_str, None, None)
+        return auth.verify_token(token_str, ip_address, user_agent)
 
     try:
-        return await run_in_threadpool(_verify_token, token)
+        result = await run_in_threadpool(_verify_token, token)
+        remember_token_result(token, result)
+        return result
     except Exception as e:
         # Log the exception to avoid silently masking system errors as "invalid token"
         logger.warning(
@@ -732,4 +887,4 @@ async def get_token_info(token: str) -> Optional[TokenInfo]:
 async def get_optional_user(request: Request) -> Optional[TokenInfo]:
     """Dependency for optional authentication."""
 
-    return request.scope.get("state", {}).get("user")
+    return get_request_user(request)

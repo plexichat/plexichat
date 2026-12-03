@@ -13,9 +13,44 @@ import time
 from collections import OrderedDict
 from typing import Any, Optional
 
+from src.api.lru_cache import LRUCache
+
 from .constants import _CHECKSUM_CACHE_TTL_SEC, _MAX_CHECKSUM_CACHE_ENTRIES
 
 import utils.logger as logger
+
+
+class _BoundedSvgCache:
+    """Small LRU for generated default SVGs and their ETags.
+
+    Default avatars are deterministic in ``(seed, initials)``. Caching the
+    rendered markup and its SHA-256 avoids re-entering the avatar manager and
+    re-hashing the same template on every request for users/servers without an
+    uploaded image.
+    """
+
+    def __init__(self, maxsize: int = 1024) -> None:
+        self._maxsize = maxsize
+        self._data: "OrderedDict[tuple[str, str], tuple[str, str]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, str]) -> Optional[tuple[str, str]]:
+        with self._lock:
+            value = self._data.get(key)
+            if value is not None:
+                self._data.move_to_end(key)
+            return value
+
+    def set(self, key: tuple[str, str], value: tuple[str, str]) -> None:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
 
 
 class _BoundedChecksumCache:
@@ -121,6 +156,24 @@ class _BoundedChecksumCache:
 _avatar_checksum_cache = _BoundedChecksumCache()
 _icon_checksum_cache = _BoundedChecksumCache()
 
+# Negative lookups and default-avatar initials are as expensive as a positive
+# checksum read (a DB round-trip each) yet repeat on every request for users
+# and servers that have never uploaded an image. Keep them in bounded caches
+# with the same TTL as the checksum caches; uploads invalidate them eagerly.
+_avatar_absent_cache = _BoundedChecksumCache()
+_icon_absent_cache = _BoundedChecksumCache()
+_user_initials_cache = _BoundedChecksumCache()
+_server_initials_cache = _BoundedChecksumCache()
+_default_svg_cache = _BoundedSvgCache()
+
+# Resolved, already-validated server icon payloads keyed by server id. Without
+# a live Valkey the manager re-reads the icon row from the DB on every single
+# GET; an icon is immutable until an upload/delete (both of which call
+# ``_invalidate_server_icon_cache``), so the validated
+# ``(bytes, content_type, checksum)`` triple can be safely reused. This removes
+# the whole checksum + binary lookup round-trip from the warm request path.
+_icon_payload_cache = LRUCache(maxsize=256)
+
 
 def _cache_set_checksum(cache: Any, key: int, checksum: str) -> None:
     """Insert into a checksum cache, evicting the oldest entry at the cap."""
@@ -139,36 +192,74 @@ def _cache_set_checksum(cache: Any, key: int, checksum: str) -> None:
 
 
 def _invalidate_user_avatar_cache(user_id: int) -> None:
-    """Drop all cached avatar state so a re-upload/deletion is reflected.
+    """Drop cached avatar state only after the shared checksum is deleted.
 
     The route keeps its own in-process checksum cache (``_avatar_checksum_cache``)
     which is never refreshed by the manager, and the manager caches the ETag
     checksum in Valkey under ``user_avatar_checksum:{user_id}``. Both must be
     cleared or clients keep receiving ``304 Not Modified`` for the old avatar.
-    """
-    _avatar_checksum_cache.pop(user_id, None)
-    try:
-        from src.core.database import invalidate_pattern
 
-        invalidate_pattern(f"user_avatar_checksum:{user_id}")
+    The authoritative shared delete runs FIRST. A cached GET rehydrates a local
+    miss from the Valkey checksum, so popping local state first left a failed
+    broker delete with the shared copy still live: the very next request
+    rehydrated the stale checksum and served ``304`` for an avatar the caller
+    had already invalidated. Local eviction is now conditional on the shared
+    delete succeeding (fail closed); with no shared tier to reconcile it stays
+    unconditional.
+    """
+    from src.core.database import invalidate_pattern, valkey_available
+
+    shared_key = f"user_avatar_checksum:{user_id}"
+    had_broker = valkey_available()
+    try:
+        removed = invalidate_pattern(shared_key)
     except Exception as e:  # cache invalidation is best-effort
         logger.debug(
             f"Failed to invalidate user avatar checksum cache for {user_id}: {e}"
         )
+        return
+    if had_broker and removed == 0:
+        # The authoritative delete did not complete, so the shared checksum is
+        # still live. Retain local ownership (fail closed) so a retry can
+        # reconcile both tiers and no worker rehydrates a stale value.
+        logger.debug(
+            f"Kept local avatar checksum cache for {user_id}: shared delete failed"
+        )
+        return
+
+    _avatar_checksum_cache.pop(user_id, None)
+    _avatar_absent_cache.pop(user_id, None)
+    _user_initials_cache.pop(user_id, None)
 
 
 def _invalidate_server_icon_cache(server_id: int) -> None:
-    """Drop all cached server-icon state so a re-upload/deletion is reflected."""
-    _icon_checksum_cache.pop(server_id, None)
+    """Drop server-icon L1 state only after the shared checksum is deleted.
 
+    Mirrors ``_invalidate_user_avatar_cache``: the authoritative Valkey delete
+    runs before local eviction, and local state is kept when the delete fails
+    so a still-live shared checksum cannot rehydrate a stale icon verdict.
+    """
+    from src.core.database import invalidate_pattern, valkey_available
+
+    shared_key = f"server_icon_checksum:{server_id}"
+    had_broker = valkey_available()
     try:
-        from src.core.database import invalidate_pattern
-
-        invalidate_pattern(f"server_icon_checksum:{server_id}")
+        removed = invalidate_pattern(shared_key)
     except Exception as e:  # cache invalidation is best-effort
         logger.debug(
             f"Failed to invalidate server icon checksum cache for {server_id}: {e}"
         )
+        return
+    if had_broker and removed == 0:
+        logger.debug(
+            f"Kept local icon checksum cache for {server_id}: shared delete failed"
+        )
+        return
+
+    _icon_checksum_cache.pop(server_id, None)
+    _icon_absent_cache.pop(server_id, None)
+    _server_initials_cache.pop(server_id, None)
+    _icon_payload_cache.pop(server_id, None)
 
 
 def invalidate_avatar_caches(user_id: int) -> None:
@@ -183,9 +274,16 @@ def invalidate_icon_caches(server_id: int) -> None:
 
 __all__ = [
     "_BoundedChecksumCache",
+    "_BoundedSvgCache",
     "_cache_set_checksum",
     "_avatar_checksum_cache",
     "_icon_checksum_cache",
+    "_avatar_absent_cache",
+    "_icon_absent_cache",
+    "_user_initials_cache",
+    "_server_initials_cache",
+    "_default_svg_cache",
+    "_icon_payload_cache",
     "_invalidate_user_avatar_cache",
     "_invalidate_server_icon_cache",
     "invalidate_avatar_caches",

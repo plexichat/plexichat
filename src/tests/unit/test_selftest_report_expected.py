@@ -8,14 +8,30 @@ A licence-gated route answering ``403`` on a free-tier install is recorded with
 the per-source breakdown shows the split) so a reader can tell the two apart.
 
 These tests drive the real ``ReportGenerator`` over real result dicts and read
-the emitted ``AppLogger`` records via ``caplog`` -- no mocks of the code under
-test.
+the emitted messages through a recorder installed on the report module's
+logger: no mocks of the code under test, and no dependence on the shared
+``AppLogger`` whose level, handlers and propagation other suites reconfigure.
 """
 
-import logging
 from types import SimpleNamespace
 
 import pytest
+
+
+class _RecordingLogger:
+    """Capture emitted messages without touching process-global logging."""
+
+    def __init__(self):
+        self.messages: list[str] = []
+
+    def _record(self, msg, *args, **kwargs):
+        self.messages.append(str(msg))
+
+    info = _record
+    warning = _record
+    error = _record
+    critical = _record
+    debug = _record
 
 
 def _ctx(results):
@@ -36,8 +52,11 @@ def _row(method, path, *, status_code, expected_denial=None):
 
 @pytest.mark.unit
 class TestReportExpectedDenials:
-    def test_expected_denial_count_is_surfaced(self, caplog):
-        from src.core.selftest.services.report import ReportGenerator
+    def test_expected_denial_count_is_surfaced(self, monkeypatch):
+        from src.core.selftest.services import report as report_mod
+
+        recorder = _RecordingLogger()
+        monkeypatch.setattr(report_mod, "logger", recorder)
 
         ctx = _ctx(
             [
@@ -56,10 +75,9 @@ class TestReportExpectedDenials:
                 ),
             ]
         )
-        with caplog.at_level(logging.INFO, logger="AppLogger"):
-            assert ReportGenerator(ctx).report_summary() is True
+        assert report_mod.ReportGenerator(ctx).report_summary() is True  # pyright: ignore[reportArgumentType]
 
-        messages = [record.getMessage() for record in caplog.records]
+        messages = recorder.messages
 
         # The aggregate is named explicitly (two rows carried expected_denial).
         assert any("Expected denials: 2" in m for m in messages), messages
@@ -73,14 +91,16 @@ class TestReportExpectedDenials:
         assert any("expected" in m and "auto_loop" in m for m in messages), messages
         assert any("2 expected" in m for m in messages), messages
 
-    def test_expected_denial_line_absent_when_none(self, caplog):
-        from src.core.selftest.services.report import ReportGenerator
+    def test_expected_denial_line_absent_when_none(self, monkeypatch):
+        from src.core.selftest.services import report as report_mod
+
+        recorder = _RecordingLogger()
+        monkeypatch.setattr(report_mod, "logger", recorder)
 
         ctx = _ctx([_row("GET", "/a", status_code=200)])
-        with caplog.at_level(logging.INFO, logger="AppLogger"):
-            assert ReportGenerator(ctx).report_summary() is True
+        assert report_mod.ReportGenerator(ctx).report_summary() is True  # pyright: ignore[reportArgumentType]
 
-        messages = [record.getMessage() for record in caplog.records]
+        messages = recorder.messages
         assert not any("Expected denials:" in m for m in messages), messages
         # The per-source breakdown omits the expected segment when it is zero.
         assert not any("expected" in m and "total" in m for m in messages), messages

@@ -9,6 +9,56 @@ import utils.logger as logger
 from .protocol import AvatarProtocol
 
 
+# Image info keys that are required to render the picture correctly. Every
+# other key (EXIF/GPS, XMP, ICC profiles, Photoshop/IPTC resources, comments,
+# text chunks, timestamps, ...) is dropped before the image is re-encoded.
+_SAFE_IMAGE_INFO_KEYS = frozenset(
+    {"transparency", "duration", "loop", "background", "version", "gamma"}
+)
+
+
+def strip_image_metadata(img):
+    """Apply EXIF orientation then strip metadata that can track or attack.
+
+    Orientation is applied so the visible image is unchanged; all metadata
+    not required for rendering is removed from ``img.info``. The image itself
+    is returned (Pillow's ``save`` never re-emits a stripped info key).
+    """
+    try:
+        orientation = img.getexif().get(274, 1)
+    except Exception:
+        orientation = 1
+    # Only transpose when there is a real orientation to honour. Pillow's
+    # exif_transpose collapses animated GIF/WebP sequences to one frame, so
+    # animated uploads just have the EXIF data stripped below.
+    if orientation not in (None, 1) and getattr(img, "n_frames", 1) == 1:
+        try:
+            from PIL import ImageOps
+
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
+    try:
+        for key in list(img.info.keys()):
+            if key not in _SAFE_IMAGE_INFO_KEYS:
+                try:
+                    del img.info[key]
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return img
+
+
+def _finalize_output(data: bytes) -> bytes:
+    """Fail closed if re-encoded bytes still carry tracking metadata."""
+    from .upload_guard import contains_tracking_metadata
+
+    if contains_tracking_metadata(data):
+        raise ValueError("Invalid image file: metadata could not be stripped")
+    return data
+
+
 class AvatarProcessingMixin(AvatarProtocol):
     """Mixin handling image processing, validation, and resizing."""
 
@@ -83,20 +133,44 @@ class AvatarProcessingMixin(AvatarProtocol):
         # Do not allow images with more than 16k width/height
         max_dim = self._get_config("max_dimension", 16384)
 
-        # Detect actual content type from bytes to prevent spoofing
-        actual_type = self._detect_content_type(image_data, content_type)
-        if actual_type != content_type:
+        # Detect actual content type from bytes to prevent spoofing. DEEP: the
+        # declared type must honestly match the magic signature; a mismatch
+        # is rejected rather than silently re-labelled. The generic ValueError
+        # is mapped by the HTTP layer to the standard "Invalid image file" 400.
+        from .upload_guard import (
+            DecompressionLimitError,
+            UploadContentError,
+            assert_safe_media_payload,
+            check_image_decode_limits,
+            declared_type_matches_bytes,
+        )
+
+        declared_type = content_type
+        try:
+            assert_safe_media_payload(image_data)
+        except UploadContentError as exc:
+            raise ValueError("Invalid image file: unsafe payload") from exc
+        if not declared_type_matches_bytes(declared_type, image_data):
+            raise ValueError("Invalid image file: content does not match declared type")
+
+        actual_type = self._detect_content_type(image_data, declared_type)
+        if actual_type != declared_type:
             logger.info(
-                f"Avatar: Detected actual type {actual_type} for file claimed as {content_type}"
+                f"Avatar: Detected actual type {actual_type} for file claimed as {declared_type}"
             )
             content_type = actual_type
 
-        # Open image (lazy)
+        # Open image (lazy). Container properties (size, frame count, format)
+        # are available from the header without loading any pixels, so they
+        # can be read and validated before a decoding budget is committed.
         try:
             img = Image.open(io.BytesIO(image_data))
 
-            # Security: Validate dimensions before processing
+            n_frames = getattr(img, "n_frames", 1)
+            is_animated = bool(getattr(img, "is_animated", False)) or (n_frames > 1)
             width, height = img.size
+
+            # Security: Validate dimensions before processing
             if width > max_dim or height > max_dim:
                 raise ValueError(
                     f"Image dimensions ({width}x{height}) exceed maximum allowed ({max_dim}x{max_dim})"
@@ -107,9 +181,30 @@ class AvatarProcessingMixin(AvatarProtocol):
                     f"Image has too many pixels ({width * height}) - maximum is {max_pixels}"
                 )
 
+            # DEEP: refuse an image whose decoded size (across every frame)
+            # blows past the hard byte ceiling or the expansion ratio. This
+            # MUST run before anything that calls Image.load(), so a tiny
+            # header declaring a huge canvas cannot force a large allocation.
+            try:
+                check_image_decode_limits(
+                    len(image_data), width, height, frames=n_frames
+                )
+            except DecompressionLimitError as exc:
+                raise ValueError(
+                    "Invalid image file: decompression limit exceeded"
+                ) from exc
+
+            # Only now that the canvas is bounded is it safe to honour EXIF
+            # orientation. ImageOps.exif_transpose() calls image.load() up
+            # front, so doing this before the limit check above let a small
+            # malicious header allocate the full decoded buffer first.
+            img = strip_image_metadata(img)
+
+            # A 90/270-degree transpose swaps width and height; re-read the
+            # final dimensions so the resize math below uses the real layout.
+            width, height = img.size
             original_format = img.format
-            n_frames = getattr(img, "n_frames", 1)
-            is_animated = bool(getattr(img, "is_animated", False)) or (n_frames > 1)
+
             # Capture the animation loop count while positioned on the first
             # frame: Pillow keeps the loop extension on frame 0, so reading
             # img.info after seeking to later frames may lose it.
@@ -157,7 +252,12 @@ class AvatarProcessingMixin(AvatarProtocol):
                         duration=durations,
                         loop=loop_count,
                     )
-                    return output.getvalue(), new_width, new_height, True
+                    return (
+                        _finalize_output(output.getvalue()),
+                        new_width,
+                        new_height,
+                        True,
+                    )
                 except Exception as e:
                     logger.warning(
                         f"Failed to process animated GIF: {e}, using first frame"
@@ -191,7 +291,12 @@ class AvatarProcessingMixin(AvatarProtocol):
                         loop=loop_count,
                         quality=90,
                     )
-                    return output.getvalue(), new_width, new_height, True
+                    return (
+                        _finalize_output(output.getvalue()),
+                        new_width,
+                        new_height,
+                        True,
+                    )
                 except Exception as e:
                     logger.warning(
                         f"Failed to process animated WebP: {e}, using first frame"
@@ -228,7 +333,7 @@ class AvatarProcessingMixin(AvatarProtocol):
                     duration=durations,
                     loop=loop_count,
                 )
-                return output.getvalue(), width, height, True
+                return _finalize_output(output.getvalue()), width, height, True
             except Exception as e:
                 logger.warning(f"Failed to save animated GIF: {e}, using first frame")
                 img.seek(0)
@@ -263,7 +368,7 @@ class AvatarProcessingMixin(AvatarProtocol):
                         loop=loop_count,
                         quality=90,
                     )
-                    return output.getvalue(), width, height, True
+                    return _finalize_output(output.getvalue()), width, height, True
                 except Exception as e:
                     logger.warning(
                         f"Failed to save animated WebP: {e}, using first frame"
@@ -286,7 +391,7 @@ class AvatarProcessingMixin(AvatarProtocol):
             img.save(output, format="JPEG", quality=90, optimize=True)
             content_type = "image/jpeg"
 
-        return output.getvalue(), width, height, is_animated
+        return _finalize_output(output.getvalue()), width, height, is_animated
 
     def _compute_checksum(self, data: bytes) -> str:
         """Compute SHA-256 checksum."""

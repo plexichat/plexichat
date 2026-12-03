@@ -3,7 +3,16 @@ from typing import Any, Callable, Dict, List, Optional
 import utils.logger as logger
 from src.utils.encryption import decrypt_data, decrypt_message, is_message_encrypted
 from .base import SearchManagerBase
+from .result_cache import get_result_cache
 from ..models import IndexedMessage
+
+# Message index writes change both *which* documents a search can return
+# (delete) and *what content* they carry (edit/move). Any earlier memoized
+# final page is stale from that instant on, so both message result caches
+# must be dropped. Scope the invalidation to message caches only: clearing
+# the user/server memos on every send/edit would discard unrelated hot
+# entries.
+_MESSAGE_RESULT_CACHE_NAMES = ("messages", "messages_page")
 
 # Reindex streams messages through memory in fixed-size pages: select one
 # page, decrypt it, hand it to the indexer, drop the plaintext, then move on.
@@ -25,6 +34,19 @@ class ReindexCancelled(Exception):
 
 
 class MessageIndexingMixin(SearchManagerBase):
+    def _invalidate_message_result_caches(self) -> None:
+        """Drop memoized final pages after a message index write.
+
+        The result caches hold fully authorized, fully enriched result
+        objects — including message content. They are computed before this
+        write, so once a document is inserted, updated or removed every
+        cached page is stale: a deleted message would keep being returned
+        (and an edited one would keep its old content) for the whole cache
+        TTL. Fail closed by discarding those memos at the write boundary.
+        """
+        for name in _MESSAGE_RESULT_CACHE_NAMES:
+            get_result_cache(self, name).clear()
+
     def index_message(
         self,
         message_id: int,
@@ -69,6 +91,7 @@ class MessageIndexingMixin(SearchManagerBase):
         )
 
         self._indexer.index_message(indexed)
+        self._invalidate_message_result_caches()
 
         now = self._get_timestamp()
         source_updated_at = metadata.get("source_updated_at", 0) or 0
@@ -107,9 +130,44 @@ class MessageIndexingMixin(SearchManagerBase):
 
     def remove_from_index(self, message_id: int) -> None:
         self._indexer.remove_message(message_id)
+        self._invalidate_message_result_caches()
         self._db.execute(
             "DELETE FROM search_message_index WHERE message_id = ?", (message_id,)
         )
+
+    def _purge_stale_index_rows(self, stale_rows: List[Dict[str, Any]]) -> int:
+        """Remove stale documents and bookkeeping rows in batched writes.
+
+        ``reindex_all`` used to call ``remove_from_index`` for every stale id:
+        one backend DELETE, one ``search_message_index`` DELETE and one
+        result-cache clear per row. Coalesce that into a single batched
+        backend removal, one bounded ``execute_many`` per bookkeeping chunk,
+        and one cache invalidation for the whole purge.
+
+        The batch API is optional (older or third-party backends, and test
+        doubles may not provide it), so indexers without a callable
+        ``remove_messages_batch`` fall back to per-message removal.
+        """
+        ids = [row["message_id"] for row in stale_rows]
+        if not ids:
+            return 0
+
+        batch_remove = getattr(self._indexer, "remove_messages_batch", None)
+        if callable(batch_remove):
+            batch_remove(ids)
+        else:
+            for mid in ids:
+                self._indexer.remove_message(mid)
+
+        chunk_size = max(1, int(self._config.get("batch_size", 100) or 100))
+        for start in range(0, len(ids), chunk_size):
+            self._db.execute_many(
+                "DELETE FROM search_message_index WHERE message_id = ?",
+                [(mid,) for mid in ids[start : start + chunk_size]],
+            )
+
+        self._invalidate_message_result_caches()
+        return len(ids)
 
     _REINDEX_SELECT = """
         SELECT m.id, m.content, m.content_encrypted, m.author_id,
@@ -160,20 +218,31 @@ class MessageIndexingMixin(SearchManagerBase):
                   AND (i.message_id IS NULL
                        OR m.updated_at > COALESCE(i.source_updated_at, 0))"""
 
+        # Seek by monotonic ``m.id`` instead of walking an OFFSET. Both modes
+        # filter on ``search_message_index`` rows that THIS loop updates: the
+        # incremental WHERE marks a row clean as soon as it is indexed, so the
+        # candidate set shrinks underneath an OFFSET cursor and page N silently
+        # skips rows the previous page just made clean. OFFSET also walks and
+        # discards every earlier row on each page, turning a full reindex into
+        # O(n^2) work. A keyset seek visits each candidate exactly once in O(n)
+        # and is stable across that shrinking predicate.
+        reindex_select = self._REINDEX_SELECT + " " + where
+        seek_clause = " AND m.id > ? ORDER BY m.id ASC LIMIT ?"
+
         indexed = 0
         pages = 0
-        offset = 0
+        last_id = 0
         while True:
             if should_cancel is not None and should_cancel():
                 raise ReindexCancelled()
 
             page = self._db.fetch_all(
-                self._REINDEX_SELECT + " " + where + " LIMIT ? OFFSET ?",
-                (page_size, offset),
+                reindex_select + seek_clause,
+                (last_id, page_size),
             )
             if not page:
                 break
-            offset += len(page)
+            last_id = int(page[-1]["id"])
 
             # Decrypt the page, hand it to the indexer in one batch, then
             # let both go out of scope. The plaintext lives only here.
@@ -239,8 +308,7 @@ class MessageIndexingMixin(SearchManagerBase):
                LEFT JOIN msg_messages m ON i.message_id = m.id
                WHERE m.id IS NULL OR m.deleted = 1"""
         )
-        for row in stale:
-            self.remove_from_index(row["message_id"])
+        self._purge_stale_index_rows(stale)
 
         return indexed
 
@@ -269,38 +337,49 @@ class MessageIndexingMixin(SearchManagerBase):
                     )
 
         now = self._get_timestamp()
-        for indexed, meta in zip(batch, batch_meta):
-            self._db.upsert(
+        # One batched upsert for the whole page instead of one upsert (and one
+        # commit) per message. The identifier list, conflict key and update
+        # columns are unchanged -- only the write is coalesced into a single
+        # execute_many, which also invalidates the query-result cache once for
+        # the batch.
+        bookkeeping_columns = [
+            "message_id",
+            "conversation_id",
+            "server_id",
+            "channel_id",
+            "author_id",
+            "indexed_at",
+            "updated_at",
+            "source_updated_at",
+        ]
+        update_columns = [
+            "conversation_id",
+            "server_id",
+            "channel_id",
+            "author_id",
+            "updated_at",
+            "source_updated_at",
+        ]
+        rows = [
+            (
+                indexed.message_id,
+                indexed.conversation_id,
+                indexed.server_id,
+                indexed.channel_id,
+                indexed.author_id,
+                now,
+                now,
+                meta["source_updated_at"],
+            )
+            for indexed, meta in zip(batch, batch_meta)
+        ]
+        if rows:
+            self._db.upsert_many(
                 "search_message_index",
-                [
-                    "message_id",
-                    "conversation_id",
-                    "server_id",
-                    "channel_id",
-                    "author_id",
-                    "indexed_at",
-                    "updated_at",
-                    "source_updated_at",
-                ],
-                (
-                    indexed.message_id,
-                    indexed.conversation_id,
-                    indexed.server_id,
-                    indexed.channel_id,
-                    indexed.author_id,
-                    now,
-                    now,
-                    meta["source_updated_at"],
-                ),
+                bookkeeping_columns,
+                rows,
                 ["message_id"],
-                [
-                    "conversation_id",
-                    "server_id",
-                    "channel_id",
-                    "author_id",
-                    "updated_at",
-                    "source_updated_at",
-                ],
+                update_columns,
             )
 
     def _decrypt_message_content(

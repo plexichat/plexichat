@@ -37,6 +37,7 @@ route/permission layer; this module does not relax any local access check.
 
 import concurrent.futures
 import hashlib
+import threading
 import hmac as _hmac
 import json
 import secrets
@@ -48,6 +49,7 @@ import utils.logger as logger
 from src.core.artifacts.repository import get_artifact
 from src.core.plexijoin.manager import RemoteURLBlockedError, resolve_remote_target
 from src.utils.security import pinned_request_target
+from src.core.webhooks.url_safety import redact_url
 
 # Inbound route paths (relative to the remote instance's base URL) that receive
 # forwarded artifact ops/events. Mirrors the route registered in
@@ -174,12 +176,85 @@ class HttpFederationTransport:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="plexijoin-artifact",
         )
+        # One connection-pooled client is shared by every federation POST.
+        # Building a fresh httpx.Client inside _post_with_retry made each
+        # artifact op (and every retry) pay a new TCP + TLS handshake to the
+        # peer, then discard the warm connection. httpx.Client is safe for
+        # concurrent use, so construct it once under a lock and hand the same
+        # instance to every fan-out worker. Per-request IP pinning still lives
+        # in the request extensions, so a pooled client never pins one peer to
+        # another peer's approved address.
+        self._http_client: Any = None
+        self._http_client_lock = threading.Lock()
+        self._client_constructions = 0
+
+    def _get_http_client(self) -> Any:
+        """Return the shared, connection-pooled federation HTTP client."""
+        client = self._http_client
+        if client is None:
+            with self._http_client_lock:
+                client = self._http_client
+                if client is None:
+                    import httpx
+
+                    # Same transport flags the per-call client had: no env
+                    # proxy (the SSRF gate pinned the address) and no automatic
+                    # redirects (never leave the vetted peer).
+                    client = httpx.Client(
+                        timeout=self._timeout,
+                        trust_env=False,
+                        follow_redirects=False,
+                    )
+                    self._http_client = client
+                    self._client_constructions += 1
+        return client
+
+    def _drop_http_client(self) -> None:
+        """Fail-closed reconnect: retire a client after a transport error.
+
+        A failed POST may leave the pooled handle unusable. Drop it so the
+        retry (or the next artifact op) builds a fresh client instead of
+        reusing a dead socket. Closing is best effort and never masks the
+        error that triggered the reset.
+        """
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.debug("Federation HTTP client close failed during reset")
 
     def _connection(self, conn_id: int) -> Optional[Dict[str, Any]]:
         try:
             return self._plexijoin.get_connection(int(conn_id))
         except Exception:  # pragma: no cover - defensive
             return None
+
+    def _connections(self, connection_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+        """Resolve every fan-out target in one bounded bulk read.
+
+        The shipped ``PlexiJoinManager`` exposes ``get_connections_bulk`` (one
+        bounded ``IN`` query per chunk). Managers that predate it keep the
+        original per-id path, so alternate/embedded deployments behave exactly
+        as before. An unexpected bulk result or a failing bulk method degrades
+        to the per-id fallback rather than dropping the delivery.
+        """
+        bulk = getattr(self._plexijoin, "get_connections_bulk", None)
+        if callable(bulk):
+            try:
+                resolved = bulk(connection_ids) or {}
+                if isinstance(resolved, dict):
+                    return {int(cid): conn for cid, conn in resolved.items()}
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug(f"federation bulk connection lookup failed: {exc}")
+        fallback: Dict[int, Dict[str, Any]] = {}
+        for cid in connection_ids or []:
+            conn = self._connection(cid)
+            if conn is not None:
+                fallback[int(cid)] = conn
+        return fallback
 
     def __call__(
         self,
@@ -189,8 +264,11 @@ class HttpFederationTransport:
         connection_ids: List[int],
     ) -> None:
         path = FEDERATION_EVENT_PATH if "event_type" in payload else FEDERATION_OP_PATH
+        # Resolve the whole link set once. The old per-id get_connection() loop
+        # was a DB N+1 across the artifact fan-out (one SELECT per peer).
+        connections = self._connections(connection_ids)
         for conn_id in connection_ids:
-            conn = self._connection(conn_id)
+            conn = connections.get(int(conn_id))
             if not conn:
                 continue
             remote_url = conn.get("remote_url")
@@ -218,12 +296,11 @@ class HttpFederationTransport:
         payload: Dict[str, Any],
         path: str,
     ) -> None:
-        import httpx
-
         body = json.dumps(payload).encode("utf-8")
         if not shared_key:
             logger.error(
-                "FederationArtifactBridge: refusing unsigned delivery to %s", remote_url
+                "FederationArtifactBridge: refusing unsigned delivery to %s",
+                redact_url(remote_url),
             )
             return
         timestamp = str(int(time.time()))
@@ -254,7 +331,7 @@ class HttpFederationTransport:
         except (RemoteURLBlockedError, ValueError) as e:
             logger.warning(
                 "FederationArtifactBridge: refusing delivery to %s: %s",
-                remote_url,
+                redact_url(remote_url),
                 e,
             )
             return
@@ -262,13 +339,18 @@ class HttpFederationTransport:
 
         for attempt in range(self._max_retries + 1):
             try:
-                with httpx.Client(timeout=self._timeout) as client:
-                    response = client.post(
-                        request_url,
-                        content=body,
-                        headers=headers,
-                        extensions=extensions,
-                    )
+                # The SSRF gate pinned this connection to the approved IP.
+                # With trust_env enabled httpx would instead send the pinned
+                # request to HTTP_PROXY/HTTPS_PROXY — an authority the gate
+                # never vetted — and automatic redirects could reconnect to
+                # another unvetted authority. Stay on the pinned address.
+                client = self._get_http_client()
+                response = client.post(
+                    request_url,
+                    content=body,
+                    headers=headers,
+                    extensions=extensions,
+                )
                 # A peer that answers 4xx/5xx did not receive the op either.
                 # This loop used to return on *any* response, so a rejection
                 # was reported as delivery and the retries never fired.
@@ -276,14 +358,18 @@ class HttpFederationTransport:
                     return
                 logger.warning(
                     "FederationArtifactBridge: %s answered %s for %s",
-                    remote_url,
+                    redact_url(remote_url),
                     response.status_code,
                     path,
                 )
             except Exception as e:  # pragma: no cover - network failure
+                # Fail closed: a transport error may have poisoned the pooled
+                # handle. Retire it so the retry reconnects with a fresh
+                # client instead of reusing a possibly dead socket.
+                self._drop_http_client()
                 logger.warning(
                     "FederationArtifactBridge: transport POST to %s failed: %s",
-                    remote_url,
+                    redact_url(remote_url),
                     e,
                 )
             if attempt < self._max_retries:
@@ -291,7 +377,7 @@ class HttpFederationTransport:
 
         logger.error(
             "FederationArtifactBridge: giving up on %s after %s attempts",
-            remote_url,
+            redact_url(remote_url),
             self._max_retries + 1,
         )
 
@@ -391,6 +477,18 @@ class FederationArtifactBridge:
     def _account_traffic(self, connection_ids: List[int], count: int) -> None:
         """Record forwarded artifact traffic against each federation link."""
         if self._plexijoin is None or not connection_ids:
+            return
+        # One bounded batched write instead of two statements per federation
+        # peer. Managers without the batch method keep the per-link fallback.
+        batch = getattr(self._plexijoin, "record_traffic_batch", None)
+        if callable(batch):
+            try:
+                batch(connection_ids, "outbound", count)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug(
+                    "FederationArtifactBridge: batched traffic accounting failed: %s",
+                    e,
+                )
             return
         for conn_id in connection_ids:
             try:

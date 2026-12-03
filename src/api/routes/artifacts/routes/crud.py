@@ -6,9 +6,13 @@ import json
 from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+
+from src.api.routes.admin._audit import log_admin_mutation
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.request_guards import MISSING_REQUEST
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.artifacts import (
     ArtifactCreateRequest,
     ArtifactListResponse,
@@ -21,14 +25,18 @@ from src.api.schemas.common import (
     SuccessResponse,
 )
 from src.core.artifacts.models import ArtifactStatus, ArtifactType
+from src.core.security.hardening import HardeningViolation, parse_id
 
 from ...artifacts_helpers import (
+    _AuthCache,
+    _artifact_type_enabled,
     _artifact_response,
     _author_profile_cache,
     _authorize_scope,
     _deep_merge_payload,
     _emit_artifact_message,
     _get_manager,
+    _prime_conversation_server_cache,
     _require_artifact_capability,
     _validate_artifact_scope,
     payload_revision,
@@ -37,6 +45,21 @@ from ...artifacts_helpers import (
 from .common import _parse_optional_id, parse_artifact_id
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
+
+
+def _scope_id(value: Any, field: str) -> Optional[int]:
+    """Bind a caller-supplied artifact scope id through the strict snowflake gate.
+
+    A bare ``int()`` laundered ``True``->1, ``5.9``->5, ``"٤٢"``->42,
+    ``"1_2"``->12 and out-of-range/negative tokens into a *different* id before
+    ``_validate_artifact_scope`` / ``_authorize_scope`` used it for an
+    authorization decision. The SnowflakeID schema rejects those on the normal
+    HTTP path, but a directly constructed body or internal caller bypasses it;
+    ``parse_id`` keeps the ASCII-only, 1..2**63-1 rule at this boundary too.
+    """
+    if value is None:
+        return None
+    return parse_id(value, field)
 
 
 @router.post(
@@ -55,15 +78,25 @@ async def create_artifact(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ArtifactResponse:
     """Create a new artifact and emit an inline transcript message."""
+    # A bot token's user_id is its human owner. Without this gate a narrow
+    # bot credential wields the owner's server/conversation authority through
+    # _authorize_scope and charges the authored row to the owner's identity.
+    # Match the emoji, sticker and soundboard management routes.
+    require_user_token(current_user)
     try:
-        conversation_id = (
-            int(body.conversation_id) if body.conversation_id is not None else None
-        )
-        channel_id = int(body.channel_id) if body.channel_id is not None else None
-        server_id = int(body.server_id) if body.server_id is not None else None
+        conversation_id = _scope_id(body.conversation_id, "conversation_id")
+        channel_id = _scope_id(body.channel_id, "channel_id")
+        server_id = _scope_id(body.server_id, "server_id")
+    except (HardeningViolation, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": {"code": 400, "message": "Invalid artifact scope id"}},
+        ) from exc
 
+    try:
+        auth_cache = _AuthCache()
         conversation_id, channel_id, server_id = _validate_artifact_scope(
-            conversation_id, channel_id, server_id
+            conversation_id, channel_id, server_id, auth_cache
         )
         _authorize_scope(
             current_user.user_id,
@@ -71,6 +104,7 @@ async def create_artifact(
             server_id,
             "artifact.create",
             author_id=current_user.user_id,
+            cache=auth_cache,
         )
 
         manager = _get_manager()
@@ -104,7 +138,7 @@ async def create_artifact(
         }
         _emit_artifact_message(ArtifactResponse.model_validate(artifact), author)
 
-        return _artifact_response(current_user.user_id, artifact)
+        return _artifact_response(current_user.user_id, artifact, auth_cache=auth_cache)
     except HTTPException:
         raise
     except Exception as e:
@@ -156,11 +190,14 @@ async def list_artifacts(
         auth_id = _parse_optional_id(author_id, "author ID")
 
         # Every list request is subject to the base artifacts capability,
-        # including untyped listings.
-        _require_artifact_capability(ArtifactType.UPLOAD)
+        # including untyped listings. Share one request-local capability memo
+        # with the per-type gates below so the same config-derived verdict is
+        # evaluated once, not once for every artifact type in the listing.
+        auth_cache = _AuthCache()
+        _require_artifact_capability(ArtifactType.UPLOAD, cache=auth_cache)
         if conv_id is not None or chan_id is not None or srv_id is not None:
             conv_id, chan_id, srv_id = _validate_artifact_scope(
-                conv_id, chan_id, srv_id
+                conv_id, chan_id, srv_id, auth_cache
             )
 
         # An unscoped request is explicitly the caller's personal scope. Do
@@ -176,6 +213,7 @@ async def list_artifacts(
             srv_id,
             "artifact.view",
             author_id=scope_author_id,
+            cache=auth_cache,
         )
         if (
             auth_id is not None
@@ -201,6 +239,14 @@ async def list_artifacts(
             # Invalid type values are ignored rather than rejected: a list
             # filter should narrow results, not hard-fail on an unknown label.
 
+            # The base `artifacts` capability checked above does not cover the
+            # per-type gates (whiteboard / scribe / script). Without this, a
+            # `?artifact_type=whiteboard` filter listed those artifacts even
+            # when their license/config gate was disabled, which the single
+            # artifact GET correctly refuses. Same gate, no bypass.
+            for artifact_type_value in types:
+                _require_artifact_capability(artifact_type_value, cache=auth_cache)
+
         filters: Dict[str, Any] = {
             "sort_by": sort_by,
             "sort_order": sort_order,
@@ -208,7 +254,17 @@ async def list_artifacts(
             "offset": offset,
         }
         if types is not None:
+            # An explicit filter already 403'd above for any disabled type.
             filters["artifact_type"] = types
+        else:
+            # Fail closed: an untyped listing must apply the same per-type
+            # capability gate that the single-artifact GET and explicit type
+            # filters enforce. Encoding it as a SQL filter keeps the page and
+            # the COUNT query consistent (so pagination stays correct) instead
+            # of fetching disabled-type rows and dropping them after the fact.
+            filters["artifact_type"] = [
+                t for t in ArtifactType if _artifact_type_enabled(t, cache=auth_cache)
+            ]
         if status_filter is not None:
             valid_statuses = {s.value for s in ArtifactStatus}
             if status_filter in valid_statuses:
@@ -250,9 +306,14 @@ async def list_artifacts(
         )
         total = manager.count(filters)
 
+        # Resolve every item's conversation ``metadata.server_id`` once, instead
+        # of letting _artifact_response -> _my_permissions re-read the same
+        # msg_conversations row once per artifact (N+1 across a page).
+        _prime_conversation_server_cache(artifacts, auth_cache)
         author_cache = _author_profile_cache(artifacts)
         items = [
-            _artifact_response(current_user.user_id, a, author_cache) for a in artifacts
+            _artifact_response(current_user.user_id, a, author_cache, auth_cache)
+            for a in artifacts
         ]
         if not include_payload:
             for item in items:
@@ -287,6 +348,7 @@ async def list_artifacts(
 async def get_artifact(
     artifact_id: str,
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = MISSING_REQUEST,
 ) -> ArtifactResponse:
     """Fetch a single artifact by id."""
     try:
@@ -300,16 +362,34 @@ async def get_artifact(
                 detail={"error": {"code": 404, "message": "Artifact not found"}},
             )
 
+        auth_cache = _AuthCache()
         _authorize_scope(
             current_user.user_id,
             artifact.conversation_id,
             artifact.server_id,
             "artifact.view",
             author_id=artifact.author_id,
+            cache=auth_cache,
         )
         _require_artifact_capability(artifact.artifact_type)
 
-        return _artifact_response(current_user.user_id, artifact)
+        # A single-artifact GET returns the full stored payload - the same
+        # material an export materialises into a downloaded file. Export
+        # leaves an attributable privileged-action row (artifact.export);
+        # without a matching row here a privileged reader can walk private
+        # artifact content with no trail. Record the read using the
+        # server-authenticated token identity, never a caller-supplied
+        # actor, and log no content.
+        log_admin_mutation(
+            request,
+            int(current_user.user_id),
+            "artifact.read",
+            "artifact",
+            aid,
+            details={"artifact_type": artifact.artifact_type.value},
+        )
+
+        return _artifact_response(current_user.user_id, artifact, auth_cache=auth_cache)
     except HTTPException:
         raise
     except Exception as e:
@@ -342,6 +422,7 @@ async def update_artifact(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ArtifactResponse:
     """Update mutable fields of an artifact."""
+    require_user_token(current_user)
     try:
         manager = _get_manager()
         artifact = manager.get(artifact_id)
@@ -353,12 +434,14 @@ async def update_artifact(
 
         _require_artifact_capability(artifact.artifact_type)
 
+        auth_cache = _AuthCache()
         _authorize_scope(
             current_user.user_id,
             artifact.conversation_id,
             artifact.server_id,
             "artifact.edit",
             author_id=artifact.author_id,
+            cache=auth_cache,
         )
 
         update_fields: Dict[str, Any] = {}
@@ -409,12 +492,19 @@ async def update_artifact(
             )
         if "payload" in update_fields:
             try:
-                merged_size = len(
-                    json.dumps(update_fields["payload"], ensure_ascii=False).encode(
-                        "utf-8"
-                    )
-                )
+                # SECURITY: measure the exact representation the repository
+                # persists (``_json_dumps`` -> default ``json.dumps``,
+                # ensure_ascii=True). A compact ``ensure_ascii=False`` form
+                # undercounts non-ASCII payloads, which are escaped to
+                # ``\uXXXX`` (up to ~3x) once stored, defeating the 1 MB cap.
+                # Serialize the merged payload ONCE and hand the string to the
+                # repository: ``_json_dumps`` passes a ``str`` through
+                # unchanged, so the byte gate and the persisted row share one
+                # derivation of a payload that can reach 1 MB.
+                merged_json = json.dumps(update_fields["payload"])
+                merged_size = len(merged_json.encode("utf-8"))
             except (TypeError, ValueError):
+                merged_json = None
                 merged_size = -1
             if merged_size > 1024 * 1024:
                 raise HTTPException(
@@ -426,6 +516,10 @@ async def update_artifact(
                         }
                     },
                 )
+            if merged_json is not None:
+                # The serialized string IS the representation the repository
+                # persists; no second full serialization of this payload.
+                update_fields["payload"] = merged_json
         if body.recorded is not None:
             update_fields["recorded"] = body.recorded
         if body.has_transcript is not None:
@@ -474,7 +568,7 @@ async def update_artifact(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail={"error": {"code": 404, "message": "Artifact not found"}},
                 )
-        return _artifact_response(current_user.user_id, updated)
+        return _artifact_response(current_user.user_id, updated, auth_cache=auth_cache)
     except HTTPException:
         raise
     except Exception as e:
@@ -501,6 +595,7 @@ async def delete_artifact(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SuccessResponse:
     """Delete an artifact."""
+    require_user_token(current_user)
     try:
         aid = parse_artifact_id(artifact_id)
 
@@ -518,9 +613,10 @@ async def delete_artifact(
             artifact.server_id,
             "artifact.delete",
             author_id=artifact.author_id,
+            cache=_AuthCache(),
         )
 
-        if not manager.delete(aid):
+        if not manager.delete(aid, purging_user_id=current_user.user_id):
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": {"code": 500, "message": "Failed to delete"}},

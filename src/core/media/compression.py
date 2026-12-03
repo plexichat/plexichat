@@ -8,9 +8,10 @@ Provides:
 - Thumbnail generation
 """
 
-from src.core.security.hardening import bounded_int
+from src.core.security.hardening import HardeningViolation, bounded_int
 
 import os
+import re
 import subprocess
 import tempfile
 import shutil
@@ -21,8 +22,21 @@ from typing import Optional, Dict, Any
 
 import utils.logger as logger
 import utils.config as config
+from ._result_cache import ResultCache, content_hash
 from .processing import flatten_alpha_onto_white
 from .processing.video import resolve_ffprobe_path
+
+
+# Pillow's ~2x decompression-bomb threshold (~13400x13400 pixels). A crafted
+# image can declare enormous dimensions in its header and make the decoder
+# allocate gigabytes before a resize ever happens, so the compressor validates
+# the pixel count itself instead of relying on Pillow's process-wide global.
+DEFAULT_MAX_IMAGE_PIXELS = 178956970
+
+# ffmpeg output is bounded by wall-clock time (5 minutes) but not by size. A
+# small upload with a forged duration/geometry header can make ffmpeg emit far
+# more data than the source; never load that file into memory unbounded.
+MAX_TRANSCODE_OUTPUT_BYTES = 512 * 1024 * 1024
 
 
 class CompressionQuality(Enum):
@@ -91,6 +105,19 @@ VIDEO_CRF_PRESETS = {
 }
 
 
+def _bounded_image_quality(value: object) -> int:
+    """Coerce an image quality setting into Pillow's 1..100 range."""
+    return bounded_int(value, "compression image quality", minimum=1, maximum=100)
+
+
+# Quality presets are module constants. Bound them once here instead of
+# re-validating the same literals on every compress() call.
+_BOUNDED_IMAGE_QUALITY_PRESETS = {
+    preset: {target: _bounded_image_quality(value) for target, value in targets.items()}
+    for preset, targets in IMAGE_QUALITY_PRESETS.items()
+}
+
+
 class ImageCompressor:
     """Handles image compression and format conversion."""
 
@@ -98,6 +125,60 @@ class ImageCompressor:
         """Initialize image compressor."""
         self._config = self._load_config()
         self._available = self._check_availability()
+        # Snapshot the bounded parameters once. Validating config on every
+        # upload did the same str/regex work N times and reopened the door to
+        # a value changing mid-batch; bad config now fails fast at init.
+        self._quality = _bounded_image_quality(self._config["quality"])
+        self._max_dimension = bounded_int(
+            self._config["max_dimension"],
+            "compression max_dimension",
+            minimum=1,
+            maximum=16384,
+        )
+        self._max_pixels = bounded_int(
+            self._config["max_pixels"],
+            "compression max_pixels",
+            minimum=1,
+            maximum=2**31 - 1,
+        )
+        self._format = str(self._config["format"]).strip().lower()
+
+        # Compressing the same payload with the same settings is deterministic
+        # but expensive (a full Pillow decode + re-encode). Memoize successful
+        # results under the content hash plus every parameter that changes the
+        # output bytes. The cache is bounded in entries, retained bytes and
+        # concurrent computations, so distinct uploads cannot grow it without
+        # limit and a burst of identical requests cannot fan out into N encodes.
+        self._compress_cache = ResultCache(
+            maxsize=64,
+            max_bytes=32 * 1024 * 1024,
+            sizer=lambda result: max(1, len(result.data or b"")),
+            max_inflight=4,
+        )
+
+    def _compress_key(
+        self,
+        image_data: bytes,
+        quality: Optional[CompressionQuality],
+        output_format: Optional[ImageFormat],
+    ) -> tuple:
+        """Cache key: content hash plus every option that changes the output.
+
+        Including the bounded config snapshot means a compressor rebuilt with
+        different limits/format produces a different key, so a stale result can
+        never be served after a configuration change (invalidation by key).
+        """
+        return (
+            "image-compress",
+            content_hash(image_data),
+            quality.value if quality is not None else None,
+            output_format.value if output_format is not None else None,
+            self._format,
+            self._quality,
+            self._max_dimension,
+            self._max_pixels,
+            bool(self._config["preserve_original"]),
+        )
 
     def _load_config(self) -> dict:
         """Load compression configuration."""
@@ -110,6 +191,7 @@ class ImageCompressor:
             "format": image_config.get("format", "webp"),
             "quality": image_config.get("quality", 85),
             "max_dimension": image_config.get("max_dimension", 4096),
+            "max_pixels": image_config.get("max_pixels", DEFAULT_MAX_IMAGE_PIXELS),
             "preserve_original": compression_config.get("preserve_original", False),
         }
 
@@ -131,14 +213,91 @@ class ImageCompressor:
         """Check if compression is available."""
         return self._available and self._config["enabled"]
 
+    def _reject_decompression_bomb(self, img) -> None:
+        """Refuse an image whose header declares too many pixels.
+
+        ``Image.open`` is lazy: it reads the header but not the pixel data, so
+        checking ``img.size`` here rejects a decompression bomb *before*
+        ``thumbnail()`` forces a full decode. The check is on total pixels (not
+        width/height) so ordinary large images are still legitimately resized
+        down to ``max_dimension``. Pillow's process-wide ``MAX_IMAGE_PIXELS``
+        global is deliberately not touched -- it belongs to the shared decoder
+        and would affect unrelated code paths.
+
+        An animated container (GIF/APNG/animated WebP) is a *sequence*: Pillow
+        decodes every frame when the image is re-encoded by ``compress()``, so
+        a per-frame pixel check alone lets a tiny upload declare thousands of
+        frames and force gigabytes of allocation. The pixel budget is
+        therefore also enforced on the sum across all frames.
+        """
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            raise HardeningViolation("compression image has invalid dimensions")
+        per_frame_pixels = width * height
+        if per_frame_pixels > self._max_pixels:
+            raise HardeningViolation(
+                f"compression image exceeds decompression-bomb limit of "
+                f"{self._max_pixels} pixels"
+            )
+
+        # ``n_frames`` is read from the header without decoding any pixels. A
+        # malformed/missing value fails closed as a single frame, which the
+        # per-frame check above already bounded.
+        try:
+            frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+        except (TypeError, ValueError):
+            frames = 1
+        total_pixels = per_frame_pixels * frames
+        if total_pixels > self._max_pixels:
+            raise HardeningViolation(
+                f"compression image sequence ({frames} frames) exceeds "
+                f"decompression-bomb limit of {self._max_pixels} pixels"
+            )
+
     def compress(
         self,
         image_data: bytes,
         quality: Optional[CompressionQuality] = None,
         output_format: Optional[ImageFormat] = None,
     ) -> CompressionResult:
+        """Compress an image, reusing a cached result for identical input.
+
+        Every bomb/polyglot and mode-flattening guard lives in
+        ``_compress_uncached`` and runs unchanged on a miss; a cache hit can
+        only be a byte-for-byte identical payload with identical settings, so
+        reuse cannot bypass validation. Failures (including rejected bombs) are
+        never cached, so a transient/invalid input cannot poison later calls.
         """
-        Compress an image.
+        if not self.is_available():
+            return self._compress_uncached(image_data, quality, output_format)
+
+        key = self._compress_key(image_data, quality, output_format)
+        cached = self._compress_cache.get(key)
+        if cached is not None:
+            return cached
+
+        result_box: list = []
+
+        def compute():
+            result = self._compress_uncached(image_data, quality, output_format)
+            result_box.append(result)
+            # Only successful results with bytes are memoized. A decompression
+            # bomb or transient failure must be re-evaluated on the next call.
+            if not result.success or result.data is None:
+                return None
+            return result
+
+        cached = self._compress_cache.get_or_compute(key, compute)
+        return cached if cached is not None else result_box[0]
+
+    def _compress_uncached(
+        self,
+        image_data: bytes,
+        quality: Optional[CompressionQuality] = None,
+        output_format: Optional[ImageFormat] = None,
+    ) -> CompressionResult:
+        """
+        Compress an image (uncached implementation).
 
         Args:
             image_data: Raw image bytes
@@ -161,27 +320,29 @@ class ImageCompressor:
 
             original_size = len(image_data)
 
-            # Open image
+            # Open image. Image.open() is lazy, so this header-only step does
+            # not decode pixels; validate before anything forces a decode.
             img = Image.open(io.BytesIO(image_data))
+            self._reject_decompression_bomb(img)
             original_format = img.format
 
             # Determine output format
             if output_format is None or output_format == ImageFormat.ORIGINAL:
-                fmt = self._config["format"]
+                fmt = self._format
             else:
                 fmt = output_format.value
 
-            # Determine quality
+            # Determine quality from the pre-bounded defaults/presets.
             if quality is None or quality == CompressionQuality.ORIGINAL:
-                q = self._config["quality"]
+                q = self._quality
             else:
-                presets = IMAGE_QUALITY_PRESETS.get(
-                    quality, IMAGE_QUALITY_PRESETS[CompressionQuality.MEDIUM]
+                presets = _BOUNDED_IMAGE_QUALITY_PRESETS.get(
+                    quality, _BOUNDED_IMAGE_QUALITY_PRESETS[CompressionQuality.MEDIUM]
                 )
                 q = presets.get(fmt, 80)
 
-            # Resize if too large
-            max_dim = self._config["max_dimension"]
+            # Resize if too large -- max_dimension was bounded at init.
+            max_dim = self._max_dimension
             if img.width > max_dim or img.height > max_dim:
                 img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
@@ -252,6 +413,38 @@ class ImageCompressor:
             )
 
 
+_FFMPEG_PRESETS = frozenset(
+    {
+        "ultrafast",
+        "superfast",
+        "veryfast",
+        "faster",
+        "fast",
+        "medium",
+        "slow",
+        "slower",
+        "veryslow",
+        "placebo",
+    }
+)
+
+
+def _bounded_ffmpeg_preset(value: object) -> str:
+    """Only a known x264/x265 preset may be passed to ffmpeg."""
+    preset = str(value or "").strip().lower()
+    if preset not in _FFMPEG_PRESETS:
+        raise HardeningViolation("compression ffmpeg preset is not allowed")
+    return preset
+
+
+def _bounded_audio_bitrate(value: object) -> str:
+    """Only a plain numeric k/m bitrate may be passed to ffmpeg."""
+    bitrate = str(value or "").strip().lower()
+    if not re.fullmatch(r"\d{1,4}[km]", bitrate):
+        raise HardeningViolation("compression audio bitrate is not allowed")
+    return bitrate
+
+
 class VideoCompressor:
     """Handles video compression and transcoding."""
 
@@ -259,6 +452,24 @@ class VideoCompressor:
         """Initialize video compressor."""
         self._config = self._load_config()
         self._ffmpeg_path = self._find_ffmpeg()
+        # Validate every config-sourced ffmpeg argument once, at construction.
+        # The bounded values (especially audio_bitrate) are what the command
+        # builder below must use -- never the raw config strings.
+        self._preset = _bounded_ffmpeg_preset(self._config["preset"])
+        self._audio_bitrate = _bounded_audio_bitrate(self._config["audio_bitrate"])
+        self._crf = bounded_int(
+            self._config["crf"], "compression crf", minimum=0, maximum=63
+        )
+        self._codec = str(self._config["codec"]).strip().lower()
+        # Transcoding is deterministic for a given payload + settings. Reuse a
+        # bounded result set keyed by content hash so repeated uploads of the
+        # same video do not spawn another ffmpeg subprocess.
+        self._transcode_cache = ResultCache(
+            maxsize=32,
+            max_bytes=64 * 1024 * 1024,
+            sizer=lambda result: max(1, len(result.data or b"")),
+            max_inflight=2,
+        )
 
     def _load_config(self) -> dict:
         """Load compression configuration."""
@@ -317,8 +528,53 @@ class VideoCompressor:
         quality: Optional[CompressionQuality] = None,
         codec: Optional[VideoCodec] = None,
     ) -> CompressionResult:
+        """Compress a video, reusing a cached result for identical input.
+
+        Before: every call spawned a fresh ffmpeg subprocess even when the same
+        bytes and settings had already been transcoded. After: a successful
+        result is memoized under the content hash; failures and unavailable
+        dependencies are never cached.
         """
-        Compress a video.
+        if not self.is_available():
+            return self._compress_uncached(video_data, quality, codec)
+
+        settings = tuple(
+            (key, str(value)) for key, value in sorted(self._config.items())
+        )
+        key = (
+            "transcode",
+            content_hash(video_data),
+            quality.value if quality is not None else None,
+            codec.value if codec is not None else None,
+            self._ffmpeg_path,
+            settings,
+        )
+        cached = self._transcode_cache.get(key)
+        if cached is not None:
+            return cached
+
+        result_box: list = []
+
+        def compute():
+            result = self._compress_uncached(video_data, quality, codec)
+            result_box.append(result)
+            # Returning None tells the cache not to retain this value: a
+            # transient ffmpeg failure must not poison later attempts.
+            if not result.success or result.data is None:
+                return None
+            return result
+
+        cached = self._transcode_cache.get_or_compute(key, compute)
+        return cached if cached is not None else result_box[0]
+
+    def _compress_uncached(
+        self,
+        video_data: bytes,
+        quality: Optional[CompressionQuality] = None,
+        codec: Optional[VideoCodec] = None,
+    ) -> CompressionResult:
+        """
+        Compress a video (uncached implementation).
 
         Args:
             video_data: Raw video bytes
@@ -337,15 +593,20 @@ class VideoCompressor:
 
         original_size = len(video_data)
 
+        # These were validated once at init; use the bounded snapshots so an
+        # arbitrary preset/bitrate can never reach the ffmpeg command line.
+        preset = self._preset
+        audio_bitrate = self._audio_bitrate
+
         # Determine codec
         if codec is None or codec == VideoCodec.ORIGINAL:
-            codec_name = self._config["codec"]
+            codec_name = self._codec
         else:
             codec_name = codec.value
 
-        # Determine CRF
+        # Determine CRF (bounded at init)
         if quality is None or quality == CompressionQuality.ORIGINAL:
-            crf = bounded_int(self._config["crf"], "crf", minimum=0, maximum=63)
+            crf = self._crf
         else:
             presets = VIDEO_CRF_PRESETS.get(
                 quality, VIDEO_CRF_PRESETS[CompressionQuality.MEDIUM]
@@ -379,7 +640,7 @@ class VideoCompressor:
                         "-crf",
                         str(crf),
                         "-preset",
-                        self._config["preset"],
+                        preset,
                     ]
                 )
             elif codec_name == "h265":
@@ -390,14 +651,14 @@ class VideoCompressor:
                         "-crf",
                         str(crf),
                         "-preset",
-                        self._config["preset"],
+                        preset,
                     ]
                 )
             elif codec_name == "vp9":
                 cmd.extend(["-c:v", "libvpx-vp9", "-crf", str(crf), "-b:v", "0"])
 
             # Audio settings
-            cmd.extend(["-c:a", "aac", "-b:a", self._config["audio_bitrate"]])
+            cmd.extend(["-c:a", "aac", "-b:a", audio_bitrate])
 
             # Output
             cmd.append(output_path)
@@ -418,9 +679,36 @@ class VideoCompressor:
                     error=f"Transcoding failed: {error}",
                 )
 
-            # Read compressed output
+            # Read compressed output with a hard size cap. ffmpeg runs under a
+            # 5-minute wall-clock timeout but that does not bound how many bytes
+            # it writes: a forged input header can produce a huge file, and an
+            # unbounded f.read() would pin all of it in memory.
+            try:
+                output_size = os.path.getsize(output_path)
+            except OSError:
+                output_size = 0
+            if output_size > MAX_TRANSCODE_OUTPUT_BYTES:
+                logger.error(
+                    f"ffmpeg output too large: {output_size} bytes "
+                    f"(limit {MAX_TRANSCODE_OUTPUT_BYTES})"
+                )
+                return CompressionResult(
+                    success=False,
+                    original_size=original_size,
+                    error="Transcoded output exceeds size limit",
+                )
+
             with open(output_path, "rb") as f:
-                compressed_data = f.read()
+                compressed_data = f.read(MAX_TRANSCODE_OUTPUT_BYTES + 1)
+            if len(compressed_data) > MAX_TRANSCODE_OUTPUT_BYTES:
+                # The file grew between the stat() and the read(); fail closed
+                # instead of retaining an oversized buffer.
+                logger.error("ffmpeg output grew past the read size cap")
+                return CompressionResult(
+                    success=False,
+                    original_size=original_size,
+                    error="Transcoded output exceeds size limit",
+                )
 
             compressed_size = len(compressed_data)
 
@@ -470,6 +758,7 @@ class CompressionManager:
         self._image_compressor = ImageCompressor()
         self._video_compressor = VideoCompressor()
         self._config = self._load_config()
+        self._enabled = bool(self._config.get("enabled", True))
         # Keep this probe consistent with ``VideoProcessor``: deployments may
         # provide ffprobe outside PATH through media.video_processing.ffprobe_path.
         # Resolve it once at manager construction so status requests remain cheap.
@@ -486,8 +775,8 @@ class CompressionManager:
         return media_config.get("compression", {"enabled": True})
 
     def is_enabled(self) -> bool:
-        """Check if compression is enabled."""
-        return self._config.get("enabled", True)
+        """Check if compression is enabled (snapshotted at construction)."""
+        return self._enabled
 
     def compress(
         self,

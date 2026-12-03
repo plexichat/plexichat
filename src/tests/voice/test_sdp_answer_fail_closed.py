@@ -62,7 +62,7 @@ def _transport(ice=REAL_ICE, dtls=REAL_DTLS) -> SFUTransport:
                 "component": 1,
                 "protocol": "udp",
                 "priority": 1,
-                "ip": "10.0.0.1",
+                "ip": "1.1.1.1",
                 "port": 5000,
                 "type": "host",
             }
@@ -157,7 +157,7 @@ class TestBuildSdpRefusesToFabricate:
         assert "a=ice-ufrag:srvufrag" in answer
         assert "a=ice-pwd:srv-password-0123456789" in answer
         assert "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99" in answer
-        assert "a=candidate:1 1 udp 1 10.0.0.1 5000 typ host" in answer
+        assert "a=candidate:1 1 udp 1 1.1.1.1 5000 typ host" in answer
 
 
 class TestOfferFailsClosed:

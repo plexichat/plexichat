@@ -3,6 +3,8 @@ Comprehensive tests for ServerManager focusing on edge cases and error paths.
 Targeting 80%+ coverage.
 """
 
+import hashlib
+
 import pytest
 
 from src.core.servers.models import ChannelType, AuditLogAction
@@ -29,6 +31,24 @@ from src.core.servers.exceptions import (
     RoleNotFoundError,
     BanNotFoundError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _legacy_invite_owner_row(db):
+    """Seed an active owner for the hardcoded ``create_invite(1, ...)`` ids.
+
+    This module creates invites for numeric user id 1 without registering that
+    user. Redemption now re-reads the creator's authoritative ``auth_users``
+    state and fails closed on a missing owner, so those fixtures need a live,
+    unlocked creator. ``INSERT OR IGNORE`` keeps this a no-op where a real
+    user was registered.
+    """
+    db.execute(
+        "INSERT OR IGNORE INTO auth_users "
+        "(id, username, password_hash, permissions, created_at, updated_at, "
+        "account_locked, deletion_status) "
+        "VALUES (1, 'legacy_invite_owner', 'x', '{}', 0, 0, 0, 'active')"
+    )
 
 
 class TestServerErrorPaths:
@@ -197,7 +217,10 @@ class TestServerErrorPaths:
 
         server_manager._db.execute(
             "UPDATE srv_invites SET expires_at = ? WHERE code = ?",
-            (server_manager._get_timestamp() - 1000, invite.code),
+            (
+                server_manager._get_timestamp() - 1000,
+                hashlib.sha256(invite.code.encode("utf-8")).hexdigest(),
+            ),
         )
 
         with pytest.raises(InviteExpiredError):

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 import utils.config as config
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.feedback import (
     FeedbackCreate,
     FeedbackResponse,
@@ -16,9 +17,87 @@ from src.api.schemas.feedback import (
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core import ratelimit
+from src.core.security.hardening.text import CONTROL_CHARACTERS
 
 
 router = APIRouter(prefix="/feedback", tags=["Feedback"])
+
+#: Feedback categories are a closed set at the HTTP boundary; the
+#: schema also constrains the charset and length.
+KNOWN_FEEDBACK_CATEGORIES = frozenset(
+    {
+        "bug",
+        "feature",
+        "idea",
+        "suggestion",
+        "question",
+        "complaint",
+        "support",
+        "general",
+        "other",
+        "feedback",
+    }
+)
+MAX_FEEDBACK_CONTENT_LENGTH = 2000
+
+# Feedback is stored verbatim and later rendered in moderator/admin UIs and
+# log lines. The request schema only bounds the *length*, which leaves two
+# injection primitives open to a caller that constructs the model directly:
+#
+#   * C0 control bytes other than newline/tab (NUL, ESC, backspace, ...) can
+#     terminate a log line or break out of a quoted UI attribute;
+#   * Unicode bidi/invisible overrides (e.g. U+202E "right-to-left override")
+#     reorder surrounding text with no visible glyph, letting a submitter
+#     disguise a malicious sentence as a benign one in a moderation queue.
+#
+# The report and enhanced-report routes already reject control characters in
+# their free text; apply the same discipline here (defence in depth) and also
+# strip the invisible/bidi code points used to spoof rendered text. Ordinary
+# line breaks and tabs stay allowed so multi-line feedback remains usable.
+# The broad control/bidi set is delegated to the shared ``CONTROL_CHARACTERS``
+# gate so allowing \n/\t here cannot reopen a C1 (NEL), U+2028/U+2029 or
+# bidi-format gap that the report path already closes.
+_FEEDBACK_ALLOWED_CONTROLS = frozenset("\n\t")
+_FEEDBACK_INVISIBLE_CODEPOINTS = frozenset(
+    {
+        0x200B,
+        0x200C,
+        0x200D,
+        0x200E,
+        0x200F,
+        0x202A,
+        0x202B,
+        0x202C,
+        0x202D,
+        0x202E,
+        0x2066,
+        0x2067,
+        0x2068,
+        0x2069,
+        0xFEFF,
+    }
+)
+
+
+def _safe_feedback_content(content) -> str:
+    """Return feedback text free of log-breaking and UI-spoofing characters.
+
+    Raises ``ValueError`` on the first disallowed code point so the caller can
+    map it to the endpoint's uniform 400 response. The loop keeps the
+    hand-listed zero-width characters (deliberately absent from the shared
+    regex) but delegates the wide control/bidi band to the same gate the report
+    path uses, so the \n/\t allowance here cannot bypass it.
+    """
+    if not isinstance(content, str):
+        raise ValueError("feedback content must be a string")
+    for ch in content:
+        if ch in _FEEDBACK_ALLOWED_CONTROLS:
+            continue
+        if CONTROL_CHARACTERS.search(ch):
+            raise ValueError("feedback content contains control characters")
+        if ord(ch) in _FEEDBACK_INVISIBLE_CODEPOINTS:
+            raise ValueError("feedback content contains invisible characters")
+    return content
 
 
 @router.post(
@@ -43,7 +122,34 @@ async def submit_feedback(
 
     Rate limited to prevent spam.
     """
+    # A bot token's ``user_id`` is its human owner (the bot id lives in
+    # ``account_id``). The per-account rate-limit bucket below is keyed on that
+    # id, so without this gate a bot credential would spend the owner's
+    # feedback quota -- and let a bot evade its own. Reject bots first.
+    require_user_token(current_user)
     user_id = current_user.user_id
+
+    # Defence in depth: the schema bounds content and category shape, but a
+    # caller constructing the model directly must still obey the same limits.
+    category = feedback_data.category
+    if category is not None and category not in KNOWN_FEEDBACK_CATEGORIES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": {"code": 400, "message": "Invalid feedback category"}},
+        )
+    if len(feedback_data.content) > MAX_FEEDBACK_CONTENT_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": {"code": 400, "message": "Invalid feedback content"}},
+        )
+    try:
+        _safe_feedback_content(feedback_data.content)
+    except ValueError:
+        logger.warning(f"User {user_id} submitted feedback with disallowed characters")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": {"code": 400, "message": "Invalid feedback content"}},
+        )
 
     try:
         # Check if feedback is enabled
@@ -120,7 +226,7 @@ async def submit_feedback(
                 detail={
                     "error": {
                         "code": 500,
-                        "message": f"Failed to submit feedback: {str(e)}",
+                        "message": "Failed to submit feedback",
                     }
                 },
             )
@@ -156,6 +262,10 @@ async def get_feedback_status(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> FeedbackStatusResponse:
     """Get feedback submission status for current user."""
+    # Same owner-identity confusion as the submit route: this reads the
+    # ``POST /feedback`` bucket keyed on ``current_user.user_id``. A bot token
+    # would otherwise disclose how much of its owner's quota is left.
+    require_user_token(current_user)
     user_id = current_user.user_id
 
     try:

@@ -2,11 +2,14 @@ from fastapi import APIRouter, HTTPException, Depends, File, UploadFile
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.servers import ServerResponse
 from src.api.schemas.common import ErrorResponse
 
 import utils.logger as logger
-from .helpers import _server_to_response
+from src.api.request_guards import read_upload_capped
+from src.core.security.hardening import parse_id
+from .helpers import _server_to_response, _get_icon_size_limit
 
 router = APIRouter()
 
@@ -20,6 +23,7 @@ router = APIRouter()
         401: {"model": ErrorResponse, "description": "Not authenticated"},
         403: {"model": ErrorResponse, "description": "Access denied"},
         404: {"model": ErrorResponse, "description": "Server not found"},
+        413: {"model": ErrorResponse, "description": "Icon exceeds the size limit"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -28,6 +32,8 @@ async def upload_server_icon(
     file: UploadFile = File(...),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ServerResponse:
+    require_user_token(current_user)
+
     servers_mod = api.get_servers()
     media = api.get_media()
 
@@ -44,7 +50,7 @@ async def upload_server_icon(
 
     try:
         try:
-            sid = int(server_id)
+            sid = parse_id(server_id, "server ID")
         except (ValueError, TypeError):
             raise HTTPException(
                 status_code=400,
@@ -69,7 +75,21 @@ async def upload_server_icon(
                 },
             )
 
-        content = await file.read()
+        # Refuse non-image parts before reading any bytes. The avatars manager
+        # also validates MIME/magic bytes after the read, but rejecting early
+        # avoids spending memory and decoding work on an unusable payload.
+        if not file.content_type or not file.content_type.lower().startswith("image/"):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": 400, "message": "Invalid image file"}},
+            )
+
+        # Cap the read at the configured icon limit *before* materialising the
+        # part. ``UploadFile.read()`` with no argument allocates the whole body
+        # in memory, so a large upload could exhaust worker memory long before
+        # the avatars module's post-read size check ever ran. The sibling
+        # /avatars/servers/{id} route uses the same guard.
+        content = await read_upload_capped(file, _get_icon_size_limit())
         result = avatars.upload_server_icon(
             server_id=sid,
             image_data=content,

@@ -1,10 +1,9 @@
 """TLS certificate path handling (Agent 33 F7).
 
-A relative certificate path resolves against the process cwd, which differs
-between an interactive shell, systemd, and containers. ``_normalize_path``
-now warns about the resolved location instead of silently writing key
-material relative to a moving target. Absolute paths (including ``~``
-expansion) stay quiet.
+A relative certificate path used to resolve against the process cwd, which
+differs between an interactive shell, systemd, and containers. It now resolves
+against the platform config directory through the shared runtime-path resolver
+and warns about the location; absolute paths are left unchanged.
 """
 
 from __future__ import annotations
@@ -15,12 +14,14 @@ import os
 from src.core.tls import _normalize_path
 
 
-def test_relative_path_is_absolutised_with_a_warning(caplog):
+def test_relative_path_is_anchored_to_config_dir_with_a_warning(caplog):
     with caplog.at_level(logging.WARNING, logger="AppLogger"):
         result = _normalize_path("cert.pem")
 
+    from src.runtime_paths import config_base_dir
+
+    assert result == str(config_base_dir() / "cert.pem")
     assert os.path.isabs(result), "the path must be absolutised"
-    assert result.endswith("cert.pem")
     assert any("Relative TLS path" in record.message for record in caplog.records), (
         "a cwd-relative certificate path must be reported to the operator"
     )

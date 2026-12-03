@@ -41,6 +41,12 @@ class MinimalBodyMixin(DataGeneratorBase):
                 body["server_id"] = int(self.ctx.test_server_id or 1)
                 body["settings"] = {"selftest": "enabled"}
 
+            # block-ip validates the address with ipaddress and bounds the
+            # duration; schema placeholders ("1", "string") would 400.
+            if "admin/security/block-ip" in path and method == "POST":
+                body["ip_address"] = "192.0.2.1"
+                body["duration_hours"] = 1
+
             if "auth/register" in path:
                 body["username"] = f"user_{random.randint(10000, 99999)}"
 
@@ -192,6 +198,27 @@ class MinimalBodyMixin(DataGeneratorBase):
             if "push/tokens" in path and method == "POST":
                 body["platform"] = "web"
                 body["token"] = secrets.token_urlsafe(32)
+
+            # POST /telemetry/response-times deliberately takes its body through
+            # a dependency (``Depends(_no_submission)``) so the raw frame can be
+            # size-bounded before decoding. FastAPI therefore publishes no
+            # requestBody for it in OpenAPI, and schema-driven generation sends
+            # ``{}`` -> 400 "Invalid request body". Supply the documented
+            # minimal submission explicitly so the real validation/recording
+            # path is exercised instead of reporting a false failure.
+            if "/telemetry/response-times" in path and method == "POST":
+                body = {
+                    "entries": [
+                        {
+                            "endpoint": "/api/v1/health",
+                            "method": "GET",
+                            "response_time_ms": 1.0,
+                            "status_code": 200,
+                            "db_queries": 0,
+                            "db_time_ms": 0.0,
+                        }
+                    ]
+                }
 
             if "reports/enhanced" in path and method == "POST":
                 # Filed by the OTHER user (see test_endpoint session switch)
@@ -368,6 +395,17 @@ class MinimalBodyMixin(DataGeneratorBase):
                 if self.ctx.test_conversation_id:
                     body["conversation_id"] = str(self.ctx.test_conversation_id)
 
+            if "users/@me/last-chat" in path and method == "PUT":
+                # Saving last-chat state now enforces participation in the
+                # target conversation (fails closed when the checker is
+                # missing). A schema-invented snowflake would be rejected as
+                # "not a participant", so point at the seeded conversation the
+                # test user actually belongs to.
+                if self.ctx.test_conversation_id:
+                    body["conversation_id"] = str(self.ctx.test_conversation_id)
+                if self.ctx.test_message_id:
+                    body["last_message_id"] = str(self.ctx.test_message_id)
+
             if "auth/devices/trust" in path or "auth/devices/untrust" in path:
                 # Trust operations only succeed for fingerprints this
                 # account authenticated from; use the seeded test device.
@@ -455,7 +493,11 @@ class MinimalBodyMixin(DataGeneratorBase):
                 body = {
                     "remote_instance_id": f"test-instance-{uniq}",
                     "remote_url": "https://test.example.com",
-                    "shared_key": "test_shared_key_32_chars_long_here!",
+                    # The shared key is validated as a urlsafe token; a
+                    # human-readable placeholder with punctuation is rejected
+                    # as a ValueError, which the route reports as a generic
+                    # 400. Generate a real token like a client would.
+                    "shared_key": secrets.token_hex(16),
                 }
 
             if "bots/servers/" in path and "/approve" in path and method == "POST":

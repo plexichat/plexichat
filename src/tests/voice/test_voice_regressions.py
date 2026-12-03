@@ -10,6 +10,8 @@ Covers:
 - ICE candidate handling transitioning state without a tautological gate
 """
 
+from typing import Any, cast
+
 import asyncio
 import time
 from types import SimpleNamespace
@@ -183,7 +185,7 @@ class TestVoiceHandlerErrorSurfacing:
         handler = VoiceHandler()
         with patch("src.core.voice.join_channel", side_effect=RuntimeError("boom")):
             result = await handler.handle_voice_connect(
-                self._connection(), {"channel_id": 5}
+                cast(Any, self._connection()), {"channel_id": 5}
             )
 
         assert result == (None, None, int(GatewayCloseCode.UNKNOWN_ERROR))
@@ -196,7 +198,7 @@ class TestVoiceHandlerErrorSurfacing:
             side_effect=RuntimeError("boom"),
         ):
             result = await handler.handle_voice_state_update(
-                self._connection(), {"channel_id": 5}
+                cast(Any, self._connection()), {"channel_id": 5}
             )
 
         assert result == (None, None, int(GatewayCloseCode.UNKNOWN_ERROR))
@@ -205,7 +207,9 @@ class TestVoiceHandlerErrorSurfacing:
     async def test_voice_disconnect_failure_returns_close_code(self):
         handler = VoiceHandler()
         with patch("src.core.voice.leave_channel", side_effect=RuntimeError("boom")):
-            result = await handler.handle_voice_disconnect(self._connection(), None)
+            result = await handler.handle_voice_disconnect(
+                cast(Any, self._connection()), None
+            )
 
         assert result == (None, None, int(GatewayCloseCode.UNKNOWN_ERROR))
 
@@ -314,7 +318,7 @@ class TestIceCandidateStateTransition:
         result = manager.handle_ice_candidate(
             1,
             7,
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
             "audio",
             0,
         )
@@ -330,7 +334,7 @@ class TestIceCandidateStateTransition:
             manager.handle_ice_candidate(
                 1,
                 7,
-                "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+                "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
                 "audio",
                 0,
             )
@@ -349,7 +353,7 @@ class TestIceCandidateStateTransition:
         result = manager.handle_ice_candidate(
             1,
             99,
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
             "audio",
             0,
         )

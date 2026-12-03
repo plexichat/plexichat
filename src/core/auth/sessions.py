@@ -39,9 +39,21 @@ def verify_token(
     )
 
 
-def refresh_session(token: str) -> Optional[str]:
-    """Refresh a session token. Returns new token or None if not refreshable."""
-    return _get_auth_manager().get_instance().refresh_session(token)
+def refresh_session(
+    token: str,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> Optional[str]:
+    """Refresh a session token. Returns new token or None if not refreshable.
+
+    ``ip_address``/``user_agent`` are threaded through so the rotation can
+    re-verify the presented credential's context when ``token_binding`` is on.
+    """
+    return (
+        _get_auth_manager()
+        .get_instance()
+        .refresh_session(token, ip_address, user_agent)
+    )
 
 
 def create_session_for_user(
@@ -58,9 +70,19 @@ def create_session_for_user(
     )
 
 
-def logout(token: str) -> bool:
-    """Logout and invalidate a session token."""
-    return _get_auth_manager().get_instance().logout(token)
+def logout(
+    token: str,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> bool:
+    """Logout and invalidate a session token.
+
+    ``ip_address``/``user_agent`` are threaded through so the manager can
+    re-verify the presented credential's context when ``token_binding`` is on,
+    matching :func:`refresh_session`. A stale-context bearer cannot revoke a
+    session it could not authenticate with.
+    """
+    return _get_auth_manager().get_instance().logout(token, ip_address, user_agent)
 
 
 def logout_all(user_id: int, except_token: Optional[str] = None) -> int:
@@ -73,14 +95,43 @@ def logout_all_users() -> int:
     return _get_auth_manager().get_instance().logout_all_users()
 
 
-def get_sessions(user_id: int) -> List[Session]:
-    """Get all active sessions for a user."""
-    return _get_auth_manager().get_instance().get_sessions(user_id)
+def get_sessions(
+    user_id: int, limit: Optional[int] = None, offset: int = 0
+) -> List[Session]:
+    """Get one bounded page of active sessions for a user.
+
+    ``limit=None`` keeps the historical unbounded read for internal
+    callers such as revoke-all; the listing route supplies capped
+    values.
+    """
+    return (
+        _get_auth_manager()
+        .get_instance()
+        .get_sessions(user_id, limit=limit, offset=offset)
+    )
 
 
 def revoke_session(user_id: int, session_id: int) -> bool:
     """Revoke a specific session."""
     return _get_auth_manager().get_instance().revoke_session(user_id, session_id)
+
+
+def rotate_session_id(user_id: int, session_id: int) -> Session:
+    """Revoke ``session_id`` and mint a fresh session (new id + new secret)."""
+    return _get_auth_manager().get_instance().rotate_session_id(user_id, session_id)
+
+
+def revoke_sessions_bulk(
+    user_id: int,
+    session_ids: List[int],
+    except_session_id: Optional[int] = None,
+) -> int:
+    """Revoke many of a user's sessions in one write. Returns the count."""
+    return (
+        _get_auth_manager()
+        .get_instance()
+        .revoke_sessions_bulk(user_id, session_ids, except_session_id)
+    )
 
 
 def create_ws_ticket_for_session(
@@ -135,6 +186,8 @@ __all__ = [
     "logout_all_users",
     "get_sessions",
     "revoke_session",
+    "rotate_session_id",
+    "revoke_sessions_bulk",
     "create_ws_ticket_for_session",
     "schedule_account_deletion",
     "cancel_account_deletion",

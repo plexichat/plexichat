@@ -3,6 +3,9 @@
 from .common_utils.utils.config import (
     ConfigLoader as ConfigLoader,
     MalformedConfigAction as MalformedConfigAction,
+    SharedConfigEpoch as SharedConfigEpoch,
+    bump_config_epoch as bump_config_epoch,
+    get_config_epoch as get_config_epoch,
     setup as setup,
     get as get,
     set as set,

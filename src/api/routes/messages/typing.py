@@ -2,6 +2,8 @@
 Typing indicator routes - Typing indicators for channels.
 """
 
+from typing import Any, List, cast
+
 from src.core.security.hardening import parse_id
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -12,6 +14,45 @@ from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse, SuccessResponse
 
 router = APIRouter(tags=["Messages"])
+
+
+def _filter_blocked_dm_recipients(
+    actor_id: int,
+    user_ids: List[int],
+    relationships=None,
+) -> List[int]:
+    """Drop DM recipients who have a block relationship with the actor.
+
+    Typing events are published with an *explicit* recipient list, so the
+    gateway router's DM block filter (which only applies to implicit
+    routing) never sees them. Without this gate a blocked pair still
+    receives each other's "is typing" frames in a shared DM, leaking
+    presence across a block that ``send_message`` already enforces.
+
+    ``get_all_blocked_ids`` is the authoritative two-way block set. A
+    lookup failure fails closed: nobody receives the event rather than
+    risking delivery to an unverified recipient. When no relationship
+    source is wired at all, the audience is left unchanged (matching the
+    gateway router's behaviour) so typing keeps working on deployments
+    without the optional relationships module.
+    """
+    if not user_ids:
+        return user_ids
+    if relationships is None:
+        from src.core import relationships as rel_module
+
+        if not (
+            getattr(rel_module, "_setup_complete", False)
+            and getattr(rel_module, "_manager", None) is not None
+        ):
+            return user_ids
+        relationships = rel_module
+    try:
+        blocked_ids = {int(x) for x in relationships.get_all_blocked_ids(actor_id)}
+    except Exception as e:
+        logger.debug(f"typing DM block lookup failed: {e}")
+        return []
+    return [uid for uid in user_ids if int(uid) not in blocked_ids]
 
 
 @router.post(
@@ -51,40 +92,116 @@ async def trigger_typing(
 
         channel = None
         user_ids = []
+        is_server_channel = False
+        # Message routes accept a channel's linked conversation id as a URL
+        # alias for the channel id. ``channel_cid`` is the id used for the live
+        # channel gate and the channel-view-filtered audience: normally the URL
+        # id, but the real channel id when the URL carried a conversation alias.
+        channel_cid = cid
 
         # Try server channel first
         if servers_mod:
             try:
-                channel = servers_mod.get_channel(cid, current_user.user_id)
-                if channel:
-                    # Check if this is a voice channel - voice channels don't have typing indicators
-                    channel_type = getattr(channel, "channel_type", None)
-                    channel_type_str = (
-                        channel_type.value
-                        if channel_type and hasattr(channel_type, "value")
-                        else str(channel_type)
-                    )
-                    if channel_type_str in ("voice", "stage"):
-                        # Voice channels don't support typing - return success silently
-                        return SuccessResponse(success=True, message=None)
-
-                    server_id = getattr(channel, "server_id", None)
-                    if server_id:
-                        # Use channel-access-filtered recipients to avoid leaking
-                        # typing indicators to users who can't view the channel
-                        from starlette.concurrency import run_in_threadpool
-                        from src.api.websocket.handlers.presence import (
-                            _get_channel_recipients,
-                        )
-
-                        user_ids, _ = await run_in_threadpool(
-                            _get_channel_recipients, current_user.user_id, cid
-                        )
+                channel = servers_mod.get_channel(channel_cid, current_user.user_id)
             except Exception:
                 channel = None
 
+            if channel is None:
+                # get_channel/channel_exists only recognise channel ids, so a
+                # member denied channels.view on a private channel could put
+                # that channel's conversation id in the URL and fall through to
+                # the DM audience path below -- broadcasting their typing to
+                # every conversation participant. Resolve the alias
+                # membership-agnostically and re-gate on the REAL channel; a
+                # conversation with no backing channel is a genuine DM.
+                reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+                if callable(reverse):
+                    try:
+                        backing = reverse(cid)
+                    except Exception:
+                        # Cannot prove this id is a genuine DM -> fail closed.
+                        is_server_channel = True
+                        backing = None
+                    if backing is not None:
+                        # A backing row means this is a server channel, never
+                        # a DM: keep it out of the DM audience path regardless
+                        # of whether the caller can view it.
+                        is_server_channel = True
+                        try:
+                            channel_cid = int(cast(Any, backing)["id"])
+                        except (KeyError, TypeError, ValueError):
+                            channel_cid = cid
+                        else:
+                            try:
+                                channel = servers_mod.get_channel(
+                                    channel_cid, current_user.user_id
+                                )
+                            except Exception:
+                                channel = None
+
+            if channel is not None:
+                is_server_channel = True
+                # Check if this is a voice channel - voice channels don't have typing indicators
+                channel_type = getattr(channel, "channel_type", None)
+                channel_type_str = (
+                    channel_type.value
+                    if channel_type and hasattr(channel_type, "value")
+                    else str(channel_type)
+                )
+                if channel_type_str in ("voice", "stage"):
+                    # Voice channels don't support typing - return success silently
+                    return SuccessResponse(success=True, message=None)
+
+                server_id = getattr(channel, "server_id", None)
+                if server_id:
+                    # Use channel-access-filtered recipients to avoid leaking
+                    # typing indicators to users who can't view the channel.
+                    # A failure here must leave the audience EMPTY, not fall
+                    # through to the unfiltered DM participant list below.
+                    from starlette.concurrency import run_in_threadpool
+                    from src.api.websocket.handlers.presence import (
+                        _get_channel_recipients,
+                    )
+
+                    try:
+                        user_ids, _ = await run_in_threadpool(
+                            _get_channel_recipients, current_user.user_id, channel_cid
+                        )
+                    except Exception as recipient_error:
+                        logger.debug(
+                            f"typing channel audience lookup failed for {cid}: "
+                            f"{recipient_error}"
+                        )
+                        user_ids = []
+
+                    # Typing frames carry an explicit recipient list, so the
+                    # gateway router's block filter (implicit routing only)
+                    # never sees them. Channel-view permission alone is not a
+                    # block check: a blocked pair can share a server. Apply the
+                    # same two-way block gate used for DM recipients so a
+                    # blocked user cannot watch this sender's typing frames.
+                    user_ids = _filter_blocked_dm_recipients(
+                        current_user.user_id, user_ids
+                    )
+
+        if servers_mod and not is_server_channel:
+            # ``get_channel`` also returns None when the actor lost access or
+            # the lookup errored. Probe membership-agnostically before treating
+            # the id as a DM: a server channel whose viewer-filtered audience
+            # walk failed must broadcast to nobody, never to the raw
+            # conversation participants (the exact audience leak the
+            # channels.view filter exists to prevent).
+            channel_exists = getattr(servers_mod, "channel_exists", None)
+            if callable(channel_exists):
+                try:
+                    if channel_exists(channel_cid):
+                        is_server_channel = True
+                except Exception:
+                    # Cannot prove it is NOT a server channel -> fail closed.
+                    is_server_channel = True
+
         # If not a server channel, try as DM conversation
-        if not channel and messaging:
+        if not is_server_channel and messaging:
             try:
                 participants = messaging.get_participants(current_user.user_id, cid)
                 if participants:
@@ -93,6 +210,12 @@ async def trigger_typing(
                         for p in participants
                         if p.user_id != current_user.user_id
                     ]
+                    # The dispatcher takes an explicit audience, bypassing the
+                    # router's DM block filter. Apply it here so a blocked pair
+                    # never sees each other's typing frames.
+                    user_ids = _filter_blocked_dm_recipients(
+                        current_user.user_id, user_ids
+                    )
             except Exception as participant_error:
                 logger.debug(f"typing audience lookup failed: {participant_error}")
 
@@ -138,7 +261,21 @@ async def trigger_typing(
                             server_id=event_server_id,
                             channel_id=cid,
                         )
-                        await dispatcher.dispatch_event(event, user_ids)
+                        # Cross-node fan-out: a direct dispatcher call reaches
+                        # only sockets on this process and never publishes to
+                        # the cross-worker Valkey channel, so a viewer on a
+                        # sibling node misses the typing indicator. Route via
+                        # EventManager.dispatch() when the broker is available
+                        # (the dispatcher is a critical subscriber, so local
+                        # delivery is still exactly once); single-node setups
+                        # keep the direct path.
+                        from src.core import events as events_module
+                        from src.core.database import valkey_available
+
+                        if events_module.is_setup() and valkey_available():
+                            events_module.dispatch(event, user_ids=list(user_ids))
+                        else:
+                            await dispatcher.dispatch_event(event, user_ids)
                 except Exception as e:
                     logger.debug(f"Failed to dispatch typing event: {e}")
 

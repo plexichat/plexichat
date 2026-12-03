@@ -8,8 +8,11 @@ neighbouring routes already serve.
 """
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
+
+from src.core.auth.models import TokenInfo
 
 BIG = 9007199254740993  # past 2^53: a JSON number would lose precision
 
@@ -40,10 +43,10 @@ async def test_add_bookmark_stringifies_ids(monkeypatch):
     monkeypatch.setattr(bookmarks_module.api, "get_messaging", lambda: _Messaging())
 
     body = bookmarks_module.BookmarkRequest(
-        message_id=str(BIG), conversation_id=str(BIG), label="keep"
+        message_id=str(BIG), conversation_id=str(BIG), label="keep", url=None
     )
     result = await bookmarks_module.add_bookmark(
-        body, current_user=SimpleNamespace(user_id=BIG)
+        body, current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
 
     bookmark = result["bookmark"]
@@ -62,7 +65,6 @@ async def test_add_bookmark_stringifies_ids(monkeypatch):
 @pytest.mark.asyncio
 async def test_list_bookmarks_stringifies_ids(monkeypatch):
     import src.api.routes.features.bookmarks as bookmarks_module
-    import src.core.messaging.services.bookmarks as bookmarks_svc_module
 
     class _BookmarkSvc:
         def __init__(self, db, messaging=None):
@@ -80,14 +82,16 @@ async def test_list_bookmarks_stringifies_ids(monkeypatch):
                 }
             ]
 
-    monkeypatch.setattr(bookmarks_svc_module, "BookmarkService", _BookmarkSvc)
+    # Patch the name the route module imported; patching the service module
+    # leaves the already-bound reference in place and runs the real service.
+    monkeypatch.setattr(bookmarks_module, "BookmarkService", _BookmarkSvc)
     monkeypatch.setattr(bookmarks_module.api, "get_db", lambda: object())
     monkeypatch.setattr(bookmarks_module.api, "get_messaging", lambda: None)
 
     result = await bookmarks_module.list_bookmarks(
         conversation_id=None,
         limit=50,
-        current_user=SimpleNamespace(user_id=BIG),
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG)),
     )
 
     row = result["bookmarks"][0]
@@ -103,10 +107,9 @@ async def test_list_bookmarks_stringifies_ids(monkeypatch):
 @pytest.mark.asyncio
 async def test_forward_message_stringifies_ids(monkeypatch):
     import src.api.routes.features.forwarding as forwarding_module
-    import src.core.messaging.services.forwarding as forwarding_svc_module
 
     class _ForwardingSvc:
-        def __init__(self, db, messaging=None, participant_svc=None):
+        def __init__(self, db, messaging=None, participant_svc=None, servers_mod=None):
             pass
 
         def forward_message(self, user_id, message_id, target_conversation_id):
@@ -121,15 +124,22 @@ async def test_forward_message_stringifies_ids(monkeypatch):
                 "created_at": 1700000000002,
             }
 
-    monkeypatch.setattr(forwarding_svc_module, "ForwardingService", _ForwardingSvc)
+    class _DMServers:
+        """No backing server channel: the target is a genuine DM/group."""
+
+        def get_channel_by_conversation(self, conversation_id):
+            return None
+
+    monkeypatch.setattr(forwarding_module, "ForwardingService", _ForwardingSvc)
     monkeypatch.setattr(forwarding_module.api, "get_db", lambda: object())
     monkeypatch.setattr(forwarding_module.api, "get_messaging", lambda: None)
+    monkeypatch.setattr(forwarding_module.api, "get_servers", lambda: _DMServers())
 
     body = forwarding_module.ForwardMessageRequest(
         message_id=str(BIG), target_conversation_id=str(BIG)
     )
     result = await forwarding_module.forward_message(
-        body, current_user=SimpleNamespace(user_id=BIG)
+        body, current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
 
     forward = result["forward"]
@@ -149,7 +159,6 @@ async def test_forward_message_stringifies_ids(monkeypatch):
 @pytest.mark.asyncio
 async def test_scheduled_message_routes_stringify_ids(monkeypatch):
     import src.api.routes.features.scheduled_messages as scheduled_module
-    import src.core.messaging.services.scheduled as scheduled_svc_module
 
     row = {
         "id": BIG,
@@ -173,15 +182,21 @@ async def test_scheduled_message_routes_stringify_ids(monkeypatch):
         def list_scheduled_messages(self, user_id, conv_id=None, status=None, limit=50):
             return [dict(row)]
 
-    monkeypatch.setattr(scheduled_svc_module, "ScheduledMessageService", _ScheduledSvc)
+    monkeypatch.setattr(scheduled_module, "ScheduledMessageService", _ScheduledSvc)
     monkeypatch.setattr(scheduled_module.api, "get_db", lambda: object())
     monkeypatch.setattr(scheduled_module.api, "get_messaging", lambda: None)
+    # The live-view gate has its own suite; this test pins id stringification.
+    monkeypatch.setattr(
+        scheduled_module,
+        "_filter_scheduled_by_live_view",
+        lambda rows, user_id: rows,
+    )
 
     body = scheduled_module.ScheduledMessageRequest(
         conversation_id=str(BIG), content="later", scheduled_at=1700000000003
     )
     created = await scheduled_module.create_scheduled_message(
-        body, current_user=SimpleNamespace(user_id=BIG)
+        body, current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
     assert created["scheduled_message"]["id"] == str(BIG)
     assert isinstance(created["scheduled_message"]["id"], str)
@@ -195,7 +210,7 @@ async def test_scheduled_message_routes_stringify_ids(monkeypatch):
         conversation_id=None,
         status=None,
         limit=50,
-        current_user=SimpleNamespace(user_id=BIG),
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG)),
     )
     first = listed["scheduled_messages"][0]
     assert first["id"] == str(BIG)
@@ -207,7 +222,6 @@ async def test_scheduled_message_routes_stringify_ids(monkeypatch):
 @pytest.mark.asyncio
 async def test_last_chat_routes_stringify_ids(monkeypatch):
     import src.api.routes.features.last_chat as last_chat_module
-    import src.core.messaging.services.last_chat as last_chat_svc_module
 
     state = {
         "conversation_id": BIG,
@@ -231,7 +245,7 @@ async def test_last_chat_routes_stringify_ids(monkeypatch):
         def get_recent_chats(self, user_id, limit=10):
             return [dict(state)]
 
-    monkeypatch.setattr(last_chat_svc_module, "LastChatService", _LastChatSvc)
+    monkeypatch.setattr(last_chat_module, "LastChatService", _LastChatSvc)
     monkeypatch.setattr(last_chat_module.api, "get_db", lambda: object())
     monkeypatch.setattr(last_chat_module.api, "get_messaging", lambda: None)
 
@@ -239,7 +253,7 @@ async def test_last_chat_routes_stringify_ids(monkeypatch):
         conversation_id=str(BIG), last_message_id=str(BIG), scroll_position=0
     )
     saved = await last_chat_module.save_last_chat(
-        body, current_user=SimpleNamespace(user_id=BIG)
+        body, current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
     assert saved["last_chat"]["conversation_id"] == str(BIG)
     assert isinstance(saved["last_chat"]["conversation_id"], str)
@@ -248,13 +262,15 @@ async def test_last_chat_routes_stringify_ids(monkeypatch):
     assert saved["last_chat"]["updated_at"] == 1700000000005
 
     current = await last_chat_module.get_last_chat(
-        current_user=SimpleNamespace(user_id=BIG)
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
+    assert current is not None
+    assert current["last_chat"] is not None
     assert current["last_chat"]["conversation_id"] == str(BIG)
     assert isinstance(current["last_chat"]["conversation_id"], str)
 
     recent = await last_chat_module.get_recent_chats(
-        limit=10, current_user=SimpleNamespace(user_id=BIG)
+        limit=10, current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG))
     )
     assert recent["recent_chats"][0]["conversation_id"] == str(BIG)
     assert isinstance(recent["recent_chats"][0]["conversation_id"], str)
@@ -294,7 +310,7 @@ async def test_thread_message_routes_stringify_ids(monkeypatch):
         limit=50,
         before_id=None,
         after_id=None,
-        current_user=SimpleNamespace(user_id=BIG),
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG)),
     )
     assert listed[0]["id"] == str(BIG)
     assert isinstance(listed[0]["id"], str)
@@ -310,7 +326,7 @@ async def test_thread_message_routes_stringify_ids(monkeypatch):
     sent = await threads_module.send_thread_message(
         str(BIG),
         threads_module.ThreadMessageRequest(content="hello"),
-        current_user=SimpleNamespace(user_id=BIG),
+        current_user=cast(TokenInfo, SimpleNamespace(user_id=BIG)),
     )
     assert sent["id"] == str(BIG)
     assert isinstance(sent["id"], str)

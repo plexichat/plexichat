@@ -1,12 +1,25 @@
 from ..models import Notification, PushPayload, MentionType
 
 
-from typing import Optional
+from typing import Any, Dict, Optional, cast
 
 import utils.logger as logger
 from src.core.events.snowflakes import stringify_snowflake_ids
 
+from .helpers import sanitize_push_title_text
 from .protocol import NotificationProtocol
+
+
+# Bound the IN clauses used to resolve a whole push batch at once. One bind
+# variable per notification would cross SQLite's variable cap for a large
+# @everyone fan-out; this is the same chunk size the notification settings
+# bulk lookups use.
+_PUSH_BULK_CHUNK_SIZE = 500
+
+
+def _push_id_chunks(ids):
+    for start in range(0, len(ids), _PUSH_BULK_CHUNK_SIZE):
+        yield ids[start : start + _PUSH_BULK_CHUNK_SIZE]
 
 
 # Push-token at-rest cryptography.
@@ -140,20 +153,65 @@ class PushMixin(NotificationProtocol):
     def deliver_push_notifications(self, notifications) -> int:
         """Best-effort mobile/web push delivery for created notifications.
 
-        Builds each payload via :meth:`prepare_push_payload` and feeds it
-        into ``PushManager.send_push``. Every failure is logged, never
-        raised — push must not affect the message-send path.
+        Enrichment (author name + unread badge) used to be resolved inside
+        ``prepare_push_payload`` once per notification: a batch of N rows cost
+        2N reads. Resolve those two lookups once for the whole batch instead,
+        keyed strictly by the ids present in it. Every failure below is still
+        logged and never raised — push must not affect the message-send path.
         """
         manager = self._get_push_manager()
         if manager is None:
             return 0
 
-        sent = 0
-        for notification in notifications[: self.PUSH_DELIVERY_BATCH_LIMIT]:
+        batch = [
+            n
+            for n in list(notifications)[: self.PUSH_DELIVERY_BATCH_LIMIT]
+            if n is not None
+        ]
+        if not batch:
+            return 0
+
+        # SECURITY: this batch is a SNAPSHOT of notifications created
+        # earlier -- the fan-out and the device-delivery job both run on
+        # the bounded background dispatcher. A recipient can lose
+        # channels.view (kick, role revoke, channel override) between
+        # creation and delivery, and the push payload carries the private
+        # content preview. Re-authorize every channel-scoped recipient
+        # LIVE at the delivery boundary. Fail closed: with no permission
+        # authority an unverifiable audience gets no device push.
+        batch = self._filter_push_recipients_by_live_access(batch)
+        if not batch:
+            return 0
+
+        sender_names = self._get_push_sender_names(n.author_id for n in batch)
+        unread_mentions = self._get_push_unread_mention_counts(n.user_id for n in batch)
+
+        # Device-token lookup N+1: ``send_push`` used to issue one
+        # ``SELECT * FROM push_tokens WHERE user_id = ?`` per recipient, so
+        # a role/@everyone fan-out paid up to PUSH_DELIVERY_BATCH_LIMIT
+        # identical reads. Hydrate the whole batch with one bounded IN
+        # pass keyed strictly by recipient id, then hand each user only
+        # their own devices. A manager without the bulk API, or a failed
+        # prefetch, keeps the exact per-user fallback so no push is lost.
+        tokens_by_user: dict = {}
+        bulk_tokens = getattr(manager, "get_user_tokens_bulk", None)
+        if callable(bulk_tokens):
             try:
-                if notification is None:
-                    continue
-                payload = self.prepare_push_payload(notification)
+                tokens_by_user = cast(
+                    Dict[Any, Any], bulk_tokens([n.user_id for n in batch]) or {}
+                )
+            except Exception as e:
+                logger.debug(f"Bulk push-token hydration failed: {e}")
+                tokens_by_user = {}
+
+        sent = 0
+        for notification in batch:
+            try:
+                payload = self._build_push_payload(
+                    notification,
+                    sender_name=sender_names.get(notification.author_id, "Someone"),
+                    badge_count=unread_mentions.get(notification.user_id, 0),
+                )
                 if payload is None:
                     continue
                 sent += manager.send_push(
@@ -164,6 +222,7 @@ class PushMixin(NotificationProtocol):
                     badge=payload.badge_count,
                     sound=payload.sound,
                     priority=payload.priority,
+                    tokens=tokens_by_user.get(notification.user_id),
                 )
             except Exception as e:
                 logger.warning(
@@ -171,6 +230,90 @@ class PushMixin(NotificationProtocol):
                     f"{getattr(notification, 'id', '?')}: {e}"
                 )
         return sent
+
+    def _filter_push_recipients_by_live_access(self, notifications):
+        """Drop recipients who no longer may view their notification channel.
+
+        Only channel-scoped notifications (both ``server_id`` and
+        ``channel_id`` present) are re-checked; DM/group notifications are
+        already scoped to conversation participants when created and carry
+        no channel to authorize against. A recipient whose ``channels.view``
+        check raises is excluded (fail closed), so a broken permission
+        store can never silently grant a device push carrying a preview.
+        """
+        scoped = [
+            n
+            for n in notifications
+            if getattr(n, "server_id", None) is not None
+            and getattr(n, "channel_id", None) is not None
+        ]
+        if not scoped:
+            return notifications
+
+        servers = getattr(self, "_servers", None)
+        has_permission = getattr(servers, "has_permission", None)
+        if not callable(has_permission):
+            logger.warning(
+                "Push delivery skipped for channel-scoped notifications: "
+                "no channel permission authority available"
+            )
+            return []
+
+        allowed = []
+        for n in notifications:
+            sid = getattr(n, "server_id", None)
+            cid = getattr(n, "channel_id", None)
+            if sid is None or cid is None:
+                allowed.append(n)
+                continue
+            try:
+                if has_permission(n.user_id, sid, "channels.view", cid):
+                    allowed.append(n)
+                else:
+                    logger.debug(
+                        f"Suppressing push for {n.user_id}: no live "
+                        f"channels.view on channel {cid}"
+                    )
+            except Exception as e:
+                logger.debug(
+                    f"Push recipient access check failed for "
+                    f"{getattr(n, 'user_id', '?')}: {e}"
+                )
+        return allowed
+
+    def _get_push_sender_names(self, author_ids) -> dict:
+        """Resolve author display names for a batch in bounded IN reads."""
+        names = {}
+        ids = list(dict.fromkeys(a for a in author_ids if a is not None))
+        for chunk in _push_id_chunks(ids):
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = self._db.fetch_all(
+                f"SELECT id, username FROM auth_users WHERE id IN ({placeholders})",
+                tuple(chunk),
+            )
+            for row in rows or []:
+                names[row["id"]] = row["username"]
+        return names
+
+    def _get_push_unread_mention_counts(self, user_ids) -> dict:
+        """Resolve unread mention badges for a batch in bounded IN reads.
+
+        Grouping by ``user_id`` keeps every badge user-scoped and derived from
+        exactly the same read-state counters the single-item path uses, so a
+        batched payload cannot pick up another user's badge.
+        """
+        counts = {}
+        ids = list(dict.fromkeys(u for u in user_ids if u is not None))
+        for chunk in _push_id_chunks(ids):
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = self._db.fetch_all(
+                "SELECT user_id, COALESCE(SUM(mention_count), 0) AS mentions "
+                f"FROM notif_unread WHERE user_id IN ({placeholders}) GROUP BY user_id",
+                tuple(chunk),
+            )
+            for row in rows or []:
+                counts[row["user_id"]] = row["mentions"]
+        return counts
 
     def _deliver_push_safely(self, notifications) -> None:
         try:
@@ -204,10 +347,16 @@ class PushMixin(NotificationProtocol):
             if is_sync_notification_dispatch():
                 _deliver_batch()
                 return
-            if not get_notification_dispatcher().submit(_deliver_batch):
+            # De-dupe by the exact notification set: repeated scheduling of the
+            # same batch must not enqueue duplicate push deliveries.
+            batch_key = (
+                "push-batch",
+                tuple(sorted(str(getattr(n, "id", "")) for n in batch)),
+            )
+            if not get_notification_dispatcher().submit(_deliver_batch, key=batch_key):
                 logger.debug(
-                    "Notification dispatch queue full; dropped push batch "
-                    f"of {len(batch)} notification(s)"
+                    "Notification dispatch queue full or duplicate; dropped "
+                    f"push batch of {len(batch)} notification(s)"
                 )
         except Exception as e:
             logger.debug(f"Failed to schedule push delivery: {e}")
@@ -227,13 +376,30 @@ class PushMixin(NotificationProtocol):
             logger.debug(f"Push delivery shutdown drain failed: {e}")
 
     def prepare_push_payload(self, notification: Notification) -> PushPayload:
-        sender_name = "Someone"
-        row = self._db.fetch_one(
-            "SELECT username FROM auth_users WHERE id = ?", (notification.author_id,)
-        )
-        if row:
-            sender_name = row["username"]
+        """Build one payload, resolving its enrichment with scoped lookups.
 
+        Direct callers keep the historical two-read behaviour. Batch delivery
+        uses :meth:`_build_push_payload` with preloaded values instead so it
+        does not pay those reads once per notification.
+        """
+        sender_names = self._get_push_sender_names([notification.author_id])
+        unread_mentions = self._get_push_unread_mention_counts([notification.user_id])
+        return self._build_push_payload(
+            notification,
+            sender_name=sender_names.get(notification.author_id, "Someone"),
+            badge_count=unread_mentions.get(notification.user_id, 0),
+        )
+
+    def _build_push_payload(
+        self, notification: Notification, *, sender_name: str, badge_count: int
+    ) -> PushPayload:
+        # Names are not markup. Bot usernames are derived from application
+        # titles (which permit markdown punctuation) and are inserted into
+        # auth_users without validate_username(), so a hostile name can reach
+        # this title verbatim. Fail closed: strip control/format characters
+        # and the characters that build inline links or HTML tags before any
+        # interpolation, for both the batched and single-item paths.
+        sender_name = sanitize_push_title_text(sender_name) or "Someone"
         if notification.mention_type == MentionType.USER:
             title = f"{sender_name} mentioned you"
         elif notification.mention_type == MentionType.ROLE:
@@ -244,8 +410,6 @@ class PushMixin(NotificationProtocol):
             title = f"{sender_name} mentioned @here"
         else:
             title = f"New mention from {sender_name}"
-
-        unread = self.get_unread_count(notification.user_id)
 
         # Ids must cross to the device as decimal strings. FCM and APNs
         # coerce ``data`` values with ``str(...)``, but the Web Push path
@@ -269,7 +433,7 @@ class PushMixin(NotificationProtocol):
                     "mention_type": notification.mention_type.value,
                 }
             ),
-            badge_count=unread.mention_count,
+            badge_count=badge_count,
             sound="default",
             priority="high",
         )

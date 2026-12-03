@@ -14,7 +14,11 @@ from typing import List, Dict, Any, Optional
 
 import utils.logger as logger
 from src.core.database import Database
-from src.core.security.hardening import require_identifier
+from src.core.database.builder.sql_safety import (
+    bounded_sql_int,
+    sql_identifier,
+    sql_placeholders,
+)
 
 
 def _db_identity(db: Database) -> tuple:
@@ -22,7 +26,14 @@ def _db_identity(db: Database) -> tuple:
     cfg = getattr(db, "config", None) or {}
     db_type = getattr(db, "type", None) or str(cfg.get("type", "unknown"))
     if db_type == "sqlite":
-        path = os.path.abspath(os.path.expanduser(str(cfg.get("path", ""))))
+        # realpath, not abspath: clone_table() DELETEs every target row before
+        # copying. A symlinked alias of the source file (e.g. a maintenance
+        # symlink pointing at the live DB) would compare as a *different* path
+        # under abspath and pass this guard, then clone against the very same
+        # file and wipe the source. Resolve symlinks so aliases collapse to one
+        # identity. (Hardlinks remain indistinguishable by path; operators must
+        # not point a clone target at a hardlink of the live database.)
+        path = os.path.realpath(os.path.expanduser(str(cfg.get("path", ""))))
         return ("sqlite", path)
     pg = cfg.get("postgres", {}) or {}
     return (
@@ -35,6 +46,21 @@ def _db_identity(db: Database) -> tuple:
 
 class DataCloner:
     """Handles cloning data from one database instance to another."""
+
+    _MAX_BATCH_SIZE = 100_000
+
+    @property
+    def batch_size(self) -> int:
+        return self._batch_size
+
+    @batch_size.setter
+    def batch_size(self, value) -> None:
+        # A zero/negative batch makes the LIMIT/OFFSET clone loop spin forever
+        # (SQLite reads a negative LIMIT as "unlimited"), and an enormous one
+        # turns one execute_many into an unbounded single transaction.
+        self._batch_size = bounded_sql_int(
+            value, "batch_size", minimum=1, maximum=self._MAX_BATCH_SIZE
+        )
 
     def __init__(self, source_db: Database, target_db: Database):
         """
@@ -141,17 +167,20 @@ class DataCloner:
             Stats for the cloning operation
         """
         # The table name is interpolated into PRAGMA/COUNT/DELETE/INSERT below,
-        # none of which accept placeholders; refuse anything that is not a
-        # plain identifier before it reaches the first statement.
-        require_identifier(table_name, "table name")
+        # none of which accept placeholders; the shared require_identifier rule
+        # (via sql_identifier) refuses anything that is not a plain identifier
+        # before it reaches the first statement.
+        table_name = sql_identifier(table_name, "table name")
         start_time = time.time()
         logger.info(f"Cloning table: {table_name}")
 
         # 1. Get column information from source
         if self.source.type == "sqlite":
-            # Sanitize table name for PRAGMA (not parameterized)
-            safe_table = f"`{table_name}`"
-            columns_info = self.source.fetch_all(f"PRAGMA table_info({safe_table})")
+            # PRAGMA cannot take a placeholder; the name is validated and
+            # backtick-quoted by the shared SQL helper.
+            columns_info = self.source.fetch_all(
+                f"PRAGMA table_info({sql_identifier(table_name, 'table name', quote='`')})"
+            )
             column_names = [row["name"] for row in columns_info]
         else:
             # Postgres info_schema
@@ -160,6 +189,11 @@ class DataCloner:
                 (table_name,),
             )
             column_names = [row["column_name"] for row in columns_info]
+
+        # Column names are quoted (not parameterized) in cols_str/order_col
+        # below. A source schema carrying a backtick or quote in a column name
+        # could otherwise break out of the quoting, so constrain them too.
+        column_names = [sql_identifier(c, "column name") for c in column_names]
 
         if not column_names:
             logger.warning(f"No columns found for table {table_name}, skipping.")
@@ -173,7 +207,9 @@ class DataCloner:
         # nondeterministic, so rows can be skipped or duplicated across
         # pages when the source changes mid-clone. Prefer ``id`` (present
         # on virtually every app table), falling back to the first column.
-        order_col = self._quote_ident("id" if "id" in column_names else column_names[0])
+        order_key = "id" if "id" in column_names else column_names[0]
+        order_quote = '"' if self.target.type == "postgres" else "`"
+        order_col = sql_identifier(order_key, "order column", quote=order_quote)
 
         if total_rows == 0:
             logger.info(f"Table {table_name} is empty, skipping data copy.")
@@ -191,12 +227,10 @@ class DataCloner:
             self.target.execute(f"DELETE FROM {table_name}")
 
             rows_copied = 0
-            placeholders = ", ".join(["?"] * len(column_names))
+            placeholders = sql_placeholders(len(column_names))
+            quote = '"' if self.target.type == "postgres" else "`"
             cols_str = ", ".join(
-                [
-                    f'"{c}"' if self.target.type == "postgres" else f"`{c}`"
-                    for c in column_names
-                ]
+                sql_identifier(c, "column name", quote=quote) for c in column_names
             )
             insert_sql = (
                 f"INSERT INTO {table_name} ({cols_str}) VALUES ({placeholders})"
@@ -248,8 +282,13 @@ class DataCloner:
         # 5. Reset sequence for PostgreSQL if it has a serial ID
         if self.target.type == "postgres" and "id" in column_names:
             try:
+                # The table name is a *value* argument to pg_get_serial_sequence
+                # and can be a bind parameter. Only the FROM-clause object name
+                # must stay interpolated (identifiers cannot be bound).
                 self.target.execute(
-                    f"SELECT setval(pg_get_serial_sequence('{table_name}', 'id'), COALESCE(MAX(id), 1)) FROM {table_name}"
+                    "SELECT setval(pg_get_serial_sequence(?, 'id'), "
+                    f"COALESCE(MAX(id), 1)) FROM {table_name}",
+                    (table_name,),
                 )
                 logger.debug(f"  Reset sequence for {table_name}.id")
             except Exception as e:
@@ -345,8 +384,14 @@ class DataCloner:
         # Any other modules that have custom initialization logic should go here
 
     def _quote_ident(self, ident: str) -> str:
-        """Quote an identifier for the target dialect."""
-        return f'"{ident}"' if self.target.type == "postgres" else f"`{ident}`"
+        """Quote a validated identifier for the target dialect.
+
+        Retained for callers outside this module; internally SQL construction
+        uses ``sql_identifier`` directly so the validation is visible at the
+        point of interpolation.
+        """
+        quote = '"' if self.target.type == "postgres" else "`"
+        return sql_identifier(ident, "identifier", quote=quote)
 
     def _content_signature(self, db, table: str, limit: int = 50_000) -> Optional[str]:
         """Deterministic digest of up to ``limit`` rows in key order.
@@ -359,13 +404,14 @@ class DataCloner:
         Returns None when the table is empty (an empty table matches any
         empty table).
         """
+        table = sql_identifier(table, "table name")
         first = db.fetch_one(f"SELECT * FROM {table} LIMIT 1")
         if not first:
             return None
         column_names = list(first.keys())
         order_key = "id" if "id" in column_names else column_names[0]
         quote = '"' if db.type == "postgres" else "`"
-        order_col = f"{quote}{order_key}{quote}"
+        order_col = sql_identifier(order_key, "order column", quote=quote)
         digest = hashlib.sha256()
         seen = 0
         offset = 0
@@ -402,6 +448,7 @@ class DataCloner:
         verified_count = 0
 
         for table in self._stats.keys():
+            table = sql_identifier(table, "table name")
             s_count = self.source.fetch_one(f"SELECT COUNT(*) as count FROM {table}")[
                 "count"
             ]

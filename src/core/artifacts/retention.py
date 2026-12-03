@@ -17,10 +17,15 @@ import time
 from typing import Any, Dict, Optional
 
 import utils.config as config_utils
+from src.core.security.hardening import HardeningViolation, bounded_int
 import utils.logger as logger
 
 
-def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
+def purge_expired(
+    db: Any,
+    config: Optional[Dict[str, Any]] = None,
+    actor_id: Any = None,
+) -> int:
     """Delete artifacts whose retention window has elapsed.
 
     ``config`` controls ``default_retention_days`` and
@@ -39,6 +44,9 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
     Args:
         db: A connected database instance.
         config: Optional artifacts config dict.
+        actor_id: Authenticated actor that requested the purge, when one
+            exists (the admin route). Background cycles leave it unset and
+            are recorded under the ``system`` actor.
 
     Returns:
         The number of artifact rows removed.
@@ -63,6 +71,7 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
                 logger.warning(f"Failed to purge artifact {row['id']}: {exc}")
         if removed:
             logger.info(f"Purged {removed} expired artifact(s)")
+            _audit_purge(removed, now, actor_id)
         return removed
     except Exception as e:  # pragma: no cover - defensive
         logger.error(f"Failed to purge expired artifacts: {e}", exc_info=True)
@@ -72,6 +81,78 @@ def purge_expired(db: Any, config: Optional[Dict[str, Any]] = None) -> int:
 def _now_ms() -> int:
     """Current epoch timestamp in milliseconds."""
     return int(time.time() * 1000)
+
+
+def _server_authoritative_actor(fallback: Any) -> Any:
+    """Return the identity the server authenticated for this request.
+
+    ``purge_expired`` is also reachable directly from module-level callers,
+    so its ``actor_id`` argument is caller-controlled. A forged value would
+    attribute a privileged bulk artifact deletion to the wrong principal in
+    the tamper-evident audit trail. Prefer the identity the auth middleware
+    bound to this request; keep the explicit value only for non-request
+    callers (background cycles, workers and test doubles). This mirrors the
+    pin/unpin and reaction-removal audit sinks.
+    """
+    try:
+        from src.core.admin.logging import (
+            _server_authoritative_actor as _resolve_actor,
+        )
+
+        return _resolve_actor(fallback)
+    except Exception:  # pragma: no cover - core import-cycle guard
+        pass
+    try:
+        from src.api.middleware.request_context import current_context
+
+        ctx = current_context()
+        if ctx is None:
+            return fallback
+        user = getattr(ctx, "user", None)
+        if user is None:
+            return fallback
+        user_id = getattr(user, "user_id", None)
+        if user_id is None or isinstance(user_id, bool):
+            return fallback
+        actor = int(user_id)
+    except Exception:  # pragma: no cover - unwired dependency
+        return fallback
+    return actor if actor > 0 else fallback
+
+
+def _audit_purge(removed: int, cutoff_ms: int, actor_id: Any = None) -> None:
+    """Append tamper-evident evidence of a completed artifact purge.
+
+    A retention purge destroys rows (and cascaded media) across the whole
+    instance. The unstructured info line above can be edited or removed by
+    anyone who can write the process logs, so on its own it is not evidence.
+    Record the operation through the shared append-only, HMAC-chained audit
+    store so an investigator can prove the purge ran, which actor (or the
+    background system identity) requested it, how many rows were removed, and
+    the server-computed eligibility cutoff. No caller-controlled value or
+    artifact payload is written to the chain.
+
+    A failed append is reported as a bounded, secret-safe warning but never
+    turns a successful purge into a failed one: scheduled cleanup stays
+    resilient while the audit failure itself remains visible.
+    """
+    try:
+        from src.core.telemetry.audit import AuditChain
+
+        # The actor is a privileged audit field: bind it to the identity the
+        # server authenticated for this request instead of trusting the
+        # caller-supplied argument. Non-request callers keep their value.
+        audit_actor = _server_authoritative_actor(actor_id)
+        AuditChain().append(
+            action="artifact.retention_purge",
+            actor_id=audit_actor if audit_actor is not None else "system",
+            target_type="artifact",
+            details={"purged": removed, "cutoff_ms": cutoff_ms},
+        )
+    except Exception as exc:
+        from src.core.security.audit import safe_log_line
+
+        logger.warning(safe_log_line("retention.purge.audit_failed", exc))
 
 
 def _get_artifacts_config(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -88,6 +169,7 @@ def resolve_retention_days(
     server_id: Any,
     config: Optional[Dict[str, Any]] = None,
     db: Any = None,
+    override_cache: Optional[dict] = None,
 ) -> Optional[int]:
     """Resolve the effective retention period (days) for a server.
 
@@ -108,30 +190,47 @@ def resolve_retention_days(
     allow_override = bool(artifacts_cfg.get("allow_per_server_override", False))
 
     if server_id is not None and allow_override:
-        if db is None:
-            db = _resolve_db(config)
-        if db is not None:
-            try:
-                row = db.fetch_one(
-                    "SELECT retention_days FROM server_artifact_settings "
-                    "WHERE server_id = ?",
-                    (server_id,),
-                )
-                if row is not None:
-                    raw = row.get("retention_days")
-                    if raw is None:
-                        return None
-                    try:
-                        days = int(raw)
-                    except (TypeError, ValueError):
-                        days = None
-                    if days is not None and days > 0:
-                        return days
-            except Exception as e:
-                logger.warning(
-                    f"resolve_retention_days: failed to read server override "
-                    f"for server {server_id}: {e}"
-                )
+        try:
+            cache_key = int(server_id)
+        except (TypeError, ValueError):
+            cache_key = None
+        cached = (
+            override_cache.get(cache_key, _MISSING)
+            if override_cache is not None and cache_key is not None
+            else _MISSING
+        )
+        if cached is not _MISSING:
+            # Primed by the bulk backfill: no per-server DB read needed.
+            if cached is _NO_RETENTION_OVERRIDE:
+                pass  # no override row -> global default below
+            elif cached is None:
+                return None  # explicit "never expire" override
+            else:
+                bounded = _bounded_retention_days(cached)
+                if bounded is not None:
+                    return bounded
+        else:
+            if db is None:
+                db = _resolve_db(config)
+            if db is not None:
+                try:
+                    row = db.fetch_one(
+                        "SELECT retention_days FROM server_artifact_settings "
+                        "WHERE server_id = ?",
+                        (server_id,),
+                    )
+                    if row is not None:
+                        raw = row.get("retention_days")
+                        if raw is None:
+                            return None
+                        bounded = _bounded_retention_days(raw)
+                        if bounded is not None:
+                            return bounded
+                except Exception as e:
+                    logger.warning(
+                        f"resolve_retention_days: failed to read server override "
+                        f"for server {server_id}: {e}"
+                    )
 
     default_days = artifacts_cfg.get("default_retention_days")
     if default_days is None:
@@ -141,13 +240,7 @@ def resolve_retention_days(
         default_days = evaluation_ttl_days(artifacts_cfg)
         if default_days is None:
             return None
-    try:
-        days = int(default_days)
-    except (TypeError, ValueError):
-        return None
-    if days <= 0:
-        return None
-    return days
+    return _bounded_retention_days(default_days)
 
 
 def _resolve_db(config: Optional[Dict[str, Any]] = None) -> Any:
@@ -169,8 +262,85 @@ def _resolve_db(config: Optional[Dict[str, Any]] = None) -> Any:
     return None
 
 
+_MAX_RETENTION_DAYS = 36500  # a century; anything larger is a typo or abuse
+
+
+def _bounded_retention_days(value: Any) -> Optional[int]:
+    """Return a positive retention day count within a sane ceiling, else None."""
+    try:
+        return bounded_int(
+            value, "retention days", minimum=1, maximum=_MAX_RETENTION_DAYS
+        )
+    except HardeningViolation:
+        return None
+
+
 def _seconds_per_day() -> int:
     return 86400
+
+
+# Bound each ``server_artifact_settings`` IN (...) read. A cleanup cycle can
+# span many artifacts/servers; an unbounded placeholder list is not acceptable.
+_RETENTION_OVERRIDE_CHUNK = 500
+
+# ``override_cache`` sentinels. ``_NO_RETENTION_OVERRIDE`` means a bulk chunk
+# covered this server and found no row (fall through to the global default);
+# absence from the cache means the chunk failed and the original per-server
+# SELECT must still run as a fallback.
+_MISSING = object()
+_NO_RETENTION_OVERRIDE = object()
+
+
+def _load_retention_overrides(server_ids, config=None, db=None) -> dict:
+    """Bulk-load per-server retention overrides in bounded IN chunks.
+
+    Returns ``{server_id: raw_retention_days}`` for servers with an override row
+    and ``{server_id: _NO_RETENTION_OVERRIDE}`` for covered servers with no row.
+    Servers whose chunk read failed are absent, so ``resolve_retention_days``
+    keeps its original per-server SELECT for them. With per-server overrides
+    disabled no query is issued (matching the single-item resolver).
+    """
+    artifacts_cfg = _get_artifacts_config(config)
+    if not bool(artifacts_cfg.get("allow_per_server_override", False)):
+        return {}
+    if db is None:
+        db = _resolve_db(config)
+    if db is None:
+        return {}
+    try:
+        ids = sorted({int(s) for s in server_ids if s is not None})
+    except (TypeError, ValueError):
+        return {}
+    if not ids:
+        return {}
+    wanted = set(ids)
+    overrides: dict = {}
+    for start in range(0, len(ids), _RETENTION_OVERRIDE_CHUNK):
+        chunk = ids[start : start + _RETENTION_OVERRIDE_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = db.fetch_all(
+                "SELECT server_id, retention_days FROM server_artifact_settings "
+                f"WHERE server_id IN ({placeholders})",
+                tuple(chunk),
+            )
+        except Exception as e:
+            logger.warning(f"_load_retention_overrides: bulk override read failed: {e}")
+            continue
+        seen = set()
+        for row in rows or []:
+            try:
+                sid = int(row["server_id"])
+            except (TypeError, ValueError, KeyError, IndexError):
+                continue
+            if sid not in wanted:
+                continue
+            overrides[sid] = row.get("retention_days")
+            seen.add(sid)
+        for sid in chunk:
+            if sid not in seen:
+                overrides[sid] = _NO_RETENTION_OVERRIDE
+    return overrides
 
 
 def _parse_policy_days(policy: Any) -> Optional[int]:
@@ -182,7 +352,7 @@ def _parse_policy_days(policy: Any) -> Optional[int]:
             days = int(policy)
         except (TypeError, ValueError):
             return None
-        return days if days > 0 else None
+        return _bounded_retention_days(days)
     if isinstance(policy, str):
         text = policy.strip()
         if not text:
@@ -204,7 +374,7 @@ def _parse_policy_days(policy: Any) -> Optional[int]:
             days = int(raw)
         except (TypeError, ValueError):
             return None
-        return days if days > 0 else None
+        return _bounded_retention_days(days)
     if isinstance(policy, dict):
         raw = policy.get("days")
         if raw is None:
@@ -213,7 +383,7 @@ def _parse_policy_days(policy: Any) -> Optional[int]:
             days = int(raw)
         except (TypeError, ValueError):
             return None
-        return days if days > 0 else None
+        return _bounded_retention_days(days)
     return None
 
 
@@ -255,6 +425,18 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
         return 0
 
     per_day_ms = _seconds_per_day() * 1000
+    # Prime every per-server override in one bounded bulk read instead of letting
+    # resolve_retention_days issue one ``server_artifact_settings`` SELECT per
+    # artifact (an N+1 across a cleanup cycle spanning many servers).
+    override_cache = _load_retention_overrides(
+        (
+            row.get("server_id")
+            for row in rows
+            if _parse_policy_days(row.get("retention_policy")) is None
+        ),
+        config,
+        db,
+    )
     pending: list = []
     for row in rows:
         artifact_id = row.get("id")
@@ -266,7 +448,9 @@ def _apply_retention_windows(db: Any, config: Optional[Dict[str, Any]] = None) -
 
         policy_days = _parse_policy_days(policy)
         if policy_days is None:
-            policy_days = resolve_retention_days(server_id, config, db)
+            policy_days = resolve_retention_days(
+                server_id, config, db, override_cache=override_cache
+            )
         if policy_days is None or policy_days <= 0:
             continue
 
@@ -315,6 +499,11 @@ class RetentionCleanupJob:
     the configured interval and performs a cleanup cycle. The cycle first applies
     retention windows to artifacts that have a policy but no ``expires_at``, then
     purges rows whose window has elapsed (unless ``purge_expired`` is disabled).
+
+    Suite Stash ticket/item cleanup is deliberately NOT performed here: the
+    dedicated, capability-gated ``StashCleanupJob`` owns it (including media
+    object deletion via its wired fallback manager). Doing it in both daemons
+    doubled the Stash full-table scans on every interval tick.
     """
 
     def __init__(self, db: Any, config: Optional[Dict[str, Any]] = None) -> None:
@@ -382,24 +571,6 @@ class RetentionCleanupJob:
         """
         target_db = db if db is not None else self._db
         applied = _apply_retention_windows(target_db, self._config)
-        suite_tickets = 0
-        suite_purged = 0
-        try:
-            # Reuse this existing scheduled cleanup worker rather than creating
-            # a second daemon solely for Stash tickets. Missing Suite tables are
-            # expected on older installations and are handled as a no-op.
-            from src.core.suite.stash import StashManager
-
-            stash = StashManager(target_db)
-            suite_tickets = stash.cleanup_expired_tickets()
-            retention_cfg = (
-                _get_artifacts_config(self._config).get("retention", {}) or {}
-            )
-            suite_purged = stash.purge_deleted_items(
-                retention_cfg.get("suite_deleted_retention_days", 30)
-            )
-        except Exception as exc:
-            logger.debug("Suite ticket cleanup skipped: %s", exc)
         purged = 0
         if self._purge_enabled():
             purged = purge_expired(target_db, self._config)
@@ -408,12 +579,7 @@ class RetentionCleanupJob:
                 "Retention purge disabled (purge_expired=False): "
                 "skipping deletion, only applying windows"
             )
-        return {
-            "applied": applied,
-            "purged": purged,
-            "suite_tickets": suite_tickets,
-            "suite_purged": suite_purged,
-        }
+        return {"applied": applied, "purged": purged}
 
     def _run_forever(self) -> None:
         interval = self._interval_seconds()

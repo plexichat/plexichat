@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 import utils.logger as logger
 from src.core.events.snowflakes import stringify_snowflake_ids
 
+from src.api.websocket.boundaries import subscription_allowed
+from src.api.websocket.subscription_index import SubscriptionIndex
 from src.api.websocket.opcodes import GatewayOpcode
 from src.api.websocket.connection import Connection
 
@@ -40,19 +42,48 @@ class SumSubscriptionRegistry:
         # subscriptions belonging to another tab.
         self._connection_subs: Dict[str, Set[int]] = {}
         self._connection_users: Dict[str, int] = {}
+        # (user_id, workbook_id) -> number of that user's connections holding
+        # the subscription. O(1) "last tab" check; replaces a full scan of
+        # _connection_subs on every unsubscribe.
+        self._index = SubscriptionIndex()
         self._lock = threading.Lock()
+
+    def connection_count(self, user_id: int, workbook_id: int) -> int:
+        """Number of ``user_id``'s connections subscribed to ``workbook_id``."""
+        with self._lock:
+            return self._index.count(user_id, workbook_id)
 
     def subscribe(
         self, user_id: int, workbook_id: int, connection_id: Optional[str] = None
-    ) -> None:
-        """Subscribe a user/connection to a workbook."""
+    ) -> bool:
+        """Subscribe a user/connection to a workbook.
+
+        Returns False (and does nothing) when the connection is already at its
+        subscription cap and this is a new workbook.
+        """
         with self._lock:
-            self._subs.setdefault(int(workbook_id), set()).add(int(user_id))
+            wid = int(workbook_id)
+            uid = int(user_id)
+            held = (
+                self._connection_subs.get(connection_id, set())
+                if connection_id
+                else set()
+            )
+            if connection_id and not subscription_allowed(len(held), wid, held):
+                return False
+            self._subs.setdefault(wid, set()).add(uid)
             if connection_id:
-                self._connection_subs.setdefault(connection_id, set()).add(
-                    int(workbook_id)
-                )
-                self._connection_users[connection_id] = int(user_id)
+                previous_user = self._connection_users.get(connection_id)
+                already_held = wid in held
+                if previous_user is not None and previous_user != uid and already_held:
+                    self._index.discard(previous_user, wid)
+                    self._index.add(uid, wid)
+                elif not already_held:
+                    self._index.add(uid, wid)
+                self._connection_subs.setdefault(connection_id, set()).add(wid)
+                self._connection_users[connection_id] = uid
+                self._index.add_connection(uid, connection_id)
+        return True
 
     def unsubscribe(
         self, user_id: int, workbook_id: int, connection_id: Optional[str] = None
@@ -70,15 +101,15 @@ class SumSubscriptionRegistry:
             uid = int(user_id)
             if connection_id:
                 workbooks = self._connection_subs.get(connection_id)
-                if workbooks is not None:
+                if workbooks is not None and wid in workbooks:
                     workbooks.discard(wid)
+                    self._index.discard(uid, wid)
                     if not workbooks:
                         self._connection_subs.pop(connection_id, None)
                         self._connection_users.pop(connection_id, None)
-            still_subscribed = bool(connection_id) and any(
-                wid in conn_workbooks and self._connection_users.get(conn) == uid
-                for conn, conn_workbooks in self._connection_subs.items()
-            )
+                        self._index.discard_connection(uid, connection_id)
+            # Indexed O(1) lookup replaces the former O(all connections) scan.
+            still_subscribed = bool(connection_id) and self._index.count(uid, wid) > 0
             if not still_subscribed:
                 subs = self._subs.get(wid)
                 if subs is not None:
@@ -91,18 +122,27 @@ class SumSubscriptionRegistry:
         with self._lock:
             return set(self._subs.get(int(workbook_id), set()))
 
+    def get_connection_subscriptions(self, connection_id: str) -> Set[int]:
+        """Workbook ids currently held by one connection (copy)."""
+        if not connection_id:
+            return set()
+        with self._lock:
+            return set(self._connection_subs.get(connection_id, set()))
+
     def unsubscribe_all(self, user_id: int) -> None:
         """Remove a user from every workbook subscription."""
         with self._lock:
+            # Only this user's connections are visited (indexed), not every
+            # connection held by the process.
+            connection_ids = self._index.drop_user(user_id)
             for workbook_id in list(self._subs):
                 subs = self._subs[workbook_id]
                 subs.discard(int(user_id))
                 if not subs:
                     self._subs.pop(workbook_id, None)
-            for connection_id, workbooks in list(self._connection_subs.items()):
-                if self._connection_users.get(connection_id) == int(user_id):
-                    self._connection_subs.pop(connection_id, None)
-                    self._connection_users.pop(connection_id, None)
+            for connection_id in connection_ids:
+                self._connection_subs.pop(connection_id, None)
+                self._connection_users.pop(connection_id, None)
 
     def unsubscribe_connection(
         self, connection_id: str, user_id: Optional[int] = None
@@ -112,19 +152,21 @@ class SumSubscriptionRegistry:
             workbook_ids = self._connection_subs.pop(connection_id, set())
             tracked_user_id = self._connection_users.pop(connection_id, None)
             effective_user_id = int(user_id) if user_id is not None else tracked_user_id
+            if effective_user_id is not None:
+                self._index.discard_connection(int(effective_user_id), connection_id)
             for workbook_id in workbook_ids:
+                if effective_user_id is not None:
+                    euid = int(effective_user_id)
+                    self._index.discard(euid, workbook_id)
+                    still_subscribed = self._index.count(euid, workbook_id) > 0
+                else:
+                    euid = None
+                    still_subscribed = False
                 subs = self._subs.get(workbook_id)
                 if subs is None:
                     continue
-                if effective_user_id is not None:
-                    still_subscribed = any(
-                        workbook_id in other_workbooks
-                        and self._connection_users.get(other_connection)
-                        == int(effective_user_id)
-                        for other_connection, other_workbooks in self._connection_subs.items()
-                    )
-                    if not still_subscribed:
-                        subs.discard(int(effective_user_id))
+                if euid is not None and not still_subscribed:
+                    subs.discard(euid)
                 if not subs:
                     self._subs.pop(workbook_id, None)
 
@@ -135,6 +177,42 @@ _sum_subscription_registry = SumSubscriptionRegistry()
 def get_sum_subscription_registry() -> SumSubscriptionRegistry:
     """Return the process-wide Sum subscription registry."""
     return _sum_subscription_registry
+
+
+def prune_unauthorized_subscriptions(
+    registry: SumSubscriptionRegistry,
+    connection_id: str,
+    user_id: int,
+    is_authorized,
+) -> list:
+    """Drop this connection's workbook subscriptions that now fail authz.
+
+    Mirrors the artifact fabric helper: a workbook grant can be revoked while
+    the socket stays open, so every Sum opcode re-checks the caller's current
+    authorization and prunes stale subscriptions. Errors and falsey verdicts
+    deny. Returns the sorted list of removed workbook ids.
+    """
+    if not connection_id or not user_id:
+        return []
+    try:
+        held = registry.get_connection_subscriptions(connection_id)
+    except Exception as exc:
+        logger.debug(f"Cannot read Sum subscriptions for {connection_id}: {exc}")
+        return []
+    revoked = []
+    for workbook_id in sorted(held):
+        try:
+            allowed = bool(is_authorized(workbook_id))
+        except Exception as exc:
+            logger.debug(
+                f"Sum subscription re-authorization failed for workbook "
+                f"{workbook_id} (connection {connection_id}): {exc}"
+            )
+            allowed = False
+        if not allowed:
+            registry.unsubscribe(user_id, workbook_id, connection_id)
+            revoked.append(workbook_id)
+    return revoked
 
 
 def _get_sum_manager():
@@ -228,9 +306,9 @@ async def relay_sum_op(
         ),
     }
 
-    sent = 0
     # Cache authorization results for this relay burst
     _auth_cache: Dict[int, bool] = {}
+    eligible = []
     for conn in connections:
         if not conn.user_id:
             continue
@@ -247,15 +325,25 @@ async def relay_sum_op(
             hasattr(conn, "is_selftest") and conn.is_selftest
         ) and not conn.check_rate_limit(dispatcher._rate_limit_per_minute):
             continue
+        eligible.append(conn)
+
+    # PERF: start all eligible sends concurrently instead of awaiting each
+    # 5s-bound send in turn (O(N * 5s) for a slow recipient). Each send keeps
+    # its own timeout and exception isolation; a single failure does not stop
+    # the rest of the fan-out.
+    async def _send(conn) -> bool:
         try:
             result = await asyncio.wait_for(
                 dispatcher._send_to_connection(conn, payload),
                 timeout=5,
             )
-            if result is True:
-                sent += 1
+            return result is True
         except Exception as send_error:
             logger.debug(f"sum broadcast to member failed: {send_error}")
+            return False
+
+    results = await asyncio.gather(*(_send(conn) for conn in eligible))
+    sent = sum(results)
 
     logger.debug(
         f"Relayed SUM_OP for workbook {workbook_id} from {actor_id} "

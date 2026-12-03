@@ -5,6 +5,9 @@ This module handles password changes, reset requests, resets, and validation.
 """
 
 import re
+import secrets
+import string
+import unicodedata
 from pathlib import Path
 from typing import List, Tuple, Set
 
@@ -13,6 +16,88 @@ from src.core.security.errors import TextRejected
 from src.core.security.policies import RejectUICharacters
 from .models import PasswordValidation
 from ._lazy import _get_auth_manager
+
+
+# Hard ceiling independent of configuration. Every credential-setting path
+# (registration, change, reset) validates before hashing, so this guarantees an
+# unbounded string can never be handed to the password hasher even if an
+# operator misconfigures ``password.max_length`` or an internal caller skips
+# the API schema. This matches the request-schema cap of 1024 characters.
+_ABSOLUTE_MAX_PASSWORD_LENGTH = 1024
+
+# Symmetric lower bound. Every credential-setting path (registration, change,
+# reset, and the admin setters) funnels through ``validate_password``. Without
+# a floor here, an operator who lowers ``authentication.password.min_length``
+# and disables the composition checks can install a one-character password on
+# any of those paths; the hard maximum above defends only the other end of the
+# range. Config may *raise* the minimum, never lower it below this value.
+_ABSOLUTE_MIN_PASSWORD_LENGTH = 12
+
+# Every glyph here is a member of the ``require_special`` regex enforced by
+# ``validate_password`` below, so a password carrying one of them can never be
+# rejected for lacking a special character.
+_GENERATED_PASSWORD_SPECIALS = "!@#$%^&*"
+
+
+def generate_policy_compliant_password(token_bytes: int = 32) -> str:
+    """Return a CSPRNG password that always satisfies ``validate_password``.
+
+    ``secrets.token_urlsafe(32)`` carries ~256 bits of entropy, but its
+    base64url alphabet only *probabilistically* contains the classes the
+    policy requires. Only ``-`` and ``_`` count as "special" and ~26% of draws
+    contain neither, so callers that hand the raw token to ``register`` (most
+    notably OAuth auto-link/registration) intermittently get a
+    ``WeakPasswordError`` even though the token is cryptographically strong.
+    Appending one guaranteed character from every class the policy requires
+    preserves the full entropy of the token while making compliance
+    deterministic.
+    """
+    base = secrets.token_urlsafe(token_bytes)
+    policy = get_password_config()
+
+    guaranteed: List[str] = []
+    if policy.get("require_uppercase", True):
+        guaranteed.append(secrets.choice(string.ascii_uppercase))
+    if policy.get("require_lowercase", True):
+        guaranteed.append(secrets.choice(string.ascii_lowercase))
+    if policy.get("require_digit", True):
+        guaranteed.append(secrets.choice(string.digits))
+    if policy.get("require_special", True):
+        guaranteed.append(secrets.choice(_GENERATED_PASSWORD_SPECIALS))
+    suffix = "".join(guaranteed)
+
+    password = base + suffix
+    # Respect the configured ceiling; trim only the CSPRNG tail if the
+    # guaranteed suffix would otherwise push the password over max_length.
+    max_length = min(policy.get("max_length", 128), _ABSOLUTE_MAX_PASSWORD_LENGTH)
+    if len(password) > max_length:
+        password = base[: max(0, max_length - len(suffix))] + suffix
+    return password
+
+
+def _password_policy_forms(value: str) -> Set[str]:
+    """Return the string forms used for password policy comparisons.
+
+    ``casefold()`` alone does not fold Unicode compatibility characters:
+    fullwidth letters (``U+FF21``..), the Kelvin sign, ligatures, etc. survive
+    casefolding and therefore bypass a blacklist built from plain ASCII
+    entries. NFKC canonicalizes those confusables back to their ASCII
+    equivalents, so ``Password123!`` and its lookalike ``Pａssword123!`` are
+    recognized as the same password. Both the raw casefolded form and the
+    NFKC+casefolded form are returned so the check can never become *less*
+    strict than the original exact casefold match.
+    """
+    forms = {value.casefold()}
+    try:
+        normalized = unicodedata.normalize("NFKC", value)
+        # Casefolding can itself introduce characters that need a second
+        # normalization pass (NFKC_casefold).
+        forms.add(unicodedata.normalize("NFKC", normalized.casefold()))
+    except TypeError:
+        # Non-string input is rejected by the callers' type checks; never let
+        # a malformed value turn a policy check into a 500.
+        pass
+    return forms
 
 
 def validate_username(username: str) -> Tuple[bool, List[str]]:
@@ -135,8 +220,11 @@ def validate_password(password: str) -> PasswordValidation:
     issues = []
     score = 0
 
-    min_length = pwd_config.get("min_length", 12)
-    max_length = pwd_config.get("max_length", 128)
+    # Clamp from below as well as above: neither a misconfigured nor a
+    # deliberately weakened operator policy may admit a trivially short
+    # credential. A stricter configured minimum still wins.
+    min_length = max(pwd_config.get("min_length", 12), _ABSOLUTE_MIN_PASSWORD_LENGTH)
+    max_length = min(pwd_config.get("max_length", 128), _ABSOLUTE_MAX_PASSWORD_LENGTH)
 
     if len(password) < min_length:
         issues.append(f"Password must be at least {min_length} characters")
@@ -149,6 +237,10 @@ def validate_password(password: str) -> PasswordValidation:
     # Reject common/breached passwords before composition checks. Keep the
     # list lazy-loaded and process-local so startup does not do file I/O, while
     # ensuring the bundled list is actually enforced for every password path.
+    # Both the list entries and the candidate are reduced to NFKC+casefold
+    # forms: casefolding by itself lets Unicode compatibility characters
+    # (fullwidth letters, ligatures, the Kelvin sign, ...) stand in for ASCII
+    # and evade what is otherwise an exact-match blacklist.
     common_passwords_enabled = pwd_config.get("reject_common_passwords", True)
     if common_passwords_enabled:
         common_path = Path(__file__).parent / "data" / "common-passwords.txt"
@@ -157,20 +249,25 @@ def validate_password(password: str) -> PasswordValidation:
                 validate_password, "_common_passwords", set()
             )
             if not common_passwords:
-                common_passwords = {
-                    line.strip().casefold()
-                    for line in common_path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                }
+                common_passwords = set()
+                for line in common_path.read_text(encoding="utf-8").splitlines():
+                    entry = line.strip()
+                    if entry:
+                        common_passwords |= _password_policy_forms(entry)
                 setattr(validate_password, "_common_passwords", common_passwords)
-            if password.casefold() in common_passwords:
+            if _password_policy_forms(password) & common_passwords:
                 issues.append(
                     "Password is too common; choose a less predictable password"
                 )
-        except OSError:
-            # A missing bundled policy file must not make password changes
-            # fail closed unexpectedly; log/configuration monitoring catches it.
-            pass
+        except OSError as exc:
+            # Fail CLOSED: the common/breached-password list is a security
+            # control, not an optional hint. If it cannot be read we cannot
+            # tell a strong password from a known-compromised one, so reject
+            # the candidate instead of silently dropping the check.
+            issues.append(
+                "Password strength policy is temporarily unavailable; "
+                f"please try again later ({exc.__class__.__name__})"
+            )
 
     if pwd_config.get("require_uppercase", True):
         if not re.search(r"[A-Z]", password):

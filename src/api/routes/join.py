@@ -13,9 +13,11 @@ authenticated-user dependency (``get_current_user``); the session user is
 then mapped onto an instance admin identity via the shared id space
 (``admin_users.id == user.id``, the same mapping used elsewhere, e.g.
 reports moderation) and authorized through the admin permission system:
-every mutating route requires the ``admin.plexijoin.manage`` permission
-(checked with ``check_admin_permission`` against that admin identity),
-while read-only listing requires only the admin-identity mapping.
+every route, including read-only listing, requires the
+``admin.plexijoin.manage`` permission (checked with ``check_admin_permission``
+against that admin identity). Listing exposes the same federation metadata as
+the admin PlexiJoin endpoints, so authentication alone must not be enough to
+read it through this client-facing surface.
 Host restriction remains enforced and configurable (provisional-license
 allowlist, proxy-spoofing guard, ``admin_ui.host_restriction``), but these
 routes do NOT hard-require ``admin_ui.enabled`` — a properly-permissioned
@@ -29,9 +31,20 @@ body matching what the web client parses (``body.error.message``) — never
 nested under a FastAPI ``detail`` envelope.
 """
 
-from typing import Any, Dict, Optional
+import json
+import re
+import inspect
+from typing import Any, Dict, Optional, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from src.api.request_guards import read_body_capped
+from src.core.security.hardening import (
+    HardeningViolation,
+    reject_control_characters,
+)
+from src.core.plexijoin.validation import validate_room_payload
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
@@ -54,6 +67,104 @@ class JoinApiError(Exception):
         self.message = message
 
 
+# ``PlexiJoinManager._post_signed`` returns ``{"success": False, "error":
+# str(e)}`` from a broad ``except Exception`` around an outbound httpx call.
+# That exception text can carry a peer URL with embedded credentials (a DSN),
+# a local CA-bundle path, or SQL/DSN fragments (CWE-209). The client contract
+# exposes the message verbatim as ``body.error.message``, so keep the detail
+# in the server log only and return a stable, non-sensitive value.
+_CLIENT_JOIN_MESSAGE_ERROR = "Federated message could not be delivered"
+
+
+def _safe_join_message_error(error: object) -> str:
+    """Return a client-safe federated-message error, never raw exception text."""
+    return _CLIENT_JOIN_MESSAGE_ERROR if error else "Failed to send federated message"
+
+
+# --- Join payload boundaries ----------------------------------------------
+#: A signed join request carries little more than a URL and a note. Reading a
+#: whole JSON body unchecked let a hostile admin-session client allocate an
+#: arbitrary amount of memory before any field was validated.
+MAX_JOIN_BODY = 64 * 1024
+MAX_NOTE_LEN = 512
+# Free-text columns served by the admin-scoped ``GET /Join/list`` read.  These
+# are the same federation fields the admin PlexiJoin reads scrub on read; a
+# historical row can still carry a pasted credential, so redact them here too
+# before they reach an authorized reviewer through this client-facing surface.
+_JOIN_READ_TEXT_FIELDS = ("remote_url", "note")
+MAX_MESSAGE_TYPE_LEN = 128
+MAX_PAYLOAD_BYTES = 32 * 1024
+MAX_PAYLOAD_KEYS = 128
+MAX_TEXT_FIELD = 2048
+MAX_SELECTED_SERVERS = 100
+MAX_NESTING = 8
+INVITE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _bounded_text(value: Any, field: str, limit: int) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HardeningViolation(f"{field} must be a string")
+    text = reject_control_characters(value, field)
+    if len(text) > limit:
+        raise HardeningViolation(f"{field} exceeds {limit} characters")
+    return text
+
+
+def validate_invite_code(value: Any, field: str = "invite_code") -> str:
+    """Return a well-formed invite code or raise :class:`HardeningViolation`."""
+    text = _bounded_text(value, field, 64)
+    if not text or not INVITE_CODE_PATTERN.match(text):
+        raise HardeningViolation(f"{field} has an invalid format")
+    return text
+
+
+def validate_join_payload(value: Any, _depth: int = 0) -> None:
+    """Recursively bound a federated message payload and any invite codes."""
+    if _depth > MAX_NESTING:
+        raise HardeningViolation("federated payload nesting too deep")
+    if isinstance(value, str):
+        _bounded_text(value, "payload field", MAX_TEXT_FIELD)
+        return
+    if isinstance(value, dict):
+        if len(value) > MAX_PAYLOAD_KEYS:
+            raise HardeningViolation("federated payload has too many fields")
+        for key, item in value.items():
+            if not isinstance(key, str) or len(key) > 128:
+                raise HardeningViolation("federated payload key is too long")
+            if "invite_code" in key:
+                validate_invite_code(item, key)
+            else:
+                validate_join_payload(item, _depth + 1)
+        return
+    if isinstance(value, list):
+        if len(value) > MAX_PAYLOAD_KEYS:
+            raise HardeningViolation("federated payload sequence too long")
+        for item in value:
+            validate_join_payload(item, _depth + 1)
+
+
+async def _read_join_json(request: Request) -> Dict[str, Any]:
+    """Read and decode a bounded JSON body for a mutating /Join route."""
+    try:
+        if hasattr(request, "body"):
+            raw = await read_body_capped(request, MAX_JOIN_BODY)
+            body = json.loads(raw.decode("utf-8"))
+        else:
+            # Lightweight request doubles (unit tests) expose only .json();
+            # the real ASGI path always goes through the capped reader above.
+            result = request.json()
+            body = await result if inspect.isawaitable(result) else result
+    except HTTPException:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _error(400, "Invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise _error(400, "Body must be a JSON object")
+    return body
+
+
 def _get_manager(request):
     """Shared manager factory (license + encryption gates included)."""
     from .admin.plexijoin import _get_plexijoin_manager
@@ -70,6 +181,16 @@ def _session_admin_id(current_user: TokenInfo) -> int:
     """
     if current_user is None or getattr(current_user, "user_id", None) is None:
         raise _error(401, "Authentication required")
+
+    # SECURITY: a bot token carries its *owner's* ``user_id``, so mapping the
+    # credential straight onto the shared admin id space would hand the bot
+    # its owner's full instance-admin authority (e.g. ``admin.plexijoin.manage``
+    # over the client-facing /Join surface). These routes act on a human
+    # admin's authority and must only accept a real user token. Fail closed
+    # before any admin lookup so a bot credential can never borrow the owner's
+    # admin identity.
+    if getattr(current_user, "token_type", "user") != "user":
+        raise _error(403, "A user token is required for this endpoint")
 
     import src.api as api
 
@@ -88,11 +209,16 @@ def _session_admin_id(current_user: TokenInfo) -> int:
 
 
 def _require_view(request: Request, current_user: TokenInfo) -> None:
-    """Host restriction (configurable) + instance-admin session for reads."""
-    from .admin.utils import check_host_restriction
+    """Host restriction + admin identity + the federation management scope.
 
-    check_host_restriction(request, require_admin_ui=False)
-    _session_admin_id(current_user)
+    ``GET /Join/list`` returns remote URLs, notes and peer identities — the
+    same federation metadata the admin PlexiJoin read endpoints gate behind
+    ``admin.plexijoin.manage``. Checking only the admin-identity mapping left
+    an IDOR-style read on the client-facing surface: any authenticated admin
+    without the federation scope could enumerate every connection. Reuse the
+    full manage gate so both surfaces enforce the same authorization.
+    """
+    _require_manage(request, current_user)
 
 
 def _require_manage(request: Request, current_user: TokenInfo) -> int:
@@ -125,7 +251,7 @@ def _require_manage(request: Request, current_user: TokenInfo) -> int:
 
 def _serialize_join(conn: Dict[str, Any]) -> Dict[str, Any]:
     """Client-contract shape: join.js keys on ``Join_id``."""
-    return {
+    data = {
         # Snowflakes as strings: a JS Number rounds 64-bit ids.
         "Join_id": str(conn["id"]),
         "id": str(conn["id"]),
@@ -138,6 +264,13 @@ def _serialize_join(conn: Dict[str, Any]) -> Dict[str, Any]:
         "note": conn.get("note"),
         "created_at": conn.get("created_at"),
     }
+    # Same read-time guard as the admin PlexiJoin serializers: ``remote_url``
+    # and ``note`` are admin-supplied free text stored verbatim, so a pasted
+    # credential in an older row must not leak through this listing read.
+    for field in _JOIN_READ_TEXT_FIELDS:
+        if field in data:
+            data[field] = redact_secrets(data[field])
+    return data
 
 
 def _error(status_code: int, message: str) -> JoinApiError:
@@ -155,22 +288,34 @@ def _error(status_code: int, message: str) -> JoinApiError:
 )
 async def list_joins(
     request: Request,
-    status: Optional[str] = Query(None, description="Filter by connection status"),
+    status: Optional[str] = Query(
+        None, max_length=32, description="Filter by connection status"
+    ),
     current_user: TokenInfo = Depends(get_current_user),
 ):
     """List federation Joins (client contract for ``GET /Join/list``).
 
-    Auth: standard web-session user mapped to an instance admin identity
-    (see module docstring); host restriction applies, ``admin_ui.enabled``
-    is not required.
+    Auth: standard web-session user mapped to an instance admin identity with
+    the ``admin.plexijoin.manage`` scope (see module docstring); host
+    restriction applies, ``admin_ui.enabled`` is not required.
     """
     _require_view(request, current_user)
     try:
+        try:
+            status = _bounded_text(status, "status", MAX_MESSAGE_TYPE_LEN)
+        except HardeningViolation as exc:
+            raise _error(400, str(exc))
         manager = _get_manager(request)
         result = manager.list_connections(status=status)
+        # Both keys are part of the client contract (``Joins`` is the legacy
+        # key; ``connections`` is the current one) and carry the identical
+        # client-contract projection of each row. Derive that projection once
+        # per connection and reuse it for both keys: building it twice made
+        # every list request pay the snowflake-id serialization twice.
+        serialized = [_serialize_join(c) for c in result["connections"]]
         return {
-            "Joins": [_serialize_join(c) for c in result["connections"]],
-            "connections": [_serialize_join(c) for c in result["connections"]],
+            "Joins": serialized,
+            "connections": serialized,
             "total": result["total"],
         }
     except JoinApiError:
@@ -208,10 +353,17 @@ async def request_join(
     """
     admin_id = _require_manage(request, current_user)
     try:
-        body = await request.json()
+        body = await _read_join_json(request)
         remote_url = body.get("remote_url")
         if not remote_url or not isinstance(remote_url, str):
             raise _error(400, "remote_url is required")
+        try:
+            remote_url = cast(
+                str, _bounded_text(remote_url, "remote_url", MAX_TEXT_FIELD)
+            )
+            note = _bounded_text(body.get("note"), "note", MAX_NOTE_LEN)
+        except HardeningViolation as exc:
+            raise _error(400, str(exc))
 
         from src.core.plexijoin import RemoteURLBlockedError, validate_remote_url
 
@@ -251,7 +403,7 @@ async def request_join(
             remote_instance_id=remote_instance_id,
             remote_url=remote_url,
             shared_key=manager.generate_shared_key(),
-            note=body.get("note"),
+            note=note,
             admin_id=admin_id,
             ip_address=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
@@ -305,19 +457,44 @@ async def send_join_message(
     """
     _require_manage(request, current_user)
     try:
-        body = await request.json()
+        body = await _read_join_json(request)
         message_type = body.get("message_type")
         payload = body.get("payload")
         if not message_type or not isinstance(payload, dict):
             raise _error(400, "message_type and payload are required")
+        try:
+            message_type = cast(
+                str, _bounded_text(message_type, "message_type", MAX_MESSAGE_TYPE_LEN)
+            )
+            validate_join_payload(payload)
+            # SECURITY: the byte gate must measure the exact envelope bytes
+            # ``_post_signed`` transmits. A compact ``ensure_ascii=False``
+            # measurement undercounts non-ASCII text, which is escaped to
+            # ``\uXXXX`` on the wire; keep ``default=str`` only so near-JSON
+            # values stay measurable (it cannot shrink the form). Serialize the
+            # envelope once and thread the bytes to the sender: the old path
+            # fully serialized the large payload once for the gate and a second
+            # time for the wire.
+            if "room_id" in payload or "participants" in payload:
+                payload = validate_room_payload(payload)
+            envelope = {"message_type": message_type, "payload": payload}
+            envelope_bytes = json.dumps(envelope, default=str).encode("utf-8")
+            if len(envelope_bytes) > MAX_PAYLOAD_BYTES:
+                raise HardeningViolation("federated payload exceeds size limit")
+        except HardeningViolation as exc:
+            raise _error(400, str(exc))
 
         manager = _get_manager(request)
-        result = await manager.send_message(join_id, message_type, payload)
+        # Hand the writer the bytes already serialized for the size gate so
+        # one request pays a single full serialization of the payload.
+        result = await manager.send_message(
+            join_id, message_type, payload, body_bytes=envelope_bytes
+        )
         if not result.get("success"):
             error = result.get("error", "")
             if "not found" in error.lower():
                 raise _error(404, "Join not found")
-            raise _error(400, error or "Failed to send federated message")
+            raise _error(400, _safe_join_message_error(error))
         return {"success": True}
     except JoinApiError:
         raise
@@ -397,13 +574,17 @@ async def approve_join(
     """
     admin_id = _require_manage(request, current_user)
     try:
-        body = await request.json()
+        body = await _read_join_json(request)
+    except JoinApiError:
+        raise
     except Exception:
         body = {}
     # Contract compatibility: selected_servers accepted, currently unused.
     selected_servers = body.get("selected_servers")
     if selected_servers is not None and not isinstance(selected_servers, list):
         raise _error(400, "selected_servers must be a list")
+    if selected_servers is not None and len(selected_servers) > MAX_SELECTED_SERVERS:
+        raise _error(400, "selected_servers has too many entries")
 
     try:
         manager = _get_manager(request)

@@ -1,18 +1,18 @@
 """INSERT query builder."""
 
-from src.core.security.hardening import require_identifier
-
 from typing import Any, Dict, Optional, Type, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 import utils.logger as logger
+from utils.logger import sanitize_data
 
 from .base import (
     TableQuery,
     Parameter,
-    ValidationModelError,
 )
+from .sql_safety import sql_identifier, sql_identifier_list, sql_placeholders
+from .statement_cache import compiled_sql
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -32,30 +32,49 @@ class InsertQuery(TableQuery):
         self.data = data
 
     def build(self) -> tuple[str, list]:
-        """Build the INSERT query."""
-        columns = list(self.data.keys())
-        validated_columns = self._validate_identifiers_list(columns, "column")
+        """Build the INSERT query.
+
+        The ordered key tuple is part of the shape so distinct dict key orders
+        compile to their own (cached) statement text; values are never cached.
+        """
+        # One .items() pass keeps each column paired with its value and
+        # preserves dict order; the ordered names still form the shape key.
+        columns: list[str] = []
+        values: list[Any] = []
+        for column, value in self.data.items():
+            columns.append(column)
+            values.append(value)
+        validated_columns = tuple(self._validate_identifiers_list(columns, "column"))
 
         if self.schema_registry:
-            self.schema_registry.validate_columns(self.table_name, validated_columns)
+            self.schema_registry.validate_columns(
+                self.table_name, list(validated_columns)
+            )
 
-        placeholders = ", ".join(["?" for _ in columns])
-        columns_str = ", ".join(validated_columns)
-        sql = f"INSERT INTO {require_identifier(self.table_name, 'table name')} ({columns_str}) VALUES ({placeholders})"
-        params = [Parameter(self.data[col]) for col in columns]
+        shape = ("INSERT", self.table_name, validated_columns)
 
+        def compile_sql() -> str:
+            placeholders = sql_placeholders(len(validated_columns))
+            columns_str = sql_identifier_list(validated_columns)
+            sql = (
+                f"INSERT INTO {sql_identifier(self.table_name, 'table name')} "
+                f"({columns_str}) VALUES ({placeholders})"
+            )
+            return sql
+
+        sql = compiled_sql(shape, compile_sql)
+        params = [Parameter(value) for value in values]
         return sql, params
 
     def validate(self, model: Type[T]) -> "InsertQuery":
-        """Set validation model and validate data."""
+        """Validate data against ``model`` and use the validated values.
+
+        Unknown keys are rejected and Pydantic's coerced/normalized values
+        replace the raw input, so no unvalidated field can reach the INSERT.
+        """
         super().validate(model)
-
-        try:
-            model(**self.data)
-            logger.debug(f"Data validated successfully against {model.__name__}")
-        except ValidationError as e:
-            raise ValidationModelError(f"Validation failed: {str(e)}")
-
+        self.data = self._validated_data(model, self.data)
+        logger.debug(f"Data validated successfully against {model.__name__}")
         return self
 
     def _mark_pool_in_flight(self, conn: Any, in_flight: bool) -> None:
@@ -98,7 +117,13 @@ class InsertQuery(TableQuery):
         """
         sql, params = self.build()
 
-        sanitized_params = [p.value if isinstance(p, Parameter) else p for p in params]
+        # INSERT is the most sensitive write path (password hashes, session
+        # tokens, emails and other PII live in these values). Building the log
+        # payload from a bare list of raw values hid which column each value
+        # belonged to, so the shared sanitizer could not apply its sensitive-
+        # key rules and the raw secrets reached the debug log. Log the
+        # column-keyed data instead so sanitize_data() masks them first.
+        sanitized_params = sanitize_data(self.data)
         logger.debug(f"Executing INSERT: {sql} with params: {sanitized_params}")
 
         try:

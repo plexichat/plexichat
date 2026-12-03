@@ -14,7 +14,9 @@ import utils.config as global_config
 import utils.logger as logger
 from .config import get_api_config
 from .middleware.compression import CompressionMiddleware
+from .json_depth_guard import JSONDepthGuardMiddleware
 from .routes import create_api_router, create_docs_router, is_docs_enabled
+from .schemas.common import APIJSONResponse
 from .routes.docs import get_docs_config
 from .routes.docs.openapi import render_redoc_page, render_swagger_ui_page
 
@@ -93,6 +95,7 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     from .middleware.database import DatabaseMiddleware
     from .middleware.ip_blocking import IPBlockingMiddleware
     from .middleware.logging import LoggingMiddleware
+    from .middleware.request_context import RequestStateMiddleware
 
     config = get_api_config()
     # Debug CORS config
@@ -115,6 +118,21 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             f"AnyIO default thread limiter capped at "
             f"{config.max_worker_threads} concurrent worker threads"
         )
+
+        # All routes are registered by the time the lifespan runs, so this is
+        # the first point where the OpenAPI cache digest is final. Loading it
+        # here (off the event loop) makes the first GET /openapi.json a memory
+        # read instead of a 12-24s schema build.
+        try:
+            import asyncio as _asyncio
+
+            from .openapi_cache import load_cached_openapi
+
+            await _asyncio.get_running_loop().run_in_executor(
+                None, load_cached_openapi, app
+            )
+        except Exception as e:
+            logger.debug(f"OpenAPI cache preload skipped: {e}")
 
         # A process only starts on a build, so every cached version payload
         # belongs to the build this process replaced. ``/version`` caches its
@@ -220,7 +238,32 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
         # call and 12.9ms on every call after it.
         from .warmup import start_warmup, stop_warmup
 
-        warmup_task = start_warmup()
+        warmup_task = start_warmup(app)
+
+        # Defer the legacy automod-rules backfill off the startup path shared
+        # by ``start`` and ``pre-flight``. It scans every server row, so it is
+        # started only by the serving lifespan, after the port is bound. The
+        # helper is gated on ``automod.enabled`` and never raises into boot.
+        import asyncio as _backfill_asyncio
+
+        from src.api import get_database as _get_database
+        from src.server.initializer import backfill_automod_default_rules
+
+        async def _deferred_automod_backfill() -> None:
+            try:
+                await _backfill_asyncio.sleep(0)
+                db = _get_database()
+                if db is None:
+                    return
+                await _backfill_asyncio.get_running_loop().run_in_executor(
+                    None, backfill_automod_default_rules, db
+                )
+            except Exception as e:
+                logger.debug(f"Deferred automod rules backfill skipped: {e}")
+
+        automod_backfill_task = _backfill_asyncio.create_task(
+            _deferred_automod_backfill()
+        )
 
         # Register route templates so client-supplied telemetry endpoints are
         # allowlisted against real API routes (cardinality protection).
@@ -278,6 +321,10 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             yield
         finally:
             await stop_warmup(warmup_task)
+            try:
+                await automod_backfill_task
+            except Exception as e:
+                logger.debug(f"Automod rules backfill stop error: {e}")
             await stop_poll_expiry_sweep(poll_expiry_task)
             await stop_media_maintenance_sweep(media_maintenance_task)
             await stop_telemetry_retention_sweep(telemetry_retention_task)
@@ -425,21 +472,22 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
                     logger.warning(
                         "Rejecting malformed Content-Length header %r", content_length
                     )
-                    return Response(
-                        content=(
-                            '{"error":{"code":400,"message":"Invalid Content-Length"}}'
-                        ),
+                    return APIJSONResponse(
+                        content={
+                            "error": {"code": 400, "message": "Invalid Content-Length"}
+                        },
                         status_code=400,
-                        media_type="application/json",
                     )
             if declared_length is not None and declared_length > effective_cap:
-                return Response(
-                    content=(
-                        '{"error":{"code":413,"message":"Request body too large",'
-                        f'"max_bytes":{effective_cap}}}'
-                    ),
+                return APIJSONResponse(
+                    content={
+                        "error": {
+                            "code": 413,
+                            "message": "Request body too large",
+                            "max_bytes": effective_cap,
+                        }
+                    },
                     status_code=413,
-                    media_type="application/json",
                 )
             # Per-method request bodies for GET/HEAD/OPTIONS/DELETE-
             # style flows don't carry a body, so we still defer to
@@ -470,14 +518,25 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             try:
                 return await call_next(request)
             except _BodyTooLarge:
-                return Response(
-                    content=(
-                        '{"error":{"code":413,"message":"Request body too large",'
-                        f'"max_bytes":{effective_cap}}}'
-                    ),
+                return APIJSONResponse(
+                    content={
+                        "error": {
+                            "code": 413,
+                            "message": "Request body too large",
+                            "max_bytes": effective_cap,
+                        }
+                    },
                     status_code=413,
-                    media_type="application/json",
                 )
+
+    # SECURITY: reject pathologically nested JSON *before* any decoder runs.
+    # Registered BEFORE MaxBodySizeMiddleware, so executed AFTER it: the raw
+    # body read here still passes through the per-chunk byte cap above, and a
+    # deeply nested document (small in bytes, but enough to drive json.loads
+    # into a RecursionError) is refused with 413 before FastAPI/Pydantic parse
+    # it. Do not register this outside the byte cap: it buffers the body it
+    # scans. Do not duplicate the byte limit here -- that stays in the cap.
+    app.add_middleware(JSONDepthGuardMiddleware)
 
     app.add_middleware(MaxBodySizeMiddleware)
 
@@ -504,6 +563,53 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     # already handled.
     app.add_middleware(CompressionMiddleware)
 
+    # The preflight policy is static for the life of the app (``config`` is a
+    # versioned snapshot captured above, and CORSMiddleware is built from the
+    # same values). Joining these lists and scanning the origins list on every
+    # OPTIONS request is repeated work on a hot path, so resolve both once at
+    # setup time. The allowed-origin check and every emitted header stay
+    # byte-for-byte identical to the per-request version.
+    preflight_origins = frozenset(config.cors_origins)
+    preflight_static_headers = {
+        "Access-Control-Allow-Methods": ", ".join(config.cors_allow_methods),
+        "Access-Control-Allow-Headers": ", ".join(config.cors_allow_headers),
+        "Access-Control-Expose-Headers": ", ".join(config.cors_expose_headers),
+        "Access-Control-Max-Age": "86400",
+    }
+    # SECURITY: never advertise credentialed CORS when the operator disabled
+    # it. The previous static header always said ``true``, so this fallback
+    # preflight invited browsers to attach cookies/session credentials even on
+    # deployments configured for anonymous cross-origin access.
+    if config.cors_allow_credentials:
+        preflight_static_headers["Access-Control-Allow-Credentials"] = "true"
+
+    def _stamp_preflight(response: Response, path: str) -> Response:
+        """Apply the canonical response policy to a perimeter-generated reply.
+
+        CORSPreflightMiddleware is registered OUTSIDE SecurityHeadersMiddleware,
+        so its locally generated 200/400 responses never traveled back out
+        through the security-headers layer and escaped without CSP, HSTS,
+        nosniff, framing or Referrer-Policy headers -- a security-header gap on
+        exactly the preflight path browsers hit first. Reuse the same
+        enforcement function the normal response path uses so the two cannot
+        drift apart. ``enforce_response_policy`` also re-validates the CORS
+        headers against the configured allowlist/credential policy.
+        """
+        from .middleware.response_policy import enforce_response_policy
+
+        # ``Response.headers`` is a read-only derived property in current
+        # Starlette; the authoritative store is ``raw_headers``. Replacing the
+        # raw list is enough for the response serializer to emit the stamped
+        # headers (and for ``response.headers`` to reflect them).
+        response.raw_headers = enforce_response_policy(
+            response.raw_headers,
+            path=path,
+            api_prefix=config.api_prefix,
+            cors_origins=config.cors_origins,
+            cors_allow_credentials=config.cors_allow_credentials,
+        )
+        return response
+
     # Explicit OPTIONS preflight handler for local dev - catches any
     # preflight that slips through the CORSMiddleware. Implemented as a
     # middleware that only intercepts OPTIONS so that unmatched non-OPTIONS
@@ -515,25 +621,13 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             if request.method != "OPTIONS":
                 return await call_next(request)
             origin = request.headers.get("origin")
-            if origin and origin in config.cors_origins:
-                return Response(
-                    status_code=200,
-                    headers={
-                        "Access-Control-Allow-Origin": origin,
-                        "Access-Control-Allow-Credentials": "true",
-                        "Access-Control-Allow-Methods": ", ".join(
-                            config.cors_allow_methods
-                        ),
-                        "Access-Control-Allow-Headers": ", ".join(
-                            config.cors_allow_headers
-                        ),
-                        "Access-Control-Expose-Headers": ", ".join(
-                            config.cors_expose_headers
-                        ),
-                        "Access-Control-Max-Age": "86400",
-                    },
+            if origin and origin in preflight_origins:
+                headers = {"Access-Control-Allow-Origin": origin}
+                headers.update(preflight_static_headers)
+                return _stamp_preflight(
+                    Response(status_code=200, headers=headers), request.url.path
                 )
-            return Response(status_code=400)
+            return _stamp_preflight(Response(status_code=400), request.url.path)
 
     app.add_middleware(CORSPreflightMiddleware)
 
@@ -557,17 +651,24 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     # outermost so timing covers the full stack (CORS preflights included).
     app.add_middleware(LoggingMiddleware)
 
+    # ASGI servers are supposed to copy their lifespan ``state`` into every
+    # request scope, but uvicorn 0.51 passes the lifespan dict itself. Detach
+    # each request before a single middleware can write to it, otherwise the
+    # user and cached auth facts of one authenticated request stay in
+    # process-wide storage and authenticate every later anonymous request.
+    # Registered last so it is the outermost layer.
+    app.add_middleware(RequestStateMiddleware)
+
     setup_exception_handlers(app)
 
     # Quota failures must surface as an actionable 413 everywhere, including
     # upload routes (avatars/emoji/stickers/sounds) that only catch their own
     # domain errors. FileUploadError remains the fallback for generic callers.
-    from fastapi.responses import JSONResponse
     from src.core.media.exceptions import StorageQuotaExceededError
 
     @app.exception_handler(StorageQuotaExceededError)
     async def _storage_quota_handler(request: Request, exc: StorageQuotaExceededError):
-        return JSONResponse(
+        return APIJSONResponse(
             status_code=413,
             content={
                 "detail": {
@@ -647,7 +748,11 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
         app.include_router(docs_router, prefix=docs_path)
         logger.info(f"Documentation server enabled at {docs_path}")
 
-    from .schemas.common import RootResponse, ErrorResponse
+    from .schemas.common import (
+        RootResponse,
+        ErrorResponse,
+        validated_json_response,
+    )
     from .routes.health import HealthResponse
 
     @app.get(
@@ -659,7 +764,7 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             500: {"model": ErrorResponse, "description": "Internal server error"},
         },
     )
-    async def root() -> RootResponse:
+    async def root() -> Response:
         """Root endpoint with API information."""
         try:
             response = {
@@ -670,7 +775,9 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             }
             if enable_docs and is_docs_enabled():
                 response["api_docs"] = docs_path
-            return RootResponse(**response)
+            # RootResponse validates on construction; skip FastAPI's second
+            # response-model validation pass on this hot, static endpoint.
+            return validated_json_response(RootResponse(**response))
         except Exception as e:
             logger.error(f"Root endpoint failed: {e}", exc_info=True)
             from fastapi import status
@@ -689,12 +796,21 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
             500: {"model": ErrorResponse, "description": "Internal server error"},
         },
     )
-    async def health_redirect() -> HealthResponse:
+    async def health_redirect() -> Response:
         """Redirect or proxy to health check endpoint."""
         try:
+            from fastapi import Response
+
             from .routes.health import health_check
 
-            return await health_check()
+            # health_check() takes a FastAPI-injected Response; when called
+            # directly we supply one, then carry its headers onto the result.
+            probe_response = Response()
+            payload = await health_check(probe_response)
+            # Health is a live probe — never let a proxy or client cache it.
+            result = validated_json_response(payload)
+            result.headers["Cache-Control"] = "no-store"
+            return result
         except HTTPException:
             raise
         except Exception as e:

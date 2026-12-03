@@ -378,9 +378,14 @@ class TestConstants:
     """Tests for module constants."""
 
     def test_default_license_path(self):
-        """Test that DEFAULT_LICENSE_PATH is correct."""
+        """Test that the default license path resolves against the home dir.
+
+        ``DEFAULT_LICENSE_PATH`` is a legacy constant frozen at import time;
+        it can predate the test suite's HOME override. Lookups deliberately
+        resolve ``Path.home()`` dynamically, so assert against that resolver.
+        """
         expected = Path.home() / ".plexichat" / "config" / "license"
-        assert license.DEFAULT_LICENSE_PATH == expected
+        assert license._default_license_candidates()[0] == expected
 
     def test_license_env_var(self):
         """Test that LICENSE_ENV_VAR is correct."""

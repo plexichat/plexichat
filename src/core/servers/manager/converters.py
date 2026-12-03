@@ -1,3 +1,4 @@
+import hashlib
 import json
 from typing import Optional, List, Dict, Any
 
@@ -16,6 +17,18 @@ from ..models import (
     ChannelType,
     AuditLogAction,
 )
+
+
+def hash_invite_code(code: str) -> str:
+    """SHA-256 digest stored in ``srv_invites.code``.
+
+    Invite codes are bearer credentials. Only the one-way digest is persisted
+    (the same primitive as ``src.core.auth.tokens.hash_token``), so a database
+    read can never hand back a usable code. Every lookup hashes the presented
+    code before touching the table; the raw value is returned only to the
+    caller who just minted it or supplied it on a lookup.
+    """
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
 def _row_to_server(row: Dict[str, Any], encrypt_descriptions: bool = False) -> Server:

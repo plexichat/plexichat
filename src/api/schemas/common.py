@@ -2,11 +2,105 @@
 Common schemas - Shared Pydantic models.
 """
 
+import json
+import re
+from functools import partial
 from typing import Optional, List, Any, Generic, TypeVar, Annotated
+
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, BeforeValidator, Field, ConfigDict, GetCoreSchemaHandler
 from pydantic_core import CoreSchema, core_schema
 
 from src.core.security.policies import HTML_META_CHARS, RejectUICharacters
+from src.core.security.hardening.numbers import SNOWFLAKE_MAX, bounded_int
+
+from .policy_types import reject_unsafe_unicode
+
+
+# A snowflake is a non-negative 64-bit identifier. Python ints are unbounded,
+# so an unvalidated ``"999999999999999999999999"`` used to sail through and
+# reach lookups, cache keys and offset arithmetic. The lower bound stays at 0
+# (callers use 0 as a "no id yet"/"clear" sentinel); the upper bound is the
+# hardening constant shared with path/query id parsing.
+def _check_snowflake_upper_bound(numeric: int) -> None:
+    if numeric > SNOWFLAKE_MAX:
+        raise ValueError(f"Invalid snowflake ID: must be at most {SNOWFLAKE_MAX}")
+
+
+def _parse_snowflake_string(value: str, field: str = "snowflake ID") -> int:
+    """Parse a snowflake's string form with the shared ASCII-only id gate.
+
+    These schema types and the ``snowflake_*`` helpers used to call
+    ``int(text)`` directly. ``int`` accepts Unicode decimal homoglyphs
+    (``"١٢٣"``, ``"１２３"``) and PEP 515 underscores (``"1_2"``), so one raw
+    token was accepted here but rejected by every route-boundary id guard
+    (``parse_id`` / ``bounded_int``), which are ASCII-only. A request field
+    typed ``SnowflakeID`` and the same id parsed off a path/query therefore
+    disagreed about whether the bytes were a valid snowflake. Route the string
+    branch of every snowflake conversion through the one canonical gate so
+    validation and consumption share a single interpretation of the token.
+
+    Leading/trailing whitespace, a leading ``+`` and leading zeros remain
+    accepted, matching ``bounded_int`` (and the values the API has always
+    normalised). Only non-ASCII digits, separators and out-of-range values are
+    newly rejected. ``HardeningViolation`` is a ``ValueError``, so callers and
+    Pydantic keep their existing rejection contract.
+    """
+    return bounded_int(value, field, minimum=0, maximum=SNOWFLAKE_MAX)
+
+
+# One JSON encoder configuration for every hand-built API response.
+#
+# ``starlette.responses.JSONResponse.render`` re-states its ``json.dumps``
+# options (``ensure_ascii``/``allow_nan``/``separators``) on every single
+# render. The API builds a number of small JSON responses itself (413 bodies,
+# storage-quota errors, CORS denials) — funnelling them all through this one
+# preconfigured callable keeps the option set in a single place and removes
+# that per-call keyword setup.
+#
+# NOTE: we deliberately do NOT set this as FastAPI's ``default_response_class``.
+# Recent FastAPI uses a Rust-core ``TypeAdapter.dump_json`` fast path for
+# response-model endpoints, but only while the default response class is still
+# the placeholder; installing a concrete class here would silently disable
+# that fast path for every route. Model-backed responses keep using Pydantic's
+# serialization (see ``validated_json_response`` below).
+api_json_dumps = partial(
+    json.dumps,
+    ensure_ascii=False,
+    allow_nan=False,
+    indent=None,
+    separators=(",", ":"),
+)
+
+
+class APIJSONResponse(JSONResponse):
+    """A ``JSONResponse`` that reuses the shared API encoder configuration."""
+
+    def render(self, content: Any) -> bytes:
+        return api_json_dumps(content).encode("utf-8")
+
+
+def validated_json_response(model: BaseModel, status_code: int = 200) -> Response:
+    """Serialize an already-validated response model straight to JSON bytes.
+
+    FastAPI's normal response path calls ``field.validate()`` on whatever a
+    handler returns, even when that value is already an instance of the
+    declared ``response_model``. A handler that constructs the model itself
+    (the root/health endpoints do) has already paid that validation cost at
+    construction time; this helper skips the duplicate ``validate_python``
+    pass and serializes through Pydantic's Rust core via ``model_dump_json`` —
+    byte-for-byte the same output FastAPI's own fast path produces.
+
+    Validation is not weakened: the caller must pass a real ``BaseModel``
+    instance (validated on construction), and the route keeps its explicit
+    ``response_model`` for OpenAPI/docs.
+    """
+    return Response(
+        content=model.model_dump_json(by_alias=True),
+        status_code=status_code,
+        media_type="application/json",
+    )
+
 
 T = TypeVar("T")
 
@@ -43,15 +137,10 @@ class SnowflakeID(str):
         if isinstance(v, int):
             if v < 0:
                 raise ValueError("Invalid snowflake ID: must be non-negative")
+            _check_snowflake_upper_bound(v)
             return cls(str(v))
         if isinstance(v, str):
-            text = v.strip()
-            try:
-                numeric = int(text)
-            except ValueError:
-                raise ValueError("Invalid snowflake ID: must be numeric string")
-            if numeric < 0:
-                raise ValueError("Invalid snowflake ID: must be non-negative")
+            numeric = _parse_snowflake_string(v)
             return cls(str(numeric))
         raise ValueError(f"Invalid snowflake ID type: {type(v)}")
 
@@ -87,14 +176,10 @@ class SnowflakeIDParam(int):
         if isinstance(v, int):
             if v < 0:
                 raise ValueError("Invalid snowflake ID: must be non-negative")
+            _check_snowflake_upper_bound(v)
             return cls(v)
         if isinstance(v, str):
-            try:
-                numeric = int(v.strip())
-            except ValueError:
-                raise ValueError("Invalid snowflake ID: must be numeric string")
-            if numeric < 0:
-                raise ValueError("Invalid snowflake ID: must be non-negative")
+            numeric = _parse_snowflake_string(v)
             return cls(numeric)
         raise ValueError(f"Invalid snowflake ID type: {type(v)}")
 
@@ -198,14 +283,10 @@ def snowflake_to_str(v: Any) -> Optional[str]:
     if isinstance(v, int):
         if v < 0:
             raise ValueError("Invalid snowflake ID: must be non-negative")
+        _check_snowflake_upper_bound(v)
         return str(v)
     if isinstance(v, str):
-        try:
-            numeric = int(v.strip())
-        except ValueError:
-            raise ValueError("Invalid snowflake ID: must be numeric string")
-        if numeric < 0:
-            raise ValueError("Invalid snowflake ID: must be non-negative")
+        numeric = _parse_snowflake_string(v)
         return str(numeric)
     raise ValueError("Invalid snowflake ID type")
 
@@ -224,14 +305,10 @@ def snowflake_from_str(v: Any) -> Optional[int]:
     if isinstance(v, int):
         if v < 0:
             raise ValueError("Invalid snowflake ID: must be non-negative")
+        _check_snowflake_upper_bound(v)
         return v
     if isinstance(v, str):
-        try:
-            numeric = int(v.strip())
-        except ValueError:
-            raise ValueError("Invalid snowflake ID")
-        if numeric < 0:
-            raise ValueError("Invalid snowflake ID: must be non-negative")
+        numeric = _parse_snowflake_string(v)
         return numeric
     raise ValueError("Invalid snowflake ID type")
 
@@ -256,3 +333,48 @@ def _reject_ui_text_chars(value: str, field_name: str) -> str:
     ``except ValueError`` handlers keep working.
     """
     return _UI_TEXT_POLICY.check(value, field_name)
+
+
+# A content digest is a machine value: it is persisted verbatim (attachment
+# ``checksum``, hash-report keys, blocklist keys) and reused as a lookup key in
+# dedup/hash queries. A length ceiling alone still lets quotes, markup or
+# whitespace through -- exactly the values that make a "hash" field an attack
+# vector once it is echoed in an admin view or compared with a stored digest.
+# Require the canonical hex token at the boundary; the field's own min/max
+# length constraints stay authoritative for its size range.
+_HASH_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def require_hex_digest(value: Optional[str], field: str) -> Optional[str]:
+    """Reject control/bidi characters and any non-hex text in a digest field.
+
+    ``None`` and the empty string pass through unchanged so optional and
+    "clear" semantics are preserved. Every other value must be an *anchored*
+    run of hex digits: a substring search for hex would happily accept
+    ``"prefix-<b>..."`` and defeat the purpose. The shared unicode rule runs
+    first, so the existing C0/C1/bidi rejection is kept, not weakened.
+    """
+    if value is None or value == "":
+        return value
+    checked = reject_unsafe_unicode(value, field)
+    if not _HASH_HEX_RE.fullmatch(checked):
+        raise ValueError(f"{field} must be a hexadecimal digest")
+    return checked
+
+
+def reject_unsafe_ui_text(value: str, field_name: str) -> str:
+    """Stricter text rule for request schemas that echo text back to clients.
+
+    ``_reject_ui_text_chars`` only covers HTML metacharacters and C0/DEL
+    controls (the legacy rule shared with routes). It still lets C1 controls
+    and Unicode bidirectional/invisible overrides through -- characters that
+    reorder how a string renders without changing the stored bytes, i.e. a
+    stored-display spoof no output encoder can undo. Request models use this
+    helper so they also apply the shared text policy's unicode rule.
+
+    Nothing is relaxed: the legacy check still runs first, then the unicode
+    rule. Both raise ``ValueError`` subclasses, which Pydantic turns into a
+    validation error (a 422 at the HTTP boundary).
+    """
+    checked = _reject_ui_text_chars(value, field_name)
+    return reject_unsafe_unicode(checked, field_name)

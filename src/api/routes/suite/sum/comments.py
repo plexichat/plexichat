@@ -1,10 +1,12 @@
 """Cell comment threads."""
 
+from src.core.security.hardening import parse_id
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumCommentListResponse,
@@ -35,8 +37,8 @@ async def list_comments(
     try:
         items = _manager().list_comments(
             current_user.user_id,
-            int(workbook_id),
-            int(sheet_id),
+            parse_id(workbook_id, "workbook_id"),
+            parse_id(sheet_id, "sheet_id"),
             row,
             column,
         )
@@ -68,12 +70,15 @@ async def add_comment(
     body: SumCommentRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumCommentResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumCommentResponse.model_validate(
             _manager().add_comment(
                 current_user.user_id,
-                int(workbook_id),
-                int(sheet_id),
+                parse_id(workbook_id, "workbook_id"),
+                parse_id(sheet_id, "sheet_id"),
                 body.row,
                 body.column,
                 body.body,
@@ -103,9 +108,15 @@ async def resolve_comment(
     resolved: bool = Query(True),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().resolve_comment(
-            current_user.user_id, int(workbook_id), comment_id, resolved
+            current_user.user_id,
+            parse_id(workbook_id, "workbook_id"),
+            comment_id,
+            resolved,
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(
@@ -130,8 +141,13 @@ async def delete_comment(
     comment_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
-        _manager().delete_comment(current_user.user_id, int(workbook_id), comment_id)
+        _manager().delete_comment(
+            current_user.user_id, parse_id(workbook_id, "workbook_id"), comment_id
+        )
     except (ValueError, TypeError) as exc:
         raise HTTPException(
             status_code=400, detail="Invalid workbook or comment id"

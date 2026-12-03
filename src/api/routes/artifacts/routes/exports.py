@@ -5,11 +5,24 @@ from __future__ import annotations
 from typing import Any, Dict
 
 import utils.logger as logger
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
-from src.core.security.hardening import sanitize_header_filename
+from src.api.request_guards import MISSING_REQUEST
+from src.api.routes.admin._audit import log_admin_mutation
+from src.api.routes.users.helpers import require_user_token
+from src.core.artifacts.export.security import (
+    UnsafeExportInput,
+    bound_export_text,
+    bounded_chunks,
+    content_disposition_header,
+    enforce_export_limit,
+)
+from src.core.artifacts.storage import (
+    ArtifactAccessDenied,
+    authorize_artifact_access,
+)
 
 from ...artifacts_export import (
     _artifact_export_html,
@@ -20,15 +33,69 @@ from ...artifacts_export import (
     _artifact_native_bytes,
 )
 from ...artifacts_helpers import (
+    _AuthCache,
     _authorize_scope,
+    _get_artifact_scope,
     _get_manager,
     _require_artifact_capability,
 )
 from ..constants import EXPORT_MIME_MAP
-from ..validation import safe_download_filename, validate_export_format
+from ..validation import validate_export_format
 from .common import parse_artifact_id
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
+
+# Emit exports in bounded pieces so the ASGI server can flush incrementally
+# instead of holding one potentially very large blob as a single response
+# chunk. Rendering still completes up front, so failures remain reportable as
+# HTTP 500 before any headers are sent.
+_EXPORT_CHUNK_BYTES = 64 * 1024
+
+# A single export materialises the artifact's full content (text extraction,
+# HTML/PDF/ODT rendering and native serialisation) before the byte budget can
+# be enforced. The global per-user request ceiling (10k/min) is far too high to
+# bound that CPU/IO amplification when one user repeatedly exports a large
+# artifact, so charge a dedicated bounded counter before entering the renderer.
+MAX_EXPORTS_PER_MINUTE = 20
+EXPORT_RATE_LIMIT_WINDOW_SECONDS = 60
+
+
+def _check_export_rate_limit(user_id: int) -> None:
+    """Charge a per-user bucket before an expensive artifact export.
+
+    Uses the shared rate-limit helper (which keeps a bounded in-memory counter
+    when Valkey is unavailable) and fails closed if the limiter itself errors,
+    so a store outage cannot silently reopen an unbounded export corridor.
+    """
+    try:
+        from src.core.database import check_rate_limit
+
+        allowed, _remaining = check_rate_limit(
+            f"artifacts:export:{user_id}",
+            MAX_EXPORTS_PER_MINUTE,
+            EXPORT_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except Exception as e:
+        logger.error(f"Artifact export rate limit unavailable: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": {
+                    "code": 503,
+                    "message": "Artifact exports temporarily unavailable",
+                }
+            },
+        ) from e
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many artifact exports. Please slow down.",
+                }
+            },
+        )
 
 
 @router.get(
@@ -40,6 +107,7 @@ async def _export_artifact_impl(
     artifact_id: str,
     export_format: str = Query("html", alias="export_format", max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
+    request: Request = MISSING_REQUEST,
 ) -> Response:
     """Export an artifact as a downloadable file in the requested format.
 
@@ -50,6 +118,9 @@ async def _export_artifact_impl(
     ``Content-Disposition: attachment`` header so browsers offer a real file
     download (rather than a base64-encoded JSON envelope).
     """
+    # The export budget is keyed by ``current_user.user_id``; a bot token
+    # carries its owner's id, so reject it before spending the owner's budget.
+    require_user_token(current_user)
     try:
         aid = parse_artifact_id(artifact_id)
 
@@ -63,22 +134,58 @@ async def _export_artifact_impl(
                 detail={"error": {"code": 404, "message": "Artifact not found"}},
             )
 
-        _authorize_scope(
-            current_user.user_id,
-            artifact.conversation_id,
-            artifact.server_id,
-            "artifact.view",
-            author_id=artifact.author_id,
-        )
+        auth_cache = _AuthCache()
+
+        def _can_access(
+            *,
+            user_id: int,
+            conversation_id: int | None,
+            server_id: int | None,
+            author_id: int | None,
+            permission: str,
+        ) -> bool:
+            """Adapt this route's scope check to the artifact access guard."""
+            try:
+                _authorize_scope(
+                    user_id,
+                    conversation_id,
+                    server_id,
+                    permission,
+                    author_id=author_id,
+                    cache=auth_cache,
+                )
+            except HTTPException:
+                return False
+            return True
+
+        # The guard also binds the fetched record to the requested id, closing
+        # the IDOR where a lookup helper hands back a different artifact.
+        try:
+            authorize_artifact_access(
+                requested_id=aid,
+                artifact=artifact,
+                user_id=current_user.user_id,
+                can_access=_can_access,
+                permission="artifact.view",
+            )
+        except ArtifactAccessDenied as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": {"code": 403, "message": "Not authorized"}},
+            ) from exc
         _require_artifact_capability(artifact.artifact_type)
 
-        ascii_filename, utf8_filename = safe_download_filename(
-            artifact.title, export_format
-        )
+        # Charge the dedicated per-user budget only after the cheap rejections
+        # (bad id, access guard, capability) and before any content is
+        # extracted or rendered, so rejected requests never spend CPU on a
+        # full serialisation and never consume the export allowance.
+        _check_export_rate_limit(current_user.user_id)
 
         payload = artifact.payload or {}
         artifact_type_value = artifact.artifact_type.value
-        text = _artifact_export_text(artifact_type_value, payload, artifact.summary)
+        text = bound_export_text(
+            _artifact_export_text(artifact_type_value, payload, artifact.summary)
+        )
 
         if (
             export_format == "plexiscribe"
@@ -113,13 +220,28 @@ async def _export_artifact_impl(
             data = str(payload).encode("utf-8", "replace")
 
         content_type = EXPORT_MIME_MAP.get(export_format, "application/octet-stream")
-        disposition = (
-            f'attachment; filename="{sanitize_header_filename(ascii_filename)}"; '
-            f"filename*=UTF-8''{utf8_filename}"
-        )
+        disposition = content_disposition_header(artifact.title, export_format)
+
+        # Check the whole payload before any response headers are committed;
+        # bounded_chunks repeats the check when the iterator is consumed.
+        data = enforce_export_limit(data)
 
         def _chunk_iter() -> Any:
-            yield data
+            yield from bounded_chunks(data, chunk_size=_EXPORT_CHUNK_BYTES)
+
+        # Exporting materialises the artifact's full content into a downloaded
+        # file: leave a queryable privileged-action row so the actor (the
+        # server-authenticated token identity, never a caller-supplied value),
+        # the artifact and the requested format stay recoverable. The shared
+        # sink writes before any bytes are streamed and never logs content.
+        log_admin_mutation(
+            request,
+            int(current_user.user_id),
+            "artifact.export",
+            "artifact",
+            aid,
+            details={"format": export_format, "artifact_type": artifact_type_value},
+        )
 
         return StreamingResponse(
             _chunk_iter(),
@@ -131,6 +253,11 @@ async def _export_artifact_impl(
         )
     except HTTPException:
         raise
+    except UnsafeExportInput as e:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail={"error": {"code": 413, "message": "Export too large"}},
+        ) from e
     except Exception as e:
         logger.error(f"Failed to export artifact {artifact_id}: {e}", exc_info=True)
         raise HTTPException(
@@ -162,8 +289,9 @@ async def _list_artifact_ops_impl(
     try:
         aid = parse_artifact_id(artifact_id)
 
-        manager = _get_manager()
-        artifact = manager.get(aid)
+        # Focused scope read: the ops replay never uses the artifact payload,
+        # so avoid SELECT * + full JSON parsing on every request.
+        artifact = _get_artifact_scope(aid)
         if artifact is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -176,9 +304,11 @@ async def _list_artifact_ops_impl(
             artifact.server_id,
             "artifact.view",
             author_id=artifact.author_id,
+            cache=_AuthCache(),
         )
         _require_artifact_capability(artifact.artifact_type)
 
+        manager = _get_manager()
         ops = manager.list_ops(aid, after_seq=after_seq, limit=limit)
         return {"artifact_id": str(aid), "ops": ops}
     except HTTPException:

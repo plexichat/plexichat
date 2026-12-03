@@ -41,16 +41,33 @@ DATE_FORMATS = [
 
 RELATIVE_DATE_PATTERN = re.compile(r"^(\d+)(d|w|m|y)$", re.IGNORECASE)
 
+# The two normalization regexes are derived from the (module-level) filter
+# pattern config. They used to be rebuilt in ``QueryParser.__init__``, so
+# every call to the ``parse_query`` convenience helper re-joined
+# FILTER_PATTERNS and paid an ``re.compile`` cache lookup. They are
+# immutable and stateless, so a single shared pair is safe for every
+# parser instance, including the shared default parser below.
+_FILTER_REGEX = re.compile(
+    r"(-?)(" + "|".join(FILTER_PATTERNS.keys()) + r'):(\S+|"[^"]*")',
+    re.IGNORECASE,
+)
+_PHRASE_REGEX = re.compile(r'"([^"]+)"')
+
+# A relative filter ("7d", "2w") is a human convenience, but the digit run is
+# attacker-controlled and ``int()`` parses arbitrarily large values. Passing
+# those straight to ``timedelta`` raises OverflowError (C int conversion) out
+# of parse(), turning a search request into a 500. Clamp the resolved span to
+# a century so it stays inside datetime's range and remains semantically
+# meaningful; anything larger is the same "everything" filter as 100y.
+MAX_RELATIVE_DATE_DAYS = 36525  # ~100 years
+
 
 class QueryParser:
     """Parser for advanced search queries with filters."""
 
     def __init__(self):
-        self._filter_regex = re.compile(
-            r"(-?)(" + "|".join(FILTER_PATTERNS.keys()) + r'):(\S+|"[^"]*")',
-            re.IGNORECASE,
-        )
-        self._phrase_regex = re.compile(r'"([^"]+)"')
+        self._filter_regex = _FILTER_REGEX
+        self._phrase_regex = _PHRASE_REGEX
 
     def parse(self, query: str) -> ParsedQuery:
         """
@@ -68,15 +85,20 @@ class QueryParser:
         query = query.strip()
         filters = []
         exact_phrases = []
-        remaining = query
 
-        for match in self._phrase_regex.finditer(query):
+        # Each normalization regex used to be applied twice: ``finditer``
+        # collected the phrases/filters and a second ``sub`` stripped them
+        # from the query. A replacement callback collects and strips in one
+        # pass, halving this work on every search request.
+        def _collect_phrase(match):
             phrase = match.group(1).strip()
             if phrase:
                 exact_phrases.append(phrase)
-        remaining = self._phrase_regex.sub("", remaining)
+            return ""
 
-        for match in self._filter_regex.finditer(remaining):
+        remaining = self._phrase_regex.sub(_collect_phrase, query)
+
+        def _collect_filter(match):
             negated = match.group(1) == "-"
             filter_name = match.group(2).lower()
             value = match.group(3).strip('"')
@@ -92,14 +114,19 @@ class QueryParser:
                             negated=negated,
                         )
                     )
+            return ""
 
-        remaining = self._filter_regex.sub("", remaining)
+        remaining = self._filter_regex.sub(_collect_filter, remaining)
 
-        search_terms = [
-            term.strip()
-            for term in remaining.split()
-            if term.strip() and not term.startswith("-:")
-        ]
+        # Normalize each token once. The previous comprehension called the
+        # pure ``str.strip()`` twice on the same immutable token (once as the
+        # predicate, once as the emitted value); this runs on every search
+        # request and scaled with the token count.
+        search_terms = []
+        for term in remaining.split():
+            stripped = term.strip()
+            if stripped and not term.startswith("-:"):
+                search_terms.append(stripped)
 
         return ParsedQuery(
             raw_query=query,
@@ -145,16 +172,19 @@ class QueryParser:
 
             now = datetime.now(timezone.utc).replace(tzinfo=None)
             if unit == "d":
-                target = now - timedelta(days=amount)
+                days = amount
             elif unit == "w":
-                target = now - timedelta(weeks=amount)
+                days = amount * 7
             elif unit == "m":
-                target = now - timedelta(days=amount * 30)
+                days = amount * 30
             elif unit == "y":
-                target = now - timedelta(days=amount * 365)
+                days = amount * 365
             else:
                 return None
 
+            # Bound before timedelta: an unbounded digit string would raise
+            # OverflowError here and 500 the whole search request.
+            target = now - timedelta(days=min(days, MAX_RELATIVE_DATE_DAYS))
             return target.strftime("%Y-%m-%d")
 
         if value.lower() == "today":
@@ -183,19 +213,27 @@ class QueryParser:
                 suggestions.append(f"{filter_name}:")
 
         if partial_lower.startswith("has:"):
-            prefix = partial[4:]
+            # ``partial[4:]`` and HAS_VALUES do not change across the loop, so
+            # normalize the prefix once per call instead of once per has-value.
+            prefix_lower = partial[4:].lower()
             for has_val in HAS_VALUES:
-                if has_val.startswith(prefix.lower()):
+                if has_val.startswith(prefix_lower):
                     suggestions.append(f"has:{has_val}")
 
         return suggestions
+
+
+# The parser is stateless (all state is local to ``parse``), so one shared
+# instance serves every convenience call. Constructing a parser per call
+# rebuilt the filter pattern string and repeated the regex cache lookups.
+_default_parser = QueryParser()
 
 
 def parse_query(query: str) -> ParsedQuery:
     """
     Parse a search query into structured components.
 
-    Convenience function using default parser.
+    Convenience function using a shared default parser.
 
     Args:
         query: Raw query string
@@ -203,5 +241,4 @@ def parse_query(query: str) -> ParsedQuery:
     Returns:
         ParsedQuery with filters and search terms
     """
-    parser = QueryParser()
-    return parser.parse(query)
+    return _default_parser.parse(query)

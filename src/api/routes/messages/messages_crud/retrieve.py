@@ -20,8 +20,118 @@ from src.core.servers.exceptions import (
     ChannelAccessDeniedError,
     PermissionDeniedError,
 )
-from src.api.routes.messages.helpers import _message_to_response
+from src.api.routes.messages.helpers import (
+    _message_to_response,
+    require_snowflake,
+)
 from .base import MessagesCRUDBase
+
+
+def _not_found() -> HTTPException:
+    """Same 404 as a missing message, so a restricted channel is not disclosed."""
+    return HTTPException(
+        status_code=404,
+        detail={"error": {"code": 404, "message": "Message not found"}},
+    )
+
+
+def _require_channel_view(cid: int, user_id: int, servers_mod) -> None:
+    """Fail closed when ``cid`` is a server channel the caller cannot view.
+
+    ``get_message`` (and the message-bound channel check) only prove
+    conversation *participation*. For server channels participation is granted
+    to every member of the server (see ``ParticipantService.is_participant``),
+    independent of ``channels.view``. Without this live gate a member denied
+    view on a private channel could fetch any message in it by id -- including
+    its attachments and viewer-bound signed URLs. The canonical ``get_channel``
+    accessor enforces both membership and ``channels.view``; a channel that
+    exists but cannot be resolved is indistinguishable from a missing message.
+    """
+    if not servers_mod:
+        # The backing-channel/alias lookup cannot be evaluated without the
+        # servers module. A private-channel alias can exist in the DB
+        # independently of that module, so skipping this gate would let a
+        # member denied channels.view fetch a private message by id -- including
+        # its attachments and viewer-bound signed URLs. Deny instead; a wired
+        # store with no backing channel still allows a genuine DM below.
+        raise _not_found()
+
+    get_channel = getattr(servers_mod, "get_channel", None)
+    channel_exists = getattr(servers_mod, "channel_exists", None)
+    reverse = getattr(servers_mod, "get_channel_by_conversation", None)
+
+    def _require_alias_backing_channel() -> None:
+        """Gate a server channel's linked conversation-id URL alias.
+
+        Message routes accept either a channel id or the channel's linked
+        conversation id (see ``_resolve_channel_scope``). A conversation id is
+        NOT a channel id, so the direct ``get_channel``/``channel_exists``
+        probes above both miss it and the alias looks like a DM. Resolve it
+        membership-agnostically and require a live view grant on the real
+        backing channel before a read/delete is allowed. Fail closed on any
+        broken lookup; a genuine DM/group has no backing channel and is left
+        to the messaging layer's participation check.
+        """
+        if not callable(reverse):
+            # Legacy/stub stores without the reverse lookup cannot be checked
+            # for the alias; the addressed-id gate above is all we can do.
+            return
+        try:
+            backing = reverse(cid)
+        except Exception:
+            raise _not_found()
+        if backing is None:
+            return
+        channel_id = (
+            backing.get("id")
+            if isinstance(backing, dict)
+            else getattr(backing, "id", None)
+        )
+        if channel_id is None:
+            raise _not_found()
+        try:
+            channel_id = int(channel_id)
+        except (TypeError, ValueError):
+            raise _not_found()
+        if channel_id == cid:
+            return  # addressed-id gate already checked this exact channel
+        if not callable(get_channel):
+            raise _not_found()
+        try:
+            if get_channel(channel_id, user_id) is None:
+                raise _not_found()
+        except HTTPException:
+            raise
+        except Exception:
+            raise _not_found()
+
+    def _is_server_channel() -> bool:
+        if callable(channel_exists):
+            try:
+                return bool(channel_exists(cid))
+            except Exception:
+                return True  # cannot prove it is NOT a server channel: deny
+        getter = getattr(servers_mod, "get_channel_conversation_id", None)
+        if callable(getter):
+            try:
+                return getter(cid) is not None
+            except Exception:
+                return True
+        return False
+
+    if not callable(get_channel):
+        if _is_server_channel():
+            raise _not_found()
+        _require_alias_backing_channel()
+        return
+    try:
+        if get_channel(cid, user_id) is not None:
+            return
+    except Exception:
+        raise _not_found()
+    if _is_server_channel():
+        raise _not_found()
+    _require_alias_backing_channel()
 
 
 class RetrieveMixin(MessagesCRUDBase):
@@ -44,7 +154,9 @@ class RetrieveMixin(MessagesCRUDBase):
         try:
             try:
                 cid = parse_id(channel_id, "channel_id")
-                mid = int(message_id)
+                # A get-by-id cursor is an untrusted snowflake; bound its range
+                # before it reaches the messaging lookup.
+                mid = require_snowflake(message_id, "message_id", "Invalid ID format")
             except ValueError:
                 raise HTTPException(
                     status_code=400,
@@ -109,6 +221,13 @@ class RetrieveMixin(MessagesCRUDBase):
                     cid, current_user.user_id, api.get_servers()
                 ),
             )
+
+            # Participation in a server channel is granted to every server
+            # member, so it is NOT an authorization boundary for a by-id read.
+            # Re-check the live per-channel view permission on every request,
+            # including any cached message body, before serializing (which also
+            # signs attachment URLs for this viewer).
+            _require_channel_view(cid, current_user.user_id, api.get_servers())
 
             author_info = {"username": None, "avatar_url": None, "badges": []}
             auth = api.get_auth()

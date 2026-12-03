@@ -7,7 +7,14 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Depends
 
 import src.api as api
-from src.core.database import cached
+from src.core.database import cached, invalidate_pattern
+from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
+from src.core.presence.validation import (
+    validate_emoji,
+    validate_status,
+    validate_status_text,
+)
+from src.core.security.hardening import HardeningViolation
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.presence import PresenceUpdate, PresenceResponse
 from src.api.schemas.common import ErrorResponse, SnowflakeID, SnowflakeIDParam
@@ -65,6 +72,42 @@ def _build_presence_event_data(
     }
 
 
+def _presence_recipients_live_authorized(subject_id, recipients):
+    """Re-authorize a PRESENCE_UPDATE audience LIVE at the delivery boundary.
+
+    ``target_user_ids`` is a cached SNAPSHOT (friends + shared-server members)
+    resolved at emit time. PRESENCE_UPDATE is a scope-less gateway frame, so
+    the dispatcher's live fan-out gate has no scope to re-check and would
+    deliver the subject's real status/custom status to a viewer whose
+    friendship or shared-server membership was revoked in the meantime. The
+    REST read path applies ``_can_view_presence`` on every request; apply the
+    same authoritative gate here, at the final push boundary. The check is
+    made from the SUBJECT's side (subject as viewer, recipient as target) to
+    match how the snapshot audience itself was resolved; friendship and
+    shared-server membership are symmetric.
+
+    Genuine-int recipients only. When no relationship/server authority is
+    wired at all, the producer's audience is preserved (the same fallback the
+    gateway's other live gates use); a wired authority that denies withholds
+    the frame.
+    """
+    relationships = api.get_relationships()
+    servers = api.get_servers()
+    if relationships is None and servers is None:
+        return list(recipients)
+    allowed = []
+    for uid in recipients:
+        if type(uid) is not int:
+            continue
+        if _can_view_presence(subject_id, uid):
+            allowed.append(uid)
+        else:
+            logger.debug(
+                f"Withholding PRESENCE_UPDATE for {uid}: no live view of {subject_id}"
+            )
+    return allowed
+
+
 async def _dispatch_presence_event(
     user_id: int, presence_data: dict, target_user_ids: list
 ):
@@ -78,6 +121,13 @@ async def _dispatch_presence_event(
 
         if ws_is_setup() and target_user_ids:
             dispatcher = get_dispatcher()
+            # SECURITY: the audience is a cached snapshot and this frame is
+            # scope-less, so re-authorize every recipient LIVE here.
+            target_user_ids = _presence_recipients_live_authorized(
+                user_id, target_user_ids
+            )
+            if not target_user_ids:
+                return
             event = Event(event_type=EventType.PRESENCE_UPDATE, data=presence_data)
             # Send to all users who should see this presence update
             await dispatcher.dispatch_event(event, target_user_ids)
@@ -85,7 +135,11 @@ async def _dispatch_presence_event(
         logger.debug(f"Failed to dispatch presence event for user {user_id}: {e}")
 
 
-@cached(ttl=5, prefix="presence_targets")
+# Shared, per-user key: every worker handling a presence change for this user
+# can miss it at the same instant. The process-local single-flight tier only
+# collapses misses inside one worker; collapse this fleet-wide stampede onto a
+# single short-lived claim so the expensive audience query runs once per burst.
+@cached(ttl=5, prefix="presence_targets", cross_worker_flight=True)
 def _get_presence_targets(user_id: int) -> list:
     """
     Identify all users who should receive presence notifications for a given user.
@@ -151,6 +205,11 @@ def _get_presence_targets(user_id: int) -> list:
                     continue
         except Exception as e:
             logger.debug(f"Error filtering blocked users from presence targets: {e}")
+            # FAIL CLOSED: get_all_blocked_ids is the authoritative two-way
+            # block set. Without it no candidate recipient is proven safe, so
+            # withhold the whole audience rather than broadcast the subject's
+            # real presence to a user who blocked them (or whom they blocked).
+            return []
 
     # Remove self just in case
     target_user_ids.discard(user_id)
@@ -175,6 +234,23 @@ async def update_presence(
 
     Sets the user's online status and custom status message.
     """
+    # A bot token's ``user_id`` is its owner, so without this guard a bot
+    # credential could overwrite the human owner's presence status.
+    require_user_token(current_user)
+    # Every route path validates status, text and emoji through the shared
+    # helpers, not just the schema layer, so a direct or internal caller cannot
+    # smuggle a control character, an unbounded token or a multi-KB status into
+    # the event stream.
+    try:
+        validate_status(body.status)
+        validate_status_text(body.custom_status)
+        validate_emoji(body.custom_emoji)
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid status, text or emoji"}},
+        ) from exc
+
     presence = api.get_presence()
     if not presence:
         logger.error("Presence module not available")
@@ -241,6 +317,10 @@ async def update_presence(
                 return presence.get_presence(current_user.user_id)
 
             pres = await run_in_threadpool(perform_presence_update)
+            # A status/custom-status change invalidates any warm single-user
+            # presence bodies for this user, including invisible -> visible
+            # transitions that other viewers would otherwise keep seeing stale.
+            _invalidate_presence_read_cache()
             response = _presence_to_response(pres, current_user.user_id)
 
             # Get all users who should receive this presence update (uses cached function)
@@ -294,7 +374,7 @@ async def update_presence(
                 detail={
                     "error": {
                         "code": 500,
-                        "message": f"Failed to update presence: {str(e)}",
+                        "message": "Failed to update presence",
                     }
                 },
             )
@@ -344,6 +424,58 @@ def _can_view_presence(viewer_id: int, target_id: int) -> bool:
     return False
 
 
+# GET /users/{id}/presence is a hot poll: on every cold read the core visibility
+# layer issues two uncached block lookups plus a presence fetch before the
+# response is serialized. Memoize the serialized body for a short window. The
+# key is partitioned per credential by ``authenticated_cache_key`` (a bot token
+# carries its owner's ``user_id``, so it needs its own namespace), and the route
+# re-runs the live relationship gate on *every* request before this helper is
+# consulted -- a denied viewer never reaches a warm entry, and a revoked
+# friendship cannot be served a still-warm body. The L1 copy is deliberately
+# shorter than the shared one to bound cross-worker staleness after invalidation.
+_PRESENCE_READ_CACHE_TTL = 5
+_PRESENCE_READ_L1_TTL = 2
+_PRESENCE_READ_PREFIX = "presence_read_api"
+
+
+def _invalidate_presence_read_cache() -> None:
+    """Drop all cached single-user presence bodies after a mutation."""
+    invalidate_pattern(f"{_PRESENCE_READ_PREFIX}:*")
+
+
+@cached(
+    ttl=_PRESENCE_READ_CACHE_TTL,
+    prefix=_PRESENCE_READ_PREFIX,
+    key_builder=authenticated_cache_key(_PRESENCE_READ_PREFIX),
+    l1_ttl=_PRESENCE_READ_L1_TTL,
+)
+def _get_visible_presence_cached(*, user_id: int, current_user: TokenInfo) -> dict:
+    """Cold path for GET /users/{id}/presence.
+
+    Returns a JSON-safe dict so a cache hit (which reconstructs a dict) and a
+    miss are byte-for-byte identical. Authorization is deliberately NOT checked
+    here: the caller evaluates the live relationship gate first, so this helper
+    is only ever reached by a viewer who is allowed to see the target.
+    """
+    presence = api.get_presence()
+    pres = (
+        presence.get_visible_presence(current_user.user_id, user_id)
+        if presence
+        else None
+    )
+    if not pres:
+        response = PresenceResponse(
+            user_id=SnowflakeID(user_id),
+            status="offline",
+            custom_status=None,
+            custom_emoji=None,
+            last_seen=None,
+        )
+    else:
+        response = _presence_to_response(pres, user_id)
+    return response.model_dump(mode="json")
+
+
 @router.get(
     "/users/{user_id}/presence",
     response_model=PresenceResponse,
@@ -384,16 +516,13 @@ def get_user_presence(
 
     try:
         try:
-            pres = presence.get_visible_presence(current_user.user_id, user_id)
-            if not pres:
-                return PresenceResponse(
-                    user_id=SnowflakeID(user_id),
-                    status="offline",
-                    custom_status=None,
-                    custom_emoji=None,
-                    last_seen=None,
-                )
-            return _presence_to_response(pres, user_id)
+            # The relationship gate above is re-evaluated on every request,
+            # before any cache lookup. The helper key is scoped to this viewer
+            # and target, so no other credential's body can be served here.
+            data = _get_visible_presence_cached(
+                user_id=user_id, current_user=current_user
+            )
+            return PresenceResponse.model_validate(data)
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:
@@ -414,7 +543,7 @@ def get_user_presence(
                 detail={
                     "error": {
                         "code": 500,
-                        "message": f"Failed to fetch presence: {str(e)}",
+                        "message": "Failed to fetch presence",
                     }
                 },
             )

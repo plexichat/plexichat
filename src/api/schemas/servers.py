@@ -5,10 +5,35 @@ Server schemas - Request/response models for server/guild endpoints.
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from .policy_types import UIText
+from .url_types import HttpUrl
 
 from .common import SnowflakeID, _reject_ui_text_chars
 from .users import UserPublicResponse
 from src.core.security.outbound import resolve_outbound_url
+
+
+# Bound rule bodies: stored as JSON and replayed into matchers on worker start.
+MAX_AUTOMOD_ACTIONS = 32
+MAX_AUTOMOD_ID_LIST = 256
+
+# Rule config is submitted by callers holding ``server.automod`` and is
+# stored as JSON, then replayed into matchers on worker start. Pydantic
+# materialises the dict before the route's require_permission call; cap
+# the entry count at the schema gate.
+MAX_AUTOMOD_CONFIG_ENTRIES = 64
+
+# Action metadata maps are persisted with each rule action and replayed on
+# worker start. Pydantic materialises them before the route's permission
+# gate; cap the entry count at the schema boundary.
+MAX_ACTION_METADATA_ENTRIES = 64
+
+# Role permission maps arrive from callers holding ``roles.manage`` and are
+# persisted as a JSON blob by the role create/update handlers. Pydantic
+# materialises the dict before those handlers call ``require_permission`` and
+# before ``validate_permission_dict`` runs, so cap the entry count at the
+# schema gate. The known SERVER_PERMISSIONS vocabulary is far smaller than
+# this ceiling; leave headroom for future additions.
+MAX_ROLE_PERMISSION_ENTRIES = 64
 
 
 def _validate_icon_url(url: Optional[str]) -> Optional[str]:
@@ -30,7 +55,7 @@ class ServerCreateRequest(BaseModel):
     description: Optional[str] = Field(
         None, max_length=1000, description="Server description"
     )
-    icon_url: Optional[str] = Field(None, description="Server icon URL")
+    icon_url: Optional[HttpUrl] = Field(None, description="Server icon URL")
 
     @field_validator("name", "description")
     @classmethod
@@ -56,7 +81,7 @@ class ServerUpdateRequest(BaseModel):
     description: Optional[str] = Field(
         None, max_length=1000, description="Server description"
     )
-    icon_url: Optional[str] = Field(None, description="Server icon URL")
+    icon_url: Optional[HttpUrl] = Field(None, description="Server icon URL")
     default_channel_id: Optional[SnowflakeID] = Field(
         None, description="Default channel ID to select when joining"
     )
@@ -270,7 +295,9 @@ class RoleCreateRequest(BaseModel):
         None, pattern=r"^#[0-9A-Fa-f]{6}$", description="Role color hex"
     )
     permissions: Dict[str, Any] = Field(
-        default_factory=dict, description="Role permissions"
+        default_factory=dict,
+        max_length=MAX_ROLE_PERMISSION_ENTRIES,
+        description="Role permissions",
     )
     hoist: bool = Field(False, description="Display separately in member list")
     mentionable: bool = Field(False, description="Can be mentioned")
@@ -286,7 +313,11 @@ class RoleUpdateRequest(BaseModel):
     color: Optional[str] = Field(
         None, pattern=r"^#[0-9A-Fa-f]{6}$", description="Role color hex"
     )
-    permissions: Optional[Dict[str, Any]] = Field(None, description="Role permissions")
+    permissions: Optional[Dict[str, Any]] = Field(
+        None,
+        max_length=MAX_ROLE_PERMISSION_ENTRIES,
+        description="Role permissions",
+    )
     hoist: Optional[bool] = Field(None, description="Display separately in member list")
     mentionable: Optional[bool] = Field(None, description="Can be mentioned")
     position: Optional[int] = Field(None, ge=0, description="Role position")
@@ -402,7 +433,9 @@ class AutomodRuleAction(BaseModel):
     reason: Optional[str] = Field(None, max_length=512, description="Reason for action")
     notify_user: bool = Field(True, description="Whether to notify the user")
     metadata: Dict[str, Any] = Field(
-        default_factory=dict, description="Additional metadata"
+        default_factory=dict,
+        max_length=MAX_ACTION_METADATA_ENTRIES,
+        description="Additional metadata",
     )
 
 
@@ -442,16 +475,22 @@ class AutomodRuleCreateRequest(BaseModel):
 
     name: UIText = Field(..., min_length=1, max_length=100)
     rule_type: str = Field(..., description="Rule type")
-    config: Dict[str, Any] = Field(..., description="Rule configuration")
-    actions: List[AutomodRuleAction] = Field(..., description="Actions to take")
+    config: Dict[str, Any] = Field(
+        ..., max_length=MAX_AUTOMOD_CONFIG_ENTRIES, description="Rule configuration"
+    )
+    actions: List[AutomodRuleAction] = Field(
+        ..., max_length=MAX_AUTOMOD_ACTIONS, description="Actions to take"
+    )
     applied_roles: Optional[List[SnowflakeID]] = Field(
-        None, description="Role IDs this rule applies to"
+        None,
+        max_length=MAX_AUTOMOD_ID_LIST,
+        description="Role IDs this rule applies to",
     )
     exempt_roles: Optional[List[SnowflakeID]] = Field(
-        None, description="Exempt role IDs"
+        None, max_length=MAX_AUTOMOD_ID_LIST, description="Exempt role IDs"
     )
     exempt_channels: Optional[List[SnowflakeID]] = Field(
-        None, description="Exempt channel IDs"
+        None, max_length=MAX_AUTOMOD_ID_LIST, description="Exempt channel IDs"
     )
     priority: Optional[int] = Field(0, description="Rule priority")
     check_all: Optional[bool] = Field(False, description="Whether to check all rules")
@@ -464,11 +503,21 @@ class AutomodRuleUpdateRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     name: Optional[UIText] = Field(None, min_length=1, max_length=100)
-    config: Optional[Dict[str, Any]] = None
-    actions: Optional[List[AutomodRuleAction]] = None
-    applied_roles: Optional[List[SnowflakeID]] = None
-    exempt_roles: Optional[List[SnowflakeID]] = None
-    exempt_channels: Optional[List[SnowflakeID]] = None
+    config: Optional[Dict[str, Any]] = Field(
+        None, max_length=MAX_AUTOMOD_CONFIG_ENTRIES, description="Rule configuration"
+    )
+    actions: Optional[List[AutomodRuleAction]] = Field(
+        None, max_length=MAX_AUTOMOD_ACTIONS
+    )
+    applied_roles: Optional[List[SnowflakeID]] = Field(
+        None, max_length=MAX_AUTOMOD_ID_LIST
+    )
+    exempt_roles: Optional[List[SnowflakeID]] = Field(
+        None, max_length=MAX_AUTOMOD_ID_LIST
+    )
+    exempt_channels: Optional[List[SnowflakeID]] = Field(
+        None, max_length=MAX_AUTOMOD_ID_LIST
+    )
     priority: Optional[int] = None
     check_all: Optional[bool] = None
     enabled: Optional[bool] = None

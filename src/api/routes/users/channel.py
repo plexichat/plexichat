@@ -4,11 +4,14 @@ Channel mixin - DM channel and notes route handlers.
 
 from typing import List
 
-from fastapi import HTTPException, Depends
+from typing import Optional
+
+from fastapi import HTTPException, Depends, Request
 
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
 from src.api.schemas.channels import (
     DMChannelResponse,
     RecipientResponse,
@@ -22,13 +25,47 @@ from src.core.messaging.exceptions import (
     ConversationNotFoundError,
     InvalidRecipientError,
 )
+from .helpers import authenticated_cache_key, require_user_token
 
 
 class ChannelMixin:
+    @staticmethod
+    def _cross_site_state_change_blocked(request: Optional[Request]) -> bool:
+        """Reject a cross-site GET to a state-changing read.
+
+        ``GET /@me/notes`` creates the caller's notes channel on first access,
+        so it is a write behind a read verb. The session cookie is
+        SameSite=Lax, which a top-level cross-site navigation STILL carries;
+        the middleware's cookie-CSRF gate skips GET entirely. ``Sec-Fetch-Site``
+        is set by the browser and cannot be forged by the attacking page, so
+        denying only the ``cross-site`` value closes that navigation path
+        while leaving same-origin fetches and non-browser clients (which send
+        no fetch metadata) untouched.
+        """
+        if request is None:
+            return False
+        try:
+            value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        except Exception:
+            return False
+        return value == "cross-site"
+
     async def get_notes_channel(
         self,
+        request: Request = MISSING_REQUEST,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> NotesChannelResponse:
+        require_user_token(current_user)
+        if self._cross_site_state_change_blocked(request):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "code": 403,
+                        "message": "Cross-site state-changing request rejected",
+                    }
+                },
+            )
         messaging = api.get_messaging()
         if not messaging:
             logger.error("Messaging module not available")
@@ -83,11 +120,17 @@ class ChannelMixin:
                 detail={"error": {"code": 500, "message": "Internal server error"}},
             )
 
-    @cached(ttl=5, prefix="user_dm_channels_api")
+    @cached(
+        ttl=5,
+        prefix="user_dm_channels_api",
+        key_builder=authenticated_cache_key("user_dm_channels_api"),
+        l1_ttl=2,
+    )
     def get_dm_channels(
         self,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> List[DMChannelResponse]:
+        require_user_token(current_user)
         messaging = api.get_messaging()
         if not messaging:
             logger.error("Messaging module not available")
@@ -121,9 +164,11 @@ class ChannelMixin:
                         recipient_ids.append(rid)
 
                 users_map = {}
+                bulk_ok = False
                 if recipient_ids:
                     try:
                         users_map = auth.get_user_profiles_bulk(recipient_ids)
+                        bulk_ok = True
                     except Exception as e:
                         logger.debug(
                             f"Bulk profile fetch failed for DM recipients: {e}"
@@ -137,7 +182,13 @@ class ChannelMixin:
                             user_data = users_map.get(str(rid))
                             if user_data:
                                 recipient_username = user_data.get("username")
-                            else:
+                            elif not bulk_ok:
+                                # Only fall back to per-recipient lookups when
+                                # the bulk fetch failed outright. When it
+                                # succeeded, a missing id means no such user
+                                # (get_user_profiles_bulk already queried the
+                                # DB for it), so a second lookup per channel
+                                # would just repeat the same miss.
                                 try:
                                     user = auth.get_user(rid)
                                     if user:
@@ -185,6 +236,7 @@ class ChannelMixin:
         body: DMChannelCreateRequest,
         current_user: TokenInfo = Depends(get_current_user),
     ) -> DMChannelResponse:
+        require_user_token(current_user)
         messaging = api.get_messaging()
         auth = api.get_auth()
 

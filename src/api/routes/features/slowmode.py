@@ -1,3 +1,5 @@
+import inspect
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -5,6 +7,7 @@ import utils.logger as logger
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
+from src.api.routes.users.helpers import require_user_token
 from .common import (
     parse_id,
     raise_bad_request,
@@ -39,6 +42,7 @@ async def set_channel_slowmode(
     body: ThreadSlowmodeRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    require_user_token(current_user)
     cid = parse_id(channel_id, "channel ID")
 
     interval_seconds = max(0, body.interval_ms // 1000)
@@ -69,11 +73,11 @@ async def set_channel_slowmode(
         raise_internal("Servers module not available")
 
     can_manage = False
+    # channels.manage/administrator are server-scoped; do not pass ``cid`` here
+    # or a per-channel override could authorize this channel-management write.
     for permission in ("channels.manage", "administrator"):
         try:
-            if servers_mod.has_permission(
-                current_user.user_id, server_id, permission, cid
-            ):
+            if servers_mod.has_permission(current_user.user_id, server_id, permission):
                 can_manage = True
                 break
         except Exception as perm_error:
@@ -133,13 +137,15 @@ async def set_channel_slowmode(
 async def get_channel_slowmode(
     channel_id: str, current_user: TokenInfo = Depends(get_current_user)
 ):
+    require_user_token(current_user)
     cid = parse_id(channel_id, "channel ID")
 
     db = api.get_db()
     if not db:
         raise_internal("Database not available")
     row = db.fetch_one(
-        "SELECT id, server_id, slowmode_seconds FROM srv_channels WHERE id = ?",
+        "SELECT id, server_id, slowmode_seconds FROM srv_channels "
+        "WHERE id = ? AND deleted = 0",
         (cid,),
     )
     if not row:
@@ -156,7 +162,27 @@ async def get_channel_slowmode(
 
     can_view = False
     try:
-        can_view = servers_mod.get_channel(cid, current_user.user_id) is not None
+        # Reuse the authoritative srv_channels row loaded above for the
+        # membership + channels.view decision. get_channel(cid, user_id)
+        # used to issue a second point read of this identical row solely
+        # as a visibility gate. The row-accepting gate makes the same live
+        # decision without that read. Stub servers modules that predate
+        # the helper keep the authoritative get_channel path.
+        visible = None
+        row_gate = getattr(servers_mod, "channel_row_visible", None)
+        if callable(row_gate):
+            try:
+                takes_row = "channel_row" in inspect.signature(row_gate).parameters
+            except (TypeError, ValueError):
+                takes_row = False
+            if takes_row:
+                try:
+                    visible = bool(row_gate(row, current_user.user_id))
+                except Exception:
+                    visible = None
+        if visible is None:
+            visible = servers_mod.get_channel(cid, current_user.user_id) is not None
+        can_view = bool(visible)
     except Exception:
         can_view = False
     if not can_view:
@@ -187,6 +213,7 @@ async def set_thread_slowmode(
     body: ThreadSlowmodeRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ):
+    require_user_token(current_user)
     tid = parse_id(thread_id, "thread ID")
 
     db = api.get_db()
@@ -222,6 +249,7 @@ async def set_thread_slowmode(
 async def get_thread_slowmode(
     thread_id: str, current_user: TokenInfo = Depends(get_current_user)
 ):
+    require_user_token(current_user)
     tid = parse_id(thread_id, "thread ID")
 
     db = api.get_db()
@@ -230,13 +258,22 @@ async def get_thread_slowmode(
     # M4 FIX: gate the read behind thread view access, mirroring the write
     # path's can_manage_thread gate, so cross-server threads cannot be probed.
     threads = api.get_threads()
-    if threads is not None:
-        try:
-            can_view = threads.can_view_thread(current_user.user_id, tid)
-        except Exception:
-            can_view = False
-        if not can_view:
-            raise_not_found("Thread not found")
+    # The gate must fail CLOSED. Previously the whole block was guarded by
+    # ``if threads is not None``: when the threads module was unavailable the
+    # view check was skipped entirely and every authenticated caller could
+    # read the slowmode configuration of an arbitrary thread, including a
+    # private thread they are not a member of. The sibling channel read and
+    # both write paths already refuse to proceed without their checker; do
+    # the same here so a missing dependency can never widen access.
+    if threads is None:
+        raise_internal("Threads module not available")
+    try:
+        can_view = threads.can_view_thread(current_user.user_id, tid)
+    except Exception:
+        # A checker that raises cannot prove view access — deny.
+        can_view = False
+    if not can_view:
+        raise_not_found("Thread not found")
 
     svc = ThreadSlowmode(db)
     result = svc.get_slowmode(tid)

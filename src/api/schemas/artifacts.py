@@ -8,9 +8,33 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from .policy_types import UIText
 
 from src.api.schemas.common import SnowflakeID
-from src.core.artifacts.models import ArtifactType, ArtifactStatus
+from src.core.artifacts.models import (
+    ArtifactType,
+    ArtifactStatus,
+    MAX_RECORDING_FILE_IDS,
+)
 
 _MAX_ARTIFACT_PAYLOAD_BYTES = 1024 * 1024
+
+
+class CanonicalArtifactPayload(dict):
+    """A create-request payload that carries its gate's persisted JSON text.
+
+    ``_validate_payload_size`` already derived the exact default-form
+    ``json.dumps`` string the artifact repository writes for this payload.
+    Handing that text to the repository lets the size gate and the row write
+    share one derivation of a payload that can reach 1 MB. A plain ``dict``
+    subclass keeps every existing caller working: equality, iteration and
+    ``json.dumps`` all observe an ordinary dict. The attribute name is
+    artifact-specific so a canonical dict from another subsystem (which may
+    use compact separators) can never be mistaken for this text.
+    """
+
+    __slots__ = ("artifact_persisted_json",)
+
+    def __init__(self, value: Dict[str, Any], persisted_json: str) -> None:
+        super().__init__(value)
+        self.artifact_persisted_json = persisted_json
 
 
 class ArtifactResponse(BaseModel):
@@ -72,12 +96,32 @@ class _PayloadSizeMixin:
         if value is None:
             return value
         try:
-            size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+            # SECURITY: measure the exact representation the repository persists
+            # (``_json_dumps`` -> ``json.dumps`` default, ensure_ascii=True), not
+            # a compact ``ensure_ascii=False`` form. Non-ASCII text is escaped to
+            # ``\uXXXX`` (up to ~3x larger for astral chars) once stored, so a
+            # compact measurement would admit payloads that blow the 1 MB row cap.
+            payload_json = json.dumps(value)
+            size = len(payload_json.encode("utf-8"))
         except (TypeError, ValueError) as exc:
             raise ValueError("payload must be JSON-serializable") from exc
         if size > _MAX_ARTIFACT_PAYLOAD_BYTES:
             raise ValueError("payload exceeds maximum size of 1 MB")
-        return value
+        # ``recording_file_ids`` is a caller-supplied list nested in the
+        # payload. Purge/transcode walks it and performs per-item media
+        # reads/writes, so an unbounded list turns one small request into an
+        # N-way fan-out. Reject over-cap lists here -- before persistence --
+        # so the route surfaces a clean 400 via the validation handler.
+        file_ids = value.get("recording_file_ids")
+        if (
+            isinstance(file_ids, (list, tuple))
+            and len(file_ids) > MAX_RECORDING_FILE_IDS
+        ):
+            raise ValueError(
+                f"recording_file_ids exceeds maximum of "
+                f"{MAX_RECORDING_FILE_IDS} media ids"
+            )
+        return CanonicalArtifactPayload(value, payload_json)
 
 
 class ArtifactCreateRequest(_PayloadSizeMixin, BaseModel):
@@ -104,7 +148,7 @@ class ArtifactCreateRequest(_PayloadSizeMixin, BaseModel):
     recorded: bool = Field(False, description="Whether the artifact was recorded")
     has_transcript: bool = Field(False, description="Whether a transcript exists")
     license_feature: Optional[str] = Field(
-        None, description="License feature gating the artifact"
+        None, max_length=64, description="License feature gating the artifact"
     )
     retention_policy: Optional[Any] = Field(
         None, description="Per-artifact retention override (days or dict)"
@@ -158,7 +202,13 @@ class ConvertUploadRequest(BaseModel):
     server_id: Optional[SnowflakeID] = Field(
         None, description="Server the artifact belongs to"
     )
-    title: Optional[str] = Field(None, description="Display title override")
+    # Mirror the title ceiling used by ArtifactCreateRequest/ArtifactUpdateRequest:
+    # the converted artifact is stored and echoed through ArtifactResponse.title,
+    # so an unbounded value here would let a single upload persist a multi-megabyte
+    # title that every client then renders.
+    title: Optional[str] = Field(
+        None, description="Display title override", min_length=1, max_length=500
+    )
 
 
 class ArtifactListResponse(BaseModel):
@@ -180,9 +230,11 @@ class RetentionPurgeResponse(BaseModel):
 class ServerRetentionRequest(BaseModel):
     """Request body for setting a per-server retention override."""
 
-    server_id: str = Field(..., description="Target server id")
+    server_id: SnowflakeID = Field(..., description="Target server id")
     retention_days: Optional[int] = Field(
         None,
+        ge=1,
+        le=3650,
         description=(
             "Per-server retention override in days. "
             "None clears the override (falls back to global default)."

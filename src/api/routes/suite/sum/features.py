@@ -1,10 +1,12 @@
 """Workbook feature flags."""
 
+from src.core.security.hardening import parse_id
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumFeatureCreateRequest,
@@ -33,7 +35,7 @@ async def list_features(
 ) -> SumFeatureListResponse:
     try:
         features = _manager().list_features(
-            current_user.user_id, int(workbook_id), feature_type
+            current_user.user_id, parse_id(workbook_id, "workbook_id"), feature_type
         )
         return SumFeatureListResponse(
             items=[SumFeatureResponse.model_validate(f) for f in features]
@@ -60,10 +62,13 @@ async def create_feature(
     body: SumFeatureCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumFeatureResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         feature = _manager().create_feature(
             current_user.user_id,
-            int(workbook_id),
+            parse_id(workbook_id, "workbook_id"),
             body.feature_type,
             body.definition,
             body.sheet_id,
@@ -91,11 +96,14 @@ async def update_feature(
     body: SumFeatureUpdateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumFeatureResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         feature = _manager().update_feature(
             current_user.user_id,
-            int(workbook_id),
-            int(feature_id),
+            parse_id(workbook_id, "workbook_id"),
+            parse_id(feature_id, "feature_id"),
             definition=body.definition,
             sheet_id=body.sheet_id,
         )
@@ -123,9 +131,14 @@ async def delete_feature(
     feature_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_feature(
-            current_user.user_id, int(workbook_id), int(feature_id)
+            current_user.user_id,
+            parse_id(workbook_id, "workbook_id"),
+            parse_id(feature_id, "feature_id"),
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(

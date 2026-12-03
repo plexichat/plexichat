@@ -2,9 +2,11 @@
 Admin dashboard and system metrics routes.
 """
 
-import json
+import asyncio
+from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request, HTTPException, Query
 from pydantic import BaseModel as _BaseModel
 from src.api.schemas.admin import (
     AdminDashboardResponse,
@@ -14,13 +16,36 @@ from src.api.schemas.admin import (
 from src.api.schemas.common import ErrorResponse
 from .utils import (
     check_host_restriction,
-    get_admin_from_token,
     require_admin_permission,
 )
+from ._audit import log_admin_mutation
+from . import _summary_cache
+from ._summary_cache import get_or_compute
+from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core import applications
 import utils.logger as logger
 
 router = APIRouter()
+
+# Operators poll these read endpoints every few seconds.  A short window
+# collapses a burst of polls into one computation without serving data that is
+# meaningfully stale.  Scope/host gates run before the cache is consulted.
+_SUMMARY_TTL_SECONDS = 2.0
+
+
+def _safe_label(value: Any) -> Any:
+    """Strip control characters from a free-text label before it is emitted.
+
+    Alert sources/severities and telemetry endpoint labels originate from
+    internal events but are stored as free text.  A C0/C1 or line-separator
+    character in one of those values can forge a log line or split a
+    downstream parser, so labels are normalized on the way out.  ``None`` is
+    preserved so the response shape does not change.
+    """
+    if value is None:
+        return None
+    return strip_control_characters(value)
 
 
 @router.get(
@@ -39,6 +64,15 @@ async def get_dashboard(request: Request):
     """
     check_host_restriction(request)
     require_admin_permission(request, "metrics.read")
+    # The gates above run on every request, including cache hits: authorization
+    # is never served from the short-TTL summary cache.
+    return get_or_compute(
+        "dashboard", (), _build_dashboard_response, _SUMMARY_TTL_SECONDS
+    )
+
+
+def _build_dashboard_response() -> AdminDashboardResponse:
+    """Compute the dashboard summary from scratch (cache producer)."""
     from src.core import admin
 
     try:
@@ -51,8 +85,8 @@ async def get_dashboard(request: Request):
                 stats = telemetry.get_endpoint_stats(hours=24)
                 telemetry_stats = [
                     TelemetryEndpointStat(
-                        endpoint=s.endpoint,
-                        method=s.method,
+                        endpoint=_safe_label(s.endpoint),
+                        method=_safe_label(s.method),
                         count=s.count,
                         avg_ms=round(s.avg_response_time_ms, 2),
                         min_ms=round(s.min_response_time_ms, 2)
@@ -103,6 +137,23 @@ async def get_dashboard(request: Request):
         feature_stats = {}
         try:
             feature_stats = applications.get_admin_dashboard_feature_stats()
+            # Report categories are rendered as chart labels; never emit raw
+            # control characters from a stored category value.
+            categories = feature_stats.get("report_categories")
+            if isinstance(categories, list):
+                # SEC-220: ``category`` is free text on the same stored report
+                # rows the moderator report reads redact with ``redact_secrets``.
+                # ``_safe_label`` alone strips control characters but leaves a
+                # pasted credential intact in this chart label, so run the same
+                # read-time scrub before normalising it.
+                feature_stats["report_categories"] = [
+                    {
+                        **item,
+                        "category": _safe_label(redact_secrets(item.get("category"))),
+                    }
+                    for item in categories
+                    if isinstance(item, dict)
+                ]
         except Exception as fe:
             logger.warning(f"Feature stats dashboard error: {fe}")
 
@@ -137,6 +188,40 @@ async def get_dashboard(request: Request):
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
         )
+
+
+def warm_admin_dashboard_summary_cache() -> None:
+    """Prime the dashboard summary off the request path (best-effort).
+
+    ``GET /admin/dashboard`` is polled frequently by the admin UI, and its
+    first call after a restart assembles the whole response (ticket counts,
+    telemetry endpoint stats, dashboard counts, system metrics, feature stats
+    and worker health) while holding a request open. That assembly is
+    request-invariant: the host/permission gates run in the route *before* the
+    cache is consulted, and the payload is a system-wide summary with no
+    per-admin data. Priming the same ``("dashboard", ())`` entry here moves the
+    one-off cost onto the boot worker thread so the first real poll is a cache
+    hit. Failures are logged and swallowed -- the route still builds on demand.
+    """
+    _summary_cache.warm(
+        "dashboard", (), _build_dashboard_response, _SUMMARY_TTL_SECONDS
+    )
+
+
+@asynccontextmanager
+async def _dashboard_summary_lifespan(app: Any):
+    """Run the cold summary build at boot, off the event loop and requests."""
+    try:
+        await asyncio.get_running_loop().run_in_executor(
+            None, warm_admin_dashboard_summary_cache
+        )
+    except Exception as e:
+        logger.debug(f"Admin dashboard summary warm-up failed: {e}")
+    yield
+
+
+# FastAPI merges this into the application lifespan via include_router().
+router.lifespan_context = _dashboard_summary_lifespan
 
 
 @router.get(
@@ -245,38 +330,19 @@ async def patch_cross_worker_tuning(request: Request, body: _TuningPatch):
         logger.warning(f"Cross-worker tuning update error: {e}")
         raise HTTPException(status_code=500, detail="Failed to update tuning")
 
-    # Audit log — best-effort, must not affect the response.
-    try:
-        import src.api as _api
-
-        db = _api.get_db()
-        if db is not None:
-            ip = request.client.host if request.client else "unknown"
-            from src.core.admin.logging import AdminLogEntry, get_admin_logger
-
-            # Resolve admin username for the audit trail.
-            username = None
-            row = db.fetch_one(
-                "SELECT username FROM admin_users WHERE id = ?", (admin_id,)
-            )
-            if row:
-                username = row.get("username") if isinstance(row, dict) else row[0]
-
-            changes = {
-                k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates
-            }
-            entry = AdminLogEntry(
-                admin_id=admin_id,
-                action="cross_worker_tuning_update",
-                target_type="system",
-                details=json.dumps(changes),
-                ip_address=ip,
-                user_agent=request.headers.get("user-agent"),
-                metadata={"admin_username": username} if username else None,
-            )
-            get_admin_logger().log_action(db, entry)
-    except Exception:
-        logger.debug("Cross-worker tuning audit log write failed (non-fatal)")
+    # Audit log. This is a privileged config mutation: route it through the
+    # shared sink so the row is forced to the DB even when an operator disabled
+    # DB audit logging, and stale request-scoped admin authorization snapshots
+    # are dropped just like for role/credential mutations.
+    changes = {k: {"old": old_tuning.get(k), "new": result.get(k)} for k in updates}
+    log_admin_mutation(
+        request,
+        admin_id,
+        "cross_worker_tuning_update",
+        "system",
+        None,
+        changes,
+    )
 
     return result
 
@@ -289,10 +355,15 @@ async def patch_cross_worker_tuning(request: Request, body: _TuningPatch):
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def get_cross_worker_tuning_audit(request: Request, limit: int = 20):
+async def get_cross_worker_tuning_audit(
+    request: Request,
+    limit: int = Query(20, ge=1, le=200),
+):
     """Return recent cross-worker tuning audit log entries."""
     check_host_restriction(request)
-    get_admin_from_token(request)
+    # This reads the same admin_audit_log (admin ids, usernames, IPs, details)
+    # as the /audit endpoints, so it must honour the same audit-read scope.
+    require_admin_permission(request, "admin.audit.read")
 
     try:
         import src.api as _api
@@ -323,9 +394,14 @@ async def get_cross_worker_tuning_audit(request: Request, limit: int = 20):
                         # acting admin's snowflake and is emitted as a string.
                         "id": row["id"],
                         "admin_id": str(row["admin_id"]),
-                        "username": row.get("username") or f"admin#{row['admin_id']}",
-                        "details": row.get("details"),
-                        "ip_address": row.get("ip_address"),
+                        # This feed reads the same admin_audit_log as the
+                        # /audit endpoints: apply the same read-time scrubbing
+                        # so a historically-unredacted row cannot leak a secret.
+                        "username": redact_secrets(
+                            row.get("username") or f"admin#{row['admin_id']}"
+                        ),
+                        "details": redact_secrets(row.get("details")),
+                        "ip_address": redact_secrets(row.get("ip_address")),
                         "status": row.get("status"),
                         "created_at": row["created_at"],
                     }
@@ -335,9 +411,9 @@ async def get_cross_worker_tuning_audit(request: Request, limit: int = 20):
                     {
                         "id": row[0],
                         "admin_id": str(row[1]),
-                        "username": row[2] or f"admin#{row[1]}",
-                        "details": row[3],
-                        "ip_address": row[4],
+                        "username": redact_secrets(row[2] or f"admin#{row[1]}"),
+                        "details": redact_secrets(row[3]),
+                        "ip_address": redact_secrets(row[4]),
                         "status": row[5],
                         "created_at": row[6],
                     }
@@ -361,75 +437,89 @@ async def get_cross_worker_tuning_audit(request: Request, limit: int = 20):
 )
 async def get_system_alerts(
     request: Request,
-    limit: int = 50,
-    hours: int = 24,
-    source: str | None = None,
-    severity: str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    hours: int = Query(24, ge=1, le=8760),
+    source: str | None = Query(None, max_length=64),
+    severity: str | None = Query(None, max_length=32),
 ):
     """Return recent system alerts across all subsystems."""
     check_host_restriction(request)
-    get_admin_from_token(request)
+    require_admin_permission(request, "metrics.read")
 
-    try:
-        import src.api as _api
-        import time
+    def _load() -> dict:
+        try:
+            import src.api as _api
+            import time
 
-        db = _api.get_db()
-        if db is None:
-            raise HTTPException(status_code=500, detail="Database not available")
+            db = _api.get_db()
+            if db is None:
+                raise HTTPException(status_code=500, detail="Database not available")
 
-        cutoff = int(time.time()) - (hours * 3600)
-        where = ["created_at >= ?"]
-        params: list = [cutoff]
-        if source:
-            where.append("source = ?")
-            params.append(source)
-        if severity:
-            where.append("severity = ?")
-            params.append(severity)
-        params.append(limit)
+            cutoff = int(time.time()) - (hours * 3600)
+            where = ["created_at >= ?"]
+            params: list = [cutoff]
+            if source:
+                where.append("source = ?")
+                params.append(source)
+            if severity:
+                where.append("severity = ?")
+                params.append(severity)
+            params.append(limit)
 
-        rows = db.fetch_all(
-            f"SELECT id, source, event_type, severity, details, target_path, created_at "
-            f"FROM system_alerts "
-            f"WHERE {' AND '.join(where)} "
-            f"ORDER BY created_at DESC LIMIT ?",
-            tuple(params),
-        )
+            rows = db.fetch_all(
+                f"SELECT id, source, event_type, severity, details, target_path, created_at "
+                f"FROM system_alerts "
+                f"WHERE {' AND '.join(where)} "
+                f"ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            )
 
-        entries: list[dict] = []
-        for row in rows:
-            if isinstance(row, dict):
-                entries.append(
-                    {
-                        "id": row["id"],
-                        "source": row["source"],
-                        "event_type": row["event_type"],
-                        "severity": row["severity"],
-                        "details": row.get("details"),
-                        "target_path": row.get("target_path"),
-                        "created_at": row["created_at"],
-                    }
-                )
-            else:
-                entries.append(
-                    {
-                        "id": row[0],
-                        "source": row[1],
-                        "event_type": row[2],
-                        "severity": row[3],
-                        "details": row[4],
-                        "target_path": row[5],
-                        "created_at": row[6],
-                    }
-                )
+            entries: list[dict] = []
+            for row in rows:
+                if isinstance(row, dict):
+                    entries.append(
+                        {
+                            "id": row["id"],
+                            "source": _safe_label(row["source"]),
+                            "event_type": _safe_label(row["event_type"]),
+                            "severity": _safe_label(row["severity"]),
+                            # Alert details and target paths are stored as
+                            # free text (e.g. an approval rejection reason or
+                            # a cross-worker exception string). Write-time
+                            # scrubbing cannot clean rows written before it
+                            # landed, so scrub on read to keep a historical
+                            # credential from reaching an authorized reviewer.
+                            "details": redact_secrets(row.get("details")),
+                            "target_path": redact_secrets(row.get("target_path")),
+                            "created_at": row["created_at"],
+                        }
+                    )
+                else:
+                    entries.append(
+                        {
+                            "id": row[0],
+                            "source": _safe_label(row[1]),
+                            "event_type": _safe_label(row[2]),
+                            "severity": _safe_label(row[3]),
+                            "details": redact_secrets(row[4]),
+                            "target_path": redact_secrets(row[5]),
+                            "created_at": row[6],
+                        }
+                    )
 
-        return {"entries": entries}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.warning(f"System alerts query error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to query system alerts")
+            return {"entries": entries}
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning(f"System alerts query error: {e}")
+            raise HTTPException(status_code=500, detail="Failed to query system alerts")
+
+    return get_or_compute(
+        "system_alerts",
+        (limit, hours, source, severity),
+        _load,
+        _SUMMARY_TTL_SECONDS,
+    )
 
 
 @router.get(
@@ -442,43 +532,54 @@ async def get_system_alerts(
 )
 async def get_system_alert_stats(
     request: Request,
-    hours: int = 168,
+    hours: int = Query(168, ge=1, le=8760),
 ):
     """Return alert counts grouped by source and severity."""
     check_host_restriction(request)
-    get_admin_from_token(request)
+    require_admin_permission(request, "metrics.read")
 
-    try:
-        import src.api as _api
-        import time
+    def _load() -> dict:
+        try:
+            import src.api as _api
+            import time
 
-        db = _api.get_db()
-        if db is None:
-            raise HTTPException(status_code=500, detail="Database not available")
+            db = _api.get_db()
+            if db is None:
+                raise HTTPException(status_code=500, detail="Database not available")
 
-        cutoff = int(time.time()) - (hours * 3600)
-        rows = db.fetch_all(
-            "SELECT source, severity, COUNT(*) as cnt "
-            "FROM system_alerts "
-            "WHERE created_at >= ? "
-            "GROUP BY source, severity "
-            "ORDER BY source, severity",
-            (cutoff,),
-        )
+            cutoff = int(time.time()) - (hours * 3600)
+            # Bound the number of label buckets.  Without a LIMIT a subsystem
+            # emitting a distinct source/severity pair could make this
+            # aggregate grow without limit and turn a cheap stats read into a
+            # large response.  The 200 most frequent pairs are plenty for the
+            # dashboard's chart.
+            rows = db.fetch_all(
+                "SELECT source, severity, COUNT(*) as cnt "
+                "FROM system_alerts "
+                "WHERE created_at >= ? "
+                "GROUP BY source, severity "
+                "ORDER BY source, severity "
+                "LIMIT 200",
+                (cutoff,),
+            )
 
-        stats: dict[str, dict[str, int]] = {}
-        total = 0
-        for row in rows:
-            if isinstance(row, dict):
-                src, sev, cnt = row["source"], row["severity"], row["cnt"]
-            else:
-                src, sev, cnt = row[0], row[1], row[2]
-            stats.setdefault(src, {})[sev] = cnt
-            total += cnt
+            stats: dict[str, dict[str, int]] = {}
+            total = 0
+            for row in rows:
+                if isinstance(row, dict):
+                    src, sev, cnt = row["source"], row["severity"], row["cnt"]
+                else:
+                    src, sev, cnt = row[0], row[1], row[2]
+                # Labels come from free-text event fields; strip control chars
+                # before they become dict keys (chart labels / log lines).
+                stats.setdefault(_safe_label(src), {})[_safe_label(sev)] = cnt
+                total += cnt
 
-        return {"hours": hours, "total": total, "by_source": stats}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.warning(f"System alert stats error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to query alert stats")
+            return {"hours": hours, "total": total, "by_source": stats}
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning(f"System alert stats error: {e}")
+            raise HTTPException(status_code=500, detail="Failed to query alert stats")
+
+    return get_or_compute("system_alert_stats", (hours,), _load, _SUMMARY_TTL_SECONDS)

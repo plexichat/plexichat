@@ -23,22 +23,102 @@ import src.api as api
 import utils.config as config
 import utils.logger as logger
 
+from src.api.websocket.boundaries import (
+    bounded_batch,
+    parse_snowflake,
+    payload_size,
+)
+from src.core.security.hardening import bounded_int
 from src.api.websocket.opcodes import GatewayCloseCode
 from src.api.websocket.connection import Connection
 from src.api.websocket.artifacts import (
     cap_snapshot_payload,
     get_artifact_subscription_registry,
+    prune_unauthorized_subscriptions,
     relay_artifact_op,
     send_artifact_ack,
     send_artifact_op_rejected,
     send_artifact_sync,
 )
-from src.core.artifacts.repository import get_artifact
-from src.core.artifacts.capabilities import capability_allows_artifact
+from src.core.artifacts.repository import (
+    get_artifact,
+    get_artifact_gate_scope,
+)
+from src.core.artifacts.capabilities import (
+    artifact_type_capability,
+    capability_allows_artifact,
+)
 from src.core.artifacts.revision import payload_revision
+from src.core.database.cache.request_local import coalesced_cache_get
 
 if TYPE_CHECKING:
     from src.api.websocket.dispatcher import GatewayDispatcher
+
+
+#: Payload keys a client may use to claim a scope for an artifact opcode.
+#: The artifact's stored row is the only authority for its scope; a claim that
+#: disagrees is rejected so a caller cannot pivot from a server/conversation
+#: it can access to one it cannot (cross-server artifact attack).
+SCOPE_CLAIM_KEYS = ("server_id", "guild_id", "channel_id", "conversation_id")
+
+
+def scope_claims_match(data: Optional[Dict[str, Any]], artifact: Any) -> bool:
+    """Whether every client-supplied scope claim agrees with ``artifact``.
+
+    Absent claims are fine — the client may simply not send them. A present
+    claim must be a valid snowflake equal to the artifact's stored scope; a
+    missing/forbidden artifact never matches. ``server_id`` and its legacy
+    alias ``guild_id`` both map to the artifact's server.
+    """
+    if artifact is None:
+        return False
+    if not isinstance(data, dict):
+        return True
+    for key in SCOPE_CLAIM_KEYS:
+        if key not in data or data[key] is None:
+            continue
+        try:
+            claimed = parse_snowflake(data[key], key)
+        except (ValueError, TypeError):
+            return False
+        actual = getattr(
+            artifact, "server_id" if key in ("server_id", "guild_id") else key, None
+        )
+        if actual is None or claimed != int(actual):
+            return False
+    return True
+
+
+#: Request-local key prefix for the artifact capability gate. The suffix is a
+#: closed capability name (``artifact_type_capability``), so the key space is
+#: bounded and never carries a user id or artifact id.
+_ARTIFACT_CAPABILITY_KEY = "artifact-capability:"
+
+
+def _artifact_capability_usable(artifact_type: Any) -> bool:
+    """Resolve one artifact capability gate per request, not per artifact.
+
+    ``_has_artifact_access`` passes an explicit artifacts config snapshot to
+    ``capability_allows_artifact``; that path deliberately bypasses
+    ``get_capability``'s process-wide cache (see ``get_capability``). A
+    WebSocket re-authorization pass checks every live subscription, so a
+    connection holding many artifacts of the same type used to re-run the
+    full config/license evaluation once per artifact for the identical
+    verdict. Coalesce that verdict in the request-local store: the result is
+    a boolean (immutable), the key is the closed capability vocabulary, and
+    the store's freshness window/scope guarantee nothing outlives the ASGI
+    request. Different artifact types that map to the same capability share
+    one verdict, which is exactly how the evaluator itself behaves.
+    """
+    feature = artifact_type_capability(artifact_type)
+    return bool(
+        coalesced_cache_get(
+            f"{_ARTIFACT_CAPABILITY_KEY}{feature}",
+            loader=lambda: capability_allows_artifact(
+                artifact_type, config.get("artifacts", {}) or {}
+            ),
+        )
+    )
 
 
 class ArtifactHandler:
@@ -48,6 +128,11 @@ class ArtifactHandler:
     between subscribers. Snapshot delivery fetches live artifact data from
     the repository.
     """
+
+    #: Set by the gateway fan-out (PERF-38) with the single event-wide
+    #: capability verdict; unset for direct callers, which evaluate it once
+    #: per request instead.
+    _event_capability_verdict: Optional[bool] = None
 
     def __init__(self) -> None:
         self._registry = get_artifact_subscription_registry()
@@ -65,9 +150,17 @@ class ArtifactHandler:
         """
         if not connection.user_id or artifact is None:
             return False
-        if not capability_allows_artifact(
-            artifact.artifact_type, config.get("artifacts", {}) or {}
-        ):
+        # PERF-38: the capability verdict is a property of the artifact type
+        # and the global config, not of the viewer. A gateway fan-out resolves
+        # it once per event and stamps it on the checker instance; each
+        # per-viewer scope check then reuses that verdict instead of
+        # re-evaluating the capability for every recipient. Direct callers
+        # (subscribe / re-authorization / federation) leave it unset and keep
+        # the request-local coalesced evaluation below. A false verdict denies.
+        verdict = getattr(self, "_event_capability_verdict", None)
+        if verdict is None:
+            verdict = _artifact_capability_usable(artifact.artifact_type)
+        if not verdict:
             return False
 
         server_id = artifact.server_id
@@ -97,7 +190,62 @@ class ArtifactHandler:
             except Exception:
                 return False
 
-        return connection.user_id == artifact.author_id
+        # ``get_artifact`` copies ``author_id`` verbatim from the
+        # authoritative ``artifacts.author_id`` column. Only a genuine int
+        # id may attest personal-artifact ownership: a coercible value
+        # (7.0, True, "7") would compare equal to a different caller's
+        # genuine integer id and grant that stranger view/edit/relay
+        # authority over somebody else's artifact on the gateway
+        # (opcodes 60/62 and every subscription re-authorization pass).
+        # ``type()`` (not ``isinstance``) also rejects bool. The defensive
+        # ``getattr`` tolerates an artifact row missing the attribute.
+        author_id = getattr(artifact, "author_id", None)
+        if type(author_id) is not int or type(connection.user_id) is not int:
+            return False
+        return author_id == connection.user_id
+
+    def reauthorize_subscriptions(self, connection: Connection) -> list:
+        """Re-check *every* live subscription of this connection right now.
+
+        The subscribe-time permission check is a point-in-time decision: a
+        role/permission or conversation grant may be revoked while the socket
+        stays open. Every artifact opcode calls this first so a revoked grant
+        drops the stale subscription before the op can use it as a routing
+        hint (relays independently re-check recipients, this removes the
+        subscription itself so it cannot linger). Fails closed: a missing DB
+        or a raising permission check prunes the subscription.
+        """
+        if not getattr(connection, "is_authenticated", False) or not connection.user_id:
+            return []
+
+        def _authorized(artifact_id: int) -> bool:
+            db = api.get_db()
+            # This gate reads only existence, scope, owner and type. The full
+            # artifact row (with its potentially large payload JSON) is not
+            # needed and must not be parsed for every held subscription.
+            artifact = (
+                get_artifact_gate_scope(db, artifact_id) if db is not None else None
+            )
+            return artifact is not None and self._has_artifact_access(
+                connection, artifact, "artifact.view"
+            )
+
+        try:
+            revoked = prune_unauthorized_subscriptions(
+                self._registry,
+                connection.connection_id,
+                connection.user_id,
+                _authorized,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug(f"Artifact subscription re-authorization failed: {exc}")
+            return []
+        if revoked:
+            logger.debug(
+                f"Pruned {len(revoked)} no-longer-authorized artifact "
+                f"subscriptions for connection {connection.connection_id}"
+            )
+        return revoked
 
     async def handle_artifact_subscribe(
         self,
@@ -109,6 +257,11 @@ class ArtifactHandler:
         if not connection.is_authenticated:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        # Re-authorize every subscription this connection still holds before
+        # acting: a permission revoked since subscribe time must take effect
+        # on this op, not wait for reconnect.
+        self.reauthorize_subscriptions(connection)
+
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
@@ -117,11 +270,9 @@ class ArtifactHandler:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         try:
-            artifact_id = int(artifact_id)
+            artifact_id = parse_snowflake(artifact_id, "artifact_id")
         except (ValueError, TypeError):
-            logger.warning(
-                f"Invalid artifact_id type in subscribe: {type(artifact_id)}"
-            )
+            logger.warning(f"Invalid artifact_id in subscribe: {artifact_id!r}")
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         if not connection.user_id:
@@ -145,6 +296,11 @@ class ArtifactHandler:
                 f"User {connection.user_id} subscribed to unknown artifact {artifact_id}; ignoring"
             )
             return None, None, None
+        if not scope_claims_match(data, artifact):
+            logger.warning(
+                f"Scope claim mismatch for artifact {artifact_id}; ignoring subscribe"
+            )
+            return None, None, None
         if not self._has_artifact_access(connection, artifact):
             logger.debug(
                 f"User {connection.user_id} denied access to artifact {artifact_id}; "
@@ -152,9 +308,14 @@ class ArtifactHandler:
             )
             return None, None, None
 
-        self._registry.subscribe(
+        if not self._registry.subscribe(
             connection.user_id, artifact_id, connection.connection_id
-        )
+        ):
+            logger.warning(
+                f"Connection {connection.connection_id} exhausted its artifact "
+                f"subscription budget; subscribe ignored"
+            )
+            return None, None, None
         logger.debug(f"User {connection.user_id} subscribed to artifact {artifact_id}")
 
         # L36: a payload can reach ~1 MB; cap what the gateway ships to a
@@ -169,7 +330,9 @@ class ArtifactHandler:
         ops: list = []
         base_seq = data.get("base_seq") or 0
         try:
-            base_seq = int(base_seq)
+            base_seq = bounded_int(
+                base_seq, "base_seq", minimum=0, maximum=2**63 - 1, default=0
+            )
         except (TypeError, ValueError):
             base_seq = 0
         if api.get_db() is not None:
@@ -179,7 +342,9 @@ class ArtifactHandler:
                 manager = ArtifactManager(
                     api.get_db(), config.get("artifacts", {}) or {}
                 )
-                ops = manager.list_ops(artifact_id, after_seq=base_seq, limit=500)
+                ops = manager.list_ops(
+                    artifact_id, after_seq=base_seq, limit=bounded_batch(500)
+                )
             except Exception as e:
                 logger.debug(f"Failed to load artifact ops for replay: {e}")
 
@@ -218,6 +383,8 @@ class ArtifactHandler:
         if not connection.is_authenticated:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        self.reauthorize_subscriptions(connection)
+
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
@@ -226,15 +393,27 @@ class ArtifactHandler:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         try:
-            artifact_id = int(artifact_id)
+            artifact_id = parse_snowflake(artifact_id, "artifact_id")
         except (ValueError, TypeError):
-            logger.warning(
-                f"Invalid artifact_id type in unsubscribe: {type(artifact_id)}"
-            )
+            logger.warning(f"Invalid artifact_id in unsubscribe: {artifact_id!r}")
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         if not connection.user_id:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
+
+        # Unsubscribing is self-scoped, so it must still work for a deleted
+        # artifact (stale-subscription cleanup). But a client that *claims* a
+        # scope must not be able to pivot the request to a different server:
+        # any scope claim must match the artifact's stored row.
+        if any(data.get(key) is not None for key in SCOPE_CLAIM_KEYS):
+            db = api.get_db()
+            artifact = get_artifact(db, artifact_id) if db else None
+            if not scope_claims_match(data, artifact):
+                logger.warning(
+                    f"Scope claim mismatch for artifact {artifact_id}; "
+                    "ignoring unsubscribe"
+                )
+                return None, None, None
 
         self._registry.unsubscribe(
             connection.user_id, artifact_id, connection.connection_id
@@ -253,6 +432,8 @@ class ArtifactHandler:
         """Handle ARTIFACT_OP opcode by relaying to other subscribers."""
         if not connection.is_authenticated:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
+
+        self.reauthorize_subscriptions(connection)
 
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
@@ -273,18 +454,13 @@ class ArtifactHandler:
             normalized_client_id = str(raw_client_id)[:128]
             if normalized_client_id:
                 op["client_id"] = normalized_client_id
-        try:
-            import json
-
-            if len(json.dumps(op, ensure_ascii=False).encode("utf-8")) > 256 * 1024:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
-        except (TypeError, ValueError):
+        if payload_size(op) > 256 * 1024:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         try:
-            artifact_id = int(artifact_id)
+            artifact_id = parse_snowflake(artifact_id, "artifact_id")
         except (ValueError, TypeError):
-            logger.warning(f"Invalid artifact_id type in op: {type(artifact_id)}")
+            logger.warning(f"Invalid artifact_id in op: {artifact_id!r}")
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         if not connection.user_id:
@@ -297,7 +473,7 @@ class ArtifactHandler:
         # denial. Drop the op instead; the connection stays alive.
         db = api.get_db()
         artifact = get_artifact(db, artifact_id) if db else None
-        if artifact is None or not self._has_artifact_access(
+        if not scope_claims_match(data, artifact) or not self._has_artifact_access(
             connection, artifact, "artifact.edit"
         ):
             logger.debug(

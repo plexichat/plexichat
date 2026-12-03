@@ -15,6 +15,22 @@ from ..context import SelfTestContext
 from ..db_guard import sanitize_error
 
 
+def _log_ws_gateway_target(ws_url: object) -> None:
+    """Log the self-test WebSocket gateway target with userinfo redacted.
+
+    ``ws_url`` is derived from the operator-supplied ``--base-url`` and may
+    carry HTTP userinfo (``wss://svc:PASSWORD@host/gateway``). Route it
+    through the shared ``redact_url`` helper so credentials, query and
+    fragment never reach the log while scheme, host and path stay visible.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    logger.info(
+        f"Testing WebSocket gateway: "
+        f"{redact_url(ws_url if isinstance(ws_url, str) else str(ws_url or ''))}"
+    )
+
+
 class WebSocketTester:
     """Validates WebSocket gateway handshake and heartbeat."""
 
@@ -23,7 +39,7 @@ class WebSocketTester:
 
     def test_websocket(self) -> None:
         ws_url = self.ctx.base_url.replace("http", "ws") + "/gateway"
-        logger.info(f"Testing WebSocket gateway: {ws_url}")
+        _log_ws_gateway_target(ws_url)
 
         start = time.time()
         success = False

@@ -19,7 +19,6 @@ import re
 import secrets
 import argparse
 from difflib import get_close_matches
-from pathlib import Path
 from typing import NoReturn, Optional
 
 import yaml
@@ -38,6 +37,12 @@ from src.bootstrap.app import create_application
 from src.cli.migrate_db import handle_migrate_db
 from src.cli.migrate_kek import handle_migrate_kek
 from src.cli.selftest import handle_selftest
+from src.runtime_paths import (
+    harden_loaded_config,
+    logs_base_dir,
+    runtime_dirs,
+    writable_config_dirs,
+)
 
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -429,10 +434,7 @@ def _run_startup(
 
     early_logs = []
 
-    home_dir = Path.home() / ".plexichat"
-    dirs = ["data", "logs", "media", "temp", "config"]
-    for d in dirs:
-        dir_path = home_dir / d
+    for dir_path in runtime_dirs():
         dir_path.mkdir(parents=True, exist_ok=True)
         early_logs.append(("debug", f"Ensured directory exists: {dir_path}"))
 
@@ -450,6 +452,7 @@ def _run_startup(
         config.setup(
             config_path=config_path, default_config=server.get_default_config()
         )
+        harden_loaded_config(config)
         early_logs.append(
             ("info", f"Config loaded from {config_source}: {config_path}")
         )
@@ -470,7 +473,7 @@ def _run_startup(
 
     log_config = config.get("logging", {})
     media_config = config.get("media", {})
-    log_dir = media_config.get("logs_dir", os.path.join(project_root, "logs"))
+    log_dir = media_config.get("logs_dir", str(logs_base_dir()))
     log_dir = os.path.expanduser(log_dir)
 
     early_logs.append(("info", "Initializing logger..."))
@@ -526,15 +529,15 @@ def _cmd_version(args: argparse.Namespace) -> None:
 def _cmd_create_config(args: argparse.Namespace) -> None:
     """Generate a default ``config.yaml``.
 
-    Writes to the first writable location in Plexichat's config search order:
-    ``~/.plexichat/config/config.yaml`` (preferred) and falls back to
-    ``<project_root>/config/config.yaml`` only if the home directory is
-    unavailable. If a config file already exists at the chosen location,
-    the command is a no-op and reports the existing path.
+    Writes to the user config directory: ``$XDG_CONFIG_HOME/plexichat`` on a
+    fresh Linux install, or the legacy ``~/.plexichat/config`` for installs
+    that already have it. The source checkout and the read-only system config
+    directory are never write targets. If a config file already exists at the
+    chosen location, the command is a no-op and reports the existing path.
     """
     candidates = [
-        (str(Path.home() / ".plexichat" / "config"), "home directory"),
-        (os.path.join(project_root, "config"), "project directory"),
+        (str(directory), "user config directory")
+        for directory in writable_config_dirs()
     ]
 
     target_dir: Optional[str] = None

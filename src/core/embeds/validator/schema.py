@@ -7,7 +7,9 @@ checks, dimension coercion and total character accounting.
 
 from typing import Any, Dict, List, Optional
 
-from .color import validate_color
+from .bounds import enforce_embed_budget
+from .field_policy import validate_color_field, validate_provider_fields
+from .ssrf_gate import validate_embed_url
 from .content import sanitize_content
 from .constants import (
     AUTHOR_NAME_MAX_LENGTH,
@@ -22,7 +24,6 @@ from .constants import (
 from .length import validate_string_length
 from .models import ValidationResult
 from .timestamp import validate_timestamp
-from .url_validation import validate_url
 from ..exceptions import (
     EmbedSanitizationError,
     EmbedValidationError,
@@ -123,6 +124,9 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
     issues: List[str] = []
     sanitized: Dict[str, Any] = {}
 
+    # Structural budget first; per-field lengths are reported as issues.
+    enforce_embed_budget(embed_data, "embed", enforce_field_lengths=False)
+
     # Validate title
     if embed_data.get("title"):
         try:
@@ -144,7 +148,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
     # Validate URL
     if embed_data.get("url"):
         try:
-            sanitized["url"] = validate_url(str(embed_data["url"]), "url")
+            sanitized["url"] = validate_embed_url(str(embed_data["url"]), "url")
         except InvalidUrlError as e:
             issues.append(str(e))
 
@@ -158,7 +162,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
     # Validate color
     if embed_data.get("color"):
         try:
-            sanitized["color"] = validate_color(str(embed_data["color"]))
+            sanitized["color"] = validate_color_field(str(embed_data["color"]), "color")
         except InvalidColorError as e:
             issues.append(str(e))
 
@@ -179,7 +183,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
 
             if footer.get("icon_url"):
                 try:
-                    sanitized_footer["icon_url"] = validate_url(
+                    sanitized_footer["icon_url"] = validate_embed_url(
                         str(footer["icon_url"]), "footer.icon_url"
                     )
                 except InvalidUrlError as e:
@@ -197,7 +201,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
         if isinstance(image, dict):
             if image.get("url"):
                 try:
-                    sanitized_image["url"] = validate_url(
+                    sanitized_image["url"] = validate_embed_url(
                         str(image["url"]), "image.url"
                     )
                 except InvalidUrlError as e:
@@ -222,7 +226,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
         if isinstance(thumbnail, dict):
             if thumbnail.get("url"):
                 try:
-                    sanitized_thumbnail["url"] = validate_url(
+                    sanitized_thumbnail["url"] = validate_embed_url(
                         str(thumbnail["url"]), "thumbnail.url"
                     )
                 except InvalidUrlError as e:
@@ -259,7 +263,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
 
             if author.get("url"):
                 try:
-                    sanitized_author["url"] = validate_url(
+                    sanitized_author["url"] = validate_embed_url(
                         str(author["url"]), "author.url"
                     )
                 except InvalidUrlError as e:
@@ -267,7 +271,7 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
 
             if author.get("icon_url"):
                 try:
-                    sanitized_author["icon_url"] = validate_url(
+                    sanitized_author["icon_url"] = validate_embed_url(
                         str(author["icon_url"]), "author.icon_url"
                     )
                 except InvalidUrlError as e:
@@ -280,29 +284,14 @@ def validate_embed_data(embed_data: Dict[str, Any]) -> ValidationResult:
 
     # Validate provider
     if embed_data.get("provider"):
-        provider = embed_data["provider"]
-        sanitized_provider = {}
-        if isinstance(provider, dict):
-            if provider.get("name"):
-                try:
-                    sanitized_provider["name"] = sanitize_content(
-                        str(provider["name"]), "provider.name"
-                    )
-                except EmbedSanitizationError as e:
-                    issues.append(str(e))
-
-            if provider.get("url"):
-                try:
-                    sanitized_provider["url"] = validate_url(
-                        str(provider["url"]), "provider.url"
-                    )
-                except InvalidUrlError as e:
-                    issues.append(str(e))
-        else:
-            issues.append("provider must be an object")
-
-        if sanitized_provider:
-            sanitized["provider"] = sanitized_provider
+        try:
+            sanitized_provider = validate_provider_fields(
+                embed_data["provider"], "provider"
+            )
+            if sanitized_provider:
+                sanitized["provider"] = sanitized_provider
+        except (EmbedValidationError, EmbedSanitizationError, InvalidUrlError) as e:
+            issues.append(str(e))
 
     # Validate fields
     fields = embed_data.get("fields", [])

@@ -23,13 +23,17 @@ so the provider selection logic lives here and nowhere else.
 
 import asyncio
 import importlib.util
+import ipaddress
+import math
 import re
+import socket
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from src.core.security.hardening import HardeningViolation, require_https_url
 from src.utils.security import URLValidator
 
 
@@ -49,6 +53,116 @@ _ISO_DURATION_RE = re.compile(
 )
 _AZURE_TICKS_PER_SECOND = 10_000_000
 
+# A Cognitive Services region is a single DNS label (e.g. ``eastus``,
+# ``westus2``). It is interpolated directly into the request hostname below,
+# so it must never be able to introduce a path, query, fragment, userinfo,
+# separator or whitespace/control character: ``https://evil.test#.api...``
+# would send the Ocp-Apim-Subscription-Key to an attacker-controlled host.
+_AZURE_REGION_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _validate_azure_region(value: Any) -> str:
+    """Return a safe Azure region label, or fail closed with ``ValueError``."""
+    region = str(value or "").strip().lower()
+    if not _AZURE_REGION_RE.fullmatch(region):
+        raise ValueError("Invalid Azure region in transcription configuration")
+    return region
+
+
+# ``require_https_url`` verifies only the *shape* of an endpoint. A configured
+# (or attacker-influenced) value such as ``https://127.0.0.1:8443/v1`` would
+# still pass and the provider would POST its Bearer token to a loopback service,
+# or to the cloud instance-metadata address at 169.254.169.254. Reject those
+# destinations syntactically at construction time. This is deliberately a
+# no-DNS check: provider endpoints are operator config, not user-supplied URLs,
+# and resolution/pinning belongs to the outbound transport layer.
+_LOCAL_ENDPOINT_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "local",
+    }
+)
+_LOCAL_ENDPOINT_SUFFIXES = (".local", ".internal", ".localhost")
+
+
+def _require_public_https_endpoint(value: Any, field: str) -> str:
+    """Validate a provider endpoint and forbid local/private destinations.
+
+    Builds on :func:`require_https_url` (absolute HTTPS, no embedded
+    credentials) and additionally rejects loopback, private, link-local and
+    otherwise non-global IP literals plus the usual internal hostname forms.
+    """
+    url = require_https_url(value, field)
+    parsed = urlparse(url)
+    # A literal backslash in the authority is a parser differential. urlparse
+    # keeps it inside ``netloc``/``hostname`` while WHATWG-following clients
+    # (curl, browsers) read it as ``/``. That lets a link-local/metadata literal
+    # such as ``https://169.254.169.254\/v1`` slip past the IP check below:
+    # ``ipaddress`` cannot parse the trailing backslash and the numeric-literal
+    # regex does not match it, so the host looks like a harmless DNS name here
+    # yet the Bearer token is POSTed to the metadata address downstream. Mirror
+    # the shared SSRF gate (src.utils.security / src.core.security.outbound),
+    # both of which reject a backslash in the authority before any other check.
+    if "\\" in (parsed.netloc or ""):
+        raise HardeningViolation(f"{field} contains a backslash in the URL authority")
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise HardeningViolation(f"{field} must include a hostname")
+    if hostname in _LOCAL_ENDPOINT_HOSTS or hostname.endswith(_LOCAL_ENDPOINT_SUFFIXES):
+        raise HardeningViolation(f"{field} must not target a local/internal host")
+    validator = URLValidator()
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        # The OS resolver also accepts legacy numeric forms (0x7f000001,
+        # 2130706433, 0177.0.0.1) that ``ipaddress`` rejects but that still
+        # reach loopback. Check those without performing DNS. Delegate the IP
+        # policy to the central validator so numeric literals cannot bypass a
+        # rule (CGNAT, site-local, NAT64) that ``is_global`` misses.
+        if re.fullmatch(r"[0-9a-fA-FxX.]+", hostname):
+            try:
+                packed = socket.inet_aton(hostname)
+            except OSError:
+                return url
+            if validator.is_private_ip(str(ipaddress.ip_address(packed))):
+                raise HardeningViolation(
+                    f"{field} must not target a private IP address"
+                )
+        # A DNS name: allowed through here; the outbound transport is
+        # responsible for resolving and pinning the address it connects to.
+        return url
+    # ``is_global`` misses deprecated IPv6 site-local (fec0::/10), NAT64
+    # addresses embedding a private IPv4 and other non-global ranges. Use the
+    # same IP gate every other outbound boundary uses before sending the API
+    # key to this endpoint.
+    if validator.is_private_ip(str(address)):
+        raise HardeningViolation(f"{field} must not target a private IP address")
+    return url
+
+
+def _timespan_seconds_to_ms(seconds: float, negative: bool = False) -> int:
+    """Round a span in seconds to whole milliseconds, failing soft.
+
+    Provider values are untrusted (they come from an SDK callback or a remote
+    batch JSON). ``nan``/``inf`` and huge tick counts used to reach ``round()``
+    and raise ``ValueError``/``OverflowError``, aborting a transcription that
+    had already completed. A malformed span is treated like any other garbage
+    value -- zero -- so one bad segment cannot fail the whole result.
+    """
+    if not math.isfinite(seconds):
+        return 0
+    ms = seconds * 1000.0
+    if not math.isfinite(ms):
+        return 0
+    try:
+        rounded = int(round(ms))
+    except (ValueError, OverflowError):
+        return 0
+    return -rounded if negative else rounded
+
 
 def azure_timespan_to_ms(value: Any) -> int:
     """Normalize an Azure offset/duration value to integer milliseconds.
@@ -63,7 +177,12 @@ def azure_timespan_to_ms(value: Any) -> int:
         return 0
     if isinstance(value, (int, float)):
         # The Speech SDK reports ticks; batch JSON never uses bare numbers.
-        return int(round(float(value) / _AZURE_TICKS_PER_SECOND * 1000))
+        # float() can itself overflow for a giant int, so guard that too.
+        try:
+            ticks = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return _timespan_seconds_to_ms(ticks / _AZURE_TICKS_PER_SECOND)
     text = str(value).strip()
     if not text:
         return 0
@@ -76,14 +195,12 @@ def azure_timespan_to_ms(value: Any) -> int:
         minutes = float(match.group("minutes") or 0)
         seconds = float(match.group("seconds") or 0)
         total_seconds = days * 86400 + hours * 3600 + minutes * 60 + seconds
-        ms = int(round(total_seconds * 1000))
-        return -ms if negative else ms
+        return _timespan_seconds_to_ms(total_seconds, negative)
     try:
         ticks = float(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
-    ms = int(round(ticks / _AZURE_TICKS_PER_SECOND * 1000))
-    return -ms if negative else ms
+    return _timespan_seconds_to_ms(ticks / _AZURE_TICKS_PER_SECOND, negative)
 
 
 @dataclass
@@ -390,10 +507,14 @@ class OpenAIWhisperProvider(TranscriptionProvider):
         super().__init__(config)
         self._api_key: str = str(self._config.get("openai_api_key", "") or "")
         self._model: str = str(self._config.get("openai_model", "whisper-1"))
-        self._api_url: str = str(
+        # The API key is sent to this endpoint as a Bearer token. Never let a
+        # misconfigured plain-HTTP, credential-bearing or local/private URL
+        # exfiltrate it to a loopback service or a cloud metadata endpoint.
+        self._api_url: str = _require_public_https_endpoint(
             self._config.get(
                 "openai_api_base", "https://api.openai.com/v1/audio/transcriptions"
-            )
+            ),
+            "openai_api_base",
         )
 
     def is_available(self) -> bool:
@@ -443,11 +564,17 @@ class OpenAIWhisperProvider(TranscriptionProvider):
                 self._config.get("openai_connect_timeout", 10) or 10
             )
             read_timeout = float(self._config.get("openai_read_timeout", 600) or 600)
+            # Refuse redirects at the transport: requests follows them by
+            # default, which would let a 3xx from the (validated) endpoint
+            # steer the connection to an internal address such as the cloud
+            # metadata service and replay the multipart recording body there.
+            # This mirrors the no-redirect policy in src.utils.outbound.
             response = requests.post(
                 self._api_url,
                 files=form,
                 headers=headers,
                 timeout=(connect_timeout, read_timeout),
+                allow_redirects=False,
             )
 
         if response.status_code != 200:
@@ -488,20 +615,81 @@ class OpenAIWhisperProvider(TranscriptionProvider):
         )
 
 
-def _validate_azure_content_url(value: str) -> str:
-    """Validate a URL before Azure is asked to fetch it.
+# A provider-returned ``contentUrl``/``files`` URL flows into an HTTP client.
+# Bound it before DNS resolution so a hostile/misconfigured provider response
+# cannot make us resolve or buffer an arbitrarily large authority.
+MAX_AZURE_CONTENT_URL_LENGTH = 2048
 
-    Azure batch transcription dereferences ``contentUrls`` server-side.  Only
-    HTTPS URLs resolving to public addresses are accepted; local paths,
-    loopback/link-local/private targets, and non-HTTP schemes are rejected.
+
+def _validate_azure_url_parts(value: str) -> tuple[str, str]:
+    """Validate a provider URL once and return ``(hostname, resolved_ip)``.
+
+    Structural checks (scheme, embedded credentials, control characters, port
+    and a length bound) run before DNS so an oversized or credential-bearing
+    URL never reaches the resolver, the provider, or a log line.
     """
     if not isinstance(value, str):
         raise ValueError("Azure recording reference must be a URL")
+    if len(value) > MAX_AZURE_CONTENT_URL_LENGTH:
+        raise ValueError("Azure recording reference URL is too long")
+    try:
+        require_https_url(value, "azure_content_url")
+    except HardeningViolation as exc:
+        raise ValueError(f"Invalid Azure recording reference: {exc}") from exc
     parsed = urlparse(value)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        raise ValueError("Azure recording reference must be an HTTPS URL")
-    URLValidator().validate_url_for_request(value)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Azure recording reference has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Azure recording reference has an invalid port")
+    return URLValidator().validate_url_for_request(value)
+
+
+def _validate_azure_content_url(value: str) -> str:
+    """Validate a URL before Azure is asked to fetch it server-side.
+
+    Only HTTPS URLs resolving to public addresses are accepted; local paths,
+    loopback/link-local/private targets, and non-HTTP schemes are rejected.
+    """
+    _validate_azure_url_parts(value)
     return value
+
+
+def _pinned_azure_get(
+    url: str, *, headers: Optional[Dict[str, str]] = None, timeout: int = 60
+):
+    """GET a provider URL via the address the SSRF gate actually approved.
+
+    The previous implementation validated the hostname (DNS + private-IP
+    check) and then fetched the raw URL by *name* with ``requests.get``.  That
+    handed the host back to the resolver a second time, so a DNS-rebinding host
+    could answer with a public IP for the check and a loopback/link-local IP for
+    the connection -- exactly the attack validation was meant to stop.  Resolve
+    once, then connect to that approved IP while keeping the real hostname as
+    the ``Host`` header and TLS SNI, as the media proxy and link-preview fetcher
+    do.
+    """
+    from src.utils.security import pinned_request_target
+
+    hostname, resolved_ip = _validate_azure_url_parts(url)
+    request_url, pinned_headers, extensions = pinned_request_target(
+        url, hostname, resolved_ip
+    )
+    merged_headers = dict(pinned_headers)
+    if headers:
+        merged_headers.update(headers)
+
+    import httpx
+
+    # ``httpx.get`` has no ``extensions`` parameter: the pinned-connection
+    # extensions are only accepted by the client request API.
+    with httpx.Client(
+        timeout=timeout, trust_env=False, follow_redirects=False
+    ) as client:
+        return client.request(
+            "GET", request_url, headers=merged_headers, extensions=extensions
+        )
 
 
 class AzureSpeechProvider(TranscriptionProvider):
@@ -516,7 +704,14 @@ class AzureSpeechProvider(TranscriptionProvider):
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(config)
         self._key: str = str(self._config.get("azure_key", "") or "")
-        self._region: str = str(self._config.get("azure_region", "eastus"))
+        # Validate once at construction: the region is concatenated into the
+        # request hostname in _transcribe_rest, and also carries the account
+        # key. A malformed value must fail closed (the capability service maps
+        # the ValueError to a ``misconfigured`` state) rather than silently
+        # redirect the key to another host.
+        self._region: str = _validate_azure_region(
+            self._config.get("azure_region", "eastus")
+        )
         self._locale: str = str(self._config.get("language", "en-US"))
         if self._locale in ("auto", ""):
             self._locale = "en-US"
@@ -660,7 +855,16 @@ class AzureSpeechProvider(TranscriptionProvider):
                 "diarizationEnabled": self._wants_diarize(opts),
             },
         }
-        create = requests.post(base_url, headers=headers, json=definition, timeout=60)
+        # A 3xx must not redirect this request (and the
+        # Ocp-Apim-Subscription-Key header, which requests does not strip on a
+        # cross-host redirect) to a host the SSRF gate never approved.
+        create = requests.post(
+            base_url,
+            headers=headers,
+            json=definition,
+            timeout=60,
+            allow_redirects=False,
+        )
         if create.status_code not in (200, 201):
             raise RuntimeError(
                 f"Azure transcription create failed: HTTP {create.status_code} "
@@ -681,7 +885,10 @@ class AzureSpeechProvider(TranscriptionProvider):
 
         files_url = None
         for _ in range(60):
-            status = requests.get(status_url, headers=headers, timeout=60)
+            # Same no-redirect policy as the create call above.
+            status = requests.get(
+                status_url, headers=headers, timeout=60, allow_redirects=False
+            )
             if status.status_code != 200:
                 raise RuntimeError(
                     f"Azure status poll failed: HTTP {status.status_code}"
@@ -697,11 +904,11 @@ class AzureSpeechProvider(TranscriptionProvider):
         if not files_url:
             raise RuntimeError("Azure transcription did not finish in time.")
 
-        # Provider-supplied URL: the same gate the recording URL passes, so a
-        # compromised or misconfigured response cannot point this request at
-        # an internal address.
-        files_url = _validate_azure_content_url(files_url)
-        files_resp = requests.get(files_url, headers=headers, timeout=60)
+        # Provider-supplied URL: the same gate the recording URL passes, and
+        # the connection is pinned to the address that gate approved so a
+        # compromised/misconfigured response cannot rebind to an internal
+        # address between validation and the fetch.
+        files_resp = _pinned_azure_get(files_url, headers=headers, timeout=60)
         if files_resp.status_code != 200:
             raise RuntimeError("Azure transcription files listing failed.")
         content_url = None
@@ -712,10 +919,10 @@ class AzureSpeechProvider(TranscriptionProvider):
         if not content_url:
             raise RuntimeError("Azure transcription content URL not found.")
 
-        # Validate provider-returned URLs too; this protects the follow-up
-        # download if a compromised/misconfigured response points elsewhere.
-        safe_content_url = _validate_azure_content_url(content_url)
-        content = requests.get(safe_content_url, timeout=120)
+        # Validate provider-returned URLs too, and pin the download to the
+        # approved address; a compromised/misconfigured response must not be
+        # able to rebind to an internal address on the second lookup.
+        content = _pinned_azure_get(content_url, timeout=120)
         if content.status_code != 200:
             raise RuntimeError("Azure transcription content download failed.")
         data = content.json()

@@ -346,9 +346,9 @@ class LookupMixin(AdvancedEvaluatorBase):
                 # it: XLOOKUP(A1:A3, 1, 1) is #VALUE! rather than #N/A.
                 return VALUE_ERROR
             if search_mode in (-1, -2):
-                order = list(range(len(lookup_vector) - 1, -1, -1))
+                order = range(len(lookup_vector) - 1, -1, -1)
             else:
-                order = list(range(len(lookup_vector)))
+                order = range(len(lookup_vector))
             matched = -1
             # The approximate modes answer the *closest* value on the right
             # side -- the smallest entry ranked at or above the lookup for

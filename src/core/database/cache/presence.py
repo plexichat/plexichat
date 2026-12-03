@@ -9,7 +9,8 @@ from typing import Any, Dict, List, Optional
 
 import utils.logger as logger
 from .base import default_ttl
-from .operations import cache_get, cache_set, cache_get_many
+from .operations import cache_set, cache_get_many
+from .request_local import coalesced_cache_get, invalidate_request_key
 
 
 def cache_presence(
@@ -23,29 +24,39 @@ def cache_presence(
     when it tried to hydrate the cached entry. ``user_id`` is now included so
     the entry is always consumable by ``_dict_to_presence``.
     """
+    # Both fields describe this one update; a single clock read keeps them
+    # consistent and avoids a duplicate syscall on the presence hot path.
+    now_ms = int(time.time() * 1000)
     presence_data: Dict[str, Any] = {
         "user_id": user_id,
         "status": status,
         "custom_status": custom_status,
         "activity": None,
-        "last_seen": int(time.time() * 1000),
-        "updated_at": int(time.time() * 1000),
+        "last_seen": now_ms,
+        "updated_at": now_ms,
         "current_channel_id": None,
         "current_server_id": None,
     }
 
+    presence_key = f"presence:{user_id}"
     try:
-        return cache_set(
-            f"presence:{user_id}", presence_data, ttl=default_ttl("presence")
-        )
+        stored = cache_set(presence_key, presence_data, ttl=default_ttl("presence"))
+        # A same-request write must invalidate an earlier coalesced read of
+        # this presence key so the next read observes the new value.
+        invalidate_request_key(presence_key)
+        return stored
     except Exception as e:
         logger.warning(f"Failed to cache presence for user {user_id}: {e}")
         return False
 
 
 def get_cached_presence(user_id: int) -> Optional[Dict[str, Any]]:
-    """Get cached user presence."""
-    return cache_get(f"presence:{user_id}")
+    """Get cached user presence.
+
+    Rendering one request often resolves the same user's presence from several
+    layers; those identical lookups are coalesced into one backing read here.
+    """
+    return coalesced_cache_get(f"presence:{user_id}")
 
 
 def get_bulk_presence(user_ids: List[int]) -> Dict[int, Dict[str, Any]]:

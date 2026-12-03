@@ -128,6 +128,8 @@ class Application:
 
     client_secret: Optional[str] = field(default=None, repr=False)
     client_secret_hash: Optional[str] = field(default=None, repr=False)
+    # Scope ceiling for OAuth grants; empty means legacy/unrestricted.
+    allowed_scopes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -202,7 +204,12 @@ class Interaction:
     server_id: Optional[SnowflakeID]
     channel_id: Optional[SnowflakeID]
     user_id: SnowflakeID
-    token: str
+    # Live bearer credential: this token is the sole authentication an
+    # anonymous caller presents to /applications/interactions/{token}/callback.
+    # token_hash is already excluded from repr; the plaintext token must be
+    # too, or a routine repr(interaction)/str(interaction) in a debug log or
+    # traceback writes it verbatim to the sink.
+    token: str = field(repr=False)
     version: int
     message_id: Optional[SnowflakeID]
     locale: Optional[str]
@@ -305,8 +312,8 @@ class OAuth2Token:
     id: int
     application_id: int
     user_id: int
-    access_token_hash: str
-    refresh_token_hash: Optional[str]
+    access_token_hash: str = field(repr=False)
+    refresh_token_hash: Optional[str] = field(repr=False)
     scopes: List[str]
     expires_at: int
     created_at: int
@@ -323,7 +330,7 @@ class OAuth2AuthorizationCode:
     id: int
     application_id: int
     user_id: int
-    code_hash: str
+    code_hash: str = field(repr=False)
     redirect_uri: str
     scopes: List[str]
     expires_at: int
@@ -331,6 +338,10 @@ class OAuth2AuthorizationCode:
     used: bool = False
 
     code: Optional[str] = field(default=None, repr=False)
+    # RFC 7636 PKCE binding. When ``code_challenge`` is set the exchange must
+    # present a matching ``code_verifier``.
+    code_challenge: Optional[str] = field(default=None, repr=False)
+    code_challenge_method: Optional[str] = None
 
 
 @dataclass

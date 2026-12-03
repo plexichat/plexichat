@@ -400,6 +400,11 @@ return current
         usedforsecurity=False,
     ).hexdigest()
 
+    # SHA1 of session._USER_SESSION_INDEX_ADD_SCRIPT. Resolved lazily from the
+    # source module so this fake stays in sync when that script is edited;
+    # str(Script) is only a repr, so scripts must be matched by hash here.
+    _session_index_script_hash = None
+
     def invoke_script(
         self,
         script: Any,
@@ -438,6 +443,62 @@ return current
                     self._expiry.pop(k, None)
                     return 1
             return 0
+
+        # Atomic user-session index write (session._USER_SESSION_INDEX_ADD_SCRIPT).
+        # This fake must actually apply the script: silently returning [] left
+        # user_sessions:<uid> empty while a real broker populated it, so
+        # invalidate_user_sessions() reported zero for sessions cached through
+        # the script path. Mirror the Lua: prune stale members, add the incoming
+        # id, cap the set and refresh its TTL. KEYS[1] is already prefixed by
+        # eval_lua; ARGV[4] is the raw prefix for session:<sid> payload keys.
+        session_hash = self._session_index_script_hash
+        if not session_hash:
+            try:
+                from src.core.database.cache.session import (
+                    _USER_SESSION_INDEX_ADD_SCRIPT,
+                )
+
+                session_hash = hashlib.sha1(
+                    _USER_SESSION_INDEX_ADD_SCRIPT.encode("utf-8"),
+                    usedforsecurity=False,
+                ).hexdigest()
+            except Exception:
+                session_hash = ""
+            self._session_index_script_hash = session_hash
+        if script_hash == session_hash:
+            k = ks[0] if ks else None
+            if k is None:
+                return 0
+            incoming = av[0] if av else ""
+            cap = int(av[1]) if len(av) > 1 else 64
+            inspect_cap = int(av[2]) if len(av) > 2 else 256
+            ttl = int(av[3]) if len(av) > 3 else 60
+            prefix = av[4] if len(av) > 4 else ""
+
+            def _members() -> Set[str]:
+                return {
+                    m.decode("utf-8") if isinstance(m, bytes) else str(m)
+                    for m in self.smembers(k)
+                }
+
+            live = []
+            for position, sid in enumerate(sorted(_members())):
+                if position >= inspect_cap:
+                    live.append(sid)  # uninspected -> presumed live
+                elif (prefix + "session:" + sid) in self._data:
+                    live.append(sid)
+                else:
+                    self.srem(k, [sid])  # expired/evicted payload
+            self.sadd(k, [incoming])
+            surplus = len(_members()) - cap
+            for sid in live:
+                if surplus <= 0:
+                    break
+                if sid != incoming and sid in _members():
+                    self.srem(k, [sid])
+                    surplus -= 1
+            self.expire(k, ttl)
+            return 1
         return []
 
     def close(self) -> None:

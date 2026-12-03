@@ -12,6 +12,11 @@ from .security import MalwareScanner
 
 logger = logging.getLogger(__name__)
 
+# Bound the IN(...) chunks used by the scan-infected fan-out. 100
+# placeholders stay well below SQLite's 999-parameter ceiling and keep
+# the read count at O(ceil(N / 100)) instead of one pair per message.
+_BROADCAST_QUERY_BATCH = 100
+
 
 class _ScanningMixin:
     """Malware-scanning methods mixed into MediaManager."""
@@ -147,6 +152,9 @@ class _ScanningMixin:
                 "UPDATE media_files SET deleted = 1, deleted_at = ? WHERE id = ?",
                 (self._get_timestamp(), file_id),
             )
+            # Identity metadata must not keep granting access to a quarantined
+            # file. Invalidate by id (the cache drops both of the file's keys).
+            self._invalidate_file_meta(file_id=file_id)
 
             # 2. Find all referencing attachments and soft-delete them
             stored_name_row = self._db.fetch_one(
@@ -215,46 +223,68 @@ class _ScanningMixin:
                     try:
                         import src.api as api_module
 
+                        from src.core.events.gateway_emit import (
+                            resolve_channel_event_recipients,
+                        )
+
                         servers_mod = api_module.get_servers()
                         if servers_mod:
                             channel = servers_mod.get_channel(channel_id, 0)
                             if channel:
                                 server_id = getattr(channel, "server_id", None)
-                                if server_id:
-                                    user_ids = servers_mod.get_member_user_ids(
-                                        server_id
-                                    )
-                        if not user_ids:
-                            messaging_mod = api_module.get_messaging()
-                            if messaging_mod:
-                                participants = messaging_mod.get_participants(
-                                    0, channel_id
-                                )
-                                user_ids = [p.user_id for p in (participants or [])]
+                        # The raw ``get_member_user_ids`` projection is NOT an
+                        # audience: it ignores ``channels.view``, so a message
+                        # body (content) from a restricted/private channel was
+                        # fanned out to every server member. Resolve through
+                        # the shared, fail-closed channel-event resolver; it
+                        # also handles DM/group conversations and private
+                        # threads. An unresolvable audience yields no
+                        # recipients instead of a server-wide leak.
+                        user_ids = resolve_channel_event_recipients(
+                            channel_id, guild_id=server_id
+                        )
                     except Exception as e:
                         logger.warning(
                             f"Failed to resolve user_ids for channel {channel_id}: {e}"
                         )
+                        user_ids = []
 
                 if not user_ids:
                     return
 
-                for msg_id in message_ids:
+                # Prefetch both row sets in bounded IN(...) chunks rather
+                # than issuing two SELECTs per message (2N round trips).
+                # Payloads are unchanged: a message with no row is skipped,
+                # and only non-deleted attachments ride along with the update.
+                msg_ids = list(message_ids)
+                rows_by_id = {}
+                atts_by_message = {}
+                for start in range(0, len(msg_ids), _BROADCAST_QUERY_BATCH):
+                    chunk = msg_ids[start : start + _BROADCAST_QUERY_BATCH]
+                    placeholders = ",".join("?" for _ in chunk)
                     try:
-                        # Fetch updated message data
-                        row = self._db.fetch_one(
-                            "SELECT * FROM msg_messages WHERE id = ?",
-                            (msg_id,),
-                        )
-                        if not row:
-                            continue
+                        for row in self._db.fetch_all(
+                            f"SELECT * FROM msg_messages WHERE id IN ({placeholders})",
+                            tuple(chunk),
+                        ):
+                            rows_by_id[row["id"]] = row
+                        for att in self._db.fetch_all(
+                            "SELECT * FROM msg_attachments "
+                            f"WHERE message_id IN ({placeholders}) AND deleted = 0",
+                            tuple(chunk),
+                        ):
+                            atts_by_message.setdefault(att["message_id"], []).append(
+                                att
+                            )
+                    except Exception as e:
+                        logger.warning(f"Failed to prefetch scan-infected rows: {e}")
 
-                        # Fetch remaining attachments
-                        atts = self._db.fetch_all(
-                            "SELECT * FROM msg_attachments WHERE message_id = ? AND deleted = 0",
-                            (msg_id,),
-                        )
-
+                for msg_id in msg_ids:
+                    row = rows_by_id.get(msg_id)
+                    if not row:
+                        continue
+                    atts = atts_by_message.get(msg_id, ())
+                    try:
                         event_data = {
                             "id": str(msg_id),
                             "content": row.get("content", ""),

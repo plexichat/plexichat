@@ -18,16 +18,23 @@ deltas and snapshots on top of it.
 """
 
 import asyncio
-import json
 from typing import Any, Dict, Optional, Tuple
 
 import utils.logger as logger
 
+from src.core.security.hardening import bounded_int
+from src.api.websocket.boundaries import (
+    MAX_OP_PAYLOAD_BYTES,
+    parse_snowflake,
+    payload_size,
+)
 from src.api.websocket.opcodes import GatewayCloseCode
 from src.api.websocket.connection import Connection
 from src.api.websocket.sum import (
+    _capability_allows_sum,
     _get_sum_manager,
     get_sum_subscription_registry,
+    prune_unauthorized_subscriptions,
     relay_sum_op,
     send_sum_sync,
 )
@@ -38,7 +45,7 @@ from src.core.suite.sum.manager import (
     SumValidationError,
 )
 
-MAX_OP_BYTES = 256 * 1024
+MAX_OP_BYTES = MAX_OP_PAYLOAD_BYTES
 MAX_OP_CELLS = 2000
 MAX_OPERATION_ID_LEN = 200
 
@@ -51,10 +58,9 @@ def _workbook_id(data: Optional[Dict[str, Any]]) -> Optional[int]:
     if raw is None:
         return None
     try:
-        value = int(raw)
+        return parse_snowflake(raw, "workbook_id")
     except (TypeError, ValueError):
         return None
-    return value if value > 0 else None
 
 
 class SumHandler:
@@ -65,6 +71,44 @@ class SumHandler:
 
     def _manager(self):
         return _get_sum_manager()
+
+    def reauthorize_subscriptions(self, connection: Connection) -> list:
+        """Re-check every workbook subscription held by this connection.
+
+        A Sum grant/scope can be revoked without tearing down the socket. Every
+        Sum opcode calls this so a revoked grant is pruned on the next op; the
+        relay path additionally re-checks recipients. Fails closed: when the
+        capability or manager is unavailable, stale subscriptions are removed.
+        """
+        user_id = connection.user_id
+        if not getattr(connection, "is_authenticated", False) or not user_id:
+            return []
+
+        def _authorized(workbook_id: int) -> bool:
+            if not _capability_allows_sum():
+                return False
+            try:
+                self._manager().get_workbook(int(user_id), int(workbook_id))
+                return True
+            except Exception:
+                return False
+
+        try:
+            revoked = prune_unauthorized_subscriptions(
+                self._registry,
+                connection.connection_id,
+                user_id,
+                _authorized,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug(f"Sum subscription re-authorization failed: {exc}")
+            return []
+        if revoked:
+            logger.debug(
+                f"Pruned {len(revoked)} no-longer-authorized workbook "
+                f"subscriptions for connection {connection.connection_id}"
+            )
+        return revoked
 
     # === SUM_SUBSCRIBE =====================================================
 
@@ -78,12 +122,32 @@ class SumHandler:
         if not connection.is_authenticated or not connection.user_id:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        self.reauthorize_subscriptions(connection)
+
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         workbook_id = _workbook_id(data)
         if workbook_id is None:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
+
+        # SUM_OP gates this same replay cursor through ``bounded_int``; keep the
+        # subscribe path on the identical boundary. Bare ``int()`` accepted
+        # Unicode digit homoglyphs (``"٥"`` -> 5), PEP 515 separators (``"1_0"``
+        # -> 10), signs, booleans and values past 2**63-1, and its ValueError on
+        # a 5000-digit token used to fall back to 0 -- silently replaying every
+        # stored operation instead of resuming. Reject malformed cursors with
+        # this opcode's DECODE_ERROR contract, before the subscription is
+        # registered so a refused frame cannot leave a stale subscription.
+        base_revision = 0
+        raw_revision = data.get("base_revision")
+        if raw_revision is not None:
+            try:
+                base_revision = bounded_int(
+                    raw_revision, "base_revision", minimum=0, maximum=2**63 - 1
+                )
+            except (TypeError, ValueError):
+                return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         try:
             manager = self._manager()
@@ -105,16 +169,15 @@ class SumHandler:
             )
             return None, None, None
 
-        self._registry.subscribe(
+        if not self._registry.subscribe(
             connection.user_id, workbook_id, connection.connection_id
-        )
+        ):
+            logger.warning(
+                f"Connection {connection.connection_id} exhausted its workbook "
+                f"subscription budget; subscribe ignored"
+            )
+            return None, None, None
         logger.debug(f"User {connection.user_id} subscribed to workbook {workbook_id}")
-
-        base_revision = 0
-        try:
-            base_revision = max(0, int(data.get("base_revision") or 0))
-        except (TypeError, ValueError):
-            base_revision = 0
 
         # Replay persisted operations after the client's last acknowledged
         # revision so a late joiner can catch up without refetching cells.
@@ -162,6 +225,8 @@ class SumHandler:
         if not connection.is_authenticated or not connection.user_id:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        self.reauthorize_subscriptions(connection)
+
         workbook_id = _workbook_id(data)
         if workbook_id is None:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
@@ -186,6 +251,8 @@ class SumHandler:
         if not connection.is_authenticated or not connection.user_id:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
+        self.reauthorize_subscriptions(connection)
+
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
@@ -196,10 +263,7 @@ class SumHandler:
 
         # Bound the op envelope: oversized payloads are rejected before any
         # parsing or persistence work happens.
-        try:
-            if len(json.dumps(op, ensure_ascii=False).encode("utf-8")) > MAX_OP_BYTES:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
-        except (TypeError, ValueError):
+        if payload_size(op) > MAX_OP_BYTES:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         operation_id = op.get("operation_id")
@@ -219,8 +283,10 @@ class SumHandler:
         if sheet_id is None or base_revision is None:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
         try:
-            sheet_id = int(sheet_id)
-            base_revision = int(base_revision)
+            sheet_id = parse_snowflake(sheet_id, "sheet_id")
+            base_revision = bounded_int(
+                base_revision, "base_revision", minimum=0, maximum=2**63 - 1
+            )
         except (TypeError, ValueError):
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
         if not isinstance(cells, list) or not cells or len(cells) > MAX_OP_CELLS:
@@ -252,9 +318,19 @@ class SumHandler:
             # returning the frame for the gateway to inline would let an
             # attacker spam stale ops to force unbounded snapshot builds.
             try:
-                workbook = manager.get_workbook(int(connection.user_id), workbook_id)
+                # The conflict reply rebuilds the same live, DB-backed snapshot
+                # that the apply path above already offloads via ``to_thread``.
+                # Keep these synchronous SQLite reads off the event loop too: a
+                # slow materialized-session read must not stall every other
+                # gateway connection while one stale op is rebased. The worker
+                # runs the identical calls, so the live authorization gate in
+                # ``get_workbook`` is preserved.
+                workbook = await asyncio.to_thread(
+                    manager.get_workbook, int(connection.user_id), workbook_id
+                )
                 revision = int(workbook.get("current_revision") or 0)
-                replay = manager.replay_operations(
+                replay = await asyncio.to_thread(
+                    manager.replay_operations,
                     int(connection.user_id),
                     workbook_id,
                     after_revision=base_revision,

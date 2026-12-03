@@ -1,8 +1,10 @@
 """Data validations and conditional formats."""
 
+from src.core.security.hardening import parse_id
 from fastapi import Depends, HTTPException, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.sum import (
     SumConditionalFormatListResponse,
@@ -33,7 +35,9 @@ async def list_validations(
 ) -> SumValidationListResponse:
     try:
         items = _manager().list_validations(
-            current_user.user_id, int(workbook_id), int(sheet_id)
+            current_user.user_id,
+            parse_id(workbook_id, "workbook_id"),
+            parse_id(sheet_id, "sheet_id"),
         )
         return SumValidationListResponse(
             items=[SumValidationResponse.model_validate(item) for item in items]
@@ -63,12 +67,15 @@ async def set_validation(
     body: SumValidationRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumValidationResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumValidationResponse.model_validate(
             _manager().set_validation(
                 current_user.user_id,
-                int(workbook_id),
-                int(sheet_id),
+                parse_id(workbook_id, "workbook_id"),
+                parse_id(sheet_id, "sheet_id"),
                 body.rule_type,
                 body.row_start,
                 body.row_end,
@@ -103,10 +110,13 @@ async def delete_validation(
     validation_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_validation(
             current_user.user_id,
-            int(workbook_id),
+            parse_id(workbook_id, "workbook_id"),
             validation_id,
         )
     except (ValueError, TypeError) as exc:
@@ -134,7 +144,9 @@ async def list_conditional_formats(
 ) -> SumConditionalFormatListResponse:
     try:
         items = _manager().list_conditional_formats(
-            current_user.user_id, int(workbook_id), int(sheet_id)
+            current_user.user_id,
+            parse_id(workbook_id, "workbook_id"),
+            parse_id(sheet_id, "sheet_id"),
         )
         return SumConditionalFormatListResponse(
             items=[SumConditionalFormatResponse.model_validate(item) for item in items]
@@ -164,12 +176,15 @@ async def set_conditional_format(
     body: SumConditionalFormatRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> SumConditionalFormatResponse:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         return SumConditionalFormatResponse.model_validate(
             _manager().set_conditional_format(
                 current_user.user_id,
-                int(workbook_id),
-                int(sheet_id),
+                parse_id(workbook_id, "workbook_id"),
+                parse_id(sheet_id, "sheet_id"),
                 body.rule_type,
                 body.row_start,
                 body.row_end,
@@ -203,9 +218,12 @@ async def delete_conditional_format(
     rule_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    # A bot token's ``user_id`` is its human owner; the manager authorizes
+    # this WRITE on that id, so reject bot credentials before any write.
+    require_user_token(current_user)
     try:
         _manager().delete_conditional_format(
-            current_user.user_id, int(workbook_id), rule_id
+            current_user.user_id, parse_id(workbook_id, "workbook_id"), rule_id
         )
     except (ValueError, TypeError) as exc:
         raise HTTPException(

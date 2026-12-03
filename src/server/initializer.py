@@ -8,8 +8,99 @@ import utils.logger as logger
 import utils.config as config
 
 
+def _log_voice_signaling_target(sfu_backend: str, sfu_url: object) -> None:
+    """Log the configured SFU/Janus target without its URL userinfo.
+
+    ``voice.mediasoup_url`` / ``voice.janus_url`` are operator-supplied config
+    and may carry HTTP userinfo (``wss://svc:PASSWORD@sfulhost``). The startup
+    log interpolated the value verbatim, writing the password to the log sink.
+    Route it through the shared ``redact_url`` helper so credentials, query and
+    fragment never reach the log while the scheme, host and path stay visible.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    logger.info(
+        f"Voice signaling initialized with {sfu_backend} backend at "
+        f"{redact_url(sfu_url if isinstance(sfu_url, str) else str(sfu_url or ''))}"
+    )
+
+
 class _ServerQueryDatabase(Protocol):
     def fetch_all(self, query: str, params: tuple = ()) -> list[dict[str, Any]]: ...
+
+
+# Holds the process-wide Valkey lease so its refresh thread and atexit release
+# stay alive for the whole server lifetime.
+_snowflake_node_lease = None
+
+
+def _coordinate_snowflake_node_id(valkey_client) -> None:
+    """Claim a unique Snowflake node id and rebind every ID generator.
+
+    ``docker compose up --scale backend=N`` gives every replica the same
+    environment, so ids cannot be pinned by compose env. A shared Valkey lease
+    guarantees distinct live workers; hostname/PID derivation alone is only
+    probabilistic (and used to fall back to a constant). Explicitly configured
+    ids are left untouched.
+    """
+    from src.utils import encryption
+    from src.core.messaging.services import base as messaging_base
+    from src.core.database.valkey_node_id import claim_node_id
+
+    if encryption.snowflake_node_id_is_explicit() or os.environ.get(
+        "PLEXICHAT_MACHINE_ID"
+    ):
+        logger.info(
+            "Snowflake node ids are explicitly configured; skipping Valkey coordination"
+        )
+        return
+
+    global _snowflake_node_lease
+    _snowflake_node_lease = claim_node_id(valkey_client)
+    encryption.set_snowflake_node_id(_snowflake_node_lease.node_id)
+    messaging_base.set_machine_id(_snowflake_node_lease.node_id)
+    logger.info(
+        "Coordinated Snowflake node id %d via Valkey", _snowflake_node_lease.node_id
+    )
+
+
+def backfill_automod_default_rules(db: Any, automod_module: Any = None) -> int:
+    """Backfill default automod rules for legacy servers, on demand.
+
+    Servers created through ``create_server`` already receive their default
+    rules, so this only repairs rows that predate that wiring. Loading every
+    server and issuing a rule query per row is O(N) work that used to sit on
+    the module-init path shared by ``start`` and ``pre-flight``. Callers now
+    invoke this once, off that path, and only when ``automod.enabled`` is set:
+    a disabled feature does no database work at all. Never raises into boot.
+
+    Returns the number of servers examined (0 when disabled or unavailable).
+    """
+    automod_config = config.get("automod", {}) or {}
+    if not automod_config.get("enabled", True):
+        logger.info("Automod disabled; skipping default-rules backfill")
+        return 0
+    if automod_module is None:
+        from src.core import automod as automod_module
+    try:
+        all_servers = cast(_ServerQueryDatabase, db).fetch_all(
+            "SELECT id, owner_id FROM srv_servers WHERE deleted = 0"
+        )
+        # ``all_servers`` is a materialised list, so its length is the server
+        # count. Incrementing per row recomputed a value len() already gives
+        # in O(1).
+        server_count = len(all_servers)
+        for srv in all_servers:
+            automod_module.ensure_default_rules(srv["id"], srv["owner_id"])
+        if server_count:
+            logger.info(
+                "Verified automod rules across %d server(s)",
+                server_count,
+            )
+        return server_count
+    except Exception as e:
+        logger.warning(f"Failed to ensure default rules for servers: {e}")
+        return 0
 
 
 def initialize_modules(
@@ -102,6 +193,14 @@ def initialize_modules(
             logger.info(
                 f"Connected to Valkey at {valkey_config.get('host', 'localhost')}:{valkey_config.get('port', 6379)} (Worker ID: {worker_id})"
             )
+            try:
+                _coordinate_snowflake_node_id(valkey_client)
+            except Exception as e:
+                logger.warning(
+                    "Could not coordinate Snowflake node id via Valkey "
+                    "(falling back to hostname/PID derivation): %s",
+                    e,
+                )
         else:
             logger.warning(
                 "Valkey is enabled but connection failed - continuing without Valkey"
@@ -465,21 +564,12 @@ def initialize_modules(
     )
     modules_store["antispam"] = antispam
 
-    try:
-        all_servers = cast(_ServerQueryDatabase, db).fetch_all(
-            "SELECT id, owner_id FROM srv_servers WHERE deleted = 0"
-        )
-        server_count = 0
-        for srv in all_servers:
-            automod.ensure_default_rules(srv["id"], srv["owner_id"])
-            server_count += 1
-        if server_count:
-            logger.info(
-                "Verified automod rules across %d server(s)",
-                server_count,
-            )
-    except Exception as e:
-        logger.warning(f"Failed to ensure default rules for servers: {e}")
+    # The legacy automod-rule backfill is deliberately NOT run here. It
+    # fetches every non-deleted server and issues a rule query per row, i.e.
+    # O(N) eager work on the module-init path shared by ``start`` and
+    # ``pre-flight``. New servers already get their rules at creation; the
+    # serving lifespan invokes ``backfill_automod_default_rules`` once, after
+    # the port is bound, for rows that predate that wiring.
 
     timed_init(
         "events",
@@ -528,6 +618,25 @@ def initialize_modules(
             )
     except Exception as e:
         logger.error(f"Failed to start webhook retry delivery job: {e}")
+
+    # Scheduled-message dispatcher. The service documented a cron dependency
+    # that no deployment provided, so due messages were never delivered. This
+    # idempotent daemon-thread worker replaces it; a non-positive interval in
+    # ``messaging.dispatch_interval_seconds`` disables it.
+    try:
+        from src.core.messaging.services.scheduled import ScheduledMessageDispatcher
+
+        scheduled_cfg = config.get("messaging", {}) or {}
+        scheduled_dispatcher = ScheduledMessageDispatcher(
+            db, scheduled_cfg, messaging_module=messaging
+        )
+        if scheduled_dispatcher.start():
+            modules_store["scheduled_dispatcher"] = scheduled_dispatcher
+            logger.info("Scheduled-message dispatcher started")
+        else:
+            logger.info("Scheduled-message dispatcher disabled")
+    except Exception as e:
+        logger.error(f"Failed to start scheduled-message dispatcher: {e}")
 
     try:
         timed_init("threads", lambda: threads.setup(db, auth, messaging, servers))
@@ -676,9 +785,7 @@ def initialize_modules(
                 if sfu_backend in ("mediasoup", "mediasoup-ws")
                 else voice_config.get("janus_url")
             )
-            logger.info(
-                f"Voice signaling initialized with {sfu_backend} backend at {sfu_url}"
-            )
+            _log_voice_signaling_target(sfu_backend, sfu_url)
             if voice_config.get("turn_urls"):
                 logger.info(
                     f"TURN servers configured: {len(voice_config.get('turn_urls', []))} servers"

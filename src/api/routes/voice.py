@@ -3,13 +3,20 @@ Voice routes - Voice channel and WebRTC signaling endpoints.
 """
 
 from src.core.security.hardening import parse_id
+from src.core.voice.boundaries import (
+    DEFAULT_PUBLIC_STUN_URLS,
+    sanitize_ice_servers,
+    validate_session_id,
+)
 
 from typing import List
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, status, Request
 
 import utils.logger as logger
 from src.core.database.cache import cached
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.request_guards import MISSING_REQUEST
+from src.api.routes.users.helpers import authenticated_cache_key
 from src.api.schemas.voice import (
     ICEServerConfig,
     ICEServersResponse,
@@ -18,6 +25,29 @@ from src.api.schemas.voice import (
 from src.api.schemas.common import ErrorResponse, SnowflakeID
 
 router = APIRouter(prefix="/voice", tags=["Voice"])
+
+
+def _cross_site_state_change_blocked(request) -> bool:
+    """Reject a cross-site GET to the voice-info state change.
+
+    ``GET /voice/channels/{channel_id}/info`` calls
+    ``signaling.get_voice_server_info(user_id, channel_id)``, which mints a
+    media-plane bearer token and persists it in ``_media_tokens`` (and prunes
+    the registry) -- a write behind a read verb. The session cookie is
+    SameSite=Lax (still sent on a top-level cross-site navigation) and the
+    middleware's cookie-CSRF gate skips GET entirely, so a hostile page could
+    force a token mint with a mere navigation. ``Sec-Fetch-Site`` is set by the
+    browser and cannot be forged by the attacking page, so denying only the
+    ``cross-site`` value closes that navigation path while leaving same-origin
+    fetches and non-browser clients (which send no fetch metadata) untouched.
+    """
+    if request is None:
+        return False
+    try:
+        value = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    except Exception:
+        return False
+    return value == "cross-site"
 
 
 @router.get(
@@ -29,7 +59,17 @@ router = APIRouter(prefix="/voice", tags=["Voice"])
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-@cached(ttl=300, prefix="ice_servers")
+# The ICE payload embeds per-user TURN credentials derived from
+# ``current_user.user_id``. A bot token carries its owner's ``user_id``, so the
+# default key (``TokenInfo:<user_id>``) collides with the owner's user session.
+# ``authenticated_cache_key`` gives bots a dedicated namespace, and the 2s L1
+# tier bounds how long a credential can be served after a config change.
+@cached(
+    ttl=300,
+    prefix="ice_servers",
+    key_builder=authenticated_cache_key("ice_servers"),
+    l1_ttl=2,
+)
 async def get_ice_servers(
     current_user: TokenInfo = Depends(get_current_user),
 ) -> ICEServersResponse:
@@ -51,15 +91,12 @@ async def get_ice_servers(
         # the configured list without minting a session/token.
         ice_servers = signaling.get_ice_servers(current_user.user_id)
 
-        # Convert to client format
-        out: List[ICEServerConfig] = []
-        for server in ice_servers:
-            urls = server.urls
-            urls_list: List[str] = [urls] if isinstance(urls, str) else list(urls)
-            server_config = ICEServerConfig(
-                urls=urls_list, username=server.username, credential=server.credential
-            )
-            out.append(server_config)
+        # Convert to client format after validating every URL and capping
+        # the list length. A malformed config entry can never reach the client.
+        sanitized = sanitize_ice_servers(ice_servers)
+        out: List[ICEServerConfig] = [
+            ICEServerConfig(**entry) for entry in sanitized
+        ] or [ICEServerConfig(urls=list(DEFAULT_PUBLIC_STUN_URLS))]
 
         return ICEServersResponse(ice_servers=out)
     except RuntimeError:
@@ -99,8 +136,20 @@ async def get_ice_servers(
     },
 )
 async def get_voice_channel_info(
-    channel_id: str, current_user: TokenInfo = Depends(get_current_user)
+    channel_id: str,
+    request: Request = MISSING_REQUEST,
+    current_user: TokenInfo = Depends(get_current_user),
 ) -> VoiceChannelInfoResponse:
+    if _cross_site_state_change_blocked(request):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": {
+                    "code": 403,
+                    "message": "Cross-site state-changing request rejected",
+                }
+            },
+        )
     """
     Get voice channel connection info including ICE servers.
     """
@@ -121,24 +170,18 @@ async def get_voice_channel_info(
 
             info = signaling.get_voice_server_info(current_user.user_id, cid)
 
-            # Convert ICE servers to client format
-            ice_servers: List[ICEServerConfig] = []
-            for server in info.ice_servers:
-                urls = server.urls
-                urls_list: List[str] = [urls] if isinstance(urls, str) else list(urls)
-                server_config = ICEServerConfig(
-                    urls=urls_list,
-                    username=server.username,
-                    credential=server.credential,
-                )
-                ice_servers.append(server_config)
+            # Convert ICE servers to client format after the same URL gate.
+            sanitized = sanitize_ice_servers(info.ice_servers)
+            ice_servers: List[ICEServerConfig] = [
+                ICEServerConfig(**entry) for entry in sanitized
+            ] or [ICEServerConfig(urls=list(DEFAULT_PUBLIC_STUN_URLS))]
 
             logger.info(
                 f"User {current_user.user_id} requested voice info for channel {cid}"
             )
             return VoiceChannelInfoResponse(
                 channel_id=SnowflakeID(cid),
-                session_id=info.session_id,
+                session_id=validate_session_id(info.session_id, "session_id"),
                 ice_servers=ice_servers,
                 bitrate=info.bitrate,
             )

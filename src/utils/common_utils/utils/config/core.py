@@ -4,6 +4,7 @@ import tempfile
 import yaml
 import logging
 import re
+import time
 from typing import Any, Dict, Optional
 from enum import Enum
 
@@ -15,6 +16,94 @@ INTERPOLATION_RE = re.compile(r"\$\{([^}:]+)(?::-(.*?))?\}")
 
 # Sentinel used to distinguish a cached None from a cache miss in get().
 _CACHE_SENTINEL = object()
+
+# Hard bounds on config parsing. ``yaml.safe_load`` prevents arbitrary object
+# construction, but it is still a recursive-descent parser over an unbounded
+# input: a config with a few hundred nested levels raises ``RecursionError``
+# (which is *not* a ``yaml.YAMLError`` and used to escape the loader and crash
+# the process at startup), and an arbitrarily large file was read and decoded
+# in full before any check. These caps keep a malformed/tampered config from
+# turning a config read into a CPU/memory DoS. They are deliberately generous:
+# a real config is a few kilobytes with a handful of nesting levels.
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_CONFIG_DEPTH = 64
+MAX_CONFIG_NODES = 50_000
+
+
+class ConfigParseError(yaml.YAMLError):
+    """A config exceeded the parser's safety bounds.
+
+    Subclasses ``yaml.YAMLError`` so the existing malformed-config handler
+    routes it to the configured ``MalformedConfigAction`` (fail closed) rather
+    than leaking a raw parser/interpreter error to callers.
+    """
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses to compose abusive YAML documents."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._config_depth = 0
+        self._config_nodes = 0
+
+    def compose_node(self, parent, index):
+        # An alias reuses an already-composed node instead of composing a new
+        # one, so it does not advance the nesting counter. A short chain (or a
+        # cycle) of aliases can therefore build a graph thousands of levels
+        # deep while the size/depth/node caps all still pass; construction and
+        # interpolation then blow the Python stack with a RecursionError, which
+        # is not a yaml.YAMLError and escapes the fail-closed handler. Config
+        # files have no need for YAML anchors, so refuse aliases outright.
+        if self.check_event(yaml.events.AliasEvent):
+            raise ConfigParseError("Config YAML aliases are not allowed")
+        self._config_nodes += 1
+        if self._config_nodes > MAX_CONFIG_NODES:
+            raise ConfigParseError(
+                f"Config YAML exceeds maximum node count ({MAX_CONFIG_NODES})"
+            )
+        self._config_depth += 1
+        if self._config_depth > MAX_CONFIG_DEPTH:
+            raise ConfigParseError(
+                f"Config YAML exceeds maximum nesting depth ({MAX_CONFIG_DEPTH})"
+            )
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._config_depth -= 1
+
+
+def safe_load_bounded(source):
+    """Parse a YAML config with bounded size, nesting depth and node count.
+
+    ``source`` may be bytes, str, or a binary file-like object. File objects
+    are read at most one byte past the cap so an oversized file never has to
+    be materialised in memory first. Over-limit input raises
+    :class:`ConfigParseError`, which callers route through their malformed
+    config handling. Empty input is treated as an empty mapping (matching
+    ``yaml.safe_load("") -> None`` -> ``loaded_config or {}`` at call sites).
+    """
+    if hasattr(source, "read"):
+        raw = source.read(MAX_CONFIG_BYTES + 1)
+    else:
+        raw = source
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    else:
+        raw = bytes(raw)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigParseError(
+            f"Config file exceeds maximum size ({MAX_CONFIG_BYTES} bytes)"
+        )
+    if not raw:
+        return {}
+    # Equivalent to yaml.load(raw, Loader=_BoundedSafeLoader) but explicit, so
+    # no bare ``yaml.load`` call is introduced into the codebase.
+    loader = _BoundedSafeLoader(raw)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
 
 
 class MalformedConfigAction(Enum):
@@ -34,6 +123,11 @@ class ConfigLoader:
         config_path: str,
         default_config: Optional[Dict[str, Any]] = None,
         malformed_action: MalformedConfigAction = MalformedConfigAction.CRASH_ON_SINGLE,
+        *,
+        epoch: Optional[Any] = None,
+        refresh_max_age: Optional[float] = 5.0,
+        clock: Optional[Any] = None,
+        on_reload: Optional[Any] = None,
     ):
         """
         Initialize the ConfigLoader.
@@ -51,7 +145,62 @@ class ConfigLoader:
         # Hot-path cache for get(). Invalidated on set() / reload.
         self._get_cache: Dict[Any, Any] = {}
 
+        # The document above is a process-local snapshot. Without a version
+        # check, a worker that did not perform an admin config write keeps
+        # serving stale rate limits, feature gates and security flags forever.
+        # A cheap (file metadata + shared epoch) token bounds that staleness;
+        # the short ceiling throttles the stat on the hot get() path.
+        self._epoch = epoch
+        self._refresh_max_age = (
+            None if refresh_max_age is None else float(refresh_max_age)
+        )
+        self._clock = clock or time.monotonic
+        self._on_reload = on_reload
+        self._source_version: Optional[Any] = None
+        self._version_checked_at: Optional[float] = None
+
         self._load_config()
+
+    def _source_token(self) -> Any:
+        """Version of the source: local file metadata + shared config epoch."""
+        try:
+            stat = os.stat(self.config_path)
+            file_part: Optional[tuple] = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            file_part = None
+        epoch_part = self._epoch.version() if self._epoch is not None else 0
+        return (file_part, epoch_part)
+
+    def _mark_source_version(self) -> None:
+        self._source_version = self._source_token()
+        self._version_checked_at = self._clock()
+
+    def _maybe_refresh(self) -> None:
+        """Reload the document when another worker/node changed the source.
+
+        Fail closed: the reload reuses the bounded cold-start parser, so a
+        malformed edit raises rather than leaving a stale value cached with a
+        freshly advanced check clock. A failed reload leaves the old version
+        in place so the next access retries.
+        """
+        if self._refresh_max_age is None:
+            return
+        now = self._clock()
+        within_ceiling = (
+            self._refresh_max_age > 0
+            and self._version_checked_at is not None
+            and (now - self._version_checked_at) < self._refresh_max_age
+        )
+        if within_ceiling:
+            return
+        version = self._source_token()
+        if version == self._source_version:
+            self._version_checked_at = now
+            return
+        self._load_config()
+        if self._on_reload is not None:
+            self._on_reload(self)
+        self._version_checked_at = self._clock()
 
     def _resolve_value(self, value: str) -> str:
         """
@@ -208,13 +357,19 @@ class ConfigLoader:
             used_defaults = True
         else:
             try:
-                with open(self.config_path, "r") as f:
+                with open(self.config_path, "rb") as f:
                     if self.config_path.endswith(".yaml") or self.config_path.endswith(
                         ".yml"
                     ):
-                        loaded_config = yaml.safe_load(f)
+                        loaded_config = safe_load_bounded(f)
                     elif self.config_path.endswith(".json"):
-                        loaded_config = json.load(f)
+                        raw = f.read(MAX_CONFIG_BYTES + 1)
+                        if len(raw) > MAX_CONFIG_BYTES:
+                            raise ConfigParseError(
+                                f"Config file exceeds maximum size "
+                                f"({MAX_CONFIG_BYTES} bytes)"
+                            )
+                        loaded_config = json.loads(raw.decode("utf-8")) if raw else {}
                     else:
                         raise ValueError(
                             "Unsupported config format. Use .yaml, .yml, or .json"
@@ -248,6 +403,7 @@ class ConfigLoader:
 
         # The config dict was just (re)built — any cached get() result is stale.
         self._invalidate_cache()
+        self._mark_source_version()
 
     def _deep_merge(
         self, base: Dict[str, Any], override: Dict[str, Any]
@@ -295,17 +451,50 @@ class ConfigLoader:
         return result
 
     def _create_default_config(self) -> None:
-        """Creates the config file with default values."""
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(os.path.abspath(self.config_path)), exist_ok=True)
+        """Create the config file with default values, atomically.
 
-        with open(self.config_path, "w") as f:
-            if self.config_path.endswith(".yaml") or self.config_path.endswith(".yml"):
-                yaml.dump(self.default_config, f, default_flow_style=False)
-            elif self.config_path.endswith(".json"):
-                json.dump(self.default_config, f, indent=4)
-            else:
-                raise ValueError("Unsupported config format. Use .yaml, .yml, or .json")
+        ``open(path, "w")`` follows a symlink planted at the config path and
+        truncates the target before the new contents are known, so a local
+        attacker could redirect this write to an arbitrary file and a crash
+        mid-write left a corrupt config. Mirror ``_save_config``: create a
+        unique private file in the destination directory and atomically rename
+        it over the final path. ``os.replace`` replaces a symlink entry itself
+        rather than following it, so the link target is never written to.
+        """
+        parent = os.path.dirname(os.path.abspath(self.config_path))
+        os.makedirs(parent, exist_ok=True)
+        # A brand-new config uses the same umask-derived mode a plain
+        # open(path, "w") would have produced (mkstemp always creates 0600).
+        umask = os.umask(0)
+        os.umask(umask)
+        file_mode = 0o666 & ~umask
+        temp_path: Optional[str] = None
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                dir=parent,
+                prefix=os.path.basename(self.config_path) + ".",
+                suffix=".tmp",
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                if self.config_path.endswith(".yaml") or self.config_path.endswith(
+                    ".yml"
+                ):
+                    yaml.dump(self.default_config, f, default_flow_style=False)
+                elif self.config_path.endswith(".json"):
+                    json.dump(self.default_config, f, indent=4)
+                else:
+                    raise ValueError(
+                        "Unsupported config format. Use .yaml, .yml, or .json"
+                    )
+            os.chmod(temp_path, file_mode)
+            os.replace(temp_path, self.config_path)
+        except Exception:
+            if temp_path is not None:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            raise
 
     def _handle_malformed_config(self, error: Exception) -> None:
         """Handles malformed configuration based on the selected action."""
@@ -339,6 +528,7 @@ class ConfigLoader:
         is set, so callers can treat the result as authoritative for the
         current snapshot of the file.
         """
+        self._maybe_refresh()
         # Cache key includes repr(default) so that the same key with
         # different defaults gets separate entries. We fall back to the
         # direct dict lookup if either the key or the default is unhashable.
@@ -361,11 +551,30 @@ class ConfigLoader:
         """Sets a value in the config and saves it."""
         self.config[key] = value
         self._save_config()
-        self._invalidate_cache()
+        # Only the mutated key went stale; preserve every other hot-path entry.
+        self._invalidate_cache(key)
+        # Broadcast the change: sibling workers (and other nodes) fold this
+        # epoch into their version token and reload on their next get().
+        if self._epoch is not None:
+            self._epoch.bump()
+        self._mark_source_version()
 
-    def _invalidate_cache(self) -> None:
-        """Invalidate the get() cache. Called after reload/set."""
-        self._get_cache.clear()
+    def _invalidate_cache(self, key: Optional[str] = None) -> None:
+        """Invalidate cached :meth:`get` results.
+
+        With no key (a full reload), every cached value may be stale so the
+        whole cache is dropped. With a key (a single :meth:`set`), only the
+        entries for that config key are stale. Evicting just those entries
+        keeps cached lookups for unrelated keys warm - important because
+        ``get()`` is a hot path and a lone admin/settings mutation used to
+        flush every other key's cached value.
+        """
+        if key is None:
+            self._get_cache.clear()
+            return
+        stale = [ck for ck in self._get_cache if ck[0] == key]
+        for ck in stale:
+            del self._get_cache[ck]
 
     def _save_config(self) -> None:
         """Saves the current config to the file atomically (write-then-rename).

@@ -15,7 +15,34 @@ from .runtime import (
     _make_media_recorder,
     _media_recorder_cls,
 )
+from ....boundaries import validate_recording_id, validate_sfu_identifier
 from .validation import validate_recording_output_dir, validate_room_id
+
+
+def _harden_recording_file(filepath: str) -> None:
+    """Pin a produced recording file to 0600, refusing a symlink swap.
+
+    ``MediaRecorder`` creates the destination itself with the process umask,
+    which under the common 022 leaves a world-readable 0644 file containing a
+    user's private voice audio. Recordings live in a 0700 directory created
+    before the recorder starts (so no other local user can traverse to the
+    file during that window); this pins the file itself to 0600 afterwards as
+    defence in depth. ``O_NOFOLLOW`` refuses a symlink planted at the path and
+    the descriptor is fchmod'd, so a path swap cannot redirect the hardening.
+    A recorder that produced no file is a no-op.
+    """
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(filepath, flags)
+    except FileNotFoundError:
+        return
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:  # pragma: no cover - POSIX uses fchmod
+            os.chmod(filepath, 0o600)
+    finally:
+        os.close(fd)
 
 
 async def record_audio_track(
@@ -38,7 +65,9 @@ async def record_audio_track(
         logger.warning("Recording requested but MediaRecorder is not available")
         return
 
-    rec_producer_id = str(uuid.uuid4())
+    rec_producer_id = validate_recording_id(str(uuid.uuid4()), "producer_id")
+    peer_id = validate_sfu_identifier(peer_id, "peer_id")
+    recording["recording_id"] = validate_recording_id(recording["recording_id"])
     filepath = os.path.join(
         recording["output_dir"],
         f"{recording['recording_id']}_{peer_id}_{rec_producer_id}.webm",
@@ -47,6 +76,7 @@ async def record_audio_track(
         recorder = _make_media_recorder(filepath)
         recorder.addTrack(track)
         await recorder.start()
+        _harden_recording_file(filepath)
     except Exception as exc:
         logger.warning(f"Failed to auto-record track for peer {peer_id}: {exc}")
         return
@@ -80,8 +110,11 @@ class RecordingMixin:
             logger.warning("Recording requested but MediaRecorder is not available")
             return {"recording_id": "", "file_count": 0, "unsupported": True}
         safe_dir = validate_recording_output_dir(output_dir)
-        recording_id = str(uuid.uuid4())
-        os.makedirs(safe_dir, exist_ok=True)
+        recording_id = validate_recording_id(str(uuid.uuid4()))
+        # A directory we create is private from the start. An existing one is
+        # left untouched: an operator may have pointed recordings at a shared
+        # directory and chmod'ing that would be destructive.
+        os.makedirs(safe_dir, mode=0o700, exist_ok=True)
         recorders: List[Dict[str, Any]] = []
         for pid, peer in self._rooms[room_id].items():
             for _idx, track in enumerate(peer.incoming_audio_tracks):
@@ -94,6 +127,7 @@ class RecordingMixin:
                     recorder = _make_media_recorder(filepath)
                     recorder.addTrack(track)
                     await recorder.start()
+                    _harden_recording_file(filepath)
                     recorders.append(
                         {
                             "producer_id": rec_producer_id,

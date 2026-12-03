@@ -2,6 +2,8 @@
 Emoji routes - Custom emoji management endpoints.
 """
 
+import hashlib
+
 from src.api.request_guards import MAX_EMOJI_UPLOAD, read_upload_capped
 
 import asyncio
@@ -11,6 +13,9 @@ from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
+from src.core.security.hardening import parse_id
+from src.core.telemetry.scrubbing import redact_secrets
 from src.core.database.cache import cached, invalidate_pattern
 from src.api.schemas.emojis import (
     EmojiResponse,
@@ -23,8 +28,88 @@ from src.api.schemas.common import (
     SuccessResponse,
     _reject_ui_text_chars,
 )
+from src.core.avatars.manager.upload_guard import (
+    UploadContentError,
+    verify_upload_content,
+)
 
 router = APIRouter(tags=["Emojis"])
+
+# Read-path caches for server emoji lists and single emoji details. The old
+# 300s/3600s TTLs let a deleted/renamed emoji (or a revoked membership) keep
+# being served from cache for far too long; they are now short and bounded,
+# with a 2s process-local tier that never outlives the shared Valkey entry.
+_EMOJI_LIST_CACHE_PREFIX = "emoji_list_api"
+_EMOJI_DETAIL_CACHE_PREFIX = "emoji_detail_api"
+_EMOJI_CACHE_TTL = 10
+_EMOJI_CACHE_L1_TTL = 2
+
+
+_MAX_KEY_SEGMENT_LEN = 128
+
+
+def _cache_key_segment(value: object) -> str:
+    """Render ``value`` as one bounded, delimiter-free, glob-inert segment."""
+    text = str(value)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "%:*?[]\x00" or code < 0x20 or code == 0x7F:
+            out.append(f"%{code:02X}")
+        else:
+            out.append(ch)
+    encoded = "".join(out)
+    if len(encoded) > _MAX_KEY_SEGMENT_LEN:
+        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+        encoded = encoded[: _MAX_KEY_SEGMENT_LEN - 13] + "~" + digest
+    return encoded
+
+
+def _cache_id(value):
+    """Normalize a route id to ONE bounded, delimiter-free key segment.
+
+    Numeric ids keep their legacy decimal shape so the invalidation globs in
+    ``_invalidate_emoji_cache`` keep matching. Every other value is escaped:
+    the list/detail keys are built by joining ``sid``/``eid`` fragments with
+    ``:``, so a raw id carrying the delimiter forged the prefix of a different
+    tuple, and a glob metacharacter could widen an eviction SCAN.
+    """
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return _cache_key_segment(value)
+
+
+def _emoji_cache_key_builder(prefix: str):
+    """Partition emoji cache keys by credential and by resource id.
+
+    ``authenticated_cache_key`` keeps a bot token and its owner's user token in
+    separate namespaces (both carry the same ``user_id``). The server id (and,
+    for details, the emoji id) is placed in a fixed leading segment so a single
+    invalidation glob per resource clears every credential's entry. FastAPI
+    passes route params as kwargs, so the previous ``<prefix>:str:<sid>:*``
+    glob never matched the real ``<prefix>:current_user:TokenInfo:<uid>:...``
+    keys and mutations left permanently stale responses behind.
+    """
+
+    def _builder(*args, **kwargs):
+        server_id = _cache_id(kwargs.get("server_id", args[0] if args else ""))
+        emoji_id = _cache_id(kwargs.get("emoji_id", args[1] if len(args) > 1 else ""))
+        resource = f"{prefix}:sid:{server_id}"
+        if emoji_id != "" and emoji_id is not None:
+            resource = f"{resource}:eid:{emoji_id}"
+        return authenticated_cache_key(resource)(*args, **kwargs)
+
+    return _builder
+
+
+_emoji_list_cache_key = _emoji_cache_key_builder(_EMOJI_LIST_CACHE_PREFIX)
+_emoji_detail_cache_key = _emoji_cache_key_builder(_EMOJI_DETAIL_CACHE_PREFIX)
+
+
+def _bounded_id(value: object, field: str) -> int:
+    """Parse a snowflake route id, refusing negatives and absurd values."""
+    return parse_id(value, field)
 
 
 def _emoji_to_response(emoji) -> EmojiResponse:
@@ -32,7 +117,7 @@ def _emoji_to_response(emoji) -> EmojiResponse:
     return EmojiResponse(
         id=str(emoji.id),
         server_id=str(emoji.server_id),
-        name=emoji.name,
+        name=redact_secrets(emoji.name),
         animated=emoji.animated,
         url=emoji.url or "",
         available=emoji.available,
@@ -43,14 +128,34 @@ def _emoji_to_response(emoji) -> EmojiResponse:
 
 
 def _invalidate_emoji_cache(server_id: int, emoji_id: Optional[int] = None) -> None:
-    """Invalidate cached emoji list/detail entries for all viewers of a server."""
-    invalidate_pattern(
-        f"{getattr(get_server_emojis, 'cache_key_prefix', '')}:str:{server_id}:*"
-    )
+    """Invalidate cached emoji list/detail entries for every credential.
+
+    The glob must match the keys produced by ``_emoji_cache_key_builder`` —
+    ``<prefix>:sid:<sid>:...`` and ``<prefix>:sid:<sid>:eid:<eid>:...`` — for
+    both user and bot credentials. Create/update/delete all call this from
+    their success path, so no mutation leaves a stale response behind.
+    """
+    invalidate_pattern(f"{_EMOJI_LIST_CACHE_PREFIX}:sid:{server_id}:*")
     if emoji_id is not None:
         invalidate_pattern(
-            f"{getattr(get_emoji, 'cache_key_prefix', '')}:str:{server_id}:str:{emoji_id}:*"
+            f"{_EMOJI_DETAIL_CACHE_PREFIX}:sid:{server_id}:eid:{emoji_id}:*"
         )
+
+
+def _invalidate_reaction_views() -> None:
+    """Drop cached reaction-list bodies after a custom-emoji mutation.
+
+    Deleting an emoji also deletes every reaction that used it, and a rename
+    changes the pill's emoji markup. Those bodies live in the separate
+    ``reaction_read_api`` HTTP cache, which the reaction routes invalidate on
+    their own writes but the emoji routes did not. The core L0 aggregation
+    cache is already dropped by the manager, but that does not reach the HTTP
+    tier, so a warm pill list could survive the mutation. Import lazily to
+    avoid coupling the two route modules at import time.
+    """
+    from src.api.routes.reactions import _invalidate_reaction_read_cache
+
+    _invalidate_reaction_read_cache()
 
 
 def _require_servers_module(servers_module, action: str):
@@ -176,6 +281,48 @@ async def _dispatch_emoji_update(server_id: int):
         logger.debug(f"Failed to dispatch emoji update for server {server_id}: {e}")
 
 
+@cached(
+    ttl=_EMOJI_CACHE_TTL,
+    prefix=_EMOJI_LIST_CACHE_PREFIX,
+    key_builder=_emoji_list_cache_key,
+    l1_ttl=_EMOJI_CACHE_L1_TTL,
+)
+async def _load_server_emojis_page(
+    server_id: str, current_user: TokenInfo
+) -> List[EmojiResponse]:
+    """Data-only cold path for a server's emoji list.
+
+    The membership gate runs in the route handler on EVERY request, including
+    cache hits. The ``@cached`` decorator returns before this body on a warm
+    entry, so leaving the gate here would let a member who lost access keep
+    reading their still-warm list for the whole cache TTL.
+    """
+    reactions = api.get_reactions()
+    if not reactions:
+        logger.error("Reactions module not available")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {"code": 500, "message": "Reactions module not available"}
+            },
+        )
+
+    try:
+        sid = _bounded_id(server_id, "server ID")
+        emojis = reactions.get_server_custom_emojis(sid)
+        return [_emoji_to_response(e) for e in emojis]
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"Failed to fetch emojis for server {server_id}: {e}", exc_info=True
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Internal server error"}},
+        )
+
+
 @router.get(
     "/{server_id}/emojis",
     response_model=List[EmojiResponse],
@@ -187,65 +334,31 @@ async def _dispatch_emoji_update(server_id: int):
         503: {"model": ErrorResponse, "description": "Servers module not available"},
     },
 )
-@cached(ttl=300)
 async def get_server_emojis(
     server_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> List[EmojiResponse]:
-    """
-    Get all custom emojis for a server.
-
-    Returns a list of custom emojis available in the server.
-    """
-    reactions = api.get_reactions()
+    """Get all custom emojis for a server (members only)."""
     servers = api.get_servers()
-
-    if not reactions:
-        logger.error("Reactions module not available")
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": {"code": 500, "message": "Reactions module not available"}
-            },
-        )
-
     try:
-        try:
-            sid = int(server_id)
-        except (ValueError, TypeError):
-            logger.warning(f"Invalid server ID format: {server_id}")
-            raise HTTPException(
-                status_code=400,
-                detail={"error": {"code": 400, "message": "Invalid server ID"}},
-            )
-
-        # Check if user is member of server (fail closed when unavailable)
-        _require_server_membership(servers, current_user.user_id, sid, "emoji listing")
-
-        try:
-            emojis = reactions.get_server_custom_emojis(sid)
-            return [_emoji_to_response(e) for e in emojis]
-        except Exception as e:
-            logger.error(f"Failed to fetch emojis for server {sid}: {e}", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": {
-                        "code": 500,
-                        "message": f"Failed to fetch emojis: {str(e)}",
-                    }
-                },
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(
-            f"Unexpected error in get_server_emojis for server {server_id}: {e}",
-            exc_info=True,
-        )
+        sid = _bounded_id(server_id, "server ID")
+    except (ValueError, TypeError):
+        logger.warning(f"Invalid server ID format: {server_id}")
         raise HTTPException(
-            status_code=500,
-            detail={"error": {"code": 500, "message": "Internal server error"}},
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid server ID"}},
         )
+
+    # LIVE GATE before the cached read. The membership check used to live inside
+    # the @cached body, so a warm hit skipped it and a kicked member kept their
+    # old list for the full TTL. Revocation also evicts this namespace, but that
+    # is best-effort (other revocation paths / stale L1 copies can miss it), so
+    # the per-request check is the authoritative one. Fail closed if it cannot
+    # be evaluated.
+    _require_server_membership(servers, current_user.user_id, sid, "emoji listing")
+
+    return await _load_server_emojis_page(
+        server_id=server_id, current_user=current_user
+    )
 
 
 @router.get(
@@ -281,7 +394,7 @@ async def get_emoji_counts(
 
     try:
         try:
-            sid = int(server_id)
+            sid = _bounded_id(server_id, "server ID")
         except (ValueError, TypeError):
             logger.warning(f"Invalid server ID format for counts: {server_id}")
             raise HTTPException(
@@ -305,7 +418,7 @@ async def get_emoji_counts(
                 detail={
                     "error": {
                         "code": 500,
-                        "message": f"Failed to fetch emoji counts: {str(e)}",
+                        "message": "Internal server error",
                     }
                 },
             )
@@ -316,6 +429,59 @@ async def get_emoji_counts(
             f"Unexpected error in get_emoji_counts for server {server_id}: {e}",
             exc_info=True,
         )
+        raise HTTPException(
+            status_code=500,
+            detail={"error": {"code": 500, "message": "Internal server error"}},
+        )
+
+
+@cached(
+    ttl=_EMOJI_CACHE_TTL,
+    prefix=_EMOJI_DETAIL_CACHE_PREFIX,
+    key_builder=_emoji_detail_cache_key,
+    l1_ttl=_EMOJI_CACHE_L1_TTL,
+)
+async def _load_emoji_detail(
+    server_id: str, emoji_id: str, current_user: TokenInfo
+) -> EmojiResponse:
+    """Data-only cold path for one emoji detail.
+
+    Membership is gated live by the route handler before this cached body is
+    reached. On a cache hit the decorator returns without entering this
+    function, which is why the gate cannot live here.
+    """
+    reactions = api.get_reactions()
+    if not reactions:
+        logger.error("Reactions module not available")
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": {"code": 500, "message": "Reactions module not available"}
+            },
+        )
+
+    try:
+        eid = _bounded_id(emoji_id, "emoji ID")
+        emoji = reactions.get_custom_emoji(eid)
+        if not emoji:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Emoji not found"}},
+            )
+
+        # Verify emoji belongs to the server (IDOR defence in depth).
+        if str(emoji.server_id) != server_id:
+            logger.warning(f"Emoji {eid} does not belong to server {server_id}")
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Emoji not found"}},
+            )
+
+        return _emoji_to_response(emoji)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to fetch emoji {emoji_id}: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": {"code": 500, "message": "Internal server error"}},
@@ -333,87 +499,31 @@ async def get_emoji_counts(
         503: {"model": ErrorResponse, "description": "Servers module not available"},
     },
 )
-@cached(ttl=3600)
 async def get_emoji(
     server_id: str, emoji_id: str, current_user: TokenInfo = Depends(get_current_user)
 ) -> EmojiResponse:
-    """
-    Get a specific custom emoji.
-
-    Returns emoji details if found and user has access.
-    """
-    reactions = api.get_reactions()
+    """Get a specific custom emoji (members only)."""
     servers = api.get_servers()
-
-    if not reactions:
-        logger.error("Reactions module not available")
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": {"code": 500, "message": "Reactions module not available"}
-            },
-        )
-
     try:
-        try:
-            eid = int(emoji_id)
-        except (ValueError, TypeError):
-            logger.warning(f"Invalid emoji ID format: {emoji_id}")
-            raise HTTPException(
-                status_code=400,
-                detail={"error": {"code": 400, "message": "Invalid emoji ID"}},
-            )
-
-        try:
-            emoji = reactions.get_custom_emoji(eid)
-            if not emoji:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": {"code": 404, "message": "Emoji not found"}},
-                )
-
-            # Verify emoji belongs to the server
-            if str(emoji.server_id) != server_id:
-                logger.warning(f"Emoji {eid} does not belong to server {server_id}")
-                raise HTTPException(
-                    status_code=404,
-                    detail={"error": {"code": 404, "message": "Emoji not found"}},
-                )
-
-            # Fail closed on membership: this endpoint previously returned any
-            # emoji in any server to any authenticated caller because it never
-            # consulted the servers module at all.
-            _require_server_membership(
-                servers,
-                current_user.user_id,
-                int(server_id),
-                "emoji detail",
-            )
-
-            return _emoji_to_response(emoji)
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Failed to fetch emoji {emoji_id}: {e}", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": {
-                        "code": 500,
-                        "message": f"Failed to fetch emoji: {str(e)}",
-                    }
-                },
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(
-            f"Unexpected error in get_emoji for emoji {emoji_id}: {e}", exc_info=True
+        sid = _bounded_id(server_id, "server ID")
+        _bounded_id(emoji_id, "emoji ID")
+    except (ValueError, TypeError):
+        logger.warning(
+            f"Invalid id for emoji detail: server={server_id} emoji={emoji_id}"
         )
         raise HTTPException(
-            status_code=500,
-            detail={"error": {"code": 500, "message": "Internal server error"}},
+            status_code=400,
+            detail={"error": {"code": 400, "message": "Invalid emoji ID"}},
         )
+
+    # LIVE GATE before the cached read: a revoked member must not receive a
+    # still-warm detail response. The check used to sit inside the @cached body
+    # and was skipped on every cache hit; keep it here and fail closed.
+    _require_server_membership(servers, current_user.user_id, sid, "emoji detail")
+
+    return await _load_emoji_detail(
+        server_id=server_id, emoji_id=emoji_id, current_user=current_user
+    )
 
 
 @router.post(
@@ -442,6 +552,9 @@ async def create_emoji(
     Uploads an image and creates a new custom emoji.
     Requires emojis.manage or server.manage permission.
     """
+    # A bot token's user_id is its owner; reject it before it can wield
+    # the owner's server roles through _require_manage_emojis.
+    require_user_token(current_user)
     reactions = api.get_reactions()
     servers_mod = api.get_servers()
 
@@ -456,7 +569,7 @@ async def create_emoji(
 
     try:
         try:
-            sid = int(server_id)
+            sid = _bounded_id(server_id, "server ID")
         except (ValueError, TypeError):
             logger.warning(f"Invalid server ID format for emoji creation: {server_id}")
             raise HTTPException(
@@ -484,11 +597,26 @@ async def create_emoji(
             raise HTTPException(
                 status_code=400,
                 detail={
-                    "error": {"code": 400, "message": f"Failed to read image: {str(e)}"}
+                    "error": {
+                        "code": 400,
+                        "message": "Failed to read image upload",
+                    }
                 },
             )
 
         content_type = image.content_type or "application/octet-stream"
+
+        # DEEP: the declared emoji media type must match the actual magic
+        # bytes, and the payload must not be a polyglot / carry active markup.
+        # Without this, an SVG-with-script sent as image/png survives as a
+        # stored-XSS vector in every emoji picker and reaction render.
+        try:
+            verify_upload_content(content_type, image_data)
+        except UploadContentError:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": 400, "message": "Invalid image file"}},
+            )
 
         try:
             emoji = reactions.create_custom_emoji(
@@ -500,6 +628,7 @@ async def create_emoji(
             )
 
             _invalidate_emoji_cache(sid, emoji.id)
+            _invalidate_reaction_views()
 
             # Dispatch WebSocket event (fire-and-forget, errors are self-contained)
             asyncio.create_task(_dispatch_emoji_update(sid))
@@ -545,7 +674,7 @@ async def create_emoji(
                 detail={
                     "error": {
                         "code": 500,
-                        "message": f"Failed to create emoji: {str(e)}",
+                        "message": "Internal server error",
                     }
                 },
             )
@@ -587,6 +716,9 @@ async def update_emoji(
     Currently only supports renaming the emoji.
     Requires emojis.manage or server.manage permission.
     """
+    # A bot token's user_id is its owner; reject it before it can wield
+    # the owner's server roles through _require_manage_emojis.
+    require_user_token(current_user)
     reactions = api.get_reactions()
     servers_mod = api.get_servers()
 
@@ -600,10 +732,22 @@ async def update_emoji(
         )
 
     try:
-        sid = int(server_id)
+        sid = _bounded_id(server_id, "server ID")
 
         # Check permissions (fail closed when the servers module is absent)
         _require_manage_emojis(servers_mod, current_user.user_id, sid)
+
+        # Bind the emoji to the URL's server before mutating it, matching the
+        # GET detail route. The core re-checks the owning server's permission,
+        # but without this the route would authorize against A's URL while
+        # mutating an emoji owned by B, then evict A's cache and broadcast A's
+        # GUILD_EMOJIS_UPDATE for a change that happened in B.
+        bound_emoji = reactions.get_custom_emoji(int(emoji_id))
+        if bound_emoji is None or int(bound_emoji.server_id) != sid:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Emoji not found"}},
+            )
 
         try:
             emoji = reactions.update_custom_emoji(
@@ -613,6 +757,7 @@ async def update_emoji(
             )
 
             _invalidate_emoji_cache(sid, emoji_id)
+            _invalidate_reaction_views()
 
             # Dispatch WebSocket event (fire-and-forget, errors are self-contained)
             asyncio.create_task(_dispatch_emoji_update(sid))
@@ -649,7 +794,7 @@ async def update_emoji(
             logger.error(f"Failed to update emoji {emoji_id}: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500,
-                detail={"error": {"code": 500, "message": f"Update failed: {str(e)}"}},
+                detail={"error": {"code": 500, "message": "Internal server error"}},
             )
     except HTTPException:
         raise
@@ -684,6 +829,9 @@ async def delete_emoji(
     Permanently removes the emoji from the server.
     Requires emojis.manage or server.manage permission.
     """
+    # A bot token's user_id is its owner; reject it before it can wield
+    # the owner's server roles through _require_manage_emojis.
+    require_user_token(current_user)
     reactions = api.get_reactions()
     servers_mod = api.get_servers()
 
@@ -698,8 +846,8 @@ async def delete_emoji(
 
     try:
         try:
-            sid = int(server_id)
-            eid = int(emoji_id)
+            sid = _bounded_id(server_id, "server ID")
+            eid = _bounded_id(emoji_id, "emoji ID")
         except (ValueError, TypeError):
             logger.warning(
                 f"Invalid ID format for emoji deletion: {server_id}/{emoji_id}"
@@ -712,10 +860,21 @@ async def delete_emoji(
         # Check permissions (fail closed when the servers module is absent)
         _require_manage_emojis(servers_mod, current_user.user_id, sid)
 
+        # Same URL-server binding as get_emoji/update_emoji: never let a
+        # mutation authorized for the URL's server act on another server's
+        # emoji and then invalidate/announce the wrong server.
+        bound_emoji = reactions.get_custom_emoji(eid)
+        if bound_emoji is None or int(bound_emoji.server_id) != sid:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": 404, "message": "Emoji not found"}},
+            )
+
         try:
             reactions.delete_custom_emoji(current_user.user_id, eid)
 
             _invalidate_emoji_cache(sid, eid)
+            _invalidate_reaction_views()
 
             # Dispatch WebSocket event (fire-and-forget, errors are self-contained)
             asyncio.create_task(_dispatch_emoji_update(sid))
@@ -740,9 +899,7 @@ async def delete_emoji(
             logger.error(f"Failed to delete emoji {eid}: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500,
-                detail={
-                    "error": {"code": 500, "message": f"Deletion failed: {str(e)}"}
-                },
+                detail={"error": {"code": 500, "message": "Internal server error"}},
             )
     except HTTPException:
         raise

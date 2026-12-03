@@ -8,7 +8,22 @@ import base64
 
 import utils.logger as logger
 
-from .base import BaseIndexer, IndexerConfig
+from src.core.database.builder.sql_safety import (
+    bounded_sql_int,
+    sql_finite_float,
+    sql_limit,
+    sql_offset,
+    sql_placeholders,
+)
+from src.core.security.hardening import HardeningViolation, SNOWFLAKE_MAX
+
+from .base import (
+    BaseIndexer,
+    IndexerConfig,
+    MAX_BACKEND_RESULTS,
+    bounded_page,
+    bounded_query,
+)
 from ..models import (
     IndexedMessage,
     IndexedUser,
@@ -31,6 +46,53 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_MESSAGE_UPSERT_COLUMNS = [
+    "message_id",
+    "content",
+    "author_id",
+    "author_username",
+    "conversation_id",
+    "server_id",
+    "channel_id",
+    "created_at",
+    "has_attachments",
+    "has_embeds",
+    "has_links",
+    "mentions",
+    "is_pinned",
+    "attachment_types",
+]
+
+
+def _message_upsert_values(message: IndexedMessage) -> tuple:
+    """Build the ``search_messages`` upsert tuple for one message.
+
+    Shared by the single-row and batched write paths so both convert fields
+    (None -> "", bools, mentions -> JSON, attachment types -> space-joined
+    text) identically.
+    """
+    mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
+    attachment_types_str = (
+        " ".join(message.attachment_types) if message.attachment_types else ""
+    )
+    return (
+        message.message_id,
+        message.content or "",
+        message.author_id,
+        message.author_username or "",
+        message.conversation_id,
+        message.server_id,
+        message.channel_id,
+        message.created_at,
+        message.has_attachments,
+        message.has_embeds,
+        message.has_links,
+        mentions_json,
+        message.is_pinned,
+        attachment_types_str,
+    )
+
+
 class PostgresIndexer(BaseIndexer):
     """PostgreSQL search indexer using standard tables and LIKE/tsvector."""
 
@@ -38,6 +100,10 @@ class PostgresIndexer(BaseIndexer):
         super().__init__(config)
         self._db = db
         self._initialized = False
+        # Capability detection is a DB round-trip that used to run on EVERY
+        # search (message/user/server, paged and offset alike). The answer is
+        # fixed for the lifetime of a connection, so probe once and reuse it.
+        self._websearch_supported: Optional[bool] = None
 
     def initialize(self) -> bool:
         """Initialize search tables."""
@@ -182,45 +248,10 @@ class PostgresIndexer(BaseIndexer):
         try:
             self._ensure_initialized()
 
-            mentions_json = json.dumps(message.mentions) if message.mentions else "[]"
-            attachment_types_str = (
-                " ".join(message.attachment_types) if message.attachment_types else ""
-            )
-
             self._db.upsert(
                 "search_messages",
-                [
-                    "message_id",
-                    "content",
-                    "author_id",
-                    "author_username",
-                    "conversation_id",
-                    "server_id",
-                    "channel_id",
-                    "created_at",
-                    "has_attachments",
-                    "has_embeds",
-                    "has_links",
-                    "mentions",
-                    "is_pinned",
-                    "attachment_types",
-                ],
-                (
-                    message.message_id,
-                    message.content or "",
-                    message.author_id,
-                    message.author_username or "",
-                    message.conversation_id,
-                    message.server_id,
-                    message.channel_id,
-                    message.created_at,
-                    message.has_attachments,
-                    message.has_embeds,
-                    message.has_links,
-                    mentions_json,
-                    message.is_pinned,
-                    attachment_types_str,
-                ),
+                _MESSAGE_UPSERT_COLUMNS,
+                _message_upsert_values(message),
                 ["message_id"],
             )
             return True
@@ -232,16 +263,57 @@ class PostgresIndexer(BaseIndexer):
 
     def close(self):
         self._initialized = False
+        # A closed indexer may be re-opened against a different connection;
+        # discard the cached capability so it is re-probed on next use.
+        self._websearch_supported = None
 
     def index_messages_batch(self, messages: List[IndexedMessage]) -> int:
-        indexed = 0
+        """Bulk-index messages with one batched upsert per bounded chunk.
+
+        The old path called ``index_message`` once per message, paying a full
+        upsert round trip (statement + commit) for every row. Reindex feeds it
+        thousands of messages, so those round trips dominated wall time. Build
+        one values list and hand it to ``upsert_many`` in ``batch_size`` chunks,
+        which preserves the same ON CONFLICT semantics in a single write per
+        chunk.
+
+        Repeated ids keep their last document so a batch cannot leave two rows
+        for one message (last-write-wins, matching the per-row path).
+        """
+        if not messages:
+            return 0
+
+        latest_by_id = {}
         for message in messages:
-            try:
-                if self.index_message(message):
-                    indexed += 1
-            except SearchIndexError:
-                continue
-        return indexed
+            latest_by_id[message.message_id] = message
+        values_list = [
+            _message_upsert_values(message) for message in latest_by_id.values()
+        ]
+
+        chunk_size = max(1, int(self.config.batch_size))
+        try:
+            self._ensure_initialized()
+            for start in range(0, len(values_list), chunk_size):
+                self._db.upsert_many(
+                    "search_messages",
+                    _MESSAGE_UPSERT_COLUMNS,
+                    values_list[start : start + chunk_size],
+                    ["message_id"],
+                )
+            return len(messages)
+        except Exception as e:
+            logger.warning(
+                f"Batched Postgres indexing failed ({e}); "
+                "falling back to per-message indexing"
+            )
+            indexed = 0
+            for message in messages:
+                try:
+                    if self.index_message(message):
+                        indexed += 1
+                except SearchIndexError:
+                    continue
+            return indexed
 
     def remove_message(self, message_id: int) -> bool:
         try:
@@ -256,14 +328,76 @@ class PostgresIndexer(BaseIndexer):
             )
             return False
 
+    def remove_messages_batch(self, message_ids: List[int]) -> int:
+        """Remove many indexed messages with one bounded DELETE per chunk.
+
+        Stale purging used to call ``remove_message`` for every id, paying a
+        separate DELETE (and commit) per row. Split the ids into
+        ``batch_size`` chunks and hand each chunk to ``execute_many`` so a
+        rebuild with thousands of stale rows issues a handful of writes.
+
+        Fail closed: if any chunk write fails, abandon the batched path and
+        retry every id through :meth:`remove_message`, so a partial batch
+        failure cannot leave stale documents indexed.
+        """
+        ids = list(message_ids)
+        if not ids:
+            return 0
+
+        chunk_size = max(1, int(self.config.batch_size))
+        failed = False
+        try:
+            self._ensure_initialized()
+        except Exception as e:
+            logger.warning(
+                f"Postgres batch removal initialization failed ({e}); "
+                "falling back to per-message removal"
+            )
+            failed = True
+
+        if not failed:
+            for start in range(0, len(ids), chunk_size):
+                chunk = ids[start : start + chunk_size]
+                try:
+                    self._db.execute_many(
+                        "DELETE FROM search_messages WHERE message_id = ?",
+                        [(mid,) for mid in chunk],
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Batched Postgres removal failed ({e}); "
+                        "falling back to per-message removal"
+                    )
+                    failed = True
+                    # Keep probing the remaining chunks before the fallback
+                    # so one transient failure does not mask the others.
+                    continue
+
+        if failed:
+            removed = 0
+            for mid in ids:
+                try:
+                    if self.remove_message(mid):
+                        removed += 1
+                except Exception:
+                    continue
+            return removed
+        return len(ids)
+
     def _check_websearch_support(self) -> bool:
+        # This probe is called by all six search entry points. Caching the
+        # tri-state result removes one DB round-trip per query under load; the
+        # value is stable for a connection and is only invalidated on close().
+        if self._websearch_supported is not None:
+            return self._websearch_supported
         try:
             self._db.fetch_one(
                 "SELECT 1 WHERE websearch_to_tsquery('english', 'test') IS NOT NULL"
             )
-            return True
+            self._websearch_supported = True
         except Exception:
-            return False
+            self._websearch_supported = False
+        return self._websearch_supported
 
     def search_messages(
         self,
@@ -279,6 +413,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return []
+            query = bounded_query(query)
+            limit, offset = bounded_page(limit, offset)
 
             use_websearch = self._check_websearch_support()
             like = f"%{_escape_like(query)}%"
@@ -307,24 +443,24 @@ class PostgresIndexer(BaseIndexer):
                 params = [query, query, like]
 
             if conversation_ids:
-                sql += f" AND conversation_id IN ({','.join(['?'] * len(conversation_ids))})"
+                sql += f" AND conversation_id IN ({sql_placeholders(len(conversation_ids))})"
                 params.extend(conversation_ids)
 
             if server_ids:
-                sql += f" AND server_id IN ({','.join(['?'] * len(server_ids))})"
+                sql += f" AND server_id IN ({sql_placeholders(len(server_ids))})"
                 params.extend(server_ids)
 
             if channel_ids:
-                sql += f" AND channel_id IN ({','.join(['?'] * len(channel_ids))})"
+                sql += f" AND channel_id IN ({sql_placeholders(len(channel_ids))})"
                 params.extend(channel_ids)
 
             if author_ids:
-                sql += f" AND author_id IN ({','.join(['?'] * len(author_ids))})"
+                sql += f" AND author_id IN ({sql_placeholders(len(author_ids))})"
                 params.extend(author_ids)
 
             sql += " ORDER BY rank DESC, created_at DESC LIMIT ? OFFSET ?"
-            params.append(max(1, int(limit)))
-            params.append(max(0, int(offset)))
+            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
+            params.append(max(0, sql_offset(offset, "offset")))
 
             rows = self._db.fetch_all(sql, tuple(params))
             results = []
@@ -349,6 +485,8 @@ class PostgresIndexer(BaseIndexer):
                     )
                 )
             return results
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres search failed: {e}")
             raise SearchBackendError(
@@ -390,6 +528,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return [], None
+            query = bounded_query(query)
+            limit, _ = bounded_page(limit, 0)
 
             sql = """
                 SELECT message_id, content, author_id, conversation_id, server_id, channel_id,
@@ -401,16 +541,16 @@ class PostgresIndexer(BaseIndexer):
             params: List[Any] = [query, f"%{_escape_like(query)}%"]
 
             if conversation_ids:
-                sql += f" AND conversation_id IN ({','.join(['?'] * len(conversation_ids))})"
+                sql += f" AND conversation_id IN ({sql_placeholders(len(conversation_ids))})"
                 params.extend(conversation_ids)
             if server_ids:
-                sql += f" AND server_id IN ({','.join(['?'] * len(server_ids))})"
+                sql += f" AND server_id IN ({sql_placeholders(len(server_ids))})"
                 params.extend(server_ids)
             if channel_ids:
-                sql += f" AND channel_id IN ({','.join(['?'] * len(channel_ids))})"
+                sql += f" AND channel_id IN ({sql_placeholders(len(channel_ids))})"
                 params.extend(channel_ids)
             if author_ids:
-                sql += f" AND author_id IN ({','.join(['?'] * len(author_ids))})"
+                sql += f" AND author_id IN ({sql_placeholders(len(author_ids))})"
                 params.extend(author_ids)
 
             decoded = self._decode_cursor(cursor)
@@ -426,17 +566,32 @@ class PostgresIndexer(BaseIndexer):
                 """
                 params.extend(
                     [
-                        float(decoded.get("rank", 0.0)),
-                        float(decoded.get("rank", 0.0)),
-                        int(decoded.get("created_at", 0)),
-                        float(decoded.get("rank", 0.0)),
-                        int(decoded.get("created_at", 0)),
-                        int(decoded.get("id", 0)),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        bounded_sql_int(
+                            decoded.get("created_at", 0),
+                            "cursor timestamp",
+                            minimum=0,
+                            maximum=SNOWFLAKE_MAX,
+                        ),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        bounded_sql_int(
+                            decoded.get("created_at", 0),
+                            "cursor timestamp",
+                            minimum=0,
+                            maximum=SNOWFLAKE_MAX,
+                        ),
+                        bounded_sql_int(
+                            decoded.get("id", 0),
+                            "cursor id",
+                            minimum=0,
+                            maximum=SNOWFLAKE_MAX,
+                        ),
                     ]
                 )
 
             sql += " ORDER BY rank DESC, created_at DESC, message_id DESC LIMIT ?"
-            params.append(max(1, int(limit)))
+            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
             rows = self._db.fetch_all(sql, tuple(params))
 
             results = [
@@ -467,6 +622,8 @@ class PostgresIndexer(BaseIndexer):
                 }
             )
             return results, next_cursor
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres paged message search failed: {e}")
             raise SearchBackendError(
@@ -506,6 +663,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return []
+            query = bounded_query(query)
+            limit, offset = bounded_page(limit, offset)
 
             use_websearch = self._check_websearch_support()
             like = f"%{_escape_like(query)}%"
@@ -522,8 +681,8 @@ class PostgresIndexer(BaseIndexer):
                     query,
                     like,
                     like,
-                    max(1, int(limit)),
-                    max(0, int(offset)),
+                    min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))),
+                    max(0, sql_offset(offset, "offset")),
                 ]
             else:
                 sql = """
@@ -538,8 +697,8 @@ class PostgresIndexer(BaseIndexer):
                     query,
                     like,
                     like,
-                    max(1, int(limit)),
-                    max(0, int(offset)),
+                    min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))),
+                    max(0, sql_offset(offset, "offset")),
                 ]
 
             rows = self._db.fetch_all(sql, tuple(params))
@@ -554,6 +713,8 @@ class PostgresIndexer(BaseIndexer):
                 )
                 for r in rows
             ]
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres user search failed: {e}")
             raise SearchBackendError(
@@ -572,6 +733,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return [], None
+            query = bounded_query(query)
+            limit, _ = bounded_page(limit, 0)
 
             use_websearch = self._check_websearch_support()
             like = f"%{_escape_like(query)}%"
@@ -604,14 +767,19 @@ class PostgresIndexer(BaseIndexer):
                 """
                 params.extend(
                     [
-                        float(decoded.get("rank", 0.0)),
-                        float(decoded.get("rank", 0.0)),
-                        int(decoded.get("id", 0)),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        bounded_sql_int(
+                            decoded.get("id", 0),
+                            "cursor id",
+                            minimum=0,
+                            maximum=SNOWFLAKE_MAX,
+                        ),
                     ]
                 )
 
             sql += " ORDER BY rank DESC, user_id DESC LIMIT ?"
-            params.append(max(1, int(limit)))
+            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
             rows = self._db.fetch_all(sql, tuple(params))
             results = [
                 UserSearchResult(
@@ -631,6 +799,8 @@ class PostgresIndexer(BaseIndexer):
                 {"kind": "usr", "rank": float(tail["rank"]), "id": int(tail["user_id"])}
             )
             return results, next_cursor
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres paged user search failed: {e}")
             raise SearchBackendError(
@@ -689,6 +859,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return []
+            query = bounded_query(query)
+            limit, offset = bounded_page(limit, offset)
 
             use_websearch = self._check_websearch_support()
             like = f"%{_escape_like(query)}%"
@@ -717,8 +889,8 @@ class PostgresIndexer(BaseIndexer):
                 params.append(category)
 
             sql += " ORDER BY rank DESC LIMIT ? OFFSET ?"
-            params.append(max(1, int(limit)))
-            params.append(max(0, int(offset)))
+            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
+            params.append(max(0, sql_offset(offset, "offset")))
 
             rows = self._db.fetch_all(sql, tuple(params))
             return [
@@ -734,6 +906,8 @@ class PostgresIndexer(BaseIndexer):
                 )
                 for r in rows
             ]
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres server search failed: {e}")
             raise SearchBackendError(
@@ -754,6 +928,8 @@ class PostgresIndexer(BaseIndexer):
             self._ensure_initialized()
             if not query or not query.strip():
                 return [], None
+            query = bounded_query(query)
+            limit, _ = bounded_page(limit, 0)
 
             use_websearch = self._check_websearch_support()
             like = f"%{_escape_like(query)}%"
@@ -792,14 +968,19 @@ class PostgresIndexer(BaseIndexer):
                 """
                 params.extend(
                     [
-                        float(decoded.get("rank", 0.0)),
-                        float(decoded.get("rank", 0.0)),
-                        int(decoded.get("id", 0)),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        sql_finite_float(decoded.get("rank", 0.0), "cursor rank"),
+                        bounded_sql_int(
+                            decoded.get("id", 0),
+                            "cursor id",
+                            minimum=0,
+                            maximum=SNOWFLAKE_MAX,
+                        ),
                     ]
                 )
 
             sql += " ORDER BY rank DESC, server_id DESC LIMIT ?"
-            params.append(max(1, int(limit)))
+            params.append(min(MAX_BACKEND_RESULTS, max(1, sql_limit(limit, "limit"))))
             rows = self._db.fetch_all(sql, tuple(params))
             results = [
                 ServerSearchResult(
@@ -825,6 +1006,8 @@ class PostgresIndexer(BaseIndexer):
                 }
             )
             return results, next_cursor
+        except HardeningViolation:
+            raise
         except Exception as e:
             logger.error(f"Postgres paged server search failed: {e}")
             raise SearchBackendError(
@@ -834,22 +1017,20 @@ class PostgresIndexer(BaseIndexer):
             )
 
     def get_stats(self):
+        """Fold the three unconditional index counts into one aggregate read."""
         try:
             self._ensure_initialized()
-            msg_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_messages"
-            )
-            user_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_users"
-            )
-            server_count = self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM search_servers"
+            row = self._db.fetch_one(
+                """SELECT
+                     (SELECT COUNT(*) FROM search_messages) AS message_count,
+                     (SELECT COUNT(*) FROM search_users) AS user_count,
+                     (SELECT COUNT(*) FROM search_servers) AS server_count"""
             )
             return {
                 "backend": "postgres",
-                "message_count": msg_count["count"] if msg_count else 0,
-                "user_count": user_count["count"] if user_count else 0,
-                "server_count": server_count["count"] if server_count else 0,
+                "message_count": int(row["message_count"]) if row else 0,
+                "user_count": int(row["user_count"]) if row else 0,
+                "server_count": int(row["server_count"]) if row else 0,
                 "healthy": True,
             }
         except Exception as e:

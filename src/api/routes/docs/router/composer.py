@@ -40,6 +40,16 @@ class DocsRouter(
         router.get("/getting-started", include_in_schema=False)(
             self.docs_getting_started
         )
+        router.get("/database", include_in_schema=False)(self.docs_database)
+        router.get("/bots", include_in_schema=False)(self.docs_bots)
+        router.get("/suite", include_in_schema=False)(self.docs_suite)
+        router.get("/claim-matrix", include_in_schema=False)(self.docs_claim_matrix)
+        router.get("/feature-route-hardening", include_in_schema=False)(
+            self.docs_feature_route_hardening
+        )
+        router.get("/client-development/building-a-client", include_in_schema=False)(
+            self.docs_building_a_client
+        )
 
         router.get("/deployment", include_in_schema=False)(self.docs_deployment)
         router.get("/configuration", include_in_schema=False)(self.docs_configuration)

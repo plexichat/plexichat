@@ -8,11 +8,11 @@ import json
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse
-from typing import List, Dict, Any, Optional, Union
+from typing import Any, Dict, List, Optional, Union, cast
 
 import utils.logger as logger
 
-from .base import BaseIndexer, IndexerConfig
+from .base import BaseIndexer, IndexerConfig, bounded_page, bounded_query
 from ..models import (
     IndexedMessage,
     IndexedUser,
@@ -22,7 +22,9 @@ from ..models import (
     ServerSearchResult,
 )
 from ..exceptions import SearchIndexError, SearchBackendError
-from src.utils.outbound import urlopen
+from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
+from src.utils.outbound import pinned_urlopen
 
 
 class MeilisearchIndexer(BaseIndexer):
@@ -59,12 +61,21 @@ class MeilisearchIndexer(BaseIndexer):
                 URLValidator().validate_url_for_request(host)
             except Exception as _meili_host_exc:
                 import utils.logger as _meili_logger
+                from src.core.telemetry.scrubbing import redact_secrets
 
+                # SEC-93: the operator-supplied host is a full URL and can
+                # carry ``user:password@`` userinfo. The shared log filter's
+                # keyword/email passes do not redact a password in front of a
+                # single-label host (e.g. ``localhost``), so route it through
+                # redact_url first: userinfo/query/fragment never reach disk.
+                # redact_secrets additionally scrubs secret-shaped tokens from
+                # both the host and the exception text before anything is
+                # written to the log.
                 _meili_logger.critical(
                     "Meilisearch host %r failed SSRF validation; "
                     "aborting indexer construction: %s",
-                    host,
-                    _meili_host_exc,
+                    redact_secrets(redact_url(host)),
+                    redact_secrets(str(_meili_host_exc)),
                 )
                 raise SearchBackendError(
                     f"Meilisearch host failed SSRF validation: {_meili_host_exc}",
@@ -107,8 +118,10 @@ class MeilisearchIndexer(BaseIndexer):
     def _validate_http_url(url: str) -> str:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            # Same class of leak on the exception path: this message is
+            # logged by several callers, so redact before embedding the URL.
             raise SearchBackendError(
-                f"Invalid Meilisearch URL: {url}",
+                f"Invalid Meilisearch URL: {redact_url(url)}",
                 backend="meilisearch",
             )
         return url
@@ -141,25 +154,26 @@ class MeilisearchIndexer(BaseIndexer):
     ) -> Dict[str, Any]:
         """Make HTTP request to Meilisearch."""
         if self._http_client is not None:
-            return self._http_client.request(method, path, body)
+            # The injected transport returns a decoded JSON response.
+            return cast(Dict[str, Any], self._http_client.request(method, path, body))
         try:
             url = self._validate_http_url(f"{self._host}{path}")
-            from src.utils.security import URLValidator
-
-            URLValidator().validate_url_for_request(url)
             data = json.dumps(body).encode() if body else None
             headers = {"Content-Type": "application/json"}
 
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
 
-            req = urllib.request.Request(url, data=data, headers=headers, method=method)
-
-            with urlopen(req, timeout=30) as response:
+            response_data = ""
+            with pinned_urlopen(
+                url, timeout=30, method=method, data=data, headers=headers
+            ) as response:
                 response_data = response.read().decode()
-                if response_data:
-                    return json.loads(response_data)
-                return {}
+
+            # Decode after the response is closed: the body is already read.
+            if response_data:
+                return cast(Dict[str, Any], json.loads(response_data))
+            return {}
 
         except urllib.error.HTTPError as e:
             error_body = e.read().decode() if e.fp else ""
@@ -350,6 +364,11 @@ class MeilisearchIndexer(BaseIndexer):
     ) -> List[MessageSearchResult]:
         """Search messages using Meilisearch."""
         try:
+            # Indexers are directly callable; never forward unbounded query
+            # text or result windows to the backend (mirror the manager and
+            # SQLite FTS5 boundary checks).
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             filters = []
 
             if conversation_ids:
@@ -430,7 +449,7 @@ class MeilisearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Meilisearch search failed: {e}")
@@ -474,6 +493,8 @@ class MeilisearchIndexer(BaseIndexer):
     ) -> List[UserSearchResult]:
         """Search users using Meilisearch."""
         try:
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             result = self._request(
                 "POST",
                 f"/indexes/{self._user_index}/search",
@@ -495,7 +516,7 @@ class MeilisearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Meilisearch user search failed: {e}")
@@ -546,6 +567,8 @@ class MeilisearchIndexer(BaseIndexer):
     ) -> List[ServerSearchResult]:
         """Search servers using Meilisearch."""
         try:
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             filters = []
 
             if public_only:
@@ -584,7 +607,7 @@ class MeilisearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Meilisearch server search failed: {e}")

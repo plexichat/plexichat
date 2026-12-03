@@ -1,6 +1,9 @@
 from typing import List, Optional
 
+from src.core.security.hardening import HardeningViolation, reject_control_characters
+
 from .base import SearchManagerBase
+from .result_cache import CACHE_MISS, clear_result_caches, get_result_cache, make_key
 from ..exceptions import InvalidQuerySyntaxError, SearchLimitError
 from ..models import MessageSearchResult, MessageSearchResultPage
 
@@ -30,6 +33,15 @@ def validate_search_query(query: str, *, has_filters: bool = False) -> None:
         if has_filters:
             return
         raise InvalidQuerySyntaxError("Query must not be empty")
+    # Control characters have no place in a search needle. Besides forging log
+    # lines, a NUL byte survives the parser into the FTS MATCH expression where
+    # sqlite3 raises "unterminated string" (OperationalError) — an authenticated
+    # caller could turn any search endpoint into a 500 with "%00" in the query.
+    # Reject them at the boundary with the shared guard instead.
+    try:
+        reject_control_characters(query, "search query")
+    except HardeningViolation as exc:
+        raise InvalidQuerySyntaxError("Query contains control characters") from exc
     if len(query) > MAX_QUERY_LENGTH:
         raise InvalidQuerySyntaxError(
             f"Query exceeds maximum length of {MAX_QUERY_LENGTH} characters"
@@ -41,6 +53,13 @@ def validate_search_query(query: str, *, has_filters: bool = False) -> None:
 
 
 class MessageSearchMixin(SearchManagerBase):
+    def clear_cache(self) -> None:
+        # Keep the inherited rate-limit counters reset and also drop the
+        # short-TTL result memos (permission/index changes must take effect
+        # immediately after an explicit invalidation).
+        super().clear_cache()
+        clear_result_caches(self)
+
     def search_messages(
         self,
         user_id: int,
@@ -79,6 +98,29 @@ class MessageSearchMixin(SearchManagerBase):
         if not accessible_conversations:
             return []
 
+        # Repeated identical searches collapse to one computation for the TTL
+        # window. The authz scope carries the subject (user_id) AND the set of
+        # conversations they can currently read, so a different user — or the
+        # same user after a permission change — can never reuse this entry.
+        cache = get_result_cache(self, "messages")
+        cache_key = make_key(
+            "messages.v1",
+            (user_id, tuple(sorted(accessible_conversations))),
+            query=query,
+            conversation_id=conversation_id,
+            server_id=server_id,
+            channel_id=channel_id,
+            author_id=author_id,
+            after_timestamp=after_timestamp,
+            has_attachments=has_attachments,
+            mentions_user=mentions_user,
+            limit=limit,
+            offset=offset,
+        )
+        cached = cache.get(cache_key)
+        if cached is not CACHE_MISS:
+            return cached
+
         search_text = parsed.search_text if parsed.search_terms else query
 
         results = self._indexer.search_messages(
@@ -114,13 +156,18 @@ class MessageSearchMixin(SearchManagerBase):
         # messages from private channels the searcher cannot access.
         results = self._verify_results_visible(user_id, results)
 
-        results = self._enrich_message_results(results, user_id)
-
+        # Rank first, trim to the requested page, THEN enrich. This path
+        # over-fetches ``limit*2`` rows to survive post-filters; enrichment
+        # resolves display names for every row it sees, while ranking reads
+        # none of those fields. Enriching the surplus rows was pure work that
+        # ``results[:limit]`` immediately threw away.
         results = self._ranking_engine.rank_message_results(
             results, parsed, self._get_timestamp()
         )
-
-        return results[:limit]
+        final = results[:limit]
+        final = self._enrich_message_results(final, user_id)
+        cache.put(cache_key, final)
+        return final
 
     def search_messages_page(
         self,
@@ -159,6 +206,27 @@ class MessageSearchMixin(SearchManagerBase):
         if not accessible_conversations:
             return MessageSearchResultPage(results=[], next_cursor=None)
 
+        # Same authz-scoped memo for the paged path. A repeated first-page
+        # request (cursor=None) otherwise replays the whole multi-page scan.
+        cache = get_result_cache(self, "messages_page")
+        cache_key = make_key(
+            "messages_page.v1",
+            (user_id, tuple(sorted(accessible_conversations))),
+            query=query,
+            conversation_id=conversation_id,
+            server_id=server_id,
+            channel_id=channel_id,
+            author_id=author_id,
+            after_timestamp=after_timestamp,
+            has_attachments=has_attachments,
+            mentions_user=mentions_user,
+            limit=limit,
+            cursor=cursor,
+        )
+        cached = cache.get(cache_key)
+        if cached is not CACHE_MISS:
+            return cached
+
         search_text = parsed.search_text if parsed.search_terms else query
 
         # Fetch backend pages of max(limit*2, 50) rows per round-trip.
@@ -176,6 +244,11 @@ class MessageSearchMixin(SearchManagerBase):
         page_cursor = cursor
         next_cursor = None
         scanned = 0
+        # One memo for the whole request: the same channels/conversations recur
+        # across backend pages, so resolve their ACL once instead of per page.
+        # It is local to this call (and keyed to user_id inside the verifier),
+        # so it cannot outlive a permission change or leak across users.
+        access_cache = {}
         while len(collected) < limit:
             if scanned >= _MAX_SCANNED_ROWS:
                 # Scan budget exhausted before filling this page: stop
@@ -216,22 +289,35 @@ class MessageSearchMixin(SearchManagerBase):
                 ]
 
             filtered = self._filter_processor.apply_filters(filtered, parsed, user_id)
-            # Per-result visibility re-check (see search_messages).
-            filtered = self._verify_results_visible(user_id, filtered)
-            filtered = self._enrich_message_results(filtered, user_id)
+            # Per-result visibility re-check (see search_messages), memoized
+            # across pages of this one request to avoid repeating the same
+            # bulk ACL queries for recurring channel/conversation ids.
+            filtered = self._verify_results_visible(user_id, filtered, access_cache)
             filtered = self._ranking_engine.rank_message_results(
                 filtered, parsed, self._get_timestamp()
             )
-            collected.extend(filtered)
+            # A backend page is deliberately larger than the requested page so
+            # post-filters can drop rows. Only rows that can actually land on
+            # the returned page are worth enriching: name hydration issues
+            # bulk cache/SQL lookups per row and the surplus was discarded by
+            # the old ``collected[:limit]`` slice. Ranking runs before this
+            # trim (it reorders by score), so the returned rows and their
+            # order are unchanged.
+            remaining = limit - len(collected)
+            if len(filtered) > remaining:
+                filtered = filtered[:remaining]
+            collected.extend(self._enrich_message_results(filtered, user_id))
 
             next_cursor = page_next_cursor
             if not page_next_cursor or page_next_cursor == page_cursor:
                 break
             page_cursor = page_next_cursor
 
-        return MessageSearchResultPage(
+        final_page = MessageSearchResultPage(
             results=collected[:limit], next_cursor=next_cursor
         )
+        cache.put(cache_key, final_page)
+        return final_page
 
     def search_server_messages(
         self,

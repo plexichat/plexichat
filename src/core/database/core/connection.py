@@ -26,6 +26,18 @@ def _is_pool_exhausted(exc: BaseException, err_str: str) -> bool:
     return "pool" in err_str and ("exhaust" in err_str or "no available" in err_str)
 
 
+def _wire_pool_wait_observer(pool: Any, monitor: Any) -> None:
+    """Route the pool's FIFO wait durations into the existing monitor stats.
+
+    Both engines share ``ConnectionPool``; wiring here keeps ``record_pool_wait``
+    (previously defined but never called) fed for either backend.
+    """
+    observer = getattr(pool, "set_wait_observer", None)
+    record = getattr(monitor, "record_pool_wait", None)
+    if callable(observer) and callable(record):
+        observer(record)
+
+
 class _DatabaseConnectionProtocol(Protocol):
     engine: Any
     _pool: Any
@@ -33,10 +45,10 @@ class _DatabaseConnectionProtocol(Protocol):
     _lock: Any
     config: Dict[str, Any]
     monitor: Any
-    _max_idle_time: float
+    _max_idle_time: int
     _max_connection_age_seconds: float
     _enable_validation: bool
-    _validation_interval: float
+    _validation_interval: int
     _validation_query: str
     type: str
 
@@ -263,6 +275,7 @@ class DatabaseConnectionMixin:
                     self._pool = self.engine.create_pool(
                         min_conn, pool_config.get("max_connections", 300)
                     )
+                    _wire_pool_wait_observer(self._pool, self.monitor)
                 pool_config = self.config.get("connection_pool", {})
                 connect_timeout = pool_config.get("connect_timeout", 10)
                 try:
@@ -290,6 +303,7 @@ class DatabaseConnectionMixin:
                     default_max = max(2, os.cpu_count() or 4) + 1
                     max_conn = pool_config.get("max_connections", default_max)
                     self._pool = self.engine.create_pool(min_conn, max_conn)
+                    _wire_pool_wait_observer(self._pool, self.monitor)
                 pool_config = self.config.get("connection_pool", {})
                 connect_timeout = pool_config.get("connect_timeout", 10)
                 try:
@@ -311,8 +325,9 @@ class DatabaseConnectionMixin:
             duration = time.time() - start_time
             self.monitor.record_acquisition(duration)
 
+            acquired_at = time.time()
             self._local.connection = conn
-            self._local.last_valid_check = time.time()
+            self._local.last_valid_check = acquired_at
             self.transaction_depth = 0
             self.in_transaction = False
 
@@ -321,10 +336,10 @@ class DatabaseConnectionMixin:
                 conn_id,
                 {
                     "connection": conn,
-                    "created_at": time.time(),
-                    "last_used": time.time(),
+                    "created_at": acquired_at,
+                    "last_used": acquired_at,
                     "thread_id": threading.current_thread().ident,
-                    "acquired_at": time.time(),
+                    "acquired_at": acquired_at,
                 },
             )
             self._touch_pool(conn, in_transaction=bool(self.in_transaction))

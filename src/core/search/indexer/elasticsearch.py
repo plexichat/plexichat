@@ -12,7 +12,7 @@ from typing import List, Dict, Any, Optional
 
 import utils.logger as logger
 
-from .base import BaseIndexer, IndexerConfig
+from .base import BaseIndexer, IndexerConfig, bounded_page, bounded_query
 from ..models import (
     IndexedMessage,
     IndexedUser,
@@ -22,7 +22,10 @@ from ..models import (
     ServerSearchResult,
 )
 from ..exceptions import SearchIndexError, SearchBackendError
-from src.utils.outbound import urlopen
+from src.core.security.hardening import HardeningViolation
+from src.core.webhooks.url_safety import redact_url
+from src.core.telemetry.scrubbing import redact_secrets
+from src.utils.outbound import pinned_urlopen
 
 
 class ElasticsearchIndexer(BaseIndexer):
@@ -60,12 +63,18 @@ class ElasticsearchIndexer(BaseIndexer):
                     validator.validate_url_for_request(h)
             except Exception as _es_host_exc:
                 import utils.logger as _es_logger
+                from src.core.telemetry.scrubbing import redact_secrets
 
+                # SEC-109: each configured host is an operator-supplied URL
+                # and can carry ``user:password@`` userinfo or a query token.
+                # The shared log filter's keyword/email passes do not redact a
+                # password in front of a single-label host (e.g. ``localhost``),
+                # so redact every host before the list reaches a log line.
                 _es_logger.critical(
                     "Elasticsearch host list %r failed SSRF "
                     "validation; aborting indexer construction: %s",
-                    candidate_hosts,
-                    _es_host_exc,
+                    redact_secrets([redact_url(h) for h in candidate_hosts]),
+                    redact_secrets(str(_es_host_exc)),
                 )
                 raise SearchBackendError(
                     f"Elasticsearch host failed SSRF validation: {_es_host_exc}",
@@ -111,8 +120,10 @@ class ElasticsearchIndexer(BaseIndexer):
     def _validate_http_url(url: str) -> str:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            # Same class of leak on the exception path: callers log this
+            # message, so strip userinfo/query before embedding the URL.
             raise SearchBackendError(
-                f"Invalid Elasticsearch URL: {url}",
+                f"Invalid Elasticsearch URL: {redact_url(url)}",
                 backend="elasticsearch",
             )
         return url
@@ -127,34 +138,44 @@ class ElasticsearchIndexer(BaseIndexer):
         if self._http_client is None:
             try:
                 url = self._validate_http_url(f"{self._hosts[0]}{path}")
-                from src.utils.security import URLValidator
-
-                URLValidator().validate_url_for_request(url)
                 data = json.dumps(body).encode() if body else None
                 headers = {"Content-Type": "application/json"}
 
-                req = urllib.request.Request(
-                    url, data=data, headers=headers, method=method
-                )
-
-                with urlopen(req, timeout=30) as response:
+                with pinned_urlopen(
+                    url, timeout=30, method=method, data=data, headers=headers
+                ) as response:
                     return json.loads(response.read().decode())
 
             except urllib.error.HTTPError as e:
                 error_body = e.read().decode() if e.fp else ""
+                # An upstream error body is attacker-influenced and can echo
+                # credentials. Keep the HTTP status for diagnostics and scrub
+                # the body before it reaches an exception message (CWE-532).
                 raise SearchBackendError(
-                    f"Elasticsearch request failed: {e.code} {error_body}",
+                    f"Elasticsearch request failed: {e.code} "
+                    f"{redact_secrets(error_body)}",
                     backend="elasticsearch",
                     original_error=e,
                 )
             except Exception as e:
+                # SEC-235: the pinned opener's errors embed the full request
+                # URL (e.g. ``invalid port in URL 'http://user:pass@host'``).
+                # The sibling construction/invalid-URL paths already route
+                # through redact_url/redact_secrets; do the same here so a
+                # credential never survives into a logged exception message.
+                # The failure reason itself stays readable.
                 raise SearchBackendError(
-                    f"Elasticsearch request failed: {e}",
+                    f"Elasticsearch request failed: {redact_secrets(str(e))}",
                     backend="elasticsearch",
                     original_error=e,
                 )
         else:
             return self._http_client.request(method, path, body)
+        # Unreachable: every branch above returns or raises. The terminal raise
+        # states that to the type checker instead of leaving an implicit None.
+        raise SearchBackendError(
+            "Elasticsearch request made no attempt", backend="elasticsearch"
+        )
 
     def _create_message_index(self):
         """Create message index with mappings."""
@@ -316,20 +337,17 @@ class ElasticsearchIndexer(BaseIndexer):
                 )
 
             bulk_data = "\n".join(bulk_body) + "\n"
-            import urllib.request
 
             url = self._validate_http_url(f"{self._hosts[0]}/_bulk")
-            from src.utils.security import URLValidator
 
-            URLValidator().validate_url_for_request(url)
-            req = urllib.request.Request(
+            result: Dict[str, Any] = {}
+            with pinned_urlopen(
                 url,
+                timeout=60,
+                method="POST",
                 data=bulk_data.encode(),
                 headers={"Content-Type": "application/x-ndjson"},
-                method="POST",
-            )
-
-            with urlopen(req, timeout=60) as response:
+            ) as response:
                 result = json.loads(response.read().decode())
 
             if result.get("errors"):
@@ -378,6 +396,11 @@ class ElasticsearchIndexer(BaseIndexer):
     ) -> List[MessageSearchResult]:
         """Search messages using Elasticsearch."""
         try:
+            # Indexers are directly callable; never forward unbounded query
+            # text or result windows to the backend (mirror the manager and
+            # SQLite FTS5 boundary checks).
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             must: List[Dict[str, Any]] = [{"match": {"content": query}}]
 
             if conversation_ids:
@@ -455,7 +478,7 @@ class ElasticsearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Elasticsearch search failed: {e}")
@@ -499,6 +522,8 @@ class ElasticsearchIndexer(BaseIndexer):
     ) -> List[UserSearchResult]:
         """Search users using Elasticsearch."""
         try:
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             search_body = {
                 "query": {
                     "multi_match": {
@@ -528,7 +553,7 @@ class ElasticsearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Elasticsearch user search failed: {e}")
@@ -577,6 +602,8 @@ class ElasticsearchIndexer(BaseIndexer):
     ) -> List[ServerSearchResult]:
         """Search servers using Elasticsearch."""
         try:
+            limit, offset = bounded_page(limit, offset)
+            query = bounded_query(query)
             must = [
                 {
                     "multi_match": {
@@ -622,7 +649,7 @@ class ElasticsearchIndexer(BaseIndexer):
 
             return results
 
-        except SearchBackendError:
+        except (SearchBackendError, HardeningViolation):
             raise
         except Exception as e:
             logger.error(f"Elasticsearch server search failed: {e}")

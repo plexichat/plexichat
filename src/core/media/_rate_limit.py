@@ -7,9 +7,39 @@ import logging
 from typing import Dict, Any
 
 from src.core import ratelimit
+from src.core.ratelimit.manager.validation import MAX_AMOUNT as MAX_COUNTER_INCREMENT
 from .exceptions import MediaError
 
 logger = logging.getLogger(__name__)
+
+
+# The upload/thumbnail limits below are consulted on every upload and every
+# thumbnail request. Their fallback values are pure literals, but the old path
+# pulled them out of the config dict and re-ran ``int()`` on each call (and
+# re-evaluated the byte expression) even when no operator override existed.
+# Hoist the invariants to module scope and return them directly on the
+# absent-key path. A *present* value is still passed through ``int()`` exactly
+# as before, so a malformed override still raises and can never silently widen
+# the guard.
+_DEFAULT_UPLOADS_PER_MINUTE = 10
+_DEFAULT_UPLOADS_PER_HOUR = 100
+_DEFAULT_MAX_DAILY_SIZE = 512 * 1024 * 1024
+_DEFAULT_MAX_THUMBNAILS_PER_MINUTE = 60
+
+_MISSING = object()
+
+
+def _configured_int(config: dict, key: str, default: int) -> int:
+    """Return ``int(config[key])`` or ``default`` when the key is absent.
+
+    Only the absent-key case is short-circuited; a present-but-invalid value
+    still reaches ``int()`` and raises, preserving the fail-closed behaviour of
+    a malformed limit.
+    """
+    value = config.get(key, _MISSING)
+    if value is _MISSING:
+        return default
+    return int(value)
 
 
 class _RateLimitMixin:
@@ -47,10 +77,14 @@ class _RateLimitMixin:
             day_size_key, "total_size", 0, ttl=172800
         )
 
-        max_per_minute = int(rate_config.get("uploads_per_minute", 10))
-        max_per_hour = int(rate_config.get("uploads_per_hour", 100))
-        max_daily_size = int(
-            rate_config.get("max_total_size_per_day", 512 * 1024 * 1024)
+        max_per_minute = _configured_int(
+            rate_config, "uploads_per_minute", _DEFAULT_UPLOADS_PER_MINUTE
+        )
+        max_per_hour = _configured_int(
+            rate_config, "uploads_per_hour", _DEFAULT_UPLOADS_PER_HOUR
+        )
+        max_daily_size = _configured_int(
+            rate_config, "max_total_size_per_day", _DEFAULT_MAX_DAILY_SIZE
         )
 
         if uploads_minute >= max_per_minute:
@@ -87,9 +121,17 @@ class _RateLimitMixin:
 
         manager.increment_custom_usage(minute_key, "count", 1, ttl=120)
         manager.increment_custom_usage(hour_key, "count", 1, ttl=7200)
-        manager.increment_custom_usage(
-            day_size_key, "total_size", file_size, ttl=172800
-        )
+        # A counter increment is bounded (``MAX_AMOUNT``), and a media upload is
+        # routinely larger than that bound, so a single call with the file size
+        # raised "counter amount is too large" and failed the upload. Account
+        # for it in bounded chunks instead.
+        remaining = file_size
+        while remaining > 0:
+            chunk = min(remaining, MAX_COUNTER_INCREMENT)
+            manager.increment_custom_usage(
+                day_size_key, "total_size", chunk, ttl=172800
+            )
+            remaining -= chunk
 
     # -- read helpers ------------------------------------------------------------
 
@@ -126,7 +168,11 @@ class _RateLimitMixin:
 
     def _check_thumbnail_rate_limit(self, user_id: int) -> None:
         img_cfg = self._config.get("image_processing", {})
-        max_per_minute = int(img_cfg.get("max_thumbnail_requests_per_minute", 60))
+        max_per_minute = _configured_int(
+            img_cfg,
+            "max_thumbnail_requests_per_minute",
+            _DEFAULT_MAX_THUMBNAILS_PER_MINUTE,
+        )
         if max_per_minute <= 0:
             return
         self._ensure_ratelimit_setup()
@@ -143,7 +189,11 @@ class _RateLimitMixin:
 
     def _update_thumbnail_rate_limit(self, user_id: int) -> None:
         img_cfg = self._config.get("image_processing", {})
-        max_per_minute = int(img_cfg.get("max_thumbnail_requests_per_minute", 60))
+        max_per_minute = _configured_int(
+            img_cfg,
+            "max_thumbnail_requests_per_minute",
+            _DEFAULT_MAX_THUMBNAILS_PER_MINUTE,
+        )
         if max_per_minute <= 0:
             return
         self._ensure_ratelimit_setup()

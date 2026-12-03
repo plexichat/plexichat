@@ -5,6 +5,7 @@ from .utils import (
     check_host_restriction,
     require_admin_permission,
     require_approved_request,
+    require_destructive_confirmation,
 )
 from src.api.schemas.common import ErrorResponse, SnowflakeIDParam
 import src.core.search as search_module
@@ -31,8 +32,25 @@ _reindex_lock = threading.Lock()
 _cancel_event = threading.Event()
 
 
+# A failed reindex stores ``str(e)`` in the status dict from a broad
+# ``except Exception`` around ``reindex_all``. A search-backend exception can
+# carry a Postgres/Elasticsearch/Meilisearch DSN or URL, SQL fragments or an
+# absolute config path (CWE-209), and ``reindex_status`` returned that field
+# verbatim to the admin client. Keep the detail in the server log; return a
+# stable, non-sensitive value to clients.
+_CLIENT_REINDEX_ERROR = "Reindex failed"
+
+
+def _safe_reindex_error(error: object) -> str | None:
+    """Return a client-safe reindex error value, never raw exception text."""
+    return _CLIENT_REINDEX_ERROR if error else None
+
+
 class ReindexRequest(BaseModel):
     force: bool = False
+    # A full rebuild rewrites the whole index and re-decrypts every message;
+    # it requires an exact, explicit confirmation phrase.
+    confirmation: str | None = None
 
 
 def _require_search_ready() -> None:
@@ -61,12 +79,18 @@ async def reindex_search(request: Request, body: ReindexRequest | None = None):
     """
     check_host_restriction(request)
     require_admin_permission(request, "admin.data.reindex")
+    # A full rebuild is destructive: elevated scope + explicit confirmation
+    # on top of the single-use approval gate.
+    require_admin_permission(request, "maintenance")
     # Mass-decrypts messages page-by-page into the search index: require an
     # approved approval request just like the standalone path.
     require_approved_request("search.reindex")
+    force = bool(body.force) if body else False
+    require_destructive_confirmation(
+        "search.reindex", body.confirmation if body else None, dry_run=not force
+    )
     _require_search_ready()
 
-    force = bool(body.force) if body else False
     try:
         started = time.perf_counter()
         with _reindex_lock:
@@ -115,17 +139,23 @@ async def reindex_standalone(request: Request, body: ReindexRequest | None = Non
     page (default 200 messages) of decrypted content regardless of table
     size.
 
-    Pass {"force": true} in the body to do a full rebuild; otherwise the
-    reindex is incremental (skips messages whose source has not changed
-    since the last index). POST /search/reindex/cancel stops a running job.
+    Pass {"force": true, "confirmation": "REBUILD SEARCH INDEX"} in the body
+    to do a full rebuild; otherwise the reindex is incremental (skips
+    messages whose source has not changed since the last index). POST
+    /search/reindex/cancel stops a running job.
     """
     global _reindex_status
 
     check_host_restriction(request)
     # Mass-decrypts messages into the search index (in bounded pages):
-    # elevated permission plus an approved approval request are required.
+    # elevated scope plus an approved approval request are required.
     require_admin_permission(request, "admin.data.reindex")
+    require_admin_permission(request, "maintenance")
     require_approved_request("search.reindex")
+    force = bool(body.force) if body else False
+    require_destructive_confirmation(
+        "search.reindex", body.confirmation if body else None, dry_run=not force
+    )
     _require_search_ready()
 
     # Atomically claim the in-progress flag so two simultaneous requests can
@@ -140,11 +170,10 @@ async def reindex_standalone(request: Request, body: ReindexRequest | None = Non
             )
         _reindex_status["in_progress"] = True
         _reindex_status["last_error"] = None
-        _reindex_status["last_incremental"] = not (bool(body.force) if body else False)
+        _reindex_status["last_incremental"] = not force
         _reindex_status["indexed_so_far"] = 0
         _reindex_status["cancel_requested"] = False
 
-    force = bool(body.force) if body else False
     _cancel_event.clear()
 
     def _do_reindex():
@@ -234,7 +263,7 @@ async def reindex_status(request: Request):
         "last_count": status["last_count"],
         "last_duration_ms": status.get("last_duration_ms", 0),
         "last_incremental": status.get("last_incremental", True),
-        "last_error": status["last_error"],
+        "last_error": _safe_reindex_error(status["last_error"]),
         "indexed_so_far": status.get("indexed_so_far", 0),
         "cancel_requested": status.get("cancel_requested", False),
     }
@@ -244,6 +273,7 @@ async def reindex_status(request: Request):
     "/search/reindex/conversation/{conversation_id}",
     responses={
         401: {"model": ErrorResponse, "description": "Invalid or expired token"},
+        403: {"model": ErrorResponse, "description": "Access denied"},
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
@@ -254,11 +284,27 @@ async def reindex_conversation(
 ):
     check_host_restriction(request)
     require_admin_permission(request, "admin.data.reindex")
+    # Re-decrypting a conversation's messages into the search index is the
+    # same destructive bulk operation as the global rebuild paths, just
+    # narrowed to one caller-supplied conversation. It must not be a shortcut
+    # around the elevated scope, the single-use approval gate or the explicit
+    # confirmation phrase. Bind the approval to the exact conversation and
+    # acting admin so an approval filed for another target cannot authorize
+    # this rebuild.
+    admin_id = require_admin_permission(request, "maintenance")
+    require_approved_request(
+        "search.reindex", target_context=(conversation_id, admin_id)
+    )
+    force = bool(body.force) if body else False
+    require_destructive_confirmation(
+        "search.reindex", body.confirmation if body else None, dry_run=not force
+    )
     _require_search_ready()
 
-    force = bool(body.force) if body else False
     try:
-        indexed = search_module._manager.reindex_conversation(conversation_id, force)
+        indexed = await run_in_threadpool(
+            search_module._manager.reindex_conversation, conversation_id, force
+        )
         return {
             "success": True,
             "indexed": indexed,

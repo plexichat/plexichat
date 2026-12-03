@@ -11,6 +11,22 @@ import requests
 import utils.logger as logger
 
 
+def _log_safe_status_target(base_url: object) -> str:
+    """Return the remote status probe target with operator userinfo stripped.
+
+    ``--base-url`` is operator-supplied and may carry HTTP userinfo
+    (``https://svc:PASSWORD@statushost/probe``). The remote-status startup
+    banner printed it verbatim, writing the password to the startup output.
+    Route it through the shared ``redact_url`` helper so credentials, query
+    and fragment never reach the output while the scheme, host and path stay
+    visible. The import is local because remote status mode runs before
+    ``logger.setup()`` and deliberately avoids importing the application.
+    """
+    from src.core.webhooks.url_safety import redact_url
+
+    return redact_url(base_url if isinstance(base_url, str) else str(base_url or ""))
+
+
 def _is_port_in_use(host: str, port: int) -> bool:
     """Check if a TCP port is already in use."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -20,6 +36,49 @@ def _is_port_in_use(host: str, port: int) -> bool:
             return True
         except OSError:
             return False
+
+
+def _warm_asgi_route_contexts(app) -> None:
+    """Prebuild FastAPI's effective route contexts before the server binds.
+
+    FastAPI 0.140 builds an "effective" copy of every APIRoute - including a
+    fresh signature / dependant analysis - lazily on the first HTTP request.
+    With this application's route count that cold build occupies the event
+    loop for well over ten seconds, so a 1s readiness probe against /health
+    times out repeatedly and ``python main.py self-test`` aborts even though
+    the server is up. Build the contexts up front, off the request path, so
+    the first request (the readiness probe) is served immediately.
+
+    The walk is duck-typed and guarded: older FastAPI releases have no
+    ``effective_candidates``, and warm-up is an optimisation that must never
+    fail startup.
+    """
+    seen: set[int] = set()
+
+    def _walk(included) -> None:
+        if id(included) in seen:
+            return
+        seen.add(id(included))
+        for candidate in included.effective_candidates():
+            if hasattr(candidate, "effective_candidates"):
+                _walk(candidate)
+            original = getattr(candidate, "original_router", None)
+            if original is not None:
+                for route in getattr(original, "routes", ()):
+                    if hasattr(route, "effective_candidates"):
+                        _walk(route)
+
+    try:
+        started = time.monotonic()
+        for route in getattr(getattr(app, "router", None), "routes", ()):
+            if hasattr(route, "effective_candidates"):
+                _walk(route)
+        logger.debug(
+            "selftest route-context warm-up took %.0fms",
+            (time.monotonic() - started) * 1000.0,
+        )
+    except Exception as e:
+        logger.debug(f"selftest route-context warm-up skipped: {e}")
 
 
 def _wait_until_ready(host: str, port: int, timeout: float = 20.0) -> bool:
@@ -60,7 +119,10 @@ def handle_selftest(
 
         # NOTE: utils.logger is unusable here (logger.setup runs inside
         # _run_startup, which remote mode skips); the probe prints plainly.
-        print(f"Status mode: probing {base_url} (no local server)...")
+        print(
+            f"Status mode: probing {_log_safe_status_target(base_url)} "
+            "(no local server)..."
+        )
         sys.exit(0 if summarize(run_status_checks(base_url)) else 1)
 
     logger.info("Starting Self-Test Mode...")
@@ -83,6 +145,10 @@ def handle_selftest(
     if server.app is None:
         logger.error("Failed to create FastAPI application for self-test")
         sys.exit(1)
+
+    # FastAPI's first-request route-context build would otherwise stall the
+    # serving event loop long enough for the readiness probe below to time out.
+    _warm_asgi_route_contexts(server.app)
 
     uvi_config = uvicorn.Config(server.app, host=host, port=port, log_level="error")
     uvi_server = uvicorn.Server(uvi_config)

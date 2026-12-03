@@ -10,7 +10,9 @@ import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.users import UserAvatarResponse
-from src.core.database import invalidate_pattern
+from src.core.database import invalidate_user_rows
+
+from .helpers import require_user_token
 
 
 class AvatarMixin:
@@ -19,6 +21,7 @@ class AvatarMixin:
         file: UploadFile = File(...),
         current_user: TokenInfo = Depends(get_current_user),
     ) -> UserAvatarResponse:
+        require_user_token(current_user)
         avatars = api.get_avatars()
         if not avatars:
             logger.error("Avatars module not available")
@@ -60,7 +63,7 @@ class AvatarMixin:
                 )
 
                 try:
-                    invalidate_pattern(f"user:*{current_user.user_id}*")
+                    invalidate_user_rows(current_user.user_id)
                 except Exception as ce:
                     logger.debug(
                         f"Cache invalidation failed for user {current_user.user_id}: {ce}"

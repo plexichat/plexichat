@@ -5,6 +5,7 @@ import decimal
 import functools
 import math
 import re
+from collections import deque
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 """Bounded formula evaluator for PlexiSum.
@@ -421,6 +422,11 @@ class _Parser:
 
 
 def parse_formula(text: str) -> Any:
+    from ..boundaries import bound_formula_text
+
+    # The parser recurses per parenthesised group; validate the source first
+    # so a hostile formula cannot blow the stack before any resource cap.
+    text = bound_formula_text(text)
     return _Parser(_tokenize(text)).parse()
 
 
@@ -439,11 +445,16 @@ def _scalarize(value: Any) -> Any:
     if not isinstance(value, (list, tuple)):
         return value
     cells: List[Any] = []
-    stack = list(value)
+    # A deque keeps the front-pop / front-push walk O(1) per cell.  A plain
+    # list with pop(0) / ``[0:0] = ...`` shifts every remaining cell on each
+    # step, turning a wide nested range into an O(n^2) flatten on every
+    # scalarized formula operand.  extendleft(reversed(...)) preserves the
+    # original depth-first, left-to-right cell order of the old splices.
+    stack = deque(value)
     while stack:
-        item = stack.pop(0)
+        item = stack.popleft()
         if isinstance(item, (list, tuple)):
-            stack[0:0] = list(item)
+            stack.extendleft(reversed(item))
         else:
             cells.append(item)
     for cell in cells:
@@ -476,11 +487,13 @@ def _to_number(value: Any) -> float:
         # ``_to_number`` as a list and raised a bare #VALUE!, hiding the error
         # cell a lookup or a comparison should have propagated.
         cells: List[Any] = []
-        stack = list(value)
+        # Same O(1) deque walk as _scalarize: pop(0)/[0:0] on a list shifted
+        # the whole work list per cell and made this coerce path quadratic.
+        stack = deque(value)
         while stack:
-            item = stack.pop(0)
+            item = stack.popleft()
             if isinstance(item, (list, tuple)):
-                stack[0:0] = list(item)
+                stack.extendleft(reversed(item))
             else:
                 cells.append(item)
         for cell in cells:
@@ -852,9 +865,10 @@ def _is_pattern(pattern: str) -> bool:
     Excel.
     """
     i = 0
-    while i < len(pattern):
+    pattern_len = len(pattern)
+    while i < pattern_len:
         char = pattern[i]
-        if char == "~" and i + 1 < len(pattern) and pattern[i + 1] in ("*", "?", "~"):
+        if char == "~" and i + 1 < pattern_len and pattern[i + 1] in ("*", "?", "~"):
             return True
         if char in ("*", "?"):
             return True
@@ -899,8 +913,64 @@ def _wildcard_pattern_to_regex(pattern: str) -> "re.Pattern[str]":
 
 
 def _wildcard_match(pattern: str, value: str) -> bool:
-    """Match text against an Excel-style wildcard pattern (``*``, ``?``, ``~``)."""
-    return (
-        _wildcard_pattern_to_regex(_fold_case(pattern)).fullmatch(_fold_case(value))
-        is not None
-    )
+    """Match text against an Excel-style wildcard pattern (``*``, ``?``, ``~``).
+
+    The previous implementation translated ``*`` into ``.*`` and ran the
+    result through ``re.fullmatch``. A criterion such as
+    ``*a*a*a*a*a*a*a*a*a*a*b`` against a long run of ``a`` characters made the
+    backtracking engine explore exponentially many ways to split the run
+    before failing on the trailing ``b`` -- a user-authored formula criterion
+    could stall a worker (ReDoS). Match with the classic greedy two-pointer
+    wildcard algorithm instead: on a mismatch only the most recent ``*`` is
+    advanced, so the work is bounded by the pattern and value lengths. The
+    Excel ``~`` escapes and case folding are unchanged.
+    """
+    folded_pattern = _fold_case(pattern)
+    folded_value = _fold_case(value)
+
+    # kind 0 = literal, 1 = single-character ``?``, 2 = ``*`` wildcard.
+    # Adjacent stars are collapsed: their semantics are identical.
+    tokens: list[tuple[int, str]] = []
+    i = 0
+    plen = len(folded_pattern)
+    while i < plen:
+        char = folded_pattern[i]
+        if char == "~" and i + 1 < plen and folded_pattern[i + 1] in ("*", "?", "~"):
+            tokens.append((0, folded_pattern[i + 1]))
+            i += 2
+            continue
+        if char == "*":
+            if not tokens or tokens[-1][0] != 2:
+                tokens.append((2, ""))
+        elif char == "?":
+            tokens.append((1, ""))
+        else:
+            tokens.append((0, char))
+        i += 1
+
+    p = s = 0
+    star_p = -1
+    star_s = 0
+    vlen = len(folded_value)
+    tlen = len(tokens)
+    while s < vlen:
+        if p < tlen:
+            kind, literal = tokens[p]
+            if kind == 2:
+                star_p = p
+                p += 1
+                star_s = s
+                continue
+            if kind == 1 or folded_value[s] == literal:
+                p += 1
+                s += 1
+                continue
+        if star_p >= 0:
+            p = star_p + 1
+            star_s += 1
+            s = star_s
+            continue
+        return False
+    while p < tlen and tokens[p][0] == 2:
+        p += 1
+    return p == tlen

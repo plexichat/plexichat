@@ -103,7 +103,7 @@ class SchemaBodyMixin(DataGeneratorBase):
                     return f"test_{random.randint(1000, 9999)}@example.com"
                 if pn == "password":
                     return self.ctx._test_password
-                if pn == "current_password":
+                if pn in ("current_password", "confirm_password"):
                     return self.ctx._test_password
                 if "id" in pn:
                     if "server" in pn:

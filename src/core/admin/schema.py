@@ -111,10 +111,30 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 
 -- Admin audit log indexes
 CREATE INDEX IF NOT EXISTS idx_admin_audit_admin ON admin_audit_log(admin_id);
+-- Admin audit history lists one admin's actions newest-first.
+CREATE INDEX IF NOT EXISTS idx_admin_audit_admin_created
+    ON admin_audit_log(admin_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit_log(action);
+-- The cross-worker tuning audit feed filters by an exact action and pages
+-- newest-first. With only single-column indexes the planner finds the matching
+-- rows via idx_admin_audit_action and then materialises a temporary B-tree to
+-- order them; a composite leading action / trailing created_at index serves
+-- the whole query in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_admin_audit_action_created ON admin_audit_log(action, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_log(target_type, target_id);
+-- Audit-log list/export searches filter by target_type and page newest-first.
+-- idx_admin_audit_target trails with target_id, so every target-filtered page
+-- materialises a temporary B-tree to order by created_at. A composite whose
+-- trailing column is the sort key serves the whole page in one ordered seek.
+CREATE INDEX IF NOT EXISTS idx_admin_audit_target_created ON admin_audit_log(target_type, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_status ON admin_audit_log(status);
+-- The stats counts seek a UTC-midnight created_at range and then filter by
+-- status or an action-family LIKE. With only the single-column indexes each
+-- family count fetched every candidate row from the table to evaluate the LIKE.
+-- A composite index with created_at leading keeps the range seek and lets the
+-- status/action predicates be evaluated index-only (covering).
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created_status_action ON admin_audit_log(created_at, status, action);
 
 -- Admin approvals table
 CREATE TABLE IF NOT EXISTS admin_approvals (
@@ -142,6 +162,9 @@ CREATE TABLE IF NOT EXISTS admin_approvals (
 -- Admin approvals indexes
 CREATE INDEX IF NOT EXISTS idx_admin_approvals_requested ON admin_approvals(requested_by);
 CREATE INDEX IF NOT EXISTS idx_admin_approvals_status ON admin_approvals(status);
+-- Approval queues filter status and order by created_at.
+CREATE INDEX IF NOT EXISTS idx_admin_approvals_status_created
+    ON admin_approvals(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_approvals_action ON admin_approvals(action_type);
 CREATE INDEX IF NOT EXISTS idx_admin_approvals_target ON admin_approvals(target_type, target_id);
 CREATE INDEX IF NOT EXISTS idx_admin_approvals_expires ON admin_approvals(expires_at);
@@ -196,6 +219,9 @@ CREATE TABLE IF NOT EXISTS system_alerts (
 
 CREATE INDEX IF NOT EXISTS idx_system_alerts_source ON system_alerts(source);
 CREATE INDEX IF NOT EXISTS idx_system_alerts_severity ON system_alerts(severity);
+-- The alerts tab filters severity and orders by created_at.
+CREATE INDEX IF NOT EXISTS idx_system_alerts_severity_created
+    ON system_alerts(severity, created_at);
 CREATE INDEX IF NOT EXISTS idx_system_alerts_type ON system_alerts(event_type);
 CREATE INDEX IF NOT EXISTS idx_system_alerts_created ON system_alerts(created_at);
 """

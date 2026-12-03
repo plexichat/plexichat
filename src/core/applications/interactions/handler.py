@@ -35,6 +35,168 @@ from .components import validate_components
 
 INTERACTION_TOKEN_EXPIRY = 900
 
+# SECURITY: ``data`` is attacker-influenced (command options, resolved bodies,
+# custom ids, ...) and is forwarded verbatim to ``json.dumps`` -> ``encrypt_data``
+# -> the ``app_interactions`` row and then dispatched to bots.  Without ceilings
+# a single crafted payload can force an unbounded allocation during
+# serialization/encryption and persist/dispatch an arbitrarily large blob.  The
+# bounds below fail closed at the core boundary; they match the callback-side
+# ceilings used for interaction responses.
+MAX_INTERACTION_DATA_LENGTH = 64 * 1024
+MAX_INTERACTION_OPTIONS = 25
+MAX_INTERACTION_OPTION_VALUE_LENGTH = 6000
+MAX_INTERACTION_NESTING_DEPTH = 12
+MAX_INTERACTION_NODE_COUNT = 2048
+MAX_INTERACTION_LIST_LENGTH = 256
+MAX_INTERACTION_STRING_LENGTH = 8192
+
+
+def _validate_interaction_data(data: Any) -> str:
+    """Fail closed on malformed or oversized interaction data.
+
+    Runs *before* any serialization/allocation so a hostile payload cannot
+    exhaust memory/CPU through a huge flat list, deep nesting or long strings.
+    Raises :class:`InteractionValidationError` on the first violation.
+
+    Returns the single canonical ``json.dumps(data)`` string used for the size
+    gate so the caller can encrypt/persist that exact string without paying for
+    a second full serialization of the same payload.
+    """
+    if not isinstance(data, dict):
+        raise InteractionValidationError(
+            "Invalid interaction data", ["data must be an object"]
+        )
+
+    nodes = 0
+    stack: list[tuple[Any, int]] = [(data, 0)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_INTERACTION_NODE_COUNT:
+            raise InteractionValidationError(
+                "Interaction data exceeds the node limit",
+                [f"more than {MAX_INTERACTION_NODE_COUNT} nodes"],
+            )
+        if depth > MAX_INTERACTION_NESTING_DEPTH:
+            raise InteractionValidationError(
+                "Interaction data is nested too deeply",
+                [f"depth exceeds {MAX_INTERACTION_NESTING_DEPTH}"],
+            )
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if not isinstance(key, str) or len(key) > MAX_INTERACTION_STRING_LENGTH:
+                    raise InteractionValidationError(
+                        "Invalid interaction data key",
+                        ["key is too long or non-string"],
+                    )
+                stack.append((value, depth + 1))
+        elif isinstance(node, list):
+            if len(node) > MAX_INTERACTION_LIST_LENGTH:
+                raise InteractionValidationError(
+                    "Interaction data list is too large",
+                    [f"more than {MAX_INTERACTION_LIST_LENGTH} entries"],
+                )
+            for item in node:
+                stack.append((item, depth + 1))
+        elif isinstance(node, str):
+            if len(node) > MAX_INTERACTION_STRING_LENGTH:
+                raise InteractionValidationError(
+                    "Interaction data string is too long",
+                    [f"string exceeds {MAX_INTERACTION_STRING_LENGTH} characters"],
+                )
+
+    options = data.get("options")
+    if options is not None:
+        if not isinstance(options, list):
+            raise InteractionValidationError(
+                "Invalid interaction options", ["options must be a list"]
+            )
+        if len(options) > MAX_INTERACTION_OPTIONS:
+            raise InteractionValidationError(
+                "Too many interaction options",
+                [f"more than {MAX_INTERACTION_OPTIONS} options"],
+            )
+        for option in options:
+            if not isinstance(option, dict):
+                raise InteractionValidationError(
+                    "Invalid interaction option", ["option must be an object"]
+                )
+            value = option.get("value")
+            if (
+                isinstance(value, str)
+                and len(value) > MAX_INTERACTION_OPTION_VALUE_LENGTH
+            ):
+                raise InteractionValidationError(
+                    "Interaction option value is too long",
+                    [
+                        f"option value exceeds {MAX_INTERACTION_OPTION_VALUE_LENGTH} characters"
+                    ],
+                )
+            nested = option.get("options")
+            if nested is not None and not isinstance(nested, list):
+                raise InteractionValidationError(
+                    "Invalid nested interaction options", ["options must be a list"]
+                )
+
+    try:
+        # SECURITY: measure the exact string that create_interaction persists
+        # (``json.dumps(data)`` with its default, space-padded separators), not
+        # a compact variant.  Using compact separators here would let a payload
+        # whose compact form is just under the cap serialize well over it once
+        # the space-padded form is actually stored/encrypted.
+        serialized = json.dumps(data)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InteractionValidationError(
+            "Interaction data is not serializable", [str(exc)]
+        ) from exc
+    if len(serialized) > MAX_INTERACTION_DATA_LENGTH:
+        raise InteractionValidationError(
+            "Interaction data exceeds the allowed size",
+            [f"data exceeds {MAX_INTERACTION_DATA_LENGTH} bytes"],
+        )
+    return serialized
+
+
+def _require_interaction_issuer_active(db: Any, user_id: Any) -> None:
+    """Deny a callback whose interaction issuer is missing, locked or deleted.
+
+    An ``int.<id>.<secret>`` interaction token is a bearer credential minted
+    for the user who triggered the interaction and handed to the bot through
+    INTERACTION_CREATE. The callback route is anonymous: the token in the URL
+    is the sole credential. Resolving it checked the token hash and expiry but
+    never re-read the issuer's LIVE account state. The admin status-toggle
+    writes ``account_locked = 1`` and the deletion freeze writes
+    ``deletion_status = 'frozen'`` straight into ``auth_users`` without
+    touching ``app_interactions``, so a token minted while the issuer was
+    active kept letting a bot respond on every worker for its whole TTL.
+    Re-run the issuer-state gate at resolve time and fail closed to the static
+    not-found error on any denial or lookup fault, mirroring the invite,
+    webhook, OAuth-code and share-link issuer gates.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    try:
+        owner = db.fetch_one(
+            "SELECT account_locked, deletion_status FROM auth_users WHERE id = ?",
+            (uid,),
+        )
+    except Exception as exc:
+        raise InteractionNotFoundError("Invalid interaction issuer") from exc
+    if not owner:
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    if hasattr(owner, "get"):
+        locked = owner.get("account_locked")
+        status = owner.get("deletion_status")
+    else:
+        locked = owner[0] if len(owner) > 0 else None
+        status = owner[1] if len(owner) > 1 else None
+    if bool(locked):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+    if str(status or "active").lower() not in ("active", "none", ""):
+        raise InteractionNotFoundError("Invalid interaction issuer")
+
 
 class InteractionHandler:
     """Handles interaction processing and responses."""
@@ -91,7 +253,9 @@ class InteractionHandler:
         full_token, token_hash = generate_interaction_token(interaction_id)
 
         if data:
-            plaintext = json.dumps(data)
+            # SECURITY: validate/bound the attacker-influenced payload and reuse
+            # the one serialization it produces for encryption/persistence.
+            plaintext = _validate_interaction_data(data)
             try:
                 data_json = encrypt_data(
                     plaintext, context=f"interaction:{interaction_id}"
@@ -208,6 +372,12 @@ class InteractionHandler:
         expiry = self._config.get("interaction_timeout", INTERACTION_TOKEN_EXPIRY)
         if self._current_time() > interaction.created_at + expiry * 1000:
             raise InteractionExpiredError("Interaction token has expired")
+
+        # The token's own gates above are not an authorization decision on
+        # their own: re-check the issuer's LIVE account state at resolve time
+        # and fail closed on a locked / frozen / missing issuer or a state
+        # lookup fault. All callback consumers share this resolver.
+        _require_interaction_issuer_active(self._db, interaction.user_id)
 
         return interaction
 
@@ -447,7 +617,14 @@ class InteractionHandler:
         if bot_id:
             self._events.dispatch(event, user_ids=[bot_id])
         else:
-            self._events.dispatch(event)
+            # Fail closed: an unresolved bot-owner audience must NEVER be
+            # handed to events.dispatch as ``None``. The EventRouter treats
+            # ``None`` as "route by scope", and this server-scoped
+            # INTERACTION_CREATE carries the private interaction token and
+            # body -- widening it would deliver that content to every member
+            # of the server, including non-participants. No verifiable
+            # recipient means no recipients.
+            self._events.dispatch(event, user_ids=[])
 
     def _validate_response(
         self,

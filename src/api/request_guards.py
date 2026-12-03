@@ -9,9 +9,9 @@ capped so a lying ``Content-Length`` cannot force the allocation either.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 MAX_AVATAR_UPLOAD = 10 * 1024 * 1024
 MAX_EMOJI_UPLOAD = 5 * 1024 * 1024
@@ -20,6 +20,16 @@ MAX_VOICE_UPLOAD = 25 * 1024 * 1024
 
 #: Federated peers send signed JSON envelopes; nothing legitimate is near 1 MiB.
 MAX_FEDERATION_BODY = 1024 * 1024
+
+#: Default for a handler's ``request: Request`` parameter.
+#:
+#: FastAPI only injects the request when the parameter is annotated exactly
+#: ``Request``, so the parameter cannot be ``Optional[Request]``. Handlers that
+#: are also called directly (in tests and from other handlers) still need a
+#: default. This is that default: a typed ``None``, so the annotation stays
+#: ``Request`` for FastAPI and for any caller the value is the same ``None`` the
+#: previous ``request: Request = None`` default produced.
+MISSING_REQUEST: Request = cast(Request, None)
 
 
 def _too_large(limit: int) -> HTTPException:
@@ -41,7 +51,20 @@ async def read_upload_capped(file: UploadFile, limit: int) -> bytes:
 
 
 async def read_body_capped(request: Any, limit: int) -> bytes:
-    """Read a raw request body, refusing anything larger than ``limit``."""
+    """Read a raw request body, refusing anything larger than ``limit``.
+
+    ``request.body()`` takes no size argument: it buffers every chunk the ASGI
+    server delivers before returning, so checking ``len(body)`` afterwards is
+    too late to protect memory. A request with no trustworthy
+    ``Content-Length`` (chunked transfer encoding, or a lying header) could
+    therefore make an endpoint allocate far beyond its own, much smaller cap.
+
+    Consume ``request.stream()`` incrementally instead and fail the instant the
+    running byte count would cross ``limit``. The result is cached in
+    ``request._body`` exactly as ``Request.body()`` does, so a dependency that
+    caps the body and a route that later calls ``request.json()`` see the same
+    bytes without re-consuming the stream.
+    """
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -58,7 +81,36 @@ async def read_body_capped(request: Any, limit: int) -> bytes:
             )
         if length > limit:
             raise _too_large(limit)
-    body = await request.body()
-    if len(body) > limit:
-        raise _too_large(limit)
+
+    # A body already buffered by ``body()`` or middleware is in ``_body``; it
+    # cannot be un-read, but the endpoint cap still applies to those bytes.
+    cached = getattr(request, "_body", None)
+    if cached is not None:
+        if len(cached) > limit:
+            raise _too_large(limit)
+        return cached
+
+    stream = getattr(request, "stream", None)
+    if stream is None:
+        # Minimal request doubles expose only ``body()``. Keep the post-read
+        # cap as a fallback; real Starlette requests take the bounded path.
+        body = await request.body()
+        if len(body) > limit:
+            raise _too_large(limit)
+        return body
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            raise _too_large(limit)
+        chunks.append(chunk)
+    body = b"".join(chunks)
+    try:
+        object.__setattr__(request, "_body", body)
+    except (AttributeError, TypeError):  # pragma: no cover - exotic doubles
+        pass
     return body

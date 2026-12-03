@@ -52,6 +52,13 @@ _ENVELOPE_RE = re.compile(
     r"^\$plexichat\$pepper-v1\$pid=([A-Za-z0-9_-]{1,32})\$(.+)$", re.DOTALL
 )
 
+# Env-reference expansion is request-invariant: the pattern is a constant and
+# is reused for every secret/PIN resolution. Compiling it once at import avoids
+# rebuilding the same regex object on each resolve_secret()/resolve_pin() call
+# (both sit on pepper-provider setup and rotation paths). The pattern text is
+# unchanged, so expansion output and fail-closed behaviour are identical.
+_ENV_REF_RE = re.compile(r"\$\{([^}:]+)(?::-(.*?))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
 ENVELOPE_PREFIX = "$plexichat$pepper-v1$pid="
 
 
@@ -73,11 +80,8 @@ def is_peppered(hash_str: str) -> bool:
 
 def _expand_env_ref(value: str) -> str:
     """Expand ``${VAR:-default}`` / ``${VAR}`` / ``$VAR`` references."""
-    import re as _re
 
-    pattern = _re.compile(r"\$\{([^}:]+)(?::-(.*?))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-
-    def _repl(m: _re.Match) -> str:
+    def _repl(m: re.Match) -> str:
         group3 = m.group(3)
         if group3 is not None:
             return os.environ.get(group3, "")
@@ -88,7 +92,7 @@ def _expand_env_ref(value: str) -> str:
             return found if found is not None else ""
         return os.environ.get(name, "")
 
-    return pattern.sub(_repl, value)
+    return _ENV_REF_RE.sub(_repl, value)
 
 
 def resolve_secret(value: Any) -> str:
@@ -261,6 +265,12 @@ class KeyringPepperProvider(PepperProvider):
         self._key: Optional[bytes] = None
 
     def _load_key(self) -> bytes:
+        # Read-only fast path: a loaded pepper is immutable, so a repeated
+        # prehash() only needs an attribute read. Taking the thread lock here
+        # made every password hash acquire it just to re-read a cached key.
+        key = self._key
+        if key is not None:
+            return key
         # Imported lazily: keyring pulls in AESGCM/vault, and pepper is
         # imported by the password mixin at hash time.
         from .core.keyring import Keyring

@@ -2,6 +2,8 @@
 Tests for complete voice connection flow.
 """
 
+from typing import Any, cast
+
 import asyncio
 import pytest
 
@@ -40,7 +42,7 @@ a=sendrecv
 a=rtpmap:111 opus/48000/2
 """
 
-SAMPLE_ICE_CANDIDATE = "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host"
+SAMPLE_ICE_CANDIDATE = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host"
 
 
 class _StubSfu:
@@ -80,7 +82,7 @@ class _StubSfu:
                     "component": 1,
                     "protocol": "udp",
                     "priority": 1,
-                    "ip": "10.0.0.1",
+                    "ip": "1.1.1.1",
                     "port": 5000,
                     "type": "host",
                 }
@@ -124,7 +126,7 @@ def signaling_setup(db_and_modules):
     # Replace the lazily-created adapter with one that yields real transport
     # parameters, so the flow exercises the production code path (and proves
     # the manager no longer needs to fabricate credentials to answer).
-    signaling_module._get_manager()._sfu = _StubSfu()
+    cast(Any, signaling_module._get_manager())._sfu = _StubSfu()
 
     yield voice
 
@@ -310,9 +312,9 @@ class TestVoiceConnectionFlow:
         create_voice_connection(member1.id, voice_channel.id)
 
         candidates = [
-            "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host",
-            "candidate:2 1 udp 1694498815 203.0.113.50 12345 typ srflx raddr 192.168.1.100 rport 54321",
-            "candidate:3 1 udp 100 198.51.100.10 3478 typ relay raddr 203.0.113.50 rport 12345",
+            "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host",
+            "candidate:2 1 udp 1694498815 1.0.0.1 12345 typ srflx raddr 8.8.8.8 rport 54321",
+            "candidate:3 1 udp 100 9.9.9.10 3478 typ relay raddr 1.0.0.1 rport 12345",
         ]
 
         for candidate in candidates:

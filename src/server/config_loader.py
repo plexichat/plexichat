@@ -13,6 +13,12 @@ from typing import Optional
 import utils.config as config
 import utils.logger as logger
 
+from src.runtime_paths import (
+    config_base_dir,
+    config_file_candidates,
+    harden_loaded_config,
+)
+
 
 def _as_bool(raw: str) -> bool:
     """Coerce an environment variable string to a boolean.
@@ -340,6 +346,15 @@ def _apply_env_overrides() -> None:
         valkey_config["enabled"] = _as_bool(valkey_enabled)
         valkey_changed = True
 
+    # The documented ``VALKEY_HOST`` override was never applied here: the
+    # default value is a ``${VALKEY_HOST:-localhost}`` placeholder, so a
+    # service container aliased as ``valkey`` kept being reached at
+    # localhost. CI and Docker Compose both rely on this variable.
+    valkey_host = os.getenv("VALKEY_HOST")
+    if valkey_host:
+        valkey_config["host"] = valkey_host
+        valkey_changed = True
+
     valkey_changed |= _apply_int(
         valkey_config,
         "port",
@@ -444,10 +459,11 @@ def setup_config(
 ) -> str:
     """Initialize configuration from file and environment.
 
-    Searches for an existing ``config.yaml`` in the home directory first,
-    then the project directory. If neither exists, the home-directory path
-    is used as the default. After loading the file, environment-variable
-    overrides are applied.
+    Searches for an existing ``config.yaml`` in the user config directory
+    first, then the read-only system directory (``/etc/plexichat``), then the
+    project directory as a development fallback. ``--config`` and
+    ``PLEXICHAT_CONFIG`` always win. Directory-producing values are resolved
+    and source-tree-guarded after loading and env overrides.
 
     Args:
         project_root: Absolute path to the project root directory.
@@ -459,25 +475,22 @@ def setup_config(
     Returns:
         The resolved path to the config file that was loaded.
     """
-    config_paths = [
-        (
-            str(Path.home() / ".plexichat" / "config" / "config.yaml"),
-            "home directory",
-        ),
-        (os.path.join(project_root, "config", "config.yaml"), "project directory"),
-    ]
-
-    config_path = None
-    for cp, source in config_paths:
-        if os.path.exists(cp):
-            config_path = str(cp)
-            break
-
-    if not config_path:
-        config_path = str(config_paths[0][0])
+    user_config = config_base_dir() / "config.yaml"
+    explicit = config_path_arg or os.environ.get("PLEXICHAT_CONFIG")
+    if explicit:
+        config_path = str(Path(explicit).expanduser())
+    else:
+        config_path = None
+        for candidate in config_file_candidates(user_config, project_root):
+            if os.path.isfile(candidate):
+                config_path = str(candidate)
+                break
+        if config_path is None:
+            config_path = str(user_config)
 
     config.setup(config_path=config_path, default_config=default_config)
 
     _apply_env_overrides()
+    harden_loaded_config(config)
 
     return config_path

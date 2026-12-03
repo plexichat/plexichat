@@ -72,10 +72,79 @@ class ForwardingService:
     MAX_FORWARDS_PER_USER_PER_HOUR = 50
     MAX_HISTORY = 50
 
-    def __init__(self, db, messaging_module=None, participant_svc=None):
+    def __init__(
+        self, db, messaging_module=None, participant_svc=None, servers_mod=None
+    ):
         self._db = db
         self._messaging = messaging_module
         self._participant_svc = participant_svc
+        self._servers = servers_mod
+
+    def _require_channel_view(self, conversation_id, user_id) -> None:
+        """Deny when ``conversation_id`` is backed by a server channel the caller cannot view.
+
+        ``is_participant`` grants every member of a server participation in its
+        channel conversations, independent of the per-channel ``channels.view``
+        permission. Forwarding *reads and decrypts* the source message content
+        and re-sends it into the target conversation, so a member denied view
+        on a private channel could otherwise exfiltrate its messages by
+        forwarding them into a channel/DM they control (and plant content in a
+        channel they cannot view via the target side). Resolve the backing
+        server channel membership-agnostically and require a live view grant
+        on it, exactly like the message get/pin routes. A conversation with no
+        backing channel is a genuine DM/group and needs no further gate.
+
+        Fails closed: if the reverse lookup or the view decision cannot be
+        established, the forward is denied rather than silently allowed.
+        """
+        servers = self._servers
+        if not servers:
+            # The backing-channel lookup cannot be evaluated without the
+            # servers module. A private-channel alias can exist in the DB
+            # (srv_channels.conversation_id) independently of that module, so
+            # skipping this gate would let a member denied channels.view read
+            # and decrypt source content into a conversation they control.
+            # Deny instead; a wired store whose reverse lookup finds no backing
+            # channel still allows genuine DMs below.
+            raise PermissionError("Cannot verify channel view access")
+        lookup = getattr(servers, "get_channel_by_conversation", None)
+        if not callable(lookup):
+            raise PermissionError("Cannot verify channel view access")
+        try:
+            info = lookup(conversation_id)
+        except Exception:
+            raise PermissionError("Cannot verify channel view access")
+        if info is None:
+            # A channel whose conversation link is missing/dangling stores the
+            # channel id itself as the message's ``conversation_id``, and
+            # ``is_participant`` grants every server member participation in
+            # that id. The reverse lookup only matches
+            # ``srv_channels.conversation_id``, so a null result does not by
+            # itself mean "DM": probe the id membership-agnostically first.
+            exists = getattr(servers, "channel_exists", None)
+            if not callable(exists):
+                raise PermissionError("Cannot verify channel view access")
+            try:
+                is_channel = bool(exists(int(conversation_id)))
+            except Exception:
+                raise PermissionError("Cannot verify channel view access")
+            if not is_channel:
+                return  # genuine DM/group: participation already gated it
+            channel_id = conversation_id
+        else:
+            channel_id = info.get("id") if isinstance(info, dict) else None
+            if channel_id is None:
+                raise PermissionError("Cannot verify channel view access")
+        get_channel = getattr(servers, "get_channel", None)
+        if not callable(get_channel):
+            raise PermissionError("Cannot verify channel view access")
+        try:
+            if get_channel(int(channel_id), user_id) is None:
+                raise PermissionError("Cannot view channel for this conversation")
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("Cannot verify channel view access")
 
     def _get_timestamp(self) -> int:
         return int(time.time() * 1000)
@@ -86,31 +155,27 @@ class ForwardingService:
     def _safe_send_via_messaging(
         self, user_id: int, target_conversation_id: int, content: str
     ) -> Optional[Any]:
-        """Try to send the forwarded message via the messaging module.
+        """Send the forwarded message via the gated messaging path.
 
-        Returns the new Message on success, or None if the messaging module
-        is unavailable, not initialized, or the send raised an exception.
-        The forwarding record is still written even if the live send fails
-        so the forward isn't lost (a follow-up background sync can pick
-        up the slack).
+        SECURITY: _safe_send_via_messaging propagates send rejections. A
+        rejection by ``send_message`` (``InvalidContentError``,
+        ``ConversationAccessDeniedError``, slowmode, blocks, ...) MUST
+        propagate: recording a forward after a denied send claimed that a
+        live message was delivered into the target conversation with content
+        the normal send path had rejected, and fabricated a message id for a
+        row that never existed. None is returned only when there is no
+        messaging module wired at all (no live send path to gate through).
         """
         if not self._messaging:
             return None
         send = getattr(self._messaging, "send_message", None)
         if send is None or not callable(send):
             return None
-        try:
-            return send(
-                user_id=user_id,
-                conversation_id=target_conversation_id,
-                content=content,
-            )
-        except Exception as e:
-            logger.warning(
-                "Forward: messaging.send_message raised %s; recording forward without live message",
-                e,
-            )
-            return None
+        return send(
+            user_id=user_id,
+            conversation_id=target_conversation_id,
+            content=content,
+        )
 
     @staticmethod
     def _extract_message_id(message: Any) -> Optional[int]:
@@ -152,17 +217,36 @@ class ForwardingService:
             raise ValueError("Original message not found")
         original = _row_to_dict(original_row, _MESSAGE_COLUMNS)
 
+        # Authorization MUST fail closed. These checks used to be guarded by
+        # ``if self._participant_svc and ...``: when no participation checker
+        # was available (messaging module not initialised, or a manager
+        # implementation without ``_participant_svc``), BOTH checks were
+        # silently skipped. Any authenticated user could then read and decrypt
+        # an arbitrary message and insert a forward record pointing at a
+        # conversation they do not belong to. Every other messaging service
+        # (pin, edit_history, send, retrieval, ...) denies when the checker is
+        # missing, and ``get_forward_history`` in this module already does
+        # exactly that. Mirror that policy: no checker => no forward.
+        if not self._participant_svc:
+            raise PermissionError("Cannot verify conversation participation")
+
         # Check user can read the original message
-        if self._participant_svc and not self._participant_svc.is_participant(
+        if not self._participant_svc.is_participant(
             original["conversation_id"], user_id
         ):
             raise PermissionError("Cannot read the original message")
 
         # Check user can write to target conversation
-        if self._participant_svc and not self._participant_svc.is_participant(
-            target_conversation_id, user_id
-        ):
+        if not self._participant_svc.is_participant(target_conversation_id, user_id):
             raise PermissionError("Cannot send to the target conversation")
+
+        # Participation alone is not enough for server channels: every member
+        # of a server is a participant in its channel conversations even when
+        # they lack channels.view. Enforce a live view grant on the channel
+        # backing BOTH the source (content is read/decrypted from here) and the
+        # target (content is written here) before any forward is recorded.
+        self._require_channel_view(original["conversation_id"], user_id)
+        self._require_channel_view(target_conversation_id, user_id)
 
         # Rate limit check
         hour_ago = self._get_timestamp() - (3600 * 1000)
@@ -181,10 +265,9 @@ class ForwardingService:
         if fwd_count and _count_value(fwd_count) >= self.MAX_FORWARDS_PER_MESSAGE:
             raise ValueError("Message has been forwarded too many times")
 
-        # Create the forwarded message via the messaging module, if available.
-        # The send is best-effort: even if it fails (e.g. content filter
-        # rejected a forwarded blob) we still want to record the forward so
-        # the audit trail isn't lost.
+        # Create the forwarded message via the gated messaging path, if one is
+        # wired. A rejected send propagates: no forward record is written for
+        # a message the send path refused to create.
         forward_id = self._generate_id()
         now = self._get_timestamp()
 

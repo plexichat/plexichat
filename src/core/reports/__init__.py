@@ -165,6 +165,114 @@ USER_REPORT_COLUMNS = (
 MAX_PAGE_SIZE = 200
 
 
+# ``ReportCategory`` is a closed set, but the core submission helpers are also
+# called directly (see the module README and internal callers), not just via
+# the HTTP route. Enforce the enum at the store boundary so a direct caller
+# cannot persist arbitrary strings -- markup, control characters, or junk --
+# into ``category``, which is later rendered in moderator/admin UIs.
+_VALID_REPORT_CATEGORIES = frozenset(c.value for c in ReportCategory)
+
+# Snowflake identifiers are positive signed 64-bit integers.
+MAX_SNOWFLAKE_ID = 2**63 - 1
+
+# Keep the core evidence cap at least as strict as the HTTP boundary so a
+# direct caller cannot attach an unbounded list of ids to a single report.
+MAX_EVIDENCE_IDS = 20
+
+
+def _validated_category(category: str) -> str:
+    """Return a canonical report category, or raise ``ValueError``.
+
+    The value must be one of the :class:`ReportCategory` values (lower-case
+    enum names, e.g. ``"harassment"``). Anything else is rejected before it
+    reaches the database.
+    """
+    if not isinstance(category, str) or category not in _VALID_REPORT_CATEGORIES:
+        raise ValueError("invalid report category")
+    return category
+
+
+def _validated_target_id(value: Any, field: str) -> int:
+    """Return a genuine snowflake target id, or raise ``ValueError``.
+
+    SQLite gives ``BIGINT`` columns INTEGER affinity and quietly promotes a
+    coercible value into a *different, real* id: ``True`` -> ``1``, ``"7"`` ->
+    ``7``, ``2.0`` -> ``2`` and ``5.9`` -> ``5``. A direct caller of these core
+    helpers could therefore file a report against an account or message it
+    never named. ``type()`` (not ``isinstance``) is required so ``bool``, an
+    ``int`` subclass, is rejected too. Only plain in-range integers pass.
+    """
+    if type(value) is not int or not 1 <= value <= MAX_SNOWFLAKE_ID:
+        raise ValueError(f"invalid {field}")
+    return value
+
+
+def _validated_actor_id(value: Any, field: str) -> int:
+    """Return a genuine snowflake actor id, or raise ``ValueError``.
+
+    ``reporter_id`` is the audit actor recorded on a report (and on every
+    auto-generated media hash report). It lands in a ``BIGINT`` column whose
+    INTEGER affinity quietly promotes coercible values into a *different,
+    real* account id: ``True`` -> ``1``, ``"7"`` -> ``7``, ``7.9`` -> ``7``.
+    A direct caller of these public core helpers could therefore file a
+    report that is audited as if it came from an account that never filed it.
+    Reject bools, floats, junk, negatives and out-of-range values; normalise
+    canonical decimal strings (the HTTP layer's ``SnowflakeID`` is a ``str``
+    subclass) to a genuine in-range ``int`` before any storage side effect.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field}")
+    if type(value) is int:
+        actor = value
+    elif isinstance(value, str):
+        if not value or not all("0" <= ch <= "9" for ch in value):
+            raise ValueError(f"invalid {field}")
+        actor = int(value)
+    else:
+        raise ValueError(f"invalid {field}")
+    if not 1 <= actor <= MAX_SNOWFLAKE_ID:
+        raise ValueError(f"invalid {field}")
+    return actor
+
+
+def _validated_evidence_ids(evidence_message_ids):
+    """Normalise evidence message ids, rejecting injected/oversized values.
+
+    Evidence ids are persisted as a comma-separated string and parsed back
+    with ``int()`` on read (``_row_to_user_report``). Joining arbitrary caller
+    input therefore lets a submitter inject extra ids (``"1,2"``), smuggle
+    control characters/markup into a moderator field, or store values that
+    crash the reader. Only ASCII decimal snowflakes in range are accepted.
+
+    Returns a list of canonical ``int`` ids, or ``None`` when nothing was
+    supplied.
+    """
+    if evidence_message_ids is None:
+        return None
+    if isinstance(evidence_message_ids, (str, bytes)) or not isinstance(
+        evidence_message_ids, (list, tuple)
+    ):
+        raise ValueError("evidence_message_ids must be a list of ids")
+    if len(evidence_message_ids) > MAX_EVIDENCE_IDS:
+        raise ValueError("too many evidence message ids")
+
+    normalised = []
+    for raw in evidence_message_ids:
+        # bool is an int subclass but is never a valid snowflake id.
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise ValueError("invalid evidence message id")
+        if isinstance(raw, str):
+            # ASCII digits only: reject commas, control chars, whitespace and
+            # non-ASCII digit look-alikes that ``int()`` would otherwise parse.
+            if not raw or not all("0" <= ch <= "9" for ch in raw):
+                raise ValueError("invalid evidence message id")
+            raw = int(raw)
+        if not 1 <= raw <= MAX_SNOWFLAKE_ID:
+            raise ValueError("evidence message id out of range")
+        normalised.append(raw)
+    return normalised
+
+
 def setup(db, messaging_module=None) -> None:
     """Initialize the reports module."""
     global _db, _messaging, _setup_complete
@@ -225,73 +333,111 @@ def report_message(
     Report a message for content moderation.
     Automatically captures attachment hashes if present.
     """
+    # Validate the closed category enum before any storage side effect.
+    category = _validated_category(category)
+    # The reporter is the audit actor of the report. Without this guard a
+    # coercible value would be promoted by SQLite into a different real
+    # account id, misattributing the report (and its media hash reports).
+    reporter_id = _validated_actor_id(reporter_id, "reporter_id")
+    # Target ids land in ``BIGINT`` columns whose INTEGER affinity quietly
+    # promotes coercible values to other real ids (True -> 1, "7" -> 7,
+    # 5.9 -> 5). Validate both targets so a direct caller cannot attribute a
+    # report to a user/message it never named.
+    message_id = _validated_target_id(message_id, "message_id")
+    reported_user_id = (
+        _validated_target_id(reported_user_id, "reported_user_id")
+        if reported_user_id is not None
+        else None
+    )
     db = _get_db()
 
     report_id = generate_snowflake_id()
     now = int(time.time() * 1000)
 
-    # 1. Store the primary message report
-    db.execute(
-        """INSERT INTO message_reports 
+    # The primary report and its derived media hash reports are one logical
+    # submission. SQLite runs with isolation_level=None (autocommit), so a
+    # failure on a later attachment write used to leave the primary report
+    # committed while the reported file's hash was never recorded -- a torn
+    # moderation state. Hold all related writes in one transaction and surface
+    # (rather than swallow) a failed attachment write so it rolls everything
+    # back. DB doubles without transaction control keep the legacy path.
+    supports_txn = all(
+        hasattr(db, method) for method in ("begin_transaction", "commit", "rollback")
+    )
+    if supports_txn:
+        db.begin_transaction()
+    try:
+        # 1. Store the primary message report
+        db.execute(
+            """INSERT INTO message_reports 
            (id, message_id, channel_id, server_id, reporter_id, reported_user_id,
             reason, category, details, message_content, status, reported_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-        (
-            report_id,
-            message_id,
-            channel_id,
-            server_id,
-            reporter_id,
-            reported_user_id or 0,
-            reason,
-            category,
-            details,
-            message_content,
-            now,
-        ),
-    )
+            (
+                report_id,
+                message_id,
+                channel_id,
+                server_id,
+                reporter_id,
+                reported_user_id or 0,
+                reason,
+                category,
+                details,
+                message_content,
+                now,
+            ),
+        )
 
-    # 2. If message has attachments, also create media hash reports
-    # This allows the media moderation system to block the specific file hash
-    if _messaging:
-        try:
-            msg = _messaging.get_message(reporter_id, message_id)
+        # 2. If message has attachments, also create media hash reports
+        # This allows the media moderation system to block the specific file hash
+        if _messaging:
+            try:
+                msg = _messaging.get_message(reporter_id, message_id)
+            except Exception as e:
+                # Attachment extraction is enrichment; a failure here writes
+                # nothing, so the primary report can still be committed.
+                logger.warning(f"Failed to extract attachments for media report: {e}")
+                msg = None
             if msg and msg.attachments:
                 for att in msg.attachments:
                     if hasattr(att, "checksum") and att.checksum:
-                        # Add to media_hash_reports table if it doesn't exist
-                        try:
-                            # Use generate_snowflake_id() for the media report too
-                            media_report_id = generate_snowflake_id()
-                            db.execute(
-                                """INSERT INTO media_hash_reports 
-                                   (id, hash_value, reporter_id, reason, details, status, reported_at, uploader_id, message_id, attachment_url)
-                                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
-                                (
-                                    media_report_id,
-                                    att.checksum,
-                                    reporter_id,
-                                    reason,
-                                    f"Reported via message {message_id}: {details or ''}",
-                                    now,
-                                    reported_user_id,
-                                    message_id,
-                                    att.url,
-                                ),
-                            )
-                            logger.info(
-                                f"Automatically created media hash report for {att.checksum[:16]} from message {message_id}"
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                f"Media hash report creation failed for "
-                                f"{att.checksum[:16] if att.checksum else 'unknown'} "
-                                f"(message {message_id}): {e}"
-                            )
-        except Exception as e:
-            logger.warning(f"Failed to extract attachments for media report: {e}")
+                        # Use generate_snowflake_id() for the media report too
+                        media_report_id = generate_snowflake_id()
+                        db.execute(
+                            """INSERT INTO media_hash_reports 
+                               (id, hash_value, reporter_id, reason, details, status, reported_at, uploader_id, message_id, attachment_url)
+                               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
+                            (
+                                media_report_id,
+                                att.checksum,
+                                reporter_id,
+                                reason,
+                                f"Reported via message {message_id}: {details or ''}",
+                                now,
+                                reported_user_id,
+                                message_id,
+                                att.url,
+                            ),
+                        )
+                        logger.info(
+                            f"Automatically created media hash report for {att.checksum[:16]} from message {message_id}"
+                        )
+        if supports_txn:
+            db.commit()
+    except Exception:
+        if supports_txn:
+            db.rollback()
+        raise
 
-    logger.info(f"Message {message_id} reported by user {reporter_id}: {reason}")
+    # ``reason`` is user-supplied free text that routinely quotes the reported
+    # message and pastes personal details; keep it out of the application log.
+    # IDs and the closed category enum retain the moderation signal.
+    logger.info(
+        "Message %s reported by user %s (category=%s)",
+        message_id,
+        reporter_id,
+        category,
+    )
 
     return MessageReport(
         id=report_id,
@@ -510,14 +656,21 @@ def report_user(
     Returns:
         UserReport object
     """
+    # Validate the closed category enum and normalise evidence ids before any
+    # storage side effect. Arbitrary evidence strings would corrupt the
+    # comma-separated column and crash the reader's ``int()`` conversion.
+    category = _validated_category(category)
+    reporter_id = _validated_actor_id(reporter_id, "reporter_id")
+    validated_evidence = _validated_evidence_ids(evidence_message_ids)
+    reported_user_id = _validated_target_id(reported_user_id, "reported_user_id")
     db = _get_db()
 
     report_id = generate_snowflake_id()
     now = int(time.time() * 1000)
 
     evidence_str = None
-    if evidence_message_ids:
-        evidence_str = ",".join(str(mid) for mid in evidence_message_ids)
+    if validated_evidence:
+        evidence_str = ",".join(str(mid) for mid in validated_evidence)
 
     db.execute(
         """INSERT INTO user_reports 
@@ -536,7 +689,13 @@ def report_user(
         ),
     )
 
-    logger.info(f"User {reported_user_id} reported by user {reporter_id}: {reason}")
+    # Free-text ``reason`` stays out of logs; see the message-report call above.
+    logger.info(
+        "User %s reported by user %s (category=%s)",
+        reported_user_id,
+        reporter_id,
+        category,
+    )
 
     return UserReport(
         id=report_id,
@@ -545,7 +704,7 @@ def report_user(
         reason=reason,
         category=category,
         details=details,
-        evidence_message_ids=evidence_message_ids,
+        evidence_message_ids=validated_evidence,
         evidence_urls=None,
         priority="medium",
         status=ReportStatus.PENDING,

@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Query, status
 
 from src.api.middleware.authentication import TokenInfo, get_current_user
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.common import ErrorResponse
 from src.api.schemas.stash import (
     StashCollectionCreateRequest,
@@ -14,7 +15,8 @@ from src.api.schemas.stash import (
     StashCollectionListResponse,
     StashCollectionResponse,
 )
-from .helpers import _error, resolve_manager as _manager
+from src.core.telemetry.scrubbing import redact_secrets
+from .helpers import _error, parse_stash_id, resolve_manager as _manager
 from .router import router
 from .serializers import (
     _attach_grant_profile,
@@ -34,15 +36,23 @@ from .serializers import (
     },
 )
 async def list_collections(
-    server_id: Optional[str] = Query(None),
+    server_id: Optional[str] = Query(None, max_length=32),
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionListResponse:
+    require_user_token(current_user)
     try:
-        parsed_server = int(server_id) if server_id is not None else None
+        parsed_server = (
+            parse_stash_id(server_id, "server id") if server_id is not None else None
+        )
         collections = _manager().list_collections(current_user.user_id, parsed_server)
         return StashCollectionListResponse(
             items=[
-                StashCollectionResponse.model_validate(collection)
+                StashCollectionResponse.model_validate(
+                    {
+                        **collection,
+                        "name": redact_secrets(collection.get("name")),
+                    }
+                )
                 for collection in collections
             ]
         )
@@ -67,6 +77,7 @@ async def create_collection(
     body: StashCollectionCreateRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionResponse:
+    require_user_token(current_user)
     try:
         collection = _manager().create_collection(
             current_user.user_id,
@@ -95,11 +106,12 @@ async def grant_collection(
     body: StashCollectionGrantRequest,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionGrantResponse:
+    require_user_token(current_user)
     """Share a collection; contained items inherit the grant."""
     try:
         grant = _manager().grant_collection(
             current_user.user_id,
-            int(collection_id),
+            parse_stash_id(collection_id, "collection id"),
             int(body.subject_id),
             body.permissions,
             body.expires_at,
@@ -127,9 +139,10 @@ async def list_collection_grants(
     collection_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> StashCollectionGrantListResponse:
+    require_user_token(current_user)
     try:
         grants = _manager().list_collection_grants(
-            current_user.user_id, int(collection_id)
+            current_user.user_id, parse_stash_id(collection_id, "collection id")
         )
         cache = _grant_profile_cache([g.get("subject_id") for g in grants])
         return StashCollectionGrantListResponse(
@@ -160,8 +173,11 @@ async def revoke_collection_grant(
     grant_id: str,
     current_user: TokenInfo = Depends(get_current_user),
 ) -> None:
+    require_user_token(current_user)
     try:
-        _manager().revoke_collection_grant(current_user.user_id, int(grant_id))
+        _manager().revoke_collection_grant(
+            current_user.user_id, parse_stash_id(grant_id, "grant id")
+        )
     except (ValueError, TypeError) as exc:
         raise HTTPException(
             status_code=400, detail="Invalid collection grant id"

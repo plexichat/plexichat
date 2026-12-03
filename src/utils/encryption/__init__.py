@@ -25,7 +25,8 @@ Usage:
     verified = encryption.verify_signature(b"message", signature, public_key)
 """
 
-from typing import Optional, Tuple
+import os
+from typing import Any, Optional, Tuple, cast
 from .core import (
     EncryptionManager,
     Keyring,
@@ -48,11 +49,14 @@ _snowflake_generator: Optional[SnowflakeGenerator] = None
 _message_encryptor: Optional[MessageEncryptor] = None
 _ratchet_manager: Optional[_ChannelRatchetManager] = None
 _setup_called = False
+# True when worker/datacenter ids were pinned via config or env; in that case
+# Valkey coordination must not overwrite the operator's explicit choice.
+_snowflake_node_id_explicit = False
 
 
 def setup(
-    worker_id: int = 1,
-    datacenter_id: int = 1,
+    worker_id: Optional[int] = None,
+    datacenter_id: Optional[int] = None,
     epoch_timestamp: Optional[int] = None,
     argon2_time_cost: int = 3,
     argon2_memory_cost: int = 65536,
@@ -62,14 +66,26 @@ def setup(
     Setup the encryption utilities. Optional - uses defaults if not called.
 
     Args:
-        worker_id (int): Worker ID for Snowflake generation (0-31, 5-bit).
-        datacenter_id (int): Datacenter ID for Snowflake generation (0-31, 5-bit).
+        worker_id (int | None): Worker ID for Snowflake generation (0-31,
+            5-bit). ``None`` (the default) derives a per-replica identity
+            from ``PLEXICHAT_WORKER_ID`` / hostname / PID so scaled workers
+            cannot collide; pass an int only for explicit pinning.
+        datacenter_id (int | None): Datacenter ID for Snowflake generation
+            (0-31, 5-bit). ``None`` derives it the same way as worker_id.
         epoch_timestamp (int): Custom epoch timestamp in milliseconds.
         argon2_time_cost (int): Time cost for Argon2 (iterations).
         argon2_memory_cost (int): Memory cost for Argon2 in KiB.
         argon2_parallelism (int): Parallelism factor for Argon2.
     """
     global _encryption_manager, _snowflake_generator, _setup_called
+    global _snowflake_node_id_explicit
+
+    _snowflake_node_id_explicit = (
+        worker_id is not None
+        or datacenter_id is not None
+        or os.environ.get("PLEXICHAT_WORKER_ID") is not None
+        or os.environ.get("PLEXICHAT_DATACENTER_ID") is not None
+    )
 
     _encryption_manager = EncryptionManager(
         argon2_time_cost=argon2_time_cost,
@@ -96,6 +112,21 @@ def setup(
         import utils.logger as logger
 
         logger.debug(f"pepper store reset failed during setup: {exc}")
+
+
+def snowflake_node_id_is_explicit() -> bool:
+    """True when worker/datacenter ids were pinned via config or environment."""
+    return _snowflake_node_id_explicit
+
+
+def set_snowflake_node_id(node_id: int) -> None:
+    """Rebind the process-wide Snowflake generator to a coordinated node id.
+
+    ``node_id`` is the shared 10-bit identity (5-bit datacenter in the high
+    bits, 5-bit worker in the low bits) claimed from Valkey at startup.
+    """
+    node_id &= 0x3FF
+    _get_snowflake().rebind_node_id(node_id & 0x1F, (node_id >> 5) & 0x1F)
 
 
 def _get_manager() -> EncryptionManager:
@@ -154,7 +185,11 @@ def _get_ratchet_manager() -> Optional[_ChannelRatchetManager]:
         is_connected = False
     if not is_connected:
         try:
-            db.connect()
+            # ``Database.connect`` is declared with a protocol-typed ``self``
+            # whose mutable interval attrs are float, while the concrete
+            # singleton stores ints — a static-only mismatch. The runtime
+            # method is present and callable, so opt out of static binding.
+            cast(Any, db).connect()
         except Exception:
             return None
     _ratchet_manager = _ChannelRatchetManager(db)
@@ -194,7 +229,7 @@ class _LazyDb:
             is_connected = False
         if not is_connected:
             try:
-                db.connect()
+                cast(Any, db).connect()
             except Exception as exc:
                 # Without this, every later call on the proxy failed with a
                 # confusing attribute error on a disconnected database.
@@ -292,6 +327,22 @@ def decrypt_data(
     return _get_manager().decrypt_data(encrypted_data, key, context)
 
 
+def get_decryption_key(version: Optional[int] = None) -> Optional[bytes]:
+    """Return the keyring key for ``version`` without performing a decrypt.
+
+    Batch readers resolve the key once per request and pass it to
+    :func:`decrypt_data` instead of paying the keyring thread+file lock,
+    keyring lookup and AES-GCM setup on every row. ``None`` is returned
+    when no key is available (the caller then falls back to the normal
+    decrypt path, which raises the usual integrity error).
+    """
+    try:
+        _, key = _get_manager().keyring.get_key(version)
+        return key
+    except Exception:
+        return None
+
+
 def blind_index(data: str, scope: str) -> str:
     """
     Generate a keyed hash for searching encrypted fields.
@@ -304,6 +355,20 @@ def blind_index(data: str, scope: str) -> str:
         str: Hex-encoded blind index.
     """
     return _get_manager().blind_index(data, scope)
+
+
+def blind_index_scope_key(scope: str) -> bytes:
+    """Derive the per-scope blind-index subkey once for a batch of values.
+
+    The subkey is an invariant of (root key, scope); batch callers derive it
+    once and pass it to :func:`blind_index_with_key` for every value.
+    """
+    return _get_manager().blind_index_scope_key(scope)
+
+
+def blind_index_with_key(data: str, index_key: bytes) -> str:
+    """Blind-index one value under a subkey from :func:`blind_index_scope_key`."""
+    return _get_manager().blind_index_with_key(data, index_key)
 
 
 def fast_blind_index(data: str, scope: str) -> str:
@@ -551,11 +616,14 @@ __all__ = [
     "password_pepper_id",
     "encrypt_data",
     "decrypt_data",
+    "get_decryption_key",
     "generate_key_pair",
     "sign_data",
     "verify_signature",
     "generate_snowflake_id",
     "parse_snowflake_id",
+    "snowflake_node_id_is_explicit",
+    "set_snowflake_node_id",
     "encrypt_message",
     "decrypt_message",
     "is_message_encrypted",

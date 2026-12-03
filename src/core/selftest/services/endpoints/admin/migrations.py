@@ -44,8 +44,12 @@ class MigrationMixin(AdminMixinBase):
             )
             return
         rb1_start = time.time()
+        # The legacy /database/migrations/rollback/{version} route reads the
+        # confirmation from a query parameter, unlike the newer
+        # /migrations/{version}/rollback route which uses a JSON body.
         resp = session.post(
             f"{self.ctx.base_url}{mig_path_rollback}",
+            params={"confirmation": "ROLLBACK MIGRATION"},
             timeout=10,
         )
         rb1_ok = 200 <= resp.status_code < 300
@@ -86,6 +90,7 @@ class MigrationMixin(AdminMixinBase):
         mig_apply_start = time.time()
         resp = session.post(
             f"{self.ctx.base_url}{mig_path_apply}",
+            params={"confirmation": "APPLY MIGRATION"},
             timeout=10,
         )
         duration = (time.time() - mig_apply_start) * 1000
@@ -123,8 +128,10 @@ class MigrationMixin(AdminMixinBase):
             )
             return
         mig_rollback_start = time.time()
+        # Legacy route expects the confirmation as a query parameter.
         resp = session.post(
             f"{self.ctx.base_url}{mig_path_rollback}",
+            params={"confirmation": "ROLLBACK MIGRATION"},
             timeout=10,
         )
         duration = (time.time() - mig_rollback_start) * 1000
@@ -226,6 +233,7 @@ class MigrationMixin(AdminMixinBase):
         rb_start = time.time()
         resp = session.post(
             f"{self.ctx.base_url}{mig_rollback}",
+            json={"confirmation": "ROLLBACK MIGRATION"},
             timeout=10,
         )
         duration = (time.time() - rb_start) * 1000

@@ -88,10 +88,12 @@ from .channels import (
     create_channel,
     create_category,
     get_channel,
+    channel_row_visible,
     channel_exists,
     get_channel_conversation_id,
     ensure_channel_conversation,
     get_channel_by_conversation,
+    get_channels_by_conversations,
     get_channels,
     update_channel,
     delete_channel,
@@ -108,6 +110,7 @@ from .roles import (
 from .members import (
     add_member,
     get_member,
+    is_timed_out,
     get_members,
     get_member_user_ids,
     get_all_shared_member_ids,
@@ -177,6 +180,7 @@ from .permissions import (
     delete_channel_override,
     has_permission,
     get_permissions,
+    get_channel_view_user_ids,
     require_permission,
 )
 
@@ -195,10 +199,12 @@ __all__ = [
     "create_channel",
     "create_category",
     "get_channel",
+    "channel_row_visible",
     "channel_exists",
     "get_channel_conversation_id",
     "ensure_channel_conversation",
     "get_channel_by_conversation",
+    "get_channels_by_conversations",
     "get_channels",
     "update_channel",
     "delete_channel",
@@ -213,6 +219,7 @@ __all__ = [
     # Member operations
     "add_member",
     "get_member",
+    "is_timed_out",
     "get_members",
     "get_member_user_ids",
     "get_all_shared_member_ids",
@@ -233,6 +240,7 @@ __all__ = [
     # Permission checks
     "has_permission",
     "get_permissions",
+    "get_channel_view_user_ids",
     "require_permission",
     # Invite operations
     "create_invite",
@@ -343,6 +351,15 @@ __all__ = [
 
 _manager: Optional[ServersManager] = None
 _setup_complete = False
+
+
+def is_setup() -> bool:
+    """True once :func:`setup` has installed the manager.
+
+    Lets fan-out code tell "no servers store at all" (the actor cannot be in a
+    server channel) apart from "the store exists but the lookup failed".
+    """
+    return bool(_setup_complete and _manager is not None)
 
 
 def backfill_default_role_permissions(db: Any) -> int:

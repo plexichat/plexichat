@@ -11,6 +11,8 @@ import time
 from fastapi.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Receive, Send, Scope, Message
 
+from .request_context import cached_client_ip
+
 
 def _get_logger():
     """Get the logger module dynamically to ensure we use the configured instance."""
@@ -71,12 +73,13 @@ def _log_info(msg: str):
     if logger:
         try:
             logger.info(msg)
-        except RuntimeError as e:
-            print(f"[LOGGING MIDDLEWARE] RuntimeError: {e}")
-        except Exception as e:
-            print(f"[LOGGING MIDDLEWARE] Exception: {e}")
-    else:
-        print(f"[LOGGING MIDDLEWARE] Logger not available: {msg}")
+        except Exception:
+            # Access logging is best-effort: a logger failure must never fall
+            # back to stdout. stdout is captured by gunicorn/uvicorn and shipped
+            # to log collectors, and ``msg`` carries request data (method,
+            # path and client IP). Fail closed instead of leaking it, matching
+            # the other _log_* helpers.
+            pass
 
 
 def _log_warning(msg: str):
@@ -101,6 +104,51 @@ def _log_error(msg: str):
 
 # Skip logging for these paths to reduce noise
 SKIP_PATHS = frozenset(["/api/v1/health", "/health", "/favicon.ico"])
+
+
+def _safe_log_path(scope: Scope, raw_path: str) -> str:
+    """Return a request path that is safe to persist in the access log.
+
+    ``scope["path"]`` is the *resolved* path. Routes that carry a credential
+    in a path segment -- most notably ``POST /webhooks/{webhook_id}/{token}``,
+    whose ``token`` segment is a live webhook secret -- would otherwise write
+    that secret to ``latest.log`` on every execution. Starlette records the
+    matched route template (each parameter replaced by ``{name}``) in
+    ``scope["route"]``; use it whenever routing metadata is available, exactly
+    as the telemetry branch in ``send_wrapper`` already does. When routing
+    metadata is absent, redact the credential-bearing segment of webhook
+    execution paths rather than logging it verbatim.
+    """
+    route = scope.get("route")
+    if route is not None:
+        template = getattr(route, "path_format", None) or getattr(route, "path", None)
+        if isinstance(template, str) and template:
+            return template
+    # No route metadata (e.g. a 404, or a path served by the SPA ASGI
+    # middleware): still never emit a credential carried in a path segment.
+    parts = raw_path.split("/")
+    if len(parts) >= 3 and parts[-3] == "webhooks":
+        return "/".join(parts[:-1]) + "/{token}"
+    # ``/invite/{code}`` is redirected by StaticClientMiddleware (no FastAPI
+    # route metadata), so its code would otherwise be written verbatim to the
+    # access log on every join-link visit. The code is a bearer credential.
+    if len(parts) >= 3 and parts[-2] == "invite":
+        return "/".join(parts[:-1]) + "/{code}"
+    # ``/features/push/tokens/{token_value}`` carries a live push token in the
+    # final segment. AuthenticationMiddleware logs failed-auth paths BEFORE the
+    # router runs, so no ``scope["route"]`` metadata is available there; mask
+    # the segment directly so a rejected request cannot write the credential to
+    # the log sink (same fail-closed class as the webhook/invite rules above).
+    if len(parts) >= 4 and parts[-3] == "push" and parts[-2] == "tokens":
+        return "/".join(parts[:-1]) + "/{token_value}"
+    # ``/applications/interactions/{interaction_token}/callback`` is anonymous:
+    # the interaction token in the path is the sole bearer credential the
+    # caller presents. AuthenticationMiddleware logs paths BEFORE routing, so
+    # no route template is available there; mask the token segment directly
+    # instead of writing a live credential to the sink (CWE-532).
+    if len(parts) >= 4 and parts[-3] == "interactions" and parts[-1] == "callback":
+        return "/".join(parts[:-2]) + "/{interaction_token}/callback"
+    return raw_path
 
 
 class LoggingMiddleware:
@@ -130,6 +178,12 @@ class LoggingMiddleware:
         method = scope.get("method", "UNKNOWN")
         path = scope.get("path", "/")
 
+        # Skip high-volume health/favicon probes before doing ANY per-request
+        # work: they must not pay for trusted-proxy parsing or a DB reset.
+        if path in SKIP_PATHS:
+            await self.app(scope, receive, send)
+            return
+
         # Get client IP. M1: use the trusted-proxy-aware extractor so the IP
         # logged here matches what authentication/rate-limiting record (raw
         # ``scope["client"]`` logs the reverse-proxy address instead).
@@ -138,17 +192,15 @@ class LoggingMiddleware:
 
             from src.utils.net import get_client_ip
 
-            client_ip = get_client_ip(cast(Dict[str, Any], scope)) or "unknown"
+            # IP blocking and authentication visit this scope too; reuse the
+            # trusted-proxy result instead of parsing X-Forwarded-For again.
+            client_ip = (
+                cached_client_ip(cast(Dict[str, Any], scope), resolver=get_client_ip)
+                or "unknown"
+            )
         except Exception:
             client = scope.get("client")
             client_ip = client[0] if client else "unknown"
-
-        # Check if we should log this request
-        should_log = path not in SKIP_PATHS
-
-        if not should_log:
-            await self.app(scope, receive, send)
-            return
 
         # Reset DB metrics for the new request context
         try:
@@ -181,8 +233,12 @@ class LoggingMiddleware:
                     end_time = time.perf_counter()
                     duration_ms = (end_time - start_time) * 1000
 
-                    # Generate and write log message in a threadpool to avoid HDD bottlenecks
-                    log_msg = f"{method} {path} - {status_code} - {duration_ms:.2f}ms - {client_ip}"
+                    # Generate and write log message in a threadpool to avoid HDD bottlenecks.
+                    # Use a sanitized path, NOT the resolved path: webhook tokens and
+                    # other credentials live in path segments and must never be
+                    # written to the access log.
+                    log_path = _safe_log_path(scope, path)
+                    log_msg = f"{method} {log_path} - {status_code} - {duration_ms:.2f}ms - {client_ip}"
 
                     def write_log():
                         if status_code >= 500:
@@ -242,7 +298,7 @@ class LoggingMiddleware:
             end_time = time.perf_counter()
             duration_ms = (end_time - start_time) * 1000
             _log_error(
-                f"{method} {path} - ERROR - {duration_ms:.2f}ms - {client_ip} - "
-                f"{type(e).__name__}"
+                f"{method} {_safe_log_path(scope, path)} - ERROR - "
+                f"{duration_ms:.2f}ms - {client_ip} - {type(e).__name__}"
             )
             raise

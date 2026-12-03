@@ -9,11 +9,13 @@ from fastapi import HTTPException, Depends, status
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
+from src.api.routes.users.helpers import require_user_token
 from src.api.schemas.relationships import (
     FriendRequestCreate,
     RelationshipResponse,
 )
 from src.api.schemas.common import SnowflakeID, SuccessResponse
+from src.core.security.hardening import parse_id
 from src.core.relationships.exceptions import (
     AlreadyFriendsError,
     FriendRequestExistsError,
@@ -30,7 +32,9 @@ import utils.logger as logger
 # Maximum friend requests a single user may send per rolling minute.
 FRIEND_REQUEST_RATE_LIMIT = 10
 
-# Setting key consulted on the recipient's profile. Absent/unreadable → open.
+# Setting key consulted on the recipient's profile. An *absent* flag means the
+# user never opted out, so it stays open; an *unreadable* flag is a failed
+# privacy check and must deny (see _recipient_accepts_friend_requests).
 ALLOW_FRIEND_REQUESTS_SETTING_KEY = "allow_friend_requests"
 
 # Stored values treated as "not accepting friend requests".
@@ -40,24 +44,38 @@ _FRIEND_REQUESTS_DISABLED_VALUES = frozenset(
 
 
 def _recipient_accepts_friend_requests(recipient_id: int) -> bool:
-    """Best-effort read of the recipient's allow_friend_requests flag.
+    """Read the recipient's allow_friend_requests flag, failing CLOSED.
 
-    Defaults to open (accepting) when the settings module is unavailable,
-    the flag is unset, or the lookup fails — matching the historical
-    behaviour. Never raises.
+    An unset flag (``None``) means the user never recorded an opt-out, so
+    requests are allowed. Every error path — settings module unavailable,
+    lookup raising, or a corrupt value — denies the request instead of
+    silently delivering it to a recipient whose preference we cannot read.
+    Never raises.
     """
     try:
         settings = api.get_settings()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"Friend-request privacy check unavailable: {e}")
-        return True
+    except Exception as e:
+        logger.warning(f"Friend-request privacy check unavailable: {e}")
+        return False
     if settings is None:
-        return True
+        logger.warning(
+            "Friend-request privacy check unavailable: settings module not wired"
+        )
+        return False
+    # The settings dependency is wired either as the SettingsManager instance
+    # (``.get``) or as the ``src.core.settings`` module facade
+    # (``.get_setting``). Support both rather than treating a shape mismatch
+    # as a denial-worthy lookup failure.
     try:
-        raw = settings.get(recipient_id, ALLOW_FRIEND_REQUESTS_SETTING_KEY)
-    except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"Friend-request privacy lookup failed for {recipient_id}: {e}")
-        return True
+        if hasattr(settings, "get"):
+            raw = settings.get(recipient_id, ALLOW_FRIEND_REQUESTS_SETTING_KEY)
+        elif hasattr(settings, "get_setting"):
+            raw = settings.get_setting(recipient_id, ALLOW_FRIEND_REQUESTS_SETTING_KEY)
+        else:
+            raise AttributeError("settings dependency has no setting reader")
+    except Exception as e:
+        logger.warning(f"Friend-request privacy lookup failed for {recipient_id}: {e}")
+        return False
     if raw is None:
         return True
     if isinstance(raw, bool):
@@ -65,12 +83,36 @@ def _recipient_accepts_friend_requests(recipient_id: int) -> bool:
     return str(raw).strip().lower() not in _FRIEND_REQUESTS_DISABLED_VALUES
 
 
-async def _check_friend_request_rate_limit(user_id: int) -> None:
-    """Throttle friend-request submission per user (best-effort).
+def _rate_limiter_unavailable() -> HTTPException:
+    """Uniform 503 for a friend-request limiter we cannot trust.
 
-    Reuses the shared rate-limit manager used elsewhere (reports, feedback).
-    If it cannot be initialised we skip the check rather than blocking
-    legitimate requests.
+    Friend requests deliver a message to another user, so an unenforced limit
+    is an abuse primitive (harassment/spam), not a degraded nicety. Every path
+    that cannot establish or spend the shared counter must deny with the same
+    opaque 503 rather than silently waving the request through.
+    """
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "error": {
+                "code": 503,
+                "message": "Friend requests are temporarily unavailable",
+            }
+        },
+    )
+
+
+async def _check_friend_request_rate_limit(user_id: int) -> None:
+    """Throttle friend-request submission per user in the shared store.
+
+    This limiter fails CLOSED. The previous version returned (allowing the
+    send) whenever the limiter could not be set up or the counter update
+    raised, which turned any store outage into an unbounded friend-request
+    flood. Report and feedback submission use the same fail-closed contract.
+
+    The budget is spent with a single atomic increment. The former
+    check-then-increment pair let concurrent requests all observe the same
+    sub-limit count and then each push the counter past the budget.
     """
     try:
         import src.core.ratelimit as ratelimit
@@ -79,30 +121,29 @@ async def _check_friend_request_rate_limit(user_id: int) -> None:
         if not ratelimit.is_setup():
             ratelimit.setup(storage_backend=MemoryStorage(), enable_global_limit=False)
         manager = ratelimit.get_manager()
-    except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"Friend-request rate limit unavailable, skipping check: {e}")
-        return
+    except Exception as exc:
+        logger.error("Friend-request rate limiter unavailable: %s", exc)
+        raise _rate_limiter_unavailable() from exc
 
     now_seconds = int(time.time())
     minute_window = now_seconds - (now_seconds % 60)
     key = f"friend_requests:send:minute:{user_id}:{minute_window}"
     try:
-        count = await manager.aincrement_custom_usage(key, "count", 0, ttl=120)
-        if count >= FRIEND_REQUEST_RATE_LIMIT:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": {
-                        "code": 429,
-                        "message": "Too many friend requests sent. Please slow down.",
-                    }
-                },
-            )
-        await manager.aincrement_custom_usage(key, "count", 1, ttl=120)
-    except HTTPException:
-        raise
-    except Exception as e:  # pragma: no cover - defensive
-        logger.debug(f"Friend-request rate limit increment failed: {e}")
+        count = await manager.aincrement_custom_usage(key, "count", 1, ttl=120)
+    except Exception as exc:
+        logger.error("Friend-request rate-limit spend failed: %s", exc)
+        raise _rate_limiter_unavailable() from exc
+
+    if count > FRIEND_REQUEST_RATE_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": {
+                    "code": 429,
+                    "message": "Too many friend requests sent. Please slow down.",
+                }
+            },
+        )
 
 
 class FriendRequestMixin:
@@ -116,6 +157,7 @@ class FriendRequestMixin:
 
         Creates a pending friend request to the specified user.
         """
+        require_user_token(current_user)
         relationships = api.get_relationships()
         auth = api.get_auth()
         if not relationships:
@@ -132,7 +174,7 @@ class FriendRequestMixin:
 
         try:
             try:
-                target_id = int(body.user_id)
+                target_id = parse_id(body.user_id, "user_id")
             except (ValueError, TypeError):
                 logger.warning(
                     f"User {current_user.user_id} provided invalid target ID: {body.user_id}"
@@ -344,6 +386,7 @@ class FriendRequestMixin:
 
         Accepts a pending friend request from the specified user.
         """
+        require_user_token(current_user)
         relationships = api.get_relationships()
         auth = api.get_auth()
         presence = api.get_presence()
@@ -361,7 +404,7 @@ class FriendRequestMixin:
 
         try:
             try:
-                sender_id = int(user_id)
+                sender_id = parse_id(user_id, "user_id")
             except (ValueError, TypeError):
                 logger.warning(
                     f"User {current_user.user_id} provided invalid sender ID: {user_id}"
@@ -372,19 +415,19 @@ class FriendRequestMixin:
                 )
 
             try:
-                pending = relationships.get_pending_requests_incoming(
-                    current_user.user_id
+                # Resolve the request with a single indexed lookup on the
+                # (sender, recipient) pair. The previous approach fetched and
+                # converted every incoming request just to scan for a matching
+                # sender — unnecessary work on accounts with a full inbox, and
+                # all of it discarded except one id. The manager's accept call
+                # below still re-validates ownership and block state.
+                pending_row = relationships._get_pending_request(
+                    sender_id, current_user.user_id
                 )
-                request_id = None
-
-                for r in pending:
-                    if r.sender_id == sender_id:
-                        request_id = r.id
-                        break
-
-                if not request_id:
+                if not pending_row:
                     logger.warning(
-                        f"Friend request from user {sender_id} not found for user {current_user.user_id}. Pending senders: {[r.sender_id for r in pending]}"
+                        f"Friend request from user {sender_id} not found for user "
+                        f"{current_user.user_id}"
                     )
                     raise HTTPException(
                         status_code=404,
@@ -397,7 +440,7 @@ class FriendRequestMixin:
                     )
 
                 result = relationships.accept_friend_request(
-                    current_user.user_id, request_id
+                    current_user.user_id, pending_row["id"]
                 )
             except HTTPException:
                 raise

@@ -6,13 +6,75 @@ Handles outbound joins, inbound requests, traffic tracking, and health checks.
 
 import json
 import logging
+import os
+import re
 import secrets
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from src.core.admin.logging import AdminLogEntry
+from src.core.security.hardening import HardeningViolation, require_identifier
+from src.core.webhooks.url_safety import redact_url
+
+from .validation import (
+    bound_direction,
+    bound_id,
+    bound_message_count,
+    bound_pagination,
+    bound_text,
+    validate_nonce,
+    validate_room_payload,
+    validate_shared_key,
+    validate_timestamp,
+)
+
+# This module logs through a plain ``logging.getLogger(__name__)`` logger, not
+# ``AppLogger``, so it never receives the on-disk ``SanitizingFilter``. Among
+# its call sites, ``send_join_request``/``send_message`` log ``result["error"]``
+# from ``_post_signed`` -- text derived from an outbound call to a (semi-trusted,
+# possibly hostile) remote instance and from exception messages. That value is
+# not run through any control-character validation, so a U+0085 (NEL),
+# U+2028/U+2029 or bidi control can forge extra entries in the captured
+# disk/SIEM log (CWE-117). Install the same sink-level guard ``AppLogger`` uses
+# so every line from this module -- including messages built from exception
+# text -- is neutralised. The guard escapes control characters visibly rather
+# than dropping them, keeping audit content readable.
+from src.utils.common_utils.utils.logger.core import SanitizingFilter
 
 logger = logging.getLogger(__name__)
+
+# Keyset cursor: ``"<created_at>:<id>"``, the pair the caller already sees on
+# every returned row. Parsed and bounded here so a hostile cursor is rejected
+# before it can reach SQL; a cursor that fails any check is a 400, never a
+# silently-widened page.
+_CURSOR_PART = re.compile(r"[0-9]{1,19}")
+_MAX_CURSOR_COMPONENT = 2**63 - 1
+
+# Every forwarded artifact op fans out to all active federation links. Keep
+# traffic-accounting statements bounded per op instead of issuing one
+# INSERT + UPDATE per peer.
+_TRAFFIC_BATCH_SIZE = 64
+
+# Every forwarded artifact op fans out to all active federation links. Resolve
+# the whole link set with one bounded ``IN`` query per chunk instead of issuing
+# ``get_connection`` (one SELECT + one AEAD decrypt) once per peer.
+_CONNECTION_LOOKUP_CHUNK_SIZE = 500
+
+
+def _parse_connection_cursor(before: Any) -> Tuple[int, int]:
+    """Return ``(created_at, id)`` for a keyset cursor, or raise."""
+    if not isinstance(before, str) or len(before) > 64:
+        raise HardeningViolation("invalid connection cursor")
+    parts = before.split(":")
+    if len(parts) != 2 or not all(_CURSOR_PART.fullmatch(p) for p in parts):
+        raise HardeningViolation("invalid connection cursor")
+    created_at, row_id = int(parts[0]), int(parts[1])
+    if created_at > _MAX_CURSOR_COMPONENT or row_id > _MAX_CURSOR_COMPONENT:
+        raise HardeningViolation("invalid connection cursor")
+    return created_at, row_id
+
+
+logger.addFilter(SanitizingFilter())
 
 # Inbound route paths on the REMOTE instance that this instance POSTs to.
 # Mirrors the routes registered in ``src/api/routes/federation.py``.
@@ -22,6 +84,22 @@ FEDERATION_MESSAGE_PATH = "/api/v1/federation/message"
 
 class RemoteURLBlockedError(ValueError):
     """A remote federation URL failed SSRF validation (scheme/private IP)."""
+
+
+def _reject_url_credentials(remote_url: str) -> None:
+    """Refuse userinfo embedded in a remote URL before it is stored or echoed.
+
+    ``create_connection`` persists ``remote_url`` verbatim and the admin read
+    serializers return it through ``redact_secrets``, which does not recognise
+    URL userinfo. A ``https://user:pass@host`` value therefore leaked the
+    credential to every admin with read access and to outbound error logs.
+    Reject it at every entry point without DNS resolution (no resolution oracle).
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(remote_url)
+    if parsed.username or parsed.password:
+        raise RemoteURLBlockedError("remote_url must not embed credentials")
 
 
 def _sign_payload(
@@ -57,6 +135,15 @@ def resolve_remote_target(remote_url: str) -> Tuple[str, str]:
     parsed_scheme = remote_url.split("://", 1)[0].lower() if "://" in remote_url else ""
     if parsed_scheme != "https":
         raise RemoteURLBlockedError("remote_url must use the https scheme")
+    # The shared outbound gate (``parse_outbound_url``) refuses embedded
+    # credentials, but this path called URLValidator directly and skipped that
+    # check. A PlexiJoin remote URL is stored verbatim and echoed back by the
+    # /join/list serializer (and folded into ``remote_instance_id`` from
+    # ``urlparse(url).netloc``), so a ``https://user:pass@host`` value leaks the  # pragma: allowlist secret
+    # secret to every admin with read access and to logs, and re-sends it on
+    # each outbound delivery. Refuse it here, before DNS resolution, just like
+    # the shared gate does -- and at creation time too (see create_connection).
+    _reject_url_credentials(remote_url)
     try:
         from src.utils.security import URLValidator
 
@@ -75,6 +162,18 @@ def validate_remote_url(remote_url: str) -> None:
     again and a rebinding host can answer differently the second time.
     """
     resolve_remote_target(remote_url)
+
+
+def _tls_verify() -> Any:
+    """Trust bundle for outbound federation TLS.
+
+    ``httpx``'s default lives in ``certifi`` and is not affected by
+    ``SSL_CERT_FILE``; ``trust_env=False`` additionally discards proxy and CA
+    settings. Deployments (and the self-test's throwaway CA) publish private
+    CAs through ``SSL_CERT_FILE``, so honour it explicitly while still
+    verifying the remote certificate against that bundle.
+    """
+    return os.environ.get("SSL_CERT_FILE") or True
 
 
 def _pinned_target(
@@ -136,19 +235,32 @@ class PlexiJoinManager:
         self, connection_id: int, nonce: str, timestamp: int, max_skew: int = 300
     ) -> bool:
         """Atomically claim a fresh federation nonce within the clock window."""
-        if not nonce or len(nonce) > 256:
+        try:
+            nonce = validate_nonce(nonce)
+            timestamp = validate_timestamp(timestamp)
+        except Exception:
             return False
         now = int(time.time())
-        if abs(now - int(timestamp)) > max_skew:
+        if abs(now - timestamp) > max_skew:
             return False
 
         self._ensure_replay_nonce_table()
         # INSERT OR IGNORE is translated to the PostgreSQL equivalent by the
         # database dialect. Exactly one concurrent request can claim a nonce.
+        #
+        # ``seen_at`` stores the MESSAGE timestamp, not the wall-clock time we
+        # happened to process the request. A signed request is accepted while
+        # its timestamp is within +/- max_skew of "now", so a replay stays valid
+        # until ``timestamp + max_skew``. The cleanup below prunes rows older
+        # than ``now - max_skew``; using the timestamp here makes that boundary
+        # line up exactly with the last instant the signature is still fresh.
+        # Storing the processing time instead let a peer pick a near-future
+        # timestamp: the nonce row was pruned while the timestamp was still
+        # inside the skew window, reopening the request to replay.
         claimed = self.db.insert_or_ignore(
             "plexijoin_replay_nonces",
             ["connection_id", "nonce", "seen_at"],
-            (int(connection_id), nonce, now),
+            (int(connection_id), nonce, timestamp),
         )
         if claimed:
             try:
@@ -179,42 +291,79 @@ class PlexiJoinManager:
         status: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
+        *,
+        decrypt_keys: bool = True,
+        before: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List all outbound federation connections."""
-        query = "SELECT * FROM plexijoin_connections"
-        params = []
+        """List all outbound federation connections.
+
+        ``decrypt_keys=False`` is the read-only/admin path: the admin
+        serializer never emits ``shared_key``, so decrypting one per row is
+        pure work (O(page size) AEAD calls) on a hot endpoint. Callers that
+        actually federate (``artifacts``, outbound transport) keep the default
+        ``True`` and still receive the plaintext key.
+
+        ``before`` is an opt-in keyset cursor: the ``"<created_at>:<id>"`` pair
+        of the last row a caller saw. It replaces the OFFSET walk with a single
+        tuple-range seek on the ``(created_at, id)`` index, so page depth does
+        not change the cost. The OFFSET contract is untouched when it is None.
+        """
+        page, per_page = bound_pagination(page, per_page)
+        where = ""
+        params: List[Any] = []
+        cursor = None
+        if before is not None:
+            cursor = _parse_connection_cursor(before)
 
         if status:
-            query += " WHERE status = ?"
+            where = " WHERE status = ?"
             params.append(status)
 
-        query += " ORDER BY created_at DESC"
+        # Count the rows directly. The old code wrapped a full
+        # ``SELECT ... ORDER BY created_at DESC`` in a derived table, so the
+        # database sorted every matching row just to count it. The ORDER BY
+        # belongs on the page query only; with the (status, created_at) index
+        # the count is an index-only scan.
+        total = self.db.fetch_one(
+            "SELECT COUNT(*) AS total FROM plexijoin_connections" + where, params
+        )["total"]
 
-        # The alias is not optional: PostgreSQL rejects a derived table
-        # without one ("subquery in FROM must have an alias"), and this
-        # query backs both the admin list endpoint and the connection lookup
-        # every signed inbound request authenticates through.
-        count_query = f"SELECT COUNT(*) as total FROM ({query}) AS sub"
-        total = self.db.fetch_one(count_query, params)["total"]
-
-        query += " LIMIT ? OFFSET ?"
-        params.extend([per_page, (page - 1) * per_page])
-
-        connections = self.db.fetch_all(query, params)
-        # CORRECTNESS FIX: decrypt shared_key for every returned
-        # connection so dashboards / federation handlers always see
-        # the plaintext key (matches ``get_connection``).
-        materialized = [self._materialize_connection(c) for c in connections]
+        if cursor is not None:
+            # Tuple comparison matches the ``(created_at, id)`` index, so the
+            # seek lands directly on the continuation point; the ``id`` half
+            # keeps rows with equal ``created_at`` ordered and non-overlapping.
+            query = (
+                "SELECT * FROM plexijoin_connections"
+                + (where + " AND " if where else " WHERE ")
+                + "(created_at, id) < (?, ?)"
+                + " ORDER BY created_at DESC, id DESC LIMIT ?"
+            )
+            connections = self.db.fetch_all(
+                query, [*params, cursor[0], cursor[1], per_page]
+            )
+        else:
+            query = (
+                "SELECT * FROM plexijoin_connections"
+                + where
+                + " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+            )
+            connections = self.db.fetch_all(
+                query, [*params, per_page, (page - 1) * per_page]
+            )
+        if decrypt_keys:
+            connections = [self._materialize_connection(c) for c in connections]
 
         return {
-            "connections": materialized,
+            "connections": connections,
             "total": total,
             "page": page,
             "per_page": per_page,
             "pages": (total + per_page - 1) // per_page,
         }
 
-    def get_connection(self, connection_id: int) -> Optional[Dict[str, Any]]:
+    def get_connection(
+        self, connection_id: int, *, decrypt_keys: bool = True
+    ) -> Optional[Dict[str, Any]]:
         """Get a specific connection by ID.
 
         CORRECTNESS FIX: the previous implementation returned the
@@ -225,15 +374,70 @@ class PlexiJoinManager:
         forwarded to the remote instance which could not decrypt it
         because the key was never written into a shared message).
         We now materialise the decrypted ``shared_key`` here so
-        callers always see the plaintext they expect.
+        callers always see the plaintext they expect. Read-only callers (the
+        admin GET endpoints, which never emit the key) can pass
+        ``decrypt_keys=False`` to skip that work and the crypto dependency.
         """
+        connection_id = bound_id(connection_id, "connection_id")
         row = self.db.fetch_one(
             "SELECT * FROM plexijoin_connections WHERE id = ?",
             (connection_id,),
         )
         if row is None:
             return None
-        return self._materialize_connection(row)
+        if decrypt_keys:
+            return self._materialize_connection(row)
+        # Read-only/admin path: no shared_key is emitted, so skip the AEAD
+        # decrypt entirely (see ``list_connections``).
+        return row
+
+    def get_connections_bulk(self, connection_ids) -> Dict[int, Dict[str, Any]]:
+        """Resolve many federation connections in bounded ``IN`` chunks.
+
+        ``HttpFederationTransport`` fans every artifact op/event out to all
+        active links. Calling :meth:`get_connection` once per link issued one
+        ``SELECT ... WHERE id = ?`` (plus one AEAD decrypt) for each peer, so a
+        single op cost N round trips for N links. This helper collapses that to
+        ``ceil(N / _CONNECTION_LOOKUP_CHUNK_SIZE)`` queries while keeping every
+        bind list below the backend parameter ceiling.
+
+        Malformed ids are skipped exactly as in ``record_traffic_batch``. Rows
+        are keyed by their own id, but a row outside the requested set is
+        discarded (fail closed): a caller can never widen the fan-out by asking
+        for one id and receiving another. A chunk whose read fails simply
+        contributes no connections, mirroring the old per-id ``None`` on error
+        so a transient store outage cannot break the delivery loop.
+        """
+        ids: List[int] = []
+        for value in connection_ids or []:
+            try:
+                ids.append(bound_id(value, "connection_id"))
+            except HardeningViolation:
+                continue
+        requested = set(ids)
+        by_id: Dict[int, Dict[str, Any]] = {}
+        if not requested:
+            return by_id
+        for start in range(0, len(ids), _CONNECTION_LOOKUP_CHUNK_SIZE):
+            chunk = ids[start : start + _CONNECTION_LOOKUP_CHUNK_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            try:
+                rows = self.db.fetch_all(
+                    f"SELECT * FROM plexijoin_connections WHERE id IN ({placeholders})",
+                    tuple(chunk),
+                )
+            except Exception as exc:  # pragma: no cover - transient store
+                logger.debug("plexijoin: bulk connection lookup failed: %s", exc)
+                continue
+            for row in rows or []:
+                try:
+                    cid = bound_id(row["id"], "connection_id")
+                except (HardeningViolation, KeyError, TypeError):
+                    continue
+                if cid not in requested:  # fail closed: never widen the fan-out
+                    continue
+                by_id[cid] = self._materialize_connection(dict(row))
+        return by_id
 
     def _materialize_connection(self, row: Dict[str, Any]) -> Dict[str, Any]:
         """Decrypt the shared_key in-place for a connection row."""
@@ -264,6 +468,20 @@ class PlexiJoinManager:
         user_agent: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a new outbound federation connection."""
+        remote_instance_id = cast(
+            str,
+            bound_text(remote_instance_id, "remote_instance_id", 128, required=True),
+        )
+        remote_url = cast(
+            str, bound_text(remote_url, "remote_url", 2048, required=True)
+        )
+        # The admin create route does not run the /Join/request URL gate, and
+        # the read serializers cannot redact URL userinfo. Refuse it here so a
+        # credential can never be persisted and echoed to admins or logs.
+        _reject_url_credentials(remote_url)
+        shared_key = validate_shared_key(shared_key)
+        note = bound_text(note, "note", 500)
+        admin_id = bound_id(admin_id, "admin_id")
         now_ms = int(time.time() * 1000)
         encrypted_key = self._encrypt_key(shared_key)
 
@@ -315,6 +533,7 @@ class PlexiJoinManager:
         connection = self.get_connection(connection_id)
         if not connection:
             return False
+        connection_id = bound_id(connection_id, "connection_id")
 
         self.db.execute(
             "DELETE FROM plexijoin_connections WHERE id = ?",
@@ -362,7 +581,12 @@ class PlexiJoinManager:
             return {"success": False, "error": str(e)}
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
+            ) as client:
                 # Connect to the address the validator approved, not the
                 # hostname: a rebinding remote must not be able to answer with
                 # a different (internal) address for the actual request.
@@ -395,6 +619,7 @@ class PlexiJoinManager:
         request from the remote instance is approved, so fresh/pending
         connections no longer dead-end in ``pending``.
         """
+        connection_id = bound_id(connection_id, "connection_id")
         now_ms = int(time.time() * 1000)
         cursor = self.db.execute(
             """
@@ -417,6 +642,7 @@ class PlexiJoinManager:
         per_page: int = 50,
     ) -> Dict[str, Any]:
         """List inbound federation requests."""
+        page, per_page = bound_pagination(page, per_page)
         query = "SELECT * FROM plexijoin_inbound_requests"
         params = []
 
@@ -457,6 +683,15 @@ class PlexiJoinManager:
         key. This is the ONLY production path that inserts into
         ``plexijoin_inbound_requests``.
         """
+        remote_instance_id = cast(
+            str,
+            bound_text(remote_instance_id, "remote_instance_id", 128, required=True),
+        )
+        remote_url = cast(
+            str, bound_text(remote_url, "remote_url", 2048, required=True)
+        )
+        requested_by = bound_text(requested_by, "requested_by", 128)
+        note = bound_text(note, "note", 500)
         now_ms = int(time.time() * 1000)
         row_id = (
             self.db.table("plexijoin_inbound_requests")
@@ -538,6 +773,7 @@ class PlexiJoinManager:
         user_agent: Optional[str],
     ) -> Dict[str, Any]:
         """Atomically move a pending inbound request to ``new_status``."""
+        request_id = bound_id(request_id, "request_id")
         now_ms = int(time.time() * 1000)
 
         cursor = self.db.execute(
@@ -588,30 +824,36 @@ class PlexiJoinManager:
     # === Status & Analytics ===
 
     def get_status_summary(self) -> Dict[str, Any]:
-        """Get federation health summary."""
-        active = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_connections WHERE status = 'active'"
-        )["count"]
+        """Get federation health summary.
 
-        broken = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_connections WHERE status = 'broken'"
-        )["count"]
-
-        pending_requests = self.db.fetch_one(
-            "SELECT COUNT(*) as count FROM plexijoin_inbound_requests WHERE status = 'pending'"
-        )["count"]
-
+        All four metrics are unconditional aggregates over the same three
+        federation tables. Fetching them as four separate ``SELECT``s made
+        every hit of ``GET /plexijoin/status`` pay four sequential database
+        round trips. Resolve them in one statement with scalar subqueries:
+        each subquery keeps the exact predicate of its former standalone
+        query (including the 24-hour traffic window), so neither the values
+        nor their types change. A scalar-subquery SELECT yields exactly one
+        row even when every table is empty, preserving the old ``COUNT`` /
+        ``COALESCE(SUM(...), 0)`` results on an empty store.
+        """
         today_start = int(time.time() * 1000) - (24 * 60 * 60 * 1000)
-        messages_today = self.db.fetch_one(
-            "SELECT COALESCE(SUM(message_count), 0) as total FROM plexijoin_traffic_log WHERE recorded_at >= ?",
+        row = self.db.fetch_one(
+            """SELECT
+                 (SELECT COUNT(*) FROM plexijoin_connections
+                  WHERE status = 'active') AS active_connections,
+                 (SELECT COUNT(*) FROM plexijoin_connections
+                  WHERE status = 'broken') AS broken_connections,
+                 (SELECT COUNT(*) FROM plexijoin_inbound_requests
+                  WHERE status = 'pending') AS pending_requests,
+                 (SELECT COALESCE(SUM(message_count), 0) FROM plexijoin_traffic_log
+                  WHERE recorded_at >= ?) AS messages_today""",
             (today_start,),
-        )["total"]
-
+        )
         return {
-            "active_connections": active,
-            "broken_connections": broken,
-            "pending_requests": pending_requests,
-            "messages_today": messages_today,
+            "active_connections": row["active_connections"],
+            "broken_connections": row["broken_connections"],
+            "pending_requests": row["pending_requests"],
+            "messages_today": row["messages_today"],
         }
 
     def get_traffic_data(
@@ -638,6 +880,56 @@ class PlexiJoinManager:
 
         return rows
 
+    def record_traffic_batch(
+        self,
+        connection_ids: List[int],
+        direction: str,
+        message_count: int,
+    ) -> int:
+        """Record one forwarded op's traffic across many links in bounded writes.
+
+        ``FederationArtifactBridge`` used to call ``record_traffic`` once per
+        active federation link for every artifact op/event. Each call issued a
+        traffic-log INSERT plus a connection UPDATE, so one op cost 2*N round
+        trips for N peers. Group the ids into bounded chunks: the log rows go
+        out through one ``execute_many`` per chunk and the counters move with a
+        single ``UPDATE ... WHERE id IN (...)`` per chunk, keeping the parameter
+        list capped well below any backend limit. The per-peer method remains
+        for callers that only have one link.
+        """
+        ids: List[int] = []
+        for value in connection_ids:
+            try:
+                ids.append(bound_id(value, "connection_id"))
+            except HardeningViolation:
+                continue
+        if not ids:
+            return 0
+        direction = bound_direction(direction)
+        message_count = bound_message_count(message_count)
+        now_ms = int(time.time() * 1000)
+        column = require_identifier(
+            "messages_in" if direction == "inbound" else "messages_out", "column"
+        )
+
+        for start in range(0, len(ids), _TRAFFIC_BATCH_SIZE):
+            chunk = ids[start : start + _TRAFFIC_BATCH_SIZE]
+            self.db.execute_many(
+                """
+                INSERT INTO plexijoin_traffic_log
+                (connection_id, direction, message_count, recorded_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(cid, direction, message_count, now_ms) for cid in chunk],
+            )
+            placeholders = ", ".join("?" for _ in chunk)
+            self.db.execute(
+                f"UPDATE plexijoin_connections SET {column} = {column} + ?, "
+                f"last_activity = ? WHERE id IN ({placeholders})",
+                (message_count, now_ms, *chunk),
+            )
+        return len(ids)
+
     def record_traffic(
         self,
         connection_id: int,
@@ -645,6 +937,9 @@ class PlexiJoinManager:
         message_count: int,
     ) -> None:
         """Record traffic for a connection."""
+        connection_id = bound_id(connection_id, "connection_id")
+        direction = bound_direction(direction)
+        message_count = bound_message_count(message_count)
         now_ms = int(time.time() * 1000)
 
         self.db.execute(
@@ -672,7 +967,7 @@ class PlexiJoinManager:
     @staticmethod
     def generate_shared_key() -> str:
         """Generate a cryptographically secure shared key for a connection."""
-        return secrets.token_urlsafe(32)
+        return validate_shared_key(secrets.token_urlsafe(32), require_strong=True)
 
     async def _post_signed(
         self,
@@ -680,6 +975,7 @@ class PlexiJoinManager:
         shared_key: str,
         path: str,
         payload: Dict[str, Any],
+        body_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """POST an HMAC-signed payload to the remote instance.
 
@@ -693,9 +989,17 @@ class PlexiJoinManager:
             remote_url.rstrip("/") + path, hostname, resolved_ip
         )
 
-        body = json.dumps(payload).encode("utf-8")
+        # The route may already hold the exact serialized envelope from its
+        # byte-size gate. Reuse those bytes instead of serializing the large
+        # payload again; direct callers without them keep the same default
+        # json.dumps encoding.
+        body = (
+            body_bytes
+            if body_bytes is not None
+            else json.dumps(payload).encode("utf-8")
+        )
         timestamp = str(int(time.time()))
-        nonce = secrets.token_urlsafe(24)
+        nonce = validate_nonce(secrets.token_urlsafe(24))
         headers = {
             **pin_headers,
             "content-type": "application/json",
@@ -708,7 +1012,12 @@ class PlexiJoinManager:
             shared_key, body, timestamp, nonce
         )
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(
+                timeout=10.0,
+                trust_env=False,
+                verify=_tls_verify(),
+                follow_redirects=False,
+            ) as client:
                 response = await client.post(
                     request_url,
                     content=body,
@@ -731,8 +1040,9 @@ class PlexiJoinManager:
 
         The request is signed with the (pending) connection's shared key —
         the remote verifies the signature against the same key before
-        recording the inbound request.
+        key before recording the inbound request.
         """
+        connection_id = bound_id(connection_id, "connection_id")
         connection = self.get_connection(connection_id)
         if not connection:
             return {"success": False, "error": "Connection not found"}
@@ -760,7 +1070,7 @@ class PlexiJoinManager:
         if not result.get("success"):
             logger.warning(
                 "plexijoin: join request delivery to %s failed: %s",
-                connection["remote_url"],
+                redact_url(connection["remote_url"]),
                 result.get("error"),
             )
         return result
@@ -770,8 +1080,18 @@ class PlexiJoinManager:
         connection_id: int,
         message_type: str,
         payload: Dict[str, Any],
+        body_bytes: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """Send a federated message over an ACTIVE connection and record traffic."""
+        connection_id = bound_id(connection_id, "connection_id")
+        if (
+            body_bytes is None
+            and isinstance(payload, dict)
+            and ("room_id" in payload or "participants" in payload)
+        ):
+            # The route applied the same bound before serializing the envelope;
+            # only re-derive when it did not hand us the serialized bytes.
+            payload = validate_room_payload(payload)
         connection = self.get_connection(connection_id)
         if not connection:
             return {"success": False, "error": "Connection not found"}
@@ -782,12 +1102,23 @@ class PlexiJoinManager:
             }
 
         envelope = {"message_type": message_type, "payload": payload}
-        result = await self._post_signed(
-            connection["remote_url"],
-            connection.get("shared_key") or "",
-            FEDERATION_MESSAGE_PATH,
-            envelope,
-        )
+        # Pass the shared bytes only when the caller supplied them: the common
+        # direct-call path (and its 4-argument test doubles) stays unchanged.
+        if body_bytes is None:
+            result = await self._post_signed(
+                connection["remote_url"],
+                connection.get("shared_key") or "",
+                FEDERATION_MESSAGE_PATH,
+                envelope,
+            )
+        else:
+            result = await self._post_signed(
+                connection["remote_url"],
+                connection.get("shared_key") or "",
+                FEDERATION_MESSAGE_PATH,
+                envelope,
+                body_bytes=body_bytes,
+            )
         # Feed the traffic counters on success so messages_today /
         # get_traffic_data reflect real federated messaging.
         if result.get("success"):

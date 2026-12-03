@@ -11,17 +11,21 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 import src.api as api
 import utils.logger as logger
 
-from src.core.events.snowflakes import stringify_snowflake_ids
-
 from .opcodes import GatewayOpcode, GatewayCloseCode, get_close_message
 from .connection import Connection, ConnectionState
 from .handlers import OpcodeHandler
+from .session import ConnectionCapacityExceeded
+from .boundaries import (
+    bounded_resume_sequence,
+    decode_gateway_frame,
+    validate_parsed_structure,
+)
 from .compression import (
     is_compressed,
     decompress_payload,
-    validate_message_size,
     CompressionError,
 )
+from .frames import FrameLimitExceeded, enforce_frame_size
 
 if TYPE_CHECKING:
     from .dispatcher import GatewayDispatcher
@@ -188,6 +192,10 @@ async def _dispatch_offline_presence(
                 logger.debug(
                     f"presence broadcast member enumeration failed: {member_error}"
                 )
+                # FAIL CLOSED: the two-way block set is authoritative. Without
+                # it no recipient is proven safe, so withhold offline presence
+                # entirely rather than deliver it to a blocked pair.
+                target_user_ids.clear()
 
         # Clear typing indicators and dispatch TYPING_STOP events to the
         # channel members who were actually able to see the typing
@@ -201,7 +209,13 @@ async def _dispatch_offline_presence(
                     from src.core.events.types import EventType
                     from src.api.websocket.handlers.presence import (
                         _get_channel_recipients,
+                        invalidate_typing_audience_cache,
                     )
+
+                    # A disconnect is a presence transition: drop warm typing
+                    # audiences so the TYPING_STOP fan-out below resolves the
+                    # current viewer set instead of replaying a stale one.
+                    invalidate_typing_audience_cache()
 
                     # Dispatch TYPING_STOP for each channel in parallel
                     tasks = []
@@ -232,6 +246,11 @@ async def _dispatch_offline_presence(
             except Exception as e:
                 logger.debug(f"Failed to clear typing on disconnect: {e}")
 
+        # The audience above is a snapshot resolved at disconnect time. Re-check
+        # every recipient LIVE before sending this scope-less frame.
+        from src.api.routes.presence import _presence_recipients_live_authorized
+
+        target_user_ids = _presence_recipients_live_authorized(user_id, target_user_ids)
         if not target_user_ids:
             return
 
@@ -286,11 +305,33 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
     3. Wait for IDENTIFY or RESUME
     4. Handle messages until disconnect
     """
-    await websocket.accept()
-
     # Detect if this is a secure self-test connection
     # Uses centralized validation (is_local + hmac.compare_digest)
     is_selftest = api.is_self_test_request(websocket)
+
+    # CSWSH defense: validate the Origin (and any handshake token) BEFORE the
+    # ASGI upgrade. A cross-site page must never obtain an accepted gateway
+    # socket, even though IDENTIFY still carries the authoritative ticket.
+    from .handshake import HandshakeRejected, close_reason, validate_handshake
+
+    try:
+        validate_handshake(websocket, is_selftest=is_selftest)
+    except HandshakeRejected as exc:
+        # A flood of throttled handshakes must not amplify into a log flood;
+        # keep rejections that are purely rate-limiting at debug level.
+        from .handshake import HANDSHAKE_THROTTLE_CLOSE_CODE
+
+        if exc.close_code == HANDSHAKE_THROTTLE_CLOSE_CODE:
+            logger.debug(f"Throttling gateway handshake: {exc.reason}")
+        else:
+            logger.warning(f"Rejecting gateway handshake: {exc.reason}")
+        try:
+            await websocket.close(code=exc.close_code, reason=close_reason(exc))
+        except Exception as close_error:
+            logger.debug(f"websocket handshake rejection close failed: {close_error}")
+        return
+
+    await websocket.accept()
 
     session_manager, dispatcher, auth_module, presence_module, servers_module = (
         _get_modules()
@@ -304,8 +345,27 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
     )
     # Store is_selftest on connection for handlers to use
     connection.is_selftest = is_selftest
+    # Coalesce the burst of frames a live socket emits (HELLO, ACKs, event
+    # fan-out, resume replay) through one bounded queue + one flush task.
+    connection.enable_batching()
 
-    session_manager.add_connection(connection)
+    try:
+        session_manager.add_connection(connection)
+    except ConnectionCapacityExceeded:
+        # Fail closed at the public boundary: a worker at its hard connection
+        # ceiling refuses the socket instead of pinning an untracked batch
+        # queue and heartbeat task for it. Nothing was registered, so drop the
+        # batcher we just enabled and close with a retry-able code.
+        await connection.stop_batching()
+        logger.warning("Gateway worker at connection capacity; refusing socket")
+        try:
+            await websocket.close(
+                code=int(GatewayCloseCode.RATE_LIMITED),
+                reason=get_close_message(GatewayCloseCode.RATE_LIMITED),
+            )
+        except Exception as close_error:
+            logger.debug(f"capacity rejection close failed: {close_error}")
+        return
     connection.state = ConnectionState.CONNECTED
 
     handler = OpcodeHandler(
@@ -345,6 +405,12 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
     except Exception as e:
         logger.error(f"Gateway error for {connection_id}: {e}")
     finally:
+        # Flush accepted frames before the socket is torn down, then stop the
+        # flush task. This must happen before set_disconnected() so the writer
+        # still considers the connection writable.
+        await connection.flush_outbound()
+        await connection.stop_batching()
+
         # CORRECTNESS FIX: unregister THIS connection from the session manager
         # BEFORE evaluating remaining connections for the offline transition.
         # Previously removal happened after _dispatch_offline_presence, so two
@@ -419,37 +485,51 @@ async def _message_loop(
 
         data: Optional[Dict[str, Any]] = None
         if "text" in message:
-            # Validate text message size
+            # Enforce the byte ceiling on the raw payload BEFORE any decoding,
+            # with a dedicated close code so clients can tell "too big" from
+            # malformed JSON.
             text_data: str = message["text"]
-            if not validate_message_size(text_data.encode("utf-8")):
+            frame_bytes = text_data.encode("utf-8")
+            try:
+                enforce_frame_size(frame_bytes)
+            except FrameLimitExceeded as exc:
                 logger.warning(
-                    f"Connection {connection.connection_id}: message too large"
+                    f"Connection {connection.connection_id}: {exc}; "
+                    f"closing with {int(exc.close_code)}"
                 )
-                await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
+                await _close_connection(connection, exc.close_code)
                 return
             try:
-                data = json.loads(text_data)
-            except json.JSONDecodeError as e:
+                data = decode_gateway_frame(frame_bytes)
+            except ValueError as e:
                 logger.warning(
-                    f"Connection {connection.connection_id}: JSON decode error: {e}, data: {text_data[:200]}"
+                    f"Connection {connection.connection_id}: rejected frame: {e}"
                 )
                 await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
                 return
         elif "bytes" in message:
             raw_bytes: bytes = message["bytes"]
-            # Validate compressed message size before decompression
-            if not validate_message_size(raw_bytes):
+            # Same pre-parse guard for binary frames (compressed or not), so a
+            # zip bomb or oversized raw frame is rejected before decompression.
+            try:
+                enforce_frame_size(raw_bytes)
+            except FrameLimitExceeded as exc:
                 logger.warning(
-                    f"Connection {connection.connection_id}: compressed message too large"
+                    f"Connection {connection.connection_id}: {exc}; "
+                    f"closing with {int(exc.close_code)}"
                 )
-                await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
+                await _close_connection(connection, exc.close_code)
                 return
             if is_compressed(raw_bytes):
                 try:
                     data = decompress_payload(raw_bytes)
                 except CompressionError as e:
+                    # Decompression errors here are size-limit violations
+                    # (zip bomb), so use the same clear close code.
                     logger.warning(f"Connection {connection.connection_id}: {e}")
-                    await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
+                    await _close_connection(
+                        connection, GatewayCloseCode.MESSAGE_TOO_BIG
+                    )
                     return
             else:
                 try:
@@ -472,6 +552,18 @@ async def _message_loop(
         if not isinstance(data, dict):
             logger.warning(
                 f"Connection {connection.connection_id}: message is not a JSON object: {data!r:.200}"
+            )
+            await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
+            return
+
+        # Bound the decoded shape before any handler sees it. A small frame can
+        # still describe a pathologically deep/wide object that blows up the
+        # recursive snowflake stringifier or downstream fan-out.
+        try:
+            validate_parsed_structure(data)
+        except ValueError as exc:
+            logger.warning(
+                f"Connection {connection.connection_id}: rejected frame structure: {exc}"
             )
             await _close_connection(connection, GatewayCloseCode.DECODE_ERROR)
             return
@@ -508,12 +600,17 @@ async def _message_loop(
                         "op": int(GatewayOpcode.DISPATCH),
                         "t": event_type,
                         "s": seq,
-                        "d": stringify_snowflake_ids(event_data),
+                        "d": connection.render_dispatch_data(event_data),
                     }
                 )
 
                 if event_type == "RESUMED":
-                    replay_seq: int = payload.get("seq", 0) if payload else 0
+                    try:
+                        replay_seq = bounded_resume_sequence(
+                            payload.get("seq", 0) if payload else 0
+                        )
+                    except ValueError:
+                        replay_seq = 0
                     await dispatcher.replay_events(connection, replay_seq)
             elif response_op == GatewayOpcode.HEARTBEAT_ACK:
                 await connection.send_json({"op": int(GatewayOpcode.HEARTBEAT_ACK)})
@@ -535,7 +632,7 @@ async def _message_loop(
                 await connection.send_json(
                     {
                         "op": int(response_op),
-                        "d": stringify_snowflake_ids(response_data),
+                        "d": connection.render_dispatch_data(response_data),
                     }
                 )
 
@@ -564,6 +661,9 @@ async def _heartbeat_monitor(
 
 async def _close_connection(connection: Connection, close_code: int) -> None:
     """Close a connection with a specific code."""
+    # Drain queued frames before the close handshake; otherwise a batched
+    # frame could be attempted after the socket is already closed.
+    await connection.flush_outbound()
     connection.set_disconnecting()
     try:
         await connection.websocket.close(

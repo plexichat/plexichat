@@ -27,7 +27,7 @@ Plexichat supports four backend values in `src/core/voice/signaling/sfu/__init__
 
 | Value | Implementation | Transport |
 | --- | --- | --- |
-| `aiortc` | Pure Python in `src/core/voice/signaling/sfu/aiortc_adapter.py` | In-process |
+| `aiortc` | Pure Python in the `src/core/voice/signaling/sfu/aiortc_adapter/` package (`AiortcAdapter` in `adapter.py`) | In-process |
 | `mediasoup-ws` | WebSocket adapter in `src/core/voice/signaling/sfu/mediasoup_ws/` | `wss://` or `ws://` |
 | `mediasoup` | REST adapter in `src/core/voice/signaling/sfu/mediasoup.py` | `https://` or `http://` |
 | `janus` | REST adapter in `src/core/voice/signaling/sfu/janus.py` | `http://` or `https://` |
@@ -75,7 +75,7 @@ voice:
   sfu_backend: "aiortc"
 ```
 
-The adapter is `src/core/voice/signaling/sfu/aiortc_adapter.py`. It raises `SFUConnectionError` at startup if the `aiortc` package is not installed.
+The adapter is the `src/core/voice/signaling/sfu/aiortc_adapter/` package; `AiortcAdapter` is defined in `src/core/voice/signaling/sfu/aiortc_adapter/adapter.py`. It raises `SFUConnectionError` at startup if the `aiortc` package is not installed.
 
 Optional settings forwarded to the adapter:
 
@@ -96,7 +96,7 @@ In `src/core/voice/signaling/manager/base.py`, Plexichat converts `stun_urls` an
 
 ### Deployment considerations
 
-*   Install `aiortc==1.15.0` (`requirements.in:62`). Also install native dependencies for Opus, libsrtp, and libvpx.
+*   Install `aiortc==1.15.0` (`requirements/base.in:113`). Also install native dependencies for Opus, libsrtp, and libvpx.
 *   Reserve UDP ports for media if your firewall restricts outbound traffic.
 *   Monitor CPU during peak voice usage. Move to mediasoup if CPU saturates.
 

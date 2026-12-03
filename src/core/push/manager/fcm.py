@@ -27,8 +27,11 @@ class FcmMixin(PushManagerBase):
         transient error occurred (token left intact).
         """
         if not self._fcm_available:
-            # Log that push would have been sent (for debugging)
-            logger.debug(f"FCM not configured - would send push to {token[:16]}...")
+            # Log that push would have been sent, never the device token. The
+            # token is a bearer credential for the push service and this line
+            # has no credential keyword/key=value shape for the log sanitizer
+            # to mask, so any prefix of it would be written verbatim (CWE-532).
+            logger.debug("FCM not configured - would send push (token omitted)")
             return None
 
         try:
@@ -62,9 +65,9 @@ class FcmMixin(PushManagerBase):
                 or "notregistered" in error_str
                 or "unregistered" in error_str
             ):
-                logger.warning(f"Invalid FCM token: {token[:16]}... - {e}")
+                logger.warning(f"Invalid FCM token (value omitted) - {e}")
                 return False
             # Any other FCM error is transient/auth/config related and must not
             # invalidate an otherwise-valid token.
-            logger.warning(f"FCM push skipped (transient) for {token[:16]}... - {e}")
+            logger.warning(f"FCM push skipped (transient) (token omitted) - {e}")
             return None

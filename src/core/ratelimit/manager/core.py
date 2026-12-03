@@ -10,6 +10,7 @@ from dataclasses import replace
 import re
 from typing import Any, Callable, Dict, List, Optional
 
+from ..exceptions import RateLimitStoreUnavailable
 from ..config import (
     DEFAULT_ROUTE_LIMITS,
     DEFAULT_WEBHOOK_CHANNEL_LIMIT,
@@ -33,6 +34,8 @@ from .bypass import BypassCheck, should_bypass
 from .constants import MAX_ROUTE_KEY_LENGTH
 from .counters import apply_custom_increment
 from .keys import generate_bucket_id, generate_bucket_key
+from .principals import normalise_principal, normalise_resource_id
+from .route_keys import canonicalize_route
 from .results import bucket_from_state, build_result, create_bypass_result
 from .validation import (
     normalise_amount,
@@ -239,6 +242,18 @@ class RateLimitManager:
         """
         cost = normalise_cost(cost)
         unix_now = clock_now()
+        # SECURITY: normalize every identity-derived component *before* it can
+        # reach key generation. A forged user id must not inject extra key
+        # segments, and a client-rotated identifier must not fan out into a
+        # fresh per-request bucket.
+        user_id, ip_address = normalise_principal(user_id, ip_address)
+        resource_id = normalise_resource_id(resource_id)
+        webhook_id = normalise_resource_id(webhook_id)
+        # SECURITY: callers do not always pass a canonical route pattern. The
+        # auth middleware forwards a raw URL path and the decorator embeds
+        # concrete path ids. Normalize here too so a varying path cannot mint a
+        # fresh bucket per request and so the strict route config is found.
+        route = canonicalize_route(route)
         if self._check_bypass(user_id, is_admin, is_internal):
             return self._create_bypass_result(route, unix_now)
 
@@ -258,10 +273,14 @@ class RateLimitManager:
                     )
                 )
 
-        # 2. User or IP limit
-        if user_id is not None and not is_webhook:
+        # 2. User or IP limit.
+        # SECURITY: webhook requests are NOT exempt from this layer. The
+        # per-webhook bucket is keyed only by webhook_id, so a caller can
+        # rotate the id in the URL and open a fresh bucket each time.
+        # Skipping this layer left only the much looser global backstop.
+        if user_id is not None:
             checks.append(self._check_user_limit(user_id, cost, unix_now))
-        elif ip_address is not None and not is_webhook:
+        elif ip_address is not None:
             checks.append(self._check_ip_limit(ip_address, cost, unix_now))
 
         # 3. Route/Resource/Webhook limit
@@ -270,7 +289,13 @@ class RateLimitManager:
             if config.scope == BucketType.RESOURCE and resource_id is not None:
                 checks.append(
                     self._check_resource_limit(
-                        user_id, route, resource_id, config, cost, unix_now
+                        user_id,
+                        ip_address,
+                        route,
+                        resource_id,
+                        config,
+                        cost,
+                        unix_now,
                     )
                 )
             elif config.scope == BucketType.WEBHOOK and webhook_id is not None:
@@ -310,7 +335,18 @@ class RateLimitManager:
             apply_custom_increment(state, field, value, outcome)
 
         self._storage.update_bucket(key, mutate, ttl=ttl)
-        return outcome.get("value", value)
+        # SECURITY: ``apply_custom_increment`` always records the new value
+        # when it runs. A missing outcome means the backend silently skipped
+        # the mutation (unreachable store, unacquirable lock, swallowed
+        # error), so returning ``value`` would report the requested increment
+        # as the authoritative counter and silently disable the caller's
+        # budget (upload bytes, sticker/friend-request quotas, ...). Fail
+        # closed instead, matching the secondary-limit guard in ``atomic``.
+        if "value" not in outcome:
+            raise RateLimitStoreUnavailable(
+                f"rate-limit store did not apply custom counter {key!r}"
+            )
+        return outcome["value"]
 
     def _check_global_limit(
         self,
@@ -367,16 +403,25 @@ class RateLimitManager:
     def _check_resource_limit(
         self,
         user_id: Optional[int],
+        ip_address: Optional[str],
         route: str,
         resource_id: int,
         config: RateLimitConfig,
         cost: int,
         unix_now: float,
     ) -> RateLimitResult:
-        """Check per-resource rate limit."""
+        """Check per-resource rate limit.
+
+        SECURITY: an unauthenticated caller has no ``user_id``, so the IP must
+        scope the bucket. Otherwise every IP shares one resource bucket and a
+        single client can exhaust (or be blocked by) another client's budget.
+        ``generate_bucket_key`` prefers ``user_id`` when present, so an
+        authenticated user's key is unchanged by the extra argument.
+        """
         key = self._generate_bucket_key(
             BucketType.RESOURCE,
             user_id=user_id,
+            ip_address=ip_address,
             route=route,
             resource_id=resource_id,
         )
@@ -485,6 +530,18 @@ class RateLimitManager:
         """
         cost = normalise_cost(cost)
         unix_now = clock_now()
+        # SECURITY: normalize every identity-derived component *before* it can
+        # reach key generation. A forged user id must not inject extra key
+        # segments, and a client-rotated identifier must not fan out into a
+        # fresh per-request bucket.
+        user_id, ip_address = normalise_principal(user_id, ip_address)
+        resource_id = normalise_resource_id(resource_id)
+        webhook_id = normalise_resource_id(webhook_id)
+        # SECURITY: callers do not always pass a canonical route pattern. The
+        # auth middleware forwards a raw URL path and the decorator embeds
+        # concrete path ids. Normalize here too so a varying path cannot mint a
+        # fresh bucket per request and so the strict route config is found.
+        route = canonicalize_route(route)
         if self._check_bypass(user_id, is_admin, is_internal):
             return self._create_bypass_result(route, unix_now)
 
@@ -504,10 +561,14 @@ class RateLimitManager:
                     )
                 )
 
-        # 2. User or IP limit
-        if user_id is not None and not is_webhook:
+        # 2. User or IP limit.
+        # SECURITY: webhook requests are NOT exempt from this layer. The
+        # per-webhook bucket is keyed only by webhook_id, so a caller can
+        # rotate the id in the URL and open a fresh bucket each time.
+        # Skipping this layer left only the much looser global backstop.
+        if user_id is not None:
             checks.append(await self._acheck_user_limit(user_id, cost, unix_now))
-        elif ip_address is not None and not is_webhook:
+        elif ip_address is not None:
             checks.append(await self._acheck_ip_limit(ip_address, cost, unix_now))
 
         # 3. Route/Resource/Webhook limit
@@ -518,7 +579,13 @@ class RateLimitManager:
             if config.scope == BucketType.RESOURCE and resource_id is not None:
                 checks.append(
                     await self._acheck_resource_limit(
-                        user_id, route, resource_id, config, cost, unix_now
+                        user_id,
+                        ip_address,
+                        route,
+                        resource_id,
+                        config,
+                        cost,
+                        unix_now,
                     )
                 )
             elif config.scope == BucketType.WEBHOOK and webhook_id is not None:
@@ -606,16 +673,21 @@ class RateLimitManager:
     async def _acheck_resource_limit(
         self,
         user_id: Optional[int],
+        ip_address: Optional[str],
         route: str,
         resource_id: int,
         config: RateLimitConfig,
         cost: int,
         unix_now: float,
     ) -> RateLimitResult:
-        """Awaitable counterpart of :meth:`_check_resource_limit`."""
+        """Awaitable counterpart of :meth:`_check_resource_limit`.
+
+        Same IP scoping for unauthenticated callers; see the sync form.
+        """
         key = self._generate_bucket_key(
             BucketType.RESOURCE,
             user_id=user_id,
+            ip_address=ip_address,
             route=route,
             resource_id=resource_id,
         )
@@ -681,7 +753,14 @@ class RateLimitManager:
             apply_custom_increment(state, field, value, outcome)
 
         await self._storage.aupdate_bucket(key, mutate, ttl=ttl)
-        return outcome.get("value", value)
+        # See the blocking form: a backend that returns without running the
+        # mutation must not have its requested ``amount`` reported as the
+        # current counter value.
+        if "value" not in outcome:
+            raise RateLimitStoreUnavailable(
+                f"rate-limit store did not apply custom counter {key!r}"
+            )
+        return outcome["value"]
 
     async def areset_bucket(self, bucket_key: str) -> None:
         """Awaitable counterpart of :meth:`reset_bucket`."""

@@ -1,10 +1,140 @@
 import time
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .._shared import (
     StashStorageError,
 )
 from ..stash_manager_protocol import StashManagerProtocol
+
+
+# Bound the ``media_object_id IN (...)`` of the bulk reference-count queries
+# below. A retention pass can touch many media objects at once; chunking keeps
+# every statement under the classic SQLite/PostgreSQL bind-variable cap.
+_REF_COUNT_CHUNK = 500
+
+
+def _strict_int(value: Any) -> Optional[int]:
+    """Return *value* as an int only when it is an unambiguous integer.
+
+    ``bool`` is rejected (it is an ``int`` subclass) and coercion errors are
+    surfaced as ``None`` so callers can fall back to the exact per-item probe
+    rather than binding a laundered value to a different media id.
+    """
+    if isinstance(value, (bool, float)):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _per_item_media_ref_counts(
+    db: Any, media_object_id: Any, item_id: int
+) -> Tuple[int, int]:
+    """Exact, fail-closed per-(item, media) reference counts (legacy path)."""
+    refs = db.fetch_one(
+        "SELECT COUNT(*) AS count FROM stash_items "
+        "WHERE deleted = 0 AND media_object_id = ? AND id <> ?",
+        (media_object_id, item_id),
+    )
+    version_refs = db.fetch_one(
+        "SELECT COUNT(*) AS count FROM stash_versions v "
+        "JOIN stash_items i ON i.id = v.item_id "
+        "WHERE i.deleted = 0 AND v.media_object_id = ? AND v.item_id <> ?",
+        (media_object_id, item_id),
+    )
+    item_count = int(refs["count"]) if refs else 0
+    version_count = int(version_refs["count"]) if version_refs else 0
+    return item_count, version_count
+
+
+def batch_media_reference_counts(
+    db: Any, media_object_ids: List[Any]
+) -> Dict[str, Tuple[int, int]]:
+    """Return ``{media_object_id: (item_refs, version_refs)}`` in one pass.
+
+    ``purge_deleted_items`` used to issue two ``COUNT(*)`` statements for every
+    media object every soft-deleted item referenced -- 2N near-identical scans
+    of ``stash_items`` / ``stash_versions`` on a large retention backlog. This
+    resolves every distinct media id with one bounded ``IN`` query per reference
+    table, keyed by the id actually counted.
+
+    Security: the ``media_object_id IN (...)`` set is built exclusively from
+    the refs the caller already decided to check, so an id the caller did not
+    ask for can never influence the result. Values pass a strict-int gate (a
+    bool or a non-integer value is skipped, exactly as the per-row binder could
+    not match such a value) -- numeric ids are the only ones worth batching;
+    opaque/filename refs fall back to the exact per-item probe. The map key is
+    the exact string bound to the column (the column is TEXT), so no media id
+    can pick up another id's verdict through int laundering. The ``deleted = 0``
+    filter already excludes every item in the purge batch, which is what the
+    old ``id <> item_id`` exclusion achieved.
+
+    Fail closed: any backend or data anomaly returns an empty map so the caller
+    falls back to the exact per-item probe (including its "a live reference
+    keeps the object" verdict). A missing key -- e.g. a value the strict gate
+    skipped -- likewise takes that legacy path. The map is never a synthesized
+    grant to delete media.
+    """
+    keyed: List[str] = []
+    seen = set()
+    for value in media_object_ids:
+        if _strict_int(value) is None:
+            continue
+        key = str(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        keyed.append(key)
+    if not keyed:
+        return {}
+
+    counts: Dict[str, Tuple[int, int]] = {}
+    for start in range(0, len(keyed), _REF_COUNT_CHUNK):
+        chunk = keyed[start : start + _REF_COUNT_CHUNK]
+        binds = tuple(chunk)
+        placeholders = ",".join("?" for _ in binds)
+        try:
+            item_rows = (
+                db.fetch_all(
+                    "SELECT media_object_id, COUNT(*) AS n FROM stash_items "
+                    f"WHERE deleted = 0 AND media_object_id IN ({placeholders}) "
+                    "GROUP BY media_object_id",
+                    binds,
+                )
+                or []
+            )
+            version_rows = (
+                db.fetch_all(
+                    "SELECT v.media_object_id AS media_object_id, COUNT(*) AS n "
+                    "FROM stash_versions v JOIN stash_items i ON i.id = v.item_id "
+                    f"WHERE i.deleted = 0 AND v.media_object_id IN ({placeholders}) "
+                    "GROUP BY v.media_object_id",
+                    binds,
+                )
+                or []
+            )
+        except Exception:
+            return {}
+
+        chunk_keys = set(chunk)
+        item_counts: Dict[str, int] = {}
+        version_counts: Dict[str, int] = {}
+        for target, rows in ((item_counts, item_rows), (version_counts, version_rows)):
+            for row in rows:
+                raw = row.get("media_object_id") if isinstance(row, dict) else None
+                if raw is None:
+                    continue
+                key = str(raw)
+                if key not in chunk_keys:
+                    continue
+                try:
+                    target[key] = int(row["n"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+        for key in chunk:
+            counts[key] = (item_counts.get(key, 0), version_counts.get(key, 0))
+    return counts
 
 
 class ItemMaintenanceMixin(StashManagerProtocol):
@@ -45,11 +175,19 @@ class ItemMaintenanceMixin(StashManagerProtocol):
             )
         ]
         purged_count = 0
+        # N+1 fix: gather every media reference across the whole purge batch,
+        # then resolve all of them in one bounded IN pass per reference table,
+        # keyed by the strict-int id actually counted. The exact per-item probe
+        # stays as a fallback for malformed ids / backend anomalies, so a live
+        # reference can never be mistaken for an unreferenced object.
+        work: List[Tuple[Any, Any, set]] = []
+        all_media_ids: List[Any] = []
         for item_id in ids:
             item = self._db.fetch_one(
                 "SELECT owner_id, media_object_id FROM stash_items WHERE id = ?",
                 (item_id,),
             )
+            media_refs = set()
             if item:
                 media_refs = {
                     str(item["media_object_id"])
@@ -65,24 +203,24 @@ class ItemMaintenanceMixin(StashManagerProtocol):
                     for row in version_rows
                     if row.get("media_object_id")
                 )
+                all_media_ids.extend(media_refs)
+            work.append((item_id, item, media_refs))
+        ref_counts = batch_media_reference_counts(self._db, all_media_ids)
+
+        for item_id, item, media_refs in work:
+            if item:
                 cleanup_failed = bool(media_refs) and self._media is None
                 for media_object_id in media_refs:
                     if self._media is None:
                         break
-                    refs = self._db.fetch_one(
-                        "SELECT COUNT(*) AS count FROM stash_items "
-                        "WHERE deleted = 0 AND media_object_id = ? AND id <> ?",
-                        (media_object_id, item_id),
-                    )
-                    version_refs = self._db.fetch_one(
-                        "SELECT COUNT(*) AS count FROM stash_versions v "
-                        "JOIN stash_items i ON i.id = v.item_id "
-                        "WHERE i.deleted = 0 AND v.media_object_id = ? AND v.item_id <> ?",
-                        (media_object_id, item_id),
-                    )
-                    if (refs and int(refs["count"]) > 0) or (
-                        version_refs and int(version_refs["count"]) > 0
-                    ):
+                    key = str(media_object_id)
+                    if _strict_int(media_object_id) is not None and key in ref_counts:
+                        refs_count, version_refs_count = ref_counts[key]
+                    else:
+                        refs_count, version_refs_count = _per_item_media_ref_counts(
+                            self._db, media_object_id, item_id
+                        )
+                    if refs_count > 0 or version_refs_count > 0:
                         continue
                     try:
                         media_file: Optional[Any] = None

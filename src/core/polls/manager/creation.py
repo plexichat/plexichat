@@ -1,22 +1,44 @@
 """Poll creation and validation."""
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, bounded_int
 from ...base import SnowflakeID
 
 from ..exceptions import (
     InvalidPollDurationError,
-    InvalidPollOptionError,
-    InvalidPollQuestionError,
     MessageNotFoundError,
     PermissionDeniedError,
     PollAlreadyExistsError,
     PollError,
-    PollOptionLimitError,
+)
+from ..limits import (
+    bound_option_count,
+    bound_timestamp,
+    resolve_field_limits,
+    validate_option_text,
+    validate_question_text,
 )
 from ..models import Poll, PollResultsVisibility
 from .base import PollManagerBase, _is_unique_violation
+from .post_gate import require_poll_post_access
+
+
+def _is_genuine_message_author(author_id: Any, user_id: SnowflakeID) -> bool:
+    """Only a genuine ``int`` author id from the authoritative row proves authorship.
+
+    Poll creation used a loose ``msg.author_id != user_id`` comparison against
+    the authoritative message row. A malformed-but-coercible value in that
+    column (a float id such as ``7.0``, or ``True``) compares equal to a
+    non-author's integer id, so a stranger is treated as the message author
+    and may attach a poll to someone else's message. Require a genuine integer
+    from the row and fail closed otherwise. ``type()`` (not ``isinstance``)
+    also rejects ``bool``, an ``int`` subclass.
+    """
+    if type(author_id) is not int:
+        return False
+    return author_id == int(user_id)
 
 
 class CreationMixin(PollManagerBase):
@@ -59,8 +81,12 @@ class CreationMixin(PollManagerBase):
         msg = messaging.get_message(user_id, message_id)
         if not msg:
             raise MessageNotFoundError("Message not found")
-        if msg.author_id != user_id:
+        if not _is_genuine_message_author(msg.author_id, user_id):
             raise PermissionDeniedError("Can only create polls on own messages")
+
+        # Creation attaches a poll to a channel message: require the live
+        # messages.send grant BEFORE the INSERT below. DMs need no gate.
+        require_poll_post_access(self, message_id, user_id)
 
         # ``poll_polls.message_id`` is UNIQUE -- a message may carry at
         # most one poll.  Report that as a domain error up front so the
@@ -78,21 +104,12 @@ class CreationMixin(PollManagerBase):
 
         question = self._validate_question(question)
 
-        min_opts = self._config.get("min_options", 2)
-        max_opts = self._config.get("max_options", 10)
-
-        if len(options) < min_opts or len(options) > max_opts:
-            raise PollOptionLimitError(
-                f"Poll must have between {min_opts} and {max_opts} options",
-                min_opts,
-                max_opts,
-                len(options),
-            )
+        bound_option_count(options, self._config)
 
         validated_options = [self._validate_option(opt) for opt in options]
         duration_hours = self._validate_duration(duration_hours)
 
-        now = self._get_timestamp()
+        now = bound_timestamp(self._get_timestamp(), "poll created_at")
         poll_id = self._generate_id()
 
         ends_at = None
@@ -135,6 +152,12 @@ class CreationMixin(PollManagerBase):
                 auto_commit=False,
             )
 
+            # One batched INSERT for every option instead of one execute() per
+            # option. All rows are written inside the same transaction, so a
+            # constraint failure on any one rolls the whole creation back
+            # (fail-closed). Encryption-at-rest is applied per option before
+            # the batch, so no plaintext is ever persisted when enabled.
+            option_rows = []
             for i, option_text in enumerate(validated_options):
                 option_id = self._generate_id()
                 # Encrypt option if enabled (same at-rest confidentiality
@@ -146,12 +169,15 @@ class CreationMixin(PollManagerBase):
 
                     option_encrypted = encrypt_data(option_text)
                     stored_option = ""
-                self._db.execute(
-                    """INSERT INTO poll_options (id, poll_id, text, text_encrypted, position)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (option_id, poll_id, stored_option, option_encrypted, i),
-                    auto_commit=False,
+                option_rows.append(
+                    (option_id, poll_id, stored_option, option_encrypted, i)
                 )
+            self._db.execute_many(
+                """INSERT INTO poll_options (id, poll_id, text, text_encrypted, position)
+                   VALUES (?, ?, ?, ?, ?)""",
+                option_rows,
+                auto_commit=False,
+            )
 
             self._db.commit()
         except Exception as exc:
@@ -171,51 +197,43 @@ class CreationMixin(PollManagerBase):
         result = self.get_poll(poll_id, user_id)
         if result is None:
             raise PollError("Failed to create poll: poll not found after insert")
+        # Creation is a mutation boundary: leave no memoized read behind so the
+        # next read observes the inserted row directly (never a stale body).
+        self._invalidate_poll_read_cache(poll_id)
         return result
 
     def _validate_question(self, question: str) -> str:
         """Validate and sanitize poll question."""
-        if not question or not question.strip():
-            raise InvalidPollQuestionError("Poll question cannot be empty")
-
-        question = question.strip()
-        max_len = self._config.get("max_question_length", 300)
-
-        if len(question) > max_len:
-            raise InvalidPollQuestionError(
-                f"Poll question cannot exceed {max_len} characters"
-            )
-
-        return question
+        return validate_question_text(question, self._config)
 
     def _validate_option(self, option: str) -> str:
         """Validate and sanitize poll option."""
-        if not option or not option.strip():
-            raise InvalidPollOptionError("Poll option cannot be empty")
-
-        option = option.strip()
-        max_len = self._config.get("max_option_length", 100)
-
-        if len(option) > max_len:
-            raise InvalidPollOptionError(
-                f"Poll option cannot exceed {max_len} characters"
-            )
-
-        return option
+        return validate_option_text(option, self._config)
 
     def _validate_duration(self, duration_hours: Optional[int]) -> Optional[int]:
         """Validate poll duration."""
         if duration_hours is None:
             return None
 
-        min_hours = self._config.get("min_duration_hours", 1)
-        max_hours = self._config.get("max_duration_hours", 168)
-
-        if duration_hours < min_hours or duration_hours > max_hours:
+        limits = resolve_field_limits(self._config)
+        min_hours = limits.min_duration_hours
+        max_hours = limits.max_duration_hours
+        if isinstance(duration_hours, bool) or not isinstance(duration_hours, int):
             raise InvalidPollDurationError(
                 f"Poll duration must be between {min_hours} and {max_hours} hours",
                 min_hours,
                 max_hours,
             )
-
-        return duration_hours
+        try:
+            return bounded_int(
+                duration_hours,
+                "duration_hours",
+                minimum=min_hours,
+                maximum=max_hours,
+            )
+        except HardeningViolation as exc:
+            raise InvalidPollDurationError(
+                f"Poll duration must be between {min_hours} and {max_hours} hours",
+                min_hours,
+                max_hours,
+            ) from exc

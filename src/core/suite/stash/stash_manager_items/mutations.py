@@ -1,6 +1,11 @@
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
+from ...boundaries import (
+    MAX_WORKSPACE_DESCRIPTION_LENGTH,
+    MAX_WORKSPACE_TITLE_LENGTH,
+    bound_workspace_text,
+)
 from .._shared import (
     StashNotFoundError,
     StashPermissionError,
@@ -21,12 +26,27 @@ class ItemMutationMixin(StashManagerProtocol):
         self._authorize(row, user_id, "edit", mutation=True)
         updates: Dict[str, Any] = {}
         if "title" in fields:
-            title = str(fields["title"] or "").strip()
-            if not title or len(title) > 500:
-                raise StashValidationError("title must be between 1 and 500 characters")
-            updates["title"] = title
+            # Creation routes title through ``bound_workspace_text``; apply the
+            # same boundary here so an editor cannot bypass the length limit or
+            # smuggle control characters (log/response forging) via an update.
+            updates["title"] = bound_workspace_text(
+                fields["title"],
+                "title",
+                max_length=MAX_WORKSPACE_TITLE_LENGTH,
+                required=True,
+                error_cls=StashValidationError,
+            )
         if "description" in fields:
-            updates["description"] = fields["description"]
+            # Creation bounds description to MAX_WORKSPACE_DESCRIPTION_LENGTH
+            # and rejects control characters; the update path previously wrote
+            # the raw value, allowing an arbitrarily large blob (re-decoded on
+            # every read/listing) and control characters into stored data.
+            updates["description"] = bound_workspace_text(
+                fields["description"],
+                "description",
+                max_length=MAX_WORKSPACE_DESCRIPTION_LENGTH,
+                error_cls=StashValidationError,
+            )
         if "collection_id" in fields:
             collection_id = fields["collection_id"]
             self._validate_collection(
@@ -44,8 +64,9 @@ class ItemMutationMixin(StashManagerProtocol):
             self._resolve_media_object(media_object_id, user_id)
             updates["media_object_id"] = media_object_id
         if "metadata" in fields:
-            self._validate_link_metadata(row["item_type"], fields["metadata"])
-            updates["metadata_json"] = self._json(fields["metadata"], {})
+            bounded_metadata, metadata_json = self._bound_metadata(fields["metadata"])
+            self._validate_link_metadata(row["item_type"], bounded_metadata)
+            updates["metadata_json"] = metadata_json
         if "tags" in fields:
             clean_tags = sorted(
                 {
@@ -71,26 +92,41 @@ class ItemMutationMixin(StashManagerProtocol):
         )
         return self._project_item_after_mutation(user_id, item_id)
 
-    def _can_administer_server(self, user_id: int, server_id: int) -> bool:
+    def _can_administer_server(
+        self,
+        user_id: int,
+        server_id: int,
+        *,
+        request_cache: Optional[Dict[Tuple[Any, ...], Any]] = None,
+    ) -> bool:
         """Return whether the caller may perform lifecycle actions on a server.
 
         A server manager always qualifies; server admins/moderators also
         qualify so moderation/restore is consistent with the create path
         (which only requires membership).
         """
-        if self._servers is None:
-            return False
-        if self._can_manage_server(user_id, server_id):
-            return True
-        for permission in ("server.admin", "server.moderator"):
-            try:
-                if self._servers.has_permission(user_id, server_id, permission):
-                    return True
-            except Exception as permission_error:
-                import utils.logger as logger
+        key = ("admin", int(user_id), int(server_id))
+        if request_cache is not None and key in request_cache:
+            return request_cache[key]
+        result = False
+        if self._servers is not None:
+            if self._can_manage_server(user_id, server_id):
+                result = True
+            else:
+                for permission in ("server.admin", "server.moderator"):
+                    try:
+                        if self._servers.has_permission(user_id, server_id, permission):
+                            result = True
+                            break
+                    except Exception as permission_error:
+                        import utils.logger as logger
 
-                logger.debug(f"stash permission check failed: {permission_error}")
-        return False
+                        logger.debug(
+                            f"stash permission check failed: {permission_error}"
+                        )
+        if request_cache is not None:
+            request_cache[key] = result
+        return result
 
     def set_pinned(self, user_id: int, item_id: int, pinned: bool) -> Dict[str, Any]:
         row = self._db.fetch_one(
@@ -129,7 +165,13 @@ class ItemMutationMixin(StashManagerProtocol):
         # Restore is a lifecycle-management action, not a delegated item
         # permission. A personal item can only be restored by its owner; a
         # server item can also be restored by an explicit server manager.
-        owner = int(row["owner_id"]) == int(user_id)
+        # SECURITY: only a genuine integer id from the authoritative item row
+        # may attest ownership. int() laundering of a malformed value
+        # ("05"->5, 5.9->5, True->1) would let a non-owner restore another
+        # user's item -- the restore UPDATE has no SQL owner backstop. type()
+        # also rejects bool.
+        row_owner_id = row["owner_id"]
+        owner = type(row_owner_id) is int and row_owner_id == int(user_id)
         server_id = row.get("server_id")
         server_manager = (
             server_id is not None
@@ -146,4 +188,14 @@ class ItemMutationMixin(StashManagerProtocol):
             (now, int(item_id)),
         )
         self._audit("restore", "item", int(item_id), user_id)
-        return self.get_item(user_id, item_id)
+        # Reuse the row we just loaded and authorized for restore: it is the
+        # exact row get_item() would re-read after this write. Project the
+        # fields the write changed (``deleted`` back to 0 and ``updated_at``)
+        # from the values just written; every other field get_item() reads is
+        # untouched. get_item() accepts this prefetch only on a genuine
+        # integer id matching item_id, so a stale or laundered row ("05",
+        # True) still falls back to the live-gated read.
+        projected = dict(row)
+        projected["deleted"] = 0
+        projected["updated_at"] = now
+        return self.get_item(user_id, item_id, item=projected)

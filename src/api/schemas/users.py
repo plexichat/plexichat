@@ -3,10 +3,17 @@ User schemas - Request/response models for user endpoints.
 """
 
 from typing import List, Optional
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+from .auth import MAX_PASSWORD_INPUT_LENGTH
 from .policy_types import UIText
+from .url_types import HttpUrl, validate_http_url
 
 from .common import SnowflakeID
+
+#: Must stay in sync with ``ProfileManager.MAX_SOCIAL_LINKS`` and the profile
+#: route's ``MAX_SOCIAL_LINKS``: accepting more here only defers the rejection
+#: to the storage layer and advertises a limit the API cannot honour.
+MAX_SOCIAL_LINKS = 10
 
 
 class UserUpdateRequest(BaseModel):
@@ -22,17 +29,26 @@ class UserUpdateRequest(BaseModel):
     username: Optional[UIText] = Field(
         None, min_length=3, max_length=32, description="New username"
     )
-    email: Optional[str] = Field(None, description="New email")
+    email: Optional[str] = Field(None, max_length=254, description="New email")
     avatar_url: Optional[str] = Field(
         None,
+        max_length=2048,
         description=(
             "Avatar URL. Must reference the user's uploaded avatar "
             "(/api/v1/avatars/users/{user_id}); arbitrary URLs are rejected."
         ),
     )
-    password: Optional[str] = Field(None, description="New password")
+    # Empty string is the client's "no change" signal in PATCH /users/@me, so
+    # only the upper bound is enforced here.
+    password: Optional[str] = Field(
+        None,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="New password",
+    )
     current_password: Optional[str] = Field(
-        None, description="Current password (required for password change)"
+        None,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="Current password (required for password change)",
     )
     bio: Optional[str] = Field(
         None, max_length=1000, description="Profile bio (empty string clears)"
@@ -46,12 +62,35 @@ class UserUpdateRequest(BaseModel):
     timezone: Optional[str] = Field(
         None, max_length=64, description="Timezone (empty string clears)"
     )
-    banner_url: Optional[str] = Field(
-        None, description="Banner image URL (empty string clears)"
+    banner_url: Optional[HttpUrl] = Field(
+        None, max_length=2048, description="Banner image URL (empty string clears)"
     )
+
     social_links: Optional[List[dict]] = Field(
-        None, description="Social link objects (empty list clears all)"
+        None,
+        max_length=MAX_SOCIAL_LINKS,
+        description="Social link objects (empty list clears all)",
     )
+
+    @field_validator("social_links")
+    @classmethod
+    def _social_links(cls, value: Optional[List[dict]]) -> Optional[List[dict]]:
+        if value is None:
+            return value
+
+        for link in value:
+            if not isinstance(link, dict):
+                raise ValueError("social_links must be objects")
+            url = link.get("url")
+            if not isinstance(url, str):
+                raise ValueError("social link url must be a string")
+            validate_http_url(url, "social link url")
+            platform = link.get("platform", "")
+            if not isinstance(platform, str) or len(platform) > 32:
+                raise ValueError(
+                    "social link platform must be a string of at most 32 characters"
+                )
+        return value
 
 
 class UserDeletionRequest(BaseModel):
@@ -59,7 +98,12 @@ class UserDeletionRequest(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    password: str = Field(..., description="Current password for verification")
+    password: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PASSWORD_INPUT_LENGTH,
+        description="Current password for verification",
+    )
     code: Optional[str] = Field(None, description="2FA code (required if enabled)")
 
 

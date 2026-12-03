@@ -15,6 +15,8 @@ Usage:
 
 from typing import Optional, List, Dict, Any
 
+import utils.logger as logger
+
 from .models import (
     Webhook,
     WebhookMessage,
@@ -72,9 +74,13 @@ __all__ = [
     "update_webhook",
     "delete_webhook",
     "regenerate_token",
+    "rotate_signing_key",
     # Webhook execution
     "execute_webhook",
     "execute_webhook_by_url",
+    # Payload signing / verification
+    "sign_payload",
+    "verify_payload",
     # Outbound delivery + retries
     "WebhookRetryQueue",
     "WebhookDeliverer",
@@ -153,9 +159,20 @@ def get_channel_webhooks(user_id: int, channel_id: int) -> List[Webhook]:
     return _get_manager().get_channel_webhooks(user_id, channel_id)
 
 
-def get_server_webhooks(user_id: int, server_id: int) -> List[Webhook]:
-    """Get all webhooks for a server."""
-    return _get_manager().get_server_webhooks(user_id, server_id)
+def get_server_webhooks(
+    user_id: int,
+    server_id: int,
+    *,
+    limit: Optional[int] = None,
+    offset: int = 0,
+) -> List[Webhook]:
+    """Get a bounded page of webhooks for a server.
+
+    ``limit=None`` keeps the historical unbounded read for internal callers.
+    """
+    return _get_manager().get_server_webhooks(
+        user_id, server_id, limit=limit, offset=offset
+    )
 
 
 def update_webhook(
@@ -180,6 +197,11 @@ def delete_webhook(user_id: int, webhook_id: int) -> bool:
 def regenerate_token(user_id: int, webhook_id: int) -> Webhook:
     """Regenerate a webhook's token."""
     return _get_manager().regenerate_token(user_id, webhook_id)
+
+
+def rotate_signing_key(user_id: int, webhook_id: int) -> bytes:
+    """Rotate a webhook's signing keypair (no old-signature grace window)."""
+    return _get_manager().rotate_signing_key(webhook_id, user_id)
 
 
 # === Webhook Execution ===
@@ -214,3 +236,43 @@ def execute_webhook_by_url(
     return _get_manager().execute_webhook_by_url(
         webhook_url, content, username, avatar_url, embeds, thread_id, wait
     )
+
+
+# === Payload signing / verification ===
+
+
+def sign_payload(webhook_id: int, payload: Dict[str, Any]) -> Dict[str, str]:
+    """Sign an outbound payload with a webhook's Ed25519 key.
+
+    Exposed at module level so the API layer (which talks to this module, not
+    to the private manager singleton) can produce verifiable deliveries.
+    """
+    return _get_manager().sign_payload(webhook_id, payload)
+
+
+def verify_payload(
+    webhook_id: int,
+    payload: Dict[str, Any],
+    signature_header: Optional[str],
+    timestamp_header: Optional[str],
+    now_ms: Optional[int] = None,
+) -> bool:
+    """Verify a signed inbound delivery, failing CLOSED on any error.
+
+    The manager performs the Ed25519 check (constant-time in the cryptography
+    backend) and enforces the replay cache. This wrapper guarantees that an
+    unavailable or partially configured manager can never be mistaken for a
+    valid signature: every error path returns ``False`` so the caller rejects
+    the delivery instead of executing it unverified.
+    """
+    try:
+        return bool(
+            _get_manager().verify_payload(
+                webhook_id, payload, signature_header, timestamp_header, now_ms
+            )
+        )
+    except Exception as exc:
+        logger.error(
+            f"Webhook signature verification unavailable for {webhook_id}: {exc}"
+        )
+        return False

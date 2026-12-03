@@ -32,11 +32,34 @@ feature, requires no Ed25519 signature, and is restricted to ``allowed_hosts``
 (defaulting to localhost). It is never valid for production use.
 """
 
-import json
 import base64
+import hashlib
+import json
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
+
+from src.core.database.cache.request_local import coalesced_cache_get
+
+# The admin apply route validates the submitted license document (base64
+# decode + JSON parse) before handing the identical bytes to
+# ``apply_license_from_base64`` -> ``load_from_base64``, which parsed them
+# again. Memoise the JSON derivation by a digest of the decoded bytes so
+# one request pays a single parse. The key never holds the secret material,
+# and malformed documents still raise at the call sites.
+_LICENSE_DOCUMENT_PARSE_PREFIX = "license:document-parse:"
+
+
+def parse_license_document_for_request(decoded_bytes: bytes) -> Any:
+    """JSON-decode one license document at most once per request."""
+    digest = hashlib.sha256(decoded_bytes).hexdigest()
+    return coalesced_cache_get(
+        _LICENSE_DOCUMENT_PARSE_PREFIX + digest,
+        loader=lambda: json.loads(decoded_bytes.decode("utf-8")),
+    )
+
 
 # Features that are always available regardless of license (base platform
 # functionality that must never be gated behind a commercial license).
@@ -47,6 +70,57 @@ LICENSE_TYPES = frozenset({"standard", "commercial", "enterprise", "test"})
 
 # Default hosts a provisional/test license is permitted to serve from.
 DEFAULT_TEST_ALLOWED_HOSTS = ("127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1")
+
+# The complete set of loopback spellings recognised for host restrictions.
+# A provisional license is unsigned, so any host list it carries is
+# untrusted; only these spellings may ever be used to widen its reach.
+LOOPBACK_HOSTS = frozenset(DEFAULT_TEST_ALLOWED_HOSTS)
+
+
+# Ed25519 verification of a license signature is an *invariant* of three things:
+# the canonical signed payload, the signature bytes, and the verification key.
+# None of them depend on wall-clock time or on the caller, so the verdict
+# "this signature matches this document under this key" can be memoized safely.
+# This matters for ``validate_license_payload`` (the admin /license/validate
+# route): it builds a fresh LicenseManager per request, and an admin panel
+# polling the same payload used to re-run the (import + key parse + verify) on
+# every poll.
+#
+# The cache key is a digest of exactly those three inputs. A license change
+# (edited features/limits/identity) changes the canonical payload, a re-sign
+# changes the signature, and a key rotation changes the public key -- any of
+# which yields a new key and a fresh verification, so a verdict can never be
+# served across a license change. Bounded by entry count with LRU eviction: a
+# hostile stream of distinct payloads cannot grow the process without limit.
+# Only *successful* verifications are memoized; failures still raise every time
+# (fail closed) and are never turned into a cached "valid" verdict.
+_MAX_VERIFY_CACHE_ENTRIES = 64
+_verify_result_cache: "OrderedDict[bytes, bool]" = OrderedDict()
+_verify_cache_lock = threading.Lock()
+
+
+def _signature_cache_key(
+    public_key_bytes: bytes, signature_bytes: bytes, message: bytes
+) -> bytes:
+    """Content key for a signature verdict (length-prefixed to avoid collisions)."""
+    digest = hashlib.sha256()
+    digest.update(len(public_key_bytes).to_bytes(4, "big"))
+    digest.update(public_key_bytes)
+    digest.update(len(signature_bytes).to_bytes(4, "big"))
+    digest.update(signature_bytes)
+    digest.update(message)
+    return digest.digest()
+
+
+def clear_signature_verification_cache() -> None:
+    """Drop memoized signature verdicts (call on key rotation / license swap).
+
+    Content-keying already prevents a stale verdict from surviving a license
+    change; this is an explicit full-invalidation hook for callers that want to
+    force re-verification (and for tests).
+    """
+    with _verify_cache_lock:
+        _verify_result_cache.clear()
 
 
 class LicenseError(Exception):
@@ -295,7 +369,7 @@ class LicenseManager:
         """
         try:
             json_bytes = base64.b64decode(base64_data)
-            data = json.loads(json_bytes.decode("utf-8"))
+            data = parse_license_document_for_request(json_bytes)
         except Exception as e:
             raise InvalidLicenseError(f"Cannot decode base64 license data: {e}")
 
@@ -335,6 +409,18 @@ class LicenseManager:
             raw = {k: v for k, v in data.items() if k != "signature"}
             self._raw_license_data = raw
             self._license = license_obj
+            # A newly loaded license has not been validated yet. Drop any
+            # verdict cached for a previously loaded license: entitlement
+            # getters (has_feature/get_feature_config/get_feature_limit) rely
+            # on lazy validation via ``_ensure_validated()``, which skips
+            # revalidation while a "valid" verdict is still cached. Without
+            # this reset, loading a forged/invalid license (e.g. a tampered
+            # features map with a bad signature and no expiry) right after a
+            # valid one made every feature gate answer from the new license's
+            # data under the OLD valid verdict -- a full entitlement bypass.
+            # ``validate()`` (or the module-level apply/reload helpers, which
+            # call it) repopulates this on the next authoritative check.
+            self._validation_result = None
             return license_obj
         except (TypeError, KeyError) as e:
             raise InvalidLicenseError(f"Invalid license structure: {e}")
@@ -436,7 +522,6 @@ class LicenseManager:
             from cryptography.exceptions import InvalidSignature
 
             public_key_bytes = self._get_public_key()
-            public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
 
             # Canonical payload shared with ``sign_license`` -- see
             # ``canonical_license_payload``. We rebuild it from the raw
@@ -450,11 +535,26 @@ class LicenseManager:
 
             signature_bytes = base64.b64decode(self._license.signature)
 
+            # Memoize only the content-invariant crypto verdict. Expiry is
+            # evaluated separately by ``validate()`` on every call, so a cached
+            # "signature valid" can never keep an expired license alive.
+            cache_key = _signature_cache_key(public_key_bytes, signature_bytes, message)
+            with _verify_cache_lock:
+                if _verify_result_cache.get(cache_key) is True:
+                    return True
+
+            public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
             try:
                 public_key.verify(signature_bytes, message)
-                return True
             except InvalidSignature:
                 raise SignatureVerificationError("Signature verification failed")
+
+            with _verify_cache_lock:
+                _verify_result_cache[cache_key] = True
+                _verify_result_cache.move_to_end(cache_key)
+                while len(_verify_result_cache) > _MAX_VERIFY_CACHE_ENTRIES:
+                    _verify_result_cache.popitem(last=False)
+            return True
 
         except ImportError:
             raise SignatureVerificationError(
@@ -463,14 +563,36 @@ class LicenseManager:
         except Exception as e:
             raise SignatureVerificationError(f"Signature verification error: {e}")
 
+    def _needs_revalidation(self) -> bool:
+        """Return True when a cached "valid" verdict may be stale due to time.
+
+        Validation is lazy and its result is cached, but expiry is inherently
+        time-dependent: a license that was valid at startup can expire while a
+        long-running server stays up. If the cached verdict is never revisited,
+        every entitlement getter keeps serving the stale "valid" answer forever
+        and the expiry date in the license is effectively ignored. Re-validate
+        once a finite expiry has actually passed while the cache still claims
+        the license is valid. Perpetual licenses (``expires_at is None``) never
+        need this, so there is no recurring cost for the common case, and an
+        already-invalid verdict stays invalid without repeated signature work.
+        """
+        if self._validation_result is None or not self._validation_result.is_valid:
+            return False
+        expires_at = self._license.expires_at if self._license else None
+        if expires_at is None:
+            return False
+        return int(time.time()) > expires_at
+
     def _ensure_validated(self) -> None:
-        """Run validation lazily if it has not been run yet.
+        """Run validation lazily, and re-check time-sensitive expiry.
 
         Feature/limit getters must not hand out license data from a license
         that has never been validated (e.g. expired or with a bad signature),
-        so the first access triggers a full validation.
+        so the first access triggers a full validation. Subsequent accesses
+        re-run validation when the license may have crossed its expiry since
+        the last check (see :meth:`_needs_revalidation`).
         """
-        if self._validation_result is None:
+        if self._validation_result is None or self._needs_revalidation():
             self.validate()
 
     def has_feature(self, feature_name: str, default: bool = False) -> bool:
@@ -572,8 +694,7 @@ class LicenseManager:
         Returns:
             Instance ID if license is valid, None otherwise
         """
-        if self._validation_result is None:
-            self.validate()
+        self._ensure_validated()
         if self._validation_result and self._validation_result.is_valid:
             return self._license.instance_id if self._license else None
         return None
@@ -593,11 +714,23 @@ class LicenseManager:
 
         Provisional/test licenses default to localhost only; standard
         licenses have no host restriction (empty list = unrestricted).
+
+        A provisional license carries no Ed25519 signature, so its
+        ``allowed_hosts`` is plain, attacker-editable data. Trusting a
+        non-loopback entry there would let anyone forge a test license -- which
+        enables every feature and passes admin host checks -- and serve it from
+        a public address, defeating the only guard that keeps provisional
+        licenses out of production. Loopback entries are still honoured so a
+        deployment can narrow the default set; non-loopback entries are
+        dropped, and an all-non-loopback list falls back to the loopback
+        defaults (fail closed).
         """
         if self._license is None:
             return []
-        if self._license.type == "test" and not self._license.allowed_hosts:
-            return list(DEFAULT_TEST_ALLOWED_HOSTS)
+        if self._license.type == "test":
+            declared = self._license.allowed_hosts or list(DEFAULT_TEST_ALLOWED_HOSTS)
+            loopback = [host for host in declared if host in LOOPBACK_HOSTS]
+            return loopback or list(DEFAULT_TEST_ALLOWED_HOSTS)
         return list(self._license.allowed_hosts)
 
     def is_valid_for_host(self, client_ip: str) -> bool:
@@ -610,7 +743,7 @@ class LicenseManager:
         allowed = self.get_allowed_hosts()
         if not allowed:
             return True
-        localhost_variants = ("127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1")
+        localhost_variants = LOOPBACK_HOSTS
         client = (client_ip or "").strip()
         for host in allowed:
             if client == host:
@@ -635,8 +768,7 @@ class LicenseManager:
         Returns:
             True if license is valid and not expired
         """
-        if self._validation_result is None:
-            self.validate()
+        self._ensure_validated()
         return self._validation_result.is_valid if self._validation_result else False
 
     def get_expiry_timestamp(self) -> Optional[int]:

@@ -7,11 +7,38 @@ from typing import Optional, Dict, Any, Tuple, List, TYPE_CHECKING
 import utils.logger as logger
 from starlette.concurrency import run_in_threadpool
 
+from src.api.websocket.boundaries import parse_snowflake
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode, GatewayOpcode
 
 if TYPE_CHECKING:
     from src.core.servers.manager import ServerManager
+
+
+# Sentinel for the precomputed-audience parameters on the voice dispatch
+# helpers. ``None`` is a valid resolved value (no audience / no server) and
+# must NOT trigger a redundant re-resolution, so "not supplied" needs its own
+# marker. See ``handle_voice_speaking``.
+_UNRESOLVED = object()
+
+
+def _parse_channel_id(value: object) -> Optional[int]:
+    """Parse a gateway ``channel_id`` through the canonical snowflake gate.
+
+    These handlers used bare ``int()`` on the wire value. That grammar accepts
+    Unicode decimal homoglyphs (``"٤٢"``), PEP 515 separators (``"1_0"``) and
+    explicit signs, so a token a client or next hop reads as one id can be
+    silently reinterpreted as a different one; the CONNECT and STATE_UPDATE
+    paths did not even reject non-positive or oversized values, which then
+    flowed into repository lookups and cache keys. Every other gateway handler
+    routes ids through ``parse_snowflake`` already. Do the same here so an id
+    the wire cannot express canonically is refused as a malformed frame before
+    any downstream lookup, and the exact 64-bit value is preserved.
+    """
+    try:
+        return parse_snowflake(value, "channel_id")
+    except (TypeError, ValueError):
+        return None
 
 
 def _present_bool(payload: Dict[str, Any], key: str) -> Optional[bool]:
@@ -45,6 +72,45 @@ def _clamp_volume(raw: Any) -> float:
     if volume == float("inf") or volume == float("-inf"):
         return 0.0
     return max(0.0, min(volume, 1.0))
+
+
+def _exclude_blocked_voice_recipients(
+    actor_id: int, recipients: List[int]
+) -> List[int]:
+    """Drop recipients with a two-way block relationship to ``actor_id``.
+
+    Voice state and speaking frames are published with an *explicit* recipient
+    list, so the event router's DM block filter never sees them. Channel viewers
+    are resolved from ``channels.view`` alone and a blocked pair can still share
+    a server/voice channel; without this gate a user who blocked the speaker --
+    or whom the speaker blocked -- keeps receiving that speaker's voice state
+    and speaking frames. ``get_all_blocked_ids`` is the authoritative two-way
+    block set. A failed lookup fails closed (withhold the audience); an absent
+    relationship module keeps the audience, matching the DM/private-thread
+    audience helpers.
+    """
+    if not recipients:
+        return recipients
+    import src.api as api
+
+    relationships = api.get_relationships()
+    if not relationships:
+        return recipients
+    # An uninitialized relationships module has no block data at all (the
+    # optional module is simply not wired here). Match the DM and typing
+    # audience helpers: keep the audience rather than treating "no source" as
+    # a failed lookup. Once wired, a lookup failure below still fails closed.
+    if (
+        getattr(relationships, "_setup_complete", None) is False
+        and getattr(relationships, "_manager", None) is None
+    ):
+        return recipients
+    try:
+        blocked_ids = {int(x) for x in relationships.get_all_blocked_ids(actor_id)}
+    except Exception as e:
+        logger.debug(f"voice audience block lookup failed: {e}")
+        return []
+    return [uid for uid in recipients if int(uid) not in blocked_ids]
 
 
 class VoiceHandler:
@@ -94,16 +160,11 @@ class VoiceHandler:
         else:
             consented = None
 
-        if channel_id is None:
+        parsed_channel_id = _parse_channel_id(channel_id)
+        if parsed_channel_id is None:
+            logger.warning(f"Invalid channel_id in voice state update: {channel_id!r}")
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
-
-        try:
-            channel_id = int(channel_id)
-        except (ValueError, TypeError):
-            logger.warning(
-                f"Invalid channel_id type in voice state update: {type(channel_id)}"
-            )
-            return None, None, int(GatewayCloseCode.DECODE_ERROR)
+        channel_id = parsed_channel_id
 
         if not connection.user_id:
             return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
@@ -171,15 +232,13 @@ class VoiceHandler:
         if not data:
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
-        channel_id = data.get("channel_id")
-        if not channel_id:
+        parsed_channel_id = _parse_channel_id(data.get("channel_id"))
+        if parsed_channel_id is None:
+            logger.warning(
+                f"Invalid channel_id in voice connect: {data.get('channel_id')!r}"
+            )
             return None, None, int(GatewayCloseCode.DECODE_ERROR)
-
-        try:
-            channel_id = int(channel_id)
-        except (ValueError, TypeError):
-            logger.warning(f"Invalid channel_id type: {type(channel_id)}")
-            return None, None, int(GatewayCloseCode.DECODE_ERROR)
+        channel_id = parsed_channel_id
 
         try:
             if not connection.user_id:
@@ -275,15 +334,13 @@ class VoiceHandler:
             if raw_channel_id is None or raw_channel_id == "":
                 return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
-            # The channel id must be a positive integer; a malformed value
-            # must be rejected here rather than surfacing as an opaque
-            # signaling failure.
-            try:
-                channel_id = int(raw_channel_id)
-            except (TypeError, ValueError):
+            # The channel id must be a canonical positive snowflake; a
+            # malformed value is rejected here rather than surfacing as an
+            # opaque signaling failure or being reinterpreted by int().
+            parsed_channel_id = _parse_channel_id(raw_channel_id)
+            if parsed_channel_id is None:
                 return None, None, int(GatewayCloseCode.DECODE_ERROR)
-            if channel_id <= 0:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
+            channel_id = parsed_channel_id
 
             if not connection.user_id:
                 return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
@@ -344,14 +401,10 @@ class VoiceHandler:
             # validate it, then require it to match the channel the caller's
             # signaling connection is bound to (the same binding the ICE and
             # quality paths enforce).
-            if channel_id is None or channel_id == "":
+            parsed_channel_id = _parse_channel_id(channel_id)
+            if parsed_channel_id is None:
                 return None, None, int(GatewayCloseCode.DECODE_ERROR)
-            try:
-                channel_id = int(channel_id)
-            except (TypeError, ValueError):
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
-            if channel_id <= 0:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
+            channel_id = parsed_channel_id
 
             if not connection.user_id:
                 return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
@@ -424,12 +477,10 @@ class VoiceHandler:
             if not connection.user_id:
                 return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
 
-            try:
-                channel_id = int(channel_id)
-            except (TypeError, ValueError):
+            parsed_channel_id = _parse_channel_id(channel_id)
+            if parsed_channel_id is None:
                 return None, None, int(GatewayCloseCode.DECODE_ERROR)
-            if channel_id <= 0:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
+            channel_id = parsed_channel_id
 
             # SECURITY-correctness (audit: trickle ICE never reached the media
             # plane): the async variant both records the candidate AND hands
@@ -466,14 +517,12 @@ class VoiceHandler:
 
             # D8: the authoritative voice_state.channel_id is an int while the
             # client-supplied value arrives as a string; a raw comparison
-            # always fails and speaking updates would never dispatch. Coerce
-            # before comparing.
-            try:
-                channel_id = int(channel_id)
-            except (TypeError, ValueError):
+            # always fails and speaking updates would never dispatch. Parse it
+            # through the canonical gate before comparing.
+            parsed_channel_id = _parse_channel_id(channel_id)
+            if parsed_channel_id is None:
                 return None, None, int(GatewayCloseCode.DECODE_ERROR)
-            if channel_id <= 0:
-                return None, None, int(GatewayCloseCode.DECODE_ERROR)
+            channel_id = parsed_channel_id
 
             if not connection.user_id:
                 return None, None, int(GatewayCloseCode.NOT_AUTHENTICATED)
@@ -498,17 +547,48 @@ class VoiceHandler:
                     signaling.record_activity(connection.user_id)
                 except Exception as activity_error:
                     logger.debug(f"voice activity record failed: {activity_error}")
+
+                # The state event and the speaking indicator target the SAME
+                # channel members. Resolving that audience is O(members) - one
+                # get_channel visibility check per member - and each helper
+                # used to resolve it independently, so a single speaking frame
+                # paid ~2N checks plus two server-id lookups. Resolve it once
+                # here and share it. The audience still passes through the same
+                # visibility filter keyed by (user, channel, server), so it
+                # cannot be widened to another channel; the sender is removed
+                # only for the speaking indicator. An unresolvable channel
+                # yields no audience (fail closed) for both dispatches.
+                server_id = await self._resolve_voice_server_id(
+                    channel_id, connection.user_id
+                )
+                visible_user_ids = (
+                    await run_in_threadpool(
+                        self._get_typing_recipient_ids,
+                        connection.user_id,
+                        channel_id,
+                        server_id,
+                        True,
+                    )
+                    if server_id
+                    else []
+                )
                 await self._dispatch_voice_state_update(
                     user_id=connection.user_id,
                     channel_id_for_recipients=channel_id,
                     event_channel_id=channel_id,
                     voice_state=state,
+                    server_id=server_id,
+                    recipient_ids=visible_user_ids,
                 )
                 await self._dispatch_voice_speaking(
                     user_id=connection.user_id,
                     channel_id=channel_id,
                     speaking=speaking,
                     volume=volume,
+                    server_id=server_id,
+                    recipient_ids=[
+                        uid for uid in visible_user_ids if uid != connection.user_id
+                    ],
                 )
         except Exception as e:
             logger.warning(f"Voice speaking failed: {e}")
@@ -552,19 +632,39 @@ class VoiceHandler:
 
         return None, None, None
 
+    async def _resolve_voice_server_id(
+        self, channel_id: int, user_id: int
+    ) -> Optional[int]:
+        """Resolve a voice channel's server id off-loop; fail closed on error."""
+        if not self._servers:
+            return None
+        try:
+            channel = await run_in_threadpool(
+                self._servers.get_channel, channel_id, user_id
+            )
+            if channel:
+                return getattr(channel, "server_id", None)
+        except Exception as channel_error:
+            logger.debug(f"voice channel server lookup failed: {channel_error}")
+        return None
+
     async def _dispatch_voice_speaking(
         self,
         user_id: int,
         channel_id: int,
         speaking: bool,
         volume: float,
+        server_id: Any = _UNRESOLVED,
+        recipient_ids: Any = _UNRESOLVED,
     ) -> None:
         """Relay a speaking indicator to the channel's other members.
 
         Recipients are resolved through the servers module (same visibility
         filter as the voice-state fan-out), so a non-member never receives the
         frame. The sender is excluded: its own indicator is driven locally by
-        its audio analysis.
+        its audio analysis. The speaking hot path precomputes ``server_id`` and
+        ``recipient_ids`` once per frame and passes them to both dispatches;
+        callers that don't supply them keep the original resolution path.
         """
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
@@ -572,27 +672,21 @@ class VoiceHandler:
             if not ws_is_setup():
                 return
 
-            server_id = None
-            if self._servers:
-                try:
-                    channel = await run_in_threadpool(
-                        self._servers.get_channel, channel_id, user_id
-                    )
-                    if channel:
-                        server_id = getattr(channel, "server_id", None)
-                except Exception as channel_error:
-                    logger.debug(f"voice channel server lookup failed: {channel_error}")
-
+            if server_id is _UNRESOLVED:
+                server_id = await self._resolve_voice_server_id(channel_id, user_id)
             if not server_id:
                 return
 
-            target_user_ids = await run_in_threadpool(
-                self._get_typing_recipient_ids,
-                user_id,
-                channel_id,
-                server_id,
-                False,
-            )
+            if recipient_ids is _UNRESOLVED:
+                target_user_ids = await run_in_threadpool(
+                    self._get_typing_recipient_ids,
+                    user_id,
+                    channel_id,
+                    server_id,
+                    False,
+                )
+            else:
+                target_user_ids = recipient_ids
             if not target_user_ids:
                 return
 
@@ -615,8 +709,16 @@ class VoiceHandler:
         channel_id_for_recipients: int,
         event_channel_id: Optional[int],
         voice_state: Any,
+        server_id: Any = _UNRESOLVED,
+        recipient_ids: Any = _UNRESOLVED,
     ) -> None:
-        """Dispatch voice state update to channel members."""
+        """Dispatch voice state update to channel members.
+
+        The speaking hot path precomputes ``server_id`` and ``recipient_ids``
+        once per frame and forwards them here and to the speaking dispatch, so
+        the O(members) visibility walk runs once instead of twice. Callers that
+        omit them keep the original resolution path.
+        """
         try:
             from src.api.websocket import get_dispatcher, is_setup as ws_is_setup
             from src.core.events import payloads
@@ -626,16 +728,10 @@ class VoiceHandler:
 
             dispatcher = get_dispatcher()
 
-            server_id = None
-            if self._servers:
-                try:
-                    channel = await run_in_threadpool(
-                        self._servers.get_channel, channel_id_for_recipients, user_id
-                    )
-                    if channel:
-                        server_id = getattr(channel, "server_id", None)
-                except Exception as channel_error:
-                    logger.debug(f"voice channel server lookup failed: {channel_error}")
+            if server_id is _UNRESOLVED:
+                server_id = await self._resolve_voice_server_id(
+                    channel_id_for_recipients, user_id
+                )
 
             event = payloads.create_voice_state_update(
                 user_id=user_id,
@@ -647,16 +743,30 @@ class VoiceHandler:
                 deaf=getattr(voice_state, "server_deaf", False),
                 session_id=None,
             )
+            # SECURITY: a disconnect leaves ``event_channel_id`` None so the
+            # wire payload keeps the client's "left channel" (null channel id)
+            # convention, but the frame is still fanned out to the departed
+            # channel's viewers. Without an authoritative channel id on the
+            # Event, the dispatcher's LIVE gate derives ``(server_id, None)``
+            # and re-checks only guild membership: a viewer who lost
+            # ``channels.view`` while staying in the guild still received the
+            # private voice-channel frame on an open socket. Stamp the recipient
+            # channel on the Event so the choke point re-checks channel access.
+            if event.channel_id is None and channel_id_for_recipients is not None:
+                event.channel_id = channel_id_for_recipients
 
             target_user_ids: List[int] = []
             if server_id:
-                target_user_ids = await run_in_threadpool(
-                    self._get_typing_recipient_ids,
-                    user_id,
-                    channel_id_for_recipients,
-                    server_id,
-                    True,
-                )
+                if recipient_ids is _UNRESOLVED:
+                    target_user_ids = await run_in_threadpool(
+                        self._get_typing_recipient_ids,
+                        user_id,
+                        channel_id_for_recipients,
+                        server_id,
+                        True,
+                    )
+                else:
+                    target_user_ids = recipient_ids
 
             if target_user_ids:
                 await dispatcher.dispatch_event(event, target_user_ids)
@@ -666,7 +776,12 @@ class VoiceHandler:
     def _get_typing_recipient_ids(
         self, user_id: int, channel_id: int, server_id: int, include_self: bool = False
     ) -> List[int]:
-        """Return only members who can still view a channel."""
+        """Return channel viewers, minus anyone blocked with the actor.
+
+        The two-way block gate is applied here, on the single audience shared
+        by the voice-state and speaking dispatches, so neither frame can reach
+        a blocked participant merely for sharing the voice channel.
+        """
         if not self._servers:
             return []
 
@@ -683,4 +798,4 @@ class VoiceHandler:
                 logger.debug(f"voice state visibility check failed: {member_error}")
                 continue
 
-        return visible_user_ids
+        return _exclude_blocked_voice_recipients(user_id, visible_user_ids)

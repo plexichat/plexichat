@@ -88,7 +88,27 @@ class UserSettingsService(BaseService):
             else current.compact_messages_enabled
         )
 
-        if self._repo.message_settings_exists(user_id):
+        # Resolve existence once: the same probe gates the no-op short-circuit
+        # and the write branch below. A stored row whose fully resolved values
+        # are unchanged needs no write, no cache invalidation and no re-read.
+        exists = self._repo.message_settings_exists(user_id)
+        if exists and (
+            new_dms == current.allow_dms_from
+            and new_auto == current.auto_create_dms
+            and new_length == current.max_message_length
+            and new_att_size == current.max_attachment_size
+            and new_att_count == current.max_attachments_per_message
+            and new_read_receipts == current.read_receipts_enabled
+            and new_typing == current.typing_indicators_enabled
+            and new_compact == current.compact_messages_enabled
+        ):
+            # A repeated/no-op save used to rewrite the unchanged row, evict
+            # the cached settings and re-read them from the DB on every
+            # request. Return the already-resolved value without any write,
+            # invalidation or recompute.
+            return current
+
+        if exists:
             self._repo.update_message_settings(
                 user_id,
                 new_dms,

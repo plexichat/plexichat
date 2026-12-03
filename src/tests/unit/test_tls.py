@@ -7,7 +7,6 @@ import os
 import shutil
 import stat
 import tempfile
-from pathlib import Path
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
@@ -19,9 +18,10 @@ class TestTLSModule:
     def test_get_default_cert_dir(self):
         """Test default certificate directory path."""
         from src.core.tls import get_default_cert_dir
+        from src.runtime_paths import config_base_dir
 
         cert_dir = get_default_cert_dir()
-        assert cert_dir == Path.home() / ".plexichat" / "certs"
+        assert cert_dir == config_base_dir() / "certs"
 
     @patch("src.core.tls.config")
     def test_is_tls_enabled_false_by_default(self, mock_config):
@@ -237,7 +237,7 @@ class TestTLSModule:
         names = [x509.DNSName(s) for s in sans]
         for s in sans:
             try:
-                names.append(x509.IPAddress(ipaddress.ip_address(s)))
+                names.append(x509.IPAddress(ipaddress.ip_address(s)))  # pyright: ignore[reportArgumentType]
             except ValueError:
                 pass
         now = datetime.now(timezone.utc)
@@ -362,8 +362,8 @@ class TestTLSModule:
             with open(cert_path, "rb") as f:
                 cert = x509.load_pem_x509_certificate(f.read())
 
-            pub_from_key = key.public_key().public_numbers()
-            pub_from_cert = cert.public_key().public_numbers()
+            pub_from_key = key.public_key().public_numbers()  # pyright: ignore[reportAttributeAccessIssue]
+            pub_from_cert = cert.public_key().public_numbers()  # pyright: ignore[reportAttributeAccessIssue]
             assert pub_from_key == pub_from_cert
 
     def test_version_tolerant_validity_check(self):

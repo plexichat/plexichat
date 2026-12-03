@@ -102,6 +102,7 @@ __all__ = [
     "upload_attachment",
     "get_file",
     "get_file_by_filename",
+    "get_files_by_filenames",
     "get_file_data",
     "get_file_stream",
     "delete_file",
@@ -296,6 +297,7 @@ def upload_stream(
     filename: str,
     content_type: str,
     size: int,
+    tier_limit: Optional[int] = None,
 ) -> UploadResult:
     """
     Upload a file from stream.
@@ -306,11 +308,14 @@ def upload_stream(
         filename: Original filename
         content_type: MIME type
         size: File size in bytes
+        tier_limit: Optional per-user tier cap enforced against actual bytes
 
     Returns:
         UploadResult with file info and URLs
     """
-    return _get_manager().upload_stream(user_id, stream, filename, content_type, size)
+    return _get_manager().upload_stream(
+        user_id, stream, filename, content_type, size, tier_limit
+    )
 
 
 def upload_attachment(
@@ -342,6 +347,20 @@ def get_file(file_id: int) -> Optional[MediaFile]:
 def get_file_by_filename(filename: str) -> Optional[MediaFile]:
     """Get file by filename."""
     return _get_manager().get_file_by_filename(filename)
+
+
+def get_files_by_filenames(filenames: List[str]) -> Dict[str, MediaFile]:
+    """Resolve many files by filename in one batched lookup.
+
+    Message list/search/pins hydrate attachment metadata through
+    ``batch_attachment_file_ids``, which calls this helper on whatever
+    ``api.get_media()`` returns. That provider is the *module* in production,
+    so without this proxy the batch call raised ``AttributeError`` and
+    silently fell back to one ``get_file_by_filename()`` query per attachment
+    during serialization. Mirroring the single-file proxy above keeps that
+    hot path at one query per page under the production wiring.
+    """
+    return _get_manager().get_files_by_filenames(filenames)
 
 
 def get_file_data(file_id: int) -> Tuple[bytes, str]:
@@ -806,3 +825,19 @@ def cleanup_expired_upload_sessions() -> int:
     them again.
     """
     return _get_chunked_manager().cleanup_expired()
+
+
+def cleanup_expired_proxy_cache() -> int:
+    """Delete expired external-proxy cache rows and their stored blobs.
+
+    ``ExternalProxy.cleanup_expired`` existed from the proxy's introduction but
+    was never invoked: every distinct proxied URL added a permanent row to
+    ``media_proxy_cache`` plus a blob on disk, so the table and storage grew
+    without bound even though entries carried a TTL. The periodic media sweep
+    calls this so expired entries are reaped independently of request traffic.
+    A disabled proxy has nothing to clean.
+    """
+    proxy = getattr(_get_manager(), "_proxy", None)
+    if proxy is None:
+        return 0
+    return proxy.cleanup_expired()

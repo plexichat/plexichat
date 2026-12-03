@@ -75,13 +75,42 @@ class TestEdgeCases:
         assert len(results) == 1
         assert int(results[0].id) == int(hit.id)
 
-    def test_pin_unpin_message(self, messaging_manager, two_users):
-        """Test pinning and unpinning a message."""
+    def test_pin_unpin_message(self, messaging_manager, two_users, monkeypatch):
+        """Pin/unpin consult the authoritative service-layer view gate.
+
+        Service callers bypass the route gate, so the guard now lives at
+        ``pin._can_view_conversation_messages``. Wire that guard with a genuine-DM
+        grant and assert it is consulted with the stored message's conversation
+        id; a denied grant must still refuse the mutation.
+        """
+        from src.core.messaging.exceptions import ConversationAccessDeniedError
+        from src.core.messaging.services import pin as pin_module
+
         user1, user2 = two_users
         dm = messaging_manager.create_dm(user1.id, user2.id)
         msg = messaging_manager.send_message(user1.id, dm.id, "Pin this")
-        result = messaging_manager.pin_message(user1.id, msg.id)
-        assert result is True
+
+        seen = []
+
+        def _view_granted(user_id, conversation_id):
+            seen.append((user_id, conversation_id))
+            return True
+
+        monkeypatch.setattr(
+            pin_module, "_can_view_conversation_messages", _view_granted
+        )
+        assert messaging_manager.pin_message(user1.id, msg.id) is True
+        assert messaging_manager.unpin_message(user1.id, msg.id) is True
+        # The gate is the authoritative denial point: consulted with the
+        # conversation id from the stored row, never a caller-supplied alias.
+        assert seen == [(user1.id, dm.id), (user1.id, dm.id)]
+
+        # Non-weakening: a denied view grant must still refuse the mutation.
+        monkeypatch.setattr(
+            pin_module, "_can_view_conversation_messages", lambda *a: False
+        )
+        with pytest.raises(ConversationAccessDeniedError):
+            messaging_manager.pin_message(user1.id, msg.id)
 
     def test_search_encrypted_message_token_index(self, messaging_manager, two_users):
         """Substring search finds encrypted messages via per-word blind indexes.

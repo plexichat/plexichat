@@ -13,6 +13,7 @@ while preserving the sync method's record-only behaviour.
 """
 
 from __future__ import annotations
+from typing import Any, cast
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,10 +32,9 @@ try:
 except ImportError:
     pytest.skip("aiortc not installed", allow_module_level=True)
 
-HOST_CANDIDATE = "candidate:1 1 udp 2130706431 192.168.1.100 54321 typ host"
+HOST_CANDIDATE = "candidate:1 1 udp 2130706431 8.8.8.8 54321 typ host"
 SRFLX_CANDIDATE = (
-    "candidate:2 1 udp 1694498815 203.0.113.50 12345 typ srflx "
-    "raddr 192.168.1.100 rport 54321"
+    "candidate:2 1 udp 1694498815 1.0.0.1 12345 typ srflx raddr 8.8.8.8 rport 54321"
 )
 
 
@@ -62,15 +62,15 @@ async def test_add_ice_candidate_maps_fields_onto_the_peer_connection():
 
     assert accepted is True
     pc.addIceCandidate.assert_awaited_once()
-    candidate = pc.addIceCandidate.await_args.args[0]
+    candidate = cast(Any, pc.addIceCandidate.await_args).args[0]
     assert candidate.foundation == "2"
     assert candidate.component == 1
-    assert candidate.ip == "203.0.113.50"
+    assert candidate.ip == "1.0.0.1"
     assert candidate.port == 12345
     assert candidate.priority == 1694498815
     assert candidate.protocol == "udp"
     assert candidate.type == "srflx"
-    assert candidate.relatedAddress == "192.168.1.100"
+    assert candidate.relatedAddress == "8.8.8.8"
     assert candidate.relatedPort == 54321
     assert candidate.sdpMid == "0"
     assert candidate.sdpMLineIndex == 0

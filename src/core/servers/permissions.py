@@ -73,6 +73,20 @@ def get_permissions(
     return _get_manager().get_permissions(user_id, server_id, channel_id)
 
 
+def get_channel_view_user_ids(
+    user_ids: Any,
+    server_id: SnowflakeID,
+    channel_id: SnowflakeID,
+) -> Any:
+    """Resolve ``channels.view`` for many users in one server/channel.
+
+    Facade for the manager's set-based bulk resolver. Callers that used
+    to ask ``has_permission`` once per member of a channel audience can
+    resolve the identical per-user verdicts with one bounded query.
+    """
+    return _get_manager().get_channel_view_user_ids(user_ids, server_id, channel_id)
+
+
 def require_permission(
     user_id: SnowflakeID,
     server_id: SnowflakeID,

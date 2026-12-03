@@ -8,7 +8,7 @@ Provides:
 - Session cleanup
 """
 
-from src.core.security.hardening import bounded_int, safe_join
+from src.core.security.hardening import HardeningViolation, bounded_int, safe_join
 
 import os
 import time
@@ -25,12 +25,60 @@ import utils.logger as logger
 import utils.config as config
 
 
+#: Hard cap on the number of active upload sessions a single listing may
+#: return. Sessions are cheap to create, so without a cap one request could
+#: materialise an unbounded response (and an unbounded validation cost) for the
+#: caller. 200 matches the storage-file listing cap and is far above any
+#: realistic number of concurrently active uploads.
+MAX_USER_SESSIONS = 200
+
+# A single expired-upload sweep must stay bounded. The maintenance loop runs
+# every few minutes, so capping the due set per pass lets a large backlog drain
+# over successive cycles instead of materialising every expired row (and its
+# temp path) in one unbounded query. The same cap bounds the batched DELETE's
+# bind parameters so no driver's variable limit can be hit.
+_SWEEP_BATCH_SIZE = 500
+
+#: PostgreSQL advisory-lock namespace for the per-user active-session cap.
+#: Dedicated to this quota so it never over-serialises (or is confused with) the
+#: storage-quota reservation lock or any of the other quota namespaces.
+_CHUNKED_SESSION_LOCK_NAMESPACE = 160
+
+# One statement re-checks the per-user active-session cap at the instant of the
+# insert. The old flow ran a ``SELECT COUNT(*)`` quota check and only then
+# issued a separate bare INSERT; two concurrent callers could both read a
+# below-cap count and both insert, pushing a user past
+# ``max_active_sessions_per_user`` and letting them hoard sparse temp files (a
+# TOCTOU cap bypass of the same class already fixed for emoji/sticker/role/app).
+# The guard subquery sees the table state *before* the new row exists, so exactly
+# the callers that still fit get a row and ``rowcount == 0`` is an authoritative
+# "limit reached" signal. SQLite serialises this single statement with its write
+# lock; PostgreSQL needs the advisory xact lock in ``create_session`` because
+# READ COMMITTED would let two statements both see a stale count.
+_ATOMIC_SESSION_INSERT_SQL = """
+INSERT INTO media_upload_sessions
+    (id, user_id, filename, content_type, total_size, chunk_size,
+     total_chunks, uploaded_chunks, uploaded_bytes, status,
+     created_at, updated_at, expires_at, temp_path)
+SELECT ?, ?, ?, ?, ?, ?, ?, 0, 0, 'pending', ?, ?, ?, ?
+WHERE (
+    SELECT COUNT(*) FROM media_upload_sessions
+    WHERE user_id = ? AND expires_at > ?
+      AND status NOT IN ('completed', 'expired')
+) < ?
+"""
+
+
 class UploadSessionStatus(Enum):
     """Status of an upload session."""
 
     PENDING = "pending"
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
+    # Terminal, single-use state set by the atomic CAS in
+    # ``complete_session_stream``. A session in this state has been handed to
+    # the durable-upload step and must never be redeemable (or writable) again.
+    REDEEMING = "redeeming"
     FAILED = "failed"
     EXPIRED = "expired"
 
@@ -162,8 +210,23 @@ class ChunkedUploadManager:
         media_config = config.get("media", {})
         temp_dir = media_config.get("temp_dir", tempfile.gettempdir())
         upload_temp = os.path.join(temp_dir, "chunked_uploads")
-        os.makedirs(upload_temp, exist_ok=True)
+        # A spool directory we create is private from the start. An existing
+        # one is left untouched -- an operator may have pointed the spool at a
+        # shared directory and chmod'ing that would be destructive. ``mode``
+        # only applies to the leaf we create, never to pre-existing parents.
+        os.makedirs(upload_temp, mode=0o700, exist_ok=True)
         return upload_temp
+
+    def _confine_temp_path(self, temp_path: Optional[str]) -> str:
+        """Resolve a session temp path, refusing anything outside the temp dir.
+
+        The path is read back from the sessions table on every chunk write and
+        completion. A tampered row must never make the server open or unlink
+        an arbitrary file, so the value is confined to the managed directory.
+        """
+        if not temp_path:
+            raise RuntimeError("Upload session temp file missing")
+        return safe_join(self._temp_dir, temp_path)
 
     def _validate_total_size(self, content_type: str, total_size: int) -> bool:
         """Validate declared total size against per-type upload limits."""
@@ -193,7 +256,16 @@ class ChunkedUploadManager:
                     if _lic_bytes < max_size:
                         max_size = _lic_bytes
         except (RuntimeError, ImportError):
-            pass
+            # Fail CLOSED: an uninitialised license manager or a missing
+            # licensing module used to be swallowed here, silently dropping the
+            # licensed ``max_file_size_mb`` ceiling and falling back to the
+            # looser configured limit. That let a licensed instance accept
+            # oversized files through the chunked-upload path even though the
+            # direct-upload path (_ValidationMixin) denied them. Free tier
+            # short-circuits above before a cap is evaluated, so this handler
+            # only runs when a licensed cap was expected but could not be
+            # verified -- deny the session when that happens.
+            return False
 
         return total_size <= max_size
 
@@ -269,38 +341,110 @@ class ChunkedUploadManager:
         now = int(time.time() * 1000)
         expires_at = now + (self._config["session_timeout"] * 1000)
 
-        # Create temp file
-        temp_path = safe_join(self._temp_dir, f"{session_id}.tmp")
+        # Persist only a RELATIVE storage key in the shared sessions table.
+        # The absolute temp path is node-local: on a multi-node deployment the
+        # next chunk (or the completion request) may be routed to a different
+        # node, which would read back this row and try to open the uploader's
+        # path -- absent on that node, or outside its managed temp dir and so
+        # rejected by ``_confine_temp_path``. Every reader already resolves the
+        # DB value through that helper, so a relative key is rebased onto each
+        # node's own configured temp directory at read time.
+        temp_key = f"{session_id}.tmp"
+        temp_path = safe_join(self._temp_dir, temp_key)
 
-        # Pre-allocate file
+        # Pre-allocate file. ``open(path, "wb")`` uses the process umask
+        # (0644 under the common 022), which left every in-progress upload --
+        # private user media, documents, avatars -- world-readable in the
+        # spool directory. O_EXCL|O_NOFOLLOW with an explicit 0600 means there
+        # is never a world-readable window and a symlink planted at the spool
+        # path is refused. fchmod pins the mode even under an unusual umask.
         try:
-            with open(temp_path, "wb") as f:
-                f.seek(total_size - 1)
-                f.write(b"\0")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(temp_path, flags, 0o600)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:  # pragma: no cover - POSIX uses fchmod
+                    os.chmod(temp_path, 0o600)
+                handle = os.fdopen(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle:
+                handle.seek(total_size - 1)
+                handle.write(b"\0")
         except Exception as e:
             logger.error(f"Failed to create temp file: {e}")
             return None
 
-        self._db.execute(
-            """INSERT INTO media_upload_sessions 
-               (id, user_id, filename, content_type, total_size, chunk_size, 
-                total_chunks, uploaded_chunks, uploaded_bytes, status, 
-                created_at, updated_at, expires_at, temp_path)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'pending', ?, ?, ?, ?)""",
-            (
-                session_id,
-                user_id,
-                filename,
-                content_type,
-                total_size,
-                chunk_size,
-                total_chunks,
-                now,
-                now,
-                expires_at,
-                temp_path,
-            ),
-        )
+        # PostgreSQL READ COMMITTED would let two concurrent guarded INSERTs
+        # both see a stale below-cap count. Serialise per user with an advisory
+        # xact lock inside a transaction. Namespace 160 is dedicated to this
+        # cap; masking to 30 bits keeps the key inside signed int4 range.
+        is_postgres = getattr(self._db, "type", "") == "postgres"
+        if is_postgres:
+            self._db.begin_transaction()
+            try:
+                self._db.execute(
+                    "SELECT pg_advisory_xact_lock(?, ?)",
+                    (_CHUNKED_SESSION_LOCK_NAMESPACE, int(user_id) & 0x3FFFFFFF),
+                )
+            except Exception:
+                self._db.rollback()
+                raise
+        try:
+            cursor = self._db.execute(
+                _ATOMIC_SESSION_INSERT_SQL,
+                (
+                    session_id,
+                    user_id,
+                    filename,
+                    content_type,
+                    total_size,
+                    chunk_size,
+                    total_chunks,
+                    now,
+                    now,
+                    expires_at,
+                    temp_key,
+                    user_id,
+                    now,
+                    max_active_sessions,
+                ),
+            )
+            # rowcount 0 means the count guard found this user already at (or
+            # over) the cap at insert time -- a concurrent caller committed
+            # after the advisory read. Fail closed: no session row and no
+            # orphaned pre-allocated temp file.
+            if getattr(cursor, "rowcount", 0) != 1:
+                if is_postgres:
+                    self._db.rollback()
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                logger.warning(
+                    f"User {user_id} has too many active chunked upload sessions"
+                )
+                return None
+            if is_postgres:
+                self._db.commit()
+        except Exception:
+            if is_postgres:
+                try:
+                    self._db.rollback()
+                except Exception:
+                    pass
+            # The sparse file was pre-allocated before the session row existed,
+            # so cleanup_expired() (which walks session rows) can never reap
+            # it. Unlink it on the failed-insert path or every failed create
+            # leaks a file of up to total_size bytes with no owner. Preserve
+            # the original exception -- callers still observe the DB failure.
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
 
         logger.debug(
             f"Created upload session {session_id} for {filename} ({total_chunks} chunks)"
@@ -395,7 +539,8 @@ class ChunkedUploadManager:
         """
         for _ in range(max_retries):
             current = self._db.fetch_one(
-                """SELECT uploaded_chunks, uploaded_bytes, received_chunks, updated_at
+                """SELECT uploaded_chunks, uploaded_bytes, received_chunks, updated_at,
+                          total_chunks
                    FROM media_upload_sessions WHERE id = ?""",
                 (session_id,),
             )
@@ -404,15 +549,19 @@ class ChunkedUploadManager:
 
             # ``fetch_one`` may return either a mapping (sqlite dict cursor /
             # valkey) or a bare tuple (raw adapter), so read the columns by
-            # position when we do not get a mapping.
+            # position when we do not get a mapping. ``total_chunks`` is
+            # immutable for the session's lifetime, so reading it in this same
+            # SELECT removes a second per-chunk round-trip (see below).
             if isinstance(current, dict):
                 _received_chunks = current["received_chunks"]
                 _uploaded_bytes = current["uploaded_bytes"]
                 _updated_at = current["updated_at"]
+                total_chunks = current.get("total_chunks")
             else:
                 _received_chunks = current[2]
                 _uploaded_bytes = current[1]
                 _updated_at = current[3]
+                total_chunks = current[4] if len(current) > 4 else None
 
             try:
                 received: Set[int] = set(
@@ -430,16 +579,12 @@ class ChunkedUploadManager:
             else:
                 uploaded_bytes = _uploaded_bytes
 
-            total_chunks_row = self._db.fetch_one(
-                "SELECT total_chunks FROM media_upload_sessions WHERE id = ?",
-                (session_id,),
-            )
-            if total_chunks_row:
-                if isinstance(total_chunks_row, dict):
-                    total_chunks = total_chunks_row["total_chunks"]
-                else:
-                    total_chunks = total_chunks_row[0]
-            else:
+            # ``total_chunks`` came from the progress SELECT above. It used to
+            # be fetched with a second SELECT on every chunk (and again on every
+            # optimistic-concurrency retry), doubling the DB work on the upload
+            # hot path for a value that never changes. Fall back to the count we
+            # just computed only for legacy adapters that omit the column.
+            if total_chunks is None:
                 total_chunks = uploaded_chunks
             is_complete = uploaded_chunks >= total_chunks
             status = "completed" if is_complete else "in_progress"
@@ -459,8 +604,20 @@ class ChunkedUploadManager:
                     _updated_at,
                 ),
             )
-            if getattr(cursor, "rowcount", 1) > 0:
-                return uploaded_chunks, uploaded_bytes, is_complete
+            # An unknown rowcount (DB-API ``None``/``-1``) or a driver
+            # that omits ``rowcount`` is NOT proof that this optimistic-
+            # concurrency write won the CAS: the old truthy default of
+            # ``1`` reported a losing/failed guarded UPDATE as a
+            # successfully recorded chunk. ``bool`` is an ``int``
+            # subclass but is never an affected-row count.
+            rowcount = getattr(cursor, "rowcount", None)
+            if (
+                not isinstance(rowcount, int)
+                or isinstance(rowcount, bool)
+                or rowcount < 1
+            ):
+                continue
+            return uploaded_chunks, uploaded_bytes, is_complete
 
         logger.warning(
             f"Failed to record chunk progress for {session_id} after {max_retries} retries"
@@ -518,6 +675,27 @@ class ChunkedUploadManager:
                 error="Session expired",
             )
 
+        # Fail closed: once a session is COMPLETED (or has been handed to the
+        # single-use redemption CAS as REDEEMING) it must not accept more chunk
+        # writes. Otherwise a post-completion re-upload would run
+        # ``_record_chunk_progress`` again and reset the status to
+        # ``completed``/``in_progress``, re-opening the redeem path after it
+        # had already been consumed by a concurrent caller.
+        if session.status in (
+            UploadSessionStatus.COMPLETED,
+            UploadSessionStatus.REDEEMING,
+        ):
+            return ChunkUploadResult(
+                success=False,
+                session_id=session_id,
+                chunk_index=chunk_index,
+                uploaded_chunks=session.uploaded_chunks,
+                total_chunks=session.total_chunks,
+                progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
+                is_complete=False,
+                error="Session is not accepting chunks",
+            )
+
         # Validate chunk index
         if chunk_index < 0 or chunk_index >= session.total_chunks:
             return ChunkUploadResult(
@@ -559,12 +737,19 @@ class ChunkedUploadManager:
             except Exception:
                 received = set()
 
-        # SECURITY: enforce the per-chunk size cap so a malicious client cannot
-        # declare a small total_size but stream unbounded data into the temp
-        # file, bypassing upload limits entirely.
+        # SECURITY: every chunk must carry exactly its expected byte length:
+        # ``min(chunk_size, total_size - offset)`` (the last chunk may be
+        # shorter than chunk_size). Rejecting only *oversized* chunks left a
+        # partial-upload hole: a client could send a single byte for every
+        # chunk index, still reach ``uploaded_chunks == total_chunks``, and
+        # have the session marked COMPLETED. Completion then reads the whole
+        # pre-allocated temp file, padding the missing bytes with zeros and
+        # accepting a file the client never actually uploaded. Enforcing the
+        # exact length here keeps completion honest and lets a client retry a
+        # rejected chunk with the full payload.
         offset = chunk_index * session.chunk_size
         max_len = min(session.chunk_size, session.total_size - offset)
-        if len(chunk_data) > max_len:
+        if len(chunk_data) != max_len:
             return ChunkUploadResult(
                 success=False,
                 session_id=session_id,
@@ -573,14 +758,12 @@ class ChunkedUploadManager:
                 total_chunks=session.total_chunks,
                 progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
                 is_complete=False,
-                error=f"Chunk size {len(chunk_data)} exceeds maximum of {max_len} bytes",
+                error=f"Chunk size {len(chunk_data)} does not match expected {max_len} bytes",
             )
 
         # Write chunk to temp file
         try:
-            if session.temp_path is None:
-                raise RuntimeError("Upload session temp file missing")
-            with open(session.temp_path, "r+b") as f:
+            with open(self._confine_temp_path(session.temp_path), "r+b") as f:
                 f.seek(offset)
                 f.write(chunk_data)
         except Exception as e:
@@ -665,6 +848,25 @@ class ChunkedUploadManager:
                 error="Session expired",
             )
 
+        # Fail closed on a consumed session (see the identical guard in
+        # ``upload_chunk``): after completion/redemption no more bytes may be
+        # written, or ``_record_chunk_progress`` could reset REDEEMING back to
+        # COMPLETED and allow a second redemption.
+        if session.status in (
+            UploadSessionStatus.COMPLETED,
+            UploadSessionStatus.REDEEMING,
+        ):
+            return ChunkUploadResult(
+                success=False,
+                session_id=session_id,
+                chunk_index=chunk_index,
+                uploaded_chunks=session.uploaded_chunks,
+                total_chunks=session.total_chunks,
+                progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
+                is_complete=False,
+                error="Session is not accepting chunks",
+            )
+
         if chunk_index < 0 or chunk_index >= session.total_chunks:
             return ChunkUploadResult(
                 success=False,
@@ -682,15 +884,36 @@ class ChunkedUploadManager:
 
         # SECURITY: cap this chunk at its allowed length (chunk size, bounded
         # by the remaining bytes of the declared total) so oversized streams
-        # cannot bypass per-file size limits.
+        # cannot bypass per-file size limits, and require the FULL expected
+        # length so an under-length stream cannot mark a session COMPLETED and
+        # accept a zero-padded partial upload (same invariant as upload_chunk).
         offset = chunk_index * session.chunk_size
         max_len = min(session.chunk_size, session.total_size - offset)
         exceeded = False
 
+        # SECURITY: ``temp_path`` is read back from the sessions table on every
+        # chunk write. Confine it to the managed temp directory exactly as the
+        # buffered ``upload_chunk``, completion and cleanup paths do -- otherwise
+        # a tampered/forged session row could make the server seek-and-write
+        # caller-controlled bytes into any file it can open (arbitrary file
+        # modification, e.g. an SSH key or application source).
         try:
-            if session.temp_path is None:
-                raise RuntimeError("Upload session temp file missing")
-            with open(session.temp_path, "r+b") as f:
+            confined_path = self._confine_temp_path(session.temp_path)
+        except (HardeningViolation, RuntimeError) as exc:
+            logger.error(f"Refusing unsafe upload session temp path: {exc}")
+            return ChunkUploadResult(
+                success=False,
+                session_id=session_id,
+                chunk_index=chunk_index,
+                uploaded_chunks=session.uploaded_chunks,
+                total_chunks=session.total_chunks,
+                progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
+                is_complete=False,
+                error="Unsafe session temp path",
+            )
+
+        try:
+            with open(confined_path, "r+b") as f:
                 f.seek(offset)
                 while True:
                     chunk = chunk_stream.read(65536)
@@ -715,7 +938,7 @@ class ChunkedUploadManager:
                 error=f"Write failed: {e}",
             )
 
-        if exceeded or bytes_written > max_len:
+        if exceeded or bytes_written != max_len:
             return ChunkUploadResult(
                 success=False,
                 session_id=session_id,
@@ -724,7 +947,7 @@ class ChunkedUploadManager:
                 total_chunks=session.total_chunks,
                 progress_percent=(session.uploaded_chunks / session.total_chunks) * 100,
                 is_complete=False,
-                error=f"Chunk exceeds maximum of {max_len} bytes",
+                error=f"Chunk size {bytes_written} does not match expected {max_len} bytes",
             )
 
         if chunk_checksum:
@@ -815,9 +1038,7 @@ class ChunkedUploadManager:
                 )
                 return None
 
-            if session.temp_path is None:
-                raise RuntimeError("Upload session temp file missing")
-            with open(session.temp_path, "rb") as f:
+            with open(self._confine_temp_path(session.temp_path), "rb") as f:
                 file_data = f.read(session.total_size)
 
             # Cleanup
@@ -840,10 +1061,49 @@ class ChunkedUploadManager:
             logger.warning(f"Session {session_id} not complete: {session.status}")
             return None
 
-        if session.temp_path is None:
-            logger.error("Upload session temp file missing")
+        try:
+            confined_path = self._confine_temp_path(session.temp_path)
+        except (HardeningViolation, RuntimeError) as exc:
+            logger.error(f"Refusing unsafe upload session temp path: {exc}")
             return None
 
+        # Single-use, owner-bound redemption. ``complete_session_stream`` used
+        # to be a pure read: two callers could both observe COMPLETED and both
+        # hand the same assembled temp file to the durable-upload pipeline,
+        # reserving storage quota twice for one upload (and racing read vs.
+        # write on the temp file). Flip the row COMPLETED -> REDEEMING with an
+        # atomic compare-and-set keyed on the owner and the last-seen
+        # ``updated_at``; exactly one caller wins and every other fails closed
+        # with ``None``. The route still cancels the row/temp file after the
+        # durable upload, and ``cancel_session`` works for any status.
+        now = int(time.time() * 1000)
+        cursor = self._db.execute(
+            """UPDATE media_upload_sessions
+               SET status = 'redeeming', updated_at = ?
+               WHERE id = ? AND user_id = ? AND status = 'completed'
+                 AND updated_at = ?""",
+            (now, session_id, user_id, session.updated_at),
+        )
+        # An unknown rowcount (DB-API ``None``/``-1``) or a driver that omits
+        # ``rowcount`` is NOT proof that this caller won the single-use claim;
+        # the old literal default of ``1`` treated every such driver as the
+        # winner, letting two callers redeem the same assembled upload.
+        # ``bool`` is an ``int`` subclass but is never an affected-row count.
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            logger.warning(
+                f"Refusing duplicate redemption of upload session {session_id} "
+                f"for user {user_id}"
+            )
+            return None
+
+        # Callers open ``session.temp_path`` verbatim to hand the assembled file
+        # to the upload pipeline. Return the confined/resolved path rather than
+        # the raw DB value so the confinement check cannot be bypassed by a
+        # caller that trusts the returned session, or by a path swap between
+        # validation and use.
+        session.temp_path = confined_path
+        session.status = UploadSessionStatus.REDEEMING
         return session
 
     def cancel_session(self, session_id: str, user_id: int) -> bool:
@@ -870,9 +1130,13 @@ class ChunkedUploadManager:
 
         if row:
             temp_path = row["temp_path"] if isinstance(row, dict) else row[0]
-            if temp_path and os.path.exists(temp_path):
+            try:
+                confined = self._confine_temp_path(temp_path)
+            except (HardeningViolation, RuntimeError):
+                confined = None
+            if confined and os.path.exists(confined):
                 try:
-                    os.unlink(temp_path)
+                    os.unlink(confined)
                 except Exception as e:
                     logger.warning(f"Failed to delete temp file: {e}")
 
@@ -881,37 +1145,67 @@ class ChunkedUploadManager:
         )
 
     def cleanup_expired(self) -> int:
-        """Clean up expired sessions. Returns count of cleaned sessions."""
+        """Clean up expired sessions. Returns count of cleaned sessions.
+
+        The due set is bounded and keyset-ordered so one maintenance tick can
+        never materialise an unbounded number of expired rows. Writes are
+        collapsed from one ``DELETE`` per row into a bounded ``execute_many``
+        batch. Each delete is guarded on ``expires_at < now`` so two workers
+        sweeping the same batch cannot both count (or delete) the same row:
+        the second worker's guarded delete simply affects zero rows.
+        """
         now = int(time.time() * 1000)
 
         rows = self._db.fetch_all(
-            "SELECT id, temp_path FROM media_upload_sessions WHERE expires_at < ?",
-            (now,),
+            "SELECT id, temp_path FROM media_upload_sessions "
+            "WHERE expires_at < ? ORDER BY expires_at ASC LIMIT ?",
+            (now, _SWEEP_BATCH_SIZE),
         )
+        if not rows:
+            return 0
 
-        count = 0
+        # Temp files can only be unlinked one at a time (filesystem I/O), but
+        # the database writes collapse into a handful of bounded batches.
+        delete_params = []
         for row in rows:
             session_id = row["id"] if isinstance(row, dict) else row[0]
             temp_path = row["temp_path"] if isinstance(row, dict) else row[1]
+            try:
+                confined = self._confine_temp_path(temp_path)
+            except (HardeningViolation, RuntimeError):
+                confined = None
 
-            if temp_path and os.path.exists(temp_path):
+            if confined and os.path.exists(confined):
                 try:
-                    os.unlink(temp_path)
+                    os.unlink(confined)
                 except OSError as unlink_error:
                     logger.debug(f"chunked upload temp unlink failed: {unlink_error}")
 
-            self._db.execute(
-                "DELETE FROM media_upload_sessions WHERE id = ?", (session_id,)
+            delete_params.append((session_id, now))
+
+        count = 0
+        for start in range(0, len(delete_params), _SWEEP_BATCH_SIZE):
+            cursor = self._db.execute_many(
+                "DELETE FROM media_upload_sessions WHERE id = ? AND expires_at < ?",
+                delete_params[start : start + _SWEEP_BATCH_SIZE],
             )
-            count += 1
+            count += getattr(cursor, "rowcount", 0) or 0
 
         if count > 0:
             logger.info(f"Cleaned up {count} expired upload sessions")
 
         return count
 
-    def get_user_sessions(self, user_id: int) -> List[UploadSession]:
-        """Get all active sessions for a user."""
+    def get_user_sessions(
+        self, user_id: int, limit: int = MAX_USER_SESSIONS
+    ) -> List[UploadSession]:
+        """Get a bounded page of the user's active sessions.
+
+        ``limit`` is clamped to :data:`MAX_USER_SESSIONS` so a single listing
+        can never grow without bound, regardless of how many sessions an
+        account has accumulated.
+        """
+        safe_limit = bounded_int(limit, "limit", minimum=1, maximum=MAX_USER_SESSIONS)
         now = int(time.time() * 1000)
 
         rows = self._db.fetch_all(
@@ -920,8 +1214,8 @@ class ChunkedUploadManager:
                       created_at, updated_at, expires_at, temp_path, checksum
                FROM media_upload_sessions
                WHERE user_id = ? AND expires_at > ? AND status NOT IN ('completed', 'expired')
-               ORDER BY created_at DESC""",
-            (user_id, now),
+               ORDER BY created_at DESC LIMIT ?""",
+            (user_id, now, safe_limit),
         )
 
         sessions = []

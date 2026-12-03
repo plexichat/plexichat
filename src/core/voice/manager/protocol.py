@@ -29,6 +29,17 @@ class VoiceProtocol:
     def _is_voice_channel(self, channel_type: str) -> bool:
         return False
 
+    def _require_can_moderate_member(
+        self,
+        moderator_id: SnowflakeID,
+        target_user_id: SnowflakeID,
+        server_id: SnowflakeID,
+        permission: str,
+    ) -> None:
+        # Implemented by ModerationMixin; declared here so the stage-operation
+        # mixin can gate move/mute calls through the same role hierarchy.
+        raise NotImplementedError
+
     def _check_permission(
         self,
         user_id: SnowflakeID,
@@ -58,8 +69,29 @@ class VoiceProtocol:
     def _get_channel_settings(self, channel_id: SnowflakeID) -> Dict[str, Any]:
         return {}
 
+    def _get_channel_settings_bulk(
+        self, channel_ids: List[SnowflakeID]
+    ) -> Dict[SnowflakeID, Dict[str, Any]]:
+        return {}
+
     def _ensure_channel_settings(self, channel_id: SnowflakeID) -> None:
         pass
+
+    def _get_voice_lookup_cache(self):
+        """Return the manager's bounded voice lookup cache."""
+        raise NotImplementedError
+
+    def _invalidate_voice_state(self, user_id: SnowflakeID) -> None:
+        """Drop a user's cached voice state after a write."""
+        raise NotImplementedError
+
+    def _invalidate_channel_lookup(self, channel_id: SnowflakeID) -> None:
+        """Drop cached channel metadata/settings after a write."""
+        raise NotImplementedError
+
+    def _invalidate_all_lookups(self) -> None:
+        """Drop every cached lookup."""
+        raise NotImplementedError
 
     def _row_to_voice_state(self, row: Dict[str, Any]) -> VoiceState:
         raise NotImplementedError

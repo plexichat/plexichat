@@ -5,12 +5,21 @@ import time
 
 from typing import Any, Dict, List, Optional
 
+from ..boundaries import (
+    MAX_FORMULA_LENGTH,  # noqa: F401 - re-exported for boundary tests
+    MAX_XLSX_IMPORT_BYTES,
+    bound_formula_text,
+    bound_import_bytes,
+)
 from .manager_protocol import SumManagerProtocol
 from ._shared import (
     MAX_CSV_COLUMNS,
     MAX_CSV_ROWS,
+    MAX_XLSX_ARCHIVE_ENTRIES,
+    MAX_XLSX_EXPANSION_RATIO,
     MAX_XLSX_MEMBER_BYTES,
     MAX_XLSX_UNCOMPRESSED_BYTES,
+    XLSX_RATIO_MIN_OUTPUT_BYTES,
     SumNotFoundError,
     SumStorageError,
     SumValidationError,
@@ -81,9 +90,37 @@ class SumManagerExchange(SumManagerProtocol):
                         value = self._decode(cell["value_json"])
                         if value is not None:
                             target_cell.value = value
+                            # SECURITY (spreadsheet/formula injection on export):
+                            # openpyxl infers a formula for any string cell whose
+                            # text starts with "=". A *text* cell can legitimately
+                            # hold such a string (the operation write path accepts
+                            # arbitrary text values), so writing it verbatim would
+                            # make that text execute as a live formula when the
+                            # exported workbook is opened. Keep the exact text but
+                            # force a string cell. Genuine formula cells (branch
+                            # above) are still exported as live formulas.
+                            if target_cell.data_type == "f":
+                                target_cell.data_type = "s"
             buffer = io_module.BytesIO()
             wb.save(buffer)
-            content = base64_module.b64encode(buffer.getvalue()).decode("ascii")
+            # Fail closed on the encode side: ``import_xlsx`` decodes a workbook
+            # file under hard caps (``MAX_XLSX_IMPORT_BYTES`` plus the
+            # central-directory limits in ``_reject_zip_bomb``). A workbook that
+            # is perfectly legal on disk can still render to an XLSX larger
+            # than those caps -- e.g. 2000 bounded high-entropy text cells
+            # produce a ~23 MB file while the raw SQLite blob stays well under
+            # the 64 MB container ceiling. Exporting it "succeeds" but the file
+            # can never be re-imported, which breaks export/import round trips
+            # (copy, backup/restore, migration) with a size-cap failure long
+            # after the write was acknowledged. Apply the exact decode-side
+            # caps here so an export can never produce a blob the reader
+            # refuses.
+            # Hold the serialized payload once: the cap gate and the base64
+            # ``content`` field need the same bytes. Re-reading the buffer for
+            # each sink copied the whole export twice on the request path.
+            export_bytes = buffer.getvalue()
+            self._reject_unimportable_export(export_bytes)
+            content = base64_module.b64encode(export_bytes).decode("ascii")
         except ImportError:
             raise SumValidationError(
                 "XLSX support requires openpyxl; it is not installed"
@@ -101,7 +138,10 @@ class SumManagerExchange(SumManagerProtocol):
             "workbook_id": str(workbook_id),
             "filename": f"{self.get_workbook(user_id, workbook_id)['title'] or 'workbook'}.xlsx",
             "content": content,
-            "size": len(base64_module.b64decode(content)),
+            # base64 is a bijection: decoding ``content`` only recovered the
+            # bytes already held in ``export_bytes``. Derive the size from
+            # that single copy instead of a second full base64 transform.
+            "size": len(export_bytes),
         }
 
     def import_xlsx(
@@ -124,12 +164,19 @@ class SumManagerExchange(SumManagerProtocol):
         self._workbook(user_id, workbook_id, mutation=True)
         if not isinstance(content_b64, str) or not content_b64:
             raise SumValidationError("XLSX content is required")
+        if len(content_b64) > MAX_XLSX_IMPORT_BYTES * 2:
+            # Refuse an absurd base64 string before allocating the decoded
+            # bytes at all.
+            raise SumValidationError("XLSX content is too large")
         try:
             raw = base64_module.b64decode(content_b64)
         except Exception:
             raise SumValidationError("XLSX content is not valid base64")
-        if len(raw) > 20 * 1024 * 1024:
-            raise SumValidationError("XLSX file is too large")
+        raw = bound_import_bytes(
+            raw,
+            max_bytes=MAX_XLSX_IMPORT_BYTES,
+            error_cls=SumValidationError,
+        )
         self._reject_zip_bomb(raw)
         try:
             import openpyxl
@@ -161,6 +208,7 @@ class SumManagerExchange(SumManagerProtocol):
                 if value is None or value == "":
                     continue
                 if cell.data_type == "f" and isinstance(value, str):
+                    value = bound_formula_text(value, error_cls=SumValidationError)
                     formula = value[1:] if value.startswith("=") else value
                     cells.append(
                         {
@@ -260,12 +308,43 @@ class SumManagerExchange(SumManagerProtocol):
         except zipfile.BadZipFile as exc:
             raise SumValidationError("File is not a valid XLSX workbook") from exc
         total = 0
-        for info in infos:
+        compressed_total = 0
+        for count, info in enumerate(infos, start=1):
+            # Count every central-directory record, including directory
+            # entries: parsing them into ZipInfo objects is itself the cost a
+            # member-count bomb tries to amplify.
+            if count > MAX_XLSX_ARCHIVE_ENTRIES:
+                raise SumValidationError("XLSX archive has too many entries")
             if info.file_size > MAX_XLSX_MEMBER_BYTES:
                 raise SumValidationError("XLSX archive member is too large")
             total += info.file_size
+            compressed_total += max(0, info.compress_size)
             if total > MAX_XLSX_UNCOMPRESSED_BYTES:
                 raise SumValidationError("XLSX archive expands to too much data")
+
+        # The absolute cap above still allows a ~60 kB upload to declare tens
+        # of megabytes of worksheet XML, which openpyxl dutifully inflates and
+        # materialises as a single cell before any row/column cap can help.
+        # The floor keeps ordinary, modestly compressible workbooks unaffected.
+        if (
+            total > XLSX_RATIO_MIN_OUTPUT_BYTES
+            and compressed_total > 0
+            and total // compressed_total > MAX_XLSX_EXPANSION_RATIO
+        ):
+            raise SumValidationError("XLSX archive expansion ratio is too high")
+
+    @classmethod
+    def _reject_unimportable_export(cls, raw: bytes) -> None:
+        """Refuse an XLSX export that ``import_xlsx`` would reject on decode.
+
+        Keeps the write side symmetric with the read side: every file produced
+        by ``export_xlsx`` must be re-importable under the same byte ceiling and
+        archive limits the importer enforces, so a successful export can never
+        leave the caller with a workbook file that no read path can open.
+        """
+        if len(raw) > MAX_XLSX_IMPORT_BYTES:
+            raise SumValidationError("Exported XLSX exceeds the import size limit")
+        cls._reject_zip_bomb(raw)
 
     @staticmethod
     def _cells_to_csv(cells: List[Dict[str, Any]]) -> str:

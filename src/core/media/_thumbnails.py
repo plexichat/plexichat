@@ -91,12 +91,15 @@ class _ThumbnailsMixin:
         """Actual thumbnail work (runs in threadpool, fire-and-forget)."""
         try:
             results = processor.create_thumbnails(image_data, sizes)
+            # All thumbnails of one image share a single request timestamp:
+            # created_at is bookkeeping, not security state, so re-reading the
+            # clock per row only scaled syscall cost.
+            now = self._get_timestamp()
             for size, (thumb_data, width, height) in results.items():
                 try:
                     thumb_path = f"thumbnails/{file_id}/{size}.jpg"
                     self._storage.store(thumb_data, thumb_path, "image/jpeg")
                     thumb_id = self._generate_id()
-                    now = self._get_timestamp()
                     self._db.execute(
                         """INSERT INTO media_thumbnails
                            (id, media_file_id, size, width, height, storage_path, created_at)

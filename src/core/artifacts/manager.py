@@ -10,11 +10,13 @@ handlers, and no voice-specific call logic (those are introduced by later
 groups). Permission/visibility checks are performed by the route layer.
 """
 
+import threading
 from typing import Any, Dict, List, Optional, Union
 
 import utils.config as config
 import utils.logger as logger
 from src.core.base import BaseManager, SnowflakeID
+from src.core.security.hardening import bounded_int, parse_id
 from .models import (
     Artifact,
     ArtifactType,
@@ -23,11 +25,34 @@ from .models import (
 from .repository import (
     create_artifact,
     get_artifact,
+    get_artifacts_by_ids,
     update_artifact,
     delete_artifact,
     list_artifacts,
     count_artifacts,
 )
+
+# Upload conversion starts lifecycle work (notifications, participant lookups)
+# and writes rows. Cap how many conversions may be in flight process-wide so a
+# burst of retroactive-convert requests cannot fan out into unbounded work.
+_MAX_INFLIGHT_CONVERSIONS = 8
+_MAX_CONVERSION_BATCH = 100
+_CONVERSION_SLOTS = threading.BoundedSemaphore(_MAX_INFLIGHT_CONVERSIONS)
+
+# Page bounds enforced at the manager boundary. The HTTP routes clamp their own
+# query parameters, but ``list_with_filters`` is also called directly by suite
+# feeds, selftest and other internal callers that hand over a filters dict.
+# The repository interpolates ``limit``/``offset`` into ``LIMIT ? OFFSET ?`` and
+# only defaults an *omitted* limit: SQLite reads ``LIMIT -1`` as *unlimited*,
+# so a negative (or arbitrarily large) value reaching it would turn one bounded
+# page into a full-table read. Clamp every caller here, at the shared choke
+# point, so no caller can bypass the page contract.
+_MAX_LIST_LIMIT = 2000
+_MAX_LIST_OFFSET = 10_000_000
+
+# Sentinel distinguishing "caller did not supply a value" from an explicit
+# ``None`` (which is a legitimate retention/participant-list value).
+_UNSET = object()
 
 
 class ArtifactManager(BaseManager):
@@ -194,10 +219,20 @@ class ArtifactManager(BaseManager):
         retention_policy: Any = None,
         license_feature: Optional[str] = None,
         emit_event: bool = True,
+        _resolved_retention_days: Any = _UNSET,
     ) -> Artifact:
-        """Create and persist a new artifact with a fresh Snowflake id."""
+        """Create and persist a new artifact with a fresh Snowflake id.
+
+        ``_resolved_retention_days`` is an internal batching hook: a bulk
+        conversion resolves retention once for the whole batch and passes the
+        result here instead of repeating the per-server DB lookup per row.
+        """
         created_at = self._get_timestamp()
-        retention_days = self._resolve_retention_days(retention_policy, server_id)
+        retention_days = (
+            self._resolve_retention_days(retention_policy, server_id)
+            if _resolved_retention_days is _UNSET
+            else _resolved_retention_days
+        )
         expires_at = self.compute_expires_at(retention_days, created_at)
 
         artifact = Artifact(
@@ -271,6 +306,7 @@ class ArtifactManager(BaseManager):
         artifact_id: SnowflakeID,
         purge_media: bool = True,
         emit_event: bool = True,
+        purging_user_id: Optional[SnowflakeID] = None,
     ) -> bool:
         """Delete an artifact row plus its cascade-linked rows.
 
@@ -314,17 +350,104 @@ class ArtifactManager(BaseManager):
                 # L3: media cleanup is best-effort and runs only after the
                 # confirmed row delete; media errors never fail the delete.
                 try:
-                    self._purge_artifact_media(artifact)
+                    self._purge_artifact_media(artifact, purging_user_id)
                 except Exception as exc:  # pragma: no cover - best-effort
                     logger.debug(
                         "Media purge failed for artifact %s: %s", artifact.id, exc
                     )
             if emit_event:
                 self._emit_lifecycle_event("delete", artifact)
+            self._audit_delete(artifact, purging_user_id)
         return deleted
 
-    def _emit_lifecycle_event(self, action: str, artifact: Artifact) -> None:
-        """Best-effort dispatch of a typed artifact lifecycle event."""
+    def _audit_delete(
+        self, artifact: Artifact, actor_id: Optional[SnowflakeID]
+    ) -> None:
+        """Leave tamper-evident evidence of a successful artifact delete.
+
+        ``delete`` is the shared core choke point: the REST route, retention
+        cleanup and internal callers all reach it. Recording the privileged
+        action here through the same dual file/DB admin audit sink the
+        route-level export/upload paths now use closes the gap where a
+        core-level delete erased an artifact without an attributable row.
+        The sink binds ``actor_id`` to the identity the server authenticated
+        for the request, so a caller cannot attribute the delete to somebody
+        else; non-request callers keep the supplied (or ``system``) actor.
+
+        Best effort: an audit failure must never turn a successful delete into
+        a reported failure, but the failure is logged as a warning so the gap
+        stays visible.
+        """
+        try:
+            from src.core.admin.permissions import log_admin_action
+
+            log_admin_action(
+                self._db,
+                # 0 is the audit sink's "no resolvable actor" id; the actor
+                # column is an integer, not the "system" label.
+                int(actor_id) if actor_id is not None else 0,
+                "artifact.delete",
+                "artifact",
+                int(artifact.id),
+                {
+                    "artifact_type": getattr(
+                        artifact.artifact_type, "value", artifact.artifact_type
+                    )
+                },
+            )
+        except Exception as exc:  # pragma: no cover - audit is best-effort
+            from src.core.security.audit import safe_log_line
+
+            logger.warning(safe_log_line("artifact.delete.audit_failed", exc))
+
+    @staticmethod
+    def _events_enabled() -> bool:
+        """Whether lifecycle events are wired up in this process."""
+        try:
+            from src.core import events
+
+            return bool(events.is_setup())
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    @staticmethod
+    def _event_user_ids(conversation_id: Optional[SnowflakeID]) -> Optional[List[int]]:
+        """Resolve the participant list for a conversation's lifecycle events."""
+        if conversation_id is None:
+            return None
+        try:
+            import src.api as api_mod
+
+            messaging = api_mod.get_messaging()
+            if messaging is not None:
+                # SECURITY: get_participant_ids() returns the raw
+                # msg_participants.user_id projection with no type filtering.
+                # int() laundering of a malformed-but-coercible value
+                # ("07"->7, 7.9->7, " 8 "->8, True->1) would hand the artifact
+                # lifecycle event fan-out a recipient that was never a genuine
+                # participant. events.dispatch(user_ids=...) consumes this list
+                # verbatim as "who gets this", so this is the sole audience gate.
+                # type() also rejects bool; genuine integer ids are preserved.
+                return [
+                    uid
+                    for uid in messaging.get_participant_ids(conversation_id)
+                    if type(uid) is int
+                ]
+        except Exception as exc:  # pragma: no cover - best-effort
+            logger.debug("Artifact event participant lookup failed: %s", exc)
+        return None
+
+    def _emit_lifecycle_event(
+        self,
+        action: str,
+        artifact: Artifact,
+        user_ids: Any = _UNSET,
+    ) -> None:
+        """Best-effort dispatch of a typed artifact lifecycle event.
+
+        ``user_ids`` can be supplied by a batch caller that already resolved
+        the participants once; otherwise it is looked up here as before.
+        """
         try:
             from src.core import events
             from src.core.events.models import Event
@@ -344,22 +467,28 @@ class ArtifactManager(BaseManager):
                     "artifact_type": artifact.artifact_type.value,
                     "status": artifact.status.value,
                     "title": artifact.title,
+                    # The participant list is a snapshot resolved before the
+                    # send. Stamp the author so the dispatcher's LIVE block
+                    # re-check can withhold this private frame from a party
+                    # who blocked the author (or was blocked by them).
+                    "user_id": str(artifact.author_id)
+                    if artifact.author_id is not None
+                    else None,
                 },
                 server_id=artifact.server_id,
                 channel_id=artifact.channel_id,
             )
-            user_ids = None
-            if artifact.conversation_id is not None:
-                import src.api as api_mod
-
-                messaging = api_mod.get_messaging()
-                if messaging is not None:
-                    user_ids = [
-                        int(uid)
-                        for uid in messaging.get_participant_ids(
-                            artifact.conversation_id
-                        )
-                    ]
+            if user_ids is _UNSET:
+                user_ids = self._event_user_ids(artifact.conversation_id)
+            # SECURITY: an unresolved participant audience must NEVER be handed
+            # to events.dispatch as ``None``. The EventRouter treats ``None``
+            # as "route by scope", and a server-scoped artifact event is then
+            # widened to every member of the server -- including users who
+            # never participated in the conversation, who receive the private
+            # artifact title in the payload. Fail closed: no verifiable
+            # audience means no recipients.
+            if user_ids is None:
+                user_ids = []
             events.dispatch(
                 event,
                 user_ids=user_ids,
@@ -413,9 +542,14 @@ class ArtifactManager(BaseManager):
             # discoverable for cleanup.
             raise ValueError("SUM artifact is missing its linked workbook_id")
         try:
-            workbook_id = int(payload["workbook_id"])
-            if workbook_id <= 0:
-                raise ValueError("SUM artifact has an invalid workbook_id")
+            # ``workbook_id`` is user-editable artifact metadata and drives a
+            # purge of a *different* workbook (plus its linked artifact). A
+            # bare ``int()`` launders coercible tokens (PEP-515 underscores,
+            # Unicode digits, bools, fractions, negatives, oversized values)
+            # into a genuine id reaching the DB lookup and destructive purge.
+            # Route it through the strict snowflake gate so malformed ids
+            # raise and this cross-workbook cleanup fails closed.
+            workbook_id = parse_id(payload["workbook_id"], "workbook_id")
             from src.core.suite import sum as sum_domain
 
             manager = sum_domain.get_manager()
@@ -462,7 +596,9 @@ class ArtifactManager(BaseManager):
             )
             raise
 
-    def _purge_artifact_media(self, artifact: Artifact) -> None:
+    def _purge_artifact_media(
+        self, artifact: Artifact, purging_user_id: Optional[SnowflakeID] = None
+    ) -> None:
         """Best-effort soft-delete of media files referenced by the payload."""
         payload = artifact.payload or {}
         if not isinstance(payload, dict):
@@ -477,10 +613,17 @@ class ArtifactManager(BaseManager):
         media_module = self._get_media_module()
         if media_module is None or not hasattr(media_module, "delete_file"):
             return
-        author_id = int(artifact.author_id or 0)
+        # The payload's file ids are attacker-controllable. Enforce the media
+        # owner check against the actual deleter, never the artifact author: a
+        # non-author with edit/delete rights can inject a victim's file id.
+        owner_id = (
+            int(purging_user_id)
+            if purging_user_id is not None
+            else int(artifact.author_id or 0)
+        )
         for fid in file_ids:
             try:
-                media_module.delete_file(author_id, int(fid))
+                media_module.delete_file(owner_id, int(fid))
             except Exception as e:  # pragma: no cover - media is best-effort
                 logger.debug(f"Media purge skipped for artifact {artifact.id}: {e}")
 
@@ -508,6 +651,14 @@ class ArtifactManager(BaseManager):
         enforcing that the caller is actually allowed to see those scopes.
         """
         merged = dict(filters or {})
+        # Clamp page bounds before they reach the repository's LIMIT/OFFSET.
+        # ``None`` means "caller omitted the value" and is left for the
+        # repository's bounded default; any explicit value is forced into a
+        # safe, non-negative range (LIMIT -1 is unlimited in SQLite).
+        if merged.get("limit") is not None:
+            merged["limit"] = max(0, min(int(merged["limit"]), _MAX_LIST_LIMIT))
+        if merged.get("offset") is not None:
+            merged["offset"] = max(0, min(int(merged["offset"]), _MAX_LIST_OFFSET))
         if conversation_id is not None:
             merged["conversation_id"] = conversation_id
         if server_id is not None:
@@ -549,14 +700,52 @@ class ArtifactManager(BaseManager):
             ValueError: when the attachment size is unparseable ("invalid
                 size") or exceeds the configured ``max_artifact_size_mb``.
         """
+        with _CONVERSION_SLOTS:
+            max_size_mb, max_size_bytes = self._bounded_size_from_config()
+            return self._convert_one(
+                attachment,
+                conversation_id=conversation_id,
+                author_id=author_id,
+                title=title,
+                artifact_type=artifact_type,
+                server_id=server_id,
+                channel_id=channel_id,
+                max_size_mb=max_size_mb,
+                max_size_bytes=max_size_bytes,
+            )
+
+    def _bounded_size_from_config(self) -> tuple:
+        """Bound the configured cap, preferring the manager's explicit config."""
+        max_size_mb = bounded_int(
+            (self._artifacts_config or config.get("artifacts", {}) or {}).get(
+                "max_artifact_size_mb", 200
+            ),
+            "max_artifact_size_mb",
+            minimum=1,
+            maximum=10240,
+        )
+        return max_size_mb, max_size_mb * 1024 * 1024
+
+    def _convert_one(
+        self,
+        attachment: Dict[str, Any],
+        *,
+        conversation_id: Optional[SnowflakeID],
+        author_id: SnowflakeID,
+        title: Optional[str],
+        artifact_type: ArtifactType,
+        server_id: Optional[SnowflakeID],
+        channel_id: Optional[SnowflakeID],
+        max_size_mb: int,
+        max_size_bytes: int,
+        retention_days: Any = _UNSET,
+        emit_event: bool = True,
+    ) -> Artifact:
+        """Validate and persist one conversion with pre-resolved limits."""
         attachment_id = attachment.get("attachment_id") or attachment.get("id")
         if attachment_id is None:
             raise ValueError("attachment must include an 'attachment_id' or 'id'")
 
-        max_size_mb = (self._artifacts_config or config.get("artifacts", {}) or {}).get(
-            "max_artifact_size_mb", 200
-        )
-        max_size_bytes = max_size_mb * 1024 * 1024
         # L4: ``size`` may arrive as a string (form/JSON coercion); a raw
         # comparison would raise TypeError and surface as a 500. Coerce via
         # int() fail-closed: numeric strings are accepted, unparseable
@@ -569,6 +758,8 @@ class ArtifactManager(BaseManager):
                 declared_size = int(raw_size)
             except (TypeError, ValueError):
                 raise ValueError("invalid size")
+        if declared_size < 0:
+            raise ValueError("invalid size")
         if declared_size > max_size_bytes:
             raise ValueError(f"Attachment exceeds maximum size of {max_size_mb} MB")
 
@@ -595,7 +786,68 @@ class ArtifactManager(BaseManager):
             recorded=False,
             has_transcript=False,
             payload=payload,
+            emit_event=emit_event,
+            _resolved_retention_days=retention_days,
         )
+
+    def convert_uploads_to_artifacts(
+        self,
+        attachments: List[Dict[str, Any]],
+        conversation_id: Optional[SnowflakeID],
+        author_id: SnowflakeID,
+        title: Optional[str] = None,
+        artifact_type: ArtifactType = ArtifactType.UPLOAD,
+        server_id: Optional[SnowflakeID] = None,
+        channel_id: Optional[SnowflakeID] = None,
+    ) -> List[Artifact]:
+        """Convert a batch of uploads with shared, batched DB reads.
+
+        Before, converting N attachments repeated the size/config lookup,
+        per-server retention lookup, participant lookup for the lifecycle
+        event, and a SELECT per created row. Here those reads are resolved
+        once for the whole batch, the created ids are hydrated in a single
+        ``IN (...)`` query, and the process-wide conversion semaphore bounds
+        the work done by concurrent callers.
+        """
+        items = list(attachments)
+        if len(items) > _MAX_CONVERSION_BATCH:
+            raise ValueError(
+                f"Cannot convert more than {_MAX_CONVERSION_BATCH} attachments at once"
+            )
+        if not items:
+            return []
+
+        with _CONVERSION_SLOTS:
+            max_size_mb, max_size_bytes = self._bounded_size_from_config()
+            retention_days = self._resolve_retention_days(None, server_id)
+            event_user_ids = (
+                self._event_user_ids(conversation_id)
+                if self._events_enabled()
+                else None
+            )
+            created_ids = []
+            for attachment in items:
+                artifact = self._convert_one(
+                    attachment,
+                    conversation_id=conversation_id,
+                    author_id=author_id,
+                    title=title,
+                    artifact_type=artifact_type,
+                    server_id=server_id,
+                    channel_id=channel_id,
+                    max_size_mb=max_size_mb,
+                    max_size_bytes=max_size_bytes,
+                    retention_days=retention_days,
+                    emit_event=False,
+                )
+                created_ids.append(artifact.id)
+
+        # One batched read resolves every created row instead of N selects.
+        by_id = get_artifacts_by_ids(self._db, created_ids)
+        converted = [by_id[int(artifact_id)] for artifact_id in created_ids]
+        for artifact in converted:
+            self._emit_lifecycle_event("create", artifact, user_ids=event_user_ids)
+        return converted
 
     def get_feature_settings(
         self, server_id: SnowflakeID, feature: str

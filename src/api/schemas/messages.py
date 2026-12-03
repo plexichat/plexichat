@@ -3,11 +3,23 @@ Message schemas - Request/response models for message endpoints.
 """
 
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
-from .common import SnowflakeID
+from .common import SnowflakeID, require_hex_digest
+from .url_types import HttpUrl
 from .reactions import ReactionResponse
 from .polls import PollInlineCreateRequest, PollResponse, PollResultsResponse
+
+
+def _parse_iso_bound(value: str):
+    """Parse a date bound for ordering, or return ``None`` if it is not ISO."""
+    from datetime import datetime
+
+    try:
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
 
 
 # Defence-in-depth: attachment metadata is attacker-controlled and echoed
@@ -17,6 +29,16 @@ from .polls import PollInlineCreateRequest, PollResponse, PollResultsResponse
 _MAX_FILENAME_LEN = 255
 _MAX_CONTENT_TYPE_LEN = 255
 _MAX_ATTACHMENT_URL_LEN = 2048
+# A content hash is a fixed-width digest (SHA-256 is 64 hex chars). It is
+# persisted verbatim as the attachment ``checksum`` (messages send.py) and used
+# in hash/dedup lookups, so an unbounded, control-char-laden value must never
+# reach storage or a query. 128 leaves room for other digest widths while still
+# rejecting a multi-megabyte token that only fits inside the body cap.
+_MAX_HASH_LEN = 128
+# Attachment metadata is persisted inside msg_attachments.metadata as JSON
+# and replayed to every client that renders the message. Pydantic builds it
+# before the send route's token/channel gates run; cap the entry count here.
+MAX_ATTACHMENT_METADATA_ENTRIES = 64
 
 
 def _reject_control_chars(value: str, field_name: str) -> str:
@@ -35,14 +57,37 @@ class AttachmentRequest(BaseModel):
         ..., max_length=_MAX_CONTENT_TYPE_LEN, description="MIME type"
     )
     size: int = Field(..., ge=0, description="File size in bytes")
-    url: str = Field(..., max_length=_MAX_ATTACHMENT_URL_LEN, description="File URL")
-    hash: Optional[str] = Field(None, description="SHA-256 hash for content reporting")
-    metadata: Optional[Dict[str, Any]] = Field(None, description="Attachment metadata")
+    url: HttpUrl = Field(
+        ..., min_length=1, max_length=_MAX_ATTACHMENT_URL_LEN, description="File URL"
+    )
+    hash: Optional[str] = Field(
+        None,
+        max_length=_MAX_HASH_LEN,
+        description="SHA-256 hash for content reporting",
+    )
+    metadata: Optional[Dict[str, Any]] = Field(
+        None,
+        max_length=MAX_ATTACHMENT_METADATA_ENTRIES,
+        description="Attachment metadata",
+    )
 
     @field_validator("filename", "content_type", "url")
     @classmethod
     def _no_control_chars(cls, value: str, info) -> str:
         return _reject_control_chars(value, info.field_name)
+
+    @field_validator("hash")
+    @classmethod
+    def _hash_is_hex(cls, value: Optional[str], info) -> Optional[str]:
+        """Require an anchored hex digest for the persisted attachment checksum.
+
+        The neighbouring attachment fields only gate C0 controls, but this
+        value is a machine-readable digest that is stored as the attachment
+        checksum and used in hash/dedup lookups. A length cap and a control-char
+        check still admit arbitrary markup/whitespace as a "hash"; require the
+        canonical hex token instead. A plain SHA-256 digest is unaffected.
+        """
+        return require_hex_digest(value, info.field_name)
 
 
 class MessageCreateRequest(BaseModel):
@@ -55,9 +100,11 @@ class MessageCreateRequest(BaseModel):
         None, description="ID of message to reply to"
     )
     attachments: Optional[List[AttachmentRequest]] = Field(
-        None, description="Message attachments"
+        None, max_length=10, description="Message attachments"
     )
-    embeds: Optional[List[Dict[str, Any]]] = Field(None, description="Rich embeds")
+    embeds: Optional[List[Dict[str, Any]]] = Field(
+        None, max_length=10, description="Rich embeds"
+    )
     poll: Optional[PollInlineCreateRequest] = Field(
         None, description="Poll to attach to this message"
     )
@@ -306,6 +353,27 @@ class TranscriptExportRequest(BaseModel):
     from_date: Optional[str] = Field(None, description="Start date (ISO 8601)")
     to_date: Optional[str] = Field(None, description="End date (ISO 8601)")
     timezone: str = Field("UTC", description="Timezone for dates")
+
+    @model_validator(mode="after")
+    def _date_window_is_ordered(self) -> "TranscriptExportRequest":
+        """Reject an end bound that precedes the start bound.
+
+        Each field is a free-form ISO 8601 string (the route applies the
+        timezone), so a request could otherwise ask for ``from=2024-06-01`` and
+        ``to=2024-01-01`` -- a window the export service reads as empty, which
+        silently exports nothing instead of refusing a contradiction.
+        """
+        if self.from_date and self.to_date:
+            start = _parse_iso_bound(self.from_date)
+            end = _parse_iso_bound(self.to_date)
+            if start is not None and end is not None:
+                if start > end:
+                    raise ValueError("to_date must not be earlier than from_date")
+            elif self.from_date > self.to_date:
+                # Unparseable strings: a deterministic lexical check is better
+                # than accepting an obviously inverted ISO window.
+                raise ValueError("to_date must not be earlier than from_date")
+        return self
 
 
 class TranscriptExportResponse(BaseModel):

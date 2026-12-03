@@ -18,6 +18,22 @@ from ..navigation import (
 from ..theme import build_brand_styles
 
 
+# Served docs pages are HTML documents built from on-disk markdown and runtime
+# config. Pin the exact content type and refuse sniffing so a tampered page
+# cannot be reinterpreted as an active document under our origin. The sibling
+# help/admin HTML responses apply the same policy.
+_DOCS_HTML_HEADERS = {"X-Content-Type-Options": "nosniff"}
+
+
+def _docs_html_response(body: str) -> HTMLResponse:
+    """Return doc HTML with a deterministic content type and nosniff."""
+    return HTMLResponse(
+        content=body,
+        media_type="text/html",
+        headers=_DOCS_HTML_HEADERS,
+    )
+
+
 class ServingMixin:
     async def _serve_page(
         self, request: Request, file_path: Path, title: str, current_path: str = ""
@@ -35,7 +51,10 @@ class ServingMixin:
             raise HTTPException(404, detail="Page not found")
         file_path = resolved
 
-        source_key = f"{file_path.resolve()}|{mtime_ns}"
+        # ``file_path`` is already the resolved canonical path above.
+        # Resolving it again for the cache key walked the same path a second
+        # time with lstat on every request, including HTML cache hits.
+        source_key = f"{file_path}|{mtime_ns}"
         html_key = self._build_html_cache_key(source_key, title, current_path, conf)
 
         if conf.cache.enabled and conf.cache.cache_html:
@@ -43,7 +62,7 @@ class ServingMixin:
                 self._html_cache, html_key, conf.cache.ttl_seconds
             )
             if cached_html is not None:
-                return HTMLResponse(cached_html)
+                return _docs_html_response(cached_html)
 
         content: Optional[str] = None
         if conf.cache.enabled and conf.cache.cache_markdown:
@@ -92,9 +111,10 @@ class ServingMixin:
     <style>{build_brand_styles(conf)}</style>
 </head>
 <body class="plexi-docs-page">
+    <a class="skip-link" href="#main-content">Skip to content</a>
     <div class="docs-layout">
         {sidebar_html}
-        <main class="docs-main">
+        <main class="docs-main" id="main-content">
             <div class="docs-content">
                 {shell_header}
                 <div class="content-container">{html_content}</div>
@@ -146,4 +166,4 @@ class ServingMixin:
                 self._html_cache, html_key, html, conf.cache.max_entries
             )
 
-        return HTMLResponse(html)
+        return _docs_html_response(html)

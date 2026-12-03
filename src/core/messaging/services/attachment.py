@@ -69,7 +69,10 @@ class AttachmentService(BaseService):
                 f"Attachment exceeds maximum size of {max_size} bytes", max_size, size
             )
 
-        # Check attachment count
+        # Early, advisory quota feedback (avoids a wasted upload/encryption).
+        # It is NOT the authoritative check: two concurrent callers can both
+        # read a below-cap count, so the atomic guarded INSERT below is what
+        # actually enforces the cap.
         existing_count = self._repo.count_by_message(message_id)
         max_count = user_settings.max_attachments_per_message or self._get_config(
             "max_attachments_per_message", 10
@@ -93,7 +96,12 @@ class AttachmentService(BaseService):
             encrypted_url = encrypt_data(url)
             final_url = "[encrypted]"
 
-        self._repo.create(
+        # TOCTOU fix: the advisory COUNT above is only a fast-fail (it can be
+        # stale under a concurrent writer). The INSERT itself re-counts in the
+        # same statement, so a message can never be pushed past the cap. A
+        # denied guarded INSERT reports rowcount 0; PostgreSQL additionally
+        # serializes concurrent creates for this message via an advisory lock.
+        inserted = self._repo.create_within_quota(
             att_id,
             message_id,
             filename,
@@ -101,10 +109,17 @@ class AttachmentService(BaseService):
             size,
             final_url,
             now,
+            max_count=max_count,
             url_encrypted=encrypted_url,
             metadata=metadata,
             checksum=checksum,
         )
+        if inserted <= 0:
+            raise AttachmentLimitError(
+                f"Message already has maximum attachments ({max_count})",
+                max_count,
+                max_count,
+            )
 
         row = self._repo.get_by_id(att_id)
         if row is None:

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import utils.config as config
 from src.core.database.collections import CappedDict
+from src.core.security.hardening import HardeningViolation, parse_id
 from ..models import ParsedQuery, QueryFilter, FilterType, MessageSearchResult
 
 
@@ -49,8 +50,13 @@ class FilterProcessor:
         for query_filter in parsed_query.filters:
             filtered = self._apply_single_filter(filtered, query_filter, user_id)
 
-        for phrase in parsed_query.exact_phrases:
-            filtered = [r for r in filtered if phrase.lower() in r.content.lower()]
+        # Case-folding the phrase is invariant across every result in the
+        # comprehension below. Fold each phrase once up front instead of once
+        # per (phrase, result) pair; the predicate and results are otherwise
+        # untouched.
+        phrase_lowers = [phrase.lower() for phrase in parsed_query.exact_phrases]
+        for phrase_lower in phrase_lowers:
+            filtered = [r for r in filtered if phrase_lower in r.content.lower()]
 
         return filtered
 
@@ -166,12 +172,20 @@ class FilterProcessor:
         if identifier in self._user_cache:
             return self._user_cache[identifier]
 
+        # Numeric identifiers must pass the same ASCII-only, snowflake-bounded
+        # gate as every other id in the API. A bare ``int()`` accepted Unicode
+        # decimal homoglyphs (``"٤٢"``), PEP 515 separators (``"1_0"``),
+        # negatives and values past 2**63-1, so a single filter token could be
+        # read as a different id by this processor than by the storage/client
+        # layers that use the shared parser. Rejected tokens fall through to
+        # the (parameterised) username lookup below.
         try:
-            user_id = int(identifier)
+            user_id = parse_id(identifier, "user_id")
+        except HardeningViolation:
+            pass
+        else:
             self._user_cache[identifier] = user_id
             return user_id
-        except ValueError:
-            pass
 
         if self._db:
             row = self._db.fetch_one(
@@ -203,12 +217,14 @@ class FilterProcessor:
         if identifier in self._channel_cache:
             return self._channel_cache[identifier]
 
+        # Same canonical id boundary as _resolve_user.
         try:
-            channel_id = int(identifier)
+            channel_id = parse_id(identifier, "channel_id")
+        except HardeningViolation:
+            pass
+        else:
             self._channel_cache[identifier] = channel_id
             return channel_id
-        except ValueError:
-            pass
 
         if self._db:
             row = self._db.fetch_one(

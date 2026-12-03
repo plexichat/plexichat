@@ -1,6 +1,10 @@
-.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain
+.PHONY: help verify-supply-chain sbom sbom-images sbom-python image-digests scan-deps scan-images ci-supply-chain shard-map shard-map-check lint typecheck test large-files serve format security selftest openapi-clear client-test client-lint fmt clean version test-quiet audit deps check
 
-COMPOSE ?= docker-compose.yml
+COMPOSE ?= docker/docker-compose.yml
+REPORTS ?= test-results-*.xml
+LARGE_FILE_LINES ?= 1000
+# Prefer the project virtualenv so lint/typecheck/test use the pinned tools.
+PYTHON ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo python3)
 SBOM_OUT ?= sbom
 ALLOW_UNPINNED_IMAGES ?= 0
 
@@ -14,6 +18,26 @@ help:
 	@echo "  scan-deps            Dependency/license/vuln scans (pip-audit, license gates)"
 	@echo "  scan-images          Trivy/grype image scans for compose images (best-effort if tools present)"
 	@echo "  ci-supply-chain      verify + dep scans + SBOM/provenance generation"
+	@echo "  shard-map            Rebalance ci-tooling/pytest-shard-map.json from JUnit reports"
+	@echo "  shard-map-check      Fail if the committed pytest shard map is stale"
+	@echo "  lint                 Ruff + mypy over src/"
+	@echo "  typecheck            pyright over src/"
+	@echo "  test                 pytest"
+	@echo "  large-files          List source files over LARGE_FILE_LINES (default 1000)"
+	@echo "  serve                Run the API server (python main.py)"
+	@echo "  format               Check formatting with ruff format"
+	@echo "  security             Run bandit over src/"
+	@echo "  check                lint + typecheck + format + security"
+	@echo "  selftest             Run the API self-test suite and exit"
+	@echo "  openapi-clear        Delete the cached OpenAPI schema (routes changed?)"
+	@echo "  client-test          Run the sibling plexichat-client unit suite"
+	@echo "  client-lint          Run the sibling plexichat-client lint"
+	@echo "  fmt                  Auto-format and auto-fix with ruff"
+	@echo "  version              Print the server version"
+	@echo "  test-quiet           Run pytest quietly"
+	@echo "  clean                Remove caches and test artifacts"
+	@echo "  audit                High-severity bandit scan over the API"
+	@echo "  deps                 Verify installed dependencies resolve"
 
 verify-supply-chain:
 	python3 scripts/verify_compose_pinning.py
@@ -32,9 +56,70 @@ image-digests:
 	python3 scripts/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --images-only --no-image-sbom
 	@echo "Review $(SBOM_OUT)/image-digests.lock.json and merge vetted digests into image-digests.lock.json"
 
+lint:
+	$(PYTHON) -m ruff check src
+
+typecheck:
+	.venv/bin/pyright
+
+test:
+	$(PYTHON) -m pytest
+
+selftest:
+	$(PYTHON) main.py self-test
+
+openapi-clear:
+	rm -f "$${TMPDIR:-/tmp}/plexichat/openapi-"*.json
+
+client-test:
+	@if [ -d ../plexichat-client ]; then cd ../plexichat-client && npm run test:unit; else echo "plexichat-client not present"; fi
+
+client-lint:
+	@if [ -d ../plexichat-client ]; then cd ../plexichat-client && npm run lint; else echo "plexichat-client not present"; fi
+
+audit:
+	$(PYTHON) -m bandit -r src/api -q -lll
+
+deps:
+	$(PYTHON) -m pip check
+
+version:
+	$(PYTHON) main.py version
+
+test-quiet:
+	$(PYTHON) -m pytest -q
+
+clean:
+	rm -rf .pytest_cache .ruff_cache .mypy_cache test_artifacts
+	find . -type d -name __pycache__ -prune -exec rm -rf {} +
+
+fmt:
+	$(PYTHON) -m ruff format src
+	$(PYTHON) -m ruff check --fix src
+
+check: lint typecheck format security
+
+serve:
+	$(PYTHON) main.py
+
+format:
+	$(PYTHON) -m ruff format --check src
+
+security:
+	$(PYTHON) -m bandit -r src/api -q -lll
+
+large-files:
+	$(PYTHON) scripts/find_large_files.py --lines $(LARGE_FILE_LINES)
+
+shard-map:
+	python3 ci-tooling/balance_pytest_shards.py $(REPORTS)
+
+shard-map-check:
+	python3 ci-tooling/balance_pytest_shards.py --check
+
 scan-deps:
 	python3 ci-tooling/license_audit.py
-	python3 -m pip_audit -r requirements.txt --progress-spinner=off || true
+	python3 -m pip_audit -r requirements/base.txt --progress-spinner=off || true
 	@echo "Use CI for authoritative dependency scanning (pinned tools, fail-closed)."
 
 scan-images:

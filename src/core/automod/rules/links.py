@@ -5,12 +5,76 @@ Handles server invite links and external link whitelist/blacklist.
 """
 
 import re
-from typing import Dict, Any, Optional, Set
+import unicodedata
+from typing import Dict, Any, Optional, Set, List
+from urllib.parse import unquote
 
 import utils.logger as logger
 
+from src.core.security.hardening import HardeningViolation, bounded_int
+
 from .base import BaseRule
 from ..models import Rule, RuleMatch, RuleType, ViolationSeverity
+
+
+# Invisible format/control codepoints (zero-width space/joiner, bidi overrides,
+# soft hyphen, BOM, NUL, ...) are visually undetectable yet change the bytes of
+# a message. The keyword/duplicate-spam layers already fold them away through
+# ``canonicalize_for_matching``; the link layers must do the same or a single
+# U+200B spliced into a URL silently defeats the domain blocklist and the invite
+# code detector. Cf = format, Cc = control — matching the shared canonicalizer
+# so both moderation layers agree on what "the same text" means.
+_INVISIBLE_CATEGORIES = frozenset({"Cf", "Cc"})
+
+# A literal IPv4 host shape, compiled once at import. ``_extract_host`` reaches
+# this check on every message (and on every token that is not a name-shaped
+# host), so compiling it inline on that hot path was pure repeated work. A
+# compiled pattern is immutable and its ``match`` is thread-safe; no per-user
+# state is involved.
+_IPV4_HOST_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+# Collapse a run of slashes after a URL scheme to the canonical ``//`` before
+# authority parsing. ``ExternalLinkRule._extract_host`` reaches this on every
+# token of every message automod scans, so paying ``re``'s internal cache lookup
+# for the same literal pattern on each call was pure repeated work. A compiled
+# pattern is immutable and its ``sub`` is thread-safe; pattern text, flags and
+# replacement are unchanged, so behaviour is identical.
+_SCHEME_SLASH_RUN_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*:)/+")
+
+# ``validate_config`` caps allowlists at 200 entries, but stored rule configs
+# are rebuilt into rule objects on every worker start WITHOUT revalidation.
+# Apply the same ceiling at construction so a stale or hand-edited row cannot
+# load an unbounded allowlist into every process.
+MAX_ALLOWED_CODES = 200
+
+
+def _fold_link_text(text: str) -> str:
+    """NFKC-fold a message and delete invisible characters.
+
+    Deleting invisibles restores URLs whose scheme/host/path was split by a
+    zero-width separator (``discord\u200b.gg/x`` -> ``discord.gg/x``) and folds
+    compatibility forms (fullwidth letters) to the ASCII shapes the detectors
+    understand. No lowercasing: reporting keeps the original casing.
+    """
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFKC", text)
+        if unicodedata.category(ch) not in _INVISIBLE_CATEGORIES
+    )
+
+
+def _separate_invisible(text: str) -> str:
+    """Replace invisible characters with a space instead of deleting them.
+
+    Complementary to :func:`_fold_link_text`: when an attacker *glues* a domain
+    to surrounding prose with a zero-width separator (``visit\u200bevil.com``),
+    deleting it would produce one unrecognisable token. Turning it into a space
+    restores the word boundary so the domain is tokenised on its own.
+    """
+    return "".join(
+        " " if unicodedata.category(ch) in _INVISIBLE_CATEGORIES else ch
+        for ch in unicodedata.normalize("NFKC", text)
+    )
 
 
 class InviteLinkRule(BaseRule):
@@ -41,22 +105,61 @@ class InviteLinkRule(BaseRule):
 
     # Invite-shaped candidates: a code embedded in an invite URL. Any host
     # with an ``/invite/<code>`` path plus the bare discord.gg short form.
+    # A trailing DNS-root dot (``discord.gg./``) resolves to the same host and
+    # is already tolerated by the ``[A-Za-z0-9.-]+/invite/`` branch; allow it on
+    # the short form too so ``discord.gg./<code>`` cannot evade moderation.
+    # The dot is optional and must be immediately followed by ``/``, so a
+    # different host (``discord.gg.evil.example``) is never mistaken for it.
     _INVITE_SHAPE_RE = re.compile(
-        r"(?:[A-Za-z0-9.-]+/invite/|discord\.gg/)([A-Za-z0-9_-]{4,})",
+        r"(?:[A-Za-z0-9.-]+/invite/|discord\.gg\.?/)([A-Za-z0-9_-]{4,})",
         re.IGNORECASE,
     )
+
+    # Invite codes are bearer credentials minted with ``token_urlsafe(16)``:
+    # 22 characters from ``[A-Za-z0-9_-]``. The configurable ``_pattern``
+    # (default ``[a-zA-Z0-9]{8}``) cannot match them, so extracting candidates
+    # from that pattern alone made a real 22-char code invisible to BOTH the
+    # "confirmed invite" and the "invite-shaped URL" branches: a live invite
+    # link could be posted in chat without moderation noticing. Collect
+    # urlsafe-shaped candidates independently of the configured pattern so any
+    # current or future code length is handled. These are only *candidates*;
+    # aggressive blocking still requires confirmation or an invite URL shape,
+    # so ordinary words are not mass-blocked (fail closed, no false positives).
+    _URLSAFE_CODE_RE = re.compile(r"[A-Za-z0-9_-]{4,64}")
 
     def __init__(self, rule: Rule):
         super().__init__(rule)
         self._block_all: bool = self.config.get("block_all", True)
         self._warn_only: bool = self.config.get("warn_only", False)
+        # Stored configs bypass validate_config(), so bound the admin-supplied
+        # fields again at construction time. An unbounded ``allowed_codes``
+        # list is loaded into every worker; a huge/negative/non-integer
+        # ``code_length`` is interpolated into a regex quantifier and used to
+        # raise OverflowError inside rule construction (breaking message
+        # moderation for the server), or to build a pattern that never matches.
+        raw_allowed = self.config.get("allowed_codes", [])
+        if not isinstance(raw_allowed, (list, tuple)):
+            raw_allowed = []
         self._allowed_codes: Set[str] = set(
-            c.lower() for c in self.config.get("allowed_codes", [])
+            c.lower()
+            for c in raw_allowed[:MAX_ALLOWED_CODES]
+            if isinstance(c, str) and c
         )
-        self._code_length: int = self.config.get("code_length", 8)
+        from ..limits import MAX_CODE_LENGTH
+
+        try:
+            self._code_length: int = bounded_int(
+                self.config.get("code_length", 8),
+                "code_length",
+                minimum=1,
+                maximum=MAX_CODE_LENGTH,
+                default=8,
+            )
+        except HardeningViolation:
+            self._code_length = 8
 
         custom_pattern = self.config.get("pattern")
-        if custom_pattern:
+        if isinstance(custom_pattern, str) and custom_pattern:
             try:
                 # Admin-supplied input at the same trust level as regex-rule
                 # patterns: apply the same ReDoS static vetting before use.
@@ -76,6 +179,12 @@ class InviteLinkRule(BaseRule):
                     self._pattern = re.compile(custom_pattern)
             except re.error:
                 self._pattern = self.DEFAULT_INVITE_PATTERN
+        elif custom_pattern:
+            # A malformed stored value (list/int/...) must fall back to the
+            # canonical compiled pattern, not a freshly compiled lookalike:
+            # consumers rely on identity to detect the fallback.
+            logger.warning("InviteLinkRule custom pattern rejected: not a string")
+            self._pattern = self.DEFAULT_INVITE_PATTERN
         else:
             self._pattern = re.compile(rf"\b([a-zA-Z0-9]{{{self._code_length}}})\b")
 
@@ -89,27 +198,62 @@ class InviteLinkRule(BaseRule):
         """Check for invite codes."""
         context = context or {}
         known_invites = set(context.get("known_invite_codes", []))
+        content = content or ""
 
-        potential_codes = self._pattern.findall(content)
+        # Scan two complementary canonical views of the message. An attacker
+        # can hide an invite behind invisible separators inside the URL (a
+        # zero-width space after ``discord.gg/``) or glue it to a word; one view
+        # deletes the invisibles, the other turns them into word boundaries.
+        # Both are needed — deleting alone would fuse ``join<ZWSP>discord.gg``
+        # into an unrecognisable token, while splitting alone would break a code
+        # spliced in the middle.
+        potential_codes: List[str] = []
+        # De-duplication used to scan ``potential_codes`` for every candidate.
+        # That is O(n**2) on a message with n URL-safe tokens: automod runs
+        # this rule on every posted message, so a long post with many links
+        # made moderation latency grow quadratically. Keep the list (its
+        # first-occurrence order is observable in the reported invite codes)
+        # and use a companion set for the membership test.
+        seen_codes: Set[str] = set()
+        shaped_lower: Set[str] = set()
+
+        def _add(candidates) -> None:
+            for code in candidates:
+                if code not in seen_codes:
+                    seen_codes.add(code)
+                    potential_codes.append(code)
+
+        for view in (_fold_link_text(content), _separate_invisible(content)):
+            # The configured pattern is kept for admin-tuned detections (and
+            # existing deployments), but it is no longer the ONLY source of
+            # candidates: a fresh 22-char invite code would be missed by it.
+            _add(self._pattern.findall(view))
+            _add(self._URLSAFE_CODE_RE.findall(view))
+            shaped = self._INVITE_SHAPE_RE.findall(view)
+            _add(shaped)
+            shaped_lower.update(code.lower() for code in shaped)
 
         confirmed = [
             code
             for code in potential_codes
             if code.lower() in known_invites or code in known_invites
         ]
+        # ``confirmed`` keeps first-occurrence order: it is returned verbatim
+        # when ``block_all`` is off and drives the reported invite codes. The
+        # block_all path below tests every candidate against it, so derive a
+        # companion set once instead of doing an O(n) list scan per candidate
+        # (quadratic on a long post, which automod checks on every message).
+        confirmed_set = set(confirmed)
 
         # Aggressive blocking is restricted to invite-SHAPED candidates (codes
         # inside an invite URL) plus confirmed codes. Generic pattern matches
         # are indicators only: blocking every 8-char word just because some
         # other invite was confirmed would mass false-positive.
-        shaped_lower = {
-            code.lower() for code in self._INVITE_SHAPE_RE.findall(content or "")
-        }
         if self._block_all:
             detected = [
                 code
                 for code in potential_codes
-                if code in confirmed or code.lower() in shaped_lower
+                if code in confirmed_set or code.lower() in shaped_lower
             ]
         else:
             detected = confirmed
@@ -162,26 +306,81 @@ class InviteLinkRule(BaseRule):
             if not isinstance(config["code_length"], int) or config["code_length"] < 1:
                 issues.append("code_length must be a positive integer")
 
+        if "code_length" in config:
+            from ..limits import MAX_CODE_LENGTH
+
+            if config["code_length"] > MAX_CODE_LENGTH:
+                issues.append(f"code_length exceeds {MAX_CODE_LENGTH}")
+
+        if "allowed_codes" in config and isinstance(config["allowed_codes"], list):
+            if len(config["allowed_codes"]) > 200:
+                issues.append("allowed_codes exceeds 200 entries")
+
         if "pattern" in config:
-            try:
-                re.compile(config["pattern"])
-            except re.error as e:
-                issues.append(f"invalid regex pattern: {e}")
+            from .regex import MAX_PATTERN_LENGTH, _has_redos_risk
+
+            pattern = config["pattern"]
+            if not isinstance(pattern, str):
+                issues.append("pattern must be a string")
+            elif len(pattern) > MAX_PATTERN_LENGTH:
+                issues.append(f"pattern exceeds maximum length of {MAX_PATTERN_LENGTH}")
+            elif _has_redos_risk(pattern):
+                issues.append("pattern has ReDoS risk on the fallback engine")
+            else:
+                try:
+                    re.compile(pattern)
+                except re.error as e:
+                    issues.append(f"invalid regex pattern: {e}")
 
         return len(issues) == 0, issues
+
+
+def _canonicalize_host(value: str) -> str:
+    """Fold a host to the single shape both policy lists and observed hosts use.
+
+    A URL's authority is decoded by the consumer before DNS resolution:
+    percent-encoded bytes are decoded (`evil%2eexample` -> `evil.example`,
+    `%65vil.example` -> `evil.example`) and internationalised names are
+    converted to their ASCII/punycode form (`xn--...`, or a Unicode label
+    such as an IDN homoglyph). The moderation layer must decide on that SAME
+    name. Applying the canonicalization to both list entries and extracted
+    hosts closes two parser differentials that otherwise fail open:
+
+    * an admin's punycode entry (``xn--...``) never matched a Unicode host,
+      and a Unicode entry never matched a punycode host; and
+    * a URL with a percent-encoded host (``evil%2eexample``,
+      ``%65vil.example``) was reported as "not a link at all" and bypassed
+      both blacklist and whitelist modes even though the browser resolved
+      the decoded name.
+
+    A trailing DNS-root dot is stripped for DNS equivalence. Decoding is
+    repeated because an encoded `%25` chain can expose another percent escape,
+    and bounded to avoid pathological nesting.
+    """
+    value = value.strip()
+    for _ in range(3):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    try:
+        value = value.encode("idna").decode("ascii")
+    except Exception:
+        pass
+    # Strip ALL trailing root markers, not just one: ``evil.example..`` is
+    # DNS-equivalent to ``evil.example`` and must match the same list entry.
+    return value.lower().rstrip(".")
 
 
 def _normalize_listed_domain(entry: str) -> str:
     """Normalize a whitelist/blacklist entry to the observed-host shape.
 
-    Observed hosts are lowercased with the trailing DNS-root dot stripped
-    (see ``ExternalLinkRule._extract_host``), so entries must be stored the
-    same way: an admin-supplied ``"Evil.COM. "`` -- the FQDN form DNS tooling
-    commonly emits -- would otherwise never match ``"evil.com"``, silently
-    disabling a blacklist entry (a bypass) or wrongly blocking a whitelisted
-    domain (a false positive).
+    Entries go through the same canonicalization as extracted hosts (percent
+    decoding, IDNA/punycode, lowercasing, trailing DNS-root dot removal), so
+    an admin-supplied ``"Evil.COM. "`` or ``"xn--..."`` matches exactly what
+    ``ExternalLinkRule._extract_host`` observes.
     """
-    return entry.strip().lower().removesuffix(".")
+    return _canonicalize_host(entry)
 
 
 class ExternalLinkRule(BaseRule):
@@ -194,7 +393,10 @@ class ExternalLinkRule(BaseRule):
     a port (``example.com:8080/path``) is read as that host too -- the port is
     dropped, not mistaken for a scheme separator. A trailing DNS-root dot
     (``example.com./path``) is stripped as well, since it resolves to the
-    same host. Note that any
+    same host. A literal backslash in the authority is treated as a path
+    separator (as browsers do): ``https://evil.example\\@trusted.example/`` is
+    judged on ``evil.example``, not on the ``@``-suffix a stdlib parser reports.
+    Note that any
     domain-shaped token (two-plus dot-separated labels with an alphabetic
     TLD) is treated as a link; whitelist mode will therefore also match
     bare filenames such as ``file.txt``.
@@ -222,12 +424,25 @@ class ExternalLinkRule(BaseRule):
         super().__init__(rule)
         self._mode: str = self.config.get("mode", "blacklist")
         self._whitelist: Set[str] = set(
-            _normalize_listed_domain(d) for d in self.config.get("whitelist", [])
+            _normalize_listed_domain(d)
+            for d in self._bounded_domains(self.config.get("whitelist", []))
         )
         self._blacklist: Set[str] = set(
-            _normalize_listed_domain(d) for d in self.config.get("blacklist", [])
+            _normalize_listed_domain(d)
+            for d in self._bounded_domains(self.config.get("blacklist", []))
         )
         self._block_all: bool = self.config.get("block_all", False)
+
+    @staticmethod
+    def _bounded_domains(value: Any) -> List[str]:
+        """Trim a stored domain list to a finite, length-bounded set."""
+        from ..limits import MAX_DOMAIN_LENGTH, MAX_LISTED_DOMAINS
+
+        if not isinstance(value, (list, tuple)):
+            return []
+        return [
+            d[:MAX_DOMAIN_LENGTH] for d in value if isinstance(d, str) and d.strip()
+        ][:MAX_LISTED_DOMAINS]
 
     def check(
         self,
@@ -240,13 +455,21 @@ class ExternalLinkRule(BaseRule):
         urls = []
         domains = []
         seen_hosts = set()
-        for token in self._TOKEN_SPLIT.split(content or ""):
-            host = self._extract_host(token)
-            if not host or host in seen_hosts:
-                continue
-            seen_hosts.add(host)
-            urls.append(token.strip("\"'()[]{}<>,;:!?."))
-            domains.append(host)
+        # Two complementary canonical views close the invisible-character
+        # evasion class: deleting invisibles restores a URL split inside its
+        # scheme/host, while replacing them with spaces restores a domain the
+        # sender glued to adjacent prose with a zero-width separator. Without
+        # this, a single U+200B inside ``evil.com`` made _extract_host return
+        # None and both whitelist and blacklist modes failed open.
+        content = content or ""
+        for view in (_fold_link_text(content), _separate_invisible(content)):
+            for token in self._TOKEN_SPLIT.split(view):
+                host = self._extract_host(token)
+                if not host or host in seen_hosts:
+                    continue
+                seen_hosts.add(host)
+                urls.append(token.strip("\"'()[]{}<>,;:!?."))
+                domains.append(host)
 
         if not urls:
             return self._no_match()
@@ -296,6 +519,31 @@ class ExternalLinkRule(BaseRule):
             if not candidate:
                 return None
 
+            # WHATWG URL parsers (browsers, http(s) clients) treat a literal
+            # backslash in a special URL as an authority/path separator, so
+            # ``https://evil.example\@trusted.example/`` opens ``evil.example``
+            # (the host on the LEFT of the backslash) and demotes
+            # ``@trusted.example`` to path data. A plain ``urlsplit``-style
+            # parser instead keeps the backslash in the authority and reports
+            # the host to the RIGHT of ``@`` -- exactly what this extractor
+            # used to do. That parser differential let a denylisted host pass
+            # in blacklist mode and a non-allowlisted host pass in whitelist
+            # mode while the browser opened the blocked/unlisted host.
+            # Canonicalize backslashes to slashes BEFORE authority parsing so
+            # the moderation decision and the consumer agree on the host.
+            # Percent-encoded ``%5C`` and backslashes in the path are data,
+            # not authority separators, and are deliberately left untouched.
+            candidate = candidate.replace("\\", "/")
+            # Browsers collapse any run of '/' or '\' after a special scheme's
+            # colon into the authority delimiter: ``https:\host`` and
+            # ``https:///host`` both open ``host``. After the replacement above
+            # that is a run of one or more slashes, which a urlsplit-style
+            # parser would treat as an empty host/path. Normalize it to ``//``
+            # so the authority is parsed instead of silently dropped. Runs with
+            # no slash at all (``host:8080``) are left alone -- those are the
+            # bare host:port shape handled below.
+            candidate = _SCHEME_SLASH_RUN_RE.sub(r"\1//", candidate, count=1)
+
             scheme_match = self._SCHEME_PREFIX.match(candidate)
             has_scheme = scheme_match is not None
             if has_scheme and scheme_match is not None:
@@ -326,15 +574,38 @@ class ExternalLinkRule(BaseRule):
                 candidate = candidate[2:]
                 has_scheme = True
 
-            host = candidate.split("/", 1)[0]
-            host = host.split("?", 1)[0].split("#", 1)[0]
-            # Drop userinfo and port.
-            host = host.rsplit("@", 1)[-1].split(":", 1)[0]
-            host = host.lower()
-            # A trailing dot is the DNS root marker ("evil.com." resolves
-            # exactly as "evil.com"); strip it so the FQDN form cannot
-            # bypass the filter while the bare form is blocked.
-            host = host.removesuffix(".")
+            authority = candidate.split("/", 1)[0]
+            authority = authority.split("?", 1)[0].split("#", 1)[0]
+
+            # Canonicalize the authority the way the consumer does BEFORE
+            # deciding it is "not a link". Percent-encoded bytes in a host
+            # (``evil%2eexample`` -> ``evil.example``, ``%65vil.example``)
+            # and internationalised/punycode labels are decoded into the name
+            # the browser actually resolves; a raw ``%2F``/``%5C`` decodes to
+            # a separator that must not be smuggled into the host. Split the
+            # authority first (so userinfo/port are dropped), then decode the
+            # host fragment; if decoding introduces a separator the token is
+            # malformed as an authority and is rejected (fail closed).
+            host = authority.rsplit("@", 1)[-1].split(":", 1)[0]
+            host = _canonicalize_host(host)
+            if any(
+                sep in host
+                for sep in (
+                    "/",
+                    "\\",
+                    "?",
+                    "#",
+                    "@",
+                    ":",
+                    "[",
+                    "]",
+                    " ",
+                    "\t",
+                    "\r",
+                    "\n",
+                )
+            ):
+                return None
             if not host:
                 return None
 
@@ -346,16 +617,17 @@ class ExternalLinkRule(BaseRule):
                 # scheme marked the token as a URL (covers raw IPs etc.).
                 if not has_scheme:
                     return None
-                ipv4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
-                if not ipv4.match(host):
+                if not _IPV4_HOST_RE.match(host):
                     return None
 
-            # Require an alphabetic TLD of length >= 2 so single-letter
-            # dotted fragments ("e.g") are not treated as hosts; raw IPv4
-            # hosts are exempt (already validated above).
+            # Require an alphabetic (or punycode ``xn--``) TLD of length >= 2
+            # so single-letter dotted fragments ("e.g") are not treated as
+            # hosts. A punycode TLD such as ``.xn--p1ai`` is a real ccTLD and
+            # must be accepted, or a denylisted/foreign IDN host would slip
+            # past both modes. Raw IPv4 hosts are exempt (validated above).
             tld = host.rsplit(".", 1)[-1]
-            if len(tld) < 2 or not tld.isalpha():
-                if not re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$").match(host):
+            if len(tld) < 2 or not (tld.isalpha() or tld.startswith("xn--")):
+                if not _IPV4_HOST_RE.match(host):
                     return None
 
             return host
@@ -396,6 +668,15 @@ class ExternalLinkRule(BaseRule):
                     issues.append(f"{field} must be a list")
                 elif not all(isinstance(v, str) for v in value):
                     issues.append(f"{field} must contain only strings")
+                else:
+                    from ..limits import MAX_DOMAIN_LENGTH, MAX_LISTED_DOMAINS
+
+                    if len(value) > MAX_LISTED_DOMAINS:
+                        issues.append(f"{field} exceeds {MAX_LISTED_DOMAINS} entries")
+                    elif any(len(v) > MAX_DOMAIN_LENGTH for v in value):
+                        issues.append(
+                            f"{field} entries exceed {MAX_DOMAIN_LENGTH} characters"
+                        )
 
         if "block_all" in config and not isinstance(config["block_all"], bool):
             issues.append("block_all must be a boolean")

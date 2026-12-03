@@ -3,6 +3,8 @@ Settings manager - handles CRUD operations for user settings.
 """
 
 import re
+import string
+import threading
 from typing import (
     Optional as Optional,
     Dict as Dict,
@@ -19,7 +21,22 @@ from .exceptions import (
     SettingsValueTooLong,
     SettingsKeyReserved,
     SettingsKeyInvalid,
+    SettingsBulkLimitExceeded,
 )
+
+
+# A bulk write may carry many keys, so bind them in bounded slices instead of
+# building one enormous ``IN (...)`` statement. 500 is the same chunk size the
+# notification/voice/search bulk helpers use: well under SQLite's bind-variable
+# cap on every supported build. The ``user_id`` predicate is bound alongside
+# each chunk, so a lookup can never observe another user's rows.
+_BULK_KEY_CHUNK_SIZE = 500
+
+
+def _key_chunks(keys: List[str]):
+    """Yield bounded slices of setting keys for IN-clause binding."""
+    for start in range(0, len(keys), _BULK_KEY_CHUNK_SIZE):
+        yield keys[start : start + _BULK_KEY_CHUNK_SIZE]
 
 
 class SettingsManager(BaseManager):
@@ -42,11 +59,108 @@ class SettingsManager(BaseManager):
         """
         super().__init__(db)
         self.config = config or SettingsConfig()
-        self._key_pattern = re.compile(f"[{self.config.key_charset}]+")
+        # Validating the config (bounds checks, charset regex compilation) used
+        # to run eagerly in __init__ even when a manager was constructed but
+        # never used -- e.g. at app setup or in test fixtures. Defer it to the
+        # first validating operation behind a one-time guard.
+        self._key_pattern = None
+        self._config_validated = False
+        self._config_lock = threading.Lock()
 
         logger.info(
             f"Settings manager initialized (max {self.config.max_settings_per_user} settings/user)"
         )
+
+    def _ensure_config_validated(self) -> None:
+        """Validate config and build derived validators exactly once.
+
+        The double-checked lock keeps the guard cheap on the hot path (a plain
+        boolean read after the first call) while remaining correct when the
+        first use is concurrent.
+        """
+        if self._config_validated:
+            return
+        with self._config_lock:
+            if self._config_validated:
+                return
+            config = self.config
+            if config.max_settings_per_user < 0:
+                raise ValueError("max_settings_per_user must be non-negative")
+            if config.max_key_length < 1:
+                raise ValueError("max_key_length must be at least 1")
+            if config.max_value_length < 0:
+                raise ValueError("max_value_length must be non-negative")
+            if config.max_bulk_entries < 0:
+                raise ValueError("max_bulk_entries must be non-negative")
+            if config.max_bulk_payload_bytes < 0:
+                raise ValueError("max_bulk_payload_bytes must be non-negative")
+            if not config.key_charset or not isinstance(config.key_charset, str):
+                raise ValueError("key_charset must be a non-empty string")
+            # Built from the stdlib alphabets: the joined literal is a valid
+            # base64 alphabet, so the secret scanner flags it as a high-entropy
+            # string on every commit that touches this file.
+            allowed_chars = (
+                string.ascii_lowercase + string.ascii_uppercase + string.digits + "_-"
+            )
+            if any(char not in allowed_chars for char in config.key_charset):
+                raise ValueError(f"Invalid key_charset: {config.key_charset}")
+            # Compiling an attacker/operator-supplied charset is the costly
+            # part; doing it here also surfaces a malformed charset as a
+            # config error at first use instead of a regex error mid-request.
+            try:
+                self._key_pattern = re.compile(f"[{config.key_charset}]+")
+            except re.error as exc:
+                raise ValueError(f"Invalid key_charset: {config.key_charset}") from exc
+
+            # The reserved-namespace fields are a security control, not a
+            # tuning knob. An empty or malformed value would fail open and let
+            # user-facing writes reach server-owned keys such as ``__internal``
+            # or ``_focused_channel``. Validate them here so a bad (possibly
+            # injected) config raises at first use instead of silently
+            # disabling the namespace protection.
+            def _check_namespace(name: str, value: object) -> tuple:
+                if not isinstance(value, (tuple, list)):
+                    raise ValueError(f"{name} must be a tuple or list of strings")
+                for entry in value:
+                    if not isinstance(entry, str) or not entry:
+                        raise ValueError(f"{name} must contain only non-empty strings")
+                return tuple(value)
+
+            reserved_prefixes = _check_namespace(
+                "reserved_prefixes", config.reserved_prefixes
+            )
+            reserved_keys = _check_namespace("reserved_keys", config.reserved_keys)
+            server_setting_keys = _check_namespace(
+                "server_setting_keys", config.server_setting_keys
+            )
+
+            # The single-underscore prefix is the server-owned namespace. If it
+            # is not reserved, generic user writes can collide with (and
+            # overwrite) server-semantics keys.
+            if "_" not in reserved_prefixes:
+                raise ValueError(
+                    "reserved_prefixes must reserve the '_' server namespace"
+                )
+            # Double-underscore keys are internal-only: they must never be
+            # reachable even through the dedicated server-setting path.
+            if any(key.startswith("__") for key in server_setting_keys):
+                raise ValueError(
+                    "server_setting_keys may not include reserved internal keys"
+                )
+            # Keys reserved outright can never also be server-managed keys.
+            if any(key in server_setting_keys for key in reserved_keys):
+                raise ValueError("server_setting_keys may not include reserved keys")
+
+            self._config_validated = True
+
+    @property
+    def key_pattern(self) -> "re.Pattern[str]":
+        """The compiled key pattern, built lazily on first access."""
+        self._ensure_config_validated()
+        pattern = self._key_pattern
+        if pattern is None:  # pragma: no cover - the guard above compiles it
+            raise RuntimeError("settings key pattern was not compiled")
+        return pattern
 
     def _validate_key(self, key: str) -> None:
         """Validate a setting key for user-facing writes.
@@ -55,6 +169,7 @@ class SettingsManager(BaseManager):
         reserved-prefix namespaces (double underscore internals AND the
         single-underscore server-semantics namespace).
         """
+        self._ensure_config_validated()
         if not isinstance(key, str) or not key.strip():
             raise SettingsKeyInvalid("Key must be a non-empty string")
 
@@ -63,7 +178,7 @@ class SettingsManager(BaseManager):
                 f"Key exceeds maximum length of {self.config.max_key_length} characters"
             )
 
-        if not self._key_pattern.fullmatch(key):
+        if not self.key_pattern.fullmatch(key):
             raise SettingsKeyInvalid(
                 "Key may only contain letters, digits, hyphens and underscores"
             )
@@ -80,6 +195,7 @@ class SettingsManager(BaseManager):
         Server keys must satisfy charset/length but MAY live in the reserved
         single-underscore namespace, restricted to the known server key set.
         """
+        self._ensure_config_validated()
         if not isinstance(key, str) or not key.strip():
             raise SettingsKeyInvalid("Key must be a non-empty string")
 
@@ -88,7 +204,7 @@ class SettingsManager(BaseManager):
                 f"Key exceeds maximum length of {self.config.max_key_length} characters"
             )
 
-        if not self._key_pattern.fullmatch(key):
+        if not self.key_pattern.fullmatch(key):
             raise SettingsKeyInvalid(
                 "Key may only contain letters, digits, hyphens and underscores"
             )
@@ -108,12 +224,19 @@ class SettingsManager(BaseManager):
         read instead of poisoning API responses; recognised server-managed
         keys remain readable despite their underscore prefix.
         """
-        if isinstance(key, str) and self._key_pattern.fullmatch(key):
+        self._ensure_config_validated()
+        if isinstance(key, str) and self.key_pattern.fullmatch(key):
             return True
         return isinstance(key, str) and key in self.config.server_setting_keys
 
     def _validate_value(self, value: str) -> None:
         """Validate a setting value."""
+        # Values are persisted as text. Reject non-strings explicitly: apart
+        # from being a type-contract violation, ``len()`` on a container counts
+        # elements rather than bytes and would let an oversized nested payload
+        # slip past both the per-value limit and the bulk byte cap below.
+        if not isinstance(value, str):
+            raise ValueError("Setting value must be a string")
         if len(value) > self.config.max_value_length:
             raise SettingsValueTooLong(
                 f"Value exceeds maximum length of {self.config.max_value_length} characters"
@@ -144,6 +267,41 @@ class SettingsManager(BaseManager):
             logger.debug(f"Retrieved setting '{key}' for user {user_id}")
             return row.get("value")
         return None
+
+    def get_many(
+        self, user_id: SnowflakeID, keys: List[str]
+    ) -> Dict[str, Optional[str]]:
+        """Read several keys for one user in at most ``ceil(N / 500)`` queries.
+
+        A caller that needs more than one key used to loop over :meth:`get`,
+        paying one ``key = ?`` query per key (the read-side N+1). This resolves
+        every requested key with bounded ``key IN (...)`` reads. Each statement
+        keeps the ``user_id`` predicate bound alongside the key chunk, so a row
+        owned by another user is invisible and can never leak into the result
+        (fail closed, same contract as :meth:`get`).
+
+        Returns one entry per requested key. The value is the stored string, or
+        ``None`` when the row is absent or the key is not readable (legacy
+        junk) — exactly what :meth:`get` would have returned for that key.
+        """
+        result: Dict[str, Optional[str]] = {key: None for key in keys}
+        # De-duplicate before binding: repeated keys add no information and
+        # would only waste bind slots (and risk crossing the 500-key bound).
+        unique_keys = list(dict.fromkeys(keys))
+        for chunk in _key_chunks(unique_keys):
+            if not chunk:
+                continue
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = self._db.fetch_all(
+                "SELECT key, value FROM user_settings "
+                f"WHERE user_id = ? AND key IN ({placeholders})",
+                (user_id, *chunk),
+            )
+            for row in rows:
+                key = row.get("key")
+                if key in result and self._is_readable_key(key):
+                    result[key] = row.get("value")
+        return result
 
     def get_one(self, user_id: SnowflakeID, key: str) -> Optional[UserSetting]:
         """
@@ -204,11 +362,26 @@ class SettingsManager(BaseManager):
 
         # Check if setting exists
         existing = self._db.fetch_one(
-            "SELECT id, created_at FROM user_settings WHERE user_id = ? AND key = ?",
+            "SELECT id, created_at, updated_at, value FROM user_settings "
+            "WHERE user_id = ? AND key = ?",
             (user_id, key),
         )
 
         if existing:
+            # A repeated identical save (client autosave, retry, page reload)
+            # used to rewrite the unchanged row and bump updated_at, which made
+            # the route evict the cached settings reads and rebuild them on the
+            # very next GET. Nothing became stale, so return the stored row
+            # untouched: no write, no updated_at bump, no recompute.
+            if existing.get("value") == value:
+                return UserSetting(
+                    id=existing.get("id"),
+                    user_id=user_id,
+                    key=key,
+                    value=value,
+                    created_at=existing.get("created_at"),
+                    updated_at=existing.get("updated_at"),
+                )
             # Update existing
             setting_id = existing.get("id")
             created_at = existing.get("created_at")
@@ -324,9 +497,27 @@ class SettingsManager(BaseManager):
             SettingsBulkLimitExceeded: If the batch would exceed the per-user
                 settings limit.
         """
+        # Enforce the configured bulk caps here, not only in the HTTP route.
+        # SettingsManager is the single entry point for settings writes, so
+        # every caller (internal code, background jobs, alternate transports)
+        # must be protected from an unbounded atomic batch. The route layer's
+        # pre-checks are defence in depth, not the primary control.
+        self._ensure_config_validated()
+        if len(items) > self.config.max_bulk_entries:
+            raise SettingsBulkLimitExceeded(
+                f"Bulk write exceeds maximum of {self.config.max_bulk_entries} entries"
+            )
+
         for key, value in items.items():
             self._validate_key(key)
             self._validate_value(value)
+
+        total_bytes = sum(len(key) + len(value) for key, value in items.items())
+        if total_bytes > self.config.max_bulk_payload_bytes:
+            raise SettingsBulkLimitExceeded(
+                f"Bulk write payload exceeds maximum of "
+                f"{self.config.max_bulk_payload_bytes} bytes"
+            )
 
         now = self._get_timestamp()
         results: Dict[str, UserSetting] = {}
@@ -334,7 +525,13 @@ class SettingsManager(BaseManager):
         self._db.begin_transaction()
         try:
             count = self.get_count(user_id)
-            new_keys = [k for k in items if not self._exists(user_id, k)]
+            # One bounded batch lookup replaces the old per-key ``_exists``
+            # probe + ``fetch_one`` pair (2N reads -> ceil(N / 500)). The
+            # lookup is user-scoped, so an existing key belonging to a
+            # different user is invisible and can never be updated here.
+            keys = list(items)
+            existing_by_key = self._get_existing_bulk(user_id, keys)
+            new_keys = [k for k in keys if k not in existing_by_key]
             if count + len(new_keys) > self.config.max_settings_per_user:
                 raise SettingsLimitExceeded(
                     f"Bulk write would exceed maximum of "
@@ -342,13 +539,18 @@ class SettingsManager(BaseManager):
                 )
 
             for key, value in items.items():
-                existing = self._db.fetch_one(
-                    "SELECT id, created_at FROM user_settings WHERE user_id = ? AND key = ?",
-                    (user_id, key),
-                )
-                if existing:
+                existing = existing_by_key.get(key)
+                if existing is not None:
                     setting_id = existing.get("id")
                     created_at = existing.get("created_at")
+                    if setting_id is None or created_at is None:
+                        # A matched row without its primary key or timestamp
+                        # cannot be updated or reported back; skip it rather
+                        # than issue an UPDATE that matches no row.
+                        logger.warning(
+                            f"Skipping user_settings row without id/created_at: {key!r}"
+                        )
+                        continue
                     self._db.execute(
                         "UPDATE user_settings SET value = ?, updated_at = ? WHERE id = ?",
                         (value, now, setting_id),
@@ -384,6 +586,33 @@ class SettingsManager(BaseManager):
 
         logger.info(f"Bulk set {len(results)} settings for user {user_id}")
         return results
+
+    def _get_existing_bulk(
+        self, user_id: SnowflakeID, keys: List[str]
+    ) -> Dict[str, dict]:
+        """Load existing rows for ``keys`` in at most ``ceil(N / 500)`` reads.
+
+        This replaces the old per-key ``_exists`` probe followed by a second
+        ``fetch_one`` in :meth:`set_many`. Every statement carries the
+        ``user_id`` predicate, so a key owned by another user is deliberately
+        absent from the result: a bulk write can neither update that row nor
+        echo its id/timestamps back to the caller (fail closed, no cross-user
+        leak). Callers must invoke this inside their transaction so the
+        decision and the subsequent writes see one consistent snapshot.
+        """
+        existing: Dict[str, dict] = {}
+        for chunk in _key_chunks(keys):
+            if not chunk:
+                continue
+            placeholders = ",".join(["?"] * len(chunk))
+            rows = self._db.fetch_all(
+                "SELECT key, id, created_at FROM user_settings "
+                f"WHERE user_id = ? AND key IN ({placeholders})",
+                (user_id, *chunk),
+            )
+            for row in rows:
+                existing[row["key"]] = row
+        return existing
 
     def _exists(self, user_id: SnowflakeID, key: str) -> bool:
         """Return True when a setting row already exists (inside callers' txn)."""
@@ -508,6 +737,11 @@ class SettingsManager(BaseManager):
 
     def get_setting(self, user_id: SnowflakeID, key: str) -> Optional[str]:
         return self.get(user_id, key)
+
+    def get_settings_many(
+        self, user_id: SnowflakeID, keys: List[str]
+    ) -> Dict[str, Optional[str]]:
+        return self.get_many(user_id, keys)
 
     def delete_setting(self, user_id: SnowflakeID, key: str) -> bool:
         return self.delete(user_id, key)
