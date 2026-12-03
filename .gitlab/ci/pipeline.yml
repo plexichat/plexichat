@@ -71,12 +71,23 @@ ots:push_proofs:
       # first -- the remote one, when there is one, is fetched above and is the
       # only copy that matters.
       git branch -D ci-output >/dev/null 2>&1 || true
+      # ``$PROOF`` is untracked in this checkout and is also committed on
+      # ``ci-output``, so the checkout refuses to overwrite it and aborts the
+      # job before it can publish anything (#2926). Keep this run's proof
+      # aside, take it out of the way, and put it back afterwards: what is
+      # published is then the artifact ``ots:timestamp_commit`` produced, not
+      # whatever copy the branch already carried.
+      proof_backup="$(mktemp)"
+      cp "$PROOF" "$proof_backup"
+      rm -f "$PROOF"
       if git rev-parse --verify origin/ci-output >/dev/null 2>&1; then
         git checkout -B ci-output origin/ci-output
       else
         git checkout --orphan ci-output
         git rm -rf . 2>/dev/null || true
       fi
+      mkdir -p "$(dirname "$PROOF")"
+      cp "$proof_backup" "$PROOF"
     - git add ots-proofs/
     - |
       if git diff --cached --quiet; then
@@ -1413,9 +1424,16 @@ docker:build_and_push:
       else
         echo "No previous backend image; building without cache"
       fi
+      # ``-f docker/Dockerfile``: the root-file reorg moved the Dockerfile into
+      # ``docker/``, and a bare ``docker build .`` then failed every tag
+      # pipeline with "failed to read dockerfile: open Dockerfile: no such file"
+      # (#2926). The context stays the repository root because the Dockerfile
+      # copies ``requirements/base.txt`` and ``COPY . /app`` expects the tree,
+      # and that is also the context whose ``.dockerignore`` is read.
       retry docker build \
         $CACHE_FROM \
         --build-arg BUILDKIT_INLINE_CACHE=1 \
+        -f docker/Dockerfile \
         -t "$IMAGE" -t "$IMAGE_LATEST" .
       retry docker push "$IMAGE"
       retry docker push "$IMAGE_LATEST"
