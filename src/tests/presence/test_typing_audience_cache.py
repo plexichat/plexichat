@@ -101,7 +101,20 @@ def test_burst_call_counts_before_and_after(monkeypatch):
     members = list(range(1, 501))
     counts = {}
     real_cache = hp._typing_audience_cache
-    for label, cache in (("before", _NoCache()), ("after", real_cache)):
+    # Entries are keyed by a monotonic epoch (DEFAULT_TTL_SECONDS = 10). The
+    # "before" leg's 50k permission calls can run past an epoch boundary on a
+    # loaded box, and the burst then legitimately filled the cache twice --
+    # (100, 2, 1000) instead of (100, 1, 500) -- so the assertion was measuring
+    # machine speed, not the caching. A frozen clock pins the burst inside one
+    # epoch while the real cache class stays on the path.
+
+    def frozen_clock() -> float:
+        return 1000.0
+
+    for label, cache in (
+        ("before", _NoCache()),
+        ("after", TypingAudienceCache(clock=frozen_clock)),
+    ):
         servers = _Servers(
             members=members,
             viewers_by_channel={CHANNEL: set(members)},
