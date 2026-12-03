@@ -138,7 +138,16 @@ class _CountingMedia:
         return self._real.check_file_access(*args, **kwargs)
 
 
-def _prepare_attachment(media_manager, auth_manager, db):
+def _prepare_attachment(auth_manager, db):
+    # Upload through the manager the serving route uses, not the standalone
+    # ``media_manager`` fixture: both snapshot ``media.local_path`` when they
+    # are constructed, so a test that writes through one and serves through
+    # the other fails with "Retrieval failed" the moment their configuration
+    # snapshots differ (shuffled order exposed exactly that). The endpoint
+    # resolves ``api.get_media()`` per request, so this is the same object it
+    # will read the bytes back from.
+    media = api.get_media()
+    assert media is not None, "the API media module is not wired"
     unique = uuid.uuid4().hex[:8]
     username = f"hotroute_{unique}"
     with patch.object(encryption, "hash_password", return_value="fake_hash_$test"):
@@ -148,7 +157,7 @@ def _prepare_attachment(media_manager, auth_manager, db):
             password="TestPass123!",
         )
     payload = _png_payload()
-    result = media_manager.upload_file(
+    result = media.upload_file(
         user_id=user.id,
         file_data=payload,
         filename="hot.png",
@@ -162,7 +171,7 @@ def _prepare_attachment(media_manager, auth_manager, db):
         "SELECT filename FROM media_files WHERE id = ?", (result.file_id,)
     )
     stored = row["filename"]
-    signed = media_manager.sign_url(
+    signed = media.sign_url(
         result.file_id, url=f"{ATTACHMENTS_URL}/{stored}", expires_in=600
     )
     return stored, payload, signed.url, user.id
@@ -179,11 +188,9 @@ def _call(endpoint, filename, url):
 
 @pytest.mark.asyncio
 async def test_attachment_warm_hit_is_identical_and_skips_storage(
-    attachment_media_dir, test_client, db, media_manager, auth_manager
+    attachment_media_dir, test_client, db, auth_manager
 ):
-    stored, payload, signed_url, _ = _prepare_attachment(
-        media_manager, auth_manager, db
-    )
+    stored, payload, signed_url, _ = _prepare_attachment(auth_manager, db)
     endpoint = _attachment_endpoint(test_client.app)
     counting = _CountingMedia(api.get_media())
     media_serving._media_body_cache.clear()
@@ -227,11 +234,9 @@ async def _collect(iterator):
 
 
 def test_attachment_range_on_warm_hit_is_bounded(
-    attachment_media_dir, test_client, db, media_manager, auth_manager
+    attachment_media_dir, test_client, db, auth_manager
 ):
-    stored, payload, signed_url, _ = _prepare_attachment(
-        media_manager, auth_manager, db
-    )
+    stored, payload, signed_url, _ = _prepare_attachment(auth_manager, db)
     endpoint = _attachment_endpoint(test_client.app)
 
     # Warm the body cache.
@@ -255,7 +260,7 @@ def test_attachment_range_on_warm_hit_is_bounded(
     ["..", "../secret.png", "a/b.png", "a\\b.png", "a\x00b.png", "....//x"],
 )
 def test_attachment_path_traversal_rejected_before_any_storage(
-    attachment_media_dir, test_client, db, media_manager, auth_manager, malicious
+    attachment_media_dir, test_client, db, auth_manager, malicious
 ):
     endpoint = _attachment_endpoint(test_client.app)
     counting = _CountingMedia(api.get_media())
@@ -268,11 +273,9 @@ def test_attachment_path_traversal_rejected_before_any_storage(
 
 
 def test_attachment_warm_body_cache_never_bypasses_access_check(
-    attachment_media_dir, test_client, db, media_manager, auth_manager
+    attachment_media_dir, test_client, db, auth_manager
 ):
-    stored, _payload, signed_url, user_id = _prepare_attachment(
-        media_manager, auth_manager, db
-    )
+    stored, _payload, signed_url, user_id = _prepare_attachment(auth_manager, db)
     endpoint = _attachment_endpoint(test_client.app)
     counting = _CountingMedia(api.get_media())
 
