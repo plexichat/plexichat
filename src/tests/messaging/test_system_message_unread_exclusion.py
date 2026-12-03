@@ -19,11 +19,13 @@ class _DB:
         self.conn.executescript(
             """
             CREATE TABLE msg_participants (
-                user_id INTEGER, conversation_id INTEGER, last_read_message_id INTEGER
+                user_id INTEGER, conversation_id INTEGER,
+                last_read_message_id INTEGER, joined_at INTEGER NOT NULL
             );
             CREATE TABLE msg_messages (
                 id INTEGER, conversation_id INTEGER, author_id INTEGER,
-                message_type TEXT NOT NULL DEFAULT 'text', deleted INTEGER DEFAULT 0
+                message_type TEXT NOT NULL DEFAULT 'text', deleted INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL
             );
             """
         )
@@ -44,20 +46,23 @@ class _DB:
 def _seeded_repo():
     db = _DB()
     db.conn.executemany(
-        "INSERT INTO msg_participants VALUES (?, ?, ?)",
-        [(42, 1, 0), (99, 2, None)],
+        "INSERT INTO msg_participants VALUES (?, ?, ?, ?)",
+        [(42, 1, 0, 1_000), (99, 2, None, 1_000)],
     )
-    # conv 1: one genuine unread, two system events, own message, deleted.
+    # conv 1: one genuine unread, two system events, own message, deleted, and
+    # one message sent before user 42 joined the conversation (history a member
+    # added later must not be billed as unread).
     # conv 2: only a system event after last_read -> must count zero.
     db.conn.executemany(
-        "INSERT INTO msg_messages VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO msg_messages VALUES (?, ?, ?, ?, ?, ?)",
         [
-            (10, 1, 7, "text", 0),
-            (11, 1, 0, "system", 0),
-            (12, 1, 0, "system", 0),
-            (13, 1, 42, "text", 0),
-            (14, 1, 8, "text", 1),
-            (20, 2, 0, "system", 0),
+            (9, 1, 7, "text", 0, 900),
+            (10, 1, 7, "text", 0, 2_000),
+            (11, 1, 0, "system", 0, 2_000),
+            (12, 1, 0, "system", 0, 2_000),
+            (13, 1, 42, "text", 0, 2_000),
+            (14, 1, 8, "text", 1, 2_000),
+            (20, 2, 0, "system", 0, 2_000),
         ],
     )
     db.conn.commit()

@@ -440,17 +440,26 @@ class TestIdTokenConfusion:
             self._validate(self._jwt({"alg": alg}, self._claims()))
         assert "nonce" not in str(exc.value.detail).lower()
 
+    # The time-dependent cases are built when the test runs, not when it is
+    # collected: the serial gate's module ordering puts this file ~20 minutes
+    # into the run, so ``int(time.time()) + 600`` evaluated at collection had
+    # already passed by the time the case executed -- the guard correctly
+    # accepted a token whose ``iat`` was no longer in the future and the case
+    # failed "DID NOT RAISE" (pipeline #2918). Callables keep the offsets
+    # relative to the moment the token is minted.
     @pytest.mark.parametrize(
         "overrides",
         [
             {"aud": "attacker-client"},
             {"iss": "https://evil.example.com"},
-            {"exp": int(time.time()) - 60},
-            {"iat": int(time.time()) + 600},
+            lambda now: {"exp": now - 60},
+            lambda now: {"iat": now + 600},
             {"sub": ""},
         ],
     )
     def test_unbound_or_expired_claims_rejected(self, overrides):
+        if callable(overrides):
+            overrides = overrides(int(time.time()))
         with pytest.raises(HTTPException):
             self._validate(_signed_id_token(_TEST_RSA_KEY, self._claims(**overrides)))
 

@@ -169,8 +169,8 @@ SLOW_TEST_BUDGETS: Dict[str, Tuple[float, str]] = {
         "second AST sweep of the production tree in the same module: 8.79s idle, 26.00s at 5.7x load (#2691)",
     ),
     "src.tests.unit.test_sec100_ci_guard::test_real_tree_has_no_unallowlisted_findings": (
-        18.0,
-        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879)",
+        20.0,
+        "runs the dangerous-pattern guard over the real tree: 5.30s idle, 25.20s at 5.7x load (#2691), 39.89s beside the sibling shard's full-tree sweeps (#2879), 51.89s at a 2.83 load factor where both shards sweep the same tree (#2918)",
     ),
     # Same shape: a full AST sweep of src that runs while the other shard runs
     # its own sweeps. 4.93s idle, 13.71s in #2879 at a 2.42 load factor, where
