@@ -325,7 +325,8 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                WHERE p.user_id = ? AND p.conversation_id = ?
                AND m.author_id != ? AND m.deleted = 0
                AND m.message_type != 'system'
-               AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)""",
+               AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)
+               AND m.created_at >= p.joined_at""",
             (user_id, conversation_id, user_id),
         )
         return row["unread_count"] if row else 0
@@ -340,6 +341,7 @@ class MessageStatusRepository(BaseRepository[MessageStatus]):
                AND m.author_id != ? AND m.deleted = 0
                AND m.message_type != 'system'
                AND (p.last_read_message_id IS NULL OR m.id > p.last_read_message_id)
+               AND m.created_at >= p.joined_at
                GROUP BY p.conversation_id""",
             (user_id, user_id),
         )
