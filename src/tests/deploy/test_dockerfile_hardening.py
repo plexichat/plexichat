@@ -35,7 +35,11 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = REPO_ROOT / "docker" / "Dockerfile"
-DOCKERIGNORE = REPO_ROOT / "docker" / ".dockerignore"
+# Docker reads the ignore file from the *build context* root, and the image is
+# built with the repository root as its context (``-f docker/Dockerfile .``).
+# Moving it under ``docker/`` with the Dockerfile left it unread: every build
+# then shipped .venv, the tests and any stray .env into ``COPY . /app``.
+DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 COMPOSE = REPO_ROOT / "docker" / "docker-compose.yml"
 BACKUP_DOCKERFILE = REPO_ROOT / "docker/backup/Dockerfile"
 HEALTHCHECK_SCRIPT = REPO_ROOT / "docker/backup/scripts/healthcheck.sh"
