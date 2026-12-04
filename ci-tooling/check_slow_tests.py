@@ -11,6 +11,17 @@ to the gate verdict. ``scripts/trend_publish.py`` merges those snapshots into
 a ``ci-metrics`` branch history and renders an HTML trend report, so per-job
 test durations are tracked across pipelines and regressions show over time.
 
+When ``--suggest-out`` is given, the registry entries the run justifies are
+written next to it: a registered test measured within
+:data:`SUGGEST_TRIGGER_FRACTION` of its budget gets the budget its duration
+calls for, with headroom, ready to paste into ``SLOW_TEST_BUDGETS``. Unregistered
+tests are not proposed -- their threshold is already scaled by the run's load
+factor, and a single measurement cannot say whether they are expensive or merely
+queued. Nothing is applied automatically (a budget is a statement about the
+test, and the run that proposes it is worth reading), but every pipeline --
+release runs included -- now re-derives the registry instead of leaving a test
+at 90% of a budget nobody revisits until it reds.
+
 A ``--job`` may carry a ceiling of its own, ``--job NAME=SECONDS``, the way the
 client repository's gate does. The database-backed suite is why: it drives real
 Postgres and Valkey with multi-worker simulations whose cost is wall-clock
@@ -558,6 +569,107 @@ def stale_budgets(
     return sorted(tid for tid in effective if tid not in seen_ids)
 
 
+# A budget is re-derived once a test uses this share of it. Below the trigger
+# there is headroom left; above it the next run that is a little busier reds a
+# test that did no more work. Seven entries were re-budgeted by hand after
+# #2935 measured them at 113-211% of their budgets while the load factor kept
+# the gate green, which is the work :func:`budget_suggestions` does from now on.
+SUGGEST_TRIGGER_FRACTION = 0.85
+# Room a proposal leaves over the worst duration the reports hold.
+SUGGEST_HEADROOM = 1.2
+
+
+def suggest_budget(
+    duration: float,
+    current: float,
+    trigger_fraction: float = SUGGEST_TRIGGER_FRACTION,
+    headroom: float = SUGGEST_HEADROOM,
+) -> Optional[float]:
+    """The budget *duration* justifies, or ``None`` when *current* still fits.
+
+    *current* is the ceiling the test was judged by: its registered budget, or
+    the job's threshold when it has none. The proposal carries *headroom* over
+    the measured duration, rounded up to a whole second, and it is always larger
+    than *current* -- a suggestion that lowered a budget would be a tightening
+    nobody measured, and this gate reports what a run justified rather than
+    guessing at what the test should cost.
+    """
+    if not math.isfinite(duration) or duration < 0 or not math.isfinite(current):
+        return None
+    if duration < current * trigger_fraction:
+        return None
+    return float(max(math.ceil(duration * headroom), math.ceil(current) + 1))
+
+
+def budget_suggestions(
+    measurements: Dict[str, Tuple[float, float]],
+    budgets: Optional[Dict[str, Tuple[float, str]]] = None,
+) -> List[Tuple[str, float, float, float, float]]:
+    """Return ``(test_id, proposed, duration, current, load_factor)`` rows.
+
+    *measurements* maps a test id to the worst ``(duration, load factor)`` any
+    report of one run measured, so a test is proposed on the slower of the
+    shards it ran in.
+
+    Only registered tests are proposed. A registered budget is a recorded
+    judgement that this test costs more than the default threshold, set from a
+    measurement like the one in hand -- so a run that contradicts it, or that
+    comes within :data:`SUGGEST_TRIGGER_FRACTION` of it, has evidence worth
+    acting on. An unregistered test is judged by the job's threshold scaled by
+    the run's own load factor, and its measurement alone cannot say whether it
+    is expensive or merely queued: proposing on every 8s test under a 2.8 load
+    factor would re-derive the whole suite from one busy afternoon. Those still
+    fail the gate when they leave the ceiling, which is when a budget is
+    written for them deliberately.
+    """
+    effective = SLOW_TEST_BUDGETS if budgets is None else budgets
+    rows: List[Tuple[str, float, float, float, float]] = []
+    for test_id, (duration, factor) in measurements.items():
+        registered = effective.get(test_id)
+        if registered is None:
+            continue
+        current = registered[0]
+        proposed = suggest_budget(duration, current)
+        if proposed is None:
+            continue
+        rows.append((test_id, proposed, duration, current, factor))
+    rows.sort(key=lambda row: row[1], reverse=True)
+    return rows
+
+
+def render_budget_suggestions(
+    rows: List[Tuple[str, float, float, float, float]],
+    pipeline: str,
+) -> str:
+    """Render proposals as registry entries ready to paste into the dict."""
+    lines = [
+        f"# Slow-test budgets re-derived from pipeline {pipeline} by",
+        "# ci-tooling/check_slow_tests.py --suggest-out. Each entry is the worst",
+        f"# duration that run measured with {SUGGEST_HEADROOM:g}x headroom.",
+        "# Copy the entries you accept into SLOW_TEST_BUDGETS. Nothing here is",
+        "# applied automatically: a budget is a statement about what the test",
+        "# costs, and a noisy run is worth reading before it is believed.",
+        "",
+    ]
+    if not rows:
+        lines.append(
+            f"# No test ran within {SUGGEST_TRIGGER_FRACTION:.0%} of its ceiling."
+        )
+        return "\n".join(lines) + "\n"
+    for test_id, proposed, duration, current, factor in rows:
+        scaled = f" at a {factor:g} load factor" if factor != 1 else ""
+        lines.extend(
+            [
+                f'    "{test_id}": (',
+                f"        {proposed:g},",
+                f'        "re-budgeted from {current:g}s: {duration:.2f}s{scaled} '
+                f'(#{pipeline})",',
+                "    ),",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _parse_report(xml_path: str) -> Element:
     """Parse a JUnit report, raising ``ValueError`` if it cannot be read."""
     try:
@@ -876,6 +988,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Write a per-job metrics JSON array to this path (for the CI trend)",
     )
+    parser.add_argument(
+        "--suggest-out",
+        default=None,
+        metavar="PATH",
+        # argparse %-formats every help string, so the share is written with
+        # ``%%``; the bare percent raised "badly formed help string" on --help.
+        help=(
+            "Write the registry entries this report set justifies (budgets "
+            f"within {SUGGEST_TRIGGER_FRACTION:.0%} of their ceiling) for "
+            "review".replace("%", "%%")
+        ),
+    )
     args = parser.parse_args(argv)
     # A ceiling nobody can apply is not a ceiling: ``nan`` makes every
     # comparison in this gate false (so a 15-minute test passes) and ``inf`` is
@@ -891,6 +1015,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     # written while the invocation looked like it asked for one.
     if args.metrics_out is not None and not args.metrics_out.strip():
         parser.error("--metrics-out needs a path")
+    if args.suggest_out is not None and not args.suggest_out.strip():
+        parser.error("--suggest-out needs a path")
     try:
         job_specs = [parse_job_spec(spec) for spec in args.job]
     except ValueError as exc:
@@ -916,6 +1042,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     # load can only widen the ceiling, never red a test on its own.
     slow: List[Tuple[float, str, float, float]] = []
     metrics: List[Dict[str, object]] = []
+    # Worst (duration, load factor) per test across the run's reports: the
+    # budget a test needs is set by the slowest shard it ran in.
+    measurements: Dict[str, Tuple[float, float]] = {}
     seen_ids: set = set()
     ceilings: List[Tuple[str, float, float]] = []
     for idx, xml_path in enumerate(args.xml_paths):
@@ -963,6 +1092,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         seen_ids.update(tid for _, tid in tests)
         for duration, test_id in tests:
+            stored = measurements.get(test_id)
+            if stored is None or duration > stored[0]:
+                measurements[test_id] = (duration, factor)
             budget = _budget_seconds(test_id, nominal, SLOW_TEST_BUDGETS) * factor
             if duration > budget:
                 slow.append((duration, test_id, budget, factor))
@@ -1008,6 +1140,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         suffix = f"  [{reason}]" if reason else ""
         scaled = f" x{factor:g} load factor" if factor != 1 else ""
         print(f"SLOW TEST ({duration:.2f}s > {budget:g}s{scaled}): {test_id}{suffix}")
+
+    # Suggestions are written even when the gate trips (and uploaded with
+    # ``when: always``): a red run is exactly when its budgets want re-deriving,
+    # and every pipeline -- release runs included -- re-derives them instead of
+    # waiting for someone to notice a test sitting at its ceiling.
+    if args.suggest_out:
+        suggestions = budget_suggestions(measurements)
+        pipeline = os.environ.get("CI_PIPELINE_ID") or "local"
+        with open(args.suggest_out, "w", encoding="utf-8") as handle:
+            handle.write(render_budget_suggestions(suggestions, pipeline))
+        print(
+            f"Wrote {len(suggestions)} slow-test budget suggestion(s) to "
+            f"{args.suggest_out}"
+        )
 
     # Metrics are written even when the gate trips: a red run's durations are
     # still worth recording (the artifact is uploaded with ``when: always``).

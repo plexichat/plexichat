@@ -1122,7 +1122,8 @@ performance:no_slow_tests:
   script:
     # The metrics JSON (one entry per job, paired with the report order) is
     # uploaded alongside the gate verdict and feeds the metrics:trend job in
-    # the next stage.
+    # the next stage, and the budget suggestions are uploaded next to it for
+    # review (see ``--suggest-out``).
     - >
       python ci-tooling/check_slow_tests.py
       test-results-0.xml test-results-1.xml test-results-db.xml test-results-benchmarks.xml
@@ -1132,10 +1133,16 @@ performance:no_slow_tests:
       --load-log test-results-load-0.log --load-log test-results-load-1.log
       --load-log test-results-db-load.log --load-log test-results-benchmarks-load.log
       --metrics-out test-durations.json
+      --suggest-out slow-test-budget-suggestions.txt
   artifacts:
     when: always
     paths:
       - test-durations.json
+      # Registry entries this run justifies: a test measured within 15% of its
+      # budget proposes the budget it needs, so the registry is re-derived from
+      # every run (release runs included) instead of waiting for someone to
+      # notice one sitting at its ceiling. Nothing is applied automatically.
+      - slow-test-budget-suggestions.txt
     expire_in: 1 week
   allow_failure: false
 
