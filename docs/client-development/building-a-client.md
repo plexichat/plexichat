@@ -546,7 +546,7 @@ window.PLEXICHAT_CONFIG = {
   serverUrl: "http://localhost:8000",
   hideServerField: false,
   defaultTheme: "ocean",
-  version: "1.0.0a240"
+  version: "1.0.0a241"
 };
 ```
 

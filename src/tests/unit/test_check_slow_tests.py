@@ -14,6 +14,7 @@ script docstring), so the tests build real XML and never mock the parsing.
 """
 
 import importlib.util
+import math
 from pathlib import Path
 
 import pytest
@@ -517,3 +518,89 @@ def test_a_skipped_testcase_without_a_duration_is_not_a_failure():
         "</testcase></testsuite>"
     )
     assert check.slow_tests_from_root(root, 5.0) == []
+
+
+def test_suggest_budget_stays_quiet_below_the_trigger():
+    """A test with headroom left proposes nothing, so the file stays readable."""
+    assert check.suggest_budget(4.24, 5.0) is None
+    assert check.suggest_budget(4.25, 5.0) == 6.0
+
+
+def test_suggest_budget_never_lowers_a_registered_budget():
+    """At the trigger the proposal still lands above the budget it replaces.
+
+    A suggestion that shortened a budget would tighten a ceiling nobody
+    measured, which is how the gate starts reddening tests that did not change.
+    """
+    assert check.suggest_budget(8.5, 10.0) == 11.0
+    assert check.suggest_budget(37.56, 25.0) == 46.0
+
+
+def test_suggest_budget_refuses_unmeasurable_input():
+    """A duration or ceiling that is not a number justifies nothing."""
+    assert check.suggest_budget(math.nan, 5.0) is None
+    assert check.suggest_budget(-1.0, 5.0) is None
+    assert check.suggest_budget(4.5, math.inf) is None
+
+
+def test_budget_suggestions_only_re_derive_registered_budgets():
+    """A recorded budget contradicted by a run is evidence; a slow unregistered
+    test under a 2.8 load factor may only be queued, so it is left alone."""
+    measurements = {
+        REGISTERED: (24.0, 2.81),
+        "x.Test::test_seven_seconds": (7.0, 2.81),
+        "x.Test::test_fast": (0.1, 2.81),
+    }
+    rows = {row[0]: row for row in check.budget_suggestions(measurements)}
+    registered = rows[REGISTERED]
+    assert registered[1] == 29.0
+    assert registered[3] == check.SLOW_TEST_BUDGETS[REGISTERED][0]
+    assert registered[4] == 2.81
+    assert "x.Test::test_seven_seconds" not in rows
+    assert "x.Test::test_fast" not in rows
+
+
+def test_render_budget_suggestions_emits_pasteable_entries():
+    """The file is a registry snippet, not prose: quote, budget, reason."""
+    rows = [
+        ("x.Test::test_slow", 45.0, 37.56, 25.0, 2.81),
+        ("x.Test::test_idle", 11.0, 8.5, 10.0, 1.0),
+    ]
+    text = check.render_budget_suggestions(rows, "2938")
+    assert '"x.Test::test_slow": (' in text
+    assert "re-budgeted from 25s: 37.56s at a 2.81 load factor (#2938)" in text
+    assert "re-budgeted from 10s: 8.50s (#2938)" in text
+
+
+def test_suggest_out_writes_the_entries_a_report_justifies(tmp_path, monkeypatch):
+    """The flag a pipeline runs with leaves the proposals in a file."""
+    monkeypatch.setenv("CI_PIPELINE_ID", "2938")
+    # Every registered id has to appear or the stale-budget guard refuses the
+    # run; the one under test is the one that measured 24s of its 28s budget.
+    cases = [
+        (classname, name, 24.0 if f"{classname}::{name}" == REGISTERED else 0.1)
+        for classname, name, _ in _registered_cases()
+    ]
+    report = _write_report(tmp_path / "r.xml", cases)
+    out = tmp_path / "suggestions.txt"
+    assert check.main([str(report), "--threshold", "5", "--suggest-out", str(out)]) == 0
+    text = out.read_text(encoding="utf-8")
+    assert REGISTERED in text
+    assert "(#2938)" in text
+
+
+def test_suggest_out_says_so_when_every_budget_fits(tmp_path):
+    """An empty proposal list still explains itself, rather than an empty file."""
+    report = _write_report(tmp_path / "r.xml", _registered_cases())
+    out = tmp_path / "suggestions.txt"
+    assert check.main([str(report), "--threshold", "5", "--suggest-out", str(out)]) == 0
+    assert "No test ran within 85% of its ceiling" in out.read_text(encoding="utf-8")
+
+
+def test_an_empty_suggest_out_path_is_refused(tmp_path, capsys):
+    """``--suggest-out ""`` would leave the artifact upload with no file."""
+    report = _write_report(tmp_path / "r.xml", _registered_cases())
+    with pytest.raises(SystemExit) as exit_info:
+        check.main([str(report), "--threshold", "5", "--suggest-out", ""])
+    assert exit_info.value.code == 2
+    assert "--suggest-out" in capsys.readouterr().err
