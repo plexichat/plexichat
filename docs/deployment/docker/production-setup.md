@@ -39,7 +39,7 @@ openssl rand -base64 32
 Set the two required image tags (the values below show the format; use a released pair from the release notes):
 
 ```bash
-BACKEND_VERSION=1.0.0a240
+BACKEND_VERSION=1.0.0a241
 CLIENT_VERSION=1.0.0a147
 ```
 
@@ -50,7 +50,7 @@ The deploy scripts generate `config/docker-config.yaml` and `docker/runtime/clie
 Start the stack with one backend on a fresh install:
 
 ```bash
-BACKEND_VERSION=1.0.0a240 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a241 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
 A fresh install must be bootstrapped with a single backend: the first start writes `config/docker-config.yaml` and generates `media.signing_key`. Starting several replicas against an uninitialized config races that one-time write and can leave replicas with different signing keys, which breaks signed media URLs. Scale out only after this first boot succeeded.
