@@ -1,0 +1,131 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.env
+.env.generated
+.venv
+*.egg-info/
+dist/
+build/
+
+# Temp and logs
+temp/
+temp_test/
+temp_test_*/
+logs/
+*.log
+*.log.zip
+*.tmp
+server_out.log
+server_err.log
+gemini.md
+GEMINI.md
+*.gemini.md
+
+# IDE
+.vscode/
+.idea/
+.kiro/
+*.swp
+*.swo
+.qodo/
+
+# Testing
+.pytest_cache/
+pytest-cache-files-*/
+.coverage
+.coverage.*
+htmlcov/
+.benchmarks/
+.hypothesis/
+test_artifacts/
+.schemathesis/
+coverage/
+coverage-*/
+coverage-*.xml
+coverage.xml
+junit.xml
+*-report.xml
+*-report.json
+test-results.xml
+test-results-*.xml
+test-reports/
+*.cover
+.tox/
+nosetests.xml
+pytest_cache/
+
+# GitLab CI/CD artifacts
+.cache/
+gl-*.json
+pyright-report.json
+ruff-report.json
+bandit-*.json
+pip-audit-*.json
+safety-*.json
+# .ci/tooling/install_scanners.py installs the scanners here (CI and local runs).
+/bin/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+# The runtime data directory. The negation keeps package directories that are
+# also named ``data`` (e.g. src/core/selftest/services/data/) committable:
+# without it, ``git add`` skipped the whole package silently.
+data/
+!src/core/selftest/services/data/
+
+# Uploads and media
+uploads/
+/media/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Archives
+*.gz
+*.zip
+
+# Config (user-specific)
+/config/
+!/config/docker-config.yaml
+backups/
+
+# Certificates and secrets
+certs/
+*.crt
+*.key
+*.pem
+*.txt
+!requirements/base.txt
+!requirements/dev.txt
+!src/core/auth/data/common-passwords.txt
+!static/robots.txt
+
+# Node (if any)
+node_modules/
+
+# Type check reports
+type_check_reports/
+
+# Temporary config (gitignored)
+temp_config.yaml
+
+
+non_existent.yaml
+*_diff.txt
+temp_*/
+temp_test_*/
+temp_notifications_test/
+temp_relationships_test/
+temp_voice_test/
+temp_embeds_test/
+temp_test_security/
+.pcache*/
