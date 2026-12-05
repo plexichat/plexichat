@@ -178,6 +178,13 @@ class UserLockRequest(BaseModel):
         le=31_536_000,
         description="Lock duration in seconds (null for permanent, max one year)",
     )
+    # Locking disables another account exactly like force-logout, so require
+    # the acting admin's current password just like the sibling force-logout
+    # route in this module. Optional at the schema level so older clients
+    # receive a uniform 401 step-up error instead of a 422; the route enforces
+    # it server-side. Same 200-char ceiling as every other admin password
+    # field so no unbounded value reaches the KDF.
+    confirm_password: Optional[str] = Field(None, max_length=200)
 
 
 class AvailableTierInfo(BaseModel):
