@@ -643,7 +643,21 @@ class ConnectionHandler:
                         "custom_emoji": custom_emoji,
                     },
                 )
-                await dispatcher.dispatch_event(event, list(target_user_ids))
+                # Cross-node fan-out: EventManager.dispatch() is the ONLY
+                # path that publishes to the cross-worker Valkey channel.
+                # The direct dispatcher call reached just this process's
+                # sockets, so a friend connected to a sibling node never
+                # saw the online transition. The gateway dispatcher is
+                # registered as a critical subscriber, so routing via the
+                # manager still delivers locally exactly once (no duplicate).
+                from src.core import events as events_module
+
+                if events_module.is_setup():
+                    events_module.dispatch(event, user_ids=list(target_user_ids))
+                else:
+                    # Standalone/test scaffolding without the events manager
+                    # keeps the historical local-only behaviour.
+                    await dispatcher.dispatch_event(event, list(target_user_ids))
                 logger.debug(
                     f"Dispatched presence update for user {user_id} to {len(target_user_ids)} users"
                 )

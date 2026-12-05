@@ -129,8 +129,21 @@ async def _dispatch_presence_event(
             if not target_user_ids:
                 return
             event = Event(event_type=EventType.PRESENCE_UPDATE, data=presence_data)
-            # Send to all users who should see this presence update
-            await dispatcher.dispatch_event(event, target_user_ids)
+            # Cross-node fan-out: EventManager.dispatch() is the ONLY path
+            # that publishes to the cross-worker Valkey channel. The direct
+            # dispatcher call reached just this process's sockets, so a
+            # friend connected to a sibling node never saw the presence
+            # transition. The gateway dispatcher is registered as a critical
+            # subscriber, so routing via the manager still delivers locally
+            # exactly once (no duplicate).
+            from src.core import events as events_module
+
+            if events_module.is_setup():
+                events_module.dispatch(event, user_ids=list(target_user_ids))
+            else:
+                # Standalone/test scaffolding without the events manager
+                # keeps the historical local-only behaviour.
+                await dispatcher.dispatch_event(event, target_user_ids)
     except Exception as e:
         logger.debug(f"Failed to dispatch presence event for user {user_id}: {e}")
 
