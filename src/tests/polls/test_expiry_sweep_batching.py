@@ -3,13 +3,16 @@
 Regression for the poll-expiry background sweep.  Before the fix a due batch
 of N polls issued N single-row UPDATEs and N *whole-cache* clears (one pair
 per poll), so a burst of expiries scaled linearly with N on the write path.
-The fix collapses that to a bounded ``execute_many`` plus a single clear, and
-guards the write on ``ended_at IS NULL`` so two workers cannot both emit an
-event for the same poll.
+The fix collapses that to bounded ``UPDATE ... RETURNING`` claims plus a
+single clear; RETURNING reports exactly the ids this statement flipped, so
+two workers sweeping the same due rows cannot both emit an event for one
+poll.
 
 The tests pin both the query shape (bounded, race-guarded) and the
-observable behaviour (every due poll ends, a second sweep is a no-op, and a
-worker that loses the race emits nothing).
+observable behaviour (every due poll ends, a second sweep is a no-op, a
+worker that loses the transition race emits nothing, and -- the regression
+this file gains -- a second worker whose due-row snapshot predates the
+first worker's sweep emits NOTHING for polls the first worker ended).
 """
 
 import pytest
@@ -20,26 +23,61 @@ from src.core.polls.manager.lifecycle import LifecycleMixin
 pytestmark = [pytest.mark.polls, pytest.mark.unit]
 
 
+class _ReturningCursor:
+    """Cursor for an ``UPDATE ... RETURNING id`` against the stub table."""
+
+    def __init__(self, ids):
+        self._ids = list(ids)
+        self.rowcount = len(self._ids)
+        self.description = [("id",)]
+
+    def fetchall(self):
+        # Tuple rows, like a DB-API cursor without a row factory.
+        return [(i,) for i in self._ids]
+
+    def close(self):
+        pass
+
+
 class _Cursor:
     rowcount = 1
 
 
 class _StubDB:
-    """Minimal DB stub that records statements and models the guarded UPDATE."""
+    """Minimal DB stub modelling ONE shared ``poll_polls`` table.
 
-    def __init__(self, rows, still_open=()):
+    ``ended`` maps poll id -> ended_at stamp (None while open) and is shared
+    by every manager built on this stub, exactly like two API workers
+    sweeping the same database. ``rows`` is the due-row snapshot a sweep's
+    initial SELECT returned; it deliberately does NOT shrink when a sibling
+    ends a poll, so a test can replay a worker whose snapshot predates the
+    sibling's sweep -- the precise multi-worker race.
+    """
+
+    def __init__(self, rows, already_ended=()):
         self.rows = rows
-        self.still_open = set(still_open)
+        self.ended = {int(r["id"]): None for r in rows}
+        for poll_id in already_ended:
+            self.ended[int(poll_id)] = 999999
         self.calls = []
 
     def fetch_all(self, query, params):
         self.calls.append(("fetch_all", query, params))
-        if "id IN" in query:
-            return [{"id": i} for i in params if i in self.still_open]
-        return self.rows
+        if "ended_at = ?" in query:
+            stamp, ids = params[0], params[1:]
+            return [{"id": i} for i in ids if self.ended.get(i) == stamp]
+        return list(self.rows)
 
     def execute(self, query, params):
         self.calls.append(("execute", query, params))
+        if "RETURNING" in query:
+            stamp, ids = params[0], params[1:]
+            won = []
+            for poll_id in ids:
+                if self.ended.get(poll_id) is None:
+                    self.ended[poll_id] = stamp
+                    won.append(poll_id)
+            return _ReturningCursor(won)
         return _Cursor()
 
     def execute_many(self, query, params_list):
@@ -69,29 +107,43 @@ def _sweep_manager(db, count):
     return mgr, invalidations, rows
 
 
+def _manager_on(db):
+    mgr = LifecycleMixin.__new__(LifecycleMixin)
+    mgr._db = db
+    mgr._messaging = _Messaging()
+    mgr._get_timestamp = lambda: 1000
+    invalidations = []
+    mgr._invalidate_poll_read_cache = lambda: invalidations.append(1)
+    return mgr, invalidations
+
+
 def test_expiry_sweep_batches_writes_and_clears_cache_once():
-    """N due polls: one bounded UPDATE batch and one cache clear, not N of each."""
-    db = _StubDB([])
-    mgr, invalidations, rows = _sweep_manager(db, count=200)
-    db.rows = rows
+    """N due polls: one bounded UPDATE...RETURNING claim and one cache clear."""
+    mgr, invalidations, rows = _sweep_manager(_StubDB([]), count=200)
+    mgr._db.rows = rows
+    mgr._db.ended = {int(r["id"]): None for r in rows}
 
     with patch("src.core.events.gateway_emit.emit_poll_update", lambda **kw: None):
         assert mgr.check_expired_polls() == 200
 
-    writes = [c for c in db.calls if c[0] in ("execute", "execute_many")]
+    writes = [c for c in mgr._db.calls if c[0] in ("execute", "execute_many")]
     assert len(writes) == 1, "write path must be one batch, not one UPDATE per poll"
-    assert writes[0][0] == "execute_many"
-    assert len(writes[0][2]) == 200
+    assert writes[0][0] == "execute", "claims must use execute()+RETURNING"
+    # stamp + 200 ids on the single statement
+    assert len(writes[0][2]) == 201
     assert "ended_at IS NULL" in writes[0][1], "write must be guarded against races"
+    assert "RETURNING id" in writes[0][1], "the flipping statement must report its wins"
     assert len(invalidations) == 1
     assert len(mgr._messaging.lookups) == 200, "message authz lookups are per poll"
 
 
 def test_expiry_sweep_emits_only_for_polls_it_actually_ended():
     """A worker that loses the transition race must not double-emit or miscount."""
-    db = _StubDB([], still_open=range(100, 200))
-    mgr, invalidations, rows = _sweep_manager(db, count=200)
-    db.rows = rows
+    rows = [{"id": i, "message_id": 1000 + i, "created_by": 7} for i in range(200)]
+    # Sibling already ended polls 100..199 in the shared table; this sweep's
+    # snapshot still lists them as due.
+    db = _StubDB(rows, already_ended=range(100, 200))
+    mgr, invalidations = _manager_on(db)
 
     emitted = []
     with patch(
@@ -106,32 +158,64 @@ def test_expiry_sweep_emits_only_for_polls_it_actually_ended():
     assert len(invalidations) == 1
 
 
+def test_two_workers_sweeping_same_due_rows_emit_once_total():
+    """Two workers, one shared DB, identical due snapshots: exactly one emits.
+
+    Both workers SELECT the same still-open polls. Worker A sweeps first and
+    ends + emits for all of them. Worker B's snapshot predates A's sweep, so
+    B's claim flips nothing (RETURNING is empty): B must count and emit
+    ZERO. The old execute_many + still-open re-read let BOTH workers pass
+    the re-read (rows A ended are no longer open for B either) and emit a
+    duplicate POLL_UPDATE close for every poll.
+    """
+    rows = [{"id": i, "message_id": 1000 + i, "created_by": 7} for i in range(50)]
+    db = _StubDB(list(rows))
+    worker_a, _inv_a = _manager_on(db)
+    worker_b, _inv_b = _manager_on(db)
+
+    emitted_a, emitted_b = [], []
+    with patch(
+        "src.core.events.gateway_emit.emit_poll_update",
+        lambda **kw: emitted_a.append(kw),
+    ):
+        assert worker_a.check_expired_polls() == 50
+    # B still holds its pre-A due snapshot (stub rows unchanged on purpose).
+    db.rows = list(rows)
+    with patch(
+        "src.core.events.gateway_emit.emit_poll_update",
+        lambda **kw: emitted_b.append(kw),
+    ):
+        assert worker_b.check_expired_polls() == 0
+
+    assert len(emitted_a) == 50
+    assert emitted_b == [], "losing worker must not emit duplicate close events"
+    assert all(stamp is not None for stamp in db.ended.values())
+
+
 def test_expiry_sweep_chunk_bounds_are_respected():
     """Large sweeps stay bounded: no statement carries more than 400 ids."""
-    db = _StubDB([])
-    mgr, _invalidations, rows = _sweep_manager(db, count=900)
-    db.rows = rows
+    rows = [{"id": i, "message_id": 1000 + i, "created_by": 7} for i in range(900)]
+    db = _StubDB(rows)
+    mgr, _invalidations = _manager_on(db)
 
     with patch("src.core.events.gateway_emit.emit_poll_update", lambda **kw: None):
         assert mgr.check_expired_polls() == 900
 
-    writes = [c for c in db.calls if c[0] == "execute_many"]
+    writes = [c for c in db.calls if c[0] == "execute" and "RETURNING" in c[1]]
     assert len(writes) == 3
     for _kind, query, params in writes:
-        assert len(params) <= 400
-    in_queries = [c for c in db.calls if c[0] == "fetch_all" and "id IN" in c[1]]
-    assert in_queries
-    for _kind, _query, params in in_queries:
-        assert len(params) <= 400
+        # stamp + at most _SWEEP_BATCH_SIZE ids per statement
+        assert len(params) - 1 <= 400
+        assert "ended_at IS NULL" in query
 
 
 def test_executemany_write_invalidates_query_result_cache(db):
     """A batched UPDATE must not leave a cached SELECT serving the old row.
 
     ``execute()`` clears the query-result cache for writes; ``execute_many()``
-    used not to. The poll expiry sweep now writes through ``execute_many``,
-    so without this guard the very next sweep re-reads the pre-write "still
-    open" snapshot and ends the same polls again.
+    used not to. The poll expiry sweep writes through execute(), so without
+    this guard the very next sweep re-reads the pre-write "still open"
+    snapshot and ends the same polls again.
     """
     poll_id = 991_002_003
     db.execute("DELETE FROM poll_polls WHERE id = ?", (poll_id,))

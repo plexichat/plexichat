@@ -16,9 +16,9 @@ from .post_gate import require_poll_post_access
 from .message_identity import resolve_poll_message
 
 
-# A single expiry sweep can span thousands of polls. Bound both the ``IN``
-# lists and the executemany batches so a burst of expiries cannot blow a
-# driver's bind-variable limit or hold an unbounded parameter list in memory.
+# A single expiry sweep can span thousands of polls. Bound the claim
+# statements so a burst of expiries cannot blow a driver's bind-variable
+# limit or hold an unbounded parameter list in memory.
 _SWEEP_BATCH_SIZE = 400
 
 
@@ -202,34 +202,88 @@ class LifecycleMixin(PollManagerBase):
         return count
 
     def _end_expired_poll_batch(self, rows, ended_at: SnowflakeID) -> set:
-        """End every still-open poll in ``rows``; return the ids we ended.
+        """End every still-open poll in ``rows``; return the ids THIS sweep ended.
 
-        The ``ended_at IS NULL`` predicate makes the write multi-node safe:
-        two workers sweeping the same due rows cannot both transition one.
-        A bounded re-read afterwards tells us which ids are still open, so
-        only the worker that actually changed a row emits its event and
-        counts it. A miss is always recomputed from the authoritative table,
-        never assumed from the earlier SELECT.
+        Each chunk is claimed by ONE bounded
+        ``UPDATE ... WHERE id IN (...) AND ended_at IS NULL RETURNING id``:
+        the database flips every still-open row atomically and reports back
+        exactly the ids this statement flipped, so a sibling worker that
+        already transitioned a poll contributes no RETURNING row here and
+        this sweep neither counts nor emits for it. Exactly one worker wins
+        each poll and emits its POLL_UPDATE close event.
+
+        The previous implementation ran ``execute_many`` and then re-read the
+        still-open ids, treating every no-longer-open id as its own win.
+        On a shared database two workers sweeping the same due rows BOTH
+        passed that re-read -- a poll ended by the sibling is likewise no
+        longer open -- so both emitted a duplicate close event per poll.
         """
         ids = [int(row["id"]) for row in rows]
-        params = [(ended_at, poll_id) for poll_id in ids]
-        for start in range(0, len(params), _SWEEP_BATCH_SIZE):
-            self._db.execute_many(
-                "UPDATE poll_polls SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
-                params[start : start + _SWEEP_BATCH_SIZE],
-            )
-
-        still_open = set()
+        ended: set = set()
         for start in range(0, len(ids), _SWEEP_BATCH_SIZE):
             chunk = ids[start : start + _SWEEP_BATCH_SIZE]
             placeholders = ",".join("?" for _ in chunk)
-            open_rows = self._db.fetch_all(
-                "SELECT id FROM poll_polls "
-                f"WHERE ended_at IS NULL AND id IN ({placeholders})",
-                tuple(chunk),
+            cursor = self._db.execute(
+                "UPDATE poll_polls SET ended_at = ? "
+                f"WHERE id IN ({placeholders}) AND ended_at IS NULL RETURNING id",
+                (ended_at, *chunk),
             )
-            still_open.update(int(row["id"]) for row in open_rows)
-        return set(ids) - still_open
+            ended.update(self._sweep_returning_ids(cursor, chunk, ended_at))
+        return ended
+
+    def _sweep_returning_ids(self, cursor, chunk, ended_at: SnowflakeID) -> set:
+        """Ids one RETURNING claim actually flipped, intersected with ``chunk``.
+
+        Fail closed: an unparsable RETURNING row is skipped (never emitted
+        for), and only ids this sweep asked about can be reported as won.
+        When the driver cannot surface RETURNING rows at all, fall back to
+        a stamp re-read (``ended_at`` equals the value this sweep wrote) --
+        the best attribution available on that path, and unreachable on the
+        supported SQLite/Postgres backends the webhook retry claim uses.
+        """
+        try:
+            raw_rows = cursor.fetchall()
+            columns = [d[0] for d in (cursor.description or [])]
+        except Exception:
+            raw_rows = None
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+            release = getattr(self._db, "_release_conn", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception:
+                    pass
+        if raw_rows is None:
+            placeholders = ",".join("?" for _ in chunk)
+            stamp_rows = self._db.fetch_all(
+                "SELECT id FROM poll_polls "
+                f"WHERE ended_at = ? AND id IN ({placeholders})",
+                (ended_at, *chunk),
+            )
+            won = set()
+            for row in stamp_rows or []:
+                try:
+                    won.add(int(row["id"] if isinstance(row, dict) else row[0]))
+                except Exception:
+                    continue
+            return won & set(chunk)
+        won = set()
+        for row in raw_rows:
+            try:
+                if hasattr(row, "keys"):
+                    poll_id = dict(row)["id"]
+                elif columns:
+                    poll_id = dict(zip(columns, row)).get("id", row[0])
+                else:
+                    poll_id = row[0]
+                won.add(int(poll_id))
+            except Exception:
+                continue
+        return won & set(chunk)
 
     def _end_poll(self, poll_id: SnowflakeID):
         """Mark a poll as ended."""
