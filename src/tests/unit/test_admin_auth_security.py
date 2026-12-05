@@ -138,7 +138,13 @@ class TestAdminAuthSecurity:
 
         assert success is True
         assert message == "OTP disabled"
-        backup_update = mock_db.execute.call_args_list[-2]
+        backup_updates = [
+            c
+            for c in mock_db.execute.call_args_list
+            if "SET backup_codes = ?" in c.args[0]
+        ]
+        assert len(backup_updates) == 1
+        backup_update = backup_updates[0]
         assert isinstance(backup_update.args[1], tuple)
         assert backup_update.args[1] == ("BBB222", 1, "AAA111,BBB222")
 

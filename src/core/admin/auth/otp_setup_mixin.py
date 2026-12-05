@@ -275,6 +275,24 @@ class OTPSetupMixin:
             if getattr(cursor, "rowcount", 0) != 1:
                 return False, "Invalid OTP or backup code"
 
+        # SECURITY: disabling OTP is a credential transition, so every
+        # outstanding admin session must die with it. ``validate_session``
+        # authenticates a session row by token/expiry/lock state alone and
+        # never re-checks OTP state, so leaving ``admin_sessions`` rows in
+        # place would let a session minted under the old second factor keep
+        # full admin access after the disable -- bypassing the
+        # ``must_setup_otp = 1`` forced re-enrollment below and surviving a
+        # compromise-driven disable. Mirror the password-change path and
+        # delete every session for this admin (the caller re-authenticates
+        # and is forced through OTP setup on the next login). Run this
+        # BEFORE the state write so a revocation failure aborts the disable
+        # fail-closed with OTP still enabled instead of leaving a disabled
+        # account whose old sessions still work.
+        self._db.execute(
+            "DELETE FROM admin_sessions WHERE admin_id = ?",
+            (admin_id,),
+        )
+
         self._db.execute(
             """
             UPDATE admin_users
