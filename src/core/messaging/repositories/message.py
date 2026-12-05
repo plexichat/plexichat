@@ -18,6 +18,15 @@ _MAX_SEARCH_TOKENS = 64
 # bind-parameter limits or hold an unbounded in-memory batch. Matches the
 # sibling repositories' chunk size.
 _MAX_BULK_CHUNK = 500
+# Ceiling for a single conversation-history fetch. The channel-list service
+# already caps its pages at 100; the only caller that legitimately needs
+# more is transcript export, whose documented/configured ceiling is 10,000
+# (``max_messages_per_export``). Bounding the SQL LIMIT here stops a
+# negative limit (SQLite ``LIMIT -1`` = unlimited) or an arbitrarily large
+# one from turning one history read into a full-conversation dump, whoever
+# passes it in -- the service clamp alone is bypassed by the export path,
+# which forwards the config value straight through.
+_MAX_CONVERSATION_FETCH = 10_000
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
@@ -130,9 +139,20 @@ class MessageRepository(BaseRepository[Message]):
 
         ``from_ts``/``to_ts`` are optional inclusive epoch-millisecond
         bounds on ``created_at``; ``ascending`` selects chronological order
-        for the uncursored (no ``before_id``/``after_id``) query. The
-        defaults preserve the original descending, unbounded behaviour.
+        for the uncursored (no ``before_id``/``after_id``) query. The row
+        count is always bounded: ``limit`` is clamped into
+        ``[0, _MAX_CONVERSATION_FETCH]`` below.
         """
+        # Clamp at the repository boundary (mirrors the pin/edit-history
+        # repositories): SQLite treats LIMIT -1 as unlimited, and a huge
+        # positive limit materializes the whole conversation. A bogus
+        # limit type fails closed to an empty page instead of raising.
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError, OverflowError):
+            limit = 0
+        limit = max(0, min(limit, _MAX_CONVERSATION_FETCH))
+
         query = "SELECT * FROM msg_messages WHERE conversation_id = ?"
         params: List[Any] = [conversation_id]
 
