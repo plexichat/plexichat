@@ -586,9 +586,43 @@ class AuthenticationMiddleware:
         if isinstance(cors_origins, str):
             cors_origins = [cors_origins]
 
-        origin = request.headers.get("Origin")
-        referer = request.headers.get("Referer")
-        if not origin and not referer:
+        # Read every presented value, not ``headers.get``: ``get`` returns
+        # only the first duplicate, and an empty value is falsy -- so a
+        # duplicated Origin (allowlisted first, hostile second) was judged
+        # on the first value alone, and a present-but-empty Origin/Referer
+        # collapsed into the absent-header allow below. This middleware
+        # already fails closed on duplicated Sec-Fetch-Site/Authorization;
+        # Origin/Referer get the same treatment. A browser never sends an
+        # empty or duplicated Origin/Referer on a mutating request, so
+        # either anomaly is a smuggling shape, not a client to preserve.
+        # Genuinely absent headers keep the non-browser contract.
+        _headers = request.headers
+        _getlist = getattr(_headers, "getlist", None)
+        if _getlist is not None:
+            try:
+                origins = list(_getlist("Origin"))
+                referers = list(_getlist("Referer"))
+            except Exception:
+                return False
+        else:
+            # Plain mappings (unit-test doubles) carry at most one value;
+            # presence is still distinguishable via ``in``.
+            try:
+                origins = [_headers.get("Origin")] if "Origin" in _headers else []
+                referers = (
+                    [_headers.get("Referer")] if "Referer" in _headers else []
+                )
+            except Exception:
+                return False
+        if len(origins) > 1 or len(referers) > 1:
+            return False
+        origin = origins[0] if origins else None
+        referer = referers[0] if referers else None
+        if origins and (not isinstance(origin, str) or not origin.strip()):
+            return False
+        if referers and (not isinstance(referer, str) or not referer.strip()):
+            return False
+        if not origins and not referers:
             # Non-browser client or privacy-stripping proxy: the marker
             # header requirement remains the only browser-agnostic gate.
             return True
