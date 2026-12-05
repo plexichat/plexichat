@@ -344,7 +344,7 @@ class DSARHarvester:
         )
 
     def _claim_expired_rows(self, ids, now: int) -> tuple:
-        """Atomically claim still-'ready' rows; return ``(token, won_ids)``.
+        """Atomically claim still-'ready'/'downloaded' rows; return ``(token, won_ids)``.
 
         The conditional UPDATE is the single-winner decision: a sibling node
         racing on the same ids sees those rows already 'expiring' and affects
@@ -357,7 +357,8 @@ class DSARHarvester:
         placeholders = ",".join("?" for _ in ids)
         cursor = self._db.execute(
             "UPDATE dsar_requests SET status = 'expiring', claimed_at = ?, "
-            f"claim_token = ? WHERE id IN ({placeholders}) AND status = 'ready'",
+            f"claim_token = ? WHERE id IN ({placeholders}) "
+            "AND (status = 'ready' OR status = 'downloaded')",
             (now, token, *ids),
         )
         rowcount = getattr(cursor, "rowcount", None)
@@ -387,12 +388,15 @@ class DSARHarvester:
             )
 
     def _cleanup_expired(self):
-        """Expire ready requests whose retention window has passed.
+        """Expire ready/downloaded requests whose retention window has passed.
 
         SECURITY (M4): expiring must also DELETE the underlying export
         file. Flipping the row alone left full PII archives on disk
         forever for users who never polled their download - a GDPR
-        retention time-bomb.
+        retention time-bomb. Downloaded rows are swept too: retrieving
+        the artifact does not extend retention, and a 'downloaded' row
+        the sweep skipped kept its PII file on disk past ``expires_at``
+        indefinitely (the orphan sweep also skips referenced paths).
 
         MULTI-NODE: the due SELECT is a hint, not a claim. Rows are claimed
         with one conditional UPDATE before any file is touched, and the
@@ -403,7 +407,8 @@ class DSARHarvester:
             expired = self._db.fetch_all(
                 """
                 SELECT * FROM dsar_requests
-                WHERE status = 'ready' AND expires_at < ?
+                WHERE (status = 'ready' OR status = 'downloaded')
+                  AND expires_at < ?
                 """,
                 (now,),
             )
