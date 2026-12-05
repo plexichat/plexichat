@@ -8,8 +8,10 @@ import time
 from typing import Dict, Any, Optional
 
 import utils.logger as logger
+from src.core.security.hardening import HardeningViolation, bounded_int
 
 from .base import BaseAction
+from ..limits import MAX_DURATION_SECONDS
 from ..models import ActionType, RuleAction, Violation
 
 
@@ -27,7 +29,24 @@ class TimeoutUserAction(BaseAction):
         context: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Timeout the user."""
-        duration = action.duration_seconds or self.DEFAULT_DURATION
+        # SECURITY: duration is ultimately caller-supplied. Rule loading and
+        # trigger_action bound it, but process_violation is a public entry
+        # point that accepts RuleAction objects directly. Re-apply the same
+        # bound here at the executor -- the last line of defence -- so no
+        # path can produce an unbounded/negative timeout_until. Fail closed.
+        if action.duration_seconds is None:
+            duration = self.DEFAULT_DURATION
+        else:
+            try:
+                duration = bounded_int(
+                    action.duration_seconds,
+                    "duration_seconds",
+                    minimum=0,
+                    maximum=MAX_DURATION_SECONDS,
+                )
+            except (HardeningViolation, ValueError, TypeError):
+                logger.error("AutoMod timeout REFUSED: invalid duration_seconds")
+                return False
 
         if not self._servers:
             logger.warning("Cannot timeout user: servers module not available")
