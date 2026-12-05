@@ -1,4 +1,4 @@
-"""Tests for ``ci-tooling/check_pip_licenses.py``.
+"""Tests for ``.ci/tooling/check_pip_licenses.py``.
 
 The ``pip-licenses`` CI stage is the independent second license gate (the
 first is ``license_audit.py``), so pin down its contract:
@@ -22,7 +22,7 @@ from importlib import metadata
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "check_pip_licenses.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "check_pip_licenses.py"
 
 
 def _load_tool():

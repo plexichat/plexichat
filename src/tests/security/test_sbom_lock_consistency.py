@@ -1,6 +1,6 @@
 """SBOM / compiled-lock / declared-dependency drift regressions.
 
-The shipped ``scripts/generate_sbom.py`` used to build the Python CycloneDX
+The shipped ``.ci/tooling/generate_sbom.py`` used to build the Python CycloneDX
 SBOM from ``pip freeze`` of the build interpreter. In this checkout that
 ambient tree contained 30 distributions absent from both compiled locks --
 including packages the project deliberately removed (``psycopg2-binary``,
@@ -9,7 +9,7 @@ including packages the project deliberately removed (``psycopg2-binary``,
 consumer of that SBOM got a false inventory of what actually ships.
 
 The Python SBOM is now generated deterministically from the compiled,
-hash-pinned ``requirements.txt`` and committed at ``sbom/python.cdx.json``.
+hash-pinned ``requirements.txt`` and committed at ``.ci/sbom/python.cdx.json``.
 These tests fail if that artifact, either compiled lock, or the declared
 ``.in`` pins drift apart, and pin the generator to the lockfile source.
 """
@@ -23,8 +23,8 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-GENERATOR = REPO_ROOT / "scripts" / "generate_sbom.py"
-SBOM = REPO_ROOT / "sbom" / "python.cdx.json"
+GENERATOR = REPO_ROOT / ".ci" / "tooling" / "generate_sbom.py"
+SBOM = REPO_ROOT / ".ci/sbom" / "python.cdx.json"
 RUNTIME_LOCK = REPO_ROOT / "requirements" / "base.txt"
 DEV_LOCK = REPO_ROOT / "requirements" / "dev.txt"
 RUNTIME_IN = REPO_ROOT / "requirements" / "base.in"
@@ -163,7 +163,7 @@ def test_generator_reproduces_committed_sbom_from_the_lockfile(tmp_path) -> None
     assert module.main(["--sbom-only", "--out", str(out)]) == 0
     generated = (out / "python.cdx.json").read_bytes()
     assert generated == SBOM.read_bytes(), (
-        "generate_sbom.py no longer reproduces sbom/python.cdx.json from "
+        "generate_sbom.py no longer reproduces .ci/sbom/python.cdx.json from "
         "requirements.txt; regenerate the artifact and re-check the diff"
     )
 

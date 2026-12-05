@@ -8,7 +8,7 @@ check without network access:
 1. every direct pin in an ``.in`` file is an exact ``name==version`` that
    appears at that exact version in its compiled lock, and every lock entry
    carries at least one ``--hash=sha256:`` digest (enforced by
-   ``ci-tooling/check_pinned_deps.py``);
+   ``.ci/tooling/check_pinned_deps.py``);
 2. when both locks pin a distribution at the *same* version, their hash sets
    must agree -- a one-sided difference means one lock was regenerated against
    a different index or is stale;
@@ -83,7 +83,7 @@ def _run(script: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 def test_pinned_deps_gate_passes() -> None:
     """Direct pins are exact, synced to the locks, and every entry is hashed."""
-    result = _run("ci-tooling/check_pinned_deps.py", "--repo", str(_REPO_ROOT))
+    result = _run(".ci/tooling/check_pinned_deps.py", "--repo", str(_REPO_ROOT))
     assert result.returncode == 0, (
         "dependency pinning gate failed:\n"
         f"stdout: {result.stdout}\nstderr: {result.stderr}"
@@ -123,8 +123,8 @@ def test_shared_versions_have_identical_hash_sets() -> None:
 def test_compose_and_supply_chain_verifiers_pass() -> None:
     """The checked-in compose file must keep both pinning gates green."""
     for script in (
-        "scripts/verify_compose_pinning.py",
-        "scripts/verify_supply_chain.py",
+        ".ci/tooling/verify_compose_pinning.py",
+        ".ci/tooling/verify_supply_chain.py",
     ):
         result = _run(script)
         assert result.returncode == 0, (

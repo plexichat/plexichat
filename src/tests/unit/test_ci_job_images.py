@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 _REPO = Path(__file__).resolve().parents[3]
-_PIPELINE = _REPO / ".gitlab" / "ci" / "pipeline.yml"
+_PIPELINE = _REPO / ".ci" / "pipeline.yml"
 _ROOT_CI = _REPO / ".gitlab-ci.yml"
 
 
@@ -48,7 +48,7 @@ def test_supply_chain_gates_use_pinned_images() -> None:
     ``python:3.14-slim`` tag, which resolves to whatever the registry last
     published: the guard enforcing the pin budget could change behaviour
     without any commit in this repository. Require the same pinned base the
-    rest of the pipeline (.gitlab/ci/pipeline.yml) uses.
+    rest of the pipeline (.ci/pipeline.yml) uses.
     """
     ci = yaml.safe_load(_ROOT_CI.read_text(encoding="utf-8"))
     offenders: list[str] = []

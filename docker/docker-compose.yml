@@ -12,11 +12,11 @@ name: plexichat
 #
 # Image pinning: BACKEND_VERSION and CLIENT_VERSION are REQUIRED and must be
 # explicit immutable release tags (or image digest refs) by default. Deploy
-# scripts and `scripts/verify_supply_chain.py` refuse `latest`/`dev`/floating
+# scripts and `.ci/tooling/verify_supply_chain.py` refuse `latest`/`dev`/floating
 # tags unless ALLOW_UNPINNED_IMAGES=1 (audited, non-production override).
 # Third-party images are pinned to stable tags; prefer digest-pinned refs
 # (`name:tag@sha256:...`) and keep `image-digests.lock.json`/SBOM artifacts
-# current via `python scripts/generate_sbom.py`.
+# current via `python .ci/tooling/generate_sbom.py`.
 #
 # Registry trust: first-party images default to the project's private
 # registry (gitlab.plexichat.com, rewritten to registry.plexichat.com by the

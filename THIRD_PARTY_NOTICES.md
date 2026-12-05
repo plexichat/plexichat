@@ -34,7 +34,7 @@ Generated from the 92 distributions pinned in `requirements.txt`:
 ## No GPL/LGPL packages ship
 
 Every copyleft dependency has been removed from the runtime tree, so
-`ALLOWED_COPYLEFT` in `ci-tooling/license_audit.py` is now empty and the audit
+`ALLOWED_COPYLEFT` in `.ci/tooling/license_audit.py` is now empty and the audit
 enforces the same rule for the server as the web client already enforced for its
 own tree. The replacements:
 
@@ -97,7 +97,7 @@ performs the Web Push (VAPID) payload encryption.
 1. Run the audit:
 
    ```bash
-   python ci-tooling/license_audit.py
+   python .ci/tooling/license_audit.py
    ```
 
    It reads each distribution pinned in `requirements.txt`, resolves the license
@@ -110,7 +110,7 @@ performs the Web Push (VAPID) payload encryption.
 
    1. Run the audit. A new copyleft or unidentified license fails it.
    2. Add the reason to `ALLOWED_COPYLEFT` / `ALLOWED_UNKNOWN` in
-      `ci-tooling/license_audit.py` **and** to this file, or replace the
+      `.ci/tooling/license_audit.py` **and** to this file, or replace the
       dependency.
    3. Reject GPL, AGPL, LGPL, SSPL and commercial licenses unless you get
       written approval.

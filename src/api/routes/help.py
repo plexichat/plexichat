@@ -31,7 +31,7 @@ def _resolve_robots_txt() -> Path | None:
     shared confinement helper so the served path can never leave the shipped
     static tree.
     """
-    static_dir = Path(__file__).resolve().parent.parent.parent.parent / "static"
+    static_dir = Path(__file__).resolve().parent.parent / "static"
     # ``safe_join`` already realpaths both the base and the candidate; reuse
     # those canonical results instead of resolving the same robots.txt path a
     # second time for the confinement check. Each ``Path.resolve()`` walks the

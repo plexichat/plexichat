@@ -341,7 +341,7 @@ def test_the_document_covers_the_api(openapi_schema):
     """The document every other check reads has to be the whole API's.
 
     This test is also where the module's one build is paid -- see the fixture
-    -- so it carries a budget of its own in ``ci-tooling/check_slow_tests.py``
+    -- so it carries a budget of its own in ``.ci/tooling/check_slow_tests.py``
     rather than the suite's 5s ceiling. The floor is what keeps a document
     that arrived half-built from passing every check here vacuously.
     """

@@ -1,11 +1,11 @@
 # Two pipelines come out of this file.
 #
 # The commit pipeline -- push, tag, merge request, schedule -- is
-# .gitlab/ci/pipeline.yml, included for every pipeline that is not the live
+# .ci/pipeline.yml, included for every pipeline that is not the live
 # smoke gate, so a normal pipeline is exactly what it was when this file held
 # that config inline.
 #
-# The live smoke gate is .gitlab/ci/live-smoke.yml, a pipeline of its own. It
+# The live smoke gate is .ci/live-smoke.yml, a pipeline of its own. It
 # exercises the running deployment over HTTP: it registers and deletes real
 # accounts, writes real messages, and login/registration are limited per source
 # IP. As a manual job in the commit pipeline it also held every pipeline at
@@ -21,10 +21,10 @@ workflow:
     - when: always
 
 include:
-  - local: .gitlab/ci/pipeline.yml
+  - local: .ci/pipeline.yml
     rules:
       - if: '$RUN_LIVE_SMOKE != "1"'
-  - local: .gitlab/ci/live-smoke.yml
+  - local: .ci/live-smoke.yml
     rules:
       - if: '$RUN_LIVE_SMOKE == "1"'
 
@@ -39,7 +39,7 @@ include:
 supplychain:pinned_deps:
   stage: security
   timeout: 10m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -47,7 +47,7 @@ supplychain:pinned_deps:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_pinned_deps.py
+    - python .ci/tooling/check_pinned_deps.py
   allow_failure: false
 
 # A migration's version is its filename prefix, and the tracker keys applied
@@ -66,7 +66,7 @@ supplychain:migration_versions:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_migration_versions.py
+    - python .ci/tooling/check_migration_versions.py
   allow_failure: false
 
 # A token is a capability, so the gates below deliberately declare none: they
@@ -77,7 +77,7 @@ supplychain:migration_versions:
 supplychain:secrets_baseline:
   stage: security
   timeout: 10m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -85,17 +85,17 @@ supplychain:secrets_baseline:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_secrets_baseline.py
+    - python .ci/tooling/check_secrets_baseline.py
   allow_failure: false
 
 # A deterministic static guard against dynamic code execution, shell command
 # construction, embedded credentials and auth-swallowing bare excepts in src/.
-# Reviewed exceptions live in ci-tooling/dangerous_patterns_allowlist.json and
+# Reviewed exceptions live in .ci/tooling/dangerous_patterns_allowlist.json and
 # must carry a written rationale; a new, unexplained finding blocks the pipeline.
 supplychain:dangerous_patterns:
   stage: security
   timeout: 10m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -103,13 +103,13 @@ supplychain:dangerous_patterns:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_dangerous_patterns.py
+    - python .ci/tooling/check_dangerous_patterns.py
   allow_failure: false
 
 supplychain:permissions:
   stage: security
   timeout: 10m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -117,13 +117,13 @@ supplychain:permissions:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_ci_permissions.py
+    - python .ci/tooling/check_ci_permissions.py
   allow_failure: false
 
 supplychain:checksums:
   stage: security
   timeout: 10m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -131,13 +131,13 @@ supplychain:checksums:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/check_artifact_checksums.py
+    - python .ci/tooling/check_artifact_checksums.py
   allow_failure: false
 
 supplychain:regressions:
   stage: security
   timeout: 20m
-  # Pinned to the same exact patch-level base as .gitlab/ci/pipeline.yml so a
+  # Pinned to the same exact patch-level base as .ci/pipeline.yml so a
   # registry tag move cannot silently change the gate's Python/digest behaviour.
   image: python:3.14.8-slim-trixie
   needs: []
@@ -145,5 +145,5 @@ supplychain:regressions:
     - if: '$RUN_LIVE_SMOKE != "1"'
   before_script: []
   script:
-    - python ci-tooling/test_supply_chain.py
+    - python .ci/tooling/test_supply_chain.py
   allow_failure: false

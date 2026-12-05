@@ -1,4 +1,4 @@
-"""Regression tests for ci-tooling/check_version_sync.py's ``--fix`` rewrites.
+"""Regression tests for .ci/tooling/check_version_sync.py's ``--fix`` rewrites.
 
 The fixer matched every ``VERSION="..."`` assignment, including the resolver
 line ``VERSION="$(normalize_version "$VERSION")"``. Rewriting that produced
@@ -19,7 +19,7 @@ from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _SPEC = importlib.util.spec_from_file_location(
-    "check_version_sync", REPO_ROOT / "ci-tooling" / "check_version_sync.py"
+    "check_version_sync", REPO_ROOT / ".ci/tooling" / "check_version_sync.py"
 )
 assert _SPEC is not None and _SPEC.loader is not None
 # ``dataclass`` looks its module up in ``sys.modules`` while building the

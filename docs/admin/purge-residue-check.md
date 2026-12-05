@@ -72,7 +72,7 @@ See detailed logs above or in latest.log
 
 ## Continuous integration
 
-In the committed tree, no CI job runs this check. `.gitlab/ci/pipeline.yml` defines `test:self_test` with `python main.py self-test`, and `.github/workflows/pr-checks.yml` runs the same default command; `.gitlab-ci.yml` only includes those pipelines and the supply-chain gates. To make the residue check a deliberate gate, add a separate job with its own port:
+In the committed tree, no CI job runs this check. `.ci/pipeline.yml` defines `test:self_test` with `python main.py self-test`, and `.github/workflows/pr-checks.yml` runs the same default command; `.gitlab-ci.yml` only includes those pipelines and the supply-chain gates. To make the residue check a deliberate gate, add a separate job with its own port:
 
 ```yaml
 test:purge_residue:

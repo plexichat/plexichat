@@ -1,6 +1,6 @@
 {
   "format": "plexichat/image-digests-lock/v1",
-  "note": "Immutable third-party pins used by docker-compose.yml. Each digest was resolved online from the registry (docker buildx imagetools inspect / authenticated registry manifest GET) and is stored in @sha256: form for scripts/verify_supply_chain.py --require-digest-lock. Keep the compose image refs and this file in sync (enforced by src/tests/deploy/test_compose_service_hardening.py).",
+  "note": "Immutable third-party pins used by docker-compose.yml. Each digest was resolved online from the registry (docker buildx imagetools inspect / authenticated registry manifest GET) and is stored in @sha256: form for .ci/tooling/verify_supply_chain.py --require-digest-lock. Keep the compose image refs and this file in sync (enforced by src/tests/deploy/test_compose_service_hardening.py).",
   "images": {
     "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf": {
       "reference": "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",

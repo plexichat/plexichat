@@ -1,6 +1,6 @@
 """Per-route authorization tests for the routes sweep D classifies ``PUBLIC``.
 
-``ci-tooling/audit_failopen.py`` sweep D only reports a route as ``PUBLIC``
+``.ci/tooling/audit_failopen.py`` sweep D only reports a route as ``PUBLIC``
 after a human recorded a verdict -- pre-authentication lifecycle, credential
 exchange, public read-only resource, per-token inbound traffic. This suite
 turns those verdicts into executable assertions: every route the sweep calls
@@ -24,7 +24,7 @@ import pytest
 from src.utils import encryption
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "audit_failopen.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "audit_failopen.py"
 
 # Documentation pages are all public and gated by the docs mount; one bulk test
 # covers the family instead of 69 identical rows.

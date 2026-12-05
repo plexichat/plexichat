@@ -1,4 +1,4 @@
-"""Tests for ``ci-tooling/license_audit.py``.
+"""Tests for ``.ci/tooling/license_audit.py``.
 
 The audit is the gate that stops a new copyleft or unidentified license from
 reaching the runtime image, so its classification rules and the allowlist /
@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "license_audit.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "license_audit.py"
 NOTICES_PATH = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
 
 

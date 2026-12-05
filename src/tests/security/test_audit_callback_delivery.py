@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "audit_failopen.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "audit_failopen.py"
 
 
 def _load_tool():

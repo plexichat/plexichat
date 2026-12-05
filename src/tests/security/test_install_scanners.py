@@ -1,4 +1,4 @@
-"""Tests for ``ci-tooling/install_scanners.py``, and for how CI calls it.
+"""Tests for ``.ci/tooling/install_scanners.py``, and for how CI calls it.
 
 The scanners this installs are the pipeline's only check that a *published*
 dependency advisory is not sitting in the pinned tree, so the contract is:
@@ -28,16 +28,16 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "install_scanners.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "install_scanners.py"
 # The commit pipeline: .gitlab-ci.yml at the root is now a dispatcher that
 # includes this file (the live smoke gate has a file of its own).
-GITLAB_CI = REPO_ROOT / ".gitlab" / "ci" / "pipeline.yml"
+GITLAB_CI = REPO_ROOT / ".ci" / "pipeline.yml"
 GITHUB_PR_CHECKS = REPO_ROOT / ".github" / "workflows" / "pr-checks.yml"
 
 
 @pytest.fixture(scope="module")
 def scanners():
-    """The installer module, loaded by path (``ci-tooling`` is not a package)."""
+    """The installer module, loaded by path (``.ci/tooling`` is not a package)."""
     spec = importlib.util.spec_from_file_location("install_scanners", TOOL_PATH)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -254,8 +254,8 @@ def test_the_scan_step_fails_the_job_in_both_ci_systems():
     gitlab = GITLAB_CI.read_text(encoding="utf-8")
     github = GITHUB_PR_CHECKS.read_text(encoding="utf-8")
 
-    assert "ci-tooling/install_scanners.py" in gitlab
-    assert "ci-tooling/install_scanners.py" in github
+    assert ".ci/tooling/install_scanners.py" in gitlab
+    assert ".ci/tooling/install_scanners.py" in github
 
     for label, text in (("GitLab", gitlab), ("GitHub", github)):
         lines = _executable_lines(text)

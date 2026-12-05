@@ -2,14 +2,14 @@
 
 Two CI checks earn their existence here.
 
-``ci-tooling/balance_pytest_shards.py`` packs the suite's test files into the
+``.ci/tooling/balance_pytest_shards.py`` packs the suite's test files into the
 parallel shards by measured duration. Pipeline #2518 showed why file count is
 the wrong currency: the hashed split matched counts (382 against 390) and still
 ran 341.7s against 286.6s. The map it writes is committed, so the invariant
 worth pinning is that it still covers the tree exactly once and that its shard
 numbers are real -- a stale map silently deals files by the fallback hash.
 
-``ci-tooling/check_gitignore_packages.py`` exists because
+``.ci/tooling/check_gitignore_packages.py`` exists because
 ``src/core/selftest/services/data/`` was hidden by the root ``data/`` ignore
 rule and never landed: `git add` skipped it silently, the import-only tests
 passed locally, and CI never noticed because it never received the package.
@@ -26,7 +26,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load(name, filename):
-    path = _PROJECT_ROOT / "ci-tooling" / filename
+    path = _PROJECT_ROOT / ".ci/tooling" / filename
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None, f"cannot load {path}"
     module = importlib.util.module_from_spec(spec)
@@ -130,4 +130,4 @@ def test_guard_flags_a_path_the_ignore_rules_match():
 
 
 def test_guard_reports_no_hidden_packages_in_the_tree():
-    assert guard.audit(("src", "ci-tooling", "scripts", "docker")) == []
+    assert guard.audit(("src", ".ci/tooling", "docker")) == []
