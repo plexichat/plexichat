@@ -37,6 +37,16 @@ REPLAY_SCOPE_KEY = "__gateway_authz_scope"
 #: whole 24h safety TTL (which also keeps getting pushed out by new adds).
 CONNECTION_LEASE_TTL_S = 120
 
+#: Shared gauge of live gateway sockets, incremented on registration and
+#: decremented by the atomic unregister script. It carried NO TTL, so the
+#: increment of every worker that crashed (or whose registry member was
+#: pruned as a ghost) leaked forever: the counter only ever drifted upward
+#: for the lifetime of the broker. Give it the same 24h safety TTL as the
+#: per-user registry SET below, refreshed on every registration, so a
+#: crashed fleet's leaked increments self-heal instead of accumulating.
+TOTAL_CONNECTIONS_COUNTER_KEY = "stats:total_connections"
+TOTAL_CONNECTIONS_STATS_TTL_S = 86400
+
 #: Upper bound on how many global connection members one count check may
 #: inspect and prune. Keeps orphan cleanup O(bounded) per call.
 MAX_CONNECTION_ORPHANS_PER_CHECK = 64
@@ -1202,8 +1212,14 @@ class SessionManager:
             return
 
         try:
-            # 1. Increment global connection count
-            client.incr("stats:total_connections")
+            # 1. Increment global connection count, and refresh its safety
+            # TTL on EVERY registration (see TOTAL_CONNECTIONS_STATS_TTL_S):
+            # a worker that dies without unregistering must not leak its
+            # increment for the lifetime of the broker.
+            client.incr(TOTAL_CONNECTIONS_COUNTER_KEY)
+            client.expire(
+                TOTAL_CONNECTIONS_COUNTER_KEY, TOTAL_CONNECTIONS_STATS_TTL_S
+            )
 
             # Bound the SHARED registry before adding: a fan-out across workers
             # otherwise grows this key without limit between counts (each add
@@ -1269,7 +1285,7 @@ class SessionManager:
                 _UNREGISTER_CONNECTION_LUA,
                 [
                     f"conn:{connection_id}:info",
-                    "stats:total_connections",
+                    TOTAL_CONNECTIONS_COUNTER_KEY,
                     connection_registry_key(user_id),
                 ],
                 [f"{self._worker_id}:{connection_id}", self._worker_id],
