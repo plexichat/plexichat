@@ -400,6 +400,46 @@ class ServerOpsMixin(ServerProtocol):
             servers.append(_row_to_server(data, self._encrypt_descriptions))
         return servers
 
+    def get_server_ids(
+        self, user_id: SnowflakeID, limit: int = 100
+    ) -> List[SnowflakeID]:
+        """Ids of the servers a user is a member of, and nothing else.
+
+        The id-only counterpart of :meth:`get_servers` for callers that need
+        the membership set itself (the ``GET /users/@me/audit-logs`` server
+        fan-out) rather than hydrated ``Server`` rows. ``get_servers``
+        decrypts every description, parses every metadata blob and runs the
+        grouped channel/role/member count hydrations; a caller that only
+        reads ``.id`` off each row paid all of that per cold read. This
+        projects ``s.id`` alone: the same ``deleted = 0`` visibility gate,
+        the same membership ``EXISTS`` (one row per server even with
+        duplicate membership rows) and the same ``ORDER BY name`` page, in a
+        single indexed query with no per-row work.
+
+        Deliberately uncached (unlike ``get_servers``): one point-cost query
+        is cheaper than the cold full hydration it replaces, and an uncached
+        membership set can never lag a join/leave behind a TTL the way a
+        second cached listing tier would. The page clamp mirrors
+        ``get_servers`` exactly, including the below-zero clamp SQLite's
+        ``LIMIT -1`` (unlimited) needs.
+        """
+        limit = max(0, min(limit, 200))
+        rows = self._db.fetch_all(
+            """
+            SELECT s.id
+            FROM srv_servers s
+            WHERE s.deleted = 0
+              AND EXISTS (
+                  SELECT 1 FROM srv_members
+                  WHERE server_id = s.id AND user_id = ?
+              )
+            ORDER BY s.name
+            LIMIT ?
+            """,
+            (user_id, limit),
+        )
+        return [row["id"] for row in rows or []]
+
     def server_exists(self, server_id: SnowflakeID) -> bool:
         """Check if a server exists by ID (without permission check)."""
         row = self._db.fetch_one(

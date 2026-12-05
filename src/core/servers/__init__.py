@@ -476,6 +476,11 @@ def get_servers(user_id: int, limit: int = 100) -> List[Server]:
     return _get_manager().get_servers(user_id, limit)
 
 
+def get_server_ids(user_id: int, limit: int = 100) -> List[int]:
+    """Get only the ids of the servers a user is a member of."""
+    return _get_manager().get_server_ids(user_id, limit)
+
+
 def server_exists(server_id: int) -> bool:
     """Check if a server exists by ID (without permission check)."""
     return _get_manager().server_exists(server_id)
