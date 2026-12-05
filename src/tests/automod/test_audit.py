@@ -43,6 +43,7 @@ class TestAudit:
         entries = automod_manager.get_audit_log(
             server.id, action_type=ActionType.LOG_ONLY
         )
+        assert len(entries) == 1
         assert all(e.action_type == ActionType.LOG_ONLY for e in entries)
 
     def test_audit_log_pagination(self, automod_manager, test_server):
