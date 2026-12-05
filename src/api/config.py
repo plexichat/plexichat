@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, cast
 import os
 
-from src.core.config.snapshot import VersionedConfigSnapshot, file_version
+from src.core.config.snapshot import VersionedConfigSnapshot, config_source_version
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 # No manual path manipulation needed; import via standard paths.
@@ -23,16 +23,21 @@ except ImportError:
 def _config_state() -> tuple:
     """Cheap version token for the API config source.
 
-    Includes the identity of the live loader and the mtime/size of its config
-    file: a new ``config.setup()`` (common in tests and reload paths) or an
-    on-disk edit both produce a new token, while an untouched config keeps the
-    same token so the cached value is reused without another read.
+    Includes the identity of the live loader, the mtime/size of its config
+    file AND the shared config epoch (via ``config_source_version``): a new
+    ``config.setup()`` (common in tests and reload paths), an on-disk edit,
+    or a ``config.set()`` committed by a sibling worker/node all produce a
+    new token, while an untouched config keeps the same token so the cached
+    value is reused without another read.  Keying only on this worker's
+    loader id + file metadata left CORS origins / ``access_token_required``
+    stale forever on workers that do not share the writer's file copy,
+    because their local file (and loader) never changed when the epoch
+    moved.  On a broker read failure the epoch token never repeats, so the
+    snapshot fails closed and rebuilds instead of replaying a stale gate.
     """
     if config is None:
         return (None, ())
-    loader = getattr(config, "_config_instance", None)
-    path = getattr(loader, "config_path", None)
-    return (id(loader), file_version(path))
+    return config_source_version()
 
 
 @dataclass
@@ -264,8 +269,9 @@ def _build_api_config() -> APIConfig:
 # expensive to repeat on every request.  A short staleness ceiling throttles
 # that stat to at most once per window; repeated reads inside the window are
 # served straight from memory.  Version identity still governs rebuilds, and
-# ``config.setup()`` (a new loader id) or an on-disk edit (new mtime/size)
-# moves the version so the next check rebuilds -- no validation is relaxed.
+# ``config.setup()`` (a new loader id), an on-disk edit (new mtime/size) or
+# a sibling worker's committed change (new shared epoch) moves the version
+# so the next check rebuilds -- no validation is relaxed.
 _API_CONFIG_MAX_AGE_SECONDS = 5.0
 
 _api_config_snapshot = VersionedConfigSnapshot(

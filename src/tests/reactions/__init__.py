@@ -1,3 +1,0 @@
-"""
-Reactions module tests.
-"""
