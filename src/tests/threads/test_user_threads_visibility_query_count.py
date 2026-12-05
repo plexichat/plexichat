@@ -104,9 +104,10 @@ def test_user_threads_does_not_refetch_listed_threads():
         "get_user_threads re-read listed threads (N+1): "
         f"{len(db.thread_refetch_sql)} redundant thread_threads point reads"
     )
-    # The channels.view decision is still made for every public thread, with
-    # the same arguments the can_view_thread path used.
-    assert servers.has_permission.call_count == 12
+    # The channels.view decision is still made once for this (server,
+    # channel) -- with the same arguments the can_view_thread path used --
+    # instead of being re-resolved identically for every one of the 12 rows.
+    assert servers.has_permission.call_count == 1
     for call in servers.has_permission.call_args_list:
         assert call.args == (_VIEWER_ID, _SERVER_ID, "channels.view", _CHANNEL_ID)
 
