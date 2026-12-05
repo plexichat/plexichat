@@ -43,6 +43,10 @@ def test_full_catalog_reuses_bounded_feature_cache(counted_evaluators):
     """Two full builds inside the TTL evaluate each feature only once."""
     first = caps.get_artifact_capabilities()
     assert set(first) == set(counted_evaluators)
+    # Non-vacuity guard: without a non-empty registry the set equality above
+    # ({} == {}) and the all(...) checks below would pass on zero evaluators.
+    assert len(counted_evaluators) > 0
+    assert len(first) == len(counted_evaluators)
     assert all(count == 1 for count in counted_evaluators.values())
 
     second = caps.get_artifact_capabilities()
