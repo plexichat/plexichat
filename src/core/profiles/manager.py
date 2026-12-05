@@ -52,6 +52,33 @@ def _bounded_text(value: Any, field: str, maximum: int) -> str:
     return text
 
 
+#: Punctuation a pronouns string may contain on top of letters: the slash in
+#: "they/them", separators between stacked sets ("she/they"), spaces in
+#: free-form values ("any pronouns"), and the apostrophe/period/parentheses
+#: people use in forms like "she/her (they/them)". Everything else -- markup
+#: metacharacters, quotes, backslashes, digits, emoji -- is refused, so a
+#: stored pronouns value is always plain short text.
+_PRONOUNS_ALLOWED_PUNCTUATION = " /-_'’()."
+
+
+def _validate_pronouns(value: str) -> str:
+    """Validate a non-empty pronouns string against a conservative charset.
+
+    ``value`` has already been stripped, length-capped and control-checked by
+    :func:`_bounded_text`; this adds the character allowlist on top. Raises
+    ``HardeningViolation`` (a ``ValueError``) so both profile-update routes map
+    a refusal to 400. Empty values never reach here: they mean "clear".
+    """
+    if not any(char.isalpha() for char in value):
+        raise HardeningViolation("pronouns must contain at least one letter")
+    if any(
+        not (char.isalpha() or char in _PRONOUNS_ALLOWED_PUNCTUATION)
+        for char in value
+    ):
+        raise HardeningViolation("pronouns contains unsupported characters")
+    return value
+
+
 class _Unset(Enum):
     """Sentinel for "field not provided" in :meth:`set_custom_status`.
 
@@ -464,6 +491,8 @@ class ProfileManager:
 
         if pronouns is not None:
             pronouns = _bounded_text(pronouns, "pronouns", self.MAX_PRONOUNS_LENGTH)
+            if pronouns:
+                pronouns = _validate_pronouns(pronouns)
             pronouns = pronouns if pronouns else None
             if pronouns != current.get("pronouns"):
                 sets.append("pronouns = ?")
