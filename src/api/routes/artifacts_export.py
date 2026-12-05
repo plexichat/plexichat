@@ -21,9 +21,13 @@ from typing import Any, Dict, List, Optional
 
 from src.core.database.cache.request_local import coalesced_cache_get
 
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfbase.pdfmetrics import stringWidth
-from reportlab.pdfgen import canvas
+# ``reportlab`` is deliberately NOT imported here. This module is pulled in
+# at application startup (``routes/__init__`` registers the artifacts router,
+# which re-exports these helpers) and by non-PDF callers such as the admin
+# notes sanitizer, yet reportlab is only needed by the PDF renderer below.
+# Each PDF-only function imports it locally instead, so startup and every
+# non-PDF export/sanitize path avoid the heavy import entirely; Python caches
+# the module afterwards, so repeat PDF exports do not re-pay it.
 
 
 def _json_loads(value: Any) -> Any:
@@ -436,6 +440,8 @@ def _pdf_wrap(text: str, size: float, max_width: float) -> List[str]:
     A word wider than the text area (a long URL or an unbroken token) is
     hard-split, so no line can run off the page.
     """
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
     lines: List[str] = []
     for paragraph in (text or "").split("\n"):
         current = ""
@@ -464,6 +470,8 @@ def _pdf_draw_lines(pdf: Any, lines: List[str], y: float, size: float) -> float:
     Returns the cursor position after the last line so a following block (the
     body, after a wrapped title) continues underneath it instead of overlapping.
     """
+    from reportlab.lib.pagesizes import A4
+
     page_height = A4[1]
     line_height = size + 3.0
 
@@ -480,6 +488,9 @@ def _pdf_draw_lines(pdf: Any, lines: List[str], y: float, size: float) -> float:
 
 def _artifact_export_pdf(artifact: Any, text: str) -> bytes:
     """Render a PDF export using extracted text (latin-1 safe)."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
     page_width, page_height = A4
     max_width = page_width - (2 * _PDF_MARGIN)
 
