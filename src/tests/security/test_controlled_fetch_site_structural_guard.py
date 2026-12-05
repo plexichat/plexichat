@@ -389,20 +389,33 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "static-client redirect follower",
         "src/static_client/fetcher.py",
         "_follow_safe_redirects",
-        "no_redirect",
-        ("allow_redirects=False", "parse_outbound_url", "requests.get"),
-        "requests auto-follow is disabled; each Location is re-screened with "
-        "parse_outbound_url and credential headers are dropped on cross-host "
-        "hops before the next get.",
+        "pinned",
+        ("parse_outbound_url", "_fetch_pinned", "resolved.address"),
+        "Each Location is re-screened with parse_outbound_url and fetched "
+        "pinned to the address the gate approved (_fetch_pinned), so the "
+        "transport never re-resolves the hop; credential headers are dropped "
+        "on cross-host hops before the next get.",
     ),
     FetchSite(
         "static-client streaming download",
         "src/static_client/fetcher.py",
         "_download_to_stream",
-        "no_redirect",
-        ("allow_redirects=False", "requests.get", "_follow_safe_redirects"),
-        "Initial get disables redirects and delegates any 3xx to the validated "
+        "pinned",
+        ("parse_outbound_url", "_fetch_pinned", "_follow_safe_redirects"),
+        "Initial asset URL is screened with parse_outbound_url and fetched "
+        "pinned to the approved address; any 3xx delegates to the validated "
         "redirect follower.",
+    ),
+    FetchSite(
+        "static-client pinned fetch helper",
+        "src/static_client/fetcher.py",
+        "_fetch_pinned",
+        "pinned",
+        ("_PinnedHTTPAdapter", "allow_redirects=False", "session.get"),
+        "The one transport every gated asset/hop fetch uses: the adapter "
+        "connects only to the gate-approved address (real hostname kept as "
+        "Host/TLS identity), env proxies are ignored, and redirects stay "
+        "manual so no 3xx can bypass the per-hop gate.",
     ),
     FetchSite(
         "static-client release listing",

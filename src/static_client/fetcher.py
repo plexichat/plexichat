@@ -232,6 +232,98 @@ def _origin(url: str) -> str:
     return f"{parsed.scheme.lower()}://{(parsed.netloc or '').lower()}"
 
 
+class _PinnedHTTPAdapter(requests.adapters.HTTPAdapter):
+    """Connect only to the SSRF gate's approved address, never re-resolving.
+
+    ``parse_outbound_url`` resolves a hostname once and approves the returned
+    address; handing the hostname to ``requests`` afterwards makes urllib3
+    resolve it a *second* time, so a rebinding release feed can answer with a
+    public address for the gate and loopback/the metadata service for the
+    actual connection. This adapter rewrites the pool's host to the approved
+    address while the original hostname stays the TLS identity -- for HTTPS
+    it is the ``server_hostname``/``assert_hostname`` -- and ``_fetch_pinned``
+    sends it in the ``Host`` header explicitly (urllib3 would otherwise
+    derive ``Host`` from the pinned pool host, i.e. the bare IP, breaking
+    virtual hosting). Proxies are deliberately not honoured: a proxy would
+    re-resolve the name on our behalf and reopen the window (callers also
+    pass ``proxies={}`` and run sessions with ``trust_env=False``).
+    """
+
+    def __init__(self, address: str, hostname: str, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._address = address
+        self._hostname = hostname
+
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):  # type: ignore[override]
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        host_params["host"] = self._address
+        if host_params.get("scheme") == "https":
+            pool_kwargs["server_hostname"] = self._hostname
+            pool_kwargs["assert_hostname"] = self._hostname
+        return self.poolmanager.connection_from_host(
+            **host_params, pool_kwargs=pool_kwargs
+        )
+
+    def get_connection(self, url, proxies=None):  # type: ignore[override]
+        # Pre-2.32 ``requests`` dispatch fallback (see the deprecation note in
+        # requests.adapters): rewrite the authority host to the approved
+        # address and let the parent build a direct (proxy-free) pool.
+        parsed = urlparse(url)
+        netloc = self._address
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        pinned_url = parsed._replace(netloc=netloc).geturl()
+        return super().get_connection(pinned_url, proxies=None)
+
+
+def _fetch_pinned(url: str, hostname: str, address: str, **kwargs: Any) -> Any:
+    """GET ``url`` over a connection pinned to the gate-approved ``address``.
+
+    Drop-in replacement for the ``requests.get`` calls that used to follow a
+    ``parse_outbound_url`` check: the gate's resolution is now the address
+    actually connected to (see :class:`_PinnedHTTPAdapter`), environment
+    proxies are ignored, and redirects stay manual (``allow_redirects=False``
+    is forced so a 3xx can never be followed by the transport past the gate).
+    """
+    # A caller-supplied allow_redirects/proxies must never widen this seam:
+    # proxies are dropped (they would re-resolve the name) and redirects stay
+    # manual. Both are pinned as explicit keywords at the call below.
+    kwargs.pop("allow_redirects", None)
+    kwargs.pop("proxies", None)
+    # urllib3 derives Host from the (pinned) pool host, which would put the
+    # bare IP on the wire. Send the real hostname -- bracketed for IPv6
+    # literals, with the port only when non-default -- as RFC 7230 requires.
+    headers = dict(kwargs.get("headers") or {})
+    if not any(name.lower() == "host" for name in headers):
+        parsed = urlparse(url)
+        host_header = (
+            f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+        )
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        default_port = 443 if (parsed.scheme or "").lower() == "https" else 80
+        if port and port != default_port:
+            host_header = f"{host_header}:{port}"
+        headers["Host"] = host_header
+    kwargs["headers"] = headers
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _PinnedHTTPAdapter(address=address, hostname=hostname)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    try:
+        return session.get(url, allow_redirects=False, proxies={}, **kwargs)
+    finally:
+        # Mirrors ``requests.get`` (which closes its internal session before
+        # returning): the checked-out connection behind a streaming response
+        # stays usable; the session only owned the pool.
+        session.close()
+
+
 def _follow_safe_redirects(
     response: Any,
     url: str,
@@ -254,9 +346,11 @@ def _follow_safe_redirects(
     so a compromised release feed can point straight at an internal target.
 
     Every hop is resolved, checked against the shared outbound gate and fetched
-    with auto-follow still disabled. Credentials are dropped when the origin
-    changes and the chain is bounded. Legitimate redirects to other public
-    hosts still work; unsafe ones fail closed.
+    with auto-follow still disabled, pinned to the address the gate approved
+    (a name-only fetch would let the transport re-resolve the hop and rebind
+    it to an internal address between gate and connect). Credentials are
+    dropped when the origin changes and the chain is bounded. Legitimate
+    redirects to other public hosts still work; unsafe ones fail closed.
     """
     current = response
     current_url = url
@@ -272,7 +366,7 @@ def _follow_safe_redirects(
 
         next_url = urljoin(current_url, str(location))
         try:
-            parse_outbound_url(next_url, "static client redirect URL")
+            resolved = parse_outbound_url(next_url, "static client redirect URL")
         except Exception as exc:
             # Never echo the target (or its resolved IP) into logs; only the
             # fact that the redirect was refused is useful here.
@@ -293,14 +387,15 @@ def _follow_safe_redirects(
         if callable(close):
             close()
         current_url = next_url
-        current = requests.get(
-            current_url,
+        current = _fetch_pinned(
+            str(resolved.url),
+            resolved.hostname,
+            resolved.address,
             headers=current_headers,
             params=params,
             timeout=timeout,
             verify=verify,
             stream=stream,
-            allow_redirects=False,
         )
 
     if 300 <= current.status_code < 400:
@@ -329,11 +424,13 @@ def _download_to_stream(
     # shared outbound gate first -- http(s) scheme, no credentials/backslash
     # authority, DNS resolution with private/loopback/link-local/metadata
     # rejection -- so an unsafe asset URL fails closed before any request is
-    # issued. The gate resolves once and returns the approved address; this
-    # fetcher disables auto-follow and re-screens every 3xx hop (matching the
-    # documented no-redirect controlled-fetch pattern).
+    # issued. The gate resolves once and returns the approved address, and the
+    # first request is pinned to it: fetching by hostname instead would let a
+    # rebinding feed answer public for the gate and private for the connect.
+    # This fetcher disables auto-follow and re-screens (and re-pins) every 3xx
+    # hop (matching the documented no-redirect controlled-fetch pattern).
     try:
-        parse_outbound_url(url, "static client asset URL")
+        resolved = parse_outbound_url(url, "static client asset URL")
     except Exception as exc:
         # Never echo the target or its resolved IP into logs or the error.
         logger.warning("Refusing static-client asset URL that fails the SSRF gate")
@@ -342,13 +439,14 @@ def _download_to_stream(
         ) from exc
 
     try:
-        first = requests.get(
-            url,
+        first = _fetch_pinned(
+            str(resolved.url),
+            resolved.hostname,
+            resolved.address,
             headers=headers,
             timeout=timeout,
             verify=verify,
             stream=True,
-            allow_redirects=False,
         )
         with _follow_safe_redirects(
             first,

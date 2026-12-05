@@ -12,6 +12,8 @@ fail-closed check before the connection was made.
 from __future__ import annotations
 
 import io
+from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -43,19 +45,28 @@ class _Ok:
 
 
 def _instrument(monkeypatch, reject):
-    """Fake ``requests.get`` plus a real-shaped gate; record attempted URLs."""
+    """Fake pinned transport plus a real-shaped gate; record attempts.
+
+    The fetcher now connects through ``_fetch_pinned`` (the gate-approved
+    address), so the stub records ``(url, hostname, address)`` triples --
+    proving the approved address, not a re-resolved hostname, is fetched.
+    """
     calls = []
 
-    def fake_get(url, **kwargs):
-        calls.append(url)
+    def fake_pinned(url, hostname, address, **kwargs):
+        calls.append((url, hostname, address))
         return _Ok()
 
-    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(fetcher, "_fetch_pinned", fake_pinned)
 
     def gate(url, field="url"):
         if url in reject:
             raise ValueError("forbidden address")
-        return None
+        return SimpleNamespace(
+            url=url,
+            hostname=urlparse(url).hostname or "",
+            address="93.184.216.34",
+        )
 
     monkeypatch.setattr(fetcher, "parse_outbound_url", gate, raising=False)
     return calls
@@ -77,5 +88,5 @@ def test_public_asset_url_still_fetches(monkeypatch):
 
     written = _download_to_stream(PUBLIC, io.BytesIO())
 
-    assert calls == [PUBLIC]
+    assert calls == [(PUBLIC, "cdn.example.com", "93.184.216.34")]
     assert written == len(b"payload")
