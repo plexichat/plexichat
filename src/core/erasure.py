@@ -72,6 +72,7 @@ _RESIDUE_TABLES = (
     "user_last_chat",
     "user_recent_chats",
     "user_bookmarks",
+    "user_reminders",
     "msg_scheduled",
     "msg_forwarded",
     "webhook_retry_queue",
@@ -630,6 +631,7 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
         "user_last_chat",
         "user_recent_chats",
         "user_bookmarks",
+        "user_reminders",
         "msg_scheduled",
         "msg_forwarded",
     ):

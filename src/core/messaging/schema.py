@@ -144,6 +144,19 @@ CREATE TABLE IF NOT EXISTS user_bookmarks (
     UNIQUE(user_id, message_id)
 );
 
+-- Per-user message reminders ("remind me about this message"); due_at is
+-- epoch milliseconds and due-ness is computed at read time, never stored.
+CREATE TABLE IF NOT EXISTS user_reminders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    conversation_id INTEGER NOT NULL,
+    due_at INTEGER NOT NULL,
+    channel_id INTEGER,
+    preset TEXT NOT NULL DEFAULT 'custom',
+    created_at INTEGER NOT NULL
+);
+
 -- User profiles (019)
 CREATE TABLE IF NOT EXISTS user_profiles (
     id INTEGER PRIMARY KEY,
@@ -327,6 +340,8 @@ CREATE INDEX IF NOT EXISTS idx_bookmark_user_created
     ON user_bookmarks(user_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_bookmark_user_conv_created
     ON user_bookmarks(user_id, conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_reminder_user_due
+    ON user_reminders(user_id, due_at, id);
 CREATE INDEX IF NOT EXISTS idx_profile_user ON user_profiles(user_id);
 """
 

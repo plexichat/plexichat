@@ -14,6 +14,7 @@ from .user_settings import UserSettingsService
 from .content_filter import ContentFilterService
 from .scheduled import ScheduledMessageService
 from .bookmarks import BookmarkService
+from .reminders import ReminderService
 from .forwarding import ForwardingService
 from .voice import VoiceMessageService
 from .last_chat import LastChatService
@@ -29,6 +30,7 @@ __all__ = [
     "ContentFilterService",
     "ScheduledMessageService",
     "BookmarkService",
+    "ReminderService",
     "ForwardingService",
     "VoiceMessageService",
     "LastChatService",

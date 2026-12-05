@@ -185,6 +185,7 @@ class DataCollector:
             ("msg_scheduled", "messages"),
             ("msg_edit_history", "messages"),
             ("user_bookmarks", "messages"),
+            ("user_reminders", "messages"),
             ("rel_friends", "relationships"),
             ("rel_friend_requests", "relationships"),
             ("rel_blocked", "relationships"),

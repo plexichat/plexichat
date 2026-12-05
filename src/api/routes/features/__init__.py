@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from .tier_features import router as features_router
 
 from .bookmarks import router as bookmarks_router
+from .reminders import router as reminders_router
 from .scheduled_messages import router as scheduled_messages_router
 from .forwarding import router as forwarding_router
 from .voice import router as voice_router
@@ -21,6 +22,7 @@ from .onboarding import router as onboarding_router
 
 feature_expansion_router = APIRouter(tags=["Feature Expansion"])
 feature_expansion_router.include_router(bookmarks_router)
+feature_expansion_router.include_router(reminders_router)
 feature_expansion_router.include_router(scheduled_messages_router)
 feature_expansion_router.include_router(forwarding_router)
 feature_expansion_router.include_router(voice_router)
