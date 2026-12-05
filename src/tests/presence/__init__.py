@@ -1,3 +1,0 @@
-"""
-Presence module tests.
-"""

@@ -1,3 +1,0 @@
-"""
-Thread module tests.
-"""

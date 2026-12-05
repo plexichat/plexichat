@@ -206,11 +206,39 @@ class AuthenticationMiddleware:
                 and path_parts[-1] != "regenerate-token"
             )
 
+            # Anonymous OAuth login-entry routes carry a provider path
+            # segment (``/auth/oauth/{provider}/login|callback``), so they
+            # cannot be listed in the exact-path public set. Neither handler
+            # reads request.state.user: login mints a state and callback
+            # exchanges the body code/state. Without this exclusion an
+            # attached bearer token or session cookie was resolved and the
+            # rate limiter keyed the strict per-route cap on that account
+            # instead of the trusted client IP, so rotating throwaway
+            # tokens from one source minted a fresh budget per account
+            # (the same class as the login / 2FA / passkey-authenticate
+            # public listings).
+            _oauth_prefix = f"{api_prefix}/auth/oauth/"
+            _oauth_parts = (
+                path[len(_oauth_prefix) :].split("/") if path.startswith(_oauth_prefix) else []
+            )
+            is_oauth_auth_endpoint = (
+                len(_oauth_parts) == 2
+                and bool(_oauth_parts[0])
+                and (
+                    (scope.get("method") == "GET" and _oauth_parts[1] == "login")
+                    or (
+                        scope.get("method") == "POST"
+                        and _oauth_parts[1] == "callback"
+                    )
+                )
+            )
+
             is_public_endpoint = (
                 path in policy.public_endpoints
                 or is_docs_path
                 or path.startswith(policy.password_requirements_prefix)
                 or is_webhook_execute
+                or is_oauth_auth_endpoint
             )
 
             if (
