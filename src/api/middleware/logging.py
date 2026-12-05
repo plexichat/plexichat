@@ -126,28 +126,54 @@ def _safe_log_path(scope: Scope, raw_path: str) -> str:
             return template
     # No route metadata (e.g. a 404, or a path served by the SPA ASGI
     # middleware): still never emit a credential carried in a path segment.
-    parts = raw_path.split("/")
-    if len(parts) >= 3 and parts[-3] == "webhooks":
-        return "/".join(parts[:-1]) + "/{token}"
+    # Match on the non-empty segments, not on positions counted from the end
+    # of the raw split: a trailing slash (``.../{token}/``) or an empty
+    # segment (``...//{token}``) shifted every positional anchor by one and
+    # the fallback returned the raw path -- live webhook secret included --
+    # to pre-routing loggers (AuthenticationMiddleware's failed-auth line
+    # sees no ``scope["route"]``) and to the telemetry sink below.
+    segments = [seg for seg in raw_path.split("/") if seg]
+
+    def _redacted(index: int, placeholder: str) -> str:
+        redacted = list(segments)
+        redacted[index] = placeholder
+        return "/" + "/".join(redacted)
+
+    # ``POST /webhooks/{webhook_id}/{token}``: the segment two positions
+    # after ``webhooks`` is the live webhook secret.
+    for idx, seg in enumerate(segments):
+        if seg == "webhooks" and idx + 2 < len(segments):
+            return _redacted(idx + 2, "{token}")
     # ``/invite/{code}`` is redirected by StaticClientMiddleware (no FastAPI
     # route metadata), so its code would otherwise be written verbatim to the
     # access log on every join-link visit. The code is a bearer credential.
-    if len(parts) >= 3 and parts[-2] == "invite":
-        return "/".join(parts[:-1]) + "/{code}"
+    for idx, seg in enumerate(segments):
+        if seg == "invite" and idx + 1 < len(segments):
+            return _redacted(idx + 1, "{code}")
     # ``/features/push/tokens/{token_value}`` carries a live push token in the
     # final segment. AuthenticationMiddleware logs failed-auth paths BEFORE the
     # router runs, so no ``scope["route"]`` metadata is available there; mask
     # the segment directly so a rejected request cannot write the credential to
     # the log sink (same fail-closed class as the webhook/invite rules above).
-    if len(parts) >= 4 and parts[-3] == "push" and parts[-2] == "tokens":
-        return "/".join(parts[:-1]) + "/{token_value}"
+    for idx, seg in enumerate(segments):
+        if (
+            seg == "push"
+            and idx + 2 < len(segments)
+            and segments[idx + 1] == "tokens"
+        ):
+            return _redacted(idx + 2, "{token_value}")
     # ``/applications/interactions/{interaction_token}/callback`` is anonymous:
     # the interaction token in the path is the sole bearer credential the
     # caller presents. AuthenticationMiddleware logs paths BEFORE routing, so
     # no route template is available there; mask the token segment directly
     # instead of writing a live credential to the sink (CWE-532).
-    if len(parts) >= 4 and parts[-3] == "interactions" and parts[-1] == "callback":
-        return "/".join(parts[:-2]) + "/{interaction_token}/callback"
+    for idx, seg in enumerate(segments):
+        if (
+            seg == "interactions"
+            and idx + 2 < len(segments)
+            and segments[idx + 2] == "callback"
+        ):
+            return _redacted(idx + 1, "{interaction_token}")
     return raw_path
 
 
@@ -263,15 +289,14 @@ class LoggingMiddleware:
                                 else {"query_count": 0, "query_time_ms": 0.0}
                             )
 
-                            # Try to get normalized path (route template)
-                            telemetry_path = path
-                            if "route" in scope:
-                                route = scope["route"]
-                                # path_format is the standard attribute for the template (e.g. /api/v1/users/{user_id})
-                                if hasattr(route, "path_format"):
-                                    telemetry_path = route.path_format
-                                elif hasattr(route, "path"):
-                                    telemetry_path = route.path
+                            # Normalized path (route template when routing
+                            # metadata exists). For unmatched routes the
+                            # _safe_log_path fallback redacts credential
+                            # segments (webhook token, invite code, ...) --
+                            # submitting the raw resolved path here wrote a
+                            # live webhook secret into the telemetry sink on
+                            # every 404/auth-blocked execution attempt.
+                            telemetry_path = _safe_log_path(scope, path)
 
                             await run_in_threadpool(
                                 _submit_server_telemetry,
