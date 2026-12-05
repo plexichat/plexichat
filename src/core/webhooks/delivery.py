@@ -1108,7 +1108,31 @@ def process_due_retries(
                 "Webhook delivery skipped: no database for owner re-authorization"
             )
             return stats
+        claimed = due
         due = filter_authorized_deliveries(db, due)
+        # Every claimed record must be resolved (see get_pending_retries):
+        # a row suppressed here was claimed but never POSTed, so release
+        # it instead of abandoning it in 'delivering'. Abandoned rows
+        # were re-claimed by the next worker after the lease lapsed,
+        # re-suppressed, and re-claimed forever -- their next_retry_at
+        # never advanced, so they kept occupying the oldest-first claim
+        # slots ahead of deliverable rows. release_claim reschedules
+        # the re-check without consuming a delivery attempt. Queues
+        # without the method (legacy test doubles) keep the previous
+        # lease-expiry behaviour.
+        allowed_ids = {id(record) for record in due}
+        release_claim = getattr(retry_queue, "release_claim", None)
+        if callable(release_claim):
+            for record in claimed:
+                if id(record) in allowed_ids:
+                    continue
+                try:
+                    release_claim(record["id"])
+                except Exception as exc:  # never abort allowed deliveries
+                    logger.warning(
+                        f"Failed to release suppressed webhook delivery "
+                        f"{record.get('id')}: {exc}"
+                    )
     if not due:
         return stats
 

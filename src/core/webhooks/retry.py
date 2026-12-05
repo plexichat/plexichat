@@ -400,6 +400,51 @@ class WebhookRetryQueue:
             logger.debug(f"Webhook delivery {retry_id} succeeded on delivery")
         return changed == 1
 
+    def release_claim(self, retry_id: int) -> bool:
+        """Release a claimed row without consuming a delivery attempt.
+
+        The delivery worker claims a batch atomically, then may suppress
+        individual rows before any POST (live-owner re-authorization in
+        :func:`src.core.webhooks.delivery.process_due_retries`). A
+        suppressed row was never delivered, so counting it as a failed
+        attempt would be wrong; leaving it in ``delivering`` is worse:
+        every later worker re-claims the same row after the lease lapses,
+        re-suppresses it, and -- because ``next_retry_at`` never advances
+        -- the stuck rows keep winning the oldest-first claim slots ahead
+        of deliverable rows behind the batch limit.
+
+        Release it back to ``retrying`` due one lease window from now (no
+        attempt consumed, so a transient lockout can still deliver later)
+        and discard the owner token under a fresh random one, mirroring
+        :meth:`cleanup_expired`: the releasing worker must not be able to
+        ack the row afterwards, and neither may a stale worker that held
+        it before. Owner-guarded, so a worker whose lease was already
+        reclaimed cannot release the sibling's claim.
+        """
+        self._ensure_claim_columns()
+        now = self._get_timestamp()
+        result = self._db.execute(
+            """UPDATE webhook_retry_queue
+               SET status = 'retrying', next_retry_at = ?, updated_at = ?,
+                   claimed_by = ?, lease_expires_at = NULL
+               WHERE id = ?
+                 AND status = 'delivering'
+                 AND claimed_by = ?""",
+            (
+                now + self.CLAIM_LEASE_MS,
+                now,
+                secrets.token_hex(16),
+                retry_id,
+                self._owner_id,
+            ),
+        )
+        changed = int(getattr(result, "rowcount", 0) or 0)
+        if changed:
+            logger.debug(
+                f"Released suppressed webhook delivery {retry_id} for later re-check"
+            )
+        return changed == 1
+
     def mark_failure(
         self,
         retry_id: int,
@@ -553,7 +598,8 @@ class WebhookRetryQueue:
         by us. This keeps the old compare-and-swap guarantee but replaces
         one claim query per recipient with a single bounded claim query.
         Callers must resolve every claimed record through
-        ``mark_success`` / ``mark_failure``; records whose worker dies
+        ``mark_success`` / ``mark_failure`` -- or ``release_claim`` for a
+        record suppressed before any POST; records whose worker dies
         mid-delivery are re-claimed by the next poller once the bounded
         claim lease (``CLAIM_LEASE_MS``) expires, under a fresh owner token.
         """
