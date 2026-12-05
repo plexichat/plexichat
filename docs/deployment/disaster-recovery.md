@@ -469,7 +469,7 @@ Expected response:
   "status": "healthy",
   "database": "connected",
   "valkey": "connected",
-  "version": "1.0.0a242"
+  "version": "1.0.0a243"
 }
 ```
 
