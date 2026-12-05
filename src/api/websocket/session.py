@@ -31,8 +31,10 @@ REPLAY_SCOPE_KEY = "__gateway_authz_scope"
 
 #: Bounded lease (milliseconds converted from seconds) for a connection's
 #: entry in the cross-worker Valkey registry. A live socket refreshes this
-#: lease on every gateway HEARTBEAT. A worker that dies without publishing
-#: an offline/disconnect event stops refreshing it, so sibling workers prune
+#: lease on a gateway HEARTBEAT once the deadline is due (past its
+#: half-life; see ``_valkey_refresh_connection_lease``). A worker that dies
+#: without publishing an offline/disconnect event stops refreshing it, so
+#: sibling workers prune
 #: its ghost member after this window instead of treating it as live for the
 #: whole 24h safety TTL (which also keeps getting pushed out by new adds).
 CONNECTION_LEASE_TTL_S = 120
@@ -1327,6 +1329,29 @@ class SessionManager:
             return
         try:
             info_key = f"conn:{connection_id}:info"
+            now = _now_ms()
+            ttl_ms = CONNECTION_LEASE_TTL_S * 1000
+            # Due check first: heartbeats arrive far more often than the
+            # lease window, so most frames find the stored deadline more
+            # than half a TTL away. Those frames need no write at all --
+            # only the deadline read below -- instead of an unconditional
+            # HSET+EXPIRE rewrite of a deadline siblings cannot act on yet.
+            # A missing/unreadable deadline cannot prove freshness, so it
+            # is treated as due and falls through to the owner guard.
+            existing_deadline: Optional[int] = None
+            try:
+                raw_deadline = client.hget(info_key, "expires_at")
+                if raw_deadline is not None:
+                    existing_deadline = int(raw_deadline)
+            except (TypeError, ValueError):
+                existing_deadline = None
+            except Exception:
+                existing_deadline = None
+            if (
+                existing_deadline is not None
+                and existing_deadline - now > ttl_ms // 2
+            ):
+                return
             # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
             # changes when a cross-worker RESUME/re-registration hands the
             # connection to a peer. Extending the lease without re-checking it
@@ -1342,11 +1367,14 @@ class SessionManager:
                     f"{connection_id!r} is not owned by this worker"
                 )
                 return
-            client.hset(
-                info_key,
-                "expires_at",
-                str(_connection_lease_deadline_ms(client, info_key, _now_ms())),
-            )
+            # Extend-only, as in ``_connection_lease_deadline_ms``: reuse the
+            # deadline already read for the due check (no second HGET) and
+            # never rewrite a lagging worker's shorter candidate over the
+            # shared high-water stamp.
+            deadline = now + ttl_ms
+            if existing_deadline is not None and existing_deadline > deadline:
+                deadline = existing_deadline
+            client.hset(info_key, "expires_at", str(deadline))
             client.expire(info_key, 3600)
         except Exception as e:
             logger.debug(f"Valkey connection lease refresh failed: {e}")
