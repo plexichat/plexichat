@@ -392,18 +392,25 @@ async def _load_server_stickers_page(
         if getattr(p, "server_id", None) is not None and int(p.server_id) == int(sid)
     ]
 
-    stickers_by_pack = _batch_pack_stickers(stickers_mod, packs, user_id)
+    # Bounded page, applied BEFORE hydration: slicing the pack list first
+    # means the batched sticker query and the response models only ever
+    # cover the packs this page returns. Previously every pack/sticker on
+    # the server was fetched and serialized, and the page was sliced only
+    # afterwards, so even a limit=1 request paid for the whole library.
+    # Pack -> response is 1:1 and order-preserving, so paging the packs
+    # here yields a byte-identical page.
+    page_packs = packs[offset : offset + limit]
+
+    stickers_by_pack = _batch_pack_stickers(stickers_mod, page_packs, user_id)
     response_packs = []
-    for pack in packs:
+    for pack in page_packs:
         pack_response = StickerPackResponse.model_validate(pack)
         pack_response.stickers = [
             StickerResponse.model_validate(s)
             for s in stickers_by_pack.get(int(pack.id), [])
         ]
         response_packs.append(pack_response)
-    # Bounded page: an attacker cannot force the server to serialize an
-    # unbounded pack/sticker library into a single response.
-    return response_packs[offset : offset + limit]
+    return response_packs
 
 
 @router.get(
