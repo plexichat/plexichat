@@ -417,6 +417,27 @@ def _sync_password_to_auth_users(db: Any, username: str, password_hash: str) -> 
                     "WHERE user_id = ? AND used = 0",
                     (user_id,),
                 )
+                # SECURITY: this admin rotation is a credential transition for
+                # the linked main-app account, so its trusted devices must die
+                # with it too. A trusted device skips the 2FA challenge at
+                # login with only the password -- a persistent second-factor
+                # bypass that revoking sessions alone does not retire: the
+                # remembered (possibly lost/stolen) device would keep skipping
+                # 2FA on the next login under the new password. The user-facing
+                # password change/reset paths already clear every trusted flag
+                # via ``_invalidate_trusted_devices``; the admin sync must
+                # match. Ensure the trust columns exist first so an old
+                # database fails closed here too, and keep the write inside
+                # the SAME transaction as the hash write so a failure aborts
+                # the rotation rather than leaving the bypass live.
+                from src.core.auth.schema import ensure_trusted_devices_columns
+
+                ensure_trusted_devices_columns(db)
+                db.execute(
+                    "UPDATE auth_devices SET trusted = 0, trusted_at = NULL "
+                    "WHERE user_id = ?",
+                    (user_id,),
+                )
                 if supports_txn:
                     db.commit()
             except Exception:
