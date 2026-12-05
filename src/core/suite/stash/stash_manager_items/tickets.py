@@ -117,7 +117,7 @@ class ItemTicketMixin(StashManagerProtocol):
             # outstanding tickets even though the recipient holds a valid
             # ticket token.
             link = self._db.fetch_one(
-                "SELECT revoked_at, expires_at, created_by "
+                "SELECT revoked_at, expires_at, created_by, permissions_json "
                 "FROM stash_share_links WHERE id = ?",
                 (int(share_link_id),),
             )
@@ -138,6 +138,10 @@ class ItemTicketMixin(StashManagerProtocol):
             # redeemable after the issuer was disabled. Fails closed on a
             # missing/malformed issuer id or a state lookup fault.
             _require_share_link_issuer_active(self._db, link.get("created_by"))
+            # Same live-authority re-derivation as link resolution: an
+            # outstanding ticket must not stay redeemable after the
+            # issuer's grant is revoked or they leave the item's server.
+            self._require_share_link_issuer_authorized(link, item)
         else:
             self._authorize(item, user_id, "download")
         version_id = row.get("version_id")

@@ -382,6 +382,37 @@ class StashManagerCollections(StashManagerProtocol):
             "created_at": now,
         }
 
+    def _require_share_link_issuer_authorized(
+        self, link: Dict[str, Any], item: Dict[str, Any]
+    ) -> None:
+        """Re-derive the share-link issuer's LIVE authority over the item.
+
+        Minting ran ``_authorize(..., "share", mutation=True)`` plus the
+        delegable-permissions check for every permission the link carries,
+        but resolution only re-checked the link row's own flags and the
+        issuer's account state. A server-scoped link minted by a grantee
+        therefore kept resolving -- and minting download tickets -- after
+        the underlying grant was revoked or the creator left the item's
+        server, handing bytes to bearer-token holders on authority that no
+        longer exists. Re-run the SAME mint-time gates against the current
+        item row and fail closed to the static permission error on any
+        denial or lookup fault, so a corrupt permission set (including a
+        wildcard, which minting can never produce) also denies.
+        """
+        created_by = link.get("created_by")
+        if isinstance(created_by, bool) or not isinstance(created_by, int):
+            raise StashPermissionError("Invalid or expired share link")
+        permissions = self._decode(link.get("permissions_json"), [])
+        if not isinstance(permissions, list) or not permissions:
+            raise StashPermissionError("Invalid or expired share link")
+        try:
+            self._authorize(item, created_by, "share", mutation=True)
+            self._ensure_delegable_permissions(item, created_by, list(permissions))
+        except StashPermissionError as exc:
+            raise StashPermissionError("Invalid or expired share link") from exc
+        except Exception as exc:
+            raise StashPermissionError("Invalid or expired share link") from exc
+
     def _resolve_share_link_row(
         self, token: str, password: Optional[str] = None
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -425,6 +456,11 @@ class StashManagerCollections(StashManagerProtocol):
         )
         if not item:
             raise StashNotFoundError("Stash item not found")
+        # The link row's own gates and the issuer's account state are not
+        # enough: the mint-time share/delegable authority must still be
+        # live at resolution, or a revoked grant / departed server member
+        # keeps handing out this item through the bearer token.
+        self._require_share_link_issuer_authorized(link, item)
         return link, item
 
     def resolve_share_link(
