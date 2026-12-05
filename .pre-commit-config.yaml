@@ -1,0 +1,136 @@
+repos:
+  - repo: local
+    hooks:
+      #  Ruff
+      - id: ruff
+        name: ruff
+        entry: ruff check --fix .
+        language: system
+        pass_filenames: false
+        args: [
+          "--extend-exclude",
+          # ``.ci/tooling/loadtest/`` holds throughput benchmark scripts written as dense
+          # one-liners; they are developer tooling, not shipped code.
+          ".venv,venv,.pytest_cache,/cache,temp,temp_test,temp_test_*,temp_notifications_test,temp_relationships_test,temp_voice_test,temp_embeds_test,temp_test_security,uploads,/media,/config,logs,.ci/tooling/loadtest"
+        ]
+      - id: ruff-format
+        name: ruff-format
+        entry: ruff format .
+        language: system
+        pass_filenames: false
+
+      #  Type checking
+      - id: pyright
+        name: pyright
+        entry: pyright
+        language: system
+        types: [python]
+        # Pre-commit passes explicit filenames, which bypasses
+        # [tool.pyright].exclude; skip the benchmark package here too.
+        exclude: ^\.ci/tooling/loadtest/
+
+      #  Basic security
+      - id: bandit
+        name: bandit
+        entry: bandit
+        language: system
+        args: ["-c", "pyproject.toml", "--severity-level", "medium", "--confidence-level", "high", "--baseline", ".ci/.bandit-baseline.json"]
+        types: [python]
+        exclude: ^src/tests/
+
+      #  Semgrep disabled on Windows (Unicode encoding issues)
+      # - id: semgrep
+      #   name: semgrep
+      #   entry: semgrep
+      #   language: system
+      #   types: [python]
+      #   args: ["--config=auto", "--quiet"]
+
+      #  Secret scanning
+      - id: detect-secrets
+        name: detect-secrets
+        entry: detect-secrets-hook --baseline .ci/.secrets.baseline
+        language: system
+        exclude: |
+          (?x)^(
+              src/tests/.*|
+              # Test modules that live next to the code they exercise hold
+              # deliberate fake credentials (leak-detection fixtures).
+              src/.*/tests?/.*|
+              src/.*/test_.*\.py|
+              docs/.*|
+              # Machine-generated SBOM: every entry is a package hash or
+              # checksum, so the high-entropy hex detector fires on dependency
+              # digests rather than on a credential. Regenerating the artifact
+              # (.ci/tooling/generate_sbom.py) must not require a baseline churn.
+              .ci/sbom/.*|
+              .*/README\.md|
+              \.bandit-baseline\.json|
+              \.ci/\.secrets\.baseline
+          )$
+
+      #  Pinned dependency vulnerability scan (tripwire on dep changes only).
+      #  Scans the dev lock (which is a superset of requirements.txt) when
+      #  online; if you are offline, `git commit --no-verify` is not needed --
+      #  `SKIP=pip-audit git commit` keeps the tripwire out of your way. GitLab
+      #  CI runs pip-audit per-commit as the authoritative gate.
+      #
+      #  The index defaults to the public HTTPS PyPI unless PIP_INDEX_URL is
+      #  already set, mirroring .gitlab-ci.yml ("No repository-wide
+      #  PIP_INDEX_URL / PIP_TRUSTED_HOST here on purpose"). pip-audit resolves
+      #  the lock inside a throwaway venv of its own, and that venv inherits
+      #  environment variables but not this repo's pip configuration -- so on a
+      #  host whose pip points at an unreachable mirror the hook fails while
+      #  bootstrapping, before it audits anything.
+      - id: pip-audit
+        name: pip-audit (dependency vulnerabilities)
+        entry: 'bash -c ''PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" pip-audit -r requirements/dev.txt --require-hashes --progress-spinner=off'''
+        language: system
+        pass_filenames: false
+        #  Audits a lock file, so a change to anything else cannot change its
+        #  verdict. Without a `files:` filter it ran -- and cloned/resolved the
+        #  whole lock -- on every commit, and it is one of the hooks that
+        #  inflated to 3.7s-80s on a contended runner.
+        files: ^(requirements/(base|dev)[^/]*\.txt|requirements/(base|dev)[^/]*\.in)$
+
+      #  License gate for the shipped dependency tree. Fails on a new copyleft
+      #  dependency or one whose license cannot be resolved; reviewed
+      #  exceptions live in ALLOWED_COPYLEFT in .ci/tooling/license_audit.py and
+      #  are documented in THIRD_PARTY_NOTICES.md. Mirrors the web client's
+      #  `npm run audit:licenses`. No network access required.
+      - id: license-audit
+        name: license audit (shipped dependencies)
+        entry: python .ci/tooling/license_audit.py
+        language: system
+        pass_filenames: false
+        #  The same rule as pip-audit above, and it is the hook that actually
+        #  cost the time: 103s in job 37252 against 0.15s on an idle box. The
+        #  verdict is a function of the pinned runtime tree and the installed
+        #  metadata that tree produces, so it runs when a lock file (or this
+        #  audit's own policy) changes and is skipped otherwise. The audit is
+        #  still enforced: any pipeline whose range touches requirements.txt
+        #  runs it, which is the only way the tree it judges can change.
+        files: ^(requirements/(base|dev)[^/]*\.(txt|in)|.ci/tooling/license_audit\.py|THIRD_PARTY_NOTICES\.md)$
+
+      #  Verify the compiled lock files are valid (uv 'autogenerated' header)
+      #  and fully hashed (every pinned package carries a --hash=sha256:).
+      - id: requirements-lock-valid
+        name: requirements lock valid + hashed
+        entry: 'bash -c ''for f in requirements/base.txt requirements/dev.txt; do [ -f "$f" ] || { echo "$f missing"; exit 1; }; head -n 15 "$f" | grep -qiE "autogenerated|generated by uv|uv pip compile" || { echo "$f: missing uv autogenerated header"; exit 1; }; awk -v fn="$f" "/^[A-Za-z0-9._-]+==/ { if (pkg != \"\" && !has) { print fn\": package \"pkg\" has no hash\"; bad=1 } split(\$0, a, \"==\"); pkg=a[1]; has=0; next } /^--hash=/ { if (pkg != \"\") has=1; next } { pkg=\"\" } END { if (pkg != \"\" && !has) { print fn\": package \"pkg\" has no hash\"; bad=1 } exit bad }" "$f" || exit 1; done; echo "requirements lock validation OK (valid + fully hashed)"'''
+        language: system
+        pass_filenames: false
+        #  Reads the two lock files and nothing else; see pip-audit above.
+        files: ^requirements/(base|dev)[^/]*\.(txt|in)$
+
+      #  Two migrations may never claim the same version. The tracker records
+      #  applied history and checksums per version, so a duplicate is one
+      #  migration that can never run plus a server that refuses to start on
+      #  every install that applied the other one ("Migration NNN is BLOCKED:
+      #  checksum mismatch with recorded history"). Renumbering also has to
+      #  update the docstring, which the same gate checks.
+      - id: migration-versions
+        name: migration versions unique
+        entry: python .ci/tooling/check_migration_versions.py
+        language: system
+        pass_filenames: false
+        files: ^src/core/migrations/migrations/.*\.py$
