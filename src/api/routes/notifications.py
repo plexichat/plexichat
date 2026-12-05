@@ -173,6 +173,78 @@ def _notif_to_response(notif) -> NotificationInfo:
     )
 
 
+# A notifications page spanning many channels used to pay one
+# ``has_permission(user, server, 'channels.view', channel)`` walk per distinct
+# channel (owner/member/roles/overrides each time), coalesced only when rows
+# shared a channel. Resolve every distinct channel on the page with ONE
+# bounded ``get_permissions_batch`` call per server -- the same set-based
+# source the automod-violation, bookmark and recent-chat gates use -- and let
+# this gate read its verdict from that map. Chunking keeps the IN-lists under
+# the DB bind ceiling even if a caller supplies more rows than the route cap.
+_NOTIF_VIEW_BATCH_CHUNK = 500
+
+
+def _batch_notifications_channel_view_verdicts(servers, user_id, notifications):
+    """Pre-resolve ``channels.view`` verdicts for a page, keyed by (server, channel).
+
+    Returns ``None`` when the bulk resolver is missing or fails, so the caller
+    keeps the original per-channel ``has_permission`` path (itself fail
+    closed) for alternate servers modules and store outages. A channel the
+    batch did not prove (missing/non-dict entry, malformed id) is simply
+    absent from the map and likewise falls back to that per-channel check;
+    malformed ids never enter the bind list.
+    """
+    try:
+        role_handler = getattr(servers, "role_handler", None)
+    except Exception:
+        return None
+    batch = getattr(role_handler, "get_permissions_batch", None)
+    if not callable(batch):
+        return None
+
+    by_server: dict = {}
+    for n in notifications:
+        sid_raw = getattr(n, "server_id", None)
+        cid_raw = getattr(n, "channel_id", None)
+        if sid_raw is None or cid_raw is None:
+            continue
+        try:
+            sid = parse_id(sid_raw, "server_id")
+            cid = parse_id(cid_raw, "channel_id")
+        except (HardeningViolation, TypeError, ValueError):
+            continue
+        by_server.setdefault(sid, set()).add(cid)
+    if not by_server:
+        return {}
+
+    verdicts: dict = {}
+    for sid, channel_ids in by_server.items():
+        ordered = sorted(channel_ids)
+        for start in range(0, len(ordered), _NOTIF_VIEW_BATCH_CHUNK):
+            chunk = ordered[start : start + _NOTIF_VIEW_BATCH_CHUNK]
+            try:
+                resolved = batch(user_id, sid, chunk) or {}
+            except Exception as exc:
+                logger.debug(f"notification live-view batch failed: {exc}")
+                return None
+            if not isinstance(resolved, dict):
+                # An unrecognised bulk result is unproven: keep the
+                # original per-channel gate instead of guessing a verdict.
+                return None
+            for raw_cid, perms in resolved.items():
+                if not isinstance(perms, dict):
+                    continue
+                try:
+                    cid = parse_id(raw_cid, "channel_id")
+                except (HardeningViolation, TypeError, ValueError):
+                    continue
+                # Only ever file a verdict for a channel this page asked
+                # about on this server.
+                if cid in channel_ids:
+                    verdicts[(sid, cid)] = bool(perms.get("channels.view", False))
+    return verdicts
+
+
 def _filter_notifications_by_live_view(notifications, user_id):
     """Drop channel-scoped rows the caller can no longer view (fail closed).
 
@@ -205,6 +277,13 @@ def _filter_notifications_by_live_view(notifications, user_id):
             or getattr(n, "channel_id", None) is None
         ]
 
+    # One bounded batch per server resolves the whole page's distinct
+    # channels; channels it did not prove keep the coalesced per-channel
+    # check below. ``None`` (resolver missing/failed) is exactly the old path.
+    batch_verdicts = _batch_notifications_channel_view_verdicts(
+        servers, user_id, notifications
+    )
+
     allowed = []
     for n in notifications:
         sid = getattr(n, "server_id", None)
@@ -212,6 +291,15 @@ def _filter_notifications_by_live_view(notifications, user_id):
         if sid is None or cid is None:
             allowed.append(n)
             continue
+        if batch_verdicts is not None:
+            try:
+                batch_key = (parse_id(sid, "server_id"), parse_id(cid, "channel_id"))
+            except (HardeningViolation, TypeError, ValueError):
+                batch_key = None
+            if batch_key is not None and batch_key in batch_verdicts:
+                if batch_verdicts[batch_key]:
+                    allowed.append(n)
+                continue
         try:
             # The viewer, server, channel and permission are fixed for every
             # row from the same channel and cannot change mid-request, yet the
