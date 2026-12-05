@@ -129,7 +129,7 @@ jobs:
       - name: License audit
         run: |
           source .venv/bin/activate
-          python ci-tooling/license_audit.py
+          python .ci/tooling/license_audit.py
 
       - name: Dependency audit (osv-scanner + trivy)
         run: |
@@ -151,7 +151,7 @@ jobs:
           # failure to install rather than a silent skip. The scans below are
           # not allowed to fail quietly: `--exit-code 1` is what makes trivy's
           # verdict count, and nothing here is wrapped in `|| true`.
-          python ci-tooling/install_scanners.py --bin-dir ./bin osv-scanner trivy
+          python .ci/tooling/install_scanners.py --bin-dir ./bin osv-scanner trivy
           ./bin/osv-scanner --version
           ./bin/trivy --version
           ./bin/osv-scanner scan source -r . --format json --output-file osv-report.json
@@ -202,7 +202,7 @@ jobs:
           source .venv/bin/activate
           pip-licenses --format=json --output-file=pip-licenses.json
           pip-licenses --format=plain-vertical
-          python ci-tooling/check_pip_licenses.py pip-licenses.json
+          python .ci/tooling/check_pip_licenses.py pip-licenses.json
 
       - name: Upload license report
         if: always()
@@ -243,7 +243,7 @@ jobs:
           # licensed-only endpoints are exercised (a real PLEXICHAT_LICENSE
           # secret takes precedence when one is configured).
           if [ -z "${PLEXICHAT_LICENSE:-}" ]; then
-            python ci-tooling/write_test_license.py
+            python .ci/tooling/write_test_license.py
           fi
           python main.py self-test
 

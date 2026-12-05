@@ -17,7 +17,7 @@ from src.api.routes import help as help_routes
 
 def test_robots_txt_asset_is_resolved_once_per_request() -> None:
     module = Path(help_routes.__file__).resolve()
-    candidate = module.parent.parent.parent.parent / "static" / "robots.txt"
+    candidate = module.parent.parent / "static" / "robots.txt"
     target = str(candidate)
 
     real_lstat = os.lstat

@@ -1,4 +1,4 @@
-"""Tests for ``ci-tooling/audit_failopen.py``.
+"""Tests for ``.ci/tooling/audit_failopen.py``.
 
 The audit tool is the executable replacement for the hand-written findings
 annexes. Its value depends on it actually flagging the bug shapes it claims to
@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "audit_failopen.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "audit_failopen.py"
 
 
 def _load_tool():

@@ -10,7 +10,7 @@ This page documents the load-test scaffold and capacity figures for Plexichat. U
 
 ## Scaffold
 
-The scaffold lives at `plexichat/loadtest/` (run from the `plexichat/` directory with the project venv):
+The scaffold lives at `plexichat/.ci/tooling/loadtest/` (run from the `plexichat/` directory with the project venv):
 
 | File | Purpose |
 |---|---|
@@ -31,8 +31,8 @@ Dependencies used: `aiohttp`, `websockets`, `httpx`, `argon2-cffi`, `cryptograph
 cd /root/code-plexichat/plexichat
 PL_BASE_URL=http://localhost:8000/api/v1 \
 PL_USER_COUNT=50 PL_USER_PREFIX=lt_ PL_USER_PASSWORD='LoadTest!Passw0rd#2026' \
-  .venv/bin/python loadtest/provision.py
-# writes loadtest/results/state.json (server_id, channel_id)
+  .venv/bin/python .ci/tooling/loadtest/provision.py
+# writes .ci/tooling/loadtest/results/state.json (server_id, channel_id)
 ```
 
 Notes: login establishes an HttpOnly session cookie; scripts send `X-Plexichat-Token-Mode: bearer` and fall back to the cookie jar as needed, then mint a single-use WS ticket. Ensure provisioned users are members of the target channel so server-channel fanout exercises the per-member `channels.view` permission filter (`messages_crud/broadcast._resolve_recipients`). Gateway is `ws(s)://<host>/gateway` (not under `/api/v1`).
@@ -42,20 +42,20 @@ Notes: login establishes an HttpOnly session cookie; scripts send `X-Plexichat-T
 ```bash
 # 01 login (Argon2) — 4 concurrent, 30s
 PL_BASE_URL=http://localhost:8000/api/v1 PL_CONCURRENCY=4 PL_DURATION=30 PL_USER_COUNT=50 \
-  .venv/bin/python loadtest/login_load.py
+  .venv/bin/python .ci/tooling/loadtest/login_load.py
 
 # 02 idle WS — hold 50 connections, 120s, compression on
 PL_WS_URL=ws://localhost:8000/gateway PL_BASE_URL=http://localhost:8000/api/v1 \
   PL_USERS=50 PL_USER_COUNT=50 PL_HOLD=120 PL_COMPRESS=1 \
-  .venv/bin/python loadtest/ws_idle.py
+  .venv/bin/python .ci/tooling/loadtest/ws_idle.py
 
 # 03 message send + fanout — 20 receivers, 5 msg/s, 60s
 PL_WS_URL=ws://localhost:8000/gateway PL_BASE_URL=http://localhost:8000/api/v1 \
   PL_CHANNEL_ID=<from state.json> PL_RECEIVERS=20 PL_SEND_RPS=5 PL_DURATION=60 \
-  .venv/bin/python loadtest/msg_send.py
+  .venv/bin/python .ci/tooling/loadtest/msg_send.py
 
 # sample docker stats in parallel
-./loadtest/docker_stats_sample.sh 120 loadtest/results/docker_stats.txt
+./.ci/tooling/loadtest/docker_stats_sample.sh 120 .ci/tooling/loadtest/results/docker_stats.txt
 ```
 
 ### Reading results
@@ -73,7 +73,7 @@ PL_WS_URL=ws://localhost:8000/gateway PL_BASE_URL=http://localhost:8000/api/v1 \
 
 ## Reference host: component measurements and estimated active users
 
-**Measured (component primitives only, not a full-stack load test).** Host used for measurements (approximate): **~4 vCPUs, ~12 GB RAM allocated**, Linux x86_64. The Plexichat default Docker stack was **not** running end-to-end for these numbers; `bench_primitives.py` measured the actual crypto/codec primitives and a local SQLite FTS/token-row pattern with the project venv (`argon2-cffi`/`cryptography`), default Argon2 params, 240-char/40-token message sample, compression on. Raw output: `loadtest/results/primitives.json`, `loadtest/results/envelope.json`.
+**Measured (component primitives only, not a full-stack load test).** Host used for measurements (approximate): **~4 vCPUs, ~12 GB RAM allocated**, Linux x86_64. The Plexichat default Docker stack was **not** running end-to-end for these numbers; `bench_primitives.py` measured the actual crypto/codec primitives and a local SQLite FTS/token-row pattern with the project venv (`argon2-cffi`/`cryptography`), default Argon2 params, 240-char/40-token message sample, compression on. Raw output: `.ci/tooling/loadtest/results/primitives.json`, `.ci/tooling/loadtest/results/envelope.json`.
 
 | Component (measured) | Result (this host) | Notes |
 |---|---|---|

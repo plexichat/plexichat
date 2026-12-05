@@ -5,7 +5,7 @@ REPORTS ?= test-results-*.xml
 LARGE_FILE_LINES ?= 1000
 # Prefer the project virtualenv so lint/typecheck/test use the pinned tools.
 PYTHON ?= $(shell test -x .venv/bin/python && echo .venv/bin/python || echo python3)
-SBOM_OUT ?= sbom
+SBOM_OUT ?= .ci/sbom
 ALLOW_UNPINNED_IMAGES ?= 0
 
 help:
@@ -18,7 +18,7 @@ help:
 	@echo "  scan-deps            Dependency/license/vuln scans (pip-audit, license gates)"
 	@echo "  scan-images          Trivy/grype image scans for compose images (best-effort if tools present)"
 	@echo "  ci-supply-chain      verify + dep scans + SBOM/provenance generation"
-	@echo "  shard-map            Rebalance ci-tooling/pytest-shard-map.json from JUnit reports"
+	@echo "  shard-map            Rebalance .ci/tooling/pytest-shard-map.json from JUnit reports"
 	@echo "  shard-map-check      Fail if the committed pytest shard map is stale"
 	@echo "  lint                 Ruff + mypy over src/"
 	@echo "  typecheck            pyright over src/"
@@ -40,20 +40,20 @@ help:
 	@echo "  deps                 Verify installed dependencies resolve"
 
 verify-supply-chain:
-	python3 scripts/verify_compose_pinning.py
-	python3 scripts/verify_supply_chain.py --compose $(COMPOSE) $(if $(wildcard .env),--env-file .env,)
+	python3 .ci/tooling/verify_compose_pinning.py
+	python3 .ci/tooling/verify_supply_chain.py --compose $(COMPOSE) $(if $(wildcard .env),--env-file .env,)
 
 sbom:
-	python3 scripts/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT)
+	python3 .ci/tooling/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT)
 
 sbom-python:
-	python3 scripts/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --python-only
+	python3 .ci/tooling/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --python-only
 
 sbom-images:
-	python3 scripts/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --images-only
+	python3 .ci/tooling/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --images-only
 
 image-digests:
-	python3 scripts/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --images-only --no-image-sbom
+	python3 .ci/tooling/generate_sbom.py --compose $(COMPOSE) --out $(SBOM_OUT) --images-only --no-image-sbom
 	@echo "Review $(SBOM_OUT)/image-digests.lock.json and merge vetted digests into image-digests.lock.json"
 
 lint:
@@ -109,16 +109,16 @@ security:
 	$(PYTHON) -m bandit -r src/api -q -lll
 
 large-files:
-	$(PYTHON) scripts/find_large_files.py --lines $(LARGE_FILE_LINES)
+	$(PYTHON) .ci/tooling/find_large_files.py --lines $(LARGE_FILE_LINES)
 
 shard-map:
-	python3 ci-tooling/balance_pytest_shards.py $(REPORTS)
+	python3 .ci/tooling/balance_pytest_shards.py $(REPORTS)
 
 shard-map-check:
-	python3 ci-tooling/balance_pytest_shards.py --check
+	python3 .ci/tooling/balance_pytest_shards.py --check
 
 scan-deps:
-	python3 ci-tooling/license_audit.py
+	python3 .ci/tooling/license_audit.py
 	python3 -m pip_audit -r requirements/base.txt --progress-spinner=off || true
 	@echo "Use CI for authoritative dependency scanning (pinned tools, fail-closed)."
 

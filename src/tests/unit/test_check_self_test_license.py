@@ -1,4 +1,4 @@
-"""Unit tests for ``ci-tooling/check_self_test_license.py``.
+"""Unit tests for ``.ci/tooling/check_self_test_license.py``.
 
 The helper decides, before a self-test job starts, whether the licence the
 server would actually load grants PlexiJoin. Pipeline 2234 is the regression
@@ -25,8 +25,8 @@ from pathlib import Path
 import pytest
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_CHECK_SCRIPT = _PROJECT_ROOT / "ci-tooling" / "check_self_test_license.py"
-_WRITE_SCRIPT = _PROJECT_ROOT / "ci-tooling" / "write_test_license.py"
+_CHECK_SCRIPT = _PROJECT_ROOT / ".ci/tooling" / "check_self_test_license.py"
+_WRITE_SCRIPT = _PROJECT_ROOT / ".ci/tooling" / "write_test_license.py"
 
 DEFAULT_LICENSE_NAME = Path(".plexichat") / "config" / "license"
 

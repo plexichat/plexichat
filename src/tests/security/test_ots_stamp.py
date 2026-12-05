@@ -1,4 +1,4 @@
-"""Tests for ``ci-tooling/ots_stamp.py``.
+"""Tests for ``.ci/tooling/ots_stamp.py``.
 
 The stamper produces the OpenTimestamps proofs published on the ``ots-proofs``
 branch, so its contract is narrow but load-bearing:
@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "ots_stamp.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "ots_stamp.py"
 
 COMMIT_SHA = "0123456789abcdef0123456789abcdef01234567"
 PROJECT_PATH = "plexichat/plexichat"

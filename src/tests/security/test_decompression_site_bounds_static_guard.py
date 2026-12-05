@@ -88,7 +88,7 @@ def _is_excluded(path: str) -> bool:
 
 def _production_files(commit: str) -> tuple[str, ...]:
     proc = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", commit, "--", "src", "ci-tooling"],
+        ["git", "ls-tree", "-r", "--name-only", commit, "--", "src", ".ci/tooling"],
         cwd=_ROOT,
         capture_output=True,
         encoding="utf-8",
@@ -292,7 +292,7 @@ _SITES: dict[str, _Site] = {
         "os.path.basename and streams are closed by _ArchiveStream.",
     ),
     "CI scanner installer": _Site(
-        "ci-tooling/install_scanners.py",
+        ".ci/tooling/install_scanners.py",
         frozenset({"tarfile.open", "archive.extract"}),
         (),
         "ALLOWLIST (CI pinned downloads): sha256-digest-verified release asset, "

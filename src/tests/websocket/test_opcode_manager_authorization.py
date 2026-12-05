@@ -1,6 +1,6 @@
 """Gateway opcode authorization: non-members must be denied.
 
-``ci-tooling/audit_failopen.py`` (sweep D) classifies every authenticated
+``.ci/tooling/audit_failopen.py`` (sweep D) classifies every authenticated
 websocket opcode handler as ``PUBLIC`` because authorization is *delegated* to
 the owning manager rather than performed inline. Those delegations were
 verified at the manager layer; these tests pin the other half of the contract
@@ -41,7 +41,7 @@ from src.core.servers.exceptions import (
 from src.core.suite.sum.manager import SumPermissionError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TOOL_PATH = REPO_ROOT / "ci-tooling" / "audit_failopen.py"
+TOOL_PATH = REPO_ROOT / ".ci/tooling" / "audit_failopen.py"
 
 
 def _load_audit():

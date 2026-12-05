@@ -1,6 +1,6 @@
 """Unit tests for the CI slow-test gate and its per-test budget registry.
 
-``ci-tooling/check_slow_tests.py`` gates ``test:pytest`` and
+``.ci/tooling/check_slow_tests.py`` gates ``test:pytest`` and
 ``test:database_backends`` on per-test duration. Each report is held to the
 ceiling its ``--job`` names (or the global threshold), and it carries a small
 registry of tests whose runtime is dominated by a cold, full-tree import and
@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_GATE_PATH = _PROJECT_ROOT / "ci-tooling" / "check_slow_tests.py"
+_GATE_PATH = _PROJECT_ROOT / ".ci/tooling" / "check_slow_tests.py"
 
 
 def _load_gate():

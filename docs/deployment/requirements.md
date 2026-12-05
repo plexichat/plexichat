@@ -30,7 +30,7 @@ Supply-chain rules are documented at the top of `docker/docker-compose.yml` and 
 
 - `BACKEND_VERSION` and `CLIENT_VERSION` are required and must be explicit release tags or digest refs. `latest` and `dev` are refused unless `ALLOW_UNPINNED_IMAGES=1` is set for audited, non-production use.
 - The private registry is the default trust domain. Docker Hub fallback needs `ALLOW_DOCKERHUB_FALLBACK=1`, and fetching the Compose file from the `dev` branch needs `ALLOW_DEV_COMPOSE=1`.
-- Prefer digest-pinned refs and keep `docker/image-digests.lock.json` and the SBOM artifacts current (`scripts/generate_sbom.py`).
+- Prefer digest-pinned refs and keep `docker/image-digests.lock.json` and the SBOM artifacts current (`.ci/tooling/generate_sbom.py`).
 
 See [Docker configuration](docker/configuration.md) and [Docker architecture](docker/architecture.md).
 

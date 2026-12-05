@@ -521,7 +521,7 @@ def tracked_files(root: Path) -> list[str]:
     """Tracked files under ``src/`` only.
 
     Scope note (N537 follow-up): this intentionally does NOT scan tracked config
-    outside ``src/`` (root ``config.yaml``, ``.github/``, ``ci-tooling/``,
+    outside ``src/`` (root ``config.yaml``, ``.github/``, ``.ci/tooling/``,
     ``docker-compose.yml``, ...).  N537 scanned those with gitleaks and found no
     live secret; widening the path scope here would add prose/config false
     positives.  This guard's claim is limited to "tracked src".

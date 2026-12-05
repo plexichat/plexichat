@@ -291,7 +291,7 @@ def get_migration_files(migrations_dir: str) -> List[Tuple[str, str]]:
     # number are therefore not cosmetic: on a shared database only one can
     # ever be recorded, and the other is either silently skipped forever or
     # wedges the next startup with "BLOCKED: checksum mismatch". The CI gate
-    # (ci-tooling/check_migration_versions.py) rejects this in a single tree,
+    # (.ci/tooling/check_migration_versions.py) rejects this in a single tree,
     # but it cannot see a rolling/blue-green deploy where two nodes carry
     # different files for the same version. Reject it here as well so every
     # node fails closed at discovery instead of applying an ambiguous set.

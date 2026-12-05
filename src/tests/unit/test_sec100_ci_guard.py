@@ -1,6 +1,6 @@
 """Tests for the SEC100 dangerous-pattern CI guard.
 
-The guard (``ci-tooling/check_dangerous_patterns.py``) must do two things:
+The guard (``.ci/tooling/check_dangerous_patterns.py``) must do two things:
 pass on the real ``src/`` tree so it never breaks CI, and fail on synthetic
 trees that reintroduce each dangerous pattern. These tests cover both sides,
 plus the reviewed-exception mechanisms (fingerprint, path waiver, inline
@@ -19,14 +19,14 @@ import pytest
 from types import ModuleType
 
 REPO = Path(__file__).resolve().parents[3]
-SCRIPT = REPO / "ci-tooling" / "check_dangerous_patterns.py"
-ALLOWLIST = REPO / "ci-tooling" / "dangerous_patterns_allowlist.json"
+SCRIPT = REPO / ".ci/tooling" / "check_dangerous_patterns.py"
+ALLOWLIST = REPO / ".ci/tooling" / "dangerous_patterns_allowlist.json"
 
 _GUARD: ModuleType | None = None
 
 
 def _guard() -> ModuleType:
-    """Load the standalone script (ci-tooling is not an importable package)."""
+    """Load the standalone script (.ci/tooling is not an importable package)."""
     global _GUARD
     if _GUARD is None:
         spec = importlib.util.spec_from_file_location("sec100_guard", SCRIPT)
@@ -67,7 +67,7 @@ def test_gate_is_wired_into_ci() -> None:
     """The guard must stay a blocking job in the commit pipeline."""
     ci = (REPO / ".gitlab-ci.yml").read_text(encoding="utf-8")
     assert "supplychain:dangerous_patterns" in ci
-    assert "ci-tooling/check_dangerous_patterns.py" in ci
+    assert ".ci/tooling/check_dangerous_patterns.py" in ci
     assert "if: '$RUN_LIVE_SMOKE != \"1\"'" in ci
 
 
