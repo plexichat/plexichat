@@ -661,7 +661,9 @@ class ScheduledMessageService:
                     msg.id if hasattr(msg, "id") else getattr(msg, "id", None)
                 )
                 if message_id is not None:
-                    self.mark_dispatched(scheduled_id, message_id)
+                    self.mark_dispatched(
+                        scheduled_id, message_id, claim_stamp=claim_stamp
+                    )
 
                 results.append(
                     {
@@ -675,7 +677,12 @@ class ScheduledMessageService:
                 )
 
             except Exception as e:
-                self.mark_failed(scheduled_id, str(e), scheduled.get("attempts") or 0)
+                self.mark_failed(
+                    scheduled_id,
+                    str(e),
+                    scheduled.get("attempts") or 0,
+                    claim_stamp=claim_stamp,
+                )
                 results.append(
                     {
                         "scheduled_id": scheduled_id,
@@ -695,6 +702,8 @@ class ScheduledMessageService:
         scheduled_id: SnowflakeID,
         error: str,
         attempts: Optional[int] = None,
+        *,
+        claim_stamp: Optional[int] = None,
     ) -> None:
         """Record a failed send and schedule a bounded exponential-backoff retry.
 
@@ -704,6 +713,11 @@ class ScheduledMessageService:
         outcome) plus a ``next_retry_at`` backoff, and the due-scan re-queues it
         until ``MAX_DELIVERY_ATTEMPTS`` is exhausted. The attempts value comes
         from the row claimed by this worker, so no separate racy read is needed.
+
+        When ``claim_stamp`` is given the write is a compare-and-swap on the
+        ``updated_at`` this worker wrote at claim time. A worker that ran past
+        its dispatch lease must not re-fail (and therefore re-queue) a row a
+        sibling has already re-claimed and delivered.
         """
         now = self._get_timestamp()
         try:
@@ -718,11 +732,15 @@ class ScheduledMessageService:
         next_retry_at = (
             None if next_attempts >= self.MAX_DELIVERY_ATTEMPTS else now + backoff
         )
-        self._db.execute(
+        query = (
             "UPDATE msg_scheduled SET status = 'failed', attempts = ?, "
-            "next_retry_at = ?, updated_at = ? WHERE id = ?",
-            (next_attempts, next_retry_at, now, scheduled_id),
+            "next_retry_at = ?, updated_at = ? WHERE id = ?"
         )
+        params: list = [next_attempts, next_retry_at, now, scheduled_id]
+        if claim_stamp is not None:
+            query += " AND status = 'dispatching' AND updated_at = ?"
+            params.append(claim_stamp)
+        self._db.execute(query, tuple(params))
         logger.error(f"Scheduled message {scheduled_id} failed: {error}")
 
 
