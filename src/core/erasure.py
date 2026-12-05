@@ -83,6 +83,12 @@ _RESIDUE_TABLES = (
     "auth_api_access_token_scopes",
     "auth_api_access_token_events",
     "auth_passkey_challenges",
+    # Private per-(owner, target) user notes. The table declares FK cascades
+    # from ``auth_users`` on both columns, but SQLite purge paths run with
+    # foreign keys off, so the rows must be deleted explicitly (see
+    # ``purge_user_personal_rows``) or they survive as residue keyed by a
+    # dead id on either side.
+    "auth_user_notes",
     # Storage-quota rows key on a bare user id with no FK to ``auth_users``.
     # The override's admin ``note`` can carry PII about the person, and these
     # tables are created lazily, so a missing table is an older install.
@@ -617,7 +623,8 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
     ``auth_users``. Left behind they keep the deleted account's status, bio,
     device tokens and recent-conversation history queryable under a dead id.
     Children go before ``pres_presence`` for the benefit of any schema that
-    does declare a cascade between them.
+    does declare a cascade between them. Private user notes are also removed
+    here, from both the author and the target side (see below).
     """
     uid = int(user_id)
     affected = 0
@@ -652,6 +659,20 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
             if table not in _RESIDUE_TABLES:
                 raise
             logger.debug("Erase: optional residue cleanup skipped (%s): %s", table, exc)
+    # Private notes about other users key on BOTH accounts: rows the erased
+    # user authored (``user_id``) and rows anyone wrote about the erased
+    # user (``target_user_id``). The FK cascades declared in the schema do
+    # not fire on the SQLite purge paths (foreign keys off), so delete both
+    # sides explicitly; a notes table from before this erasure step existed
+    # in an older install is tolerated like the other residue tables.
+    try:
+        cursor = db.execute(
+            "DELETE FROM auth_user_notes WHERE user_id = ? OR target_user_id = ?",
+            (uid, uid),
+        )
+        affected += int(getattr(cursor, "rowcount", 0) or 0)
+    except Exception as exc:
+        logger.debug("Erase: user-notes cleanup skipped: %s", exc)
     return affected
 
 

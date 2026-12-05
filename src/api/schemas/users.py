@@ -15,6 +15,12 @@ from .common import SnowflakeID
 #: to the storage layer and advertises a limit the API cannot honour.
 MAX_SOCIAL_LINKS = 10
 
+#: Cap for a private note about another user. Matches the 10,000-character
+#: limit already enforced by ``UserNotesService``
+#: (``src/core/auth/services/user_notes.py``) so the API schema and the
+#: storage service can never disagree about what will be accepted.
+MAX_PRIVATE_USER_NOTE_LENGTH = 10000
+
 
 class UserUpdateRequest(BaseModel):
     """User update request.
@@ -117,6 +123,41 @@ class UserPublicResponse(BaseModel):
     avatar_url: Optional[str] = Field(None, description="Avatar URL")
     created_at: int = Field(..., description="Account creation timestamp")
     badges: list[str] = Field(default_factory=list, description="User profile badges")
+
+
+class PrivateUserNoteUpdate(BaseModel):
+    """Request to create or replace the caller's private note about a user."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    note: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_PRIVATE_USER_NOTE_LENGTH,
+        description=(
+            "Private note text (1-10000 characters), visible only to the "
+            "author. Whitespace-only values are rejected by the service."
+        ),
+    )
+
+
+class PrivateUserNoteResponse(BaseModel):
+    """The caller's private note about a user.
+
+    ``note`` is ``None`` (and ``id``/timestamps are ``None``) when the
+    caller has no note about the target. This shape is only ever returned
+    by the owner-scoped ``/{user_id}/note`` endpoints; it is deliberately
+    absent from the public profile/member/search payloads so a note can
+    never be disclosed to its target or to anyone else.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: Optional[SnowflakeID] = Field(None, description="Note ID")
+    target_user_id: SnowflakeID = Field(..., description="User the note is about")
+    note: Optional[str] = Field(None, description="Note text, or null when unset")
+    created_at: Optional[int] = Field(None, description="Creation timestamp (ms)")
+    updated_at: Optional[int] = Field(None, description="Last-update timestamp (ms)")
 
 
 class UserAvatarResponse(BaseModel):
