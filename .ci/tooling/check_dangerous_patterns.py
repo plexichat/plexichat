@@ -51,7 +51,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parent
+# .ci/tooling/ -> .ci/ -> repository root, so the default scan root stays the
+# repo and not the config directory it now lives under.
+REPO = HERE.parent.parent
 
 # ---------------------------------------------------------------------------
 # Detection configuration
