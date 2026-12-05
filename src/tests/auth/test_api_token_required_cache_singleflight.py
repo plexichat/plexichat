@@ -63,13 +63,16 @@ def test_concurrent_cold_access_token_required_misses_coalesce(monkeypatch):
     n_callers = 16
     per_call_delay = 0.02
     calls = []
+    loader_seconds = []
     loader_lock = threading.Lock()
 
     class _SlowDB:
         def fetch_one(self, sql, params):
+            entered = time.perf_counter()
             calls.append(1)
             with loader_lock:  # serialize the cold loader -> N*delay without SF
                 time.sleep(per_call_delay)
+            loader_seconds.append(time.perf_counter() - entered)
             return {"id": 1}
 
     stub = _Stub(_SlowDB())
@@ -89,16 +92,23 @@ def test_concurrent_cold_access_token_required_misses_coalesce(monkeypatch):
 
     with patch("src.api.config.get_api_config", return_value=cfg):
         threads = [threading.Thread(target=worker) for _ in range(n_callers)]
-        start = time.perf_counter()
         for t in threads:
             t.start()
         for t in threads:
             t.join()
-        elapsed = time.perf_counter() - start
 
     assert errors == []
     assert len(results) == n_callers
     assert all(r is True for r in results)
     assert len(calls) == 1, f"expected 1 DB-backed verdict, got {len(calls)}"
-    # Without coalescing this is ~n_callers * per_call_delay.
-    assert elapsed < n_callers * per_call_delay * 0.5
+    # Time spent INSIDE the loader, not around the threads: the wall clock is
+    # dominated by how quickly the CI box schedules 16 threads, which is not
+    # what this regression is about (it flaked at 1.4s on a loaded runner while
+    # the coalescing it asserts was working). One coalesced load costs about
+    # per_call_delay; an uncoalesced stampede costs n_callers * per_call_delay,
+    # because the loader lock serialises them.
+    loader_work = sum(loader_seconds)
+    assert loader_work < n_callers * per_call_delay * 0.5, (
+        f"cold misses were not coalesced ({loader_work:.3f}s of loader work "
+        f"for {n_callers} callers)"
+    )

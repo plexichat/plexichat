@@ -40,7 +40,10 @@ class _PagedValkey:
         self.scan_calls += 1
         start = int(cursor)
         batch = self.keys[start : start + count]
-        next_cursor = start + count if start + count < len(self.keys) else 0
+        # Real SCAN cursors come back as strings, and the client rejects an
+        # int -- returning an int here is what let the original int-cursor bug
+        # pass this suite while it raised on every live broker.
+        next_cursor = str(start + count) if start + count < len(self.keys) else "0"
         self.keys_returned += len(batch)
         self.seen.update(batch)
         return next_cursor, list(batch)
@@ -84,6 +87,41 @@ def _wire(monkeypatch, client):
     monkeypatch.setattr(ValkeyStorage, "MAX_BUCKET_KEYS", TOTAL_KEYS * 2)
 
 
+class _CursorRecordingValkey(_PagedValkey):
+    """Records every cursor the prune hands to the client."""
+
+    def __init__(self, total: int) -> None:
+        super().__init__(total)
+        self.cursors: list[object] = []
+
+    def keys_page(self, cursor, pattern, count):
+        self.cursors.append(cursor)
+        return super().keys_page(cursor, pattern, count)
+
+
+def test_cursor_handed_to_the_client_is_never_an_int(monkeypatch):
+    """REGRESSION: glide's ``scan()`` rejects an int cursor.
+
+    The prune initialised its cursor to ``0``, so the first ``keys_page`` call
+    passed an int straight to ``client.scan(...)``, which raised
+    ``Unsupported argument type: <class 'int'>``. The best-effort wrapper hid
+    it, so cap pruning never ran on a real broker. Every cursor the prune
+    passes must be the bytes/string form SCAN itself returns.
+    """
+    client = _CursorRecordingValkey(TOTAL_KEYS)
+    _wire(monkeypatch, client)
+    storage = ValkeyStorage()
+
+    storage._maybe_enforce_key_cap(client)
+
+    assert client.cursors, "cap prune never paged the keyspace"
+    for cursor in client.cursors:
+        assert isinstance(cursor, (bytes, str)), (
+            f"SCAN cursor must be bytes/str, got {type(cursor).__name__}"
+        )
+    assert client.cursors[0] in (b"0", "0")
+
+
 def test_scan_is_bounded_per_tick_and_cursor_is_carried(monkeypatch):
     client = _PagedValkey(TOTAL_KEYS)
     _wire(monkeypatch, client)
@@ -95,7 +133,7 @@ def test_scan_is_bounded_per_tick_and_cursor_is_carried(monkeypatch):
     assert client.keys_returned <= (
         ValkeyStorage._CAP_SCAN_PAGES_PER_TICK * ValkeyStorage._CAP_SCAN_PAGE_COUNT
     )
-    assert storage._cap_scan_cursor != 0
+    assert not ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor)
     assert len(client.seen) == client.keys_returned
 
 
@@ -107,13 +145,15 @@ def test_cursor_resume_visits_every_key_without_loss(monkeypatch):
     storage._maybe_enforce_key_cap(client)
     seen = set(client.seen)
     ticks = 1
-    while storage._cap_scan_cursor != 0 and ticks < TOTAL_KEYS:
+    while not ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor) and (
+        ticks < TOTAL_KEYS
+    ):
         client.seen.clear()
         storage._maybe_enforce_key_cap(client)
         seen.update(client.seen)
         ticks += 1
 
-    assert storage._cap_scan_cursor == 0
+    assert ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor)
     assert seen == set(client.keys)
     assert ticks > 1  # the walk really spanned multiple ticks
 
@@ -129,16 +169,18 @@ def test_async_scan_is_bounded_per_tick_and_resumes(monkeypatch):
     assert client.keys_returned <= (
         ValkeyStorage._CAP_SCAN_PAGES_PER_TICK * ValkeyStorage._CAP_SCAN_PAGE_COUNT
     )
-    assert storage._cap_scan_cursor != 0
+    assert not ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor)
 
     seen = set(client.seen)
     ticks = 0
-    while storage._cap_scan_cursor != 0 and ticks < TOTAL_KEYS:
+    while not ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor) and (
+        ticks < TOTAL_KEYS
+    ):
         client.seen.clear()
         asyncio.run(storage._amaybe_enforce_key_cap(client))
         seen.update(client.seen)
         ticks += 1
 
-    assert storage._cap_scan_cursor == 0
+    assert ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor)
     assert seen == set(client.keys)
     assert ticks > 1

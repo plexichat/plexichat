@@ -57,15 +57,18 @@ def _isolate(monkeypatch):
 def _run_concurrent(stub, n_callers, channel_id):
     per_call_delay = 0.02
     calls = []
+    loader_seconds = []
     loader_lock = threading.Lock()
 
     # The patched get_permissions IS the DB-backed resolver the verdict tier
     # wraps.  Serializing it makes the stampede measurable in wall-clock time
     # (N * delay without coalescing, ~1 * delay with it).
     def resolver(user_id, server_id, cid):
+        entered = time.perf_counter()
         calls.append((user_id, server_id, cid))
         with loader_lock:
             time.sleep(per_call_delay)
+        loader_seconds.append(time.perf_counter() - entered)
         return {"administrator": False, "messages.send": True}
 
     stub._resolver = resolver  # noqa: SLF001 - intentional test seam
@@ -84,12 +87,10 @@ def _run_concurrent(stub, n_callers, channel_id):
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(n_callers)]
-    start = time.perf_counter()
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    elapsed = time.perf_counter() - start
 
     assert errors == []
     assert len(results) == n_callers
@@ -97,8 +98,15 @@ def _run_concurrent(stub, n_callers, channel_id):
     # Before coalescing this is one resolver call per cold miss (N), which is
     # the measurable DB stampede the single-flight gate removes.
     assert len(calls) == 1, f"expected 1 DB-backed verdict, got {len(calls)}"
-    assert elapsed < n_callers * per_call_delay * 0.5, (
-        f"cold misses were not coalesced ({elapsed:.3f}s for {n_callers} callers)"
+    # Time spent INSIDE the resolver, not around the threads: the wall clock is
+    # dominated by how quickly the CI box schedules 16 threads, which is not
+    # what this regression is about. One coalesced resolution costs about
+    # per_call_delay; an uncoalesced stampede costs n_callers * per_call_delay,
+    # because the resolver lock serialises them.
+    loader_work = sum(loader_seconds)
+    assert loader_work < n_callers * per_call_delay * 0.5, (
+        f"cold misses were not coalesced ({loader_work:.3f}s of loader work "
+        f"for {n_callers} callers)"
     )
     return calls
 

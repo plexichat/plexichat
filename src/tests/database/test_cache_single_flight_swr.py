@@ -187,14 +187,17 @@ async def test_async_single_flight_coalesces_concurrent_misses(offline):
 def test_sync_single_flight_coalesces_concurrent_misses(offline):
     """The measurable before/after: one loader call (and ~1x latency)."""
     calls = []
+    loader_seconds = []
     loader_lock = threading.Lock()
     n_callers = 16
 
     @decorators.cached(ttl=60, l1_ttl=60, prefix="sf_sync_probe", single_flight=True)
     def load(key):
+        entered = time.perf_counter()
         calls.append(key)
         with loader_lock:  # serialized cold loader -> N*delay without SF
             time.sleep(0.02)
+        loader_seconds.append(time.perf_counter() - entered)
         return len(calls)
 
     barrier = threading.Barrier(n_callers)
@@ -209,18 +212,23 @@ def test_sync_single_flight_coalesces_concurrent_misses(offline):
             errors.append(exc)
 
     threads = [threading.Thread(target=worker) for _ in range(n_callers)]
-    start = time.perf_counter()
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    elapsed = time.perf_counter() - start
 
     assert errors == []
     assert calls == ["cred:alice"]
     assert results == [1] * n_callers
-    # Without coalescing this would be ~n_callers * 0.02s.
-    assert elapsed < n_callers * 0.02 * 0.5
+    # Loader work, not wall clock: wall clock here measures how fast the CI box
+    # schedules 16 threads (it flaked at 1.4s on a loaded runner while the
+    # coalescing this asserts was working). Without coalescing, the loader lock
+    # serialises the calls, so one load costs ~0.02s and a stampede ~n*0.02s.
+    loader_work = sum(loader_seconds)
+    assert loader_work < n_callers * 0.02 * 0.5, (
+        f"cold misses were not coalesced ({loader_work:.3f}s of loader work "
+        f"for {n_callers} callers)"
+    )
 
 
 def test_single_flight_shares_exceptions(offline):

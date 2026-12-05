@@ -601,7 +601,14 @@ class ValkeyStorage(RateLimitStorage):
         """
         self._key_prefix = key_prefix
         self._last_cap_check = 0.0
-        self._cap_scan_cursor: object = 0
+        # A SCAN cursor is an opaque byte string on the wire, never an int:
+        # glide's ``scan()`` rejects an int ("Unsupported argument type:
+        # <class 'int'>"), so starting at 0 made the *first* page of every
+        # cap prune raise before a single key was walked -- the exception was
+        # swallowed by the best-effort guard and the key cap was therefore
+        # never enforced on a real broker. Mirror the client's own ``keys()``
+        # walk, which starts at b"0".
+        self._cap_scan_cursor: object = b"0"
 
     def _get_key(self, key: str) -> str:
         """Get full Valkey key."""
@@ -629,7 +636,7 @@ class ValkeyStorage(RateLimitStorage):
             )
             keys.extend(batch)
             done = self._scan_cursor_done(cursor)
-            self._cap_scan_cursor = 0 if done else cursor
+            self._cap_scan_cursor = b"0" if done else cursor
             if done:
                 break
         return keys
@@ -646,7 +653,7 @@ class ValkeyStorage(RateLimitStorage):
             )
             keys.extend(batch)
             done = self._scan_cursor_done(cursor)
-            self._cap_scan_cursor = 0 if done else cursor
+            self._cap_scan_cursor = b"0" if done else cursor
             if done:
                 break
         return keys
