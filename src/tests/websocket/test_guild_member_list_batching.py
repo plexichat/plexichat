@@ -187,9 +187,16 @@ async def test_guild_members_bulk_calls_are_chunked_and_bounded(monkeypatch):
         assert viewer == VIEWER
         assert 1 <= len(chunk) <= _BULK_LOOKUP_CHUNK_SIZE
 
-    # Deduplicated, order-preserving union of every chunk.
-    assert [uid for chunk in auth.bulk_calls for uid in chunk] == ids
-    assert [uid for _, chunk in presence.bulk_calls for uid in chunk] == ids
+    # Deduplicated union of every chunk. Chunk *call* order is not asserted:
+    # the reads run concurrently, so recording order varies run to run
+    # (pre-existing flake); the partition itself must still be exact.
+    assert sorted(chunk for chunk in auth.bulk_calls) == sorted(
+        tuple(ids[i : i + _BULK_LOOKUP_CHUNK_SIZE])
+        for i in range(0, len(ids), _BULK_LOOKUP_CHUNK_SIZE)
+    )
+    assert sorted(chunk for _, chunk in presence.bulk_calls) == sorted(
+        chunk for chunk in auth.bulk_calls
+    )
     # Member output keeps its original order, including the duplicated user.
     assert [m["user_id"] for m in flat] == [str(uid) for uid in ids] + ["77"]
 
@@ -221,3 +228,59 @@ async def test_guild_members_auth_failure_uses_fallback_names(monkeypatch):
     assert [m["username"] for m in flat] == ["User 8", "User 9"]
     # Presence resolution is independent of the auth failure.
     assert [m["presence"]["status"] for m in flat] == ["online", "online"]
+
+
+class _ProfileBulkAuth:
+    """Auth double exposing both bulk APIs; the wide one must stay unused.
+
+    ``get_users_bulk`` hydrates full user objects (``SELECT u.*`` plus
+    per-row email/DOB decryption); the roster renders only username and
+    avatar_url, so it must resolve those through the narrow, cached
+    ``get_user_profiles_bulk`` (str-keyed profile dicts) instead -- the
+    same primitive the REST member roster already uses.
+    """
+
+    def __init__(self):
+        self.profile_calls = []
+        self.wide_calls = []
+
+    def get_user_profiles_bulk(self, user_ids):
+        self.profile_calls.append(tuple(user_ids))
+        return {
+            str(uid): {
+                "id": uid,
+                "username": f"profile-{uid}",
+                "avatar_url": f"/api/v1/avatars/users/{uid}",
+                "badges": [],
+            }
+            for uid in user_ids
+        }
+
+    def get_users_bulk(self, user_ids):
+        self.wide_calls.append(tuple(user_ids))
+        raise AssertionError("wide get_users_bulk must not hydrate a summary roster")
+
+    def get_user(self, user_id):
+        raise AssertionError("per-item auth.get_user must not be called")
+
+
+@pytest.mark.asyncio
+async def test_guild_members_use_narrow_profile_hydration(monkeypatch):
+    ids = [21, 22, 21]
+    auth = _ProfileBulkAuth()
+
+    flat, _, _ = await _run(
+        monkeypatch, _members(ids), auth, _BulkPresence()
+    )
+
+    # One narrow bulk call over distinct ids, no wide/full-object hydration.
+    assert auth.profile_calls == [(21, 22)]
+    assert auth.wide_calls == []
+    # Dict profiles render identically to user objects, in member order.
+    assert [m["user_id"] for m in flat] == ["21", "22", "21"]
+    assert [m["username"] for m in flat] == ["profile-21", "profile-22", "profile-21"]
+    assert [m["avatar_url"] for m in flat] == [
+        "/api/v1/avatars/users/21",
+        "/api/v1/avatars/users/22",
+        "/api/v1/avatars/users/21",
+    ]
