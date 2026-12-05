@@ -117,6 +117,8 @@ def test_large_audience_is_chunked_under_bind_cap():
     h = _Harness(db)
     result = h.validate_mentions(1, _user_mentions(*ids))
 
+    # Non-vacuity guard: without an exact count, all(...) passes on an empty result.
+    assert len(result) == 1200
     assert all(m.valid for m in result)
     assert len(db.bulk_calls) == 3  # 500 + 500 + 200
     for call in db.bulk_calls:
