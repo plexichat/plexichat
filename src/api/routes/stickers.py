@@ -101,6 +101,28 @@ _STICKERS_LIST_CACHE_TTL = 10
 _STICKERS_LIST_CACHE_PREFIX = "server_stickers_api"
 
 
+def _invalidate_sticker_list_cache(server_id: object = None) -> None:
+    """Drop cached sticker-library pages for ONE server only.
+
+    ``_load_server_stickers_page`` uses the default ``@cached`` key, whose
+    first component after the prefix is the positional ``sid``:
+    ``<prefix>:int:<sid>:int:<user_id>:int:<limit>:int:<offset>``. A create
+    or delete in one server therefore only needs the glob
+    ``<prefix>:int:<sid>:*`` -- every viewer and pagination of that server --
+    and must not flush every other server's warm library (the old
+    ``<prefix>:*`` forced a full re-hydration of all servers on any single
+    sticker change). When the owning server is unknown (e.g. a delete whose
+    pack lookup failed) fall back to the namespace-wide glob rather than
+    risk serving a stale library.
+    """
+    try:
+        sid = int(server_id)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:*")
+        return
+    invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:int:{sid}:*")
+
+
 def _batch_pack_stickers(stickers_mod, packs, user_id: int) -> dict:
     """Return ``{pack_id: [Sticker, ...]}`` for all ``packs`` in one query."""
     by_pack: dict = {int(pack.id): [] for pack in packs}
@@ -533,8 +555,8 @@ async def create_sticker(
         )
 
         # A new sticker changes the cached library for every viewer of this
-        # server; drop the memoized pages before returning.
-        invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:*")
+        # server; drop only this server's memoized pages before returning.
+        _invalidate_sticker_list_cache(sid)
 
         # Dispatch update as background task (don't block response)
         import asyncio
@@ -601,7 +623,7 @@ async def delete_sticker(
         server_id = pack.server_id if pack else None
 
         stickers_mod.remove_sticker(current_user.user_id, sid)
-        invalidate_pattern(f"{_STICKERS_LIST_CACHE_PREFIX}:*")
+        _invalidate_sticker_list_cache(server_id)
 
         # Dispatch update if server sticker
         if server_id:
