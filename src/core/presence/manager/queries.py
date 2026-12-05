@@ -33,45 +33,125 @@ def _iter_online_id_chunks(ids):
         yield ids[start : start + _ONLINE_ID_CHUNK_SIZE]
 
 
-#: Upper bound on how many members of the cross-worker ``presence:online_users``
-#: SET an online query may inspect and prune per call. Any live member's
-#: heartbeat refreshes the whole-key TTL, so a crashed worker's user would
-#: otherwise survive as a phantom on every sibling. Bounding inspection keeps
-#: cleanup O(bounded) per read; members beyond the cap are left untouched.
+#: Upper bound on how many candidate ids present in the cross-worker
+#: ``presence:online_users`` SET an online query may lease-check and prune
+#: per call. Any live member's heartbeat refreshes the whole-key TTL, so a
+#: crashed worker's user would otherwise survive as a phantom on every
+#: sibling. Bounding inspection keeps cleanup O(bounded) per read; members
+#: beyond the cap are left untouched.
 MAX_ONLINE_QUERY_ORPHANS_PER_CHECK = 64
 #: Maximum number of ids bound per proof-of-life query (below SQLite's cap).
 _ONLINE_LEASE_CHUNK = 500
+_ONLINE_USERS_KEY = "presence:online_users"
 
 
 class OnlineQueryMixin(PresenceManagerBase):
     """Mixin providing online friend and server member queries."""
 
-    def _live_online_ids(self, raw_members, client) -> set:
-        """Resolve the shared online set against each member's liveness lease.
+    @staticmethod
+    def _smismember_chunk(client, members: List[str]) -> List[bool]:
+        """One SMISMEMBER round trip, tolerating the varargs calling form.
+
+        The production wrapper and GLIDE take a member list. A client
+        exposing the redis-py varargs form instead answers a list call
+        with a single flag, which the length check detects and retries
+        in that form; a wrong-arity TypeError takes the same path.
+        """
+        smismember = client.smismember
+        try:
+            flags = smismember(_ONLINE_USERS_KEY, members)
+        except TypeError:
+            flags = smismember(_ONLINE_USERS_KEY, *members)
+        if isinstance(flags, bool):
+            flags = [flags]
+        if not isinstance(flags, (list, tuple)) or len(flags) != len(members):
+            retry = smismember(_ONLINE_USERS_KEY, *members)
+            if isinstance(retry, bool):
+                retry = [retry]
+            flags = retry
+        return [bool(flag) for flag in flags]
+
+    @classmethod
+    def _candidates_in_online_set(cls, candidates, client) -> List[int]:
+        """Return the candidates present in the shared online SET, in order.
+
+        Membership is probed for the caller's candidates only (SMISMEMBER
+        in bounded chunks on the production client, SISMEMBER as the
+        per-id fallback). The previous implementation SMEMBERS'd the
+        whole ``presence:online_users`` set — every online user in the
+        deployment — on every friends/@here read, just to intersect it
+        with a handful of friend/member ids. The full fetch remains only
+        as a last resort for clients exposing no membership probe at all.
+        """
+        smismember = getattr(client, "smismember", None)
+        if callable(smismember):
+            present: List[int] = []
+            for start in range(0, len(candidates), _ONLINE_LEASE_CHUNK):
+                chunk = candidates[start : start + _ONLINE_LEASE_CHUNK]
+                flags = cls._smismember_chunk(
+                    client, [str(uid) for uid in chunk]
+                )
+                present.extend(
+                    uid for uid, flag in zip(chunk, flags) if flag
+                )
+            return present
+
+        sismember = getattr(client, "sismember", None)
+        if callable(sismember):
+            return [
+                uid
+                for uid in candidates
+                if sismember(_ONLINE_USERS_KEY, str(uid))
+            ]
+
+        smembers = getattr(client, "smembers", None)
+        if callable(smembers):
+            online: set = set()
+            for raw in smembers(_ONLINE_USERS_KEY):
+                try:
+                    online.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
+            return [uid for uid in candidates if uid in online]
+
+        raise TypeError("valkey client exposes no set-membership probe")
+
+    def _live_online_ids(self, candidate_ids, client) -> set:
+        """Resolve candidate ids against the shared online set and leases.
 
         ``presence:online_users`` is a Valkey SET shared by every worker and
         its whole-key TTL is refreshed by ANY member's heartbeat. A worker
         that dies without publishing OFFLINE leaves its users in the set, and
         sibling workers keep pushing that TTL out, so the ghosts would be
         reported online forever. The persisted ``pres_presence.last_seen``
-        plus a live status is the per-member lease: a member with no backing
-        row or a stale lease is SREM'd on read and excluded from the result.
+        plus a live status is the per-member lease: a candidate with no
+        backing row or a stale lease is SREM'd on read and excluded.
 
-        Inspection is capped at MAX_ONLINE_QUERY_ORPHANS_PER_CHECK members;
-        members past the cap are returned untouched rather than scanned, so a
-        single online query cannot be forced into unbounded work.
+        Only the caller's candidates are probed in the set (never a full
+        SMEMBERS of every online user), and lease inspection is capped at
+        MAX_ONLINE_QUERY_ORPHANS_PER_CHECK candidates; candidates past the
+        cap are returned untouched rather than scanned, so a single online
+        query cannot be forced into unbounded work.
         """
         candidates: List[int] = []
-        for raw in raw_members:
+        seen: set = set()
+        for raw in candidate_ids or []:
             try:
-                candidates.append(int(raw))
+                uid = int(raw)
             except (TypeError, ValueError):
                 continue
+            if uid not in seen:
+                seen.add(uid)
+                candidates.append(uid)
         if not candidates:
             return set()
 
-        limit = min(len(candidates), MAX_ONLINE_QUERY_ORPHANS_PER_CHECK)
-        inspected = candidates[:limit]
+        present = self._candidates_in_online_set(candidates, client)
+        if not present:
+            return set()
+
+        limit = min(len(present), MAX_ONLINE_QUERY_ORPHANS_PER_CHECK)
+        inspected = present[:limit]
         cutoff = self._get_timestamp() - self._presence_timeout_ms
         live: set = set()
         try:
@@ -95,10 +175,10 @@ class OnlineQueryMixin(PresenceManagerBase):
         stale = [uid for uid in inspected if uid not in live]
         if stale:
             try:
-                client.srem("presence:online_users", *[str(uid) for uid in stale])
+                client.srem(_ONLINE_USERS_KEY, *[str(uid) for uid in stale])
             except Exception as e:
                 logger.debug(f"Online ghost prune failed: {e}")
-        live.update(candidates[limit:])
+        live.update(present[limit:])
         return live
 
     def get_online_friends(self, user_id: int) -> List[int]:
@@ -122,8 +202,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             client = get_valkey_client()
             if client:
                 try:
-                    online_set = client.smembers("presence:online_users")
-                    online_ids = list(self._live_online_ids(online_set, client))
+                    online_ids = self._live_online_ids(friend_ids, client)
                     return [fid for fid in friend_ids if fid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_friends failed: {e}")
@@ -192,8 +271,7 @@ class OnlineQueryMixin(PresenceManagerBase):
             client = get_valkey_client()
             if client:
                 try:
-                    online_set = client.smembers("presence:online_users")
-                    online_ids = list(self._live_online_ids(online_set, client))
+                    online_ids = self._live_online_ids(member_ids, client)
                     return [mid for mid in member_ids if mid in online_ids]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_server_members failed: {e}")
