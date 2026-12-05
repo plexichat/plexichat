@@ -367,6 +367,29 @@ class ProfileMixin(AuthManagerProtocol):
                         "UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?",
                         (user_id,),
                     )
+                    # SECURITY: an admin-privileged account can change its
+                    # recovery address through this user-facing route. Its
+                    # admin-panel sessions live in ``admin_sessions`` and are
+                    # validated only by token hash + expiry (there is no
+                    # address/password-version check), so revoking
+                    # ``auth_sessions`` alone leaves a live admin bearer token
+                    # that keeps working on every worker after the victim
+                    # moved to a new recovery identifier to evict an attacker.
+                    # Password change/reset already retire those rows inside
+                    # their credential-write transaction; the email-change
+                    # path must match. Resolve the matching admin row by
+                    # username -- the same link ``_sync_password_to_auth_users``
+                    # uses when syncing the other direction -- and also match
+                    # the id-equality mapping used by accounts created from
+                    # the admin panel. Inside the SAME transaction as the
+                    # authoritative UPDATE so a failure aborts the transition.
+                    self._db.execute(
+                        "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+                        "SELECT a.id FROM admin_users a "
+                        "JOIN auth_users u ON u.username = a.username "
+                        "WHERE u.id = ?)",
+                        (user_id, user_id),
+                    )
                     # A trusted device skips the 2FA challenge with only the
                     # password -- a persistent second-factor bypass that must
                     # not outlive the old recovery address.
