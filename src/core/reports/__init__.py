@@ -427,6 +427,19 @@ def report_message(
     except Exception:
         if supports_txn:
             db.rollback()
+        # Concurrent duplicate: another worker won the insert between the
+        # route's find_open check and this one, and the partial unique index
+        # on pending rows (idx_message_reports_active_reporter_message)
+        # rejected ours. Return the winner's pending report so the retry is
+        # an idempotent success instead of a 500. Re-query rather than sniff
+        # driver-specific error text; a failure with no pending winner keeps
+        # the original error.
+        try:
+            existing = find_open_message_report(reporter_id, message_id)
+        except Exception:
+            existing = None
+        if existing is not None:
+            return existing
         raise
 
     # ``reason`` is user-supplied free text that routinely quotes the reported
@@ -672,22 +685,38 @@ def report_user(
     if validated_evidence:
         evidence_str = ",".join(str(mid) for mid in validated_evidence)
 
-    db.execute(
-        """INSERT INTO user_reports 
-           (id, reported_user_id, reporter_id, reason, category, details,
-            evidence_message_ids, status, reported_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-        (
-            report_id,
-            reported_user_id,
-            reporter_id,
-            reason,
-            category,
-            details,
-            evidence_str,
-            now,
-        ),
-    )
+    try:
+        db.execute(
+            """INSERT INTO user_reports 
+               (id, reported_user_id, reporter_id, reason, category, details,
+                evidence_message_ids, status, reported_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            (
+                report_id,
+                reported_user_id,
+                reporter_id,
+                reason,
+                category,
+                details,
+                evidence_str,
+                now,
+            ),
+        )
+    except Exception:
+        # Concurrent duplicate: another worker won the insert between the
+        # route's find_open check and this one, and the partial unique index
+        # on pending rows (idx_user_reports_active_reporter_reported)
+        # rejected ours. Return the winner's pending report so the retry is
+        # an idempotent success instead of a 500. Re-query rather than sniff
+        # driver-specific error text; a failure with no pending winner keeps
+        # the original error.
+        try:
+            existing = find_open_user_report(reporter_id, reported_user_id)
+        except Exception:
+            existing = None
+        if existing is not None:
+            return existing
+        raise
 
     # Free-text ``reason`` stays out of logs; see the message-report call above.
     logger.info(

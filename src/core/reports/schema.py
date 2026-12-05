@@ -155,6 +155,14 @@ CREATE INDEX IF NOT EXISTS idx_message_reports_assigned_status
     ON message_reports(assigned_to, status);
 -- Moderation queues order by reported_at.
 CREATE INDEX IF NOT EXISTS idx_message_reports_reported_at ON message_reports(reported_at);
+-- A reporter may have only one pending report for a message. This partial
+-- index is supported by SQLite and PostgreSQL and closes concurrent
+-- duplicate inserts (two workers both passing the find_open check) at the
+-- database boundary, mirroring idx_reports_active_reporter_target on the
+-- unified reports table.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_message_reports_active_reporter_message
+ON message_reports(reporter_id, message_id)
+WHERE status = 'pending';
 
 -- User reports
 CREATE TABLE IF NOT EXISTS user_reports (
@@ -209,6 +217,14 @@ CREATE INDEX IF NOT EXISTS idx_user_reports_assigned_at
 CREATE INDEX IF NOT EXISTS idx_user_reports_assigned_priority
     ON user_reports(assigned_to, priority);
 CREATE INDEX IF NOT EXISTS idx_user_reports_reported_at ON user_reports(reported_at);
+-- A reporter may have only one pending report for a reported user. This
+-- partial index is supported by SQLite and PostgreSQL and closes concurrent
+-- duplicate inserts (two workers both passing the find_open check) at the
+-- database boundary, mirroring idx_reports_active_reporter_target on the
+-- unified reports table.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_reports_active_reporter_reported
+ON user_reports(reporter_id, reported_user_id)
+WHERE status = 'pending';
 """
 
 
