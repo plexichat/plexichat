@@ -63,15 +63,17 @@ class ConversationRepository(BaseRepository[Conversation]):
         conversation_type: Optional[ConversationType] = None,
     ) -> List[Dict[str, Any]]:
         """Get conversations for a user with pagination."""
+        # Participant count is a correlated COUNT over the page rows only
+        # (idx_msg_participants_conv), mirroring get_by_id above. The old
+        # LEFT JOIN (SELECT ... FROM msg_participants GROUP BY
+        # conversation_id) aggregated EVERY conversation's participants in
+        # the whole table on every list read, even though the user filter
+        # and LIMIT clamp the result to at most one small page.
         query = """
-            SELECT c.*, counts.participant_count
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM msg_participants WHERE conversation_id = c.id) AS participant_count
             FROM msg_conversations c
             INNER JOIN msg_participants p ON c.id = p.conversation_id
-            LEFT JOIN (
-                SELECT conversation_id, COUNT(*) as participant_count 
-                FROM msg_participants 
-                GROUP BY conversation_id
-            ) counts ON c.id = counts.conversation_id
             WHERE p.user_id = ? AND c.deleted = 0
         """
         params: List[Any] = [user_id]
