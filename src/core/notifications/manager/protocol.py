@@ -70,6 +70,13 @@ class NotificationProtocol:
             user_ids, channel_id
         )
 
+    def get_channel_overrides_for_user(
+        self, user_id: SnowflakeID
+    ) -> List[ChannelNotificationOverride]:
+        return cast(NotificationProtocol, super()).get_channel_overrides_for_user(
+            user_id
+        )
+
     def get_notification(
         self,
         notification_id: SnowflakeID,

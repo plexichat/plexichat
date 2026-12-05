@@ -184,6 +184,17 @@ class ChannelResponse(BaseModel):
     )
     created_at: int = Field(..., description="Creation timestamp")
 
+    # Effective per-caller notification mute for this channel (additive).
+    # ``notification_muted_until`` is ms since epoch, or null for an
+    # indefinite mute / no mute; builders that do not know the caller's
+    # override leave the defaults (unmuted).
+    notification_muted: bool = Field(
+        False, description="Whether notifications are muted for the caller in this channel"
+    )
+    notification_muted_until: Optional[int] = Field(
+        None, description="Mute expiry timestamp (ms since epoch), or null when indefinite/unmuted"
+    )
+
     # Optional fields for DM support
     recipient_id: Optional[SnowflakeID] = Field(
         None, description="Recipient user ID (DMs only)"
