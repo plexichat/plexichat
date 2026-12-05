@@ -930,6 +930,13 @@ class NotificationCreatorMixin(NotificationProtocol):
             raise
 
         results = []
+        # PERF: collect the per-recipient NOTIFICATION_CREATE frames and hand
+        # them to the bulk dispatcher below instead of dispatching (and
+        # live-rechecking channels.view) once per recipient inline. Every
+        # frame in this fan-out shares one (server, channel) scope, so the
+        # bulk path resolves that scope's viewers with one set-based query;
+        # the frame payloads and dispatch order are unchanged.
+        notification_events = []
 
         for data in notifications_to_insert:
             # ``content_preview`` is the exact plaintext that was encrypted
@@ -953,33 +960,51 @@ class NotificationCreatorMixin(NotificationProtocol):
             )
             results.append(notif)
 
-            self._dispatch_notification_event(
-                notif.user_id,
-                EventType.NOTIFICATION_CREATE,
-                {
-                    "id": str(notif.id),
-                    "type": "mention",
-                    "title": self._build_notification_title(
-                        MentionType(data[8]), notif.author_id
-                    ),
-                    "content": notif.content_preview or "",
-                    "content_preview": notif.content_preview or "",
-                    "read": bool(notif.read),
-                    "created_at": notif.created_at,
-                    "link": self._build_notification_link(
-                        notif.server_id, notif.channel_id, notif.message_id
-                    ),
-                    "sender_id": str(notif.author_id),
-                    # Authoritative channel scope for the delivery-boundary
-                    # LIVE recipient re-check; None for DM/user-only frames.
-                    "server_id": (
-                        str(notif.server_id) if notif.server_id is not None else None
-                    ),
-                    "channel_id": (
-                        str(notif.channel_id) if notif.channel_id is not None else None
-                    ),
-                },
+            notification_events.append(
+                (
+                    notif.user_id,
+                    EventType.NOTIFICATION_CREATE,
+                    {
+                        "id": str(notif.id),
+                        "type": "mention",
+                        "title": self._build_notification_title(
+                            MentionType(data[8]), notif.author_id
+                        ),
+                        "content": notif.content_preview or "",
+                        "content_preview": notif.content_preview or "",
+                        "read": bool(notif.read),
+                        "created_at": notif.created_at,
+                        "link": self._build_notification_link(
+                            notif.server_id, notif.channel_id, notif.message_id
+                        ),
+                        "sender_id": str(notif.author_id),
+                        # Authoritative channel scope for the delivery-boundary
+                        # LIVE recipient re-check; None for DM/user-only frames.
+                        "server_id": (
+                            str(notif.server_id)
+                            if notif.server_id is not None
+                            else None
+                        ),
+                        "channel_id": (
+                            str(notif.channel_id)
+                            if notif.channel_id is not None
+                            else None
+                        ),
+                    },
+                ),
             )
+
+        # One bulk live-view resolution for the whole fan-out (see
+        # EventMixin._dispatch_notification_events_bulk); managers composed
+        # without that mixin keep the exact per-recipient dispatch loop.
+        bulk_dispatch = getattr(self, "_dispatch_notification_events_bulk", None)
+        if callable(bulk_dispatch):
+            bulk_dispatch(notification_events)
+        else:
+            for event_user_id, event_type, event_data in notification_events:
+                self._dispatch_notification_event(
+                    event_user_id, event_type, event_data
+                )
 
         self._queue_push_delivery(results)
 

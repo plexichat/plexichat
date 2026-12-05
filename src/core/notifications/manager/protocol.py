@@ -106,6 +106,9 @@ class NotificationProtocol:
             user_id, event_type, data
         )
 
+    def _dispatch_notification_events_bulk(self, entries: List[Any]) -> None:
+        cast(NotificationProtocol, super())._dispatch_notification_events_bulk(entries)
+
     def _update_unread_count(
         self,
         user_id: SnowflakeID,
