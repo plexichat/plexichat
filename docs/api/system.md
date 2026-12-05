@@ -59,7 +59,7 @@ Mounted at the application root by `src/api/app.py` (not under `/api/v1`). Retur
 ```json
 {
   "name": "Plexichat API",
-  "version": "1.0.0a241",
+  "version": "1.0.0a242",
   "docs": "/docs",
   "api": "/api/v1",
   "api_docs": "/docs/api"
@@ -84,7 +84,7 @@ The second form is a root-level alias registered in `src/api/app.py` that calls 
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0a241",
+  "version": "1.0.0a242",
   "events_metrics": {
     "dropped_events": 0,
     "evicted_subscribers": 0,
@@ -151,7 +151,7 @@ Returns the current server version and the minimum supported client version (`sr
     "post": null,
     "dev": null,
     "local": null,
-    "string": "1.0.0a241"
+    "string": "1.0.0a242"
   },
   "min_supported_version": {
     "release": [1, 0, 0],
@@ -202,13 +202,13 @@ Checks whether a client version is compatible with the server (`src/api/routes/v
 ```json
 {
   "compatible": true,
-  "server_version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a241"},
+  "server_version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
   "client_version": {"release": [1, 0, 0], "pre": ["a", 125], "post": null, "dev": null, "local": null, "string": "1.0.0a125"},
   "min_supported_version": {"release": [1, 0, 0], "pre": ["a", 100], "post": null, "dev": null, "local": null, "string": "1.0.0a100"},
   "update_required": false,
   "update_recommended": true,
   "update_url": null,
-  "message": "A newer version (1.0.0a241) is available. Consider updating for the latest features and fixes."
+  "message": "A newer version (1.0.0a242) is available. Consider updating for the latest features and fixes."
 }
 ```
 
@@ -235,7 +235,7 @@ Returns operational state, version, uptime, and any maintenance announcement (`s
 ```json
 {
   "state": "running",
-  "version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a241"},
+  "version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
   "uptime_seconds": 86400,
   "maintenance_message": null,
   "estimated_downtime_seconds": null,
@@ -275,7 +275,7 @@ Returns public, process-wide configuration constants used to render the web clie
     "allowed_types": ["image/jpeg", "image/png", "image/gif", "image/webp"]
   },
   "access_token_required": false,
-  "server_version": "1.0.0a241",
+  "server_version": "1.0.0a242",
   "passkey_enabled": false,
   "oauth_providers": {"github": false, "google": false},
   "age_gate_mode": "none"

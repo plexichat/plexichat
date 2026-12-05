@@ -154,7 +154,7 @@ cp .env.example .env
 chmod 600 .env
 
 # 2. Start with pinned, immutable release tags (latest/dev are refused by default).
-BACKEND_VERSION=1.0.0a241 CLIENT_VERSION=1.0.0a147 docker compose up -d
+BACKEND_VERSION=1.0.0a242 CLIENT_VERSION=1.0.0a147 docker compose up -d
 ```
 
 `BACKEND_VERSION` and `CLIENT_VERSION` are required. The Compose file pins third-party images by digest and refuses floating tags unless explicitly overridden for audited, non-production use. See [Docker configuration](docker/configuration.md#environment-variable-reference) and [Versioning and updates](versioning.md).
