@@ -549,6 +549,23 @@ class MigrationManager:
             )
 
         try:
+            # Re-validate under the lock: the status check at the top of
+            # this method ran BEFORE acquisition, so a sibling worker may
+            # have rolled this version back (status now rolled_back) while
+            # we waited for the lock. Without this re-check both workers
+            # pass the "completed" gate and the second re-executes down()
+            # on an already-rolled-back migration - the same
+            # check-then-apply race apply_migration re-resolves under its
+            # lock (ZB532).
+            current_status = self.tracker.get_migration_status(version)
+            if current_status is None:
+                raise ValueError(f"Migration {version} not found in history")
+            if current_status["status"] != "completed":
+                raise ValueError(
+                    f"Cannot rollback migration {version}: "
+                    f"status is {current_status['status']}"
+                )
+
             runner = MigrationRunner(self.db, self.tracker)
             runner.validate_migration_file(migration_file)
             module = runner.load_migration_module(migration_file)

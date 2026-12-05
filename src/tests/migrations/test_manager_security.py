@@ -126,3 +126,46 @@ class TestRollbackSerialization:
         result = manager.rollback_migration("089")
         assert result["success"] is True
         assert tracker.get_migration_status("089")["status"] == "rolled_back"
+
+    def test_rollback_completed_by_sibling_while_waiting_for_lock_is_not_reexecuted(
+        self, migration_manager, temp_migrations_dir, monkeypatch
+    ):
+        """A status check made before the lock must not authorize a re-rollback.
+
+        Two workers can both observe ``status == "completed"`` before either
+        takes the migration lock. The first rolls the version back; the
+        second then acquires the lock and, without re-validating under the
+        lock, executes ``down()`` a second time on an already-rolled-back
+        migration. Mirrors the ZB532 re-resolution guard in
+        ``apply_migration``.
+        """
+        manager = self._manager_with_completed_migration(
+            migration_manager, temp_migrations_dir
+        )
+        tracker = manager.tracker
+        # Observable side effect for down(): it drops this table.
+        manager.db.execute(
+            "CREATE TABLE IF NOT EXISTS rb_lock_ok (id INTEGER PRIMARY KEY)"
+        )
+
+        real_acquire = tracker.acquire_lock
+
+        def _racing_acquire(*args, **kwargs):
+            assert real_acquire(*args, **kwargs)
+            # Simulate the sibling worker's rollback landing while this
+            # caller was waiting on the lock.
+            tracker.record_rollback("089")
+            return True
+
+        monkeypatch.setattr(tracker, "acquire_lock", _racing_acquire)
+
+        with pytest.raises(ValueError, match="status is rolled_back"):
+            manager.rollback_migration("089")
+
+        # down() never ran: the table it would have dropped still exists.
+        rows = manager.db.fetch_all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'rb_lock_ok'"
+        )
+        assert rows
+        assert tracker.get_migration_status("089")["status"] == "rolled_back"
