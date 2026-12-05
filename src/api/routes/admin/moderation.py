@@ -520,7 +520,20 @@ async def get_hash_report_counts(request: Request):
     require_admin_permission(request, "reports.read")
     from src.core import admin
 
-    return HashReportCountsResponse(**admin.get_hash_report_counts())
+    # The GROUP BY count scans the whole (unbounded, unretained)
+    # media_hash_reports table, and the moderator queue reloads it alongside
+    # every list page. Serve it through the same short-TTL, single-flight
+    # summary cache as the enhanced-reports counts sibling: the host/scope
+    # gates above run on every request before the cache is consulted, and
+    # the cached payload is a system-wide summary with no per-admin data.
+    return HashReportCountsResponse(
+        **get_or_compute(
+            "hash_report_counts",
+            (),
+            admin.get_hash_report_counts,
+            _REPORTS_TTL_SECONDS,
+        )
+    )
 
 
 @router.post(
@@ -611,8 +624,17 @@ async def get_message_report_counts(request: Request):
     """Get message report counts grouped by status."""
     check_host_restriction(request)
     require_admin_permission(request, "reports.read")
+
+    # See get_hash_report_counts: collapse the whole-table GROUP BY count
+    # that every moderator-queue list load re-issues into one short-TTL,
+    # single-flight computation. The scope gate above still runs per request.
+    def _load() -> dict:
+        return _get_reports_module().get_message_report_counts()
+
     return ModerationReportCountsResponse(
-        **_get_reports_module().get_message_report_counts()
+        **get_or_compute(
+            "message_report_counts", (), _load, _REPORTS_TTL_SECONDS
+        )
     )
 
 
@@ -835,8 +857,15 @@ async def get_user_report_counts(request: Request):
     """Get user report counts grouped by status."""
     check_host_restriction(request)
     require_admin_permission(request, "reports.read")
+
+    # See get_hash_report_counts: collapse the whole-table GROUP BY count
+    # that every moderator-queue list load re-issues into one short-TTL,
+    # single-flight computation. The scope gate above still runs per request.
+    def _load() -> dict:
+        return _get_reports_module().get_user_report_counts()
+
     return ModerationReportCountsResponse(
-        **_get_reports_module().get_user_report_counts()
+        **get_or_compute("user_report_counts", (), _load, _REPORTS_TTL_SECONDS)
     )
 
 
