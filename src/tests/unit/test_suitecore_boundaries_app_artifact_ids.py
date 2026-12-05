@@ -61,7 +61,14 @@ class TestArtifactIds:
 class TestRegistryUsesAllowlist:
     def test_registry_and_boundaries_agree(self):
         assert APP_IDS == SUITE_APP_IDS
-        assert all(validate_manifest(m) for m in SuiteRegistryService().list_apps())
+        apps = SuiteRegistryService().list_apps()
+        # Non-vacuity guard: without a scalar count the all(...) below would
+        # pass on an empty registry, and APP_IDS == SUITE_APP_IDS would still
+        # hold (both are independent constants), so zero manifests would look
+        # like full agreement.
+        assert len(apps) > 0
+        assert len(apps) == len(APP_IDS)
+        assert all(validate_manifest(m) for m in apps)
 
     def test_get_app_rejects_unknown(self):
         service = SuiteRegistryService()
