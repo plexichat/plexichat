@@ -834,8 +834,11 @@ async def get_pinned_messages(
 
                         db = api_module.get_db()
                         try:
+                            # Thread the route page size into the storage
+                            # read (SQL LIMIT) instead of fetching the
+                            # 200-row ceiling and slicing ``[:limit]`` here.
                             return messaging.get_pinned_messages(
-                                current_user.user_id, conversation_id
+                                current_user.user_id, conversation_id, limit=limit
                             )
                         finally:
                             if db:
@@ -850,7 +853,9 @@ async def get_pinned_messages(
 
                 db = api_module.get_db()
                 try:
-                    return messaging.get_pinned_messages(current_user.user_id, cid)
+                    return messaging.get_pinned_messages(
+                        current_user.user_id, cid, limit=limit
+                    )
                 finally:
                     if db:
                         db.close()

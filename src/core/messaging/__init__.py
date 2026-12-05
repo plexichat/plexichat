@@ -494,9 +494,11 @@ def unpin_message(user_id: int, message_id: int) -> bool:
     return _get_manager().unpin_message(user_id, message_id)
 
 
-def get_pinned_messages(user_id: int, conversation_id: int) -> List[Message]:
-    """Get all pinned messages in a conversation."""
-    return _get_manager().get_pinned_messages(user_id, conversation_id)
+def get_pinned_messages(
+    user_id: int, conversation_id: int, limit: int = 200
+) -> List[Message]:
+    """Get the most recently pinned messages in a conversation (bounded)."""
+    return _get_manager().get_pinned_messages(user_id, conversation_id, limit)
 
 
 # === Message Status ===

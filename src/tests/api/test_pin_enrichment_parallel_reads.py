@@ -58,7 +58,7 @@ async def test_pin_enrichment_reads_run_once_in_parallel_unchanged(monkeypatch):
     serialized = []
 
     class _Messaging:
-        def get_pinned_messages(self, user_id, conversation_id):
+        def get_pinned_messages(self, user_id, conversation_id, limit=200):
             assert int(user_id) == VIEWER_ID
             assert int(conversation_id) == CHANNEL_ID
             return messages

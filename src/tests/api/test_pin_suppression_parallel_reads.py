@@ -70,7 +70,7 @@ async def _run(monkeypatch, *, fail_batch=False, fail_suppression=False):
     real_suppression = message_helpers.batch_embed_suppressed_ids
 
     class _Messaging:
-        def get_pinned_messages(self, user_id, conversation_id):
+        def get_pinned_messages(self, user_id, conversation_id, limit=200):
             assert int(user_id) == VIEWER_ID
             assert int(conversation_id) == CHANNEL_ID
             return messages
