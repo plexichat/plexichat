@@ -231,6 +231,8 @@ def test_cached_response_matches_a_fresh_computation(monkeypatch):
 
     assert cached == fresh
     assert set(cached) == {"features"}
+    # Exact non-empty count first: the all() below passes vacuously on [].
+    assert len(cached["features"]) == len(route._LICENSE_FEATURES)
     assert all(
         set(row) == {"key", "label", "enabled", "config", "limit"}
         for row in cached["features"]
