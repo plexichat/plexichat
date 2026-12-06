@@ -806,6 +806,20 @@ class AccountReaper:
                 "DELETE FROM admin_sessions WHERE admin_id = ?",
                 (user_id,),
             )
+            # The admin-panel row is linked to the auth account by USERNAME as
+            # often as by id equality (``admin_users.id`` is minted
+            # independently), and ``validate_session`` accepts a token while no
+            # matching ``auth_users`` row exists -- which is exactly the state
+            # after the erase below. Retire the username-linked sessions too,
+            # before the auth row disappears, so a purged admin's bearer cannot
+            # outlive the account.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id IN ("
+                "SELECT a.id FROM admin_users a "
+                "JOIN auth_users u ON u.username = a.username "
+                "WHERE u.id = ?)",
+                (user_id,),
+            )
             self._db.execute(
                 "DELETE FROM srv_member_roles WHERE member_id IN (SELECT id FROM srv_members WHERE user_id = ?)",
                 (user_id,),

@@ -158,6 +158,25 @@ class DeletionMixin(AuthManagerProtocol):
                     now,
                 ),
             )
+            # SECURITY: admin-panel sessions are a live credential family that
+            # ``logout_all`` below does not touch -- it revokes
+            # ``auth_sessions`` only. ``admin_sessions`` rows authenticate
+            # admin routes by token hash + expiry, and ``validate_session``
+            # gates them on the linked auth account's state, so a frozen
+            # account's admin bearer would otherwise keep full admin access
+            # for its whole lifetime (and a timed/rollback re-freeze could
+            # leave it valid even longer). Retire both mappings in the SAME
+            # transaction as the freeze, exactly as password change/reset and
+            # lock_user do: the id-equality mapping and the username-linked
+            # admin row (``admin_users.id`` differs from ``auth_users.id``).
+            # Fail closed: a failed delete rolls the whole freeze back.
+            self._db.execute(
+                "DELETE FROM admin_sessions WHERE admin_id = ? OR admin_id IN ("
+                "SELECT a.id FROM admin_users a "
+                "JOIN auth_users u ON u.username = a.username "
+                "WHERE u.id = ?)",
+                (user_id, user_id),
+            )
             self.logout_all(user_id)
             if supports_txn:
                 self._db.commit()
