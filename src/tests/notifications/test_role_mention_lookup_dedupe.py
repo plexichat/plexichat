@@ -64,6 +64,9 @@ def test_one_role_lookup_per_distinct_role():
         1, _role_mentions(11, 22), server_id=100, channel_id=5
     )
 
+    # Non-vacuity guard: two mentions in must yield two validations out;
+    # without the exact count, all(...) would pass on an empty result.
+    assert len(result) == 2
     assert all(m.valid for m in result)
     assert db.role_selects == 2
 
