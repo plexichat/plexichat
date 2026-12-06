@@ -105,13 +105,15 @@ class SendMixin(BaseService, MessageServiceProtocol):
             raise InvalidContentError("Invalid message content", content_result.issues)
 
         if reply_to_id:
+            # ``exists_in_conversation`` is already scoped to the conversation
+            # AND filters ``deleted = 0``, so its verdict is the whole reply
+            # validation. The follow-up ``get_by_id`` re-read the same row only
+            # to re-check the deleted flag the probe had just excluded: one
+            # redundant synchronous round trip on every reply send.
             if not self._repo.exists_in_conversation(reply_to_id, conversation_id):
                 raise MessageNotFoundError(
                     "Reply target message not found in this conversation"
                 )
-            reply_row = self._repo.get_by_id(reply_to_id)
-            if reply_row and reply_row.get("deleted"):
-                raise MessageNotFoundError("Reply target message has been deleted")
 
         if attachments:
             max_attachments = (
