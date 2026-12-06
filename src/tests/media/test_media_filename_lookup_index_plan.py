@@ -156,7 +156,9 @@ class TestMediaFilenameIndexPlan:
         [
             (USER_PAGE_OFFSET_QUERY, USER_PAGE_OFFSET_PARAMS),
             (USER_PAGE_KEYSET_QUERY, USER_PAGE_KEYSET_PARAMS),
-            (QUOTA_QUERY, QUOTA_PARAMS),
+            # QUOTA_QUERY is intentionally absent: the quota aggregates are
+            # served by the dedicated partial covering index pinned in
+            # test_media_quota_usage_index_plan.py, not by this one.
         ],
     )
     def test_uploaded_by_paths_keep_their_index(self, indexed_conn, query, params):
