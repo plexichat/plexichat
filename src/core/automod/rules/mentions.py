@@ -30,6 +30,21 @@ class MentionSpamRule(BaseRule):
     ROLE_MENTION_PATTERN = re.compile(r"<@&(\d+)>")
     EVERYONE_PATTERN = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 
+    # One combined pattern for the per-message count. The rule counts on TWO
+    # views of the same message (raw + canonicalised), and the three separate
+    # passes above walked each view three times -- six full scans of every
+    # message just to count mentions. The alternation is behaviour-preserving:
+    # the three token shapes are mutually exclusive at any given start
+    # position (``<@`` + optional ``!`` + digits, ``<@&`` + digits,
+    # ``@everyone``/``@here``), and the named groups recover the exact bucket
+    # each match belonged to. ``finditer`` still yields non-overlapping
+    # matches left-to-right, exactly like the three independent passes did.
+    COMBINED_MENTION_PATTERN = re.compile(
+        r"<@(?:(?P<role>&)|!?)(?P<mention_id>\d+)>"
+        r"|@(?P<everyone>everyone|here)\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, rule: Rule):
         super().__init__(rule)
         self._max_user_mentions: int = _bounded(
@@ -79,16 +94,29 @@ class MentionSpamRule(BaseRule):
         )
 
         def _counts(text: str):
-            users = self.USER_MENTION_PATTERN.findall(text)
-            roles = self.ROLE_MENTION_PATTERN.findall(text)
-            everyone = self.EVERYONE_PATTERN.findall(text)
+            # Single scan per view: one combined pattern yields the user, role
+            # and @everyone/@here buckets together (see the pattern above).
+            users = []
+            roles = []
+            everyone = 0
+            for match in self.COMBINED_MENTION_PATTERN.finditer(text):
+                if match.group("role") is not None:
+                    roles.append(match.group("mention_id"))
+                elif match.group("mention_id") is not None:
+                    users.append(match.group("mention_id"))
+                else:
+                    everyone += 1
             if self._count_unique_only:
                 users = set(users)
                 roles = set(roles)
-            return len(users), len(roles), len(everyone)
+            return len(users), len(roles), everyone
 
         raw_counts = _counts(raw)
-        folded_counts = _counts(folded)
+        # ``fold_invisible_for_matching`` returns the input unchanged when it
+        # has nothing to fold or truncate. The two views are then byte-equal,
+        # so re-running the same patterns over the same text cannot produce a
+        # different count -- reuse the first result instead of scanning twice.
+        folded_counts = _counts(folded) if folded != raw else raw_counts
         user_count = max(raw_counts[0], folded_counts[0])
         role_count = max(raw_counts[1], folded_counts[1])
         everyone_count = max(raw_counts[2], folded_counts[2])
