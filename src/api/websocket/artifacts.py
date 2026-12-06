@@ -426,10 +426,15 @@ async def relay_artifact_op(
 
             bridge = get_artifact_federation_bridge()
             if bridge is not None:
+                # The artifact was already fetched above for the access
+                # checks; hand its server id over so the bridge does not
+                # issue a second full artifact read (and JSON parse) for the
+                # same op.
                 bridge.forward_artifact_op(
                     artifact_id=artifact_id,
                     op=op,
                     actor_id=actor_id,
+                    server_id=getattr(artifact, "server_id", None),
                 )
         except Exception as e:  # pragma: no cover - federation is best-effort
             logger.debug(

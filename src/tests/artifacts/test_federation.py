@@ -112,6 +112,35 @@ def test_bridge_forward_skips_missing_artifact(monkeypatch):
     assert pj.traffic == []
 
 
+def test_bridge_forward_op_reuses_caller_server_id(monkeypatch):
+    """An op from the WS relay must not trigger a second artifact read.
+
+    ``relay_artifact_op`` already fetched the artifact for its access checks
+    and passes the owning server id. The bridge used to ignore that and call
+    ``get_artifact`` again -- a full row read plus a JSON parse of the
+    payload/summary blobs -- for every forwarded op.
+    """
+    pj = _FakePlexiJoin()
+    from src.core.artifacts import federation as fed
+
+    def _must_not_refetch(db, artifact_id):
+        raise AssertionError("forward_artifact_op must not re-read the artifact")
+
+    monkeypatch.setattr(fed, "get_artifact", _must_not_refetch)
+    bridge = FederationArtifactBridge(_FakeDb(5), pj)
+
+    delivered = []
+    bridge.set_federation_transport(
+        lambda artifact_id, payload, actor_id, connection_ids: delivered.append(
+            connection_ids
+        )
+    )
+
+    assert bridge.forward_artifact_op(42, {"op_type": "edit"}, 9, server_id=5) == 2
+    assert delivered == [[1, 2]]
+    assert sorted(pj.traffic) == [(1, "outbound", 1), (2, "outbound", 1)]
+
+
 def _patch_resolution(monkeypatch, resolved_ip="203.0.113.7"):
     """Stub only DNS; the pinned-target builder runs for real."""
     from src.core.artifacts import federation as fed

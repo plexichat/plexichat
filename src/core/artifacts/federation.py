@@ -512,6 +512,7 @@ class FederationArtifactBridge:
         artifact_id: int,
         op: Dict[str, Any],
         actor_id: int,
+        server_id: Optional[int] = None,
     ) -> int:
         """Forward a live artifact op to the federation links for its server.
 
@@ -519,10 +520,18 @@ class FederationArtifactBridge:
         for that server, records the outbound traffic, and invokes the injected
         transport. Returns the number of connections the op was forwarded to.
 
+        ``server_id`` is an optional shortcut: callers that already hold the
+        artifact (the WebSocket relay resolves it for its access checks) pass
+        the owning server so the bridge does not re-read and re-parse the whole
+        artifact row -- including its payload/summary JSON blobs -- on every
+        forwarded op. When it is omitted the server is resolved from the id as
+        before.
+
         The bridge only forwards; it never grants the remote participant any
         local permission.
         """
-        server_id = self._resolve_server_id(artifact_id)
+        if server_id is None:
+            server_id = self._resolve_server_id(artifact_id)
         if server_id is None:
             # Artifact does not exist locally (or is not server-scoped), so
             # there is nothing valid to forward for it. Forwarding an op for
