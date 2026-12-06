@@ -87,3 +87,19 @@ def test_api_config_sees_narrowed_allowlist(config_sandbox, tmp_path):
 
     api_cfg = get_api_config()
     assert api_cfg.cors_origins == ["https://chat.example.invalid"]
+
+
+def test_api_config_does_not_rewiden_explicit_empty_allowlist(config_sandbox, tmp_path):
+    """An explicit empty allowlist must stay empty all the way to APIConfig.
+
+    The merge hardening preserves ``cors_origins: []`` verbatim (fail closed),
+    but ``_build_api_config`` treated the empty list like an omitted setting
+    and substituted four vendor origins with ``cors_allow_credentials: true``
+    -- silently re-enabling credentialed CORS the operator disabled.
+    """
+    cfg = config_sandbox
+    _setup_operator_config(cfg, tmp_path, {"cors_origins": []})
+
+    from src.api.config import get_api_config
+
+    assert get_api_config().cors_origins == []

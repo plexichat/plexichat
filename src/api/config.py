@@ -143,7 +143,11 @@ def _build_api_config() -> APIConfig:
         current_ver = "0.0.0"
 
     # SECURITY: Validate CORS origins - reject wildcards unless explicitly allowed
-    cors_origins = api_conf.get("cors_origins", [])
+    # Sentinel so an explicitly empty allowlist stays distinguishable from a
+    # setting that was never provided at all.
+    _unset = object()
+    raw_cors_origins = api_conf.get("cors_origins", _unset)
+    cors_origins = [] if raw_cors_origins is _unset else raw_cors_origins
     # Normalise the allowlist to literal strings BEFORE it reaches Starlette's
     # CORSMiddleware. That middleware tests ``origin in allow_origins``; when
     # the config value is a scalar string (a realistic YAML shorthand, already
@@ -157,10 +161,12 @@ def _build_api_config() -> APIConfig:
         cors_origins = [o for o in cors_origins if isinstance(o, str) and o]
     else:
         cors_origins = []
-    # Fallback to safe explicit origins if the config omitted them entirely
-    # (an empty/None list would otherwise fail closed and break the browser
-    # client, which is served from a different origin than the API).
-    if not cors_origins:
+    # Fallback to safe explicit origins ONLY when the setting is absent
+    # entirely. An explicit empty allowlist is a deliberate fail-closed choice
+    # (``_apply_explicit_allowlists`` preserves it verbatim across the deep
+    # merge); substituting vendor origins here would silently re-enable
+    # credentialed CORS that the operator explicitly disabled.
+    if not cors_origins and raw_cors_origins is _unset:
         cors_origins = [
             "https://plexichat.com",
             "https://app.plexichat.com",
