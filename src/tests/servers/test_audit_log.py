@@ -65,6 +65,10 @@ class TestGetAuditLog:
             owner.id, server.id, action_type=servers.AuditLogAction.MEMBER_JOIN
         )
 
+        # Non-vacuity guard: the fixture joins exactly two members, so a
+        # broken action filter returning nothing would otherwise make the
+        # all(...) check below pass on an empty list.
+        assert len(entries) == 2
         assert all(e.action == servers.AuditLogAction.MEMBER_JOIN for e in entries)
 
     def test_audit_log_respects_limit(self, server_with_channel):
