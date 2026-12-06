@@ -80,24 +80,27 @@ def _channel_server_id(channel: Any) -> Any:
     return getattr(channel, "server_id", None)
 
 
-def _conversation_server_id(servers_mod: Any, cid: int) -> Any:
-    """Reverse-map a conversation-addressed ratchet id to its parent server id.
+def _conversation_channel(servers_mod: Any, cid: int) -> Any:
+    """Reverse-map a conversation-addressed ratchet id to its backing channel.
 
     Clients also address the ratchet endpoint by the linked conversation id
     (the ratchet alias). Deleting a server does not tombstone its channels, so
-    the membership-agnostic reverse lookup still resolves and yields the server
-    id that must be checked for liveness. A genuine DM has no server channel
-    and returns ``None``.
+    the membership-agnostic reverse lookup still resolves and lets the caller
+    check both the parent server's liveness and the viewer's live
+    ``channels.view`` grant on the real channel. A genuine DM has no server
+    channel and returns ``None``.
     """
     by_conversation = getattr(servers_mod, "get_channel_by_conversation", None)
     if not callable(by_conversation):
         return None
-    mapping = by_conversation(cid)
-    if not mapping:
-        return None
+    return by_conversation(cid)
+
+
+def _channel_field(mapping: Any, field: str) -> Any:
+    """Read ``field`` from a channel projection (mapping or model object)."""
     if isinstance(mapping, dict):
-        return mapping.get("server_id")
-    return getattr(mapping, "server_id", None)
+        return mapping.get(field)
+    return getattr(mapping, field, None)
 
 
 def _server_is_tombstoned(servers_mod: Any, server_id: Any) -> bool:
@@ -174,17 +177,77 @@ def _require_channel_access(cid: int, user_id: int) -> None:
         if messaging is not None and hasattr(messaging, "get_conversation"):
             conv = messaging.get_conversation(cid, user_id)
             if conv is not None:
-                # Conversation-addressed ratchet reads can resolve a server
-                # channel that outlived its parent server (deletion does not
-                # tombstone the conversation). Reverse-map to the channel's
-                # server and deny when it is gone; a DM has no such mapping.
-                if servers_mod is not None and _server_is_tombstoned(
-                    servers_mod, _conversation_server_id(servers_mod, cid)
-                ):
-                    raise HTTPException(
-                        status_code=404,
-                        detail={"error": {"code": 404, "message": "Channel not found"}},
-                    )
+                # Conversation-addressed ratchet reads resolve a server channel
+                # through its linked conversation id. Participation there is
+                # seeded for every member of the parent server
+                # (ParticipantService.is_participant) independent of
+                # ``channels.view``, so the DM-shaped participation verdict is
+                # NOT the channel view grant the direct channel-id path above
+                # enforces. Reverse-map the alias and re-run the same live view
+                # decision before serving the wrapped interval key; a genuine
+                # DM has no backing channel and stays participation-gated.
+                backing = (
+                    _conversation_channel(servers_mod, cid)
+                    if servers_mod is not None
+                    else None
+                )
+                backing_channel_id = _channel_field(backing, "id")
+                if backing_channel_id is not None:
+                    # Deleting a server only flips ``srv_servers.deleted``:
+                    # the channel and its conversation stay live, so deny a
+                    # tombstoned parent before any key read (as the direct
+                    # channel path does).
+                    if _server_is_tombstoned(
+                        servers_mod, _channel_field(backing, "server_id")
+                    ):
+                        raise HTTPException(
+                            status_code=404,
+                            detail={
+                                "error": {"code": 404, "message": "Channel not found"}
+                            },
+                        )
+                    get_channel = getattr(servers_mod, "get_channel", None)
+                    if not callable(get_channel):
+                        # A backing channel exists but view cannot be proven.
+                        raise HTTPException(
+                            status_code=403,
+                            detail={
+                                "error": {
+                                    "code": 403,
+                                    "message": "Channel access denied",
+                                }
+                            },
+                        )
+                    try:
+                        backing_channel_id = int(backing_channel_id)
+                    except (TypeError, ValueError):
+                        raise HTTPException(
+                            status_code=404,
+                            detail={
+                                "error": {"code": 404, "message": "Channel not found"}
+                            },
+                        )
+                    if get_channel(backing_channel_id, user_id) is None:
+                        exists_probe = getattr(servers_mod, "channel_exists", None)
+                        exists = True
+                        if callable(exists_probe):
+                            try:
+                                exists = bool(exists_probe(backing_channel_id))
+                            except Exception:
+                                exists = True  # unproven: fail closed as 403
+                        raise HTTPException(
+                            status_code=403 if exists else 404,
+                            detail={
+                                "error": {
+                                    "code": 403 if exists else 404,
+                                    "message": (
+                                        "Channel access denied"
+                                        if exists
+                                        else "Channel not found"
+                                    ),
+                                }
+                            },
+                        )
                 return
 
         raise HTTPException(
