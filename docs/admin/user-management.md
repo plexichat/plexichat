@@ -263,7 +263,9 @@ Required permission: Depends on the selected action.
 5. Review the preview.
 6. Confirm the import.
 
-Required permission: `users.create` (if enabled in your deployment).
+Required permission: `admin.edit` (there is no `users.create` scope; creating
+accounts through the admin API is gated by `admin.edit` in
+`src/api/routes/admin/users/admin_users.py`).
 
 ## Monitor activity
 
