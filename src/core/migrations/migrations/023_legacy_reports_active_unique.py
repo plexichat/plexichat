@@ -59,6 +59,13 @@ def up(db):
         db.execute(ddl)
 
 
+# Full drop statements built from the same literal index names, so ``down``
+# never interpolates an identifier into SQL. Every name above is a module
+# constant, never request input, and building the string here keeps that
+# visible to the SQL-identifier audit.
+DROP_INDEX_SQL = tuple(f'DROP INDEX IF EXISTS "{name}"' for name, _ddl in INDEXES)
+
+
 def down(db):
     """Drop only the unique indexes this migration created.
 
@@ -66,8 +73,8 @@ def down(db):
     duplicate submissions the routes meant to suppress, and there is no
     reliable way to tell which dismissed rows were human decisions.
     """
-    for name, _ddl in INDEXES:
+    for statement in DROP_INDEX_SQL:
         try:
-            db.execute(f"DROP INDEX IF EXISTS {name}")
+            db.execute(statement)
         except Exception:  # pragma: no cover - defensive, index may be gone
             pass
