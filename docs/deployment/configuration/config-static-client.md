@@ -20,7 +20,7 @@ static_client:
 *   When `enabled` is `false`, Plexichat does not fetch releases and does not install middleware.
 *   When `serve` is `false`, Plexichat can still manage installs in the background without serving files. Use this to warm the cache.
 
-The default `install_dir` is `~/.plexichat/client` (`src/config_defaults.py`). The typed loader in `src/static_client/config.py` expands `~` and falls back to that path if the configured value is not absolute.
+The default `install_dir` is `<data dir>/client` (`src/config_defaults.py`): `$XDG_DATA_HOME/plexichat/client` on a fresh Linux install, or `~/.plexichat/data/client` for a legacy install. The typed loader in `src/static_client/config.py` expands `~` and falls back to `~/.plexichat/client` if the configured value is not absolute.
 
 ### Version pin
 
