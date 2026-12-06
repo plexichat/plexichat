@@ -194,6 +194,9 @@ class TestSQLiteFTS5MessageSearch:
 
         results = indexer.search_messages(unique_id, conversation_ids=[conv_id])
 
+        # Exactly one message carries the unique token, so an empty result set
+        # must fail rather than let the per-row loop below pass vacuously.
+        assert len(results) == 1
         for result in results:
             assert result.conversation_id == conv_id
 
