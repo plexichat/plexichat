@@ -229,6 +229,7 @@ class ProfileMixin:
                 "location",
                 "timezone",
                 "banner_url",
+                "accent_color",
                 "social_links",
             ):
                 if key in update_data:

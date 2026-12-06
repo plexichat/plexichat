@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     pronouns TEXT,
     location TEXT,
     timezone TEXT,
+    accent_color TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );

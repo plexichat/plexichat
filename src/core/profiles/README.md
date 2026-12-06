@@ -32,6 +32,7 @@ Ensure you have a connected database instance and, optionally, an initialized au
 | `location` | Up to 100 characters | Empty string clears the field. |
 | `timezone` | Up to 64 characters | Empty string clears the field. |
 | `banner_url` | URL string | Must use `http` or `https`. `javascript:`, `data:`, and `vbscript:` schemes are rejected. |
+| `accent_color` | `#RRGGBB` | Strict six-digit hex colour, stored lowercase. Any other shape raises `ValueError`; empty string clears the field. |
 
 ## Use `ProfileManager`
 
@@ -113,5 +114,6 @@ profiles = mgr.get_bulk_profiles([123, 456, 789])
 |-----------|-------|
 | `bio`, `pronouns`, `location`, or `timezone` exceeds max length | Value is truncated, not rejected. |
 | `banner_url` uses an unsupported scheme | `ValueError` |
+| `accent_color` is not exactly `#RRGGBB` | `ValueError` |
 | `social_links` exceeds 10 entries | `ValueError` |
 | `expires_at` is not in the future | `ValueError` |

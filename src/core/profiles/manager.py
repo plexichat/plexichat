@@ -7,6 +7,7 @@ custom status, bio, banner images, social links, and more.
 
 import ipaddress
 import json
+import re
 import socket
 from enum import Enum
 from typing import Optional, List, Dict, Any
@@ -43,6 +44,13 @@ MAX_SOCIAL_LINK_URL_LENGTH = 2048
 MAX_SOCIAL_PLATFORM_LENGTH = 32
 MAX_AVATAR_URL_LENGTH = MAX_PROFILE_URL_LENGTH
 
+#: Profile accent colours are a strict CSS hex triplet, stored lowercase.
+#: Anything else (named colours, rgb()/hsl(), 3- or 8-digit hex, extra text)
+#: is refused so the client only ever receives a value that is safe to assign
+#: to a CSS custom property.
+_ACCENT_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+MAX_ACCENT_COLOR_LENGTH = 7
+
 
 def _bounded_text(value: Any, field: str, maximum: int) -> str:
     """Return ``value`` as a stripped, length- and control-safe string."""
@@ -77,6 +85,22 @@ def _validate_pronouns(value: str) -> str:
     ):
         raise HardeningViolation("pronouns contains unsupported characters")
     return value
+
+
+def _validate_accent_color(value: str) -> Optional[str]:
+    """Validate a profile accent colour, returning lowercase ``#rrggbb``.
+
+    Empty/whitespace means "clear" and is returned as ``None``. Any other
+    value must be exactly ``#RRGGBB``; ``ValueError`` is raised otherwise so
+    both profile-update routes map the refusal to 400. The strict shape is
+    what makes the value safe to hand to the client as a CSS colour.
+    """
+    text = reject_control_characters(str(value or "").strip(), "accent_color")
+    if not text:
+        return None
+    if len(text) > MAX_ACCENT_COLOR_LENGTH or not _ACCENT_COLOR_RE.fullmatch(text):
+        raise ValueError("accent_color must be a #RRGGBB hex colour")
+    return text.lower()
 
 
 class _Unset(Enum):
@@ -395,6 +419,7 @@ class ProfileManager:
             "pronouns": None,
             "location": None,
             "timezone": None,
+            "accent_color": None,
             "created_at": now,
             "updated_at": now,
         }
@@ -424,6 +449,7 @@ class ProfileManager:
         pronouns: Optional[str] = None,
         location: Optional[str] = None,
         timezone: Optional[str] = None,
+        accent_color: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Update a user's profile.
 
@@ -513,6 +539,13 @@ class ProfileManager:
             if timezone != current.get("timezone"):
                 sets.append("timezone = ?")
                 params.append(timezone)
+                changed = True
+
+        if accent_color is not None:
+            accent_color = _validate_accent_color(accent_color)
+            if accent_color != current.get("accent_color"):
+                sets.append("accent_color = ?")
+                params.append(accent_color)
                 changed = True
 
         if changed:

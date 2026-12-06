@@ -52,6 +52,7 @@ _LIMITED_PROFILE_FIELDS = (
     "user_id",
     "bio",
     "banner_url",
+    "accent_color",
     "custom_status_text",
     "custom_status_emoji",
     "custom_status_expires_at",
@@ -147,6 +148,9 @@ class ProfileUpdateRequest(BaseModel):
     location: Optional[str] = Field(None, max_length=100, description="Location")
     timezone: Optional[str] = Field(None, max_length=64, description="Timezone")
     banner_url: Optional[str] = Field(None, description="Banner image URL")
+    accent_color: Optional[str] = Field(
+        None, description="Profile accent colour as #RRGGBB (empty string clears)"
+    )
     social_links: Optional[List[dict]] = Field(None, description="Social link objects")
 
     @field_validator("bio", "status", "pronouns", "location", "timezone")
@@ -182,6 +186,7 @@ class FullProfile(BaseModel):
     user_id: SnowflakeID
     bio: Optional[str] = None
     banner_url: Optional[str] = None
+    accent_color: Optional[str] = None
     social_links: List[dict] = []
     custom_status_text: Optional[str] = None
     custom_status_emoji: Optional[str] = None
@@ -201,6 +206,7 @@ class LimitedProfile(BaseModel):
     user_id: SnowflakeID
     bio: Optional[str] = None
     banner_url: Optional[str] = None
+    accent_color: Optional[str] = None
     custom_status_text: Optional[str] = None
     custom_status_emoji: Optional[str] = None
     custom_status_expires_at: Optional[int] = None
@@ -441,6 +447,7 @@ def _profile_payload(profile: dict) -> dict:
 _PROFILE_VALIDATION_MESSAGES = (
     ("social links allowed", "Too many social links"),
     ("banner url", "Invalid banner URL"),
+    ("accent_color", "Invalid accent colour"),
     ("expiry time", "Invalid custom status expiry time"),
 )
 
@@ -515,6 +522,7 @@ async def update_own_profile(
             location=body.location,
             timezone=body.timezone,
             banner_url=body.banner_url,
+            accent_color=body.accent_color,
             social_links=body.social_links,
         )
 

@@ -71,6 +71,13 @@ class UserUpdateRequest(BaseModel):
     banner_url: Optional[HttpUrl] = Field(
         None, max_length=2048, description="Banner image URL (empty string clears)"
     )
+    accent_color: Optional[str] = Field(
+        None,
+        description=(
+            "Profile accent colour as #RRGGBB (empty string clears). "
+            "Any other shape is rejected with 400."
+        ),
+    )
 
     social_links: Optional[List[dict]] = Field(
         None,
