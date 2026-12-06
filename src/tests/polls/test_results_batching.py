@@ -60,4 +60,7 @@ def test_hidden_results_stay_hidden(poll_manager, user_with_dm):
 
     assert results.user_voted is False
     assert results.total_votes is None
+    # Non-vacuity guard: the option skeleton must survive hiding, otherwise
+    # the all(...) below passes on an empty list.
+    assert len(results.options) == 2
     assert all(opt.vote_count is None for opt in results.options)
