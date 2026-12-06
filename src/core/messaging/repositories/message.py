@@ -271,21 +271,29 @@ class MessageRepository(BaseRepository[Message]):
         ]
 
         if token_indexes:
-            placeholders = ", ".join("?" for _ in token_indexes)
+            # One EXISTS probe per distinct query token. The previous shape
+            # counted DISTINCT matching tokens for every candidate message
+            # (``COUNT(DISTINCT token_index) = N``); with only the global
+            # ``token_index`` index to drive that count, each candidate
+            # rescanned every message sharing a token -- O(candidates x
+            # postings) per search. An EXISTS probe is served by the
+            # (message_id, position) primary key, so a candidate reads only
+            # its own handful of token rows.
+            unique_indexes = list(dict.fromkeys(token_indexes))
             match_clause = (
                 "  m.content LIKE ? ESCAPE '\\' "
                 "  OR ("
-                "    SELECT COUNT(DISTINCT t.token_index) FROM msg_message_tokens t "
-                "    WHERE t.message_id = m.id AND t.token_index IN ("
-                + placeholders
+                + " AND ".join(
+                    "EXISTS(SELECT 1 FROM msg_message_tokens t "
+                    "WHERE t.message_id = m.id AND t.token_index = ?)"
+                    for _ in unique_indexes
+                )
                 + ")"
-                "  ) = ?"
             )
             params: List[Any] = [
                 conversation_id,
                 like_pattern,
-                *token_indexes,
-                len(token_indexes),
+                *unique_indexes,
             ]
             try:
                 return self._search_matching(
