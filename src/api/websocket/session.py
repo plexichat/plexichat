@@ -110,7 +110,16 @@ if remaining < 0 then
 end
 -- Never leave the counter without an expiry, even when DECR re-created it.
 redis.call('EXPIRE', KEYS[2], %d)
-return redis.call('SREM', KEYS[3], ARGV[1])
+-- The SREM count is NOT the teardown's success signal. A cross-worker
+-- RESUME (``_valkey_drop_connection_member``), the registry write cap or a
+-- ghost-lease prune can already have removed this member, so SREM returns 0
+-- even though the guard passed and the info hash/counter were just released.
+-- Reporting that 0 as failure made ``remove_connection`` retain local
+-- ownership forever (the info hash is gone, so no retry can ever pass the
+-- guard): the worker's ``_connections`` registry then grew until it hit the
+-- total-connection ceiling. The guard passing means the release is complete.
+redis.call('SREM', KEYS[3], ARGV[1])
+return 1
 """ % TOTAL_CONNECTIONS_STATS_TTL_S
 
 
