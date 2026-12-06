@@ -12,6 +12,7 @@ import socket
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
@@ -101,6 +102,24 @@ def _validate_accent_color(value: str) -> Optional[str]:
     if len(text) > MAX_ACCENT_COLOR_LENGTH or not _ACCENT_COLOR_RE.fullmatch(text):
         raise ValueError("accent_color must be a #RRGGBB hex colour")
     return text.lower()
+
+
+def _validate_timezone(value: str) -> str:
+    """Validate an IANA time zone name against the system tz database.
+
+    The value is stored verbatim and later handed to client-side date
+    formatting, so it must be a real zone identifier (``Europe/London``), not a
+    fixed offset or a free-form label. ``zoneinfo`` resolves keys relative to
+    ``TZPATH`` and refuses path-like names itself; an unknown zone raises
+    ``ZoneInfoNotFoundError`` (a ``KeyError``), which is normalised to
+    ``ValueError`` so both profile-update routes map the refusal to 400.
+    Empty values never reach here: they mean "clear".
+    """
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown timezone: {value}") from exc
+    return value
 
 
 class _Unset(Enum):
@@ -535,6 +554,8 @@ class ProfileManager:
 
         if timezone is not None:
             timezone = _bounded_text(timezone, "timezone", self.MAX_TIMEZONE_LENGTH)
+            if timezone:
+                timezone = _validate_timezone(timezone)
             timezone = timezone if timezone else None
             if timezone != current.get("timezone"):
                 sets.append("timezone = ?")
