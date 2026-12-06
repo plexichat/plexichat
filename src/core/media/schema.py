@@ -97,6 +97,11 @@ CREATE INDEX IF NOT EXISTS idx_media_file_hashes_phash
 
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_media_files_uploaded_by ON media_files(uploaded_by);
+-- Every attachment URL is keyed by the stored object basename, so the serve
+-- path, its per-file access check and batch attachment hydration all resolve
+-- media_files by filename. Without this index each of those lookups scanned
+-- the whole table, which only grows (soft-deleted rows are retained).
+CREATE INDEX IF NOT EXISTS idx_media_files_filename ON media_files(filename);
 CREATE INDEX IF NOT EXISTS idx_media_files_content_type ON media_files(content_type);
 CREATE INDEX IF NOT EXISTS idx_media_files_storage_backend ON media_files(storage_backend);
 CREATE INDEX IF NOT EXISTS idx_media_files_scan_status ON media_files(scan_status);
