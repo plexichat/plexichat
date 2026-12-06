@@ -9,6 +9,9 @@ from src.server.config_loader import (
     _apply_float,
     _apply_int,
     _as_bool,
+    _enforce_literal_guard,
+    _note,
+    drain_early_messages,
 )
 
 
@@ -149,3 +152,39 @@ class TestApplyEnvOverrides:
         valkey = config.get("valkey")
         assert valkey["enabled"] is False
         assert valkey["port"] == 6380
+
+
+class TestEarlyLogQueue:
+    """Config loading runs before ``setup_logging``.
+
+    ``utils.logger`` raises "Logger not configured" until ``logger.setup()``
+    runs, so a message logged from the config loader used to abort startup: the
+    literal-secret guard warning was enough to crash the server at boot. Lines
+    are queued and replayed once logging is live.
+    """
+
+    def test_invalid_env_override_is_queued(self, fresh_config, monkeypatch):
+        drain_early_messages()
+        monkeypatch.setenv("POSTGRES_PORT", "not-an-int")
+
+        _apply_env_overrides()
+
+        messages = drain_early_messages()
+        assert any("Invalid POSTGRES_PORT value" in text for _, text in messages)
+        assert all(level == "warning" for level, _ in messages)
+
+    def test_draining_empties_the_queue(self):
+        drain_early_messages()
+        _note("info", "queued before logging")
+
+        assert drain_early_messages() == [("info", "queued before logging")]
+        assert drain_early_messages() == []
+
+    def test_literal_guard_reports_through_the_queue(self, fresh_config):
+        drain_early_messages()
+        config.set("rate_limiting", {"bypass_secret": "a-literal-secret"})
+
+        _enforce_literal_guard()
+
+        messages = [text for _, text in drain_early_messages()]
+        assert any("Literal secret values found" in text for text in messages)

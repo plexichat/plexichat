@@ -9,16 +9,37 @@ import os
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import utils.config as config
-import utils.logger as logger
 
 from src.runtime_paths import (
     config_base_dir,
     config_file_candidates,
     harden_loaded_config,
 )
+
+
+# ``setup_config`` runs before ``setup_logging`` (the log directory and level
+# come from the config it loads), so anything it reports -- an ignored env
+# override, a literal secret, an unreadable node overlay -- cannot go through
+# ``utils.logger`` yet: that raises "Logger not configured" until
+# ``logger.setup()`` runs, which turned a startup warning into a crash at
+# boot. Queue the lines here and let the caller flush them once logging is
+# live, exactly like the CLI's own ``early_logs`` buffer.
+_early_messages: List[Tuple[str, str]] = []
+
+
+def _note(level: str, message: str) -> None:
+    """Queue a log line emitted before the logger has been configured."""
+    _early_messages.append((level, message))
+
+
+def drain_early_messages() -> List[Tuple[str, str]]:
+    """Return and clear the lines queued before logging was configured."""
+    messages = list(_early_messages)
+    _early_messages.clear()
+    return messages
 
 
 def _as_bool(raw: str) -> bool:
@@ -64,13 +85,13 @@ def _apply_int(
     try:
         value = int(raw)
     except ValueError:
-        logger.warning(f"Invalid {env_name} value: {raw}")
+        _note("warning", f"Invalid {env_name} value: {raw}")
         return False
     if min_value is not None and value < min_value:
-        logger.warning(f"Invalid {env_name} value: {raw} (must be >= {min_value})")
+        _note("warning", f"Invalid {env_name} value: {raw} (must be >= {min_value})")
         return False
     if max_value is not None and value > max_value:
-        logger.warning(f"Invalid {env_name} value: {raw} (must be <= {max_value})")
+        _note("warning", f"Invalid {env_name} value: {raw} (must be <= {max_value})")
         return False
     target[key] = value
     return True
@@ -94,7 +115,7 @@ def _apply_float(target: dict, key: str, raw: Optional[str], env_name: str) -> b
     try:
         target[key] = float(raw)
     except ValueError:
-        logger.warning(f"Invalid {env_name} value: {raw}")
+        _note("warning", f"Invalid {env_name} value: {raw}")
         return False
     return True
 
@@ -356,8 +377,9 @@ def _apply_database_env_overrides() -> None:
         ]:
             pool_config["validation_query"] = db_pool_validation_query
         else:
-            logger.warning(
-                f"Blocked potentially unsafe DB_POOL_VALIDATION_QUERY: {db_pool_validation_query}"
+            _note(
+                "warning",
+                f"Blocked potentially unsafe DB_POOL_VALIDATION_QUERY: {db_pool_validation_query}",
             )
             pool_config["validation_query"] = "SELECT 1"
 
@@ -582,10 +604,10 @@ def _validate_fleet_config() -> None:
     try:
         replicas = int(raw)
     except (TypeError, ValueError):
-        logger.warning(f"Ignoring invalid BACKEND_REPLICAS={raw!r} (must be an int)")
+        _note("warning", f"Ignoring invalid BACKEND_REPLICAS={raw!r} (must be an int)")
         return
     if replicas <= 0:
-        logger.warning(f"BACKEND_REPLICAS={replicas} is not positive; using 1")
+        _note("warning", f"BACKEND_REPLICAS={replicas} is not positive; using 1")
         return
     if replicas > 1:
         try:
@@ -595,12 +617,12 @@ def _validate_fleet_config() -> None:
         except Exception:
             available = False
         if not available:
-            logger.warning(
-                "BACKEND_REPLICAS=%d but Valkey is unavailable: cross-worker "
-                "events, shared sessions, rate limiting and Snowflake leases "
-                "will be process-local (real-time divergence, per-worker rate "
-                "limits). Enable Valkey before scaling.",
-                replicas,
+            _note(
+                "warning",
+                f"BACKEND_REPLICAS={replicas} but Valkey is unavailable: "
+                "cross-worker events, shared sessions, rate limiting and "
+                "Snowflake leases will be process-local (real-time divergence, "
+                "per-worker rate limits). Enable Valkey before scaling.",
             )
 
 
@@ -629,13 +651,13 @@ def _apply_valkey_snapshot() -> None:
         snapshot = fetch_snapshot(client, sign_key=sign_key)
         if snapshot is not None:
             config.merge_overlay(snapshot.doc)
-            logger.info(
-                "Applied authoritative config snapshot v%d (sha=%s)",
-                snapshot.version,
-                snapshot.sha[:12],
+            _note(
+                "info",
+                f"Applied authoritative config snapshot v{snapshot.version} "
+                f"(sha={snapshot.sha[:12]})",
             )
     except Exception as exc:  # pragma: no cover - defensive
-        logger.warning(f"Config snapshot load skipped: {exc}")
+        _note("warning", f"Config snapshot load skipped: {exc}")
 
 
 def _enforce_literal_guard() -> None:
@@ -645,16 +667,25 @@ def _enforce_literal_guard() -> None:
         from utils.secretrefs import enforce_literal_guard
         from utils.secretrefs.base import SecretResolutionError
     except Exception as exc:  # pragma: no cover - defensive
-        logger.warning(f"Literal-secret guard unavailable: {exc}")
+        _note("warning", f"Literal-secret guard unavailable: {exc}")
         return
     document = config.get_all()
+
+    class _QueuedWarning:
+        """Route the guard's own warnings into the pre-logging queue."""
+
+        def warning(self, message: str, *args: object, **kwargs: object) -> None:
+            _note("warning", message % args if args else message)
+
     try:
-        enforce_literal_guard(document, production=is_production(document))
+        enforce_literal_guard(
+            document, production=is_production(document), logger=_QueuedWarning()
+        )
     except SecretResolutionError:
         # Production misconfiguration must abort startup.
         raise
     except Exception as exc:  # pragma: no cover - defensive
-        logger.warning(f"Literal-secret guard skipped: {exc}")
+        _note("warning", f"Literal-secret guard skipped: {exc}")
 
 
 def _apply_node_overlay(config_path: str) -> None:
@@ -678,8 +709,8 @@ def _apply_node_overlay(config_path: str) -> None:
         with open(overlay_path, "rb") as handle:
             overlay = config.safe_load_bounded(handle)
     except Exception as exc:
-        logger.warning(f"Ignoring unreadable config overlay {overlay_path}: {exc}")
+        _note("warning", f"Ignoring unreadable config overlay {overlay_path}: {exc}")
         return
     if isinstance(overlay, dict) and overlay:
         config.merge_overlay(overlay)
-        logger.info(f"Applied config overlay: {overlay_path}")
+        _note("info", f"Applied config overlay: {overlay_path}")

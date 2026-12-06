@@ -28,7 +28,7 @@ import utils.config as config
 import utils.validator as validator
 
 from src.server.lifecycle import PlexichatServer, VERSION
-from src.server.config_loader import setup_config
+from src.server.config_loader import drain_early_messages, setup_config
 from src.server.security_checks import _check_security_keys
 from src.server.initializer import initialize_modules
 from src.bootstrap.logging_setup import setup_logging
@@ -461,6 +461,11 @@ def _run_startup(
         early_logs.append(
             ("info", f"Config loaded from auto-detected path: {config_path}")
         )
+
+    # Config loading happens before ``setup_logging`` (the log level and
+    # directory come from the config), so anything it reported was queued
+    # instead of logged. Replay those lines with the rest of the early output.
+    early_logs.extend(drain_early_messages())
 
     host = args.host or os.getenv(
         "HOST", config.get("server", {}).get("host", "127.0.0.1")
