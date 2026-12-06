@@ -107,10 +107,7 @@ def test_list_counts_only_page_rows_without_whole_table_group_by():
     # to the (already user-filtered, LIMIT-clamped) page rows.
     sql = " ".join(db.queries[-1].split()).lower()
     assert "group by conversation_id" not in sql
-    assert (
-        "(select count(*) from msg_participants where conversation_id = c.id)"
-        in sql
-    )
+    assert "(select count(*) from msg_participants where conversation_id = c.id)" in sql
     assert "as participant_count" in sql
 
 

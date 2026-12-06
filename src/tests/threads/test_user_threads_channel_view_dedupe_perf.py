@@ -105,9 +105,18 @@ def test_permission_resolution_is_independent_of_row_count_per_channel():
 
 def test_distinct_channels_get_distinct_verdicts_and_one_resolution_each():
     rows = (
-        [_row(30_000 + i, ThreadType.PUBLIC.value, channel_id=1, server_id=5) for i in range(3)]
-        + [_row(31_000 + i, ThreadType.PUBLIC.value, channel_id=2, server_id=5) for i in range(3)]
-        + [_row(32_000 + i, ThreadType.PUBLIC.value, channel_id=1, server_id=9) for i in range(3)]
+        [
+            _row(30_000 + i, ThreadType.PUBLIC.value, channel_id=1, server_id=5)
+            for i in range(3)
+        ]
+        + [
+            _row(31_000 + i, ThreadType.PUBLIC.value, channel_id=2, server_id=5)
+            for i in range(3)
+        ]
+        + [
+            _row(32_000 + i, ThreadType.PUBLIC.value, channel_id=1, server_id=9)
+            for i in range(3)
+        ]
     )
     # Channel 2 on server 5 is denied; the other two (server, channel) pairs pass.
     mgr, servers = _manager(rows, granted={(5, 1), (9, 1)})

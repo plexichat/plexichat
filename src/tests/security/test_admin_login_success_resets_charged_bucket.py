@@ -77,9 +77,7 @@ def _prepare(monkeypatch):
 @pytest.mark.security
 @pytest.mark.unit
 @pytest.mark.parametrize("source", ["unknown", "", None, "not-an-ip"])
-def test_successful_login_resets_the_same_per_ip_bucket_it_charged(
-    monkeypatch, source
-):
+def test_successful_login_resets_the_same_per_ip_bucket_it_charged(monkeypatch, source):
     _prepare(monkeypatch)
     charged: list[str] = []
     reset: list[str] = []

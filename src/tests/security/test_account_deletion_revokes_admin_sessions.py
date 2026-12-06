@@ -139,8 +139,6 @@ def test_frozen_account_admin_session_is_rejected_at_validation(db, auth_manager
 
     # Mimic the re-freeze/legacy-worker state: the auth account is frozen but
     # the admin session row was not retired.
-    db.execute(
-        "UPDATE auth_users SET deletion_status = 'frozen' WHERE id = ?", (uid,)
-    )
+    db.execute("UPDATE auth_users SET deletion_status = 'frozen' WHERE id = ?", (uid,))
     assert _admin_session_count(db, admin_id) == 1
     assert validate_session(db, token) is None

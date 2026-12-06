@@ -90,7 +90,9 @@ def test_middleware_sinks_do_not_leak_trailing_slash_webhook_token():
             "src.api.middleware.logging._log_warning",
             side_effect=captured_logs.append,
         ),
-        patch("src.api.middleware.logging._log_error", side_effect=captured_logs.append),
+        patch(
+            "src.api.middleware.logging._log_error", side_effect=captured_logs.append
+        ),
         patch(
             "src.api.middleware.logging._submit_server_telemetry",
             side_effect=_capture_telemetry,

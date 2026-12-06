@@ -82,10 +82,7 @@ class _Unread(UnreadMixin):
 
 def _seed(conn: sqlite3.Connection, *, zero_rows: int, active_rows: int) -> None:
     """History rows that contribute nothing, then the live unread set."""
-    rows = [
-        (index + 1, _USER, index + 1, 0, 0, 1)
-        for index in range(zero_rows)
-    ]
+    rows = [(index + 1, _USER, index + 1, 0, 0, 1) for index in range(zero_rows)]
     rows += [
         (zero_rows + index + 1, _USER, zero_rows + index + 1, 2, 1, 1)
         for index in range(active_rows)

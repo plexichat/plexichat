@@ -60,6 +60,7 @@ def _profile(uid: int) -> dict:
         "pronouns": "they/them",
         "location": "Secret Location",
         "timezone": "Secret/Zone",
+        "accent_color": "#112233",
         "created_at": 1,
         "updated_at": 1,
     }
@@ -136,6 +137,8 @@ async def test_visibility_tightening_is_reflected_after_settings_invalidation(en
     assert first["profile"]["location"] == "Secret Location"
     assert first["profile"]["bio"] == "private bio"
     assert first["profile"]["custom_status_text"] == "private status"
+    # Full-profile viewers see the accent color, like pronouns.
+    assert first["profile"]["accent_color"] == "#112233"
 
     # The owner tightens visibility; the settings write path invalidates by int.
     env.settings.values[(OWNER, "profile_visibility")] = "private"
@@ -147,6 +150,7 @@ async def test_visibility_tightening_is_reflected_after_settings_invalidation(en
     assert "location" not in after["profile"]
     assert "timezone" not in after["profile"]
     assert "pronouns" not in after["profile"]
+    assert "accent_color" not in after["profile"]
     assert "bio" not in after["profile"]
     assert "custom_status_text" not in after["profile"]
 
@@ -167,6 +171,8 @@ async def test_visibility_cache_key_agrees_with_invalidation_key(env):
     viewer = _token(VIEWER)
     limited = await profiles_routes.get_user_profile(owner_param, current_user=viewer)
     assert "location" not in limited["profile"]
+    # The limited projection withholds the accent color too (pronouns precedent).
+    assert "accent_color" not in limited["profile"]
 
     env.settings.values[(OWNER, "profile_visibility")] = "everyone"
     profiles_routes.invalidate_profile_visibility_cache(OWNER)

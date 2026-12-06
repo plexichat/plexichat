@@ -73,9 +73,7 @@ def _setup_from_file(licensing_module, license_file, public_key):
     )
 
 
-def test_replaced_license_file_reaches_running_process(
-    licensing_state, tmp_path
-):
+def test_replaced_license_file_reaches_running_process(licensing_state, tmp_path):
     licensing_module = licensing_state
     private_key, public_key = generate_keypair()
     license_file = tmp_path / "license.json"
@@ -120,9 +118,7 @@ def test_invalid_replacement_revokes_entitlements(licensing_state, tmp_path):
     assert licensing_module.is_free_tier() is True
 
 
-def test_in_memory_apply_is_not_clobbered_by_source_check(
-    licensing_state, tmp_path
-):
+def test_in_memory_apply_is_not_clobbered_by_source_check(licensing_state, tmp_path):
     licensing_module = licensing_state
     private_key, public_key = generate_keypair()
     license_file = tmp_path / "license.json"

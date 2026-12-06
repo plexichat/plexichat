@@ -59,9 +59,7 @@ def test_page_cache_write_falls_back_to_l1_when_shared_write_fails(monkeypatch):
     messages = _messages(2)
     retrieval._cache_message_payloads(messages)
 
-    assert l1_writes == [
-        (f"msg:obj:{m.id}", retrieval._MSG_OBJ_TTL) for m in messages
-    ]
+    assert l1_writes == [(f"msg:obj:{m.id}", retrieval._MSG_OBJ_TTL) for m in messages]
 
 
 def test_empty_page_does_not_touch_the_cache(monkeypatch):
@@ -73,7 +71,9 @@ def test_empty_page_does_not_touch_the_cache(monkeypatch):
     retrieval._cache_message_payloads([])
 
 
-def test_listing_batches_message_payload_writes(messaging_manager, two_users, monkeypatch):
+def test_listing_batches_message_payload_writes(
+    messaging_manager, two_users, monkeypatch
+):
     user1, user2 = two_users
     dm = messaging_manager.create_dm(user1.id, user2.id)
     sent = [messaging_manager.send_message(user1.id, dm.id, f"m{i}") for i in range(3)]

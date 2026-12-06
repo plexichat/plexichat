@@ -90,9 +90,7 @@ async def create_reminder(
     except (ValueError, PermissionError):
         # Same existence-oracle contract as bookmarks: nonexistent messages
         # and messages the caller cannot read are indistinguishable.
-        logger.debug(
-            "Reminder create denied for user %s", current_user.user_id
-        )
+        logger.debug("Reminder create denied for user %s", current_user.user_id)
         raise _error(404, "Message not found")
     except Exception:
         logger.error(

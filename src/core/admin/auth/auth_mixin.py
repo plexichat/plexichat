@@ -59,8 +59,7 @@ def _stored_hash_is_argon2(password_hash: Any) -> bool:
 # Argon2 verifications a wrong-password attempt pays (one per configured
 # pepper). A constant avoids building the ballast at runtime.
 _DUMMY_ADMIN_PASSWORD_HASH = (
-    "$plexichat$pepper-v1$pid=timing-dummy$"
-    "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
+    "$plexichat$pepper-v1$pid=timing-dummy$$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
 )
 
 

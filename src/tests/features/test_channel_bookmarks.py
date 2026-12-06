@@ -146,10 +146,9 @@ class TestService:
 
         assert svc.remove_bookmark(setup["member"].id, setup["first"].id) is True
         assert svc.remove_bookmark(setup["member"].id, setup["first"].id) is False
-        assert [
-            row["channel_id"]
-            for row in svc.list_bookmarks(setup["owner"].id)
-        ] == [setup["first"].id]
+        assert [row["channel_id"] for row in svc.list_bookmarks(setup["owner"].id)] == [
+            setup["first"].id
+        ]
 
 
 class TestRoutes:
@@ -189,9 +188,7 @@ class TestRoutes:
         assert again.status_code == 200, again.text
         assert again.json()["removed"] is False
 
-    def test_unknown_and_unviewable_channels_are_404(
-        self, test_client, shortcut_setup
-    ):
+    def test_unknown_and_unviewable_channels_are_404(self, test_client, shortcut_setup):
         setup = shortcut_setup
         outsider_headers = _headers(setup["outsider_token"])
         member_headers = _headers(setup["member_token"])
@@ -217,9 +214,7 @@ class TestRoutes:
             json={"channel_id": str(setup["first"].id)},
             headers=_headers(setup["owner_token"]),
         )
-        listed = test_client.get(
-            BOOKMARKS_URL, headers=_headers(setup["member_token"])
-        )
+        listed = test_client.get(BOOKMARKS_URL, headers=_headers(setup["member_token"]))
         assert listed.status_code == 200, listed.text
         assert listed.json()["bookmarks"] == []
 

@@ -172,9 +172,7 @@ def test_unproven_channel_falls_back_to_singular_check(monkeypatch):
     kept = _filter(monkeypatch, servers, rows)
 
     assert [n.id for n in kept] == [1, 2]
-    assert servers.has_permission_calls == [
-        (_USER, _SERVER, "channels.view", unproven)
-    ]
+    assert servers.has_permission_calls == [(_USER, _SERVER, "channels.view", unproven)]
 
 
 def test_malformed_channel_ids_are_never_bound_or_trusted(monkeypatch):

@@ -52,11 +52,11 @@ class _FakePresence:
             updated_at=100,
         )
 
-    def set_custom_status(self, user_id, text, emoji):
-        self.custom_status_calls.append((user_id, text, emoji))
+    def set_custom_status(self, user_id, text, emoji, expires_at=None):
+        self.custom_status_calls.append((user_id, text, emoji, expires_at))
 
     def clear_custom_status(self, user_id):
-        self.custom_status_calls.append((user_id, None, None))
+        self.custom_status_calls.append((user_id, None, None, None))
 
 
 class _Conn:
@@ -160,6 +160,48 @@ async def test_real_write_reuses_its_presence_without_second_read():
 
     assert len(presence.set_status_calls) == 1
     assert presence.get_presence_calls == []
+
+
+@pytest.mark.asyncio
+async def test_custom_status_expiry_is_persisted_and_broadcast():
+    """A preset expiry reaches both the stored row and the fan-out frame."""
+    import time
+
+    handler, presence, _clock = _handler()
+    before = int(time.time() * 1000)
+
+    await handler.handle_presence_update(
+        _Conn(),
+        {
+            "status": "dnd",
+            "custom_status": "Busy",
+            "custom_status_expiry": "1h",
+        },
+    )
+
+    stored = presence.custom_status_calls[0]
+    assert stored[1] == "Busy"
+    assert before + 60 * 60 * 1000 <= stored[3]
+    assert stored[3] <= int(time.time() * 1000) + 60 * 60 * 1000
+    dispatched = handler._dispatch_presence_to_friends.await_args
+    assert dispatched.args[4] == stored[3]
+
+
+@pytest.mark.asyncio
+async def test_invalid_custom_status_expiry_closes_the_frame():
+    handler, presence, _clock = _handler()
+
+    _op, _data, close = await handler.handle_presence_update(
+        _Conn(),
+        {
+            "status": "online",
+            "custom_status": "Busy",
+            "custom_status_expiry": "1w",
+        },
+    )
+
+    assert close is not None
+    assert presence.custom_status_calls == []
 
 
 def test_status_memo_is_bounded_under_distinct_user_flood():

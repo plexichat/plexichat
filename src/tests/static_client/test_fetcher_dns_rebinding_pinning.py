@@ -82,9 +82,7 @@ def test_initial_asset_fetch_connects_to_approved_address(monkeypatch, local_ser
     # connected to the gate-approved address. Scalar checks only.
     assert written == len(b"payload")
     assert out.getvalue() == b"payload"
-    assert _Handler.seen == [
-        ("/dist.zip", f"{HOSTNAME}:{local_server}")
-    ]
+    assert _Handler.seen == [("/dist.zip", f"{HOSTNAME}:{local_server}")]
 
 
 def test_redirect_hop_is_pinned_to_its_approved_address(monkeypatch, local_server):
@@ -104,9 +102,7 @@ def test_redirect_hop_is_pinned_to_its_approved_address(monkeypatch, local_serve
 def test_adapter_pins_host_and_https_sni_to_gate_values():
     from requests import Request
 
-    adapter = fetcher._PinnedHTTPAdapter(
-        address="93.184.216.34", hostname=HOSTNAME
-    )
+    adapter = fetcher._PinnedHTTPAdapter(address="93.184.216.34", hostname=HOSTNAME)
     captured = {}
 
     def capture(**kwargs):

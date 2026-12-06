@@ -92,9 +92,7 @@ def _gate(monkeypatch):
 def test_message_report_counts_collapse_repeated_polls(monkeypatch):
     gate_calls = _gate(monkeypatch)
     reports = _FakeReports()
-    monkeypatch.setattr(
-        moderation_routes, "_get_reports_module", lambda: reports
-    )
+    monkeypatch.setattr(moderation_routes, "_get_reports_module", lambda: reports)
 
     first = asyncio.run(moderation_routes.get_message_report_counts(_req()))
     second = asyncio.run(moderation_routes.get_message_report_counts(_req()))
@@ -110,9 +108,7 @@ def test_message_report_counts_collapse_repeated_polls(monkeypatch):
 def test_user_and_message_counts_do_not_share_a_value(monkeypatch):
     _gate(monkeypatch)
     reports = _FakeReports()
-    monkeypatch.setattr(
-        moderation_routes, "_get_reports_module", lambda: reports
-    )
+    monkeypatch.setattr(moderation_routes, "_get_reports_module", lambda: reports)
 
     message = asyncio.run(moderation_routes.get_message_report_counts(_req()))
     user = asyncio.run(moderation_routes.get_user_report_counts(_req()))

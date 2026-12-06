@@ -76,7 +76,9 @@ def test_expired_downloaded_export_is_swept_and_file_deleted(
     db = dsar_setup
     req_id = int(time.time_ns() % 10**12) + 7
     past = int(time.time()) - 100
-    f = _insert_export(db, dsar_export_root, seeded_user, req_id, "downloaded", past - 10)
+    f = _insert_export(
+        db, dsar_export_root, seeded_user, req_id, "downloaded", past - 10
+    )
 
     DSARHarvester(db)._cleanup_expired()
 

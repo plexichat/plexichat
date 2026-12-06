@@ -845,17 +845,13 @@ class VoiceHandler:
                     if self._servers.get_channel(channel_id, member_user_id):
                         viewers.append(member_user_id)
                 except Exception as member_error:
-                    logger.debug(
-                        f"voice state visibility check failed: {member_error}"
-                    )
+                    logger.debug(f"voice state visibility check failed: {member_error}")
                     continue
 
             _voice_audience_cache.put(cache_key, viewers)
 
         visible_user_ids = (
-            viewers
-            if include_self
-            else [uid for uid in viewers if uid != user_id]
+            viewers if include_self else [uid for uid in viewers if uid != user_id]
         )
 
         return _exclude_blocked_voice_recipients(user_id, visible_user_ids)

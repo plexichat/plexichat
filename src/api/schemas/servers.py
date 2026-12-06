@@ -193,10 +193,12 @@ class ChannelResponse(BaseModel):
     # indefinite mute / no mute; builders that do not know the caller's
     # override leave the defaults (unmuted).
     notification_muted: bool = Field(
-        False, description="Whether notifications are muted for the caller in this channel"
+        False,
+        description="Whether notifications are muted for the caller in this channel",
     )
     notification_muted_until: Optional[int] = Field(
-        None, description="Mute expiry timestamp (ms since epoch), or null when indefinite/unmuted"
+        None,
+        description="Mute expiry timestamp (ms since epoch), or null when indefinite/unmuted",
     )
 
     # Optional fields for DM support
@@ -249,6 +251,7 @@ class ChannelTopicHistoryEntryResponse(BaseModel):
 
 class PresenceResponse(BaseModel):
     """Presence information."""
+
     model_config = ConfigDict(from_attributes=True)
     status: str = Field(
         "offline", description="User status: online, idle, dnd, offline"

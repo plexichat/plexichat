@@ -65,9 +65,7 @@ class _GenerationDB:
                 and self.row.get("claimed_at") is not None
                 and self.row["claimed_at"] <= params[0]
             ):
-                self.row.update(
-                    status="approved", claimed_at=None, claim_token=None
-                )
+                self.row.update(status="approved", claimed_at=None, claim_token=None)
                 return _Cursor(1)
             return _Cursor(0)
 
@@ -87,20 +85,14 @@ class _GenerationDB:
         # Completion: only the claim owner may resolve the row.
         if "set status = 'ready'" in text:
             token = params[-1]
-            if (
-                self.row["status"] == "generating"
-                and self.row["claim_token"] == token
-            ):
+            if self.row["status"] == "generating" and self.row["claim_token"] == token:
                 self.row.update(status="ready", claimed_at=None, claim_token=None)
                 return _Cursor(1)
             return _Cursor(0)
 
         if "set status = 'failed'" in text:
             token = params[-1]
-            if (
-                self.row["status"] == "generating"
-                and self.row["claim_token"] == token
-            ):
+            if self.row["status"] == "generating" and self.row["claim_token"] == token:
                 self.row.update(status="failed", claim_token=None)
                 return _Cursor(1)
             return _Cursor(0)
@@ -175,9 +167,7 @@ def _install_fakes(monkeypatch):
     monkeypatch.setattr(collector_mod, "DataCollector", _Collector)
     monkeypatch.setattr(export_formats_mod, "ExportFormatGenerator", _Generator)
     monkeypatch.setattr(manager_mod, "assert_export_ready", lambda *a, **k: None)
-    monkeypatch.setattr(
-        manager_mod, "build_json_envelope_bytes", lambda *a, **k: b"{}"
-    )
+    monkeypatch.setattr(manager_mod, "build_json_envelope_bytes", lambda *a, **k: b"{}")
     monkeypatch.setattr(audit_log_mod, "DSARLog", _FakeLog)
 
 
@@ -190,7 +180,9 @@ def _harvester(db):
 
 
 def test_expired_generation_claim_is_reclaimed():
-    db = _GenerationDB(_row(claimed_at=NOW - hv.DSARHarvester.GENERATION_LEASE_SECONDS - 1))
+    db = _GenerationDB(
+        _row(claimed_at=NOW - hv.DSARHarvester.GENERATION_LEASE_SECONDS - 1)
+    )
 
     hv.DSARHarvester(db, {"harvester": {}})._reclaim_expired_generation_claims(NOW)
 
@@ -240,9 +232,7 @@ def test_late_worker_cannot_complete_a_reclaimed_row(monkeypatch):
     def sibling_reclaims():
         # While this worker is collecting PII its lease lapses and a
         # sibling reclaims the row under a fresh owner token.
-        db.row.update(
-            status="generating", claimed_at=NOW, claim_token="sibling-token"
-        )
+        db.row.update(status="generating", claimed_at=NOW, claim_token="sibling-token")
 
     db.on_collect = sibling_reclaims
     _harvester(db)._process_request(

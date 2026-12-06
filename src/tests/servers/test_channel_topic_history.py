@@ -120,14 +120,10 @@ class TestReadTopicHistory:
 
 
 class TestTopicHistoryBounds:
-    def test_stored_history_is_pruned_to_bound(
-        self, fresh_server_tuple, monkeypatch
-    ):
+    def test_stored_history_is_pruned_to_bound(self, fresh_server_tuple, monkeypatch):
         server, owner, servers = fresh_server_tuple
         channel = servers.create_channel(owner.id, server.id, "topic-history")
-        monkeypatch.setattr(
-            channel_handler_module, "MAX_TOPIC_HISTORY_ENTRIES", 5
-        )
+        monkeypatch.setattr(channel_handler_module, "MAX_TOPIC_HISTORY_ENTRIES", 5)
 
         for index in range(8):
             servers.update_channel(owner.id, channel.id, topic=f"topic-{index}")

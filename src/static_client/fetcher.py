@@ -299,7 +299,9 @@ def _fetch_pinned(url: str, hostname: str, address: str, **kwargs: Any) -> Any:
     if not any(name.lower() == "host" for name in headers):
         parsed = urlparse(url)
         host_header = (
-            f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+            f"[{hostname}]"
+            if ":" in hostname and not hostname.startswith("[")
+            else hostname
         )
         try:
             port = parsed.port

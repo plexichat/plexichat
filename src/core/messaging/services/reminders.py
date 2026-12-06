@@ -100,9 +100,7 @@ def resolve_due_at_ms(
     elif preset == "tomorrow":
         now_dt = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
         tomorrow = now_dt.date().toordinal() + 1
-        due_dt = datetime.fromordinal(tomorrow).replace(
-            hour=9, tzinfo=timezone.utc
-        )
+        due_dt = datetime.fromordinal(tomorrow).replace(hour=9, tzinfo=timezone.utc)
         due_ms = int(due_dt.timestamp() * 1000)
     else:
         raise InvalidDueError("preset or due_at is required")
@@ -217,9 +215,7 @@ class ReminderService:
             msg_row["conversation_id"] if isinstance(msg_row, dict) else msg_row[0]
         )
         # Raises PermissionError for non-participants / no live read grant.
-        self._access_svc._ensure_bookmark_access(
-            user_id, message_id, conversation_id
-        )
+        self._access_svc._ensure_bookmark_access(user_id, message_id, conversation_id)
 
         count_row = self._db.fetch_one(
             "SELECT COUNT(*) as count FROM user_reminders WHERE user_id = ?",
@@ -256,9 +252,7 @@ class ReminderService:
         )
         return self._serialize(row, now_ms) if row else {}
 
-    def list_reminders(
-        self, user_id: int, limit: int = 50
-    ) -> List[Dict[str, Any]]:
+    def list_reminders(self, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
         """List the user's own reminders, soonest due first.
 
         Rows pointing at messages the caller can no longer view (deleted,
@@ -294,15 +288,11 @@ class ReminderService:
             bulk = getattr(self._messaging, "get_messages_by_ids", None)
             if callable(bulk):
                 try:
-                    candidate = bulk(
-                        user_id, [item["message_id"] for item in results]
-                    )
+                    candidate = bulk(user_id, [item["message_id"] for item in results])
                     if isinstance(candidate, dict):
                         messages = candidate
                 except Exception as enrich_error:
-                    logger.debug(
-                        f"reminder bulk enrichment failed: {enrich_error}"
-                    )
+                    logger.debug(f"reminder bulk enrichment failed: {enrich_error}")
         read_verdicts = (
             self._access_svc._read_verdicts(
                 user_id, [item["conversation_id"] for item in results]
@@ -335,7 +325,9 @@ class ReminderService:
                         content = msg.get("content")
                     item["content_preview"] = (content or "")[:200]
                     item["author_id"] = getattr(
-                        msg, "author_id", msg.get("author_id") if isinstance(msg, dict) else None
+                        msg,
+                        "author_id",
+                        msg.get("author_id") if isinstance(msg, dict) else None,
                     )
                     item["message_created_at"] = getattr(
                         msg,
@@ -353,9 +345,11 @@ class ReminderService:
                     preview = self._direct_preview(item["message_id"])
                     if preview is None:
                         continue
-                    item["content_preview"], item["author_id"], item[
-                        "message_created_at"
-                    ] = preview
+                    (
+                        item["content_preview"],
+                        item["author_id"],
+                        item["message_created_at"],
+                    ) = preview
             except Exception as enrich_error:
                 logger.debug(f"reminder enrichment failed: {enrich_error}")
                 continue
@@ -375,8 +369,10 @@ class ReminderService:
         if not row:
             return None
         if isinstance(row, dict):
-            return (row.get("content") or "")[:200], row.get("author_id"), row.get(
-                "created_at"
+            return (
+                (row.get("content") or "")[:200],
+                row.get("author_id"),
+                row.get("created_at"),
             )
         return (row[0] or "")[:200], row[1], row[2]
 

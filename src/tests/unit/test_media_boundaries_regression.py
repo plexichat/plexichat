@@ -161,6 +161,9 @@ class TestConstantCoherence:
         assert MIN_CRF < MAX_CRF
         assert MIN_SAMPLE_RATE < MAX_SAMPLE_RATE
         assert MIN_FRAME_DURATION_MS < MAX_FRAME_DURATION_MS
+        # Exact-count guard: the all() below passes vacuously on an empty
+        # rate set, so pin the declared vocabulary size first.
+        assert len(VALID_SAMPLE_RATES) == 8
         assert all(MIN_SAMPLE_RATE <= r <= MAX_SAMPLE_RATE for r in VALID_SAMPLE_RATES)
 
     def test_embed_budget_bounds_ordered(self):

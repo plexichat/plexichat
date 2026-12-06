@@ -269,9 +269,7 @@ async def test_guild_members_use_narrow_profile_hydration(monkeypatch):
     ids = [21, 22, 21]
     auth = _ProfileBulkAuth()
 
-    flat, _, _ = await _run(
-        monkeypatch, _members(ids), auth, _BulkPresence()
-    )
+    flat, _, _ = await _run(monkeypatch, _members(ids), auth, _BulkPresence())
 
     # One narrow bulk call over distinct ids, no wide/full-object hydration.
     assert auth.profile_calls == [(21, 22)]

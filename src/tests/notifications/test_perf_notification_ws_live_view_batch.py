@@ -112,9 +112,7 @@ def test_bulk_live_view_resolves_once_per_channel_not_per_recipient(monkeypatch)
     users = list(range(100, 120))
     allowed = set(users[::2])
     servers = _BulkServers({(SERVER, CHANNEL): allowed})
-    entries = [
-        (uid, EventType.NOTIFICATION_CREATE, _frame(uid)) for uid in users
-    ]
+    entries = [(uid, EventType.NOTIFICATION_CREATE, _frame(uid)) for uid in users]
 
     recorder = _dispatch_bulk(monkeypatch, servers, entries)
 

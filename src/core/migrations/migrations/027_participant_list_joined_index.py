@@ -46,9 +46,7 @@ def up(db):
             f"ON {require_identifier(table, 'table name')} "
             f"({', '.join(require_identifier(col, 'column name') for col in columns)})"
         )
-    logger.info(
-        "Migration 027: created %d participant-list index(es)", len(INDEXES)
-    )
+    logger.info("Migration 027: created %d participant-list index(es)", len(INDEXES))
 
 
 def down(db):

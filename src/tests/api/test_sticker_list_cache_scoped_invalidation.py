@@ -88,7 +88,10 @@ def test_scoped_invalidation_keeps_other_server_warm(counting_stickers):
 
     _invalidate_sticker_list_cache(_SERVER_A)
 
-    assert mem_cache_matching_keys(f"{_STICKERS_LIST_CACHE_PREFIX}:int:{_SERVER_A}:*") == []
+    assert (
+        mem_cache_matching_keys(f"{_STICKERS_LIST_CACHE_PREFIX}:int:{_SERVER_A}:*")
+        == []
+    )
     assert mem_cache_matching_keys(f"{_STICKERS_LIST_CACHE_PREFIX}:int:{_SERVER_B}:*")
 
     # A stays evicted (recomputed once); B is still served from cache.

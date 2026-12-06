@@ -143,8 +143,7 @@ def test_distinct_ips_are_not_merged_by_single_flight() -> None:
 def test_production_ip_block_verdict_carries_single_flight() -> None:
     """Pin the decorator flag the committed-tree verdict guard requires."""
     source = (
-        Path(__file__).resolve().parents[2]
-        / "core/auth/managers/ip_blacklist.py"
+        Path(__file__).resolve().parents[2] / "core/auth/managers/ip_blacklist.py"
     ).read_text(encoding="utf-8")
     tree = ast.parse(source)
     for node in ast.walk(tree):
@@ -157,9 +156,7 @@ def test_production_ip_block_verdict_carries_single_flight() -> None:
             ):
                 continue
             kwargs = {
-                kw.arg: kw.value.value
-                if isinstance(kw.value, ast.Constant)
-                else None
+                kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else None
                 for kw in deco.keywords
             }
             assert kwargs.get("ttl") == 300

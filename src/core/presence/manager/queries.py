@@ -88,21 +88,13 @@ class OnlineQueryMixin(PresenceManagerBase):
             present: List[int] = []
             for start in range(0, len(candidates), _ONLINE_LEASE_CHUNK):
                 chunk = candidates[start : start + _ONLINE_LEASE_CHUNK]
-                flags = cls._smismember_chunk(
-                    client, [str(uid) for uid in chunk]
-                )
-                present.extend(
-                    uid for uid, flag in zip(chunk, flags) if flag
-                )
+                flags = cls._smismember_chunk(client, [str(uid) for uid in chunk])
+                present.extend(uid for uid, flag in zip(chunk, flags) if flag)
             return present
 
         sismember = getattr(client, "sismember", None)
         if callable(sismember):
-            return [
-                uid
-                for uid in candidates
-                if sismember(_ONLINE_USERS_KEY, str(uid))
-            ]
+            return [uid for uid in candidates if sismember(_ONLINE_USERS_KEY, str(uid))]
 
         smembers = getattr(client, "smembers", None)
         if callable(smembers):

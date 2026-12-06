@@ -518,9 +518,7 @@ def _admin_login_principal(ip: object) -> str:
         normalise_ip_address,
     )
 
-    return canonical_rate_limit_ip(
-        normalise_ip_address(ip) or INVALID_IP_PRINCIPAL
-    )
+    return canonical_rate_limit_ip(normalise_ip_address(ip) or INVALID_IP_PRINCIPAL)
 
 
 def _check_rate_limit(

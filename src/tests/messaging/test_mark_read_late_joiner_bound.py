@@ -123,9 +123,7 @@ def test_batch_mark_read_skips_pre_join_history_for_late_joiner():
 def test_batch_mark_read_bulk_skips_pre_join_history_for_late_joiner():
     repo, db = _seeded_repo()
 
-    counts = repo.batch_mark_read_bulk(
-        _USER, [(_CONV, None, 0)], timestamp=9_999
-    )
+    counts = repo.batch_mark_read_bulk(_USER, [(_CONV, None, 0)], timestamp=9_999)
 
     assert counts == {_CONV: 2}
     assert db.status_message_ids() == [10, 11]

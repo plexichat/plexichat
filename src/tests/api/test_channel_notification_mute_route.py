@@ -175,7 +175,9 @@ def test_unreadable_channel_is_404_and_not_stored(monkeypatch):
 def test_malformed_channel_id_is_400(monkeypatch):
     _patch(monkeypatch, _FakeNotifMod(), _FakeServers())
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(set_channel_mute("not-a-number", ChannelMuteRequest(muted=True), _User(7)))
+        asyncio.run(
+            set_channel_mute("not-a-number", ChannelMuteRequest(muted=True), _User(7))
+        )
     assert exc.value.status_code == 400
 
 

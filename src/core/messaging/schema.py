@@ -313,6 +313,14 @@ CREATE INDEX IF NOT EXISTS idx_msg_attachments_message ON msg_attachments(messag
 
 CREATE INDEX IF NOT EXISTS idx_msg_edit_history_message ON msg_edit_history(message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_edit_history_editor ON msg_edit_history(editor_id);
+-- Edit-history reads fetch the newest versions of one message with a LIMIT
+-- and the edit path asks for MAX(version_number) per edit. The single-column
+-- message index finds the rows but cannot provide version order, so the
+-- planner sorts the message's whole history into a temporary B-tree before
+-- the LIMIT can apply (and scans it for MAX). The composite index serves the
+-- equality filter and the version order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_msg_edit_history_message_version
+    ON msg_edit_history(message_id, version_number);
 
 CREATE INDEX IF NOT EXISTS idx_msg_dm_lookup_users ON msg_dm_lookup(user1_id, user2_id);
 

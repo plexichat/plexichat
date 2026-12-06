@@ -83,8 +83,7 @@ async def _deliver(monkeypatch, node, envelope):
 
 def _dispatched(node):
     return [
-        call.args[0]
-        for call in node.dispatcher.dispatch_remote_event.await_args_list
+        call.args[0] for call in node.dispatcher.dispatch_remote_event.await_args_list
     ]
 
 

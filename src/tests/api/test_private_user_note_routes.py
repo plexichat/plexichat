@@ -213,9 +213,7 @@ def test_delete_removes_only_callers_note(notes_env):
     assert exc.value.status_code == 404
     assert (OWNER, TARGET) in _FakeNotesService.store
 
-    resp = notes_env.delete_private_user_note(
-        str(TARGET), current_user=_token(OWNER)
-    )
+    resp = notes_env.delete_private_user_note(str(TARGET), current_user=_token(OWNER))
     assert resp.success is True
     assert (OWNER, TARGET) not in _FakeNotesService.store
 

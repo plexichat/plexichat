@@ -80,7 +80,10 @@ def test_lost_single_use_claim_revokes_family(app_manager, test_user, monkeypatc
     real_execute = app_manager._db.execute
 
     def _fake_execute(sql, params=()):
-        if "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0" in sql:
+        if (
+            "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0"
+            in sql
+        ):
             return _LostClaimCursor()
         return real_execute(sql, params)
 

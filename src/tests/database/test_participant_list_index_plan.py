@@ -51,7 +51,9 @@ BASELINE_INDEX_DDL = (
 
 # ParticipantRepository.get_all_by_conversation: equality filter, ordered by
 # join time, no LIMIT. Concrete params drive both EXPLAIN and parity checks.
-LIST_QUERY = "SELECT * FROM msg_participants WHERE conversation_id = ? ORDER BY joined_at"
+LIST_QUERY = (
+    "SELECT * FROM msg_participants WHERE conversation_id = ? ORDER BY joined_at"
+)
 LIST_PARAMS = (7,)
 
 # Other hot reads must keep their own indexes; the new leading-conversation_id
@@ -61,8 +63,7 @@ LOOKUP_QUERY = (
 )
 LOOKUP_PARAMS = (7, 9)
 IDS_QUERY = (
-    "SELECT user_id FROM msg_participants WHERE conversation_id = ? "
-    "LIMIT ? OFFSET ?"
+    "SELECT user_id FROM msg_participants WHERE conversation_id = ? LIMIT ? OFFSET ?"
 )
 IDS_PARAMS = (7, 100, 0)
 UPDATE_QUERY = (
@@ -178,7 +179,8 @@ class TestParticipantListIndex:
     def test_down_drops_only_migration_index(self, indexed_db):
         _load_migration().down(_Db(indexed_db))
         remaining = {
-            row[1] for row in indexed_db.execute("PRAGMA index_list('msg_participants')")
+            row[1]
+            for row in indexed_db.execute("PRAGMA index_list('msg_participants')")
         }
         assert INDEX_NAME not in remaining
         assert "idx_msg_participants_conv_user" in remaining

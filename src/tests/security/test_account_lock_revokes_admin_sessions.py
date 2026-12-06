@@ -43,7 +43,13 @@ def _make_admin(db, auth_manager, username, admin_id=None):
         "INSERT INTO admin_users "
         "(id, username, password_hash, email, created_at, must_setup_otp) "
         "VALUES (?, ?, ?, ?, ?, 0)",
-        (admin_id, username, row["password_hash"], f"{username}@example.com", int(time.time())),
+        (
+            admin_id,
+            username,
+            row["password_hash"],
+            f"{username}@example.com",
+            int(time.time()),
+        ),
     )
     return int(user.id), admin_id, create_session(db, admin_id)
 
@@ -69,7 +75,14 @@ def test_lock_revokes_username_linked_admin_session_and_it_does_not_resurrect(
     assert _admin_session_count(db, admin_id) == 1
 
     assert lock_user(db, uid, 3600, auth_manager) is True
-    assert int(db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (uid,))["account_locked"]) == 1
+    assert (
+        int(
+            db.fetch_one("SELECT account_locked FROM auth_users WHERE id = ?", (uid,))[
+                "account_locked"
+            ]
+        )
+        == 1
+    )
 
     # The locked account's admin bearer is gone, not just gated; the
     # unrelated admin's session is untouched.
@@ -98,7 +111,13 @@ def test_lock_revokes_id_equal_admin_session(db, auth_manager):
         "INSERT INTO admin_users "
         "(id, username, password_hash, email, created_at, must_setup_otp) "
         "VALUES (?, ?, ?, ?, ?, 0)",
-        (uid, "lock_admin_idequal", row["password_hash"], "lock_admin_idequal@example.com", int(time.time())),
+        (
+            uid,
+            "lock_admin_idequal",
+            row["password_hash"],
+            "lock_admin_idequal@example.com",
+            int(time.time()),
+        ),
     )
     token = create_session(db, uid)
     assert validate_session(db, token) == uid

@@ -30,6 +30,26 @@ Keys in the single-underscore namespace are reserved for the server. The only re
 
 `_focused_channel` expects a JSON string such as `{"channel_id":"123","server_id":"456"}`. The server parses it, calls `presence.set_focused_channel`, and persists the raw value so `GET /_focused_channel` stays consistent with `PUT`.
 
+### Typed notification preferences
+
+Some boolean notification preferences are stored in this same key-value store
+alongside the other notification toggles, but the API treats them as typed:
+
+| Key | Default | Accepted values |
+|-----|---------|-----------------|
+| `daily_digest` | `"false"` | `"true"` / `"false"` (also `"1"` / `"0"`, any case; canonicalised to `"true"` / `"false"`) |
+
+- The daily digest is opt-in, so its server default is off (`"false"`).
+- `GET /users/@me/settings` always includes the key, even before the user has
+  saved it, so clients can render the "daily summary" switch from the server
+  value.
+- `GET /users/@me/settings/daily_digest` returns the default with timestamps
+  `0` until the first save.
+- Writes through `PUT /users/@me/settings/daily_digest` and the bulk endpoint
+  are canonicalised. Any other value is rejected (HTTP `400` for the single
+  endpoint, a per-key `{"daily_digest": "Invalid setting value"}` failure in
+  the bulk response) and nothing is stored.
+
 ## Authentication
 
 All endpoints require `Authorization: Bearer <token>`.
@@ -40,7 +60,7 @@ All endpoints require `Authorization: Bearer <token>`.
 GET /api/v1/users/@me/settings
 ```
 
-Returns all readable key-value pairs for the current user. The response is cached for 60 seconds and invalidated on writes.
+Returns all readable key-value pairs for the current user, with typed notification preferences merged in at their defaults when not stored (see [Typed notification preferences](#typed-notification-preferences)). The response is cached for 60 seconds and invalidated on writes.
 
 ### Response
 
@@ -145,7 +165,7 @@ When `key` is `_focused_channel`, the server parses `value` as JSON, updates pre
 
 | Status | Condition |
 |--------|-----------|
-| `400` | Limit exceeded, key too long, key invalid, value too long, key reserved, or invalid `_focused_channel` payload. The body uses `{"error":{"code":400,"message":"Invalid request"}}` for the key/value validation failures to avoid leaking details (`src/api/routes/settings.py`). |
+| `400` | Limit exceeded, key too long, key invalid, value too long, key reserved, invalid typed preference value, or invalid `_focused_channel` payload. The body uses `{"error":{"code":400,"message":"Invalid request"}}` for the key/value validation failures to avoid leaking details (`src/api/routes/settings.py`). |
 | `401` | Missing or invalid token. |
 | `500` | Internal error. |
 

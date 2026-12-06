@@ -98,7 +98,9 @@ def _seed(conn: sqlite3.Connection, rows: int = 400) -> None:
 
 
 def _plan(conn: sqlite3.Connection, query: str, params: tuple) -> str:
-    return "\n".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params))
+    return "\n".join(
+        row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params)
+    )
 
 
 @pytest.fixture
@@ -128,7 +130,9 @@ class TestMediaFilenameIndexPlan:
             (BATCH_QUERY, BATCH_PARAMS),
         ],
     )
-    def test_filename_lookups_seek_instead_of_scanning(self, indexed_conn, query, params):
+    def test_filename_lookups_seek_instead_of_scanning(
+        self, indexed_conn, query, params
+    ):
         plan = _plan(indexed_conn, query, params)
         assert INDEX_NAME in plan, f"plan:\n{plan}"
         assert "SCAN media_files" not in plan, f"full scan regressed:\n{plan}"

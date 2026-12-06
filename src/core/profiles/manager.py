@@ -12,7 +12,6 @@ import socket
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
@@ -45,13 +44,6 @@ MAX_SOCIAL_LINK_URL_LENGTH = 2048
 MAX_SOCIAL_PLATFORM_LENGTH = 32
 MAX_AVATAR_URL_LENGTH = MAX_PROFILE_URL_LENGTH
 
-#: Profile accent colours are a strict CSS hex triplet, stored lowercase.
-#: Anything else (named colours, rgb()/hsl(), 3- or 8-digit hex, extra text)
-#: is refused so the client only ever receives a value that is safe to assign
-#: to a CSS custom property.
-_ACCENT_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-MAX_ACCENT_COLOR_LENGTH = 7
-
 
 def _bounded_text(value: Any, field: str, maximum: int) -> str:
     """Return ``value`` as a stripped, length- and control-safe string."""
@@ -81,44 +73,30 @@ def _validate_pronouns(value: str) -> str:
     if not any(char.isalpha() for char in value):
         raise HardeningViolation("pronouns must contain at least one letter")
     if any(
-        not (char.isalpha() or char in _PRONOUNS_ALLOWED_PUNCTUATION)
-        for char in value
+        not (char.isalpha() or char in _PRONOUNS_ALLOWED_PUNCTUATION) for char in value
     ):
         raise HardeningViolation("pronouns contains unsupported characters")
     return value
 
 
-def _validate_accent_color(value: str) -> Optional[str]:
-    """Validate a profile accent colour, returning lowercase ``#rrggbb``.
+#: A profile accent color is exactly ``#RRGGBB``: clients paint it into a
+#: scoped inline style (the avatar ring), so anything looser -- named colors,
+#: ``#RGB`` shorthand, ``expression(...)``, a second declaration after ``;`` --
+#: would let a stored profile inject CSS into every viewer's browser. The
+#: strict shape also keeps the value to a fixed 7 characters.
+_ACCENT_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
-    Empty/whitespace means "clear" and is returned as ``None``. Any other
-    value must be exactly ``#RRGGBB``; ``ValueError`` is raised otherwise so
-    both profile-update routes map the refusal to 400. The strict shape is
-    what makes the value safe to hand to the client as a CSS colour.
+
+def _validate_accent_color(value: str) -> str:
+    """Validate a non-empty accent color as strict ``#RRGGBB`` hex.
+
+    ``value`` has already been stripped, length-capped and control-checked by
+    :func:`_bounded_text`; this adds the hex shape on top. Raises
+    ``HardeningViolation`` (a ``ValueError``) so both profile-update routes map
+    a refusal to 400. Empty values never reach here: they mean "clear".
     """
-    text = reject_control_characters(str(value or "").strip(), "accent_color")
-    if not text:
-        return None
-    if len(text) > MAX_ACCENT_COLOR_LENGTH or not _ACCENT_COLOR_RE.fullmatch(text):
-        raise ValueError("accent_color must be a #RRGGBB hex colour")
-    return text.lower()
-
-
-def _validate_timezone(value: str) -> str:
-    """Validate an IANA time zone name against the system tz database.
-
-    The value is stored verbatim and later handed to client-side date
-    formatting, so it must be a real zone identifier (``Europe/London``), not a
-    fixed offset or a free-form label. ``zoneinfo`` resolves keys relative to
-    ``TZPATH`` and refuses path-like names itself; an unknown zone raises
-    ``ZoneInfoNotFoundError`` (a ``KeyError``), which is normalised to
-    ``ValueError`` so both profile-update routes map the refusal to 400.
-    Empty values never reach here: they mean "clear".
-    """
-    try:
-        ZoneInfo(value)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError(f"Unknown timezone: {value}") from exc
+    if not _ACCENT_COLOR_RE.match(value):
+        raise HardeningViolation("accent color must be a #RRGGBB hex value")
     return value
 
 
@@ -333,6 +311,7 @@ class ProfileManager:
     MAX_PRONOUNS_LENGTH = 40
     MAX_LOCATION_LENGTH = 100
     MAX_TIMEZONE_LENGTH = 64
+    MAX_ACCENT_COLOR_LENGTH = 7
 
     def __init__(self, db, auth_module=None):
         self._db = db
@@ -410,6 +389,9 @@ class ProfileManager:
                 data["social_links"] = []
         elif not data.get("social_links"):
             data["social_links"] = []
+        # Rows written before the accent_color column existed (or by a
+        # minimal manual schema) have no key; the payload shape stays stable.
+        data.setdefault("accent_color", None)
 
         # A read must not execute UPDATEs. We flag expiry in the returned
         # dict only; the canonical cleanup is owned by ``set_custom_status``
@@ -554,8 +536,6 @@ class ProfileManager:
 
         if timezone is not None:
             timezone = _bounded_text(timezone, "timezone", self.MAX_TIMEZONE_LENGTH)
-            if timezone:
-                timezone = _validate_timezone(timezone)
             timezone = timezone if timezone else None
             if timezone != current.get("timezone"):
                 sets.append("timezone = ?")
@@ -563,7 +543,14 @@ class ProfileManager:
                 changed = True
 
         if accent_color is not None:
-            accent_color = _validate_accent_color(accent_color)
+            # Strict #RRGGBB only: this value is painted into a scoped inline
+            # style by viewers' clients, so it must never carry CSS syntax.
+            accent_color = _bounded_text(
+                accent_color, "accent color", self.MAX_ACCENT_COLOR_LENGTH
+            )
+            if accent_color:
+                accent_color = _validate_accent_color(accent_color)
+            accent_color = accent_color if accent_color else None
             if accent_color != current.get("accent_color"):
                 sets.append("accent_color = ?")
                 params.append(accent_color)
@@ -737,6 +724,7 @@ class ProfileManager:
                         data["social_links"] = []
                 elif not data.get("social_links"):
                     data["social_links"] = []
+                data.setdefault("accent_color", None)
                 if data.get("custom_status_expires_at"):
                     if data["custom_status_expires_at"] < self._get_timestamp():
                         data["custom_status_text"] = None

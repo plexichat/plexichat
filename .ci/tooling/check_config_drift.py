@@ -31,7 +31,6 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src"), str(_REPO_ROOT / "src" / "u
 import yaml  # noqa: E402
 
 from src.config_defaults import get_default_config  # noqa: E402
-from src.config_schema import build_schema  # noqa: E402
 
 
 def _structure(node: object, prefix: str = "") -> dict[str, str]:

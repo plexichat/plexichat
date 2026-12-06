@@ -78,13 +78,9 @@ class ChannelMuteRequest(BaseModel):
                 self.duration_minutes = 0
                 return self
             if duration not in ALLOWED_CHANNEL_MUTE_DURATIONS_MINUTES:
-                raise ValueError(
-                    "duration_minutes must be one of 0, 15, 60, 480, 1440"
-                )
+                raise ValueError("duration_minutes must be one of 0, 15, 60, 480, 1440")
         elif duration not in (None, 0):
-            raise ValueError(
-                "duration_minutes must be omitted when muted is false"
-            )
+            raise ValueError("duration_minutes must be omitted when muted is false")
         return self
 
 

@@ -632,9 +632,7 @@ async def get_message_report_counts(request: Request):
         return _get_reports_module().get_message_report_counts()
 
     return ModerationReportCountsResponse(
-        **get_or_compute(
-            "message_report_counts", (), _load, _REPORTS_TTL_SECONDS
-        )
+        **get_or_compute("message_report_counts", (), _load, _REPORTS_TTL_SECONDS)
     )
 
 

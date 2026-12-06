@@ -108,9 +108,7 @@ def test_rest_presence_update_is_published_to_sibling_workers(monkeypatch):
         asyncio.run(
             presence_route._dispatch_presence_event(
                 SUBJECT,
-                presence_route._build_presence_event_data(
-                    SUBJECT, "idle", None, None
-                ),
+                presence_route._build_presence_event_data(SUBJECT, "idle", None, None),
                 list(AUDIENCE),
             )
         )

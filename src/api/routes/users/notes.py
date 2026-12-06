@@ -136,9 +136,7 @@ class PrivateNotesMixin:
             # ``update_note`` upserts: it creates when the caller has no
             # note about this target yet and replaces otherwise, keeping
             # exactly one note per (owner, target) pair.
-            note_data = self._note_service().update_note(
-                owner_id, target_id, body.note
-            )
+            note_data = self._note_service().update_note(owner_id, target_id, body.note)
         except HTTPException:
             raise
         except ValueError as ve:

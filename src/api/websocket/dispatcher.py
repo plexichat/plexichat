@@ -2,7 +2,7 @@
 Gateway dispatcher - Dispatches events to connected clients.
 """
 
-from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING, cast
+from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, cast
 import asyncio
 import threading
 
@@ -1326,6 +1326,19 @@ class GatewayDispatcher:
         )
 
         count = 0
+        # Per-replay memo of scope verdicts. One RESUME replays up to
+        # ``max_replay_events`` buffered frames for ONE principal, and most
+        # share a scope (a burst of MESSAGE_CREATEs in one channel); the
+        # unmemoized loop re-ran the authoritative get_channel / get_server /
+        # is_participant lookups once per frame. The verdict for a given
+        # coerced ``(server_id, channel_id)`` scope is invariant within this
+        # single replay call -- same user, same instant -- so cache it for
+        # the duration of the call only. The dict is local (never shared
+        # across connections, users or workers), bounded by the replay
+        # buffer itself, and discarded on return, so a later RESUME always
+        # re-checks against current membership. Denials are cached too:
+        # fail-closed stays fail-closed for the whole burst.
+        scope_cache: Dict[Tuple[Optional[int], Optional[int]], bool] = {}
         for event_payload in events:
             # Strip the private replay-scope marker before it can cross the
             # wire, and re-check the resuming principal's CURRENT access to
@@ -1334,14 +1347,33 @@ class GatewayDispatcher:
             # viewer had access must not be delivered after they lost it.
             payload = dict(event_payload)
             scope = payload.pop(REPLAY_SCOPE_KEY, _MISSING)
-            if scope is not _MISSING and not self._replay_scope_authorized(
-                connection.user_id, scope
-            ):
-                logger.debug(
-                    f"Dropping replayed {payload.get('t')} for user "
-                    f"{connection.user_id}: no longer authorized for its scope"
-                )
-                continue
+            if scope is not _MISSING:
+                # Key on the same coerced ids ``_replay_scope_authorized``
+                # branches on, so spellings it treats identically ("7" vs 7,
+                # True vs None) share one verdict instead of forking the
+                # cache. Malformed shapes bypass the memo entirely and keep
+                # the helper's fail-closed answer.
+                if isinstance(scope, (list, tuple)) and len(scope) == 2:
+                    scope_key = (
+                        _replay_scope_id(scope[0]),
+                        _replay_scope_id(scope[1]),
+                    )
+                    authorized = scope_cache.get(scope_key)
+                    if authorized is None:
+                        authorized = self._replay_scope_authorized(
+                            connection.user_id, scope
+                        )
+                        scope_cache[scope_key] = authorized
+                else:
+                    authorized = self._replay_scope_authorized(
+                        connection.user_id, scope
+                    )
+                if not authorized:
+                    logger.debug(
+                        f"Dropping replayed {payload.get('t')} for user "
+                        f"{connection.user_id}: no longer authorized for its scope"
+                    )
+                    continue
             success = await self._send_to_connection(connection, payload)
             if success:
                 count += 1

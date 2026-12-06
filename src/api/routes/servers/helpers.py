@@ -62,7 +62,9 @@ def _effective_channel_mute(override, now_ms=None):
     return True, muted_until_int
 
 
-def _channel_to_response(channel, notification_override=None, now_ms=None) -> ChannelResponse:
+def _channel_to_response(
+    channel, notification_override=None, now_ms=None
+) -> ChannelResponse:
     channel_type = getattr(channel, "channel_type", None)
     if channel_type is not None and hasattr(channel_type, "value"):
         channel_type = channel_type.value

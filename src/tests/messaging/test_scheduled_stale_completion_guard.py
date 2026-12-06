@@ -124,14 +124,10 @@ class TestScheduledStaleCompletionGuard:
             "UPDATE msg_scheduled SET status = 'pending' WHERE status = 'dispatching'"
         )
         assert worker_b._claim_due(SCHEDULED_ID, claim_stamp=400_000) is True
-        worker_b.mark_dispatched(
-            SCHEDULED_ID, 9001, claim_stamp=400_000
-        )
+        worker_b.mark_dispatched(SCHEDULED_ID, 9001, claim_stamp=400_000)
 
         # A's stalled send finally fails: it must not re-queue a delivered row.
-        worker_a.mark_failed(
-            SCHEDULED_ID, "late transport error", 0, claim_stamp=1_000
-        )
+        worker_a.mark_failed(SCHEDULED_ID, "late transport error", 0, claim_stamp=1_000)
 
         row = db.rows[SCHEDULED_ID]
         assert row["status"] == "dispatched"
@@ -151,9 +147,7 @@ class TestScheduledStaleCompletionGuard:
         )
         assert worker_b._claim_due(SCHEDULED_ID, claim_stamp=400_000) is True
 
-        worker_a.mark_failed(
-            SCHEDULED_ID, "late transport error", 0, claim_stamp=1_000
-        )
+        worker_a.mark_failed(SCHEDULED_ID, "late transport error", 0, claim_stamp=1_000)
 
         row = db.rows[SCHEDULED_ID]
         assert row["status"] == "dispatching"

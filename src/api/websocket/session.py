@@ -91,7 +91,8 @@ _CONNECTION_REGISTRY_SCAN_PAGES = (
 #: under the documented ``allkeys-lru`` policy, or a broker restart -- DECR
 #: re-creates the key with NO expiry, which is precisely the permanent-key leak
 #: the TTL exists to prevent (and it leaves the live-socket gauge negative).
-_UNREGISTER_CONNECTION_LUA = """
+_UNREGISTER_CONNECTION_LUA = (
+    """
 -- Owner-token guard: the info hash's ``worker`` field is the lease token and
 -- changes when a cross-worker RESUME hands the socket to a peer. A stale
 -- worker that lost the lease must not tear down the successor's state. Fail
@@ -120,7 +121,9 @@ redis.call('EXPIRE', KEYS[2], %d)
 -- total-connection ceiling. The guard passing means the release is complete.
 redis.call('SREM', KEYS[3], ARGV[1])
 return 1
-""" % TOTAL_CONNECTIONS_STATS_TTL_S
+"""
+    % TOTAL_CONNECTIONS_STATS_TTL_S
+)
 
 
 #: Cross-worker gateway connection registry. This namespace must never begin
@@ -1320,9 +1323,7 @@ class SessionManager:
             # a worker that dies without unregistering must not leak its
             # increment for the lifetime of the broker.
             client.incr(TOTAL_CONNECTIONS_COUNTER_KEY)
-            client.expire(
-                TOTAL_CONNECTIONS_COUNTER_KEY, TOTAL_CONNECTIONS_STATS_TTL_S
-            )
+            client.expire(TOTAL_CONNECTIONS_COUNTER_KEY, TOTAL_CONNECTIONS_STATS_TTL_S)
 
             # Bound the SHARED registry before adding: a fan-out across workers
             # otherwise grows this key without limit between counts (each add
@@ -1448,10 +1449,7 @@ class SessionManager:
                 existing_deadline = None
             except Exception:
                 existing_deadline = None
-            if (
-                existing_deadline is not None
-                and existing_deadline - now > ttl_ms // 2
-            ):
+            if existing_deadline is not None and existing_deadline - now > ttl_ms // 2:
                 return
             # Owner guard: ``conn:<id>:info.worker`` is the lease token. It
             # changes when a cross-worker RESUME/re-registration hands the

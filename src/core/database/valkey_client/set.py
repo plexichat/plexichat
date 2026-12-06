@@ -285,9 +285,7 @@ class SetMixin(ValkeyClientBase):
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SMISMEMBER failed: {e}")
 
-    async def asmismember(
-        self, key: str, values: List[ValkeyValue]
-    ) -> List[bool]:
+    async def asmismember(self, key: str, values: List[ValkeyValue]) -> List[bool]:
         aclient = self._ensure_aconnected()
         full_key = self._prefixed_key(self._sanitize_key(key))
         encoded = self._encode_set_values(values)

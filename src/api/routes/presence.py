@@ -2,6 +2,7 @@
 Presence routes - User status and presence endpoints.
 """
 
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -10,6 +11,7 @@ import src.api as api
 from src.core.database import cached, invalidate_pattern
 from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
 from src.core.presence.validation import (
+    resolve_custom_status_expiry,
     validate_emoji,
     validate_status,
     validate_status_text,
@@ -23,6 +25,35 @@ import utils.logger as logger
 router = APIRouter(tags=["Presence"])
 
 
+def _custom_status_expired(expires_at, now_ms: Optional[int] = None) -> bool:
+    """True when a custom-status expiry has passed (computed at read time).
+
+    The core presence manager reaps expired rows on read, but the REST
+    presence body is memoized for a few seconds; evaluating the timestamp on
+    every response keeps an expiring status from lingering in that window.
+    A malformed legacy value is treated as "no expiry" rather than hiding a
+    status the user can still see in the database.
+    """
+    if expires_at is None:
+        return False
+    try:
+        expiry = int(expires_at)
+    except (TypeError, ValueError):
+        return False
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return expiry <= now_ms
+
+
+def _scrub_expired_presence(response: PresenceResponse) -> PresenceResponse:
+    """Blank an expired custom status on an already-serialized presence body."""
+    if _custom_status_expired(response.custom_status_expires_at):
+        response.custom_status = None
+        response.custom_emoji = None
+        response.custom_status_expires_at = None
+    return response
+
+
 def _presence_to_response(pres, user_id: int) -> PresenceResponse:
     """Convert presence object to response model."""
     status = getattr(pres, "status", None)
@@ -32,9 +63,15 @@ def _presence_to_response(pres, user_id: int) -> PresenceResponse:
     custom = getattr(pres, "custom_status", None)
     custom_text = None
     custom_emoji = None
+    custom_expires = None
     if custom:
         custom_text = getattr(custom, "text", None)
         custom_emoji = getattr(custom, "emoji", None)
+        custom_expires = getattr(custom, "expires_at", None)
+        if _custom_status_expired(custom_expires):
+            custom_text = None
+            custom_emoji = None
+            custom_expires = None
 
     # CORRECTNESS FIX: a never-online user has last_seen == 0 in the DB.
     # Exposing 0 leaks the fact that the user exists but has never been seen;
@@ -48,6 +85,7 @@ def _presence_to_response(pres, user_id: int) -> PresenceResponse:
         status=status or "offline",
         custom_status=custom_text,
         custom_emoji=custom_emoji,
+        custom_status_expires_at=custom_expires,
         last_seen=last_seen,
     )
 
@@ -57,19 +95,29 @@ def _build_presence_event_data(
     status: str,
     custom_status: Optional[str],
     custom_emoji: Optional[str],
+    custom_status_expires_at: Optional[int] = None,
 ) -> dict:
     """Build the PRESENCE_UPDATE event payload, scrubbing invisible state.
 
     An invisible user must always appear offline with no custom status to
-    everyone else, exactly like ``get_visible_presence`` renders them.
+    everyone else, exactly like ``get_visible_presence`` renders them. The
+    expiry is carried so every viewer's client can clear the status at the
+    same instant instead of waiting for a reload.
     """
     is_invisible = status == "invisible"
-    return {
+    data = {
         "user_id": str(user_id),
         "status": "offline" if is_invisible else status,
         "custom_status": None if is_invisible else custom_status,
         "custom_emoji": None if is_invisible else custom_emoji,
     }
+    if (
+        not is_invisible
+        and custom_status_expires_at is not None
+        and not _custom_status_expired(custom_status_expires_at)
+    ):
+        data["custom_status_expires_at"] = int(custom_status_expires_at)
+    return data
 
 
 def _presence_recipients_live_authorized(subject_id, recipients):
@@ -265,10 +313,18 @@ async def update_presence(
         validate_status(body.status)
         validate_status_text(body.custom_status)
         validate_emoji(body.custom_emoji)
+        custom_status_expires_at = resolve_custom_status_expiry(
+            body.custom_status_expiry
+        )
     except HardeningViolation as exc:
         raise HTTPException(
             status_code=400,
-            detail={"error": {"code": 400, "message": "Invalid status, text or emoji"}},
+            detail={
+                "error": {
+                    "code": 400,
+                    "message": "Invalid status, text, emoji or expiry",
+                }
+            },
         ) from exc
 
     presence = api.get_presence()
@@ -330,6 +386,7 @@ async def update_presence(
                             user_id=current_user.user_id,
                             text=text,
                             emoji=emoji,
+                            expires_at=custom_status_expires_at,
                         )
                     else:
                         presence.clear_custom_status(current_user.user_id)
@@ -353,11 +410,15 @@ async def update_presence(
             # one (P1).
             actual_custom = pres.custom_status.text if pres.custom_status else None
             actual_emoji = pres.custom_status.emoji if pres.custom_status else None
+            actual_expires = (
+                pres.custom_status.expires_at if pres.custom_status else None
+            )
             presence_data = _build_presence_event_data(
                 current_user.user_id,
                 body.status,
                 actual_custom,
                 actual_emoji,
+                actual_expires,
             )
 
             if target_user_ids:
@@ -593,7 +654,9 @@ def get_user_presence(
             data = _get_visible_presence_cached(
                 user_id=user_id, current_user=current_user
             )
-            return PresenceResponse.model_validate(data)
+            # The memoized body may predate the expiry instant by up to the
+            # cache TTL: re-evaluate the timestamp on every read.
+            return _scrub_expired_presence(PresenceResponse.model_validate(data))
         except Exception as e:
             exc_name = type(e).__name__
             if "NotFound" in exc_name:

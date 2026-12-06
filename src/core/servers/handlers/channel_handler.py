@@ -605,9 +605,7 @@ class ChannelHandler:
             # internal callers bypass the schema entirely - enforce the same
             # bound at the handler so no entry point can persist an
             # out-of-range value.
-            if not (
-                SLOWMODE_MIN_SECONDS <= slowmode_seconds <= SLOWMODE_MAX_SECONDS
-            ):
+            if not (SLOWMODE_MIN_SECONDS <= slowmode_seconds <= SLOWMODE_MAX_SECONDS):
                 raise InvalidChannelSettingError(
                     "slowmode_seconds must be between "
                     f"{SLOWMODE_MIN_SECONDS} and {SLOWMODE_MAX_SECONDS}"
@@ -711,9 +709,7 @@ class ChannelHandler:
                     # Same transaction as the UPDATE: the history entry and
                     # the stored topic can never disagree, and the per-channel
                     # prune keeps old rows bounded.
-                    self._record_topic_history(
-                        channel_id, topic, user_id, now
-                    )
+                    self._record_topic_history(channel_id, topic, user_id, now)
 
                 self.manager._cache_invalidate(
                     self.manager._channel_cache_prefix, channel_id

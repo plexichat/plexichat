@@ -1002,9 +1002,7 @@ class NotificationCreatorMixin(NotificationProtocol):
             bulk_dispatch(notification_events)
         else:
             for event_user_id, event_type, event_data in notification_events:
-                self._dispatch_notification_event(
-                    event_user_id, event_type, event_data
-                )
+                self._dispatch_notification_event(event_user_id, event_type, event_data)
 
         self._queue_push_delivery(results)
 

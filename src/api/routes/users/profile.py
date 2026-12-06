@@ -228,8 +228,8 @@ class ProfileMixin:
                 "pronouns",
                 "location",
                 "timezone",
-                "banner_url",
                 "accent_color",
+                "banner_url",
                 "social_links",
             ):
                 if key in update_data:

@@ -438,10 +438,7 @@ def _refresh_license_source_if_changed() -> None:
         return
     now = time.monotonic()
     with _license_source_lock:
-        if (
-            now - _license_source_state["checked_at"]
-            < _LICENSE_SOURCE_CHECK_SECONDS
-        ):
+        if now - _license_source_state["checked_at"] < _LICENSE_SOURCE_CHECK_SECONDS:
             return
         _license_source_state["checked_at"] = now
         recorded_path = _license_source_state["path"]
@@ -472,8 +469,7 @@ def _refresh_license_source_if_changed() -> None:
     with _license_source_lock:
         _license_source_state["version"] = current
     logger.info(
-        "License source changed on disk; reloaded "
-        f"(valid={validation.is_valid})"
+        f"License source changed on disk; reloaded (valid={validation.is_valid})"
     )
 
 

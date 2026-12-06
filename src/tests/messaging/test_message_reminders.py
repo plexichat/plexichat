@@ -24,9 +24,7 @@ from src.core.messaging.services.reminders import (
 )
 
 REMINDERS_URL = "/api/v1/features/reminders"
-NOW_MS = int(
-    datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000
-)
+NOW_MS = int(datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 def _register_and_login(auth_manager, label="reminder_user"):
@@ -145,9 +143,7 @@ class TestService:
         # The other participant does not see bob's reminder.
         assert svc.list_reminders(alice.id) == []
 
-    def test_explicit_due_at_stores_custom_preset(
-        self, db, messaging_manager, trio
-    ):
+    def test_explicit_due_at_stores_custom_preset(self, db, messaging_manager, trio):
         alice, _ = trio["alice"]
         bob, _ = trio["bob"]
         _dm, msg = _dm_with_message(messaging_manager, alice, bob)
@@ -197,9 +193,7 @@ class TestService:
 
 
 class TestRoute:
-    def test_create_list_dismiss_roundtrip(
-        self, test_client, messaging_manager, trio
-    ):
+    def test_create_list_dismiss_roundtrip(self, test_client, messaging_manager, trio):
         alice, _ = trio["alice"]
         bob, bob_tok = trio["bob"]
         _dm, msg = _dm_with_message(messaging_manager, alice, bob)
@@ -267,17 +261,17 @@ class TestRoute:
         )
         assert no_access.status_code == 404, no_access.text
         assert nonexistent.status_code == 404, nonexistent.text
-        assert no_access.json() == nonexistent.json() == {
-            "error": {"code": 404, "message": "Message not found"}
-        }
+        assert (
+            no_access.json()
+            == nonexistent.json()
+            == {"error": {"code": 404, "message": "Message not found"}}
+        )
 
     def test_invalid_due_rejected_422(self, test_client, messaging_manager, trio):
         alice, _ = trio["alice"]
         bob, bob_tok = trio["bob"]
         _dm, msg = _dm_with_message(messaging_manager, alice, bob)
-        past = (
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        ).isoformat()
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         resp = test_client.post(
             REMINDERS_URL,
             json={"message_id": str(msg.id), "due_at": past},

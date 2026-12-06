@@ -138,12 +138,12 @@ Updates account credentials and profile fields. All fields are optional; omitted
 | `pronouns` | string | ≤ 40 characters | Pronouns. |
 | `location` | string | ≤ 100 characters | Location. |
 | `timezone` | string | ≤ 64 characters | Timezone. |
+| `accent_color` | string | `#RRGGBB` hex | Profile accent color; empty string clears. Other values are rejected. |
 | `banner_url` | string | ≤ 2048 characters | Absolute `http`/`https` banner URL. |
-| `accent_color` | string | `#RRGGBB` | Profile accent colour. Any other shape returns `400`; empty string clears. |
 | `social_links` | array | ≤ 10 objects | Objects with `url` (absolute HTTP(S) URL) and optional `platform` (≤ 32 characters). |
 | `avatar_url` | string | ≤ 2048 characters | Must reference your uploaded avatar; see below. |
 
-Text profile fields are cleared by sending an empty string; `social_links` is cleared by sending `[]`. `banner_url` and social-link URLs must be absolute `http`/`https` URLs without embedded credentials or control characters. `accent_color` must be exactly a six-digit hex colour (`#RRGGBB`, case-insensitive and stored lowercase).
+Text profile fields are cleared by sending an empty string; `social_links` is cleared by sending `[]`. `banner_url` and social-link URLs must be absolute `http`/`https` URLs without embedded credentials or control characters.
 
 **Credential changes**
 

@@ -917,9 +917,7 @@ class AccountReaper:
             try:
                 from src.core.events.gateway_emit import emit_security_alert
 
-                emit_security_alert(
-                    user_id, "session_revoked", detail={"revoke": True}
-                )
+                emit_security_alert(user_id, "session_revoked", detail={"revoke": True})
             except Exception as alert_exc:
                 logger.debug(f"session_revoked alert not emitted: {alert_exc}")
             close_user_gateway_connections(user_id, "Account deleted")

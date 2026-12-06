@@ -112,7 +112,9 @@ def _seed(conn: sqlite3.Connection, rows: int = 400) -> None:
 
 
 def _plan(conn: sqlite3.Connection, query: str, params: tuple) -> str:
-    return "\n".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params))
+    return "\n".join(
+        row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query, params)
+    )
 
 
 @pytest.fixture
@@ -130,8 +132,7 @@ class TestStorageQuotaUsageIndexPlan:
         conn = _build_conn()
         try:
             listed = {
-                row[1]: row
-                for row in conn.execute("PRAGMA index_list('media_files')")
+                row[1]: row for row in conn.execute("PRAGMA index_list('media_files')")
             }
             assert INDEX_NAME in listed
             # Partial: soft-deleted rows must never enter this index.
@@ -153,9 +154,7 @@ class TestStorageQuotaUsageIndexPlan:
         assert "SCAN media_files" not in plan, f"full scan regressed:\n{plan}"
 
     @pytest.mark.parametrize("query,params", QUOTA_QUERIES)
-    def test_without_the_index_the_same_aggregate_visits_the_table(
-        self, query, params
-    ):
+    def test_without_the_index_the_same_aggregate_visits_the_table(self, query, params):
         # Must-fail-before state: the plain uploader index still has to fetch
         # every retained row (including soft-deleted ones) from the table.
         conn = _build_conn(with_index=False)

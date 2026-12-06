@@ -419,14 +419,11 @@ async def get_server_invites(
         }
         if inviter_ids:
             auth_mod = api.get_auth()
-            if auth_mod and hasattr(auth_mod, "get_users_bulk"):
+            if auth_mod:
                 try:
-                    from ..users import _user_to_public_response
+                    from ..users import _public_users_map
 
-                    for uid, u in (
-                        auth_mod.get_users_bulk(list(inviter_ids)) or {}
-                    ).items():
-                        inviter_map[int(uid)] = _user_to_public_response(u)
+                    inviter_map = _public_users_map(auth_mod, inviter_ids)
                 except Exception as ue:
                     logger.debug(f"Failed to enrich invite inviters: {ue}")
 

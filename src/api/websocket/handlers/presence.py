@@ -16,6 +16,8 @@ from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode
 from src.core.events.recipient_cache import RecipientResolutionCache
 from src.core.presence.typing_audience import TypingAudienceCache
+from src.core.presence.validation import resolve_custom_status_expiry
+from src.core.security.hardening import HardeningViolation
 
 if TYPE_CHECKING:
     from src.core.presence.manager import PresenceManager
@@ -457,7 +459,18 @@ class PresenceHandler:
         status = fields["status"]
         custom_status = fields["custom_status"]
         custom_emoji = fields["custom_emoji"]
+        custom_status_expiry = fields["custom_status_expiry"]
         activities = fields["activities"]
+
+        try:
+            custom_status_expires_at = resolve_custom_status_expiry(
+                custom_status_expiry
+            )
+        except HardeningViolation as exc:
+            logger.warning(
+                f"User {connection.user_id} sent invalid custom status expiry: {exc}"
+            )
+            return None, None, int(GatewayCloseCode.DECODE_ERROR)
 
         try:
             from src.core.presence import UserStatus
@@ -527,6 +540,7 @@ class PresenceHandler:
             broadcast_status = status if status != "invisible" else "offline"
             broadcast_custom: Optional[str] = None
             broadcast_emoji: Optional[str] = None
+            broadcast_expires: Optional[int] = None
             if custom_status is not None or custom_emoji is not None:
                 text = (custom_status or "").strip()
                 emoji = (custom_emoji or "").strip() if custom_emoji else None
@@ -536,10 +550,19 @@ class PresenceHandler:
                 # a clear.
                 if text or emoji:
                     await run_in_threadpool(
-                        self._presence.set_custom_status, uid, text, emoji
+                        self._presence.set_custom_status,
+                        uid,
+                        text,
+                        emoji,
+                        custom_status_expires_at,
                     )
                     broadcast_custom = text if broadcast_status != "offline" else None
                     broadcast_emoji = emoji if broadcast_status != "offline" else None
+                    broadcast_expires = (
+                        custom_status_expires_at
+                        if broadcast_status != "offline"
+                        else None
+                    )
                 else:
                     await run_in_threadpool(self._presence.clear_custom_status, uid)
             else:
@@ -554,11 +577,15 @@ class PresenceHandler:
                     if pres and pres.custom_status:
                         cs_text = pres.custom_status.text
                         cs_emoji = pres.custom_status.emoji
+                        cs_expires = pres.custom_status.expires_at
                         broadcast_custom = (
                             cs_text if broadcast_status != "offline" else None
                         )
                         broadcast_emoji = (
                             cs_emoji if broadcast_status != "offline" else None
+                        )
+                        broadcast_expires = (
+                            cs_expires if broadcast_status != "offline" else None
                         )
                 except Exception:
                     logger.debug(f"Failed to read persisted presence for {uid}")
@@ -568,6 +595,7 @@ class PresenceHandler:
                 broadcast_status,
                 broadcast_custom,
                 broadcast_emoji,
+                broadcast_expires,
             )
         except Exception as e:
             logger.warning(f"Presence update failed: {e}")
@@ -736,6 +764,7 @@ class PresenceHandler:
         status: str,
         custom_status: Optional[str] = None,
         custom_emoji: Optional[str] = None,
+        custom_status_expires_at: Optional[int] = None,
     ) -> None:
         """Dispatch presence update to friends and server members."""
         try:
@@ -762,7 +791,11 @@ class PresenceHandler:
                 event = Event(
                     event_type=EventType.PRESENCE_UPDATE,
                     data=_build_presence_event_data(
-                        user_id, status, custom_status, custom_emoji
+                        user_id,
+                        status,
+                        custom_status,
+                        custom_emoji,
+                        custom_status_expires_at,
                     ),
                 )
                 # Cross-node fan-out: EventManager.dispatch() is the ONLY path

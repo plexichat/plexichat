@@ -798,7 +798,20 @@ class PasskeyManager:
             "UPDATE auth_passkeys SET revoked = 1 WHERE id = ? AND user_id = ? AND revoked = 0",
             (passkey_id, user_id),
         )
-        if getattr(cursor, "rowcount", 0) == 0:
+        # Only an affirmative affected-row count proves the credential was
+        # actually revoked. A DB-API driver may report ``None`` or ``-1`` when
+        # it cannot determine the count, and ``bool`` is an ``int`` subclass,
+        # so a wrapper reporting ``True`` is not a row count either:
+        # ``None == 0``, ``-1 == 0`` and ``True == 0`` are all False and used
+        # to fall through as success. That told the caller a lost/stolen key
+        # was removed -- and let the manager revoke every session and clear
+        # ``passkey_enabled`` -- while the credential row could still be live.
+        revoke_rowcount = getattr(cursor, "rowcount", None)
+        if (
+            not isinstance(revoke_rowcount, int)
+            or isinstance(revoke_rowcount, bool)
+            or revoke_rowcount < 1
+        ):
             return False
 
         remaining = self._db.fetch_one(

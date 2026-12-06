@@ -219,17 +219,16 @@ class AuthenticationMiddleware:
             # public listings).
             _oauth_prefix = f"{api_prefix}/auth/oauth/"
             _oauth_parts = (
-                path[len(_oauth_prefix) :].split("/") if path.startswith(_oauth_prefix) else []
+                path[len(_oauth_prefix) :].split("/")
+                if path.startswith(_oauth_prefix)
+                else []
             )
             is_oauth_auth_endpoint = (
                 len(_oauth_parts) == 2
                 and bool(_oauth_parts[0])
                 and (
                     (scope.get("method") == "GET" and _oauth_parts[1] == "login")
-                    or (
-                        scope.get("method") == "POST"
-                        and _oauth_parts[1] == "callback"
-                    )
+                    or (scope.get("method") == "POST" and _oauth_parts[1] == "callback")
                 )
             )
 
@@ -637,9 +636,7 @@ class AuthenticationMiddleware:
             # presence is still distinguishable via ``in``.
             try:
                 origins = [_headers.get("Origin")] if "Origin" in _headers else []
-                referers = (
-                    [_headers.get("Referer")] if "Referer" in _headers else []
-                )
+                referers = [_headers.get("Referer")] if "Referer" in _headers else []
             except Exception:
                 return False
         if len(origins) > 1 or len(referers) > 1:

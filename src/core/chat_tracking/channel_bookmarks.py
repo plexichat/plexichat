@@ -88,7 +88,9 @@ class ChannelBookmarkService:
             return None
         return getattr(server, "name", None) if server is not None else None
 
-    def _serialize(self, row: Any, channel: Any, server_name: Optional[str]) -> Dict[str, Any]:
+    def _serialize(
+        self, row: Any, channel: Any, server_name: Optional[str]
+    ) -> Dict[str, Any]:
         return {
             "channel_id": _row_value(row, "channel_id", 2),
             "position": _row_value(row, "position", 3),
@@ -122,7 +124,9 @@ class ChannelBookmarkService:
         for row in rows or []:
             channel_id = _row_value(row, "channel_id", 0)
             try:
-                if channel_id is not None and not self._servers.channel_exists(channel_id):
+                if channel_id is not None and not self._servers.channel_exists(
+                    channel_id
+                ):
                     self._db.execute(
                         "DELETE FROM user_channel_bookmarks "
                         "WHERE user_id = ? AND channel_id = ?",
@@ -145,7 +149,9 @@ class ChannelBookmarkService:
         existing = self._existing(user_id, channel_id)
         if existing is not None:
             return self._serialize(
-                existing, channel, self._server_name(getattr(channel, "server_id", None), user_id)
+                existing,
+                channel,
+                self._server_name(getattr(channel, "server_id", None), user_id),
             )
 
         count_row = self._db.fetch_one(
@@ -189,12 +195,16 @@ class ChannelBookmarkService:
             if existing is None:
                 raise
             return self._serialize(
-                existing, channel, self._server_name(getattr(channel, "server_id", None), user_id)
+                existing,
+                channel,
+                self._server_name(getattr(channel, "server_id", None), user_id),
             )
         logger.debug(f"User {user_id} bookmarked channel {channel_id}")
         row = self._existing(user_id, channel_id)
         return self._serialize(
-            row or {}, channel, self._server_name(getattr(channel, "server_id", None), user_id)
+            row or {},
+            channel,
+            self._server_name(getattr(channel, "server_id", None), user_id),
         )
 
     def list_bookmarks(self, user_id: int) -> List[Dict[str, Any]]:

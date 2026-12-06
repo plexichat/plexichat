@@ -74,7 +74,9 @@ def _setup_with_sibling_epoch(monkeypatch, tmp_path, body: str, default: dict):
     return bus, loader
 
 
-def test_api_config_rebuilds_on_sibling_epoch_bump(monkeypatch, restore_config, tmp_path):
+def test_api_config_rebuilds_on_sibling_epoch_bump(
+    monkeypatch, restore_config, tmp_path
+):
     bus, loader = _setup_with_sibling_epoch(
         monkeypatch,
         tmp_path,

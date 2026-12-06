@@ -9,6 +9,7 @@ from .policy_types import UIText
 from .url_types import HttpUrl, validate_http_url
 
 from .common import SnowflakeID
+from src.core.security.hardening import HardeningViolation, reject_control_characters
 
 #: Must stay in sync with ``ProfileManager.MAX_SOCIAL_LINKS`` and the profile
 #: route's ``MAX_SOCIAL_LINKS``: accepting more here only defers the rejection
@@ -68,15 +69,14 @@ class UserUpdateRequest(BaseModel):
     timezone: Optional[str] = Field(
         None, max_length=64, description="Timezone (empty string clears)"
     )
-    banner_url: Optional[HttpUrl] = Field(
-        None, max_length=2048, description="Banner image URL (empty string clears)"
-    )
+    # No pattern/max_length here on purpose: the manager owns the strict
+    # #RRGGBB check so a refusal surfaces as the route's 400, not a 422.
     accent_color: Optional[str] = Field(
         None,
-        description=(
-            "Profile accent colour as #RRGGBB (empty string clears). "
-            "Any other shape is rejected with 400."
-        ),
+        description="Profile accent color (#RRGGBB; empty string clears)",
+    )
+    banner_url: Optional[HttpUrl] = Field(
+        None, max_length=2048, description="Banner image URL (empty string clears)"
     )
 
     social_links: Optional[List[dict]] = Field(
@@ -84,6 +84,18 @@ class UserUpdateRequest(BaseModel):
         max_length=MAX_SOCIAL_LINKS,
         description="Social link objects (empty list clears all)",
     )
+
+    @field_validator("accent_color")
+    @classmethod
+    def _accent_color(cls, value: Optional[str]) -> Optional[str]:
+        # Control-character gate only; the #RRGGBB shape check lives in the
+        # profile manager so both update routes answer 400 for a bad value.
+        if value is None:
+            return value
+        try:
+            return reject_control_characters(value, "accent_color")
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("social_links")
     @classmethod

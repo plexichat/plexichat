@@ -583,6 +583,7 @@ class ConnectionHandler:
             # successful write keep the original explicit lookup and values.
             custom_text: Optional[str] = None
             custom_emoji: Optional[str] = None
+            custom_expires: Optional[int] = None
             try:
                 pres = fresh_presence
                 if pres is None:
@@ -590,6 +591,7 @@ class ConnectionHandler:
                 if pres and pres.custom_status:
                     custom_text = pres.custom_status.text
                     custom_emoji = pres.custom_status.emoji
+                    custom_expires = pres.custom_status.expires_at
             except Exception as e:
                 logger.debug(f"Failed to read custom status for {user_id}: {e}")
 
@@ -600,7 +602,7 @@ class ConnectionHandler:
             )
             # Then dispatch to friends with the ACTUAL persisted state.
             await self._dispatch_presence_to_friends(
-                user_id, current_str, custom_text, custom_emoji
+                user_id, current_str, custom_text, custom_emoji, custom_expires
             )
         else:
             await self._dispatch_presence_to_friends(user_id, "online", None, None)
@@ -611,6 +613,7 @@ class ConnectionHandler:
         status: str,
         custom_status: Optional[str] = None,
         custom_emoji: Optional[str] = None,
+        custom_status_expires_at: Optional[int] = None,
     ) -> None:
         """Dispatch presence update to friends and server members."""
         try:
@@ -641,6 +644,11 @@ class ConnectionHandler:
                         "status": status,
                         "custom_status": custom_status,
                         "custom_emoji": custom_emoji,
+                        **(
+                            {"custom_status_expires_at": int(custom_status_expires_at)}
+                            if custom_status_expires_at is not None
+                            else {}
+                        ),
                     },
                 )
                 # Cross-node fan-out: EventManager.dispatch() is the ONLY

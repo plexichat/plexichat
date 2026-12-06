@@ -156,11 +156,7 @@ def _safe_log_path(scope: Scope, raw_path: str) -> str:
     # the segment directly so a rejected request cannot write the credential to
     # the log sink (same fail-closed class as the webhook/invite rules above).
     for idx, seg in enumerate(segments):
-        if (
-            seg == "push"
-            and idx + 2 < len(segments)
-            and segments[idx + 1] == "tokens"
-        ):
+        if seg == "push" and idx + 2 < len(segments) and segments[idx + 1] == "tokens":
             return _redacted(idx + 2, "{token_value}")
     # ``/applications/interactions/{interaction_token}/callback`` is anonymous:
     # the interaction token in the path is the sole bearer credential the

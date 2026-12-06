@@ -516,23 +516,59 @@ def _has_flat_quantifier_chain_redos_risk(pattern_str: str) -> bool:
     Parentheses are transparent to this scan, so grouped siblings are caught.
 
     Three overlapping unbounded quantifiers is the same threshold used for
-    broad chains; two stay cheap. Non-quantified atoms pinned between two
-    quantifiers (``-`` in ``\\d+-\\d+-\\d+``, ``a`` in ``ab*ab*``) break the
-    ambiguity and keep those patterns accepted.
+    broad chains; two stay cheap. Only a unit that mandatorily consumes a
+    character the chain cannot consume (``-`` in ``\\d+-\\d+-\\d+``, ``b`` in
+    ``ab*ab*``) breaks the ambiguity; an overlapping literal, a bounded repeat
+    (``a?``, ``a{2}``) or a zero-width lookaround between the unbounded atoms
+    is just one more split point and must not hide the chain.
     """
     chain = 0
     chain_atom: Optional[tuple] = None
     last_atom: Optional[tuple] = None
-    # An atom extends the run only when it both follows a quantifier and is
-    # itself quantified. A bare literal between two quantifiers (the ``a`` in
-    # ``ab*ab*``, the ``-`` in ``\d+-\d+``) is a mandatory separator that pins
-    # them apart and therefore breaks the ambiguity.
     adjacent_quantified = False
     i = 0
     n = len(pattern_str)
 
     while i < n:
         ch = pattern_str[i]
+
+        # Lookaround groups are zero-width: vet their contents on their own,
+        # but neither extend nor break the chain around them. Treating the
+        # inner atoms as ordinary units reset the chain, so
+        # ``a*(?=a)a*(?=a)a*(?=a)a*b`` looked safe while the engine explored
+        # n**3 splits on a couple hundred characters.
+        if ch == "(" and pattern_str.startswith(("(?=", "(?!", "(?<=", "(?<!"), i):
+            close = _matching_paren(pattern_str, i)
+            if close is None:
+                i += 1
+                continue
+            if _has_flat_quantifier_chain_redos_risk(pattern_str[i + 1 : close]):
+                return True
+            i = close + 1
+            continue
+
+        # Group extension syntax is not a sequence of atoms: skip it so
+        # ``(?:a)?`` scans exactly like ``a?`` instead of resetting the chain
+        # on the ``:`` / flag characters.
+        if ch == "(" and i + 1 < n and pattern_str[i + 1] == "?":
+            j = i + 2
+            if j < n and pattern_str[j] == "#":
+                close = pattern_str.find(")", j + 1)
+                i = close + 1 if close != -1 else n
+                continue
+            if j < n and pattern_str[j] == "P":
+                if j + 1 < n and pattern_str[j + 1] == "<":
+                    close = pattern_str.find(">", j + 2)
+                    i = close + 1 if close != -1 else n
+                    continue
+                if j + 1 < n and pattern_str[j + 1] == "=":
+                    close = pattern_str.find(")", j + 2)
+                    i = close + 1 if close != -1 else n
+                    continue
+            while j < n and pattern_str[j] not in ":)":
+                j += 1
+            i = j + 1 if j < n else n
+            continue
 
         # Group syntax is transparent: (a*)(a*)(a*) is the same shape as a*a*a.
         if ch in "()":
@@ -563,7 +599,16 @@ def _has_flat_quantifier_chain_redos_risk(pattern_str: str) -> bool:
                 chain_atom = last_atom
                 if chain >= MAX_SEQUENTIAL_WILDCARDS:
                     return True
-            else:
+            elif (
+                chain_atom is not None
+                and bounds is not None
+                and bounds[0] > 0
+                and not _atoms_overlap(chain_atom, last_atom)
+            ):
+                # A bounded repeat that MANDATORILY consumes a disjoint atom
+                # is a separator. One that can match empty (``\d?``) or can
+                # consume the chain's own characters is only another split
+                # point and leaves the surrounding chain intact.
                 chain = 0
                 chain_atom = None
             adjacent_quantified = False
@@ -579,10 +624,14 @@ def _has_flat_quantifier_chain_redos_risk(pattern_str: str) -> bool:
         else:
             quantified = _match_quantifier(pattern_str, i + consumed) is not None
             if not quantified:
-                # Mandatory unquantified literal: a separator, not part of a
-                # run of overlapping repeats.
-                chain = 0
-                chain_atom = None
+                # A mandatory atom breaks the chain only when the chain
+                # cannot consume it; an overlapping literal is one more
+                # split point (the ``a`` in ``a*aa*a*b``), not a separator.
+                if chain_atom is not None and not _atoms_overlap(
+                    chain_atom, descriptor
+                ):
+                    chain = 0
+                    chain_atom = None
                 adjacent_quantified = False
             else:
                 adjacent_quantified = chain_atom is not None and _atoms_overlap(

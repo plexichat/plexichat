@@ -73,16 +73,12 @@ def _token_count(db: Any, application_id: int) -> int:
 
 
 def _revoked(db: Any, token_id: int) -> int:
-    row = db.fetch_one(
-        "SELECT revoked FROM app_oauth_tokens WHERE id = ?", (token_id,)
-    )
+    row = db.fetch_one("SELECT revoked FROM app_oauth_tokens WHERE id = ?", (token_id,))
     assert row is not None
     return int(row["revoked"])
 
 
-def test_owner_locked_in_check_write_gap_denies_refresh(
-    app_manager, test_user
-):
+def test_owner_locked_in_check_write_gap_denies_refresh(app_manager, test_user):
     app, secret, _bot, flow, token = _setup(app_manager, test_user)
     db = app_manager._db
     before = _token_count(db, app.id)

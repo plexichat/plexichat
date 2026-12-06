@@ -1,21 +1,17 @@
 """
-Migration 025: optional per-user profile accent colour.
+Migration 025: per-user profile accent color column.
 
-Adds ``user_profiles.accent_color`` (a lowercase ``#RRGGBB`` string or NULL).
-``src/core/messaging/schema.py`` is authoritative for fresh installs; migration
-000 never re-runs on existing databases, so long-lived installs need this
-additive column applied here. The column is nullable and defaults to NULL, so
-every existing row keeps its current appearance. ``ALTER TABLE ... ADD COLUMN``
-is guarded by ``column_exists`` plus a duplicate-column fallback, keeping the
-migration idempotent on SQLite and PostgreSQL.
+Adds ``user_profiles.accent_color`` backing the decorative profile accent
+(a strict ``#RRGGBB`` hex value, validated in ``ProfileManager`` before it is
+stored). ``src/core/messaging/schema.py`` is authoritative for fresh installs;
+migration 000 never re-runs on existing databases, so long-lived installs
+need the additive column applied here. Idempotent on SQLite and PostgreSQL,
+following migration 020's pattern.
 """
 
 import utils.logger as logger
 
 from src.core.security.hardening import require_identifier
-
-
-COLUMN = ("accent_color", "TEXT")
 
 
 def _is_duplicate_column_error(exc: Exception) -> bool:
@@ -26,24 +22,32 @@ def _is_duplicate_column_error(exc: Exception) -> bool:
 
 
 def up(db):
-    """Add the nullable accent colour column if it is missing."""
+    """Add ``accent_color`` to ``user_profiles`` when it is not present yet."""
     column_exists = getattr(db, "column_exists", None)
-    name, definition = COLUMN
-    ident = require_identifier(name, "column name")
-    if column_exists is not None and column_exists("user_profiles", name):
-        logger.info("Migration 025: user_profiles.%s already present", name)
+    if column_exists is not None and column_exists("user_profiles", "accent_color"):
+        logger.info("Migration 025: user_profiles.accent_color already present")
         return
+    ident = require_identifier("accent_color", "column name")
     try:
-        db.execute(f"ALTER TABLE user_profiles ADD COLUMN {ident} {definition}")
+        db.execute(f"ALTER TABLE user_profiles ADD COLUMN {ident} TEXT")
     except Exception as e:  # pragma: no cover - concurrent migration
         if not _is_duplicate_column_error(e):
             raise
-    logger.info("Migration 025: user_profiles.accent_color ready")
+        logger.info("Migration 025: user_profiles.accent_color already present")
+        return
+    logger.info("Migration 025: added user_profiles.accent_color column")
 
 
 def down(db):
-    """Drop the accent colour column where the engine supports it."""
+    """Drop the accent color column (reversible; the value was decorative)."""
     try:
         db.execute("ALTER TABLE user_profiles DROP COLUMN accent_color")
-    except Exception as e:  # pragma: no cover - engine without DROP COLUMN
-        logger.warning("Migration 025: could not drop accent_color: %s", e)
+    except Exception as e:  # pragma: no cover - defensive
+        lowered = str(e).lower()
+        if (
+            "no such column" in lowered
+            or "duplicate column" in lowered
+            or ("column" in lowered and "does not exist" in lowered)
+        ):
+            return
+        raise

@@ -341,10 +341,13 @@ class MessageStatusService(BaseService):
                     invalidate_pattern("msg_reader_ids:*")
                     invalidate_pattern("msg_status_batch:*")
 
-                    # Invalidate the individual message object caches for
-                    # messages in this conversation only
-                    invalidate_pattern(f"msg:obj:*:{conversation_id}:*")
-                    # And the recent messages list cache
+                    # The recent-message list cache is keyed by conversation
+                    # and is the only per-conversation cache under ``msg:``
+                    # that a read ack must drop. The old
+                    # ``msg:obj:*:{conversation_id}:*`` call here could never
+                    # match a key: message objects are stored as
+                    # ``msg:obj:{message_id}`` with no conversation segment,
+                    # so every ack paid a full-keyspace KEYS scan for nothing.
                     invalidate_pattern(f"msg:recent:{conversation_id}")
 
                     # ALSO invalidate the message list caches for the API
@@ -376,7 +379,10 @@ class MessageStatusService(BaseService):
             invalidate_pattern("msg_reader_ids:*")
             invalidate_pattern("msg_status_batch:*")
             for cid in conversation_ids:
-                invalidate_pattern(f"msg:obj:*:{cid}:*")
+                # No ``msg:obj:*:{cid}:*`` scan here: that namespace is keyed
+                # ``msg:obj:{message_id}`` and can never contain a conversation
+                # id. A 100-channel ack used to issue 100 full-keyspace KEYS
+                # scans that could not match anything.
                 invalidate_pattern(f"msg:recent:{cid}")
                 self._message_repo.invalidate_conversation_cache(cid)
         except Exception as cache_error:

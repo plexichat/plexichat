@@ -564,12 +564,9 @@ class ChannelCRUDMixin(ChannelBase):
         auth_mod = api.get_auth()
         if auth_mod and user_ids:
             try:
-                from ..users import _user_to_public_response
+                from ..users import _public_users_map
 
-                for uid, user in (
-                    auth_mod.get_users_bulk(list(user_ids)) or {}
-                ).items():
-                    users_map[int(uid)] = _user_to_public_response(user)
+                users_map = _public_users_map(auth_mod, user_ids)
             except Exception as ue:
                 logger.debug(f"Failed to enrich topic history authors: {ue}")
 
@@ -579,9 +576,7 @@ class ChannelCRUDMixin(ChannelBase):
             # imported row must not reflect control characters or a pasted
             # credential into every viewer's dialog.
             topic = redact_secrets(
-                strip_control_characters(entry.topic or "")[
-                    :MAX_CHANNEL_TOPIC_LENGTH
-                ]
+                strip_control_characters(entry.topic or "")[:MAX_CHANNEL_TOPIC_LENGTH]
             )
             result.append(
                 ChannelTopicHistoryEntryResponse(

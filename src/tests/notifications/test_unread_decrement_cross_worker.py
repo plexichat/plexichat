@@ -112,9 +112,7 @@ def test_bulk_decrement_keeps_concurrent_increment(notification_manager, db):
 
     db.execute_many = racing_execute_many
     try:
-        notification_manager._decrement_unread_conversation_counts(
-            uid, {conv: (1, 1)}
-        )
+        notification_manager._decrement_unread_conversation_counts(uid, {conv: (1, 1)})
     finally:
         db.execute_many = real_execute_many
 

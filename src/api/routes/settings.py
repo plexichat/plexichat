@@ -40,6 +40,14 @@ _SERVER_SETTING_KEYS = {"_focused_channel"}
 # Setting keys whose dedicated read caches must be invalidated on write.
 _PROFILE_VISIBILITY_KEY = "profile_visibility"
 
+# Boolean notification preferences stored in this same KV store alongside the
+# other notification toggles (dm_notifications / mention_notifications). Their
+# values are canonicalised to "true"/"false" on write, and their defaults are
+# exposed on reads so a client can render the switch before the first save.
+# The daily digest is opt-in, hence the "false" default.
+_BOOLEAN_SETTING_KEYS = frozenset({"daily_digest"})
+_DEFAULT_SETTINGS = {"daily_digest": "false"}
+
 # ``failures`` is a 200 response body returned straight to the caller; no HTTP
 # error middleware scrubs it. A settings exception's ``str(e)`` can embed
 # internal limits and validation detail, so keep the detail in the server log
@@ -58,6 +66,28 @@ _CLIENT_SETTINGS_ERROR = "Invalid setting"
 def _safe_settings_error(exc: Exception) -> str:
     """Return a client-safe bulk-settings failure message, never ``str(exc)``."""
     return _CLIENT_SETTINGS_ERRORS.get(type(exc).__name__, _CLIENT_SETTINGS_ERROR)
+
+
+def _canonical_setting_value(key: str, value: str) -> str:
+    """Canonicalise a typed preference value, rejecting anything else.
+
+    Boolean preferences accept the JSON-ish forms clients already send
+    (``"true"``/``"false"``, ``"1"``/``"0"``, any case) and are stored as
+    exactly ``"true"``/``"false"`` so every reader compares one
+    representation. Unknown keys pass through untouched -- this stays a
+    generic KV store, not a schema.
+    """
+    if key not in _BOOLEAN_SETTING_KEYS:
+        return value
+    normalized = value.strip().lower()
+    if normalized in ("true", "1"):
+        return "true"
+    if normalized in ("false", "0"):
+        return "false"
+    raise HTTPException(
+        status_code=400,
+        detail={"error": {"code": 400, "message": "Invalid setting value"}},
+    )
 
 
 def _parse_focus_id(value, field: str):
@@ -182,6 +212,10 @@ def get_all_settings(
 
     try:
         settings = settings_module.get_all_settings(current_user.user_id)
+        # Typed preferences are always exposed with their default, even
+        # before the first save, so a client can render the switch from the
+        # server value instead of guessing. A stored value still wins.
+        settings = {**_DEFAULT_SETTINGS, **settings}
         count = len(settings)
 
         logger.debug(f"Retrieved {count} settings for user {current_user.user_id}")
@@ -308,6 +342,14 @@ async def bulk_update_settings(
                         "Reserved server setting cannot be written through the bulk endpoint"
                     )
                 continue
+            if key in _BOOLEAN_SETTING_KEYS:
+                try:
+                    value = _canonical_setting_value(key, value)
+                except HTTPException:
+                    # Per-key failure, like a rejected standard write: the
+                    # rest of the atomic batch still applies.
+                    failures[key] = "Invalid setting value"
+                    continue
             standard_items[key] = value
 
         if standard_items:
@@ -395,6 +437,13 @@ def get_setting(
         setting = settings_module.get_one(current_user.user_id, key)
 
         if not setting:
+            # A typed preference reads as its default until the first save;
+            # timestamps are 0 because no row exists yet.
+            default = _DEFAULT_SETTINGS.get(key)
+            if default is not None:
+                return SettingResponse(
+                    key=key, value=default, created_at=0, updated_at=0
+                )
             logger.warning(f"Setting '{key}' not found for user {current_user.user_id}")
             raise HTTPException(
                 status_code=404,
@@ -506,12 +555,15 @@ async def set_setting(
                 )
 
     try:
+        # Typed preferences are stored in one canonical representation, so
+        # "TRUE", "1" and "true" cannot become three different stored values.
+        value = _canonical_setting_value(key, body.value)
         # A repeated identical save used to rewrite the unchanged row (bumping
         # updated_at) and then evict the cached GETs, forcing a full settings
         # rebuild on the very next read. Nothing became stale, so return the
         # already-stored row: no write, no eviction, no recompute.
         existing = settings_module.get_one(current_user.user_id, key)
-        if existing is not None and existing.value == body.value:
+        if existing is not None and existing.value == value:
             return SettingResponse(
                 key=existing.key,
                 value=existing.value,
@@ -520,7 +572,7 @@ async def set_setting(
             )
 
         try:
-            setting = settings_module.set_setting(current_user.user_id, key, body.value)
+            setting = settings_module.set_setting(current_user.user_id, key, value)
         except (
             SettingsLimitExceeded,
             SettingsKeyTooLong,
