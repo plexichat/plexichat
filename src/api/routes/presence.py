@@ -95,11 +95,18 @@ def _presence_recipients_live_authorized(subject_id, recipients):
     servers = api.get_servers()
     if relationships is None and servers is None:
         return list(recipients)
+    # PERF: the viewer side of every check below is the SAME subject. Resolve
+    # its friend/shared-server sets once for the whole fan-out; the old loop
+    # called ``_can_view_presence(subject_id, uid)`` per recipient, re-running
+    # both lookups and rebuilding both full sets each time (2N queries and
+    # O(N*M) set construction for one broadcast). The per-recipient verdict is
+    # unchanged: each recipient is still checked against live data.
+    view_sets = _presence_view_sets(subject_id)
     allowed = []
     for uid in recipients:
         if type(uid) is not int:
             continue
-        if _can_view_presence(subject_id, uid):
+        if _can_view_presence(subject_id, uid, view_sets=view_sets):
             allowed.append(uid)
         else:
             logger.debug(
@@ -404,16 +411,67 @@ async def update_presence(
         )
 
 
-def _can_view_presence(viewer_id: int, target_id: int) -> bool:
+def _presence_view_sets(viewer_id: int) -> tuple:
+    """Resolve the viewer-side friend/shared-server id sets once.
+
+    ``_can_view_presence`` rebuilds both sets (and re-runs both lookups) on
+    every call. A presence fan-out checks the SAME viewer (the subject)
+    against every recipient, so that per-recipient resolution is O(N)
+    identical queries plus O(N*M) set rebuilds for one broadcast. Resolve
+    them once here; each recipient then costs one set membership test.
+
+    Failures keep the gate's existing fail-closed behaviour: a raising lookup
+    contributes an empty set, and the other source is still consulted.
+    """
+    friend_ids: set = set()
+    relationships = api.get_relationships()
+    if relationships:
+        try:
+            raw_friend_ids = relationships.get_friend_ids(viewer_id)
+            if raw_friend_ids:
+                friend_ids = {int(f) for f in raw_friend_ids}
+        except Exception as e:
+            logger.debug(f"Friend check failed for presence gate: {e}")
+
+    shared_ids: set = set()
+    servers = api.get_servers()
+    if servers:
+        try:
+            if hasattr(servers, "get_all_shared_member_ids"):
+                raw_shared_ids = servers.get_all_shared_member_ids(viewer_id)
+                if raw_shared_ids:
+                    shared_ids = {int(s) for s in raw_shared_ids}
+        except Exception as e:
+            logger.debug(f"Shared-server check failed for presence gate: {e}")
+
+    return friend_ids, shared_ids
+
+
+def _can_view_presence(
+    viewer_id: int, target_id: int, view_sets: Optional[tuple] = None
+) -> bool:
     """Relationship/membership gate for reading another user's presence.
 
     A viewer may read a target's presence when they are the target, share a
     friendship, or share at least one server. Everything else (strangers,
     blocked relationships) is denied; invisible/block scrubbing still applies
     on top of an allowed read.
+
+    ``view_sets`` is an optional ``(friend_ids, shared_ids)`` pair already
+    resolved for ``viewer_id`` by a fan-out; when supplied the authoritative
+    lookups are not repeated. Direct callers omit it and keep the original
+    per-call resolution.
     """
     if viewer_id == target_id:
         return True
+
+    if view_sets is not None:
+        friend_ids, shared_ids = view_sets
+        try:
+            target = int(target_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return target in friend_ids or target in shared_ids
 
     relationships = api.get_relationships()
     if relationships:
