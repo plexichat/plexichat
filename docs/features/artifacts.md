@@ -134,7 +134,7 @@ artifacts:
 
 ### Voice and transcription
 
-`voice.allow_recording` gates recording: `mark_recorded(call_id, True)` is clamped to `false` when it is off. Transcription is disabled until `voice.transcription.enabled` is explicitly `true`. `provider` selects `local_whisper`, `openai`, or `azure`; an empty API key makes the provider `misconfigured`, and a missing Whisper install makes it `dependency_missing`. `max_audio_minutes` (default 120) is a soft cap: the worker skips a longer call. The config loader expands `${VAR}` and `${VAR:-default}` placeholders, so the OpenAI and Azure keys can come from the environment. See the [transcription module reference](../../src/core/artifacts/transcription/README.md).
+`artifacts.voice.allow_recording` gates recording: `mark_recorded(call_id, True)` is clamped to `false` when it is off. Transcription is disabled until `artifacts.voice.transcription.enabled` is explicitly `true`. `provider` selects `local_whisper`, `openai`, or `azure`; an empty API key makes the provider `misconfigured`, and a missing Whisper install makes it `dependency_missing`. `max_audio_minutes` (default 120) is a soft cap: the worker skips a longer call. The config loader expands `${VAR}` and `${VAR:-default}` placeholders, so the OpenAI and Azure keys can come from the environment. See the [transcription module reference](../../src/core/artifacts/transcription/README.md).
 
 ## Data model
 
