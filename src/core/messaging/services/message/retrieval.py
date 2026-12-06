@@ -385,6 +385,12 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
             raise ConversationAccessDeniedError(
                 "Not a participant in this conversation"
             )
+        # Participation in a server channel is granted to every server member
+        # and is NOT a live ``messages.read`` grant on that channel. The list
+        # route's DM fallback addresses a channel by its linked conversation
+        # id, and service callers never hit the route's channel gate, so the
+        # live grant is enforced here as well.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         # Clamp from below too: SQLite treats LIMIT -1 as *unlimited*, so a
         # negative limit would bypass the page cap and dump the conversation.
@@ -479,13 +485,17 @@ class RetrievalMixin(BaseService, MessageServiceProtocol):
 
         Kept separate from ``get_messages`` so the cached recent-list fast
         path (which only applies to the first, uncursored page) cannot hide a
-        stale page boundary. Pins and attachments are still batch-fetched for
-        the rows on this page, so paging deeper adds no per-message queries.
+        stale         page boundary. Pins and attachments are still batch-fetched for the
+        rows on this page, so paging deeper adds no per-message queries.
         """
         if not self._participant_svc.is_participant(conversation_id, user_id):
             raise ConversationAccessDeniedError(
                 "Not a participant in this conversation"
             )
+        # Same live ``messages.read`` gate as ``get_messages``: paging a
+        # channel conversation by its alias must not return history a channel
+        # override denies.
+        _require_live_channel_read_access(user_id, conversation_id)
 
         limit = max(0, min(int(limit), 100))
         page = self._repo.get_by_conversation_page(conversation_id, limit, cursor)
