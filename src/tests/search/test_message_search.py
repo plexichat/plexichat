@@ -42,8 +42,10 @@ class TestMessageSearchBasic:
 
         results = search.search_messages(user1.id, "hello")
 
-        if results:
-            assert isinstance(results[0], MessageSearchResult)
+        # The fixture indexed a message containing "hello": an empty result set
+        # would make the type check below vacuous.
+        assert len(results) == 1
+        assert isinstance(results[0], MessageSearchResult)
 
 
 @pytest.mark.search
