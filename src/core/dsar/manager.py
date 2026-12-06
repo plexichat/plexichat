@@ -651,6 +651,10 @@ class DSARManager:
                 )
 
             generator = ExportFormatGenerator(db=self._db)
+            # Scope the artifact to THIS claim: a sibling that re-claims the
+            # row after our lease lapses must never share our object path
+            # (and our lost-claim cleanup must never delete its artifact).
+            generator._dsar_claim_tag = claim_token
 
             retention_days = effective_config.get("harvester", {}).get(
                 "retention_days", 7

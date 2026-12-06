@@ -62,6 +62,31 @@ class TestExportGenerator:
         assert manifest["export_type"] == "dsar_zip"
 
 
+def test_claim_scoped_storage_paths_do_not_collide():
+    """Two generation claims for one request must not share an object path.
+
+    A worker whose generation lease lapsed can be re-claimed by a sibling;
+    both attempts then generate the same request id. If the path only carried
+    the request id, one attempt would truncate the other's bytes and the
+    loser's cleanup would delete the winner's artifact.
+    """
+    from src.core.dsar.export_formats import ExportFormatGenerator
+
+    # ``_build_storage_path`` only reads the claim tag; bypass ``__init__`` so
+    # the test does not depend on the process-wide media config.
+    generator = ExportFormatGenerator.__new__(ExportFormatGenerator)
+    generator._dsar_claim_tag = "1000-aaaa"
+    first = generator._build_storage_path(123, "json")
+    generator._dsar_claim_tag = "2000-bbbb"
+    second = generator._build_storage_path(123, "json")
+
+    assert first != second
+    # The object NAME keeps the request-id binding the download/expiry
+    # confinement checks rely on.
+    assert first.endswith("/dsar_123.json")
+    assert second.endswith("/dsar_123.json")
+
+
 class TestExportStorageEncryption:
     """DSAR exports must go through the media encryption wrapper at rest."""
 

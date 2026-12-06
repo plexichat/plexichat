@@ -128,7 +128,10 @@ class _Generator:
         pass
 
     def generate_json(self, data, request_id, user_id):
-        return "exports/fake.json", "cs", 2
+        # Mirror the real generator: the artifact path is scoped to the
+        # generation claim that produced it.
+        tag = getattr(self, "_dsar_claim_tag", "unclaimed")
+        return f"exports/{tag}.json", "cs", 2
 
     def delete(self, path):
         type(self).deleted.append(path)
@@ -248,8 +251,12 @@ def test_late_worker_cannot_complete_a_reclaimed_row(monkeypatch):
 
     assert db.row["status"] == "generating"
     assert db.row["claim_token"] == "sibling-token"
-    # The late worker's artifact must be deleted, not exposed.
-    assert _Generator.deleted == ["exports/fake.json"]
+    # The late worker deletes only its OWN claim-scoped artifact. A shared
+    # path would make this cleanup delete the sibling's export.
+    late_token = next(
+        params[1] for sql, params in db.executed if "set status = 'generating'" in sql
+    )
+    assert _Generator.deleted == [f"exports/{late_token}.json"]
 
 
 def test_manual_generation_claim_is_token_guarded(monkeypatch):
