@@ -1,22 +1,29 @@
 import asyncio
-from typing import Dict
+from typing import Dict, List
 
-from fastapi import HTTPException, Depends, Request
+from fastapi import HTTPException, Depends, Request, Query
 from starlette.concurrency import run_in_threadpool
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.request_guards import read_body_capped
 from src.api.routes.users.helpers import authenticated_cache_key, require_user_token
-from src.api.schemas.servers import ChannelResponse, ChannelUpdateRequest
-from src.api.schemas.common import ErrorResponse
+from src.api.schemas.servers import (
+    ChannelResponse,
+    ChannelTopicHistoryEntryResponse,
+    ChannelUpdateRequest,
+)
+from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.database import cached
 from src.core.database.cache.request_local import coalesced_cache_get
+from src.core.security.hardening.text import strip_control_characters
+from src.core.telemetry.scrubbing import redact_secrets
 
 import utils.logger as logger
 
 from .base import ChannelBase
 from .helpers import (
+    MAX_CHANNEL_TOPIC_LENGTH,
     bounded_bulk_batch,
     require_channel_snowflake,
     validate_channel_fields,
@@ -182,6 +189,19 @@ class ChannelCRUDMixin(ChannelBase):
                 400: {"model": ErrorResponse, "description": "Invalid channel ID"},
                 401: {"model": ErrorResponse, "description": "Not authenticated"},
                 403: {"model": ErrorResponse, "description": "Access denied"},
+                404: {"model": ErrorResponse, "description": "Channel not found"},
+                500: {"model": ErrorResponse, "description": "Internal server error"},
+            },
+        )
+        self.router.add_api_route(
+            "/{channel_id}/topic-history",
+            self._get_channel_topic_history,
+            methods=["GET"],
+            response_model=List[ChannelTopicHistoryEntryResponse],
+            summary="Get channel topic history",
+            responses={
+                400: {"model": ErrorResponse, "description": "Invalid channel ID"},
+                401: {"model": ErrorResponse, "description": "Not authenticated"},
                 404: {"model": ErrorResponse, "description": "Channel not found"},
                 500: {"model": ErrorResponse, "description": "Internal server error"},
             },
@@ -483,6 +503,97 @@ class ChannelCRUDMixin(ChannelBase):
                     }
                 },
             )
+
+    async def _get_channel_topic_history(
+        self,
+        channel_id: str,
+        limit: int = Query(20),
+        current_user: TokenInfo = Depends(get_current_user),
+    ) -> List[ChannelTopicHistoryEntryResponse]:
+        """Recent topic changes for a channel the caller can view.
+
+        The core read enforces the view decision and raises NotFound for a
+        missing channel *and* for one the caller cannot see, so the response
+        is 404 either way and never discloses a channel's existence. ``limit``
+        is clamped by the core to 1..20 (the cap), not rejected.
+        """
+        try:
+            cid = require_channel_snowflake(channel_id)
+        except HTTPException:
+            logger.warning(f"Invalid channel ID format: {channel_id}")
+            raise
+
+        servers_mod = api.get_servers()
+        if not servers_mod:
+            logger.error("Servers module not available")
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": {"code": 500, "message": "Servers module not available"}
+                },
+            )
+
+        try:
+            entries = await run_in_threadpool(
+                servers_mod.get_channel_topic_history,
+                current_user.user_id,
+                cid,
+                limit,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            if "NotFound" in type(e).__name__:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": 404, "message": "Channel not found"}},
+                )
+            logger.error(
+                f"Unexpected error in get_channel_topic_history for {channel_id}: {e}",
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={"error": {"code": 500, "message": "Internal server error"}},
+            )
+
+        # Resolve each author once per request (bulk), following the audit-log
+        # read: the history row only stores the id, the client needs a name.
+        user_ids = {int(entry.changed_by) for entry in entries}
+        users_map = {}
+        auth_mod = api.get_auth()
+        if auth_mod and user_ids:
+            try:
+                from ..users import _user_to_public_response
+
+                for uid, user in (
+                    auth_mod.get_users_bulk(list(user_ids)) or {}
+                ).items():
+                    users_map[int(uid)] = _user_to_public_response(user)
+            except Exception as ue:
+                logger.debug(f"Failed to enrich topic history authors: {ue}")
+
+        result = []
+        for entry in entries:
+            # Read-time scrub mirrors the channel response: a legacy or
+            # imported row must not reflect control characters or a pasted
+            # credential into every viewer's dialog.
+            topic = redact_secrets(
+                strip_control_characters(entry.topic or "")[
+                    :MAX_CHANNEL_TOPIC_LENGTH
+                ]
+            )
+            result.append(
+                ChannelTopicHistoryEntryResponse(
+                    id=SnowflakeID(entry.id),
+                    channel_id=SnowflakeID(entry.channel_id),
+                    topic=topic,
+                    changed_by=SnowflakeID(entry.changed_by),
+                    user=users_map.get(int(entry.changed_by)),
+                    changed_at=int(entry.changed_at or 0),
+                )
+            )
+        return result
 
     async def _delete_channel(
         self, channel_id: str, current_user: TokenInfo = Depends(get_current_user)

@@ -6,7 +6,13 @@ import re
 from typing import Optional, List, Union, Any
 import utils.logger as logger
 from src.core.base import SnowflakeID
-from ..models import Channel, ChannelCategory, ChannelType, AuditLogAction
+from ..models import (
+    Channel,
+    ChannelCategory,
+    ChannelTopicHistoryEntry,
+    ChannelType,
+    AuditLogAction,
+)
 from ..exceptions import (
     ChannelNotFoundError,
     CategoryNotFoundError,
@@ -20,6 +26,13 @@ from src.core.servers.validation import coerce_channel_type
 from ..manager.converters import _row_to_channel, _row_to_category
 from src.core.database import cache_delete, valkey_available
 from src.core.database.cache import cached, invalidate_pattern
+
+
+# The stored history is pruned to this many rows per channel on every write,
+# so an endlessly edited topic cannot grow the table without bound. Reads are
+# separately capped at MAX_TOPIC_HISTORY_READ entries per request.
+MAX_TOPIC_HISTORY_ENTRIES = 50
+MAX_TOPIC_HISTORY_READ = 20
 
 
 class ChannelHandler:
@@ -58,6 +71,110 @@ class ChannelHandler:
             )
 
         return name
+
+    def _encode_topic_history_text(self, topic: Optional[str]) -> Optional[str]:
+        """Encode a topic for history storage like srv_channels stores it."""
+        if topic is None:
+            return None
+        # An empty topic (a clear) is stored as-is: it carries no content and
+        # must stay distinguishable from "not supplied".
+        if topic and self.manager._encrypt_descriptions:
+            from src.utils.encryption import encrypt_data
+
+            return encrypt_data(topic)
+        return topic
+
+    def _decode_topic_history_text(self, stored: Any) -> str:
+        """Decode a stored history topic; a cleared entry decodes to ``""``."""
+        if not stored:
+            return ""
+        if self.manager._encrypt_descriptions:
+            from src.utils.encryption import decrypt_data
+
+            try:
+                return decrypt_data(stored) or ""
+            except Exception as e:
+                logger.warning(f"Failed to decrypt channel topic history: {e}")
+                return ""
+        return stored
+
+    def _record_topic_history(
+        self,
+        channel_id: SnowflakeID,
+        topic: Optional[str],
+        changed_by: SnowflakeID,
+        changed_at: int,
+    ) -> None:
+        """Append one topic change and prune the channel's oldest rows.
+
+        Called inside the channel-update transaction, so a failed history write
+        rolls the topic change back instead of leaving them out of step. A
+        cleared topic is recorded as an empty entry, not skipped.
+        """
+        self.db.execute(
+            "INSERT INTO srv_channel_topic_history "
+            "(id, channel_id, topic_encrypted, changed_by, changed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                self.manager._generate_id(),
+                channel_id,
+                self._encode_topic_history_text(topic),
+                changed_by,
+                changed_at,
+            ),
+        )
+        # Cap the stored history per channel: keep the newest rows and drop
+        # everything older. The subquery form is valid on SQLite and
+        # PostgreSQL and reuses the (channel_id, changed_at) index.
+        self.db.execute(
+            "DELETE FROM srv_channel_topic_history WHERE channel_id = ? AND id NOT IN ("
+            "SELECT id FROM srv_channel_topic_history WHERE channel_id = ? "
+            "ORDER BY changed_at DESC, id DESC LIMIT ?)",
+            (channel_id, channel_id, MAX_TOPIC_HISTORY_ENTRIES),
+        )
+
+    def get_topic_history(
+        self,
+        user_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        limit: int = MAX_TOPIC_HISTORY_READ,
+    ) -> List[ChannelTopicHistoryEntry]:
+        """Return a channel's recent topic changes, newest first.
+
+        The caller must be able to view the channel; anything else (missing,
+        deleted, or not visible to them) raises ``ChannelNotFoundError`` so the
+        route can answer 404 without disclosing the channel's existence.
+        ``limit`` is clamped to 1..MAX_TOPIC_HISTORY_READ.
+        """
+        channel = self.manager.get_channel(channel_id, user_id)
+        if not channel:
+            raise ChannelNotFoundError("Channel not found")
+        try:
+            safe_limit = int(limit)
+        except (TypeError, ValueError):
+            safe_limit = MAX_TOPIC_HISTORY_READ
+        safe_limit = max(1, min(safe_limit, MAX_TOPIC_HISTORY_READ))
+        rows = (
+            self.db.fetch_all(
+                "SELECT id, channel_id, topic_encrypted, changed_by, changed_at "
+                "FROM srv_channel_topic_history WHERE channel_id = ? "
+                "ORDER BY changed_at DESC, id DESC LIMIT ?",
+                (channel_id, safe_limit),
+            )
+            or []
+        )
+        entries: List[ChannelTopicHistoryEntry] = []
+        for row in rows:
+            entries.append(
+                ChannelTopicHistoryEntry(
+                    id=row["id"],
+                    channel_id=row["channel_id"],
+                    topic=self._decode_topic_history_text(row["topic_encrypted"]),
+                    changed_by=row["changed_by"],
+                    changed_at=row["changed_at"],
+                )
+            )
+        return entries
 
     def _audit_channel_create_denial(
         self, user_id: SnowflakeID, server_id: SnowflakeID, reason: str
@@ -443,6 +560,7 @@ class ChannelHandler:
         params = []
         changes = {}
         changed = False
+        topic_changed = False
 
         if name is not None:
             name = self.validate_channel_name(name, channel.channel_type)
@@ -469,6 +587,7 @@ class ChannelHandler:
             # like; an empty topic is normalised to None on write.
             if (topic or None) != (channel.topic or None):
                 changed = True
+                topic_changed = True
             updates.append("topic_encrypted = ?")
             params.append(topic_encrypted)
             changes["topic"] = {"old": channel.topic, "new": topic}
@@ -582,6 +701,14 @@ class ChannelHandler:
                 )
 
                 self.db.execute(query, (*set_params, channel_id))
+
+                if topic_changed:
+                    # Same transaction as the UPDATE: the history entry and
+                    # the stored topic can never disagree, and the per-channel
+                    # prune keeps old rows bounded.
+                    self._record_topic_history(
+                        channel_id, topic, user_id, now
+                    )
 
                 self.manager._cache_invalidate(
                     self.manager._channel_cache_prefix, channel_id

@@ -22,6 +22,7 @@ from .models import (
     Server,
     Channel,
     ChannelCategory,
+    ChannelTopicHistoryEntry,
     Role,
     Member,
     ChannelOverride,
@@ -96,6 +97,7 @@ from .channels import (
     get_channels_by_conversations,
     get_channels,
     update_channel,
+    get_channel_topic_history,
     delete_channel,
     move_channel,
 )

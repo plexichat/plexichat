@@ -142,6 +142,15 @@ def update_channel(
     )
 
 
+def get_channel_topic_history(
+    user_id: SnowflakeID,
+    channel_id: SnowflakeID,
+    limit: int = 20,
+) -> List[Any]:
+    """Return recent topic changes for a channel the caller can view."""
+    return _get_manager().get_channel_topic_history(user_id, channel_id, limit)
+
+
 def delete_channel(user_id: SnowflakeID, channel_id: SnowflakeID) -> bool:
     """Delete a channel."""
     return _get_manager().delete_channel(user_id, channel_id)

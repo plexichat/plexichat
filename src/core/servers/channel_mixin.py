@@ -145,6 +145,15 @@ class ChannelMixin:
         """Delete a channel."""
         return self._manager.delete_channel(user_id, channel_id)
 
+    def get_channel_topic_history(
+        self,
+        user_id: SnowflakeID,
+        channel_id: SnowflakeID,
+        limit: int = 20,
+    ) -> List[Any]:
+        """Return recent topic changes for a channel the caller can view."""
+        return self._manager.get_channel_topic_history(user_id, channel_id, limit)
+
     def move_channel(
         self, user_id: SnowflakeID, channel_id: SnowflakeID, position: int
     ) -> Channel:

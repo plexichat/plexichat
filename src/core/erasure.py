@@ -96,6 +96,11 @@ _RESIDUE_TABLES = (
     # tables are created lazily, so a missing table is an older install.
     "user_storage_quotas",
     "storage_quota_reservations",
+    # Channel topic history keeps the authored topic text and the changing
+    # user. ``changed_by`` has an FK cascade on PostgreSQL, but the SQLite
+    # purge paths run with foreign keys off, so both the server purge and the
+    # per-user purge delete it explicitly.
+    "srv_channel_topic_history",
 )
 
 
@@ -170,6 +175,15 @@ def purge_server_recursive(db: Any, server_id: int) -> None:
     ):
         delete_conversation(db, row["conversation_id"])
 
+    # Topic history keeps the channel's past topic text (possibly PII). Its FK
+    # cascade does not fire on the SQLite purge paths, so remove it before the
+    # channel rows it points at.
+    _execute(
+        db,
+        "DELETE FROM srv_channel_topic_history WHERE channel_id IN "
+        "(SELECT id FROM srv_channels WHERE server_id = ?)",
+        (sid,),
+    )
     _execute(db, "DELETE FROM srv_channels WHERE server_id = ?", (sid,))
     _execute(db, "DELETE FROM srv_roles WHERE server_id = ?", (sid,))
     _execute(
@@ -686,6 +700,17 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
         affected += int(getattr(cursor, "rowcount", 0) or 0)
     except Exception as exc:
         logger.debug("Erase: user-notes cleanup skipped: %s", exc)
+    # Topic history rows the erased user authored. The schema declares a
+    # cascade from ``auth_users``, but the SQLite purge paths run with foreign
+    # keys off, so the row (and the topic text it preserves) must be deleted
+    # explicitly or it survives under a dead id.
+    try:
+        cursor = db.execute(
+            "DELETE FROM srv_channel_topic_history WHERE changed_by = ?", (uid,)
+        )
+        affected += int(getattr(cursor, "rowcount", 0) or 0)
+    except Exception as exc:
+        logger.debug("Erase: topic-history cleanup skipped: %s", exc)
     return affected
 
 

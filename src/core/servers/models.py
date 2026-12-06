@@ -203,6 +203,21 @@ register_reconstructable_type(Channel)
 
 
 @dataclass
+class ChannelTopicHistoryEntry:
+    """One recorded change to a channel's topic.
+
+    ``topic`` is the decrypted text as it was at ``changed_at``; an empty
+    string records that the topic was cleared.
+    """
+
+    id: SnowflakeID
+    channel_id: SnowflakeID
+    topic: str
+    changed_by: SnowflakeID
+    changed_at: int
+
+
+@dataclass
 class ChannelCategory:
     """Represents a channel category within a server."""
 

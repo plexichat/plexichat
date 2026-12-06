@@ -223,9 +223,25 @@ class ChannelUpdateRequest(BaseModel):
     )
 
 
+class ChannelTopicHistoryEntryResponse(BaseModel):
+    """One recorded change to a channel's topic."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: SnowflakeID = Field(..., description="Entry ID")
+    channel_id: SnowflakeID = Field(..., description="Channel ID")
+    topic: str = Field(
+        "", description="Topic text at the time (empty when it was cleared)"
+    )
+    changed_by: SnowflakeID = Field(..., description="User who changed the topic")
+    user: Optional[UserPublicResponse] = Field(
+        default=None, description="User information"
+    )
+    changed_at: int = Field(..., description="Change timestamp (ms since epoch)")
+
+
 class PresenceResponse(BaseModel):
     """Presence information."""
-
     model_config = ConfigDict(from_attributes=True)
     status: str = Field(
         "offline", description="User status: online, idle, dnd, offline"
