@@ -376,7 +376,9 @@ async def get_sessions_list(
     },
 )
 async def revoke_session(
-    session_id: SnowflakeID, current_user: TokenInfo = Depends(get_current_user)
+    session_id: SnowflakeID,
+    current_user: TokenInfo = Depends(get_current_user),
+    response: Response = None,  # type: ignore[assignment]  # injected by FastAPI
 ) -> SuccessResponse:
     require_user_token(current_user)
     auth = api.get_auth()
@@ -390,6 +392,18 @@ async def revoke_session(
     try:
         auth.revoke_session(current_user.user_id, int(session_id))
         logger.info(f"User {current_user.user_id} revoked session {session_id}")
+        # Revoking the caller's OWN session ends this browser's credential, so
+        # drop the HttpOnly cookie exactly like logout/revoke-all. Otherwise the
+        # dead token stays in the jar -- and the rolling-cookie middleware even
+        # re-issues it with a fresh Max-Age on this very response -- until it
+        # expires server-side. Revoking another device must leave this cookie
+        # alone.
+        if (
+            response is not None
+            and current_user.session_id
+            and int(session_id) == int(current_user.session_id)
+        ):
+            clear_session_cookie(response)
         return SuccessResponse(success=True, message=None)
     except UserNotFoundError:
         logger.warning(
