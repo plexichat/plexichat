@@ -506,17 +506,21 @@ def _admin_login_principal(ip: object) -> str:
     verbatim; a caller behind a trusted proxy can rotate equivalent spellings
     of one host (IPv6 expanded/compressed/upper-case, IPv4-mapped, zone ids)
     and otherwise receive a fresh 5-attempt budget per spelling. Canonicalize
-    through the shared normalizer first, folding every invalid/missing source
-    onto ``INVALID_IP_PRINCIPAL`` so a rotated malformed value cannot select a
-    caller-chosen bucket either. Both the charge and the successful-login reset
-    derive their key from this one helper, so they always address the same key.
+    through BOTH shared normalizers: ``normalise_ip_address`` folds equivalent
+    spellings and invalid/missing sources onto one fixed principal, then
+    ``canonical_rate_limit_ip`` reduces that to the same key the other
+    security budgets use (``unknown`` for an unusable source). Both the charge
+    and the successful-login reset derive their key from this one helper, so
+    they always address the same key.
     """
     from src.core.ratelimit.manager.principals import (
         INVALID_IP_PRINCIPAL,
         normalise_ip_address,
     )
 
-    return normalise_ip_address(ip) or INVALID_IP_PRINCIPAL
+    return canonical_rate_limit_ip(
+        normalise_ip_address(ip) or INVALID_IP_PRINCIPAL
+    )
 
 
 def _check_rate_limit(
@@ -536,12 +540,10 @@ def _check_rate_limit(
     # Use the longer lockout window for the shared atomic bucket. This avoids
     # the old cache_get/list/cache_set race and keeps the denial effective
     # across workers without a separate non-atomic lockout key.
-    # Canonicalize the proxy-resolved IP through BOTH shared normalizers:
-    # _admin_login_principal folds invalid/missing sources and equivalent
-    # spellings onto one fixed principal, and canonical_rate_limit_ip further
-    # collapses case / zero-compression / IPv4-mapped / whitespace variants,
-    # so changing the wire spelling of one host cannot mint a fresh budget.
-    principal = canonical_rate_limit_ip(_admin_login_principal(ip))
+    # ``_admin_login_principal`` already runs the source through both shared
+    # normalizers, so every spelling of one host lands on one budget and the
+    # successful-login reset in AuthenticationMixin addresses this exact key.
+    principal = _admin_login_principal(ip)
     allowed, _remaining = check_rate_limit(
         f"admin_login:{principal}", max_attempts, max(window_seconds, lockout_seconds)
     )
