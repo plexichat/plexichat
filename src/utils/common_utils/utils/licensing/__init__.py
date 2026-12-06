@@ -100,8 +100,6 @@ Cryptography:
 
 import math
 import os
-import threading
-import time
 from pathlib import Path
 from typing import Any, Optional, Dict, List
 
@@ -128,23 +126,6 @@ _license_manager: Optional[LicenseManager] = None
 _setup_called = False
 _free_tier_mode = False
 _public_key_configured = False
-
-# The loaded license is a process-local copy of a shared artifact: the license
-# file is replaced out-of-band (operator deploy, or another worker persisting a
-# new license). Without a source check this copy lives until restart, so a
-# sibling worker's change never reaches this process. Track the file identity
-# (mtime/size) this copy was built from and re-read it when it moves, at most
-# once per window so the hot entitlement getters pay at most one stat per
-# window. In-memory applies (dict/base64) have no file source and are left
-# authoritative until an explicit reload/restart, matching their documented
-# transient contract.
-_LICENSE_SOURCE_CHECK_SECONDS = 5.0
-_license_source_lock = threading.Lock()
-_license_source_state: Dict[str, Any] = {
-    "path": None,
-    "version": None,
-    "checked_at": 0.0,
-}
 
 # Default license file location. Computed at import time for backward
 # compatibility, but lookups always resolve ``Path.home()`` dynamically so
@@ -224,11 +205,9 @@ def setup(
 
     # Initialize license manager
     _license_manager = LicenseManager()
-    _reset_license_source_state()
 
     # Try to load license from various sources
     loaded = _try_load_license(license_path)
-    _remember_license_source()
 
     if not loaded:
         # Enter free tier mode
@@ -377,115 +356,12 @@ def _load_license_from_default_location(lm: "LicenseManager") -> bool:
     return False
 
 
-def _source_file_version(path: Optional[str]) -> Optional[tuple]:
-    """File identity (mtime, size) of a license source, or None if unreadable."""
-    if not path:
-        return None
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return None
-    return (stat.st_mtime_ns, stat.st_size)
-
-
-def _license_source_path() -> Optional[str]:
-    """Path behind the loaded license source, when it is an on-disk file."""
-    manager = _license_manager
-    if manager is None:
-        return None
-    try:
-        source = manager.get_license_source()
-    except Exception:
-        return None
-    if not source or not source.startswith("file:"):
-        return None
-    return source[len("file:") :] or None
-
-
-def _remember_license_source() -> None:
-    """Record the file identity the current license copy was loaded from."""
-    path = _license_source_path()
-    version = _source_file_version(path)
-    with _license_source_lock:
-        _license_source_state["path"] = path
-        _license_source_state["version"] = version
-        _license_source_state["checked_at"] = time.monotonic()
-
-
-def _reset_license_source_state() -> None:
-    """Forget the previous source (used when setup() rebuilds the manager)."""
-    with _license_source_lock:
-        _license_source_state["path"] = None
-        _license_source_state["version"] = None
-        _license_source_state["checked_at"] = 0.0
-
-
-def _refresh_license_source_if_changed() -> None:
-    """Reload the license when its shared source file was replaced.
-
-    The file is the cross-worker handoff: a new license written on disk (by an
-    operator or a sibling worker) must reach every process without a restart.
-    Compares the source file's identity with the one this copy was loaded from
-    and re-reads/validates on a change. A missing/unreadable file keeps the
-    current copy (fail static, never crash an entitlement check); an invalid
-    replacement demotes to free tier exactly like ``reload_license`` does.
-    """
-    global _free_tier_mode
-
-    path = _license_source_path()
-    if path is None:
-        # No manager or an in-memory (dict/base64) license: nothing shared.
-        return
-    now = time.monotonic()
-    with _license_source_lock:
-        if (
-            now - _license_source_state["checked_at"]
-            < _LICENSE_SOURCE_CHECK_SECONDS
-        ):
-            return
-        _license_source_state["checked_at"] = now
-        recorded_path = _license_source_state["path"]
-        recorded_version = _license_source_state["version"]
-
-    if recorded_path != path:
-        # setup()/reload already loaded this path; just record it. Never
-        # re-read here or a stale observation could override a newer load.
-        _remember_license_source()
-        return
-
-    current = _source_file_version(path)
-    if current is None or current == recorded_version:
-        return
-
-    manager = _license_manager
-    if manager is None:
-        return
-    try:
-        manager.load_from_file(path)
-    except Exception as exc:
-        # Keep the working license on a malformed/partially written file; the
-        # next window retries because the recorded version is unchanged.
-        logger.debug(f"License source refresh failed: {exc}")
-        return
-    validation = manager.validate()
-    _free_tier_mode = not validation.is_valid
-    with _license_source_lock:
-        _license_source_state["version"] = current
-    logger.info(
-        "License source changed on disk; reloaded "
-        f"(valid={validation.is_valid})"
-    )
-
-
 def _ensure_setup() -> None:
     """Internal: Ensures setup was called before using license functions."""
     if not _setup_called:
         raise RuntimeError(
             "Licensing not configured. Please call license.setup() in your main.py file first."
         )
-    # Every entitlement getter funnels through here: observe a sibling
-    # worker's on-disk license change before serving this process's copy.
-    _refresh_license_source_if_changed()
 
 
 def _get_manager() -> LicenseManager:
@@ -965,7 +841,6 @@ def reload_license() -> bool:
     """
     global _free_tier_mode
     loaded = _try_load_license()
-    _remember_license_source()
 
     if loaded and _license_manager:
         validation = _license_manager.validate()
