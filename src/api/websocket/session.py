@@ -84,6 +84,13 @@ _CONNECTION_REGISTRY_SCAN_PAGES = (
 #: (all keys or none), so a script error can never expose a half-released
 #: connection. KEYS are prefixed by ``eval_lua`` like every other Valkey
 #: command, so the same key shapes are used here as on the read paths.
+#:
+#: The counter's safety TTL is re-armed HERE as well. Registration refreshes it
+#: (TOTAL_CONNECTIONS_STATS_TTL_S), but the teardown used to issue a bare DECR:
+#: on a counter that had already expired -- the safety TTL itself, an eviction
+#: under the documented ``allkeys-lru`` policy, or a broker restart -- DECR
+#: re-creates the key with NO expiry, which is precisely the permanent-key leak
+#: the TTL exists to prevent (and it leaves the live-socket gauge negative).
 _UNREGISTER_CONNECTION_LUA = """
 -- Owner-token guard: the info hash's ``worker`` field is the lease token and
 -- changes when a cross-worker RESUME hands the socket to a peer. A stale
@@ -94,9 +101,17 @@ if not owner or owner ~= ARGV[2] then
     return 0
 end
 redis.call('DEL', KEYS[1])
-redis.call('DECR', KEYS[2])
+local remaining = redis.call('DECR', KEYS[2])
+if remaining < 0 then
+    -- A gauge of live sockets can never be negative: DECR just re-created a
+    -- missing counter (expired/evicted), or a ghost member was pruned without
+    -- its matching decrement. Clamp to an honest baseline for the next INCR.
+    redis.call('SET', KEYS[2], '0')
+end
+-- Never leave the counter without an expiry, even when DECR re-created it.
+redis.call('EXPIRE', KEYS[2], %d)
 return redis.call('SREM', KEYS[3], ARGV[1])
-"""
+""" % TOTAL_CONNECTIONS_STATS_TTL_S
 
 
 #: Cross-worker gateway connection registry. This namespace must never begin
