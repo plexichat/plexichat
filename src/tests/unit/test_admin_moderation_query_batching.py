@@ -8,8 +8,10 @@ resolves all three in one statement; these tests pin the query count and
 verify the batched decision still matches the canonical permission helper.
 
 ``get_enhanced_reports`` used to issue a page query and a separate COUNT
-query; the COUNT window folds both into one scan.  These tests also cover
-that path (including the empty-offset fallback and row-cache safety).
+query; an uncorrelated scalar subquery now folds both into one statement
+without a ``COUNT(*) OVER()`` window (which materialised the whole filtered
+set per page).  These tests also cover that path (including the empty-offset
+fallback and row-cache safety).
 """
 
 import asyncio
@@ -188,7 +190,13 @@ def test_enhanced_reports_page_and_total_use_one_query(monkeypatch):
 
     assert len(db.fetch_all_calls) == 1
     assert db.fetch_one_calls == []
-    assert "_report_total" in db.fetch_all_calls[0][0]
+    sql = db.fetch_all_calls[0][0]
+    assert "_report_total" in sql
+    # A COUNT(*) OVER() window has to materialise and sort the whole filtered
+    # set before LIMIT; the scalar subquery is evaluated once and the page
+    # stays a bounded ordered seek.
+    assert "COUNT(*) OVER()" not in sql
+    assert "(SELECT COUNT(*) FROM reports WHERE" in sql
     assert db.fetch_all_calls[0][1] == (50, 0)
     assert body["total"] == 5
     assert body["has_more"] is True
@@ -210,7 +218,11 @@ def test_enhanced_reports_status_filter_binds_index_column(monkeypatch):
     sql, params = db.fetch_all_calls[0]
     assert "status = ?" in sql
     assert "ORDER BY created_at DESC" in sql
-    assert params == ("open", 10, 5)
+    assert "COUNT(*) OVER()" not in sql
+    # The count subquery repeats the status predicate, so its parameter is
+    # bound first, then the page predicate, then LIMIT/OFFSET.
+    assert sql.count("status = ?") == 2
+    assert params == ("open", "open", 10, 5)
     assert body["total"] == 5
 
 

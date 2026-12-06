@@ -674,15 +674,20 @@ async def get_enhanced_reports(
             clauses.append("status = ?")
             params.append(status_filter)
         where = (" AND ".join(clauses)) if clauses else "1=1"
-        # COUNT(*) OVER() gives the full filtered total alongside the page in a
-        # single scan: the window is evaluated over the whole WHERE set before
-        # LIMIT/OFFSET is applied.  This drops the separate COUNT round trip on
-        # the hot path.  The status/created_at composite index (or the created_at
-        # index when unfiltered) keeps the ordered scan index-backed.
+        # The total comes from an uncorrelated scalar subquery, not a
+        # ``COUNT(*) OVER()`` window. Both return the same number in one round
+        # trip, but a window function must materialise (and sort) EVERY matching
+        # row before LIMIT/OFFSET applies -- with ``SELECT *`` that means
+        # dragging the whole filtered table, large text columns included,
+        # through memory for a single page. SQLite evaluates the scalar
+        # aggregate once against the index and then does a bounded, ordered
+        # seek for the page itself (the same fix as the artifacts listing).
+        # The count subquery repeats the same predicates, so its placeholders
+        # are bound first: count params, page params, then LIMIT/OFFSET.
         rows = db.fetch_all(
-            f"SELECT *, COUNT(*) OVER() AS _report_total FROM reports WHERE {where} "
-            "ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            tuple(params + [limit, offset]),
+            f"SELECT *, (SELECT COUNT(*) FROM reports WHERE {where}) AS _report_total "
+            f"FROM reports WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            tuple(params + params + [limit, offset]),
         )
         if rows and isinstance(rows[0], dict):
             total = int(rows[0]["_report_total"] or 0)
