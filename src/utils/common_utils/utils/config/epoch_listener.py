@@ -18,6 +18,15 @@ from typing import Any, Callable, Optional
 
 from .epoch import EPOCH_CHANNEL
 
+# Observable counters (advisory; read via get_metrics()).
+_started = False
+_reloads = 0
+
+
+def get_metrics() -> dict:
+    """Return listener metrics: ``{"started": bool, "reloads": int}``."""
+    return {"started": _started, "reloads": _reloads}
+
 
 def start_epoch_listener(
     reload: Optional[Callable[[], None]] = None,
@@ -66,6 +75,7 @@ def start_epoch_listener(
     stop = threading.Event()
 
     def _loop() -> None:
+        global _reloads
         while not stop.is_set():
             try:
                 message = pubsub.get_message(timeout=1.0)
@@ -78,6 +88,7 @@ def start_epoch_listener(
                 continue
             try:
                 reload_cb()
+                _reloads += 1
             except Exception:
                 # A malformed config raises in reload(); keep the listener alive
                 # so a subsequent good write still propagates.
@@ -85,6 +96,9 @@ def start_epoch_listener(
 
     thread = threading.Thread(target=_loop, name="ConfigEpochListener", daemon=True)
     thread.start()
+
+    global _started
+    _started = True
 
     def _stop() -> None:
         stop.set()

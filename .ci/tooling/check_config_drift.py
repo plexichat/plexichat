@@ -31,6 +31,7 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src"), str(_REPO_ROOT / "src" / "u
 import yaml  # noqa: E402
 
 from src.config_defaults import get_default_config  # noqa: E402
+from utils.config.snapshot import config_sha256  # noqa: E402
 
 
 def _structure(node: object, prefix: str = "") -> dict[str, str]:
@@ -48,10 +49,31 @@ def _structure(node: object, prefix: str = "") -> dict[str, str]:
 
 
 def main(argv: list[str]) -> int:
-    target = Path(argv[1]) if len(argv) > 1 else _REPO_ROOT / "config" / "config.yaml"
+    args = argv[1:]
+    sha_ref: str | None = None
+    write_sha = False
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--sha":
+            sha_ref = args[i + 1]
+            i += 2
+            continue
+        if args[i] == "--write-sha":
+            write_sha = True
+            i += 1
+            continue
+        positional.append(args[i])
+        i += 1
+
+    target = (
+        Path(positional[0]) if positional else _REPO_ROOT / "config" / "config.yaml"
+    )
     if not target.is_file():
-        print(f"config drift: target not found: {target}", file=sys.stderr)
-        return 2
+        # The dump is a local artifact (config/ is gitignored); absence is not a
+        # failure in CI. Deploy-time equality uses check_config_nodes.py.
+        print(f"config drift: target not found ({target}); skipping")
+        return 0
 
     with open(target, "rb") as handle:
         raw = handle.read()
@@ -59,6 +81,25 @@ def main(argv: list[str]) -> int:
         print(f"config drift: {target} is empty", file=sys.stderr)
         return 2
     committed = yaml.safe_load(raw) or {}
+
+    # Optional sha256 sidecar: assert every node runs byte-identical content.
+    if sha_ref or write_sha:
+        ref_path = Path(sha_ref) if sha_ref else _REPO_ROOT / ".ci" / "config.sha256"
+        actual = config_sha256(committed)
+        if write_sha:
+            ref_path.write_text(actual + "\n", encoding="utf-8")
+            print(f"config sha: wrote {actual} to {ref_path}")
+            return 0
+        expected = (
+            ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else ""
+        )
+        if expected != actual:
+            print(
+                f"config sha: MISMATCH for {target}\n  expected {expected or '(none)'}\n  actual   {actual}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"config sha: OK ({actual[:12]})")
 
     defaults = get_default_config()
     default_struct = _structure(defaults)

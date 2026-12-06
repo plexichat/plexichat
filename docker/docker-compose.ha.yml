@@ -1,0 +1,74 @@
+# OPTIONAL high-availability overlay — NOT used by default.
+#
+# The stock docker-compose.yml is a single-host reference with single Postgres
+# and single Valkey. When you scale the backend beyond one replica those two
+# become single points of failure for writes and real-time. This overlay adds a
+# streaming Postgres replica and a Valkey Sentinel witness, and documents the
+# env a scaled deployment must set. It is an example: adapt the topology to your
+# environment (managed Postgres/Valkey are usually a better choice).
+#
+# Usage (the base file already defines every service; this only adds/overrides):
+#   BACKEND_VERSION=X CLIENT_VERSION=Y \
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d
+#
+# Required env for a scaled fleet (see docs/deployment/docker/multi-node.md):
+#   BACKEND_REPLICAS=4         # divides the Postgres connection budget
+#   VALKEY_ENABLED=true
+#   PLEXICHAT_CONFIG_SOURCE=valkey   # optional: authoritative snapshot
+#
+# NOTE: plain `docker compose up` ignores deploy.replicas/update_config; use
+# `--scale backend=N` or Docker Swarm. Comment out the backend `ports` mapping
+# in the base file when scaling (host ports bind once).
+
+services:
+  # Streaming replica of `db`. The application keeps talking to `db`; promote
+  # this replica (or repoint PLEXICHAT_CONFIG/database host) on failover.
+  db-replica:
+    image: postgres:18-alpine@sha256:b6972e1115a4ff8eba5d7f7d19184926d1e16d7d1136ae7e1a7ebf286da0f015
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      # Replicate from the primary. Requires the primary to allow replication
+      # (see docs/deployment/disaster-recovery.md).
+      PGUSER: ${POSTGRES_USER:-plexichat}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    command: >
+      sh -c "until pg_basebackup -h db -D /var/lib/postgresql/data -P -U $${PGUSER}; do sleep 2; done;
+             exec postgres -c hot_standby=on"
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '${DB_REPLICA_CPU_LIMIT:-2}'
+          memory: ${DB_REPLICA_MEM_LIMIT:-2G}
+
+  # Sentinel watches the primary and promotes a replica on failure. The app
+  # reconnects to the new master; see disaster-recovery.md for client wiring.
+  valkey-sentinel:
+    image: valkey/valkey:9.1.1-alpine@sha256:15568b9cb7eb67f4aed4de018c23f13d344e0e6437b31fe8fb8823dc81ebb3a9
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    command: >
+      sh -c "exec redis-server /etc/valkey/sentinel.conf --requirepass \"$${VALKEY_PASSWORD:?VALKEY_PASSWORD must be set}\""
+    volumes:
+      - ./ha/valkey-sentinel.conf:/etc/valkey/sentinel.conf:ro
+      - valkey_sentinel_data:/data
+    depends_on:
+      valkey:
+        condition: service_healthy
+    expose:
+      - "26379"
+
+volumes:
+  postgres_replica_data:
+  valkey_sentinel_data:

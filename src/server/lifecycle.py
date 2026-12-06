@@ -250,6 +250,15 @@ class PlexichatServer:
             logger.info(f"Received {signal_name}, initiating graceful shutdown...")
             self.shutdown_event.set()
 
+            # Flip the drain flag so /api/v1/ready returns 503 and the load
+            # balancer deregisters this replica before the socket closes.
+            try:
+                from src.server.drain import mark_draining
+
+                mark_draining()
+            except Exception:
+                pass
+
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:

@@ -35,11 +35,27 @@ async def readiness_probe(response: Response) -> Response:
     Valkey, or filesystem checks — this is a pure liveness signal so
     Docker / Kubernetes can route traffic to the pod.  For deeper
     health checks (DB, events, cross-worker listener) use ``/health``.
+
+    During graceful shutdown the process flips a drain flag and this
+    probe returns 503 so the load balancer deregisters the replica
+    before its socket closes (no dropped in-flight WebSocket frames).
     """
     # Orchestrators poll this continuously; a cached "ready" could outlive a
     # failing dependency, so never store it. The injected Response is kept in
     # the signature for backwards compatibility; headers are set on the value
     # actually returned so they reach the client.
+    try:
+        from src.server.drain import is_draining
+
+        if is_draining():
+            return Response(
+                content=b'{"status":"draining"}',
+                status_code=503,
+                media_type="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
+    except Exception:
+        pass
     return Response(
         content=_READY_BODY,
         status_code=200,
@@ -56,6 +72,7 @@ class HealthResponse(BaseModel):
     events_metrics: Optional[Dict[str, Any]] = None
     is_queue_recreate_pending: Optional[bool] = None
     cross_worker_listener: Optional[Dict[str, Any]] = None
+    config_sha: Optional[str] = None
 
 
 @router.get(
@@ -147,12 +164,25 @@ async def health_check(response: Response) -> HealthResponse:
                 exc,
             )
 
+        # Config content fingerprint — lets operators assert every node runs
+        # the same document (compare across replicas / alert on divergence).
+        config_sha: Optional[str] = None
+        try:
+            import utils.config as config
+
+            from utils.config.snapshot import config_sha256
+
+            config_sha = config_sha256(config.get_all())
+        except Exception as exc:
+            logger.debug("Health check: config_sha256() failed: %s", exc)
+
         return HealthResponse(
             status="healthy",
             version=ver,
             events_metrics=events_metrics,
             is_queue_recreate_pending=recreate_pending,
             cross_worker_listener=listener_status,
+            config_sha=config_sha,
         )
     except Exception as e:
         logger.error("Health check failed: %s", e, exc_info=True)

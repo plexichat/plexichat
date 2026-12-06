@@ -56,3 +56,38 @@ def test_listener_returns_none_without_client(monkeypatch):
 
     monkeypatch.setattr(database, "valkey_available", lambda: False, raising=False)
     assert start_epoch_listener(reload=lambda: None) is None
+
+
+def test_metrics_and_poll_fallback_when_broker_down(tmp_path):
+    from src.utils.common_utils.utils.config.core import ConfigLoader
+    from src.utils.common_utils.utils.config.epoch_listener import get_metrics
+
+    path = tmp_path / "c.yaml"
+    path.write_text("a: 1\n")
+    loader = ConfigLoader(str(path), default_config={"a": 0}, refresh_max_age=0.05)
+    assert loader.get("a") == 1
+
+    class _DownPubSub:
+        def subscribe(self, channel):
+            pass
+
+        def get_message(self, timeout=0.0):
+            raise RuntimeError("broker down")
+
+        def unsubscribe(self, channel):
+            pass
+
+    class _DownClient:
+        def pubsub(self):
+            return _DownPubSub()
+
+    stop = start_epoch_listener(reload=lambda: None, client=_DownClient())
+    assert stop is not None
+    stop()
+
+    # The listener died on the broker error, but the file-stat poll fallback in
+    # ConfigLoader still converges peers: a changed file is picked up on read.
+    path.write_text("a: 222\n")
+    time.sleep(0.1)
+    assert loader.get("a") == 222
+    assert get_metrics()["started"] is True

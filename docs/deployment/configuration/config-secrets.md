@@ -120,3 +120,29 @@ Overlay values are resolved (including `secretref:`) exactly like the base file.
 When Valkey is enabled, a config write on any worker/node publishes to
 `plexichat:config:epoch:changed` and every subscriber reloads immediately. The
 previous file-stat poll remains the fallback when Valkey is unavailable.
+
+## Rotation runbook
+
+**DB / Valkey / S3 / restic credentials** (referenced via `secretref:`): rotate
+the value in the secret manager; the next new connection picks it up. The
+Postgres pool re-resolves a `secretref:` password on every new connection, so a
+recycled connection uses the new credential without a restart. For a
+short-lived/dynamic credential, no action is needed beyond rotation in the
+manager.
+
+**KMS-backed KEK** (`encryption.kms`): the KEK is read at first use and cached
+in-process. To rotate:
+1. Generate a new 32–64 byte key and store it in the secret manager under a new
+   `key_ref`.
+2. Re-encrypt the keyring: the existing keyring is wrapped by the old KEK, so a
+   KEK change requires re-wrapping (use the `rotate-keys` path / re-encrypt the
+   keyring with the new KEK) before removing the old key.
+3. Update `encryption.kms.key_ref` (or the env var it points at) and restart the
+   fleet so every worker reloads the new KEK.
+4. Verify `/api/v1/health` is healthy and a decrypt of an existing encrypted
+   value succeeds before deleting the old key.
+
+**`media.signing_key` / `applications.webhook_signature_secret`**: generated once
+into `config/docker-config.yaml`; rotate by replacing the value and restarting so
+all replicas reload the same new value (signed URLs issued before rotation
+invalidate — acceptable for a planned rotation).

@@ -559,11 +559,83 @@ def setup_config(
     config.setup(config_path=config_path, default_config=default_config)
 
     _apply_node_overlay(config_path)
+    _apply_valkey_snapshot()
     _apply_env_overrides()
     harden_loaded_config(config)
     _enforce_literal_guard()
+    _validate_fleet_config()
 
     return config_path
+
+
+def _validate_fleet_config() -> None:
+    """Warn on multi-worker misconfigurations that silently degrade safety.
+
+    * ``BACKEND_REPLICAS > 1`` without Valkey: cross-worker events, shared
+      sessions, rate limiting and Snowflake leases are process-local, so real
+      time diverges and rate limits become per-worker.
+    * A non-positive / unparseable ``BACKEND_REPLICAS``.
+    """
+    raw = os.environ.get("BACKEND_REPLICAS")
+    if raw is None:
+        return
+    try:
+        replicas = int(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"Ignoring invalid BACKEND_REPLICAS={raw!r} (must be an int)")
+        return
+    if replicas <= 0:
+        logger.warning(f"BACKEND_REPLICAS={replicas} is not positive; using 1")
+        return
+    if replicas > 1:
+        try:
+            from src.core.database import valkey_available
+
+            available = bool(valkey_available())
+        except Exception:
+            available = False
+        if not available:
+            logger.warning(
+                "BACKEND_REPLICAS=%d but Valkey is unavailable: cross-worker "
+                "events, shared sessions, rate limiting and Snowflake leases "
+                "will be process-local (real-time divergence, per-worker rate "
+                "limits). Enable Valkey before scaling.",
+                replicas,
+            )
+
+
+def _apply_valkey_snapshot() -> None:
+    """Overlay the authoritative Valkey config snapshot, when enabled.
+
+    Disabled by default (``application.config_source`` / ``PLEXICHAT_CONFIG_SOURCE``
+    must be ``"valkey"``). Best effort: if Valkey is not reachable yet (config
+    loads before the broker is wired) the file/node config stands. A snapshot
+    whose sha or signature does not verify is ignored (fail closed).
+    """
+    source = (os.environ.get("PLEXICHAT_CONFIG_SOURCE") or "").strip().lower()
+    if source != "valkey":
+        return
+    try:
+        from src.core.database import get_valkey_client, valkey_available
+
+        if not valkey_available():
+            return
+        client = get_valkey_client()
+        if client is None:
+            return
+        from utils.config.snapshot import fetch_snapshot
+
+        sign_key = os.environ.get("PLEXICHAT_CONFIG_SNAPSHOT_SIGN_KEY") or None
+        snapshot = fetch_snapshot(client, sign_key=sign_key)
+        if snapshot is not None:
+            config.merge_overlay(snapshot.doc)
+            logger.info(
+                "Applied authoritative config snapshot v%d (sha=%s)",
+                snapshot.version,
+                snapshot.sha[:12],
+            )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(f"Config snapshot load skipped: {exc}")
 
 
 def _enforce_literal_guard() -> None:

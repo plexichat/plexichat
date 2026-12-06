@@ -147,3 +147,20 @@ supplychain:regressions:
   script:
     - python .ci/tooling/test_supply_chain.py
   allow_failure: false
+
+# The committed config dump (config/config.yaml) is a generated artifact; when
+# present it must match the programmatic defaults in src/config_defaults.py, or
+# operators reading the dump see stale keys and the unknown-key validator flags
+# the new key as a typo in production. The dump is gitignored, so absence is a
+# no-op skip; deploy-time node equality is enforced by check_config_nodes.py.
+supplychain:config_drift:
+  stage: security
+  timeout: 10m
+  image: python:3.14.8-slim-trixie
+  needs: []
+  rules:
+    - if: '$RUN_LIVE_SMOKE != "1"'
+  before_script: []
+  script:
+    - python .ci/tooling/check_config_drift.py
+  allow_failure: false
