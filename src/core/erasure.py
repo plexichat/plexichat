@@ -72,6 +72,7 @@ _RESIDUE_TABLES = (
     "user_last_chat",
     "user_recent_chats",
     "user_bookmarks",
+    "user_channel_bookmarks",
     "user_reminders",
     "msg_scheduled",
     "msg_forwarded",
@@ -229,6 +230,15 @@ def delete_conversation(db: Any, conversation_id: int) -> None:
     )
     _execute(db, "DELETE FROM user_last_chat WHERE conversation_id = ?", (cid,))
     _execute(db, "DELETE FROM user_recent_chats WHERE conversation_id = ?", (cid,))
+    # Channel shortcuts key on the client-facing channel id, not the
+    # conversation id; resolve it through srv_channels before the server
+    # purge can remove the binding.
+    _execute(
+        db,
+        "DELETE FROM user_channel_bookmarks WHERE channel_id IN "
+        "(SELECT id FROM srv_channels WHERE conversation_id = ?)",
+        (cid,),
+    )
     _execute(
         db,
         "DELETE FROM msg_message_status WHERE message_id IN "
@@ -638,6 +648,7 @@ def purge_user_personal_rows(db: Any, user_id: int) -> int:
         "user_last_chat",
         "user_recent_chats",
         "user_bookmarks",
+        "user_channel_bookmarks",
         "user_reminders",
         "msg_scheduled",
         "msg_forwarded",

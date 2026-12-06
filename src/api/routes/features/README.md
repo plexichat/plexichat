@@ -15,6 +15,7 @@ All handlers use shared helpers in `common.py` to validate input and map domain 
 | `__init__.py` | — | Aggregates sub-routers into `feature_expansion_router`; re-exports `features_router` from `tier_features.py`. |
 | `common.py` | — | Helpers: `raise_bad_request`, `raise_forbidden`, `raise_not_found`, `raise_internal`, `parse_id`, `call_or_raise`. |
 | `bookmarks.py` | `POST /bookmarks`, `DELETE /bookmarks/{message_id}`, `GET /bookmarks` | Per-user message bookmarks. Dispatches `MESSAGE_BOOKMARK_ADD` and `MESSAGE_BOOKMARK_REMOVE` events to the caller. |
+| `channel_bookmarks.py` | `POST /channel-bookmarks`, `GET /channel-bookmarks`, `DELETE /channel-bookmarks/{channel_id}` | Per-user ordered channel shortcuts. Add is idempotent, list drops unviewable channels, delete is scoped to the caller. |
 | `scheduled_messages.py` | `POST /scheduled-messages`, `GET /scheduled-messages`, `DELETE /scheduled-messages/{id}` | Schedule messages for future delivery. |
 | `forwarding.py` | `POST /forward` | Forward messages between conversations. |
 | `voice.py` | `POST /voice-messages`, `POST /voice-messages/upload` | Voice message attachments. |

@@ -76,6 +76,24 @@ Stores a user's recently accessed conversations with unread counts.
 | `accessed_at` | INTEGER | Unix timestamp of last access |
 | `unread_count` | INTEGER | Number of unread messages (default 0) |
 
+### `user_channel_bookmarks`
+
+Per-user ordered channel shortcuts ("bookmark a channel"). Each row points at
+a server channel the owner could view when it was added; reads re-check the
+live view grant and drop channels the owner can no longer open.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER | Primary key |
+| `user_id` | INTEGER | Owner of the shortcut |
+| `channel_id` | INTEGER | Bookmarked server channel |
+| `position` | INTEGER | Stored display order |
+| `created_at` | INTEGER | Unix timestamp of creation |
+
+`UNIQUE(user_id, channel_id)` makes re-adding idempotent. The service lives in
+`src/core/chat_tracking/channel_bookmarks.py`; migration 026 creates the table
+on existing databases.
+
 ## Usage
 
 ```python
