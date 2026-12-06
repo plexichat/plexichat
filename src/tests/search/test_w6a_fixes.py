@@ -44,6 +44,8 @@ class TestMeAliasResolution:
         user1, user2, dm, messages, search = users_with_dm
 
         results = search.search_messages(user1.id, "from:me hello")
+        # Non-vacuity: an empty page satisfies the all(...) filter check below.
+        assert len(results) == 1, results
         assert all(r.author_id == user1.id for r in results)
 
     def test_mentions_me_matches_caller(self, users_with_dm):
