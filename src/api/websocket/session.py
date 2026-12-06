@@ -1123,16 +1123,26 @@ class SessionManager:
             return False
         return True
 
-    def _load_shared_session(self, session_id: str) -> Optional[Session]:
-        """Hydrate a session created by another worker, if it is still valid."""
+    def _read_shared_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Read this session's bounded shared snapshot, or ``None``."""
         if not valkey_available():
             return None
         client = get_valkey_client()
         if not client:
             return None
-        payload = _read_shared_session_payload(client, self._session_key(session_id))
+        return _read_shared_session_payload(client, self._session_key(session_id))
+
+    def _load_shared_session(self, session_id: str) -> Optional[Session]:
+        """Hydrate a session created by another worker, if it is still valid."""
+        payload = self._read_shared_session(session_id)
         if payload is None:
             return None
+        return self._decode_shared_session(session_id, payload)
+
+    def _decode_shared_session(
+        self, session_id: str, payload: Dict[str, Any]
+    ) -> Optional[Session]:
+        """Validate one bounded shared snapshot into a ``Session`` (or None)."""
         try:
             # The payload must belong to the key it was read from. Otherwise a
             # stale/mis-keyed record could be resumed under a different id.
@@ -1193,6 +1203,73 @@ class SessionManager:
         except Exception as exc:
             logger.debug(f"Valkey session hydration failed: {exc}")
             return None
+
+    def _refresh_local_session(self, session: Session) -> Optional[Session]:
+        """Return the freshest usable state for a locally cached session.
+
+        A gateway session outlives its socket, so a worker keeps its local
+        copy after the client RESUMEs on a sibling. ``get_session`` used to
+        return that copy unconditionally, even when the shared
+        ``gateway:session:<id>`` record had advanced: RESUME replayed the
+        stale buffer, moved ``sequence`` from a stale baseline (dropping the
+        sibling's frames) and its persist could never win the version
+        compare-and-set again. Conversely a locally fresh copy outlived an
+        expired shared record, and a locally timed-out copy hid a live one.
+
+        Only RESUME calls this (the dispatch fast path stays local). Returns
+        the local session when it is current, a merged newer snapshot when
+        the shared record advanced, or ``None`` when the shared record exists
+        but is unusable (expired/corrupt) -- fail closed instead of reviving
+        the stale copy.
+        """
+        payload = self._read_shared_session(session.session_id)
+        if payload is None:
+            # No shared record (single-node mode, broker error, or TTL gone):
+            # keep the existing local-only behaviour.
+            return session
+        raw_version = payload.get("v", -1)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            # Legacy/corrupt peer value: keep local behaviour; the write path
+            # already refuses to publish over it.
+            return session
+        if raw_version <= session.shared_version:
+            # This worker holds the same or a newer (unpublished) snapshot.
+            return session
+        shared = self._decode_shared_session(session.session_id, payload)
+        if shared is None:
+            return None
+        return self._merge_shared_session(session, shared)
+
+    def _merge_shared_session(self, local: Session, shared: Session) -> Session:
+        """Merge a newer shared snapshot over a stale local copy.
+
+        The shared snapshot is authoritative for the persisted window.
+        Frames this worker recorded on top of it (above the shared
+        high-water mark) are appended so a locally sent event is not lost
+        from the replay buffer; sequence numbers are monotonic per session,
+        so frames at or below the watermark are already represented there.
+        """
+        base_sequence = shared.sequence
+        for event in local.replay_events:
+            if not isinstance(event, dict):
+                continue
+            event_sequence = event.get("s")
+            if (
+                isinstance(event_sequence, int)
+                and not isinstance(event_sequence, bool)
+                and event_sequence > base_sequence
+            ):
+                shared.add_replay_event(event)
+        shared.sequence = max(shared.sequence, local.sequence)
+        # Keep the local socket link: RESUME still has to move/close it.
+        shared.connection_id = local.connection_id
+        shared.last_activity = max(shared.last_activity, local.last_activity)
+        shared.last_activity_epoch = max(
+            shared.last_activity_epoch, local.last_activity_epoch
+        )
+        with self._lock:
+            self._sessions[shared.session_id] = shared
+        return shared
 
     def _bound_connection_registry(
         self, client: Any, user_id: int, reserve: int = 1
@@ -1632,11 +1709,20 @@ class SessionManager:
         connection.set_identified(user_id, session_id, intents)
         return session
 
-    def get_session(self, session_id: str) -> Optional[Session]:
-        """Get a local or cross-worker session by ID."""
+    def get_session(
+        self, session_id: str, *, refresh: bool = False
+    ) -> Optional[Session]:
+        """Get a local or cross-worker session by ID.
+
+        ``refresh`` is reserved for RESUME: a worker keeps a session after
+        its socket moves to a sibling, so the local copy can be older than
+        the shared snapshot. The hot dispatch path keeps the local fast path.
+        """
         session = self._sessions.get(session_id)
         if session is not None:
-            return session
+            if not refresh:
+                return session
+            return self._refresh_local_session(session)
         shared = self._load_shared_session(session_id)
         if shared is not None:
             with self._lock:
@@ -1671,7 +1757,7 @@ class SessionManager:
         Returns:
             True if session can be resumed
         """
-        session = self.get_session(session_id)
+        session = self.get_session(session_id, refresh=True)
         if not session:
             return False
 
@@ -1710,7 +1796,7 @@ class SessionManager:
         Returns:
             Resumed session or None
         """
-        session = self.get_session(session_id)
+        session = self.get_session(session_id, refresh=True)
         if not session:
             return None
 
