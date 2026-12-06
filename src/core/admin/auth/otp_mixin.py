@@ -374,6 +374,15 @@ class OTPMixin(SessionMixin, PasswordMixin):
                         ),
                     )
                     if getattr(cursor, "rowcount", 0) != 1:
+                        # Authenticated backup-code replay: the code was
+                        # verified above, but a concurrent request already
+                        # consumed it (or the driver could not report the
+                        # claim). Backup codes are single-use second factors,
+                        # so a second valid presentation means the credential
+                        # leaked. Mirror the TOTP branch above and SEC-225 on
+                        # the user-facing path: the admin session family
+                        # minted by the winning redemption must die with it.
+                        _revoke_sessions_on_admin_otp_replay(db, admin_id)
                         return AdminLoginResult(
                             success=False, error="Backup code already used"
                         )
@@ -418,6 +427,11 @@ class OTPMixin(SessionMixin, PasswordMixin):
                     ),
                 )
                 if getattr(cursor, "rowcount", 0) != 1:
+                    # Same authenticated-replay response as the hashed branch
+                    # above: a legacy plaintext backup code that verified but
+                    # lost its single-use CAS has leaked, so the derived admin
+                    # session family cannot stay live.
+                    _revoke_sessions_on_admin_otp_replay(db, admin_id)
                     return AdminLoginResult(
                         success=False, error="Backup code already used"
                     )
