@@ -220,6 +220,20 @@ def get_all() -> Dict[str, Any]:
     return _copy.deepcopy(_config_instance.config)
 
 
+def reload() -> None:
+    """Re-read the config file now (event-driven reload from the epoch listener)."""
+    _ensure_setup()
+    assert _config_instance is not None
+    _config_instance.reload()
+
+
+def merge_overlay(overlay: Dict[str, Any]) -> None:
+    """Deep-merge a runtime overlay (e.g. a per-node file) without persisting it."""
+    _ensure_setup()
+    assert _config_instance is not None
+    _config_instance.merge_overlay(overlay)
+
+
 # For backward compatibility, also expose the ConfigLoader class and enum
 __all__ = [
     "ConfigLoader",
@@ -231,4 +245,6 @@ __all__ = [
     "get",
     "set",
     "get_all",
+    "reload",
+    "merge_overlay",
 ]

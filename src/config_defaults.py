@@ -253,6 +253,7 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
             "thumbnail_sizes": [64, 128, 256, 512],
             "image_quality": 85,
             "image_optimize": True,
+            "processing_threads": 8,
             "image_processing": {
                 "max_dimension": 16384,
                 "max_pixels": 178956970,
@@ -503,6 +504,16 @@ def get_default_config(version: Optional[str] = None) -> Dict[str, Any]:
                 "datacenter_id": None,
             },
             "key_rotation_days": 180,
+            "kms": {
+                # Resolve the KEK from an external secret manager / KMS via the
+                # pluggable secret layer. Disabled by default; when enabled the
+                # key_ref is a 'secretref:<backend>:<ref>' value (vault/aws/gcp/
+                # azure/keyring/env/file). KMS is not hardware-rooted, so it is
+                # only used when authentication.encryption.require_hardware is
+                # false.
+                "enabled": False,
+                "key_ref": "",
+            },
             "password_pepper": {
                 # Server-side pepper: HMAC-SHA256(pepper, password) before
                 # Argon2id. The pepper secret lives in the system keyring

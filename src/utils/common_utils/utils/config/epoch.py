@@ -25,6 +25,9 @@ import time
 from typing import Any, Optional
 
 EPOCH_KEY = "plexichat:config:epoch"
+# Pub/sub channel a writer publishes to after bumping, so peers reload on the
+# event instead of waiting for their next throttled stat poll.
+EPOCH_CHANNEL = "plexichat:config:epoch:changed"
 _MIRROR_TTL_SECONDS = 0.25
 
 
@@ -49,7 +52,15 @@ class _ValkeyConfigEpochBackend:
         client = get_valkey_client()
         if client is None:
             return None
-        return int(client.incr(EPOCH_KEY))
+        value = int(client.incr(EPOCH_KEY))
+        # Best-effort wake-up: a publish failure must not fail the bump (the
+        # counter still advanced, so pollers converge), but peers that are
+        # listening reload immediately.
+        try:
+            client.publish(EPOCH_CHANNEL, str(value))
+        except Exception:
+            pass
+        return value
 
     def read(self) -> Optional[int]:
         from src.core.database import get_valkey_client, valkey_available

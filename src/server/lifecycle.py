@@ -34,36 +34,41 @@ class PlexichatServer:
         return fetch_default_config(version=VERSION)
 
     def validate_config(self) -> None:
+        from src.config_schema import build_schema, is_production, validate
+
         defaults = self.get_default_config()
         current = config.get_all()
 
-        missing = []
-        type_mismatches = []
+        allowed_extra: list[str] = []
+        try:
+            from src.server.config_loader import env_override_paths
 
-        def check_recursive(d_dict, c_dict, path=""):
-            for k, v in d_dict.items():
-                current_path = f"{path}.{k}" if path else k
-                if k not in c_dict:
-                    missing.append(current_path)
-                    continue
+            allowed_extra = env_override_paths()
+        except Exception:
+            allowed_extra = []
 
-                if isinstance(v, dict) and isinstance(c_dict[k], dict):
-                    check_recursive(v, c_dict[k], current_path)
-                elif v is not None and c_dict[k] is not None:
-                    if not isinstance(c_dict[k], type(v)):
-                        type_mismatches.append(
-                            f"{current_path}: expected {type(v).__name__}, got {type(c_dict[k]).__name__}"
-                        )
+        result = validate(current, build_schema(defaults), allowed_extra=allowed_extra)
 
-        check_recursive(defaults, current)
+        if result.missing:
+            logger.warning(f"Missing configuration keys: {', '.join(result.missing)}")
 
-        if missing:
-            logger.warning(f"Missing configuration keys: {', '.join(missing)}")
-
-        if type_mismatches:
-            error_msg = f"Configuration type mismatches: {', '.join(type_mismatches)}"
+        if result.type_mismatches:
+            error_msg = (
+                f"Configuration type mismatches: {', '.join(result.type_mismatches)}"
+            )
             logger.error(error_msg)
             raise ValueError(error_msg)
+
+        if result.unknown:
+            unknown_msg = "Unknown configuration keys (ignored): " + ", ".join(
+                result.unknown
+            )
+            if is_production(current):
+                # A typo like ``admin_ui.require_opt`` silently no-ops; in
+                # production that is a security-relevant misconfiguration.
+                logger.error(unknown_msg)
+                raise ValueError(unknown_msg)
+            logger.warning(unknown_msg)
 
     async def notify_clients_shutdown(self, message: str = "Server shutting down"):
         try:

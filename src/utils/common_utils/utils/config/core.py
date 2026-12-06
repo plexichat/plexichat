@@ -202,11 +202,27 @@ class ConfigLoader:
             self._on_reload(self)
         self._version_checked_at = self._clock()
 
+    def _resolve_secret(self, value: str) -> str:
+        """Resolve a ``secretref:`` value through the pluggable secret layer.
+
+        Kept as a lazy import so the config subsystem has no hard dependency on
+        the secrets package (and its optional cloud SDKs) unless a ``secretref:``
+        is actually present. A resolution failure fails closed.
+        """
+        try:
+            from utils.secretrefs import resolve as _resolve_secret_ref
+        except Exception as exc:  # pragma: no cover - package always present in app
+            raise ValueError(
+                f"Cannot resolve secretref {value!r}: secrets layer unavailable ({exc})"
+            ) from exc
+        return _resolve_secret_ref(value)
+
     def _resolve_value(self, value: str) -> str:
         """
         Resolve environment variable interpolation in a string value.
 
         Supports:
+        - secretref:<backend>:<reference> - resolved via a secret provider
         - ${VAR} - Required variable, raises error if not set
         - ${VAR:-default} - Optional variable, uses default if not set
 
@@ -221,6 +237,11 @@ class ConfigLoader:
         """
         if not isinstance(value, str):
             return value
+
+        # secretref: values are resolved before env interpolation (a secretref
+        # never contains ${...} and must not be treated as a literal password).
+        if value.startswith("secretref:"):
+            return self._resolve_secret(value)
 
         # Fast path: no interpolation possible, skip the regex entirely.
         # This is a common case (most config strings are plain) and the
@@ -329,6 +350,11 @@ class ConfigLoader:
             # Bare strings without a typed default stay strings (hosts,
             # passwords, API keys, ...).
             if isinstance(node, str) and "$" not in node:
+                if node.startswith("secretref:"):
+                    resolved_secret = self._resolve_secret(node)
+                    if default_node is not None and not isinstance(default_node, str):
+                        return self._coerce_value(resolved_secret, default_node)
+                    return resolved_secret
                 if default_node is not None and not isinstance(default_node, str):
                     return self._coerce_value(node, default_node)
                 return node
@@ -520,6 +546,32 @@ class ConfigLoader:
             # If we ignore, we just use defaults or empty.
             logger.warning(f"Config file malformed. Using defaults. Error: {error}")
             self.config = self.default_config
+
+    def merge_overlay(self, overlay: Dict[str, Any]) -> None:
+        """Deep-merge a runtime overlay (e.g. a per-node file) over the config.
+
+        Unlike :meth:`set`, the overlay is **not** persisted back to the base
+        file: each node keeps its own base file plus a node-specific overlay, so a
+        fleet shares one base and overrides only host-specific keys. Interpolation
+        and ``secretref:`` values in the overlay are resolved as usual.
+        """
+        if not isinstance(overlay, dict) or not overlay:
+            return
+        self.config = self._deep_merge(self.config, overlay)
+        self.config = self._resolve_config(self.config, self.default_config)
+        self._invalidate_cache()
+        self._mark_source_version()
+
+    def reload(self) -> None:
+        """Re-read the source document now (used by the pub/sub epoch listener).
+
+        Reuses the bounded cold-start parser, so a malformed edit raises rather
+        than leaving a stale value cached. The ``on_reload`` hook runs so explicit
+        security allowlists are restored from the new file.
+        """
+        self._load_config()
+        if self._on_reload is not None:
+            self._on_reload(self)
 
     def get(self, key: str, default: Any = None) -> Any:
         """Retrieves a value from the config. Cached for hot-path performance.

@@ -48,6 +48,20 @@ def _alias(name: str, module) -> None:
 for _name in _SUBMODULES:
     _alias(_name, _load(_name))
 
+# Alias the ``secretrefs`` package (and its submodules) so the
+# ``src.utils.secretrefs`` and ``utils.secretrefs`` import paths resolve to the
+# exact same module objects. Without this, an exception class imported via one
+# path is a *different* object than the same class raised via the other, so
+# ``except SecretResolutionError`` would miss it.
+try:
+    _secretrefs = importlib.import_module("utils.secretrefs")
+    sys.modules["src.utils.secretrefs"] = _secretrefs
+    for _sub in ("base", "registry", "literal_guard"):
+        _sub_mod = importlib.import_module(f"utils.secretrefs.{_sub}")
+        sys.modules[f"src.utils.secretrefs.{_sub}"] = _sub_mod
+except Exception:
+    pass
+
 # Re-export public symbols from each module
 for _module in (globals()[_n] for _n in _SUBMODULES):
     for _attr in dir(_module):

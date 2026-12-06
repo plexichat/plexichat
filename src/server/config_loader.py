@@ -7,6 +7,7 @@ Valkey, and search settings.
 
 import os
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -121,9 +122,130 @@ def _apply_env_overrides() -> None:
 
     Reads ``DATABASE_URL``, ``POSTGRES_*``, ``DB_POOL_*``, ``MONITORING_*``,
     ``LOG_LEVEL``, ``SCANNER_*``, ``VALKEY_*``, and ``SEARCH_*`` environment
-    variables and patches the corresponding config sections.
+    variables and patches the corresponding config sections. Scalar mappings are
+    driven by :data:`ENV_OVERRIDE_TABLE`; the blocks with special validation
+    (DATABASE_URL, the DB pool validation query, and the search backend enum /
+    aliases) stay explicit.
     """
-    db_config = config.get("database", {})
+    _apply_database_env_overrides()
+    _apply_table_env_overrides()
+    _apply_search_env_overrides()
+
+
+@dataclass(frozen=True)
+class EnvRule:
+    """Declarative mapping from an env var to a (possibly nested) config path."""
+
+    env: str
+    path: tuple[str, ...]
+    kind: str
+    min_value: Optional[int] = None
+    max_value: Optional[int] = None
+
+    @property
+    def dotted(self) -> str:
+        return ".".join(self.path)
+
+
+# Sections written back unconditionally (historical behaviour: a no-op write when
+# no env var is set). Database is handled by its own explicit function.
+_ALWAYS_WRITE_SECTIONS = frozenset({"monitoring", "media"})
+
+# Scalar env overrides. Order is irrelevant; rules are grouped by section.
+ENV_OVERRIDE_TABLE: tuple[EnvRule, ...] = (
+    # Monitoring
+    EnvRule("MONITORING_ENABLED", ("monitoring", "enabled"), "bool"),
+    EnvRule("MONITORING_LOG_INTERVAL", ("monitoring", "log_interval"), "int"),
+    EnvRule("MONITORING_METRICS_ENABLED", ("monitoring", "metrics_enabled"), "bool"),
+    EnvRule(
+        "MONITORING_ALERT_CPU_THRESHOLD",
+        ("monitoring", "alert_thresholds", "cpu_percent"),
+        "float",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_MEMORY_THRESHOLD",
+        ("monitoring", "alert_thresholds", "memory_percent"),
+        "float",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_DB_POOL_THRESHOLD",
+        ("monitoring", "alert_thresholds", "db_pool_saturation_percent"),
+        "float",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_QUERY_TIME_MS",
+        ("monitoring", "alert_thresholds", "query_time_ms"),
+        "int",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_DB_ERRORS_PER_MINUTE",
+        ("monitoring", "alert_thresholds", "db_errors_per_minute"),
+        "int",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_API_RESPONSE_TIME_MS",
+        ("monitoring", "alert_thresholds", "api_response_time_ms"),
+        "int",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_ERROR_RATE_PERCENT",
+        ("monitoring", "alert_thresholds", "error_rate_percent"),
+        "float",
+    ),
+    EnvRule(
+        "MONITORING_ALERT_ACTIVE_CONNECTIONS",
+        ("monitoring", "alert_thresholds", "active_connections"),
+        "int",
+    ),
+    # Logging
+    EnvRule("LOG_LEVEL", ("logging", "level"), "upper"),
+    # Media / scanning
+    EnvRule("SCANNER_ENABLED", ("media", "scanner_enabled"), "bool"),
+    EnvRule("SCANNER_HOST", ("media", "scanner_host"), "str"),
+    EnvRule("SCANNER_PORT", ("media", "scanner_port"), "int", 1, 65535),
+    # Valkey
+    EnvRule("VALKEY_ENABLED", ("valkey", "enabled"), "bool_notnone"),
+    EnvRule("VALKEY_HOST", ("valkey", "host"), "str"),
+    EnvRule("VALKEY_PORT", ("valkey", "port"), "int", 1, 65535),
+    EnvRule("VALKEY_DB", ("valkey", "db"), "int"),
+    EnvRule(
+        "VALKEY_CONNECTION_POOL",
+        ("valkey", "connection_pool", "max_connections"),
+        "int",
+    ),
+)
+
+# Paths that only the explicit (non-table) override blocks may introduce.
+_EXTRA_ENV_PATHS = (
+    "database.type",
+    "database.path",
+    "database.postgres.host",
+    "database.postgres.port",
+    "database.postgres.user",
+    "database.postgres.password",
+    "database.postgres.dbname",
+    "database.postgres.sslmode",
+    "database.connection_pool.min_connections",
+    "database.connection_pool.max_connections",
+    "database.connection_pool.connect_timeout",
+    "database.connection_pool.max_idle_time",
+    "database.connection_pool.validation_interval",
+    "database.connection_pool.enable_validation",
+    "database.connection_pool.validation_query",
+    "search.backend",
+    "search.enabled",
+    "search.result_limit",
+    "search.batch_size",
+    "search.write_time_indexing",
+    "search.meilisearch.host",
+    "search.meilisearch.api_key",
+    "search.elasticsearch.hosts",
+)
+
+
+def _apply_database_env_overrides() -> None:
+    """Database connection + pool overrides (DATABASE_URL / POSTGRES_* / DB_POOL_*)."""
+    db_config = config.get("database", {}) or {}
 
     database_url = os.getenv("DATABASE_URL")
     if database_url:
@@ -241,142 +363,9 @@ def _apply_env_overrides() -> None:
 
     config.set("database", db_config)
 
-    monitoring_config = config.get("monitoring", {})
 
-    _apply_bool(monitoring_config, "enabled", os.getenv("MONITORING_ENABLED"))
-    _apply_int(
-        monitoring_config,
-        "log_interval",
-        os.getenv("MONITORING_LOG_INTERVAL"),
-        "MONITORING_LOG_INTERVAL",
-    )
-    _apply_bool(
-        monitoring_config,
-        "metrics_enabled",
-        os.getenv("MONITORING_METRICS_ENABLED"),
-    )
-
-    if "alert_thresholds" not in monitoring_config:
-        monitoring_config["alert_thresholds"] = {}
-
-    alert_thresholds = monitoring_config["alert_thresholds"]
-
-    _apply_float(
-        alert_thresholds,
-        "cpu_percent",
-        os.getenv("MONITORING_ALERT_CPU_THRESHOLD"),
-        "MONITORING_ALERT_CPU_THRESHOLD",
-    )
-    _apply_float(
-        alert_thresholds,
-        "memory_percent",
-        os.getenv("MONITORING_ALERT_MEMORY_THRESHOLD"),
-        "MONITORING_ALERT_MEMORY_THRESHOLD",
-    )
-    _apply_float(
-        alert_thresholds,
-        "db_pool_saturation_percent",
-        os.getenv("MONITORING_ALERT_DB_POOL_THRESHOLD"),
-        "MONITORING_ALERT_DB_POOL_THRESHOLD",
-    )
-    _apply_int(
-        alert_thresholds,
-        "query_time_ms",
-        os.getenv("MONITORING_ALERT_QUERY_TIME_MS"),
-        "MONITORING_ALERT_QUERY_TIME_MS",
-    )
-    _apply_int(
-        alert_thresholds,
-        "db_errors_per_minute",
-        os.getenv("MONITORING_ALERT_DB_ERRORS_PER_MINUTE"),
-        "MONITORING_ALERT_DB_ERRORS_PER_MINUTE",
-    )
-    _apply_int(
-        alert_thresholds,
-        "api_response_time_ms",
-        os.getenv("MONITORING_ALERT_API_RESPONSE_TIME_MS"),
-        "MONITORING_ALERT_API_RESPONSE_TIME_MS",
-    )
-    _apply_float(
-        alert_thresholds,
-        "error_rate_percent",
-        os.getenv("MONITORING_ALERT_ERROR_RATE_PERCENT"),
-        "MONITORING_ALERT_ERROR_RATE_PERCENT",
-    )
-    _apply_int(
-        alert_thresholds,
-        "active_connections",
-        os.getenv("MONITORING_ALERT_ACTIVE_CONNECTIONS"),
-        "MONITORING_ALERT_ACTIVE_CONNECTIONS",
-    )
-
-    config.set("monitoring", monitoring_config)
-
-    log_level = os.getenv("LOG_LEVEL")
-    if log_level:
-        log_config = config.get("logging", {})
-        log_config["level"] = log_level.upper()
-        config.set("logging", log_config)
-
-    media_config = config.get("media", {})
-
-    _apply_bool(media_config, "scanner_enabled", os.getenv("SCANNER_ENABLED"))
-
-    scanner_host = os.getenv("SCANNER_HOST")
-    if scanner_host:
-        media_config["scanner_host"] = scanner_host
-
-    _apply_int(
-        media_config,
-        "scanner_port",
-        os.getenv("SCANNER_PORT"),
-        "SCANNER_PORT",
-        min_value=1,
-        max_value=65535,
-    )
-
-    config.set("media", media_config)
-
-    valkey_config = config.get("valkey") or config.get("redis") or {}
-
-    valkey_changed = False
-
-    valkey_enabled = os.getenv("VALKEY_ENABLED")
-    if valkey_enabled is not None:
-        valkey_config["enabled"] = _as_bool(valkey_enabled)
-        valkey_changed = True
-
-    # The documented ``VALKEY_HOST`` override was never applied here: the
-    # default value is a ``${VALKEY_HOST:-localhost}`` placeholder, so a
-    # service container aliased as ``valkey`` kept being reached at
-    # localhost. CI and Docker Compose both rely on this variable.
-    valkey_host = os.getenv("VALKEY_HOST")
-    if valkey_host:
-        valkey_config["host"] = valkey_host
-        valkey_changed = True
-
-    valkey_changed |= _apply_int(
-        valkey_config,
-        "port",
-        os.getenv("VALKEY_PORT"),
-        "VALKEY_PORT",
-        min_value=1,
-        max_value=65535,
-    )
-    valkey_changed |= _apply_int(
-        valkey_config, "db", os.getenv("VALKEY_DB"), "VALKEY_DB"
-    )
-
-    valkey_max_connections = os.getenv("VALKEY_CONNECTION_POOL")
-    if valkey_max_connections:
-        conn_pool = valkey_config.setdefault("connection_pool", {})
-        valkey_changed |= _apply_int(
-            conn_pool,
-            "max_connections",
-            valkey_max_connections,
-            "VALKEY_CONNECTION_POOL",
-        )
-
+def _apply_search_env_overrides() -> None:
+    """Search overrides (backend enum with aliases, limits, meili/es endpoints)."""
     search_config = config.get("search", {}) or {}
     search_changed = False
     backend_env = os.getenv("SEARCH_BACKEND")
@@ -448,8 +437,87 @@ def _apply_env_overrides() -> None:
     if search_changed:
         config.set("search", search_config)
 
-    if valkey_changed:
-        config.set("valkey", valkey_config)
+
+def _apply_table_env_overrides() -> None:
+    """Apply the scalar env overrides declared in :data:`ENV_OVERRIDE_TABLE`.
+
+    Rules are grouped by their top-level config section; a section is written
+    back once (via ``config.set``) if any of its rules applied. ``monitoring``
+    and ``media`` are always written to preserve the historical behaviour (a
+    no-op write when nothing is set).
+    """
+    section_cfg: dict[str, dict] = {}
+    changed: set[str] = set()
+
+    def cfg_for(section: str) -> dict:
+        if section not in section_cfg:
+            section_cfg[section] = config.get(section, {}) or {}
+        return section_cfg[section]
+
+    for rule in ENV_OVERRIDE_TABLE:
+        section = rule.path[0]
+        target = cfg_for(section)
+        if _apply_rule(target, rule, os.getenv(rule.env)):
+            changed.add(section)
+
+    # Preserve the historical unconditional writes for these sections.
+    changed.update(_ALWAYS_WRITE_SECTIONS)
+
+    for section in changed:
+        config.set(section, section_cfg.get(section, config.get(section, {})))
+
+
+def _apply_rule(target: dict, rule: "EnvRule", raw: Optional[str]) -> bool:
+    """Apply a single :class:`EnvRule` into *target*; return True if it set a value."""
+    parent = target
+    for key in rule.path[1:-1]:
+        nxt = parent.get(key)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            parent[key] = nxt
+        parent = nxt
+    key = rule.path[-1]
+    kind = rule.kind
+    if kind == "int":
+        return _apply_int(
+            parent,
+            key,
+            raw,
+            rule.env,
+            min_value=rule.min_value,
+            max_value=rule.max_value,
+        )
+    if kind == "float":
+        return _apply_float(parent, key, raw, rule.env)
+    if kind == "bool":
+        return _apply_bool(parent, key, raw)
+    if kind == "bool_notnone":
+        if raw is None:
+            return False
+        parent[key] = _as_bool(raw)
+        return True
+    if kind == "str":
+        if not raw:
+            return False
+        parent[key] = raw
+        return True
+    if kind == "upper":
+        if not raw:
+            return False
+        parent[key] = raw.upper()
+        return True
+    return False
+
+
+def env_override_paths() -> list[str]:
+    """Dotted config paths that environment overrides may introduce.
+
+    Used by config validation so an env-injected key (which the programmatic
+    defaults do not declare) is not misreported as an unknown/typo key.
+    """
+    paths = {rule.dotted for rule in ENV_OVERRIDE_TABLE}
+    paths.update(_EXTRA_ENV_PATHS)
+    return sorted(paths)
 
 
 def setup_config(
@@ -490,7 +558,56 @@ def setup_config(
 
     config.setup(config_path=config_path, default_config=default_config)
 
+    _apply_node_overlay(config_path)
     _apply_env_overrides()
     harden_loaded_config(config)
+    _enforce_literal_guard()
 
     return config_path
+
+
+def _enforce_literal_guard() -> None:
+    """Fail closed (production) / warn (dev) on literal secrets in the config."""
+    try:
+        from src.config_schema import is_production
+        from utils.secretrefs import enforce_literal_guard
+        from utils.secretrefs.base import SecretResolutionError
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(f"Literal-secret guard unavailable: {exc}")
+        return
+    document = config.get_all()
+    try:
+        enforce_literal_guard(document, production=is_production(document))
+    except SecretResolutionError:
+        # Production misconfiguration must abort startup.
+        raise
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(f"Literal-secret guard skipped: {exc}")
+
+
+def _apply_node_overlay(config_path: str) -> None:
+    """Merge a per-node overlay over the base config (not persisted).
+
+    Overlay resolution order: ``PLEXICHAT_CONFIG_OVERLAY`` (explicit path), then
+    ``<config_dir>/node.yaml``. A missing overlay is a no-op. Overlays let a fleet
+    share one base config and override only host-specific keys (snowflake ids,
+    advertised URL, ...).
+    """
+    overlay_path: Optional[str] = os.environ.get("PLEXICHAT_CONFIG_OVERLAY")
+    if not overlay_path:
+        candidate = config_base_dir() / "node.yaml"
+        overlay_path = str(candidate) if candidate.is_file() else None
+    if not overlay_path:
+        return
+    overlay_path = str(Path(overlay_path).expanduser())
+    if not os.path.isfile(overlay_path):
+        return
+    try:
+        with open(overlay_path, "rb") as handle:
+            overlay = config.safe_load_bounded(handle)
+    except Exception as exc:
+        logger.warning(f"Ignoring unreadable config overlay {overlay_path}: {exc}")
+        return
+    if isinstance(overlay, dict) and overlay:
+        config.merge_overlay(overlay)
+        logger.info(f"Applied config overlay: {overlay_path}")
