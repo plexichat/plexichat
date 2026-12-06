@@ -15,8 +15,9 @@ https://api.plexichat.com/api/v1
 For local development, use `http://localhost:8000/api/v1`.
 
 Every product endpoint lives under the `/api/v1` prefix (`api.api_prefix`).
-`/health` and `/ready` are the only utility endpoints that are also served at
-the application root, so a probe may use either `/health` or `/api/v1/health`.
+`/health` is the only utility endpoint that is also served at the application
+root, so a probe may use either `/health` or `/api/v1/health`; `/ready` is
+served only under `/api/v1`.
 There is no root `/version`, `/status`, `/capabilities` or `/qr`: those exist
 only under `/api/v1`, and a request to the bare root returns `404`.
 
@@ -74,7 +75,7 @@ These endpoints do not require authentication unless noted:
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/health` (also `/api/v1/health`) | Health signal. |
-| `GET` | `/ready` (also `/api/v1/ready`) | Readiness probe; returns once HTTP is bound. |
+| `GET` | `/api/v1/ready` | Readiness probe; returns once HTTP is bound. |
 | `GET` | `/api/v1/version` | Current backend version and minimum supported client version. |
 | `POST` | `/api/v1/version/negotiate` | Client compatibility negotiation. |
 | `GET` | `/api/v1/status` | Operational status and uptime. |
