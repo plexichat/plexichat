@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -589,10 +590,15 @@ class DSARManager:
         user_id = request["user_id"]
         export_format = request.get("format", "json")
 
+        # The claim carries a lease token (same columns as the expiry sweep):
+        # the harvester reclaims a dead worker's row after a bounded lease,
+        # and the completion writes below only resolve THIS claim.
+        claim_now = int(time.time())
+        claim_token = f"{claim_now}-{uuid.uuid4().hex}"
         cursor = self._db.execute(
-            "UPDATE dsar_requests SET status = 'generating' "
-            "WHERE id = ? AND status = 'approved'",
-            (request_id,),
+            "UPDATE dsar_requests SET status = 'generating', claimed_at = ?, "
+            "claim_token = ? WHERE id = ? AND status = 'approved'",
+            (claim_now, claim_token, request_id),
         )
         if getattr(cursor, "rowcount", 0) == 0:
             raise ValueError(
@@ -663,8 +669,9 @@ class DSARManager:
                 )
 
             # SECURITY (M3): conditional completion update. If the user
-            # cancelled while generation ran (rowcount == 0) delete the
-            # artifact instead of resurrecting a revoked export.
+            # cancelled while generation ran -- or this worker's lease
+            # lapsed and a sibling re-claimed the row -- rowcount is 0;
+            # delete the artifact instead of resurrecting a revoked export.
             cursor = self._db.execute(
                 """
                 UPDATE dsar_requests
@@ -676,6 +683,7 @@ class DSARManager:
                     checksum = ?,
                     file_size_bytes = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
                 (
                     int(time.time()),
@@ -685,12 +693,13 @@ class DSARManager:
                     checksum,
                     file_size,
                     request_id,
+                    claim_token,
                 ),
             )
             if getattr(cursor, "rowcount", 0) == 0:
                 logger.warning(
-                    f"DSAR: request {request_id} cancelled during manual "
-                    f"generation; deleting generated artifact"
+                    f"DSAR: request {request_id} cancelled or re-claimed during "
+                    f"manual generation; deleting generated artifact"
                 )
                 generator.delete(storage_path)
                 audit_log = self._get_audit_log()
@@ -737,8 +746,9 @@ class DSARManager:
                 UPDATE dsar_requests
                 SET status = 'failed', error_message = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
-                (str(e), request_id),
+                (str(e), request_id, claim_token),
             )
             # SECURITY: a failed manual generation materialised no artifact,
             # but it is still a privileged action over a user's personal data

@@ -181,6 +181,10 @@ class DSARHarvester:
         # worker forever). Clamp to at least one row per cycle.
         batch_size = max(1, int(self._harvester_config.get("batch_size", 10)))
 
+        # Recover generation claims orphaned by a dead node BEFORE selecting
+        # work, so a request stranded mid-generation is retried this cycle
+        # instead of being lost forever.
+        self._reclaim_expired_generation_claims(int(time.time()))
         self._cleanup_expired()
 
         policy = self._auto_approve_policy()
@@ -387,6 +391,68 @@ class DSARHarvester:
                 (*chunk, token),
             )
 
+    # ---- Multi-node safe generation claims ------------------------------
+    # Flipping a request to 'generating' is a claim: the harvester and the
+    # admin-triggered manual path both do it before collecting a subject's
+    # PII, and exactly one worker may own the row. The claim used to be a
+    # bare status flip with no lease, so a worker that died (or was
+    # restarted) mid-generation left the row 'generating' forever -- no node
+    # ever selects that status again and the request was silently lost, even
+    # though every other node was healthy. Claims now record the same
+    # ``claimed_at``/``claim_token`` pair the expiry sweep already uses, a
+    # bounded lease returns dead claims to 'approved', and the completion
+    # writes are token-guarded so a worker that finishes late cannot
+    # overwrite a row a sibling has re-claimed.
+    GENERATION_LEASE_SECONDS = 30 * 60
+
+    def _generation_lease_seconds(self) -> int:
+        raw = self._harvester_config.get(
+            "generation_lease_seconds", self.GENERATION_LEASE_SECONDS
+        )
+        try:
+            lease = int(raw)
+        except (TypeError, ValueError):
+            lease = self.GENERATION_LEASE_SECONDS
+        return max(60, min(lease, 24 * 3600))
+
+    def _reclaim_expired_generation_claims(self, now: int) -> None:
+        """Return generation claims whose lease lapsed to 'approved'.
+
+        Only rows that actually carry a claim are reclaimed. A NULL
+        ``claimed_at`` predates the lease (or was written by an older
+        worker), and stealing it from a still-running pre-upgrade worker
+        would duplicate PII collection; those rows are left for an operator.
+        The UPDATE is idempotent and bounded by the lease, so a live claim
+        (recent ``claimed_at``) is never touched.
+        """
+        cutoff = now - self._generation_lease_seconds()
+        self._db.execute(
+            "UPDATE dsar_requests SET status = 'approved', claimed_at = NULL, "
+            "claim_token = NULL "
+            "WHERE status = 'generating' AND claimed_at IS NOT NULL "
+            "AND claimed_at <= ?",
+            (cutoff,),
+        )
+
+    def _claim_generation(self, request_id, now: int) -> Optional[str]:
+        """Claim one request for generation; return this worker's token.
+
+        The conditional UPDATE is the single-winner decision across nodes:
+        ``None`` means a sibling (or a cancel) already moved the row, so this
+        caller must not collect or write anything. The token identifies the
+        exact claim the completion writes below are allowed to resolve.
+        """
+        token = f"{now}-{uuid.uuid4().hex}"
+        cursor = self._db.execute(
+            "UPDATE dsar_requests SET status = 'generating', claimed_at = ?, "
+            "claim_token = ? WHERE id = ? AND status IN ('approved', 'pending')",
+            (now, token, request_id),
+        )
+        rowcount = getattr(cursor, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 1:
+            return None
+        return token
+
     def _cleanup_expired(self):
         """Expire ready/downloaded requests whose retention window has passed.
 
@@ -562,13 +628,12 @@ class DSARHarvester:
 
         # SECURITY (M3): the transition to 'generating' must be
         # conditional. If the user cancelled while this request sat in
-        # the queue, rowcount is 0 and we MUST NOT resurrect it.
-        cursor = self._db.execute(
-            "UPDATE dsar_requests SET status = 'generating' "
-            "WHERE id = ? AND status IN ('approved', 'pending')",
-            (request_id,),
-        )
-        if getattr(cursor, "rowcount", 0) == 0:
+        # the queue, rowcount is 0 and we MUST NOT resurrect it. The claim
+        # also carries a lease token (see ``_claim_generation``) so a
+        # sibling can recover this row if this worker dies mid-export, and
+        # so this worker cannot resolve a row a sibling has re-claimed.
+        claim_token = self._claim_generation(request_id, int(time.time()))
+        if claim_token is None:
             logger.info(
                 f"Harvester: request {request_id} no longer approved "
                 f"(cancelled/denied); skipping generation"
@@ -640,10 +705,11 @@ class DSARHarvester:
                 )
 
             # SECURITY (M3): the completion update must be conditional on
-            # the row still being 'generating'. If the user cancelled
-            # while generation ran, rowcount is 0 - we then delete the
-            # freshly written artifact instead of resurrecting a revoked
-            # request as a live downloadable export.
+            # the row still being 'generating' UNDER THIS CLAIM. If the user
+            # cancelled while generation ran -- or this worker's lease
+            # lapsed and a sibling re-claimed the row -- rowcount is 0; we
+            # then delete the freshly written artifact instead of
+            # resurrecting a revoked request as a live downloadable export.
             cursor = self._db.execute(
                 """
                 UPDATE dsar_requests
@@ -655,6 +721,7 @@ class DSARHarvester:
                     checksum = ?,
                     file_size_bytes = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
                 (
                     int(time.time()),
@@ -664,12 +731,13 @@ class DSARHarvester:
                     checksum,
                     file_size,
                     request_id,
+                    claim_token,
                 ),
             )
             if getattr(cursor, "rowcount", 0) == 0:
                 logger.warning(
-                    f"Harvester: request {request_id} was cancelled during "
-                    f"generation; deleting generated artifact"
+                    f"Harvester: request {request_id} was cancelled or "
+                    f"re-claimed during generation; deleting generated artifact"
                 )
                 from .audit_log import DSARLog
 
@@ -706,15 +774,17 @@ class DSARHarvester:
             )
 
         except Exception as e:
-            # Guard the failure transition too: never overwrite a
-            # cancelled row with 'failed'.
+            # Guard the failure transition too: never overwrite a cancelled
+            # row -- or a row a sibling re-claimed after this worker's lease
+            # lapsed -- with 'failed'.
             self._db.execute(
                 """
                 UPDATE dsar_requests
                 SET status = 'failed', error_message = ?
                 WHERE id = ? AND status = 'generating'
+                  AND claim_token = ?
                 """,
-                (str(e), request_id),
+                (str(e), request_id, claim_token),
             )
             if storage_path:
                 try:
