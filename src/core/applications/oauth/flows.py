@@ -809,6 +809,7 @@ class OAuth2Flow:
         if supports_txn:
             self._db.begin_transaction()
         txn_active = supports_txn
+        replay_detected = False
         try:
             # SECURITY: the app/owner authority verdicts above were computed
             # BEFORE this transaction. A disable/lock committed in that gap
@@ -830,6 +831,13 @@ class OAuth2Flow:
                     "Refresh token could not be atomically consumed"
                 )
             if consumed is False:
+                # A concurrent refresh won the single-use claim after our
+                # fast-path read above and may already have minted the derived
+                # token pair. Treat this authenticated loss as a replay and
+                # revoke that family too: raising alone leaves the winner's
+                # replacement session live for a stolen refresh token. Mirrors
+                # exchange_code's lost-claim handling.
+                replay_detected = True
                 raise InvalidGrantError("Refresh token already used")
 
             scopes = json.loads(token_record["scopes"])
@@ -848,6 +856,12 @@ class OAuth2Flow:
                 except Exception as rb_exc:  # pragma: no cover - driver failure
                     logger.critical("OAuth refresh rollback failed: %s", rb_exc)
             raise
+        finally:
+            if replay_detected:
+                # Rollback already discarded the no-op consume; revoke the
+                # winning refresh's token family in autocommit so the replay
+                # cannot leave an attacker with a working session.
+                self.revoke_user_tokens(application_id, token_record["user_id"])
 
         logger.info(
             f"Token refreshed: app {application_id}, user {token_record['user_id']}"

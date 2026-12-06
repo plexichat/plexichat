@@ -66,6 +66,33 @@ def test_authenticated_replay_revokes_derived_token(app_manager, test_user):
 
 
 @pytest.mark.unit
+def test_lost_single_use_claim_revokes_family(app_manager, test_user, monkeypatch):
+    app, secret, issued, flow = _setup(app_manager, test_user)
+
+    # Simulate two refreshes racing: the fast-path read still sees revoked = 0,
+    # but another caller wins the conditional claim and mints the replacement
+    # pair. The loser must still revoke that family -- otherwise a stolen
+    # refresh token redeemed in the race window keeps a live session after the
+    # replay is detected (same guarantee exchange_code already provides).
+    class _LostClaimCursor:
+        rowcount = 0
+
+    real_execute = app_manager._db.execute
+
+    def _fake_execute(sql, params=()):
+        if "UPDATE app_oauth_tokens SET revoked = 1 WHERE id = ? AND revoked = 0" in sql:
+            return _LostClaimCursor()
+        return real_execute(sql, params)
+
+    monkeypatch.setattr(app_manager._db, "execute", _fake_execute)
+
+    with pytest.raises(InvalidGrantError, match="already used"):
+        flow.refresh_token(app.id, secret, issued.refresh_token)
+
+    assert _revoked(app_manager._db, issued.id) is True
+
+
+@pytest.mark.unit
 def test_wrong_secret_on_revoked_token_does_not_revoke_family(app_manager, test_user):
     app, secret, issued, flow = _setup(app_manager, test_user)
     rotated = flow.refresh_token(app.id, secret, issued.refresh_token)
