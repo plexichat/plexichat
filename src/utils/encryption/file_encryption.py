@@ -455,10 +455,12 @@ class StreamingFileEncryptor:
         output_stream.write(struct.pack(">I", self.chunk_size))
 
         chunk_index = 0
+        checksum = hashlib.sha256()
         while True:
             chunk = input_stream.read(self.chunk_size)
             if not chunk:
                 break
+            checksum.update(chunk)
             chunk_nonce = os.urandom(NONCE_SIZE)
             chunk_aad = _stream_chunk_aad(STREAM_VERSION, file_size, chunk_index, aad)
             encrypted_chunk = cipher.encrypt(chunk_nonce, chunk, chunk_aad)
@@ -466,14 +468,6 @@ class StreamingFileEncryptor:
             output_stream.write(struct.pack(">I", len(encrypted_chunk)))
             output_stream.write(encrypted_chunk)
             chunk_index += 1
-
-        checksum = hashlib.sha256()
-        input_stream.seek(0)
-        while True:
-            chunk = input_stream.read(self.chunk_size)
-            if not chunk:
-                break
-            checksum.update(chunk)
 
         # Restore position for callers that expect fully consumed streams
         with contextlib.suppress(OSError):
