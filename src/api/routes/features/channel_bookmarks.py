@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
-from src.api.schemas.common import ErrorResponse
+from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.chat_tracking.channel_bookmarks import (
     ChannelBookmarkLimitError,
     ChannelBookmarkNotFoundError,
@@ -18,7 +18,7 @@ router = APIRouter()
 
 
 class ChannelBookmarkRequest(BaseModel):
-    channel_id: str = Field(..., description="ID of the channel to bookmark")
+    channel_id: SnowflakeID = Field(..., description="ID of the channel to bookmark")
 
 
 def _service() -> ChannelBookmarkService:

@@ -54,7 +54,10 @@ class _FakePresence:
 
     def get_presence(self, user_id):
         return SimpleNamespace(
-            status=SimpleNamespace(value="online"), custom_status=None
+            status=SimpleNamespace(value="online"),
+            custom_status=None,
+            custom_emoji=None,
+            custom_status_expiry=None,
         )
 
 
@@ -74,7 +77,12 @@ def _install(monkeypatch):
 
 
 def _body():
-    return SimpleNamespace(status="online", custom_status=None, custom_emoji=None)
+    return SimpleNamespace(
+        status="online",
+        custom_status=None,
+        custom_emoji=None,
+        custom_status_expiry=None,
+    )
 
 
 def test_bot_token_cannot_overwrite_owner_presence(monkeypatch):

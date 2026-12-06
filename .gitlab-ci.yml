@@ -160,7 +160,11 @@ supplychain:config_drift:
   needs: []
   rules:
     - if: '$RUN_LIVE_SMOKE != "1"'
-  before_script: []
+  # The check parses the committed config, and the slim image carries no
+  # third-party packages: without PyYAML the job died on
+  # ``ModuleNotFoundError: No module named 'yaml'`` before checking anything.
+  before_script:
+    - pip install --no-cache-dir "pyyaml==6.0.3"
   script:
     - python .ci/tooling/check_config_drift.py
   allow_failure: false

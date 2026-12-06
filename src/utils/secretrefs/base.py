@@ -12,7 +12,10 @@ SECRETREF_PREFIX = "secretref:"  # pragma: allowlist secret
 # backend is a lowercase identifier; the remainder (the reference) may contain
 # slashes, colons, dots and a trailing ``#key`` fragment and is parsed by the
 # individual backend.
-_REF_RE = re.compile(r"^secretref:([a-z0-9_]+):(.*)$", re.DOTALL)
+# \Z and a control-free reference: ``$`` let a trailing newline through and
+# ``.*`` with DOTALL accepted NUL/C0 controls inside the reference, which then
+# reached a provider lookup verbatim.
+_REF_RE = re.compile(r"^secretref:([a-z0-9_]+):([^\x00-\x1f\x7f]+)\Z")
 
 
 class SecretResolutionError(RuntimeError):

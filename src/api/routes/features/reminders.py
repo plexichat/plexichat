@@ -4,7 +4,7 @@ from typing import Literal, Optional
 
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
-from src.api.schemas.common import ErrorResponse
+from src.api.schemas.common import ErrorResponse, SnowflakeID
 from src.core.events.snowflakes import stringify_snowflake_ids
 from src.core.messaging.services.reminders import (
     ReminderService,
@@ -22,7 +22,9 @@ ReminderPreset = Literal["one_hour", "tomorrow", "next_week"]
 
 
 class ReminderCreateRequest(BaseModel):
-    message_id: str = Field(..., description="ID of the message to be reminded about")
+    message_id: SnowflakeID = Field(
+        ..., description="ID of the message to be reminded about"
+    )
     preset: Optional[ReminderPreset] = Field(
         None, description="Due preset: one_hour, tomorrow, or next_week"
     )

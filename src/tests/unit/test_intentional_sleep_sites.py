@@ -153,6 +153,10 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "slow compile double so a cached pattern is observably faster",
     ),
+    "unit/test_epoch_listener.py": (
+        2,
+        "the fake broker blocks for 20ms instead of returning nothing early, and the poll-fallback test waits out one file-stat interval before asserting the peer converged",
+    ),
     "webhooks/test_delivery_bounded_concurrency.py": (
         2,
         "stand-in delivery latency so concurrent deliveries overlap observably",

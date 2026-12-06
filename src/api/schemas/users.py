@@ -149,7 +149,7 @@ class PrivateUserNoteUpdate(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    note: str = Field(
+    note: UIText = Field(
         ...,
         min_length=1,
         max_length=MAX_PRIVATE_USER_NOTE_LENGTH,

@@ -38,6 +38,13 @@ VERIFY_RE = re.compile(
     r"|\bshasum\b[^\n]*\s-c(?:\s|$)"
     r"|\bopenssl\s+dgst\s+-sha256\b[^\n]*\s-verify(?:\s|$)"
 )
+# ``*.sha256`` files that hold a hash of something with no filename to pin, so
+# the "digit + path" sidecar shape does not apply. ``.ci/config.sha256`` is the
+# sha256 of the normalised config document, written by
+# ``check_config_drift.py --write-sha`` and compared node-by-node at deploy
+# time; it is deliberately a bare digest.
+REFERENCE_HASHES = {".ci/config.sha256"}
+
 SKIP_DIRS = {
     ".git",
     ".venv",
@@ -80,6 +87,8 @@ def _sidecars(repo: Path) -> list[str]:
     for sidecar in sorted(repo.rglob("*.sha256")):
         rel = sidecar.relative_to(repo)
         if any(part in SKIP_DIRS for part in rel.parts[:-1]):
+            continue
+        if rel.as_posix() in REFERENCE_HASHES:
             continue
         for line in sidecar.read_text(encoding="utf-8").splitlines():
             parts = line.split()

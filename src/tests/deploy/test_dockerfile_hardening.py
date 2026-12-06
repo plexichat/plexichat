@@ -305,7 +305,7 @@ def test_backup_and_janus_third_party_pins() -> None:
 # root -- ``docker/.dockerignore`` with ``-f docker/Dockerfile .`` shipped
 # .venv, .git and any stray .env through ``COPY . /app`` into every a24x image
 # before 1.0.0a240 moved it back to the root.
-CI_PIPELINE = REPO_ROOT / ".gitlab" / "ci" / "pipeline.yml"
+CI_PIPELINE = REPO_ROOT / ".ci" / "pipeline.yml"
 
 # ``docker build`` flags whose value is the following argument (or follows
 # ``=``). Positional arguments are what remain, and the last one is the

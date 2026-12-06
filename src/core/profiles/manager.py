@@ -84,7 +84,9 @@ def _validate_pronouns(value: str) -> str:
 #: ``#RGB`` shorthand, ``expression(...)``, a second declaration after ``;`` --
 #: would let a stored profile inject CSS into every viewer's browser. The
 #: strict shape also keeps the value to a fixed 7 characters.
-_ACCENT_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+# \Z, not $: ``$`` also matches before a trailing newline, so "#aabbcc\n"
+# passed the shape check and was stored.
+_ACCENT_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 
 
 def _validate_accent_color(value: str) -> str:

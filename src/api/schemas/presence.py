@@ -28,7 +28,7 @@ class PresenceUpdate(BaseModel):
     custom_emoji: Optional[str] = Field(
         None, max_length=16, description="Custom status emoji"
     )
-    custom_status_expiry: Optional[str] = Field(
+    custom_status_expiry: Optional[UIText] = Field(
         None,
         max_length=64,
         description=(
