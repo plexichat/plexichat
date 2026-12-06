@@ -75,8 +75,14 @@ CREATE TABLE IF NOT EXISTS thread_messages (
 );
 
 -- Thread message indexes
-CREATE INDEX IF NOT EXISTS idx_thread_msg_thread ON thread_messages(thread_id);
--- Thread message history lists a thread's messages newest-first.
+-- Thread message history pages by ``message_id`` (the cursor column), so the
+-- thread-scoped index must carry it: with only ``thread_id`` SQLite built a
+-- TEMP B-tree over every reply in the thread before applying LIMIT. The
+-- composite also covers the old thread-only prefix and the exact
+-- (thread_id, message_id) lookup in remove_message().
+CREATE INDEX IF NOT EXISTS idx_thread_msg_thread_message
+    ON thread_messages(thread_id, message_id);
+-- Recount queries read MAX(created_at) for one thread.
 CREATE INDEX IF NOT EXISTS idx_thread_msg_thread_created
     ON thread_messages(thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_thread_msg_message ON thread_messages(message_id);
