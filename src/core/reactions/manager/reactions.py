@@ -1,4 +1,6 @@
 from typing import Optional, List, Dict, Any, Iterable, cast
+from array import array
+from bisect import bisect_left, bisect_right
 import utils.logger as logger
 from src.core.base import SnowflakeID
 from ..models import (
@@ -52,6 +54,54 @@ AND (
 AND (SELECT COUNT(DISTINCT CASE WHEN rr.user_id = ? THEN rr.emoji END)
      FROM react_reactions rr WHERE rr.message_id = ?) < ?
 """
+
+
+def _compact_reactor_ids(user_ids: Iterable[int]):
+    """Return a sorted, compact reactor-id container for the shared aggregate.
+
+    ``get_reactions_batch`` keeps every reactor of a page in the
+    viewer-independent base so the per-viewer block filter and the ``me`` bit
+    can be derived without another query.  A Python list of ints costs ~36
+    bytes per reactor, and every viewer-body miss used to re-scan it twice
+    (once to build the filtered list, once for ``viewer in users``).  Store the
+    ids sorted in an ``array('q')`` (8 bytes each) so the overlay can use binary
+    search: ``me`` is O(log n), and subtracting a viewer's blocked reactors is
+    O(|blocked| log n) instead of O(reactors).
+    """
+    ordered = sorted(user_ids)
+    try:
+        return array("q", ordered)
+    except (OverflowError, TypeError):
+        # Corrupt/legacy ids outside the signed 64-bit range cannot live in an
+        # int64 array; keep the exact values in a sorted tuple (bisect works on
+        # both containers).
+        return tuple(ordered)
+
+
+def _reactor_count_excluding(reactors, blocked_ids) -> int:
+    """Count reactors not in ``blocked_ids`` without a full linear scan.
+
+    ``reactors`` is sorted (see :func:`_compact_reactor_ids`), so each blocked
+    id is located with two binary searches.  When the blocked set is larger
+    than the reactor set, scan the reactors once instead so the work stays
+    bounded by the smaller side.
+    """
+    total = len(reactors)
+    if not blocked_ids or total == 0:
+        return total
+    if len(blocked_ids) <= total:
+        hidden = 0
+        for blocked in blocked_ids:
+            left = bisect_left(reactors, blocked)
+            hidden += bisect_right(reactors, blocked, left) - left
+        return total - hidden
+    return sum(1 for uid in reactors if uid not in blocked_ids)
+
+
+def _reactor_present(reactors, user_id) -> bool:
+    """Whether ``user_id`` reacted, via binary search on a sorted container."""
+    index = bisect_left(reactors, user_id)
+    return index < len(reactors) and reactors[index] == user_id
 
 
 def _is_genuine_conversation_owner(owner_id, user_id) -> bool:
@@ -787,6 +837,11 @@ class ReactionOpsMixin(ReactionProtocol):
         Ordering mirrors the old ``GROUP BY ... ORDER BY MIN(created_at)`` so
         the first row seen for an emoji is its first reaction, which keeps the
         pill order (and therefore the serialized response) identical.
+
+        Each emoji's reactor ids are stored as a sorted, compact int64 array
+        (see :func:`_compact_reactor_ids`) rather than a list of Python ints:
+        this is a 4-5x smaller footprint per reactor and lets every viewer's
+        block/``me`` overlay binary-search instead of scanning every reactor.
         """
         placeholders = ",".join("?" * len(message_ids))
         query = f"""/* reaction_aggregate_base */
@@ -827,6 +882,11 @@ class ReactionOpsMixin(ReactionProtocol):
             except (KeyError, TypeError, ValueError):
                 continue
             entry["user_ids"].append(uid)
+        # Sort and compact once per page; every viewer overlay then binary
+        # searches these ids instead of re-scanning them.
+        for entries in base.values():
+            for entry in entries.values():
+                entry["user_ids"] = _compact_reactor_ids(entry["user_ids"])
         return base
 
     def get_reactions_batch(
@@ -898,18 +958,24 @@ class ReactionOpsMixin(ReactionProtocol):
             for mid, entries in base.items():
                 pills = []
                 for entry in entries.values():
-                    users = (
-                        [u for u in entry["user_ids"] if u not in blocked_ids]
+                    # Binary-search the sorted reactor ids instead of building
+                    # (and then re-scanning) a filtered list per viewer.
+                    count = (
+                        _reactor_count_excluding(entry["user_ids"], blocked_ids)
                         if blocked_ok
-                        else []
+                        else 0
                     )
-                    if not users:
+                    if count <= 0:
                         continue
                     pills.append(
                         {
                             "emoji": entry["emoji"],
-                            "count": len(users),
-                            "me": viewer in users,
+                            "count": count,
+                            "me": (
+                                blocked_ok
+                                and viewer not in blocked_ids
+                                and _reactor_present(entry["user_ids"], viewer)
+                            ),
                             "is_custom": entry["is_custom"],
                             "custom_emoji_id": entry["custom_emoji_id"],
                             "url": entry["url"],
