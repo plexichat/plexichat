@@ -106,6 +106,11 @@ Users holding `messages.bypass_slowmode`, `messages.manage`,
 channel creation, with `PATCH /channels/{channel_id}`, or through the
 dedicated endpoints described in [Slowmode endpoints](#slowmode-endpoints).
 
+Clients normally offer these presets: Off (`0`), 5s, 10s, 30s, 1m, 5m, 15m
+and 1h. Presets are only suggestions: any whole number of seconds in
+`0`–`21600` is accepted, and the same list is exposed to server code as
+`src/core/servers/slowmode.py`.
+
 ## List channels in a server
 
 ```

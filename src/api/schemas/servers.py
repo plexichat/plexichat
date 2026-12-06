@@ -10,6 +10,7 @@ from .url_types import HttpUrl
 from .common import SnowflakeID, _reject_ui_text_chars
 from .users import UserPublicResponse
 from src.core.security.outbound import resolve_outbound_url
+from src.core.servers.slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
 
 
 # Bound rule bodies: stored as JSON and replayed into matchers on worker start.
@@ -158,7 +159,10 @@ class ChannelCreateRequest(BaseModel):
     category_id: Optional[SnowflakeID] = Field(None, description="Parent category ID")
     nsfw: bool = Field(False, description="NSFW flag")
     slowmode_seconds: int = Field(
-        0, ge=0, le=21600, description="Slowmode delay in seconds"
+        SLOWMODE_MIN_SECONDS,
+        ge=SLOWMODE_MIN_SECONDS,
+        le=SLOWMODE_MAX_SECONDS,
+        description="Slowmode delay in seconds",
     )
     read_receipts_enabled: bool = Field(
         True, description="Whether to track read receipts in this channel"
@@ -216,7 +220,10 @@ class ChannelUpdateRequest(BaseModel):
     position: Optional[int] = Field(None, ge=0, description="Channel position")
     nsfw: Optional[bool] = Field(None, description="NSFW flag")
     slowmode_seconds: Optional[int] = Field(
-        None, ge=0, le=21600, description="Slowmode delay"
+        None,
+        ge=SLOWMODE_MIN_SECONDS,
+        le=SLOWMODE_MAX_SECONDS,
+        description="Slowmode delay",
     )
     read_receipts_enabled: Optional[bool] = Field(
         None, description="Whether to track read receipts"

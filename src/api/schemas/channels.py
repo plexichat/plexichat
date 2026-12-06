@@ -6,6 +6,7 @@ from typing import Optional, Dict
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 from .common import SnowflakeID, reject_unsafe_ui_text
+from src.core.servers.slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
 
 # Mirror the caps enforced by ``require_invite_limits`` in the channel route.
 # The schema is the first line of defence: without these ceilings a client may
@@ -32,7 +33,10 @@ class ChannelCreateRequest(BaseModel):
     category_id: Optional[SnowflakeID] = Field(None, description="Parent category ID")
     nsfw: bool = Field(False, description="NSFW flag")
     slowmode_seconds: int = Field(
-        0, ge=0, le=21600, description="Slowmode delay in seconds"
+        SLOWMODE_MIN_SECONDS,
+        ge=SLOWMODE_MIN_SECONDS,
+        le=SLOWMODE_MAX_SECONDS,
+        description="Slowmode delay in seconds",
     )
     read_receipts_enabled: bool = Field(
         True, description="Whether to track read receipts in this channel"

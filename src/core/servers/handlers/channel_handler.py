@@ -22,6 +22,7 @@ from ..exceptions import (
     ServerNotFoundError,
 )
 from ..permission_utils import has_permission as check_permission
+from ..slowmode import SLOWMODE_MAX_SECONDS, SLOWMODE_MIN_SECONDS
 from src.core.servers.validation import coerce_channel_type
 from ..manager.converters import _row_to_channel, _row_to_category
 from src.core.database import cache_delete, valkey_available
@@ -600,12 +601,16 @@ class ChannelHandler:
             changes["nsfw"] = {"old": channel.nsfw, "new": nsfw}
 
         if slowmode_seconds is not None:
-            # L1: the route schema caps slowmode 0..21600, but internal
-            # callers bypass the schema entirely - enforce the same bound at
-            # the handler so no entry point can persist an out-of-range value.
-            if not (0 <= slowmode_seconds <= 21600):
+            # L1: the route schema caps slowmode to the shared range, but
+            # internal callers bypass the schema entirely - enforce the same
+            # bound at the handler so no entry point can persist an
+            # out-of-range value.
+            if not (
+                SLOWMODE_MIN_SECONDS <= slowmode_seconds <= SLOWMODE_MAX_SECONDS
+            ):
                 raise InvalidChannelSettingError(
-                    "slowmode_seconds must be between 0 and 21600"
+                    "slowmode_seconds must be between "
+                    f"{SLOWMODE_MIN_SECONDS} and {SLOWMODE_MAX_SECONDS}"
                 )
             if slowmode_seconds != channel.slowmode_seconds:
                 changed = True
