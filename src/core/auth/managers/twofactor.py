@@ -404,6 +404,19 @@ class TwoFactorMixin(AuthManagerProtocol):
                 (user_id,),
             )
             invalidate_pattern("token_verify:*")
+            # Every session of the account is revoked here, so a sibling
+            # worker's socket for any of them must close too. The local close
+            # below only sees this process; publish the user-wide revocation
+            # (no session ids is the documented "close all of the user's
+            # sockets" form) so every worker drops its own copies.
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id, "session_revoked", detail={"revoke": True}
+                )
+            except Exception as alert_exc:
+                logger.debug(f"session_revoked alert not emitted: {alert_exc}")
             close_user_gateway_connections(user_id, "2FA challenge replay")
             self._log_audit(AuditEventType.SESSION_REVOKED, user_id, True)
         except Exception as e:

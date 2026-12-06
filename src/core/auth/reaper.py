@@ -910,8 +910,18 @@ class AccountReaper:
             # through logout_all, so it must clear the verify verdict cache and
             # close live gateway sockets itself. Without both, a socket that
             # authenticated before the purge stays usable server-side, and a
-            # cached verdict can outlive the erased sessions.
+            # cached verdict can outlive the erased sessions. The close below is
+            # worker-local, so also publish the user-wide revocation: every
+            # sibling worker must drop its own sockets for the erased account.
             invalidate_pattern("token_verify:*")
+            try:
+                from src.core.events.gateway_emit import emit_security_alert
+
+                emit_security_alert(
+                    user_id, "session_revoked", detail={"revoke": True}
+                )
+            except Exception as alert_exc:
+                logger.debug(f"session_revoked alert not emitted: {alert_exc}")
             close_user_gateway_connections(user_id, "Account deleted")
 
             self._log.log_event(user_id, "PURGED", f"user:{user_id}", purged_metadata)
