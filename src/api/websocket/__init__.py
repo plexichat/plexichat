@@ -326,15 +326,24 @@ def _get_worker_id() -> str:
 # deliberately omits the event type: a delayed ARTIFACT_DELETE must be compared
 # with a newer ARTIFACT_CREATE for the SAME artifact, not filed under a
 # different key where it would escape the guard and resurrect the deletion.
+#
+# Most-specific first: an event's own ``id`` (the message/thread/channel it is
+# about) outranks the broad scope ids (conversation/channel/server/user).
+# Message-family payloads carry the message id as ``id`` and the containing
+# channel as ``channel_id``; keying them by channel made every message in a
+# channel share ONE watermark, so a delayed MESSAGE_CREATE for message B was
+# dropped as "stale" after a newer event for message A -- silently losing B on
+# that worker while the publishing worker's clients saw it. Scope ids remain
+# as fallbacks for payloads with no object id (typing, presence, receipts).
 _CROSS_WORKER_ORDER_ID_FIELDS = (
     "artifact_id",
     "workbook_id",
     "message_id",
+    "id",
     "conversation_id",
     "channel_id",
     "server_id",
     "user_id",
-    "id",
 )
 
 # Session revocations must ALWAYS reach the receiving worker: a stale
