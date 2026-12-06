@@ -49,15 +49,23 @@ def _stored_hash_is_argon2(password_hash: Any) -> bool:
 # of the time of the wrong-password path, giving an unauthenticated caller a
 # username/budget enumeration oracle. Mirrors the user-login dummy-hash path in
 # ``src/core/auth/managers/base.py``.
-# Structurally valid Argon2id PHC with an unusable digest. A constant avoids
-# building the ballast at runtime, which would depend on the pepper store: a
-# missing/unconfigured pepper would silently skip the burn and reopen the
-# timing oracle this deny path exists to close.
-_DUMMY_ADMIN_PASSWORD_HASH = "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
+# Structurally valid Argon2id PHC with an unusable digest, wrapped in the pepper
+# envelope verification requires. ``EncryptionManager.verify_password`` rejects
+# anything that is not a ``$plexichat$pepper-v1$pid=...$`` envelope BEFORE it
+# touches the hasher, so the old bare PHC constant burned no Argon2 at all and
+# silently reopened the timing oracle it was meant to close. The bogus pepper
+# id can never be configured: its prehash lookup is skipped, then every
+# configured pepper is tried against the unusable digest, paying exactly the
+# Argon2 verifications a wrong-password attempt pays (one per configured
+# pepper). A constant avoids building the ballast at runtime.
+_DUMMY_ADMIN_PASSWORD_HASH = (
+    "$plexichat$pepper-v1$pid=timing-dummy$"
+    "$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA"
+)
 
 
 def _dummy_admin_password_hash() -> str:
-    """Return the fixed, non-matching Argon2 hash used for timing ballast."""
+    """Return the fixed, non-matching peppered hash used for timing ballast."""
     return _DUMMY_ADMIN_PASSWORD_HASH
 
 
