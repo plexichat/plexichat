@@ -45,6 +45,17 @@ class NotificationManager(
             "CREATE INDEX IF NOT EXISTS idx_notif_user_created ON notif_notifications (user_id, created_at DESC)"
         )
 
+        # Existing databases predate this partial index (the schema module only
+        # runs through the initial migration), so create it at startup exactly
+        # like the feed index above. It keeps the per-poll unread badge
+        # aggregate proportional to the live unread set instead of every
+        # conversation row a user has ever accumulated.
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notif_unread_user_nonzero "
+            "ON notif_unread (user_id, unread_count, mention_count) "
+            "WHERE unread_count > 0 OR mention_count > 0"
+        )
+
         logger.info("Notification module initialized")
 
     def _load_config(self) -> Dict[str, Any]:

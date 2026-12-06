@@ -178,17 +178,26 @@ class UnreadMixin(NotificationProtocol):
         the same read-state counters, so one grouped SELECT is enough. Keeping
         the scope predicate identical to the legacy helpers is what prevents a
         batched read from leaking another user's counters.
+
+        Rows are kept after their counters reach zero (the decrements clamp,
+        they do not delete), so the user's row set grows with every
+        conversation ever seen. The ``> 0`` predicate contributes nothing to
+        either SUM but lets the partial ``idx_notif_unread_user_nonzero``
+        covering index serve the read, keeping the badge aggregate
+        proportional to the live unread set instead of that whole history.
         """
         if server_id:
             row = self._db.fetch_one(
                 """SELECT COALESCE(SUM(unread_count), 0) as total, COALESCE(SUM(mention_count), 0) as mentions
-                   FROM notif_unread WHERE user_id = ? AND server_id = ?""",
+                   FROM notif_unread WHERE user_id = ? AND server_id = ?
+                   AND (unread_count > 0 OR mention_count > 0)""",
                 (user_id, server_id),
             )
         else:
             row = self._db.fetch_one(
                 """SELECT COALESCE(SUM(unread_count), 0) as total, COALESCE(SUM(mention_count), 0) as mentions
-                   FROM notif_unread WHERE user_id = ?""",
+                   FROM notif_unread WHERE user_id = ?
+                   AND (unread_count > 0 OR mention_count > 0)""",
                 (user_id,),
             )
 

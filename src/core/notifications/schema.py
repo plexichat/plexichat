@@ -118,6 +118,17 @@ CREATE INDEX IF NOT EXISTS idx_notif_unread_conv ON notif_unread(conversation_id
 -- The read/write path looks up a single (user_id, conversation_id) row.
 CREATE INDEX IF NOT EXISTS idx_notif_unread_user_conv
     ON notif_unread(user_id, conversation_id);
+-- The badge aggregate sums both counters for one user on every notification
+-- poll. Mark-read clamps counters to zero instead of deleting the row, so a
+-- user keeps one notif_unread row per conversation ever seen; the plain
+-- user_id index makes the badge read proportional to that whole history even
+-- though zero rows add nothing to the sum. This partial covering index holds
+-- only rows that can still contribute, keeping the aggregate proportional to
+-- the live unread set. Both counter columns are in the index so the SUM never
+-- touches the table.
+CREATE INDEX IF NOT EXISTS idx_notif_unread_user_nonzero
+    ON notif_unread(user_id, unread_count, mention_count)
+    WHERE unread_count > 0 OR mention_count > 0;
 """
 
 
