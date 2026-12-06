@@ -52,6 +52,9 @@ class ActionMixin(AutoModProtocol):
         actions: List[RuleAction],
         context: Optional[Dict[str, Any]] = None,
     ) -> Violation:
+        # The global config carries the violation threshold and rate window
+        # used below; refresh it first so a sibling worker's change applies.
+        self._refresh_config_if_stale()
         # SECURITY: ban/kick/delete action executors REFUSE the raw-SQL
         # fallback unless ``context[\"__system_context__\"]`` is set
         # to True. AutoMod is fundamentally a SYSTEM actor
@@ -278,6 +281,9 @@ class ActionMixin(AutoModProtocol):
         ``user_id`` would let any caller ban, kick or delete on any server.
         Refuses (returns False) when the permission cannot be resolved.
         """
+        # Manual actions read the same process-local config copy; observe a
+        # sibling worker's committed change before deriving any verdict.
+        self._refresh_config_if_stale()
         # Validate the action against the allowlist before any permission
         # lookup or DB write. An unknown value used to fall through to the
         # generic "server.automod" permission and reach the audit INSERT with
