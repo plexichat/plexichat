@@ -211,6 +211,7 @@ __all__ = [
     "update_channel",
     "delete_channel",
     "move_channel",
+    "get_channel_topic_history",
     # Role operations
     "create_role",
     "get_role",
@@ -292,6 +293,7 @@ __all__ = [
     "Server",
     "Channel",
     "ChannelCategory",
+    "ChannelTopicHistoryEntry",
     "Role",
     "Member",
     "ChannelOverride",
