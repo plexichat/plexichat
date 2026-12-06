@@ -205,6 +205,9 @@ class TestQueryParameterization:
             db.execute("INSERT INTO messages (content) VALUES (?)", (text,))
 
         results = db.fetch_all("SELECT * FROM messages ORDER BY id")
+        # Non-vacuity guard: the loop below must check every inserted row, not
+        # pass silently on an empty result set.
+        assert len(results) == len(unicode_strings)
         for i, result in enumerate(results):
             assert result["content"] == unicode_strings[i]
         db.close()
