@@ -108,9 +108,31 @@ class ConnectionPool:
         self._wait_max = 0.0
         self._on_wait: Optional[Callable[[float], None]] = None
 
-        for _ in range(min_size):
-            self._available.append(self._create_conn())
-            self._total_created += 1
+        # Warm connections are opened eagerly, so a failure part-way through
+        # must not leak the handles already opened: the half-built pool is
+        # never returned, and its sockets would otherwise stay checked out
+        # against the database (each worker process builds its own pool, so a
+        # fleet-wide connection limit turns one failure into N leaked pools).
+        created: List[Any] = []
+        try:
+            for _ in range(min_size):
+                conn = self._create_conn()
+                created.append(conn)
+                self._available.append(conn)
+                self._total_created += 1
+        except BaseException:
+            self._available.clear()
+            self._total_created = 0
+            for conn in created:
+                try:
+                    conn.close()
+                except Exception as close_error:
+                    import utils.logger as logger
+
+                    logger.debug(
+                        f"pool: warm connection cleanup close failed: {close_error}"
+                    )
+            raise
 
     def set_wait_observer(self, callback: Optional[Callable[[float], None]]) -> None:
         """Set the sink for observed FIFO wait durations (in seconds).
