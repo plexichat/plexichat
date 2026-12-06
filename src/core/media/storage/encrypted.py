@@ -236,7 +236,13 @@ class EncryptedStorage(StorageBackendBase):
         return self._backend.retrieve(path)
 
     def retrieve_stream(self, path: str) -> Tuple[BinaryIO, int]:
-        """Retrieve file as decrypted stream."""
+        """Retrieve file as decrypted stream.
+
+        The stored object is opened exactly once per request: the header is
+        parsed from that stream and handed to the decryptor, so a request
+        never pays a second ``exists``/``retrieve_stream`` round trip (on S3
+        each of those is a network call) merely to re-read the header.
+        """
         # Try encrypted path first
         enc_path = path + ".enc"
 
@@ -246,62 +252,53 @@ class EncryptedStorage(StorageBackendBase):
                     "File is encrypted but encryption is disabled", "encrypted"
                 )
 
-            # Get stream and parse header
+            # One open: the header and the payload are read from this stream.
             enc_stream, _ = self._backend.retrieve_stream(enc_path)
 
             try:
-                # Read header to get original size and key info
-                # Note: This consumes the beginning of the stream
                 header, _ = self._encryptor.deserialize_header_from_stream(enc_stream)
                 original_size = header.original_size
+                aad = self._get_aad(path)
 
-                # For small files, it might be better to just read the whole thing
+                # Small blobs are buffered so the caller gets a seekable
+                # stream (byte ranges); the bytes are decrypted from the
+                # handle already open above instead of being re-read.
                 if original_size <= self._streaming_threshold:
-                    # We already consumed the header from enc_stream, so we need a fresh stream
-                    enc_stream.close()
-                    data = self.retrieve(path)
+                    data = self._encryptor.decrypt_after_header(enc_stream, header, aad)
                     return io.BytesIO(data), len(data)
 
-                if self._streaming_encryptor:
-                    aad = self._get_aad(path)
-                    # Use the already opened stream (which is now positioned after the header)
-                    # But decrypt_stream_generator expects to read the header itself.
-                    # Strategy: Close this stream and let the generator open a fresh one,
-                    # or better, modify the generator to accept a pre-parsed header.
+                if not self._streaming_encryptor:
+                    raise StorageReadError(
+                        "Streaming decryption unavailable", "encrypted"
+                    )
 
-                    # Since decrypt_stream_generator is already complex, we just close this
-                    # and let the generator do its job. The header parsing is fast.
-                    enc_stream.close()
-
-                    fresh_enc_stream, _ = self._backend.retrieve_stream(enc_path)
-
-                    def cleanup_wrapper(gen, stream_to_close):
+                def cleanup_wrapper(gen, stream_to_close):
+                    try:
+                        yield from gen
+                    finally:
                         try:
-                            yield from gen
-                        finally:
-                            try:
-                                stream_to_close.close()
-                            except Exception as close_error:
-                                logger.debug(
-                                    f"encrypted media stream close failed: {close_error}"
-                                )
+                            stream_to_close.close()
+                        except Exception as close_error:
+                            logger.debug(
+                                f"encrypted media stream close failed: {close_error}"
+                            )
 
-                    generator = self._streaming_encryptor.decrypt_stream_generator(
-                        fresh_enc_stream, aad
-                    )
-                    return cast(
-                        Tuple[BinaryIO, int],
-                        (
-                            _GeneratorStream(
-                                cleanup_wrapper(generator, fresh_enc_stream)
-                            ),
-                            original_size,
-                        ),
-                    )
+                generator = self._streaming_encryptor.decrypt_stream_generator(
+                    enc_stream, aad, header=header
+                )
+                return cast(
+                    Tuple[BinaryIO, int],
+                    (
+                        _GeneratorStream(cleanup_wrapper(generator, enc_stream)),
+                        original_size,
+                    ),
+                )
             except Exception as e:
                 logger.error(f"Failed to initialize decrypted stream for {path}: {e}")
-                if enc_stream:
+                try:
                     enc_stream.close()
+                except Exception as close_error:
+                    logger.debug(f"encrypted media stream close failed: {close_error}")
                 # Fallback to full retrieval
                 data = self.retrieve(path)
                 return io.BytesIO(data), len(data)
