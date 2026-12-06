@@ -422,4 +422,5 @@ class TestFieldInlineLayout:
             ],
         )
 
+        assert len(embed.fields) == 3
         assert all(not f.inline for f in embed.fields)
