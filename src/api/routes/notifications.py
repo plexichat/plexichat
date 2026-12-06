@@ -549,7 +549,7 @@ async def set_channel_mute(
     now_ms = _now_ms()
     try:
         if muted:
-            muted_until = None if duration == 0 else now_ms + int(duration) * 60_000
+            muted_until = None if not duration else now_ms + int(duration) * 60_000
             override = notif_mod.set_channel_override(
                 current_user.user_id,
                 cid,

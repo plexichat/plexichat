@@ -399,6 +399,8 @@ def _channel_to_response(
             nsfw=getattr(channel, "nsfw", False),
             slowmode_seconds=getattr(channel, "slowmode_seconds", 0),
             read_receipts_enabled=bool(getattr(channel, "read_receipts_enabled", True)),
+            notification_muted=bool(getattr(channel, "notification_muted", False)),
+            notification_muted_until=getattr(channel, "notification_muted_until", None),
             created_at=channel.created_at,
             recipient_id=SnowflakeID(recipient_id) if recipient_id else None,
             recipient=recipient,

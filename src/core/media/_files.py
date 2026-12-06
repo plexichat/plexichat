@@ -6,7 +6,7 @@ File retrieval, deletion, and access-check methods mixed into MediaManager.
 import os
 import time
 import logging
-from typing import Any, Optional, Dict, List, Tuple, BinaryIO
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple, cast
 
 from .models import MediaFile
 from .exceptions import MediaError, PermissionDeniedError
@@ -819,8 +819,8 @@ class _FilesMixin:
             # Public threads are visible exactly like their parent channel.
             return None
         try:
-            thread_id = int(thread_id)
-            server_id = int(server_id)
+            thread_id = int(cast(Any, thread_id))
+            server_id = int(cast(Any, server_id))
             uid = int(user_id)
         except (TypeError, ValueError):
             return False

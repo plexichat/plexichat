@@ -241,6 +241,8 @@ class LifecycleMixin(PollManagerBase):
         the best attribution available on that path, and unreachable on the
         supported SQLite/Postgres backends the webhook retry claim uses.
         """
+        raw_rows = None
+        columns: list = []
         try:
             raw_rows = cursor.fetchall()
             columns = [d[0] for d in (cursor.description or [])]

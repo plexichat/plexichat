@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 import utils.logger as logger
 from src.core.security.outbound import parse_outbound_url
@@ -232,7 +233,7 @@ def _origin(url: str) -> str:
     return f"{parsed.scheme.lower()}://{(parsed.netloc or '').lower()}"
 
 
-class _PinnedHTTPAdapter(requests.adapters.HTTPAdapter):
+class _PinnedHTTPAdapter(HTTPAdapter):
     """Connect only to the SSRF gate's approved address, never re-resolving.
 
     ``parse_outbound_url`` resolves a hostname once and approves the returned

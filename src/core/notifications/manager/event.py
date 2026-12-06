@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 import utils.logger as logger
 from src.core.base import SnowflakeID
@@ -164,7 +164,7 @@ class EventMixin(NotificationProtocol):
                         raw = get_viewers(list(bulk_ids), sid, cid)
                         allowed = {
                             uid
-                            for uid in raw
+                            for uid in cast(Any, raw)
                             if isinstance(uid, int) and not isinstance(uid, bool)
                         }
                     except Exception as e:

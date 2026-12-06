@@ -595,6 +595,7 @@ class ScheduledMessageService:
         # DB adapter ignores the SQL LIMIT above.
         for scheduled in due_messages[: self.MAX_DISPATCH_PER_TICK]:
             scheduled_id = scheduled["id"]
+            claim_stamp: Optional[int] = None
             try:
                 # Claim before doing any external work: the conditional UPDATE
                 # is what stops two workers (two nodes, or a restart) from

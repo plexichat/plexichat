@@ -4,7 +4,7 @@ Handles queries for online friends and server members using Valkey
 set intersection for high-speed lookups with database fallback.
 """
 
-from typing import List
+from typing import Any, List, cast
 
 import utils.logger as logger
 from src.core.database import (
@@ -99,7 +99,7 @@ class OnlineQueryMixin(PresenceManagerBase):
         smembers = getattr(client, "smembers", None)
         if callable(smembers):
             online: set = set()
-            for raw in smembers(_ONLINE_USERS_KEY):
+            for raw in cast(Any, smembers(_ONLINE_USERS_KEY)):
                 try:
                     online.add(int(raw))
                 except (TypeError, ValueError):
@@ -194,8 +194,8 @@ class OnlineQueryMixin(PresenceManagerBase):
             client = get_valkey_client()
             if client:
                 try:
-                    online_ids = self._live_online_ids(friend_ids, client)
-                    return [fid for fid in friend_ids if fid in online_ids]
+                    online_set = self._live_online_ids(friend_ids, client)
+                    return [fid for fid in friend_ids if fid in online_set]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_friends failed: {e}")
 
@@ -263,8 +263,8 @@ class OnlineQueryMixin(PresenceManagerBase):
             client = get_valkey_client()
             if client:
                 try:
-                    online_ids = self._live_online_ids(member_ids, client)
-                    return [mid for mid in member_ids if mid in online_ids]
+                    online_set = self._live_online_ids(member_ids, client)
+                    return [mid for mid in member_ids if mid in online_set]
                 except Exception as e:
                     logger.debug(f"Valkey get_online_server_members failed: {e}")
 

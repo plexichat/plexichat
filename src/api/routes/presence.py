@@ -601,6 +601,7 @@ def _get_visible_presence_cached(*, user_id: int, current_user: TokenInfo) -> di
             status="offline",
             custom_status=None,
             custom_emoji=None,
+            custom_status_expires_at=None,
             last_seen=None,
         )
     else:
@@ -665,6 +666,7 @@ def get_user_presence(
                     status="offline",
                     custom_status=None,
                     custom_emoji=None,
+                    custom_status_expires_at=None,
                     last_seen=None,
                 )
 

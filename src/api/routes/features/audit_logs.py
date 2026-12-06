@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Query
-from typing import Optional
+from typing import Any, Optional, cast
 
 import utils.logger as logger
 import src.api as api
@@ -44,7 +44,7 @@ def _candidate_server_ids(servers_mod, user_id):
     if callable(get_ids):
         try:
             ids = []
-            for sid in get_ids(user_id) or []:
+            for sid in cast(Any, get_ids(user_id)) or []:
                 try:
                     ids.append(int(sid))
                 except (TypeError, ValueError):

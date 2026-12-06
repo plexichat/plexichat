@@ -1,4 +1,5 @@
 import hashlib
+from typing import Any, cast
 
 from fastapi import HTTPException
 
@@ -191,7 +192,9 @@ def _public_users_map(auth, user_ids) -> dict:
         if not callable(legacy):
             return {}
         raw = legacy(ids)
-    return {int(uid): _user_to_public_response(u) for uid, u in (raw or {}).items()}
+    return {
+        int(uid): _user_to_public_response(u) for uid, u in cast(Any, raw or {}).items()
+    }
 
 
 def _user_to_dict(user) -> dict:
