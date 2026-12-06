@@ -73,6 +73,44 @@ def _dotted(node):
     return ""
 
 
+SESSION_CTORS = frozenset(
+    {"requests.Session", "requests.session", "httpx.Client", "httpx.AsyncClient"}
+)
+
+
+def _session_names(tree):
+    """Names bound to a ``requests.Session`` / ``httpx`` client in *tree*.
+
+    Without these the scan only saw module-level ``requests.get(...)`` calls and
+    was blind to every request issued through a session or client object, which
+    is how most of this tree fetches: the call count fell below the
+    non-vacuity floor while the real call sites were still there.
+    """
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            value, targets = node.value, node.targets
+        elif isinstance(node, ast.AnnAssign):
+            value, targets = node.value, [node.target]
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.context_expr, ast.Call) and (
+                    _dotted(item.context_expr.func) in SESSION_CTORS
+                ):
+                    bound = _dotted(item.optional_vars) if item.optional_vars else ""
+                    if bound:
+                        names.add(bound)
+            continue
+        else:
+            continue
+        if isinstance(value, ast.Call) and _dotted(value.func) in SESSION_CTORS:
+            for target in targets:
+                bound = _dotted(target)
+                if bound:
+                    names.add(bound)
+    return names
+
+
 def _bounded_http_calls():
     """Return (all direct HTTP calls, the ones missing a timeout)."""
     all_calls = []
@@ -82,17 +120,20 @@ def _bounded_http_calls():
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
+        sessions = _session_names(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             name = _dotted(node.func)
             root = name.split(".")[0] if "." in name else name
+            verb = name.rsplit(".", 1)[-1]
             is_http = (
                 (
                     root in ("requests", "httpx")
                     and name.count(".") == 1
-                    and name.rsplit(".", 1)[1] in HTTP_VERBS
+                    and verb in HTTP_VERBS
                 )
+                or (verb in HTTP_VERBS and name.rsplit(".", 1)[0] in sessions)
                 or name == "urlopen"
                 or name.endswith(".urlopen")
             )

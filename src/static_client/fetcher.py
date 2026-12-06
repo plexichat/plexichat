@@ -318,8 +318,13 @@ def _fetch_pinned(url: str, hostname: str, address: str, **kwargs: Any) -> Any:
     adapter = _PinnedHTTPAdapter(address=address, hostname=hostname)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
+    # Every pinned fetch is bounded; callers may shorten the deadline but not
+    # drop it.
+    timeout = kwargs.pop("timeout", 30)
     try:
-        return session.get(url, allow_redirects=False, proxies={}, **kwargs)
+        return session.get(
+            url, allow_redirects=False, proxies={}, timeout=timeout, **kwargs
+        )
     finally:
         # Mirrors ``requests.get`` (which closes its internal session before
         # returning): the checked-out connection behind a streaming response

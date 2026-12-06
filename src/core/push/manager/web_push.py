@@ -353,7 +353,10 @@ class _NoRedirectSession:
 
     def post(self, url: str, **kwargs: Any) -> Any:
         kwargs["allow_redirects"] = False
-        return self._session.post(url, **kwargs)
+        # Never let a stalled push endpoint pin a worker thread: pywebpush can
+        # reach this transport without a deadline of its own.
+        timeout = kwargs.pop("timeout", WEB_PUSH_TIMEOUT_S)
+        return self._session.post(url, timeout=timeout, **kwargs)
 
     def close(self) -> None:
         self._session.close()

@@ -267,7 +267,9 @@ class ApnsMixin(PushManagerBase):
             client = _get_apns_client()
             with _APNS_HTTP_CLIENT_LOCK:
                 _APNS_TRANSPORT_STATS["sends"] += 1
-            response = client.post(url, json=payload_dict, headers=headers)
+            response = client.post(
+                url, json=payload_dict, headers=headers, timeout=10.0
+            )
 
             if response.status_code == 200:
                 logger.debug(

@@ -350,6 +350,7 @@ class HttpFederationTransport:
                     content=body,
                     headers=headers,
                     extensions=extensions,
+                    timeout=self._timeout,
                 )
                 # A peer that answers 4xx/5xx did not receive the op either.
                 # This loop used to return on *any* response, so a rejection

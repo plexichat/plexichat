@@ -688,7 +688,11 @@ def _pinned_azure_get(
         timeout=timeout, trust_env=False, follow_redirects=False
     ) as client:
         return client.request(
-            "GET", request_url, headers=merged_headers, extensions=extensions
+            "GET",
+            request_url,
+            headers=merged_headers,
+            extensions=extensions,
+            timeout=timeout,
         )
 
 
