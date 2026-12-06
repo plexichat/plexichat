@@ -1,3 +1,0 @@
-"""
-Webhook tests package.
-"""

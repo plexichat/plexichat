@@ -125,6 +125,22 @@ CREATE TABLE IF NOT EXISTS user_channel_bookmarks (
 -- Channel shortcuts indexes
 CREATE INDEX IF NOT EXISTS idx_channel_bookmarks_user_position
     ON user_channel_bookmarks(user_id, position, id);
+
+-- Per-user saved snippets ("quick replies"). Kept in lockstep with
+-- the user_snippets migration and src/core/chat_tracking/snippets.py:
+-- content is private composer text, so every read is scoped by user_id.
+CREATE TABLE IF NOT EXISTS user_snippets (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+-- Snippet library indexes
+CREATE INDEX IF NOT EXISTS idx_user_snippets_user_name
+    ON user_snippets(user_id, name, id);
 """
 
 

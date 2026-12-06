@@ -1,1 +1,0 @@
-"""Self-test system tests."""

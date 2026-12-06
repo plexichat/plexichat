@@ -16,6 +16,7 @@ All handlers use shared helpers in `common.py` to validate input and map domain 
 | `common.py` | — | Helpers: `raise_bad_request`, `raise_forbidden`, `raise_not_found`, `raise_internal`, `parse_id`, `call_or_raise`. |
 | `bookmarks.py` | `POST /bookmarks`, `DELETE /bookmarks/{message_id}`, `GET /bookmarks` | Per-user message bookmarks. Dispatches `MESSAGE_BOOKMARK_ADD` and `MESSAGE_BOOKMARK_REMOVE` events to the caller. |
 | `channel_bookmarks.py` | `POST /channel-bookmarks`, `GET /channel-bookmarks`, `DELETE /channel-bookmarks/{channel_id}` | Per-user ordered channel shortcuts. Add is idempotent, list drops unviewable channels, delete is scoped to the caller. |
+| `snippets.py` | `POST /snippets`, `GET /snippets`, `PATCH /snippets/{id}`, `DELETE /snippets/{id}` | Per-user saved message snippets ("quick replies"). Every operation is owner-scoped; another user's id answers 404. |
 | `scheduled_messages.py` | `POST /scheduled-messages`, `GET /scheduled-messages`, `DELETE /scheduled-messages/{id}` | Schedule messages for future delivery. |
 | `forwarding.py` | `POST /forward` | Forward messages between conversations. |
 | `voice.py` | `POST /voice-messages`, `POST /voice-messages/upload` | Voice message attachments. |
