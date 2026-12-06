@@ -131,6 +131,7 @@ def test_profile_patch_ignores_body_supplied_id_and_privileged_attributes():
         pronouns=None,
         location=None,
         timezone=None,
+        accent_color=None,
         banner_url=None,
         social_links=None,
     )

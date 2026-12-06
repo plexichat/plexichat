@@ -345,6 +345,20 @@ def migrated_db_template():
                 )
             """)
 
+            # Admin dashboard bearer sessions. Account lock/delete paths clear
+            # them by admin_id, so the fixture schema has to carry the table or
+            # those paths fail with "no such table: admin_sessions" here while
+            # working against a migrated database.
+            template_db.execute("""
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    id INTEGER PRIMARY KEY,
+                    admin_id INTEGER NOT NULL,
+                    token TEXT,
+                    created_at INTEGER,
+                    expires_at INTEGER
+                )
+            """)
+
             template_db.execute("""
                 CREATE TABLE IF NOT EXISTS srv_servers (
                     id INTEGER PRIMARY KEY,

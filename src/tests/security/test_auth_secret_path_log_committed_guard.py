@@ -75,11 +75,7 @@ _MIDDLEWARE_FAILED_AUTH_REDACTION = (
 # empty segment cannot shift the anchor and expose the credential segment.
 _PUSH_TOKEN_SEGMENT_REDACTION = (
     "    for idx, seg in enumerate(segments):\n"
-    "        if (\n"
-    '            seg == "push"\n'
-    "            and idx + 2 < len(segments)\n"
-    '            and segments[idx + 1] == "tokens"\n'
-    "        ):\n"
+    '        if seg == "push" and idx + 2 < len(segments) and segments[idx + 1] == "tokens":\n'
     '            return _redacted(idx + 2, "{token_value}")'
 )
 

@@ -385,27 +385,10 @@ DOCUMENTED_FETCH_SITES: tuple[FetchSite, ...] = (
         "http://localhost:3000) plus fixed endpoint constants; httpx does not "
         "follow redirects by default, and no user input reaches the host.",
     ),
-    FetchSite(
-        "static-client redirect follower",
-        "src/static_client/fetcher.py",
-        "_follow_safe_redirects",
-        "pinned",
-        ("parse_outbound_url", "_fetch_pinned", "resolved.address"),
-        "Each Location is re-screened with parse_outbound_url and fetched "
-        "pinned to the address the gate approved (_fetch_pinned), so the "
-        "transport never re-resolves the hop; credential headers are dropped "
-        "on cross-host hops before the next get.",
-    ),
-    FetchSite(
-        "static-client streaming download",
-        "src/static_client/fetcher.py",
-        "_download_to_stream",
-        "pinned",
-        ("parse_outbound_url", "_fetch_pinned", "_follow_safe_redirects"),
-        "Initial asset URL is screened with parse_outbound_url and fetched "
-        "pinned to the approved address; any 3xx delegates to the validated "
-        "redirect follower.",
-    ),
+    # ``_follow_safe_redirects`` and ``_download_to_stream`` no longer issue a
+    # transport call of their own: both screen the URL with parse_outbound_url
+    # and hand it to ``_fetch_pinned`` below, which is the single site the
+    # guard discovers and the pinned-adapter entry documents.
     FetchSite(
         "static-client pinned fetch helper",
         "src/static_client/fetcher.py",

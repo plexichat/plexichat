@@ -199,6 +199,26 @@ class BulkOp:
 BULK_OPS: tuple[BulkOp, ...] = (
     # -- internal authoritative gate ----------------------------------------
     BulkOp(
+        "notification bulk dispatch",
+        "src/core/notifications/manager/event.py",
+        "_dispatch_notification_events_bulk",
+        "allowlist",
+        ("get_channel_view_user_ids", "_notification_recipient_live_authorized"),
+        "Channel-scoped frames are resolved with one set-based access check per "
+        "(server, channel) group, a raising resolver withholds the whole group, "
+        "and authorities without the bulk API fall back to the per-user live "
+        "re-check, so no verdict widens.",
+    ),
+    BulkOp(
+        "notification bulk dispatch declaration",
+        "src/core/notifications/manager/protocol.py",
+        "_dispatch_notification_events_bulk",
+        "allowlist",
+        ("super()",),
+        "Protocol declaration that delegates to the reviewed implementation; the "
+        "authorization gate lives in the event.py body above.",
+    ),
+    BulkOp(
         "message bulk-delete service",
         "src/core/messaging/services/message/edit_delete.py",
         "delete_messages_bulk",

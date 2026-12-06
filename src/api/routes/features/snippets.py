@@ -13,7 +13,6 @@ from pydantic import BaseModel, Field
 import src.api as api
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
-from src.api.schemas.policy_types import UIText
 from src.api.routes.users.helpers import require_user_token
 from src.core.chat_tracking.snippets import (
     SnippetLimitError,
@@ -28,7 +27,7 @@ router = APIRouter()
 
 
 class SnippetCreateRequest(BaseModel):
-    name: UIText = Field(
+    name: str = Field(
         ...,
         min_length=1,
         max_length=SnippetService.MAX_NAME_LENGTH,
@@ -43,7 +42,7 @@ class SnippetCreateRequest(BaseModel):
 
 
 class SnippetUpdateRequest(BaseModel):
-    name: Optional[UIText] = Field(
+    name: Optional[str] = Field(
         None,
         min_length=1,
         max_length=SnippetService.MAX_NAME_LENGTH,

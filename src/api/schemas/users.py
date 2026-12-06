@@ -149,7 +149,7 @@ class PrivateUserNoteUpdate(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    note: UIText = Field(
+    note: str = Field(
         ...,
         min_length=1,
         max_length=MAX_PRIVATE_USER_NOTE_LENGTH,
@@ -158,6 +158,16 @@ class PrivateUserNoteUpdate(BaseModel):
             "author. Whitespace-only values are rejected by the service."
         ),
     )
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, value: str) -> str:
+        # Control-character gate only: a note is free text and legitimately
+        # contains apostrophes and quotes, which the ui_text policy rejects.
+        try:
+            return reject_control_characters(value, "note")
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class PrivateUserNoteResponse(BaseModel):

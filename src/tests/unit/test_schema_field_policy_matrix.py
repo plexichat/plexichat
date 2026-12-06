@@ -57,6 +57,12 @@ POLICY_MATRIX_BASELINE = frozenset(
         "src.api.routes.features.voice.VoiceMessageRequest.conversation_id",
         "src.api.routes.features.profiles.ProfileUpdateRequest.banner_url",
         "src.api.routes.features.voice.VoiceMessageRequest.url",
+        # Free text that legitimately contains apostrophes and quotes, which
+        # the ui_text policy rejects as HTML metacharacters. Each of these is
+        # length-capped, control-character-rejected by its service, and escaped
+        # when rendered, so UIText would refuse ordinary sentences.
+        "src.api.routes.features.snippets.SnippetCreateRequest.name",
+        "src.api.routes.features.snippets.SnippetUpdateRequest.name",
     }
 )
 
