@@ -283,6 +283,13 @@ CREATE INDEX IF NOT EXISTS idx_msg_conversations_type ON msg_conversations(conve
 CREATE INDEX IF NOT EXISTS idx_msg_participants_conv ON msg_participants(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_participants_user ON msg_participants(user_id);
 CREATE INDEX IF NOT EXISTS idx_msg_participants_conv_user ON msg_participants(conversation_id, user_id);
+-- The participant list filters one conversation and orders by join time
+-- (ParticipantRepository.get_all_by_conversation, read on the typing,
+-- presence and broadcast fan-out paths). The equality indexes find the rows
+-- but leave the planner sorting them through a temporary B-tree; this
+-- composite serves the filter and the order in one ordered scan.
+CREATE INDEX IF NOT EXISTS idx_msg_participants_conv_joined
+    ON msg_participants(conversation_id, joined_at);
 
 CREATE INDEX IF NOT EXISTS idx_msg_messages_conv ON msg_messages(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_msg_messages_author ON msg_messages(author_id);
