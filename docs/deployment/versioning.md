@@ -132,8 +132,8 @@ You can also view the version in the admin panel and in the server logs at start
 ## When to update
 
 - Use `a` and `b` builds only in test environments.
-- Use `c` (candidate) in staging.
-- Use `r` (release) in production.
+- Use `rc` candidates in staging.
+- Use final releases in production.
 
 Choose an update channel based on your stability needs:
 
@@ -159,7 +159,7 @@ Choose an update channel based on your stability needs:
 sudo systemctl stop plexichat
 cd /opt/plexichat
 git stash
-git pull origin main
+git pull origin master
 source .venv/bin/activate
 pip install --upgrade pip
 pip install --require-hashes -r requirements/base.txt

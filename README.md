@@ -39,7 +39,7 @@ python main.py
 Requirements:
 
 * Python `3.14.8` (see `docker/Dockerfile:1`)
-* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:25`, `docker/docker-compose.yml:43`)
+* PostgreSQL `18-alpine` and Valkey `9.1.1-alpine` when you use Docker Compose (see `docker/docker-compose.yml:76`, `docker/docker-compose.yml:111`)
 * Node `20+` for the client build
 
 Useful commands:
@@ -60,9 +60,9 @@ All directory-producing config paths are resolved against these bases, never
 the process working directory, and a path landing inside the source checkout
 is rejected. The server exposes:
 
-* API at `http://127.0.0.1:8000/api/v1` (`api.api_prefix` in `src/config_defaults.py:130`)
+* API at `http://127.0.0.1:8000/api/v1` (`api.api_prefix` in `src/config_defaults.py:142`)
 * WebSocket gateway at `ws://127.0.0.1:8000/gateway` (`src/api/websocket/gateway.py` (`gateway_endpoint`))
-* Health probes at `http://127.0.0.1:8000/api/v1/ready` and `http://127.0.0.1:8000/api/v1/health` (`src/api/routes/health.py:18`, `src/api/routes/health.py:47`)
+* Health probes at `http://127.0.0.1:8000/api/v1/ready` and `http://127.0.0.1:8000/api/v1/health` (`src/api/routes/health.py:24`, `src/api/routes/health.py:79`)
 * Interactive docs at `http://127.0.0.1:8000/docs`
 
 ## Configure
@@ -76,7 +76,7 @@ Plexichat loads configuration in this order (later sources override earlier ones
 
 If you set `PLEXICHAT_CONFIG` (or pass `--config`), it points directly to the
 file you want to use and takes precedence over every search location (see
-`docker/docker-compose.yml:167`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
+`docker/docker-compose.yml:311`). `PLEXICHAT_DATA_DIR` and `PLEXICHAT_CONFIG_DIR`
 override the data/config base directories. See [configuration](docs/configuration.md)
 for full precedence and migration details.
 
@@ -84,17 +84,17 @@ for full precedence and migration details.
 
 | Key | Default | Description |
 |---|---|---|
-| `server.host` | `127.0.0.1` | Bind address (`src/config_defaults.py:70`) |
+| `server.host` | `127.0.0.1` | Bind address (`src/config_defaults.py:82`) |
 | `server.port` | `8000` | HTTP port |
-| `api.api_prefix` | `/api/v1` | Prefix for all REST routes (`src/config_defaults.py:130`) |
-| `tls.enabled` | `false` | Enable TLS; cert paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (legacy `~/.plexichat/certs/`) |
-| `voice.sfu_backend` | `aiortc` | SFU backend: `aiortc`, `mediasoup`, or `janus` (`src/config_defaults.py:396`) |
+| `api.api_prefix` | `/api/v1` | Prefix for all REST routes (`src/config_defaults.py:142`) |
+| `tls.enabled` | `false` | Enable TLS; cert paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (legacy `~/.plexichat/config/certs/`) |
+| `voice.sfu_backend` | `aiortc` | SFU backend: `aiortc`, `mediasoup`, or `janus` (`src/config_defaults.py:429`) |
 | `database.type` | `sqlite` | `sqlite` for development, `postgres` for production |
 | `valkey.enabled` | `false` | Set `true` when you run multiple workers |
 
 ### Rate limits
 
-Global defaults live in `src/config_defaults.py:270`:
+Global defaults live in `src/config_defaults.py:299`:
 
 | Scope | Requests per window | Window | Burst | Notes |
 |---|---|---|---|---|
@@ -114,7 +114,7 @@ Set `tls.enabled: true` and provide `tls.cert_path` and `tls.key_path`, or let t
 
 ### OAuth 2.0 with PKCE
 
-Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:564`):
+Plexichat supports OAuth with PKCE. Only `S256` is accepted (`src/api/routes/auth/oauth.py:936`):
 
 1. Call `GET /api/v1/auth/oauth/{provider}/login?redirect_uri=...&code_challenge=...&code_challenge_method=S256`.
 2. You must include a `code_challenge` (43–128 characters, `A-Za-z0-9-._~`). Requests without it return `400`.
@@ -127,12 +127,12 @@ Supported providers are `google`, `github`, `microsoft`, and `gitlab`. The `redi
 * Update your presence: `PUT /api/v1/users/@me/presence`
 * Get another user's presence: `GET /api/v1/users/{user_id}/presence`
 
-You can read a user's presence only if you are that user, a friend, or a member of a shared server. Other requests return `404` (`src/api/routes/presence.py:379`).
+You can read a user's presence only if you are that user, a friend, or a member of a shared server. Other requests return `404` (`src/api/routes/presence.py:646`).
 
 ### RBAC and scopes
 
-* Wildcard permissions such as `*` are rejected (`src/core/servers/permission_utils.py:28`).
-* Permission scopes are defined in `src/core/admin/permissions.py:42` and enforced by `require_admin_permission` (`src/api/routes/admin/utils.py:164`).
+* Wildcard permissions such as `*` are rejected (`src/core/servers/permission_utils.py:185`).
+* Permission scopes are defined in `src/core/admin/permissions.py:58` and enforced by `require_admin_permission` (`src/api/routes/admin/utils.py:440`).
 
 ## Admin credentials
 
@@ -168,19 +168,19 @@ This deletes the existing `admin` user, creates a new one with a fresh random pa
 
 ### Route groups
 
-The API router mounts these groups under `/api/v1` (`src/api/app.py:515`):
+The API router mounts these groups under `/api/v1` (`src/api/app.py:687`):
 
 | Prefix | Description |
 |---|---|
 | `/auth` | Register, login, 2FA, OAuth, sessions |
 | `/users` | Current user, profiles, settings |
-| `/users/@me/settings` | Single setting and bulk update (`PUT /users/@me/settings/bulk` at `src/api/routes/settings.py:147`) |
+| `/users/@me/settings` | Single setting and bulk update (`PUT /users/@me/settings/bulk` at `src/api/routes/settings.py:240`) |
 | `/servers` | Servers, channels, members, roles, invites |
 | `/channels` | Channel messages, bulk delete, read receipts, typing |
 | `/relationships` | Friends, blocks |
 | `/presence` | Presence |
-| `/webhooks` | Webhook CRUD and `POST /webhooks/{id}/{token}` execution (`src/api/routes/webhooks.py:455`) |
-| `/media` | Uploads, chunked uploads, `GET /media/proxy?url=...` (`src/api/routes/media.py:465`), hash reports |
+| `/webhooks` | Webhook CRUD and `POST /webhooks/{id}/{token}` execution (`src/api/routes/webhooks.py:535`) |
+| `/media` | Uploads, chunked uploads, `GET /media/proxy?url=...` (`src/api/routes/media.py:712`), hash reports |
 | `/avatars` | User and server avatars |
 | `/search` | Message search |
 | `/polls`, `/reactions`, `/threads`, `/voice`, `/emojis`, `/stickers`, `/soundboard` | Feature routes |
@@ -190,7 +190,7 @@ The API router mounts these groups under `/api/v1` (`src/api/app.py:515`):
 
 ### Key request details
 
-* Create a channel: send `channel_type`, not `type` (`src/api/routes/servers/channels.py:134` uses `ChannelType`). Example:
+* Create a channel: send `channel_type`, not `type` (`src/api/routes/servers/channels.py:251` uses `ChannelType`). Example:
 
   ```json
   {
@@ -199,8 +199,8 @@ The API router mounts these groups under `/api/v1` (`src/api/app.py:515`):
   }
   ```
 
-* Message read state: `read_by` is a list of `ReaderInfo` objects (`src/api/schemas/messages.py:94`), not a count.
-* Bulk delete: `POST /api/v1/channels/{channel_id}/messages/bulk-delete` takes `{"message_ids": [...]}` (max 100) and emits `MESSAGE_DELETE_BULK` (`src/api/routes/messages/messages_crud/delete.py:218`).
+* Message read state: `read_by` is a list of `ReaderInfo` objects (`src/api/schemas/messages.py:198`), not a count.
+* Bulk delete: `POST /api/v1/channels/{channel_id}/messages/bulk-delete` takes `{"message_ids": [...]}` (max 100) and emits `MESSAGE_DELETE_BULK` (`src/api/routes/messages/messages_crud/delete.py:251`).
 * Media proxy: `GET /api/v1/media/proxy?url=https://...` fetches external images server-side with SSRF protection and caching.
 * Webhooks: require `X-Plexichat-Signature` and `X-Plexichat-Timestamp` when `require_signed_deliveries` is true.
 
@@ -212,8 +212,8 @@ Connect to `/gateway`:
 const ws = new WebSocket("ws://127.0.0.1:8000/gateway");
 ```
 
-* Heartbeat interval: `45000` ms (`src/config_defaults.py:162`)
-* Gateway opcodes: `50` (`RATCHET_UPDATE`), `60`–`67` (artifacts and PlexiSum: `ARTIFACT_SUBSCRIBE`, `ARTIFACT_UNSUBSCRIBE`, `ARTIFACT_OP`, `ARTIFACT_SYNC`, `SUM_SUBSCRIBE`, `SUM_UNSUBSCRIBE`, `SUM_OP`, `SUM_SYNC`), and `68` (`ARTIFACT_OP_REJECTED`) — see `src/api/websocket/opcodes.py:40`
+* Heartbeat interval: `45000` ms (`src/config_defaults.py:182`)
+* Gateway opcodes: `50` (`RATCHET_UPDATE`), `60`–`67` (artifacts and PlexiSum: `ARTIFACT_SUBSCRIBE`, `ARTIFACT_UNSUBSCRIBE`, `ARTIFACT_OP`, `ARTIFACT_SYNC`, `SUM_SUBSCRIBE`, `SUM_UNSUBSCRIBE`, `SUM_OP`, `SUM_SYNC`), and `68` (`ARTIFACT_OP_REJECTED`) — see `src/api/websocket/opcodes.py:42`
 * Intents: `20` (`ARTIFACTS`) and `21` (`SUMS`) — see `src/core/events/types.py:120`
 
 Authenticate with `op 2 IDENTIFY` and send `op 1 HEARTBEAT`.

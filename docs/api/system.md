@@ -147,7 +147,7 @@ Returns the current server version and the minimum supported client version (`sr
 {
   "version": {
     "release": [1, 0, 0],
-    "pre": ["a", 239],
+    "pre": ["a", 242],
     "post": null,
     "dev": null,
     "local": null,
@@ -202,7 +202,7 @@ Checks whether a client version is compatible with the server (`src/api/routes/v
 ```json
 {
   "compatible": true,
-  "server_version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
+  "server_version": {"release": [1, 0, 0], "pre": ["a", 242], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
   "client_version": {"release": [1, 0, 0], "pre": ["a", 125], "post": null, "dev": null, "local": null, "string": "1.0.0a125"},
   "min_supported_version": {"release": [1, 0, 0], "pre": ["a", 100], "post": null, "dev": null, "local": null, "string": "1.0.0a100"},
   "update_required": false,
@@ -235,7 +235,7 @@ Returns operational state, version, uptime, and any maintenance announcement (`s
 ```json
 {
   "state": "running",
-  "version": {"release": [1, 0, 0], "pre": ["a", 239], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
+  "version": {"release": [1, 0, 0], "pre": ["a", 242], "post": null, "dev": null, "local": null, "string": "1.0.0a242"},
   "uptime_seconds": 86400,
   "maintenance_message": null,
   "estimated_downtime_seconds": null,

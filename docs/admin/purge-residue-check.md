@@ -7,7 +7,7 @@ Deleting only the account row used to leave servers, channels, conversations and
 ## Before you run it
 
 - **Run it where the data lives.** The CLI boots the server itself on `127.0.0.1`; it never targets a remote deployment. `--base-url` is only accepted together with `--status`, so it cannot be combined with this check.
-- **Use a writable config and data directory.** Startup auto-detects `~/.plexichat/config/config.yaml` or `./config/config.yaml`; pass the global `--config PATH` before the subcommand to select another file. The media backend must accept a test upload.
+- **Use a writable config and data directory.** Startup auto-detects the user config (`$XDG_CONFIG_HOME/plexichat/config.yaml`, or legacy `~/.plexichat/config/config.yaml`), then `/etc/plexichat/config.yaml`, then `./config/config.yaml`; pass the global `--config PATH` before the subcommand to select another file. The media backend must accept a test upload.
 - **No fixtures to prepare.** The runner creates its own admin identity, gives it a wildcard (`*`) grant that covers `users.force_purge`, and seeds the distinct co-approver admins the approval gate requires (see `src/core/selftest/runner.py` and `src/core/selftest/services/setup/`). On a single-admin install the route's `single_admin_bypass` may satisfy the gate instead.
 - **It deletes an account**, so it is deliberately absent from the default `python main.py self-test` run. Nothing in the commit pipeline infers it from a normal self-test.
 

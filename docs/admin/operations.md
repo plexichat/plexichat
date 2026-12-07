@@ -6,10 +6,10 @@ This guide covers day-to-day operation of a Plexichat deployment: health checks,
 
 - Use an admin account with the permissions the task needs. Admin API routes also enforce host restriction, so call them from an allowed host (see the [RBAC guide](rbac.md) and the [security guide](security.md)).
 - Keep these references handy: [versioning and updates](../deployment/versioning.md), [disaster recovery](../deployment/disaster-recovery.md), [migration management](../migrations.md), and [troubleshooting](troubleshooting.md).
-- Know where state lives. Defaults from `src/config_defaults.py`:
-  - Config: `~/.plexichat/config/config.yaml` (or `./config/config.yaml`; override with `python main.py --config PATH`).
+- Know where state lives. Defaults from `src/config_defaults.py` and `src/runtime_paths.py`:
+  - Config: `$XDG_CONFIG_HOME/plexichat/config.yaml` (legacy `~/.plexichat/config/config.yaml`; override with `python main.py --config PATH`).
   - Logs: `$XDG_STATE_HOME/plexichat/logs` (legacy installs keep `~/.plexichat/logs`; `media.logs_dir`).
-  - Data, media, temp: `~/.plexichat/data`, `~/.plexichat/media`, `~/.plexichat/temp`.
+  - Data, media, temp: `$XDG_DATA_HOME/plexichat`, `$XDG_DATA_HOME/plexichat/media`, `$XDG_CACHE_HOME/plexichat` (legacy `~/.plexichat/data`, `~/.plexichat/data/media`, `~/.plexichat/temp`).
   - In Docker the config is `/app/config/docker-config.yaml`; the backup container sees `~/.plexichat` as `/plexichat-home` and RustFS storage as `/rustfs-data`.
 - Know the API shape: the API prefix is `/api/v1` by default (`config.api_prefix`), and both `GET /api/v1/health` and `GET /health` are served (`src/api/routes/health.py`, `src/api/app.py`).
 

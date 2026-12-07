@@ -191,7 +191,7 @@ These mappings come from [`src/api/routes/exception_mapping.py`](../../src/api/r
 
 ## Common environmental failures
 
-**Database.** The default is SQLite at `~/.plexichat/data/plexichat.db`; PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and migrations are auto-applied by default (`database.migrations.auto_migrate: true`) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL:
+**Database.** The default is SQLite at `$XDG_DATA_HOME/plexichat/plexichat.db` (legacy `~/.plexichat/data/plexichat.db`); PostgreSQL is configured under `database.postgres` (host, port, user, password, dbname, sslmode) and migrations are auto-applied by default (`database.migrations.auto_migrate: true`) ([`src/config_defaults.py`](../../src/config_defaults.py)). If logins fail with database errors, read the backend log, confirm the configured database is reachable, and verify migrations. For PostgreSQL:
 
 ```bash
 psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DBNAME" -c 'SELECT 1;'

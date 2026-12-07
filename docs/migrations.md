@@ -97,7 +97,25 @@ The following files are present in the committed tree:
 | `012` | `012_admin_audit_stats_covering_index.py` | Covering `(created_at, status, action)` index for audit stats. |
 | `013` | `013_message_status_receipt_index.py` | Composite index for message read-receipt lists. |
 | `014` | `014_webhook_listing_indexes.py` | Composite indexes for channel/server webhook listings. |
-| `015` | `015_admin_audit_target_created_index.py` | `(target_type, created_at)` index for audit-log search. |
+| `015` | `015_session_user_revoked_index.py` | Composite index for the hot per-user session lookup paths. |
+| `016` | `016_srv_channels_position_index.py` | Composite index for the hot server channel-list query. |
+| `017` | `017_saved_searches_user_created_index.py` | Composite index for the hot saved-search list query. |
+| `018` | `018_dm_spam_filter_list_index.py` | Composite index for the hot DM-spam filter-list query. |
+| `019` | `019_bookmark_list_indexes.py` | Composite indexes for the hot bookmark-list queries. |
+| `020` | `020_scheduled_retry_columns.py` | Delivery-retry columns and keyset due index for `msg_scheduled`. |
+| `021` | `021_sum_operations_actor_bound_idempotency.py` | Scope PlexiSum operation-id idempotency to the actor. |
+| `022` | `022_admin_audit_target_created_index.py` | `(target_type, created_at)` index for audit-log search. |
+| `023` | `023_legacy_reports_active_unique.py` | One pending legacy report per (reporter, target). |
+| `024` | `024_message_reminders.py` | Per-user message reminders table. |
+| `025` | `025_profile_accent_color.py` | Per-user profile accent color column. |
+| `026` | `026_channel_bookmarks.py` | Per-user channel shortcuts ("bookmark a channel"). |
+| `027` | `027_participant_list_joined_index.py` | Composite index for the hot participant-list query. |
+| `028` | `028_saved_snippets.py` | Per-user saved message snippets ("quick replies"). |
+| `029` | `029_channel_topic_history.py` | Channel topic history. |
+| `030` | `030_edit_history_version_index.py` | Composite index for message edit-history reads and versioning. |
+| `031` | `031_custom_status_bridge.py` | Custom-status bridge. |
+| `032` | `032_custom_status_emoji.py` | Custom-status emoji column. |
+| `033` | `033_saved_search_scope.py` | Saved-search scope column. |
 
 `validator.RETIRED_MIGRATIONS = {"002", "003", "004"}` records that those versions were consolidated into `000`: if an upgraded database has history rows for them but no source file, integrity validation treats the rows as retired rather than missing. Their source files are present in this tree and are checksum-validated like any other migration when present.
 

@@ -107,8 +107,8 @@ These subcommands are defined by the argument parser in `src/cli/main.py`.
 `src/server/config_loader.py` resolves the config file in this order:
 
 1. `--config PATH` or `PLEXICHAT_CONFIG`, used directly.
-2. The first existing file of `~/.plexichat/config/config.yaml`, then `<repo>/config/config.yaml`.
-3. If neither exists, `~/.plexichat/config/config.yaml` is the default path.
+2. The first existing file of the user config (`$PLEXICHAT_CONFIG_DIR/config.yaml` when set; otherwise `$XDG_CONFIG_HOME/plexichat/config.yaml`, or `~/.plexichat/config/config.yaml` for a legacy install), then `/etc/plexichat/config.yaml` on Linux, then `<repo>/config/config.yaml`.
+3. If none exists, the user config path is the default.
 
 The YAML is deep-merged over the built-in defaults from `src/config_defaults.py`, then environment-variable overrides are applied. Boolean values accept `true`, `1`, or `yes` (case-insensitive).
 
