@@ -362,19 +362,26 @@ class PubSubMixin(ValkeyClientBase):
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
                 return self._pubsub_handle
+            # Reserve the accepted channels under the same lock that planned
+            # them. Planning and recording in two separate critical sections
+            # let concurrent subscribe() calls both observe the same free
+            # capacity (exceeding the documented hard bound) or both send the
+            # same channel to the broker. The reservation is rolled back if
+            # the broker refuses the call.
+            for c in accepted:
+                self._subscriptions[c] = None
 
         try:
             client.subscribe(set(accepted))
         except Exception as e:
+            with self._subscription_lock:
+                for c in accepted:
+                    self._subscriptions.pop(c, None)
             logger.error(f"GLIDE SUBSCRIBE failed: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
-        # Only record channels the client actually accepted, so a failed call
-        # never leaves the registry out of sync with the real subscription.
         with self._subscription_lock:
-            for c in accepted:
-                self._subscriptions[c] = None
             self._subscription_client = client
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE: {accepted}")
@@ -394,17 +401,23 @@ class PubSubMixin(ValkeyClientBase):
             accepted = self._plan_subscribe_locked(full_channels)
             if not accepted:
                 return self._pubsub_handle
+            # Reserve under the planning lock (see subscribe): otherwise two
+            # awaitable callers can both pass the cap check or both send the
+            # same channel while the first broker round trip is suspended.
+            for c in accepted:
+                self._subscriptions[c] = None
 
         try:
             await aclient.subscribe(set(accepted))
         except Exception as e:
+            with self._subscription_lock:
+                for c in accepted:
+                    self._subscriptions.pop(c, None)
             logger.error(f"GLIDE SUBSCRIBE (async) failed: {e}")
             self._note_operation_error(e)
             raise ValkeyOperationError(f"SUBSCRIBE failed: {e}")
 
         with self._subscription_lock:
-            for c in accepted:
-                self._subscriptions[c] = None
             self._subscription_client = aclient
             self._listening = True
         logger.debug(f"GLIDE SUBSCRIBE (async): {accepted}")
