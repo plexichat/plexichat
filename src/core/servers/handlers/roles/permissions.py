@@ -231,6 +231,64 @@ def _iter_chunks(items: List[SnowflakeID], size: int):
         yield items[start : start + size]
 
 
+#: Interaction permissions a live timeout revokes. Shared by the single-channel
+#: resolver and the set-based batch resolver so the two boundaries cannot drift:
+#: the batch warms the same shared permission cache that every later check reads.
+_TIMEOUT_RESTRICTED_PERMISSIONS = (
+    "messages.send",
+    "messages.add_reactions",
+    "voice.speak",
+    "voice.connect",
+    "messages.attach_files",
+    "messages.embed_links",
+    # A timed-out member is suspended from interacting with the server.
+    # Minting fresh bearer invitations is an interaction: without this gate a
+    # suspended member can keep onboarding new accounts for the whole timeout.
+    "invites.create",
+)
+
+
+def _apply_timeout_restrictions(
+    permissions: Dict[str, bool], member: Any, clock: Any = None
+) -> Dict[str, bool]:
+    """Revoke interaction permissions from a timed-out member, in place.
+
+    MUST run AFTER channel overrides are applied. An override ``allow`` can
+    flip a permission the timeout had already revoked back to True, so applying
+    this before the overrides (as the batch resolver did when it reused the
+    server-scoped base map) silently re-granted it. The batch resolver warms the
+    shared permission cache with its result, so a wrong verdict there becomes
+    the authoritative answer for the single-channel resolver too.
+
+    ``member`` may be a Member model or a cached plain dict. ``clock`` is the
+    manager's timestamp callable; when it is unavailable or fails, a pending
+    timeout fails closed (treated as active) rather than granting.
+    """
+    if not member:
+        return permissions
+    if isinstance(member, dict):
+        timeout_until = member.get("timeout_until")
+    else:
+        timeout_until = getattr(member, "timeout_until", None)
+    if not timeout_until:
+        return permissions
+    try:
+        now = clock() if callable(clock) else None
+    except Exception:
+        now = None
+    if now is None:
+        active = True
+    else:
+        try:
+            active = timeout_until > now
+        except TypeError:
+            active = True
+    if active:
+        for perm in _TIMEOUT_RESTRICTED_PERMISSIONS:
+            permissions[perm] = False
+    return permissions
+
+
 class RolePermissionMixin(RoleHandlerProtocol):
     def get_permissions_batch(
         self,
@@ -269,9 +327,24 @@ class RolePermissionMixin(RoleHandlerProtocol):
         # 1. Base permissions: resolved once for the whole batch.
         base_perms = self.get_permissions(user_id, server_id)
 
+        # The timeout gate is part of the permission verdict, not just this
+        # call's payload: every per-channel result below is written into the
+        # shared ``perms:`` cache that the single-channel resolver reads back.
+        # ``base_perms`` already carries the timeout revocations get_permissions
+        # applied, but a channel override ``allow`` is folded in afterwards and
+        # can re-grant one of them -- so re-assert the gate after the overrides,
+        # exactly in get_permissions' order. One member read serves the batch.
+        # DB doubles that predate the member reader keep the old behaviour.
+        member = None
+        member_getter = getattr(self.manager, "get_member", None)
+        if callable(member_getter):
+            member = member_getter(server_id, user_id)
+        clock = getattr(self.manager, "_get_timestamp", None)
+
         # Administrators bypass channel overrides entirely.
         if base_perms.get("administrator"):
-            return {cid: base_perms for cid in channel_ids}
+            perms = _apply_timeout_restrictions(dict(base_perms), member, clock)
+            return {cid: perms for cid in channel_ids}
 
         # 2. The caller's roles, used to scope and order role overrides.
         role_rows = self.manager._get_member_role_rows(server_id, user_id)
@@ -336,6 +409,10 @@ class RolePermissionMixin(RoleHandlerProtocol):
             perms = apply_channel_overrides(
                 base_perms, channel_overrides[cid], member_overrides.get(cid)
             )
+            # Timeout is the last word, mirroring get_permissions: a channel
+            # override must not re-grant a suspended member's interaction
+            # permission, and this verdict is about to be cached for everyone.
+            _apply_timeout_restrictions(perms, member, clock)
             result[cid] = perms
 
             cache_key = (user_id, server_id, cid)
@@ -507,31 +584,10 @@ class RolePermissionMixin(RoleHandlerProtocol):
         # 4. Check for timeout. Channel overrides (if any) were already applied
         #    above; here we only revoke the interaction permissions of a timed-out
         #    member on top of the resolved permission set. Reuse the single row
-        #    loaded above (it may be a cached plain dict, so normalize before
-        #    touching attributes) instead of fetching the same member again.
-        if isinstance(member, dict):
-            timeout_until = member.get("timeout_until")
-        else:
-            timeout_until = getattr(member, "timeout_until", None)
-        if timeout_until:
-            now = self.manager._get_timestamp()
-            if timeout_until > now:
-                # User is timed out, revoke interaction permissions
-                restricted_perms = [
-                    "messages.send",
-                    "messages.add_reactions",
-                    "voice.speak",
-                    "voice.connect",
-                    "messages.attach_files",
-                    "messages.embed_links",
-                    # A timed-out member is suspended from interacting with
-                    # the server. Minting fresh bearer invitations is an
-                    # interaction: without this gate a suspended member can
-                    # keep onboarding new accounts for the whole timeout.
-                    "invites.create",
-                ]
-                for perm in restricted_perms:
-                    result[perm] = False
+        #    loaded above (it may be a cached plain dict, so the helper
+        #    normalizes before touching attributes) instead of fetching the
+        #    same member again.
+        _apply_timeout_restrictions(result, member, self.manager._get_timestamp)
 
         # 5. Cache result
         self.manager._cache_set(
