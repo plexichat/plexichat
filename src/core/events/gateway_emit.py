@@ -615,13 +615,45 @@ def resolve_channel_event_recipients(
             member_ids = servers.get_member_user_ids(int(server_id)) or []
         except Exception:
             member_ids = []
-        recipients = []
-        for uid in member_ids:
+        # One set-based channels.view resolution for the whole roster instead
+        # of one permission check per member. A large server otherwise pays a
+        # full owner/member/role/override read storm for every member: the
+        # per-user verdict is memoised, but a cold channel misses for every
+        # distinct user. The bulk resolver uses the same tables/helpers and
+        # fail-closed rules as the per-user path, so the allowed set is
+        # identical; iterating member_ids keeps the original recipient order.
+        # Objects without the bulk API (fakes, older deployments) keep the
+        # per-member walk, and a failing bulk read falls back to it rather
+        # than widening the audience.
+        get_viewers = getattr(servers, "get_channel_view_user_ids", None)
+        viewers = None
+        if callable(get_viewers):
             try:
-                if has_permission(uid, int(server_id), "channels.view", channel_id):
-                    recipients.append(uid)
+                resolved = get_viewers(list(member_ids), int(server_id), channel_id)
+                # Only a real collection is a verdict: an arbitrary attribute
+                # (e.g. a mock's auto-created callable) must not be trusted as
+                # an authoritative empty audience.
+                if isinstance(resolved, (set, frozenset, list, tuple)):
+                    viewers = set(resolved)
             except Exception:
-                continue
+                viewers = None
+        recipients = []
+        if viewers is not None:
+            for uid in member_ids:
+                try:
+                    if uid in viewers:
+                        recipients.append(uid)
+                except TypeError:
+                    # Unhashable malformed id: the per-member path would also
+                    # fail closed on it.
+                    continue
+        else:
+            for uid in member_ids:
+                try:
+                    if has_permission(uid, int(server_id), "channels.view", channel_id):
+                        recipients.append(uid)
+                except Exception:
+                    continue
         # The viewer walk above is permission-only: a blocked pair can share a
         # server and both retain `channels.view`. These recipients are handed to
         # `dispatch` as an explicit `user_ids` list, so the EventRouter's DM
