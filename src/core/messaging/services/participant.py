@@ -220,6 +220,103 @@ class ParticipantService(BaseService):
             conversation_id, limit=limit, offset=offset
         )
 
+    @staticmethod
+    def _missing_relation(error: BaseException, table: str, db: Any) -> bool:
+        """True only when ``error`` proves ``table`` does not exist in ``db``.
+
+        The threads module is optional: a database without its tables cannot
+        hold a private thread, so the thread gate must fall through to the
+        normal channel/DM rule instead of denying every message. Any other
+        failure stays fail-closed.
+        """
+        checker = getattr(db, "table_exists", None)
+        if callable(checker):
+            try:
+                return not bool(checker(table))
+            except Exception:
+                return False
+        text = str(error).lower()
+        if table.lower() not in text:
+            return False
+        return (
+            "no such table" in text
+            or "does not exist" in text
+            or "undefinedtable" in type(error).__name__.lower()
+        )
+
+    def _private_thread_participant(
+        self, conversation_id: SnowflakeID, user_id: SnowflakeID
+    ) -> Optional[bool]:
+        """Private-thread audience gate for a thread conversation.
+
+        Returns ``True`` when ``user_id`` is a member of the private thread
+        backing ``conversation_id`` (and still a live member of its server),
+        ``False`` when it is not, and ``None`` when the conversation is not a
+        private thread (the channel/DM rule applies).
+
+        A thread conversation carries the PARENT channel in its metadata, so
+        the server-membership fallback in :meth:`is_participant` treats every
+        server member as a participant. That is not the thread's boundary:
+        ``ThreadPermissionMixin._can_view_thread_row`` gates a private thread
+        on ``thread_members`` plus live server membership. Mirror that rule
+        here; the probes are fail-closed, so a lookup error never widens
+        access. The membership join on ``srv_members`` is deliberate: a
+        removal by a sibling worker is observed on the next check instead of
+        after a cache TTL.
+        """
+        import utils.logger as logger
+
+        try:
+            row = self._db.fetch_one(
+                "SELECT id, server_id, thread_type FROM thread_threads "
+                "WHERE conversation_id = ? ORDER BY deleted ASC LIMIT 1",
+                (int(conversation_id),),
+            )
+        except Exception as e:
+            if self._missing_relation(e, "thread_threads", self._db):
+                return None
+            logger.warning(
+                f"Thread lookup failed for conversation {conversation_id} "
+                f"(failing closed): {e}"
+            )
+            return False
+        if not row:
+            return None
+        if isinstance(row, dict):
+            thread_id = row.get("id")
+            server_id = row.get("server_id")
+            thread_type = row.get("thread_type")
+        else:
+            thread_id, server_id, thread_type = row[0], row[1], row[2]
+        if str(thread_type or "").strip().lower() != "private":
+            # Public threads are visible exactly like their parent channel.
+            return None
+        if type(thread_id) is not int or type(server_id) is not int:
+            # Only genuine integer ids from the authoritative row may attest
+            # to the thread/server; int() laundering (True/5.9/"05") would
+            # compare equal to a real id without proving it.
+            return False
+        if isinstance(user_id, bool):
+            return False
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        try:
+            member = self._db.fetch_one(
+                "SELECT 1 FROM thread_members tm "
+                "JOIN srv_members m ON m.user_id = tm.user_id "
+                "WHERE tm.thread_id = ? AND tm.user_id = ? AND m.server_id = ?",
+                (thread_id, uid, server_id),
+            )
+        except Exception as e:
+            logger.warning(
+                f"Private-thread access probe failed for thread {thread_id} "
+                f"(failing closed): {e}"
+            )
+            return False
+        return member is not None
+
     def is_participant(
         self, conversation_id: SnowflakeID, user_id: SnowflakeID
     ) -> bool:
@@ -235,9 +332,12 @@ class ParticipantService(BaseService):
         # fallback (still true for a current member) would grant access to a
         # deleted channel's history. Check liveness BEFORE the cache so a grant
         # cached while the channel was alive cannot outlive its deletion.
+        # The conversation type is read in the same statement: a THREAD needs
+        # the private-thread audience gate below on every call, live.
         try:
             _conv = self._repo._fetch_one(
-                "SELECT deleted FROM msg_conversations WHERE id = ?",
+                "SELECT deleted, conversation_type FROM msg_conversations "
+                "WHERE id = ?",
                 (conversation_id,),
             )
         except Exception:
@@ -245,6 +345,18 @@ class ParticipantService(BaseService):
         if _conv is not None and bool(_conv.get("deleted")):
             self._cache_set(cache_key, False)
             return False
+
+        # A private thread's audience is its own member set, never the parent
+        # server's roster; resolve it live (no participant cache) so a thread
+        # removal is effective immediately. Public threads and non-thread
+        # conversations keep the existing behaviour.
+        if (
+            _conv is not None
+            and str(_conv.get("conversation_type") or "").strip().lower() == "thread"
+        ):
+            thread_verdict = self._private_thread_participant(conversation_id, user_id)
+            if thread_verdict is not None:
+                return thread_verdict
 
         # Check cache first
         cached = self._cache_get(cache_key)
@@ -314,6 +426,31 @@ class ParticipantService(BaseService):
     # but the bound keeps the method safe for any future caller.
     _BULK_PARTICIPATION_CHUNK = 256
 
+    def _thread_conversation_ids(self, conversation_ids: List[int]) -> set:
+        """Ids among ``conversation_ids`` whose conversation is a THREAD.
+
+        One bounded IN query; the thread audience gate then resolves those
+        conversations individually instead of letting the bulk server-roster
+        fallback decide them. Only genuine integer row ids are accepted.
+        """
+        result = set()
+        for start in range(0, len(conversation_ids), self._BULK_PARTICIPATION_CHUNK):
+            chunk = conversation_ids[start : start + self._BULK_PARTICIPATION_CHUNK]
+            in_clause, params = self._repo._build_in_clause(chunk)
+            rows = self._repo._fetch_all(
+                "SELECT id FROM msg_conversations "
+                f"WHERE conversation_type = ? AND id IN {in_clause}",
+                ("thread", *params),
+            )
+            for row in rows:
+                try:
+                    cid = row["id"]
+                except (KeyError, TypeError):
+                    continue
+                if type(cid) is int:
+                    result.add(cid)
+        return result
+
     def are_participants_bulk(
         self, conversation_ids, user_id: SnowflakeID
     ) -> Dict[int, bool]:
@@ -346,7 +483,18 @@ class ParticipantService(BaseService):
         if not unique:
             return {}
 
+        # A private thread's audience is membership-only (see
+        # _private_thread_participant), so those conversations must not be
+        # answered by the server-roster fallback below, nor may a verdict be
+        # written into the shared per-pair cache. Resolve them through the
+        # single-participant gate and drop them from the bulk sweep.
+        thread_ids = self._thread_conversation_ids(unique)
         allowed: Dict[int, bool] = {}
+        if thread_ids:
+            for cid in thread_ids:
+                allowed[cid] = self.is_participant(cid, user_id)
+            unique = [cid for cid in unique if cid not in thread_ids]
+
         pending: List[int] = []
         for cid in unique:
             cached = self._cache_get((cid, user_id))
