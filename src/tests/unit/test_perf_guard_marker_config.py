@@ -56,8 +56,12 @@ def test_default_run_deselects_performance():
 
 def test_every_perf_guard_file_is_marked():
     """None of these guards may accidentally join the default suite."""
+    guard_files = sorted(_GUARD_DIR.glob("test_perf_guard_*.py"))
+    # Non-vacuity guard: an empty glob would make the loop below a no-op and
+    # this test would pass without checking a single guard file.
+    assert guard_files, f"no perf guard files found under {_GUARD_DIR}"
     offenders = []
-    for path in sorted(_GUARD_DIR.glob("test_perf_guard_*.py")):
+    for path in guard_files:
         if "pytest.mark.performance" not in path.read_text(encoding="utf-8"):
             offenders.append(path.name)
     assert not offenders, f"unmarked perf guard files: {offenders}"
