@@ -975,6 +975,12 @@ async def delete_server_icon(
 
     Requires server ownership or MANAGE_SERVER permission.
     """
+    # The permission gate below runs as ``current_user.user_id``, which for a
+    # bot token is its human owner. Without this rejection a narrow-scope bot
+    # credential could wield the owner's server authority to delete the icon,
+    # exactly as it could for the guarded upload sibling. No server icon
+    # mutation is bot-authorized.
+    require_user_token(current_user)
     avatars = api.get_avatars()
     servers = api.get_servers()
 
