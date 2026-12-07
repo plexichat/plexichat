@@ -591,6 +591,14 @@ class ValkeyStorage(RateLimitStorage):
     # unbounded at the call site. Pin every mutator to the same finite window
     # so a stalled/contended lock can never park a worker indefinitely.
     _MUTATOR_LOCK_TIMEOUT = 5.0
+    # Running totals for the current incremental SCAN cycle of the key-cap
+    # prune: keys seen so far and keys already evicted in that same cycle.
+    # ``_cap_cycle_keys - _cap_cycle_deleted`` is a lower bound on the current
+    # keyspace size even though one tick only walks a few SCAN pages (see
+    # ``_maybe_enforce_key_cap``). Class-level defaults keep instances built
+    # via ``__new__`` (tests) working before ``__init__`` runs.
+    _cap_cycle_keys = 0
+    _cap_cycle_deleted = 0
 
     def __init__(self, key_prefix: str = "ratelimit"):
         """
@@ -609,6 +617,8 @@ class ValkeyStorage(RateLimitStorage):
         # never enforced on a real broker. Mirror the client's own ``keys()``
         # walk, which starts at b"0".
         self._cap_scan_cursor: object = b"0"
+        self._cap_cycle_keys = 0
+        self._cap_cycle_deleted = 0
 
     def _get_key(self, key: str) -> str:
         """Get full Valkey key."""
@@ -678,37 +688,63 @@ class ValkeyStorage(RateLimitStorage):
             return
         try:
             keys = self._cap_scan_keys(client, f"{self._key_prefix}:*")
-            if len(keys) <= self.MAX_BUCKET_KEYS:
-                return
-            # Inspect a bounded prefix of the cross-worker namespace per pass.
-            # A TTL round trip for every key made one pass O(all keys); the
-            # SCAN cursor is carried into the next tick so every key is
-            # eventually inspected even though each tick walks only a few
-            # pages of the shared keyspace.
-            inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
-            scored = []
-            for key in inspected:
-                try:
-                    scored.append((int(client.ttl(key)), key))
-                except Exception:
-                    scored.append((-1, key))
-            # Unknown TTL (-1/-2) sorts last: prefer keys we know expire soon.
-            scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
-            excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
-            victims = [key for _, key in scored[:excess]]
-            # Re-validate ownership before mutating the shared keyspace. A
-            # lost/stolen lease stops the sweep here (fail closed): another
-            # node may have taken leadership while we were scanning.
-            if not lease.renew():
-                return
-            try:
-                lease.check()
-            except RuntimeError:
-                return
-            # Chunk the eviction: a single DEL carrying every victim grows with
-            # the deployment and can blow the broker's argument-size limit.
-            for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
-                client.delete(*victims[start : start + self._CAP_PRUNE_DELETE_CHUNK])
+            # One tick only walks a bounded number of SCAN pages, so ``keys``
+            # is NOT the size of the shared keyspace. Accumulating the keys
+            # seen across the whole scan cycle (minus the ones already evicted
+            # in it) gives a running LOWER BOUND on the keyspace: the moment it
+            # exceeds the cap we know at least that many excess keys exist, so
+            # pruning is safe without ever walking the namespace in one tick.
+            #
+            # Comparing a single tick against the cap was dead code on every
+            # real client: eight pages of 200 keys are at most 1600, far below
+            # the 50000 default, so the cap was silently never enforced.
+            done = self._scan_cursor_done(self._cap_scan_cursor)
+            self._cap_cycle_keys += len(keys)
+            excess = (
+                self._cap_cycle_keys - self._cap_cycle_deleted - self.MAX_BUCKET_KEYS
+            )
+            pruned = 0
+            if excess > 0:
+                # Inspect a bounded prefix of the cross-worker namespace per
+                # pass. A TTL round trip for every key made one pass O(all
+                # keys); each tick inspects at most the limit.
+                inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
+                scored = []
+                for key in inspected:
+                    try:
+                        scored.append((int(client.ttl(key)), key))
+                    except Exception:
+                        scored.append((-1, key))
+                # Unknown TTL (-1/-2) sorts last: prefer keys we know expire soon.
+                scored.sort(
+                    key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1])
+                )
+                victims = [key for _, key in scored[: min(excess, len(inspected))]]
+                # Re-validate ownership before mutating the shared keyspace. A
+                # lost/stolen lease stops the sweep here (fail closed): another
+                # node may have taken leadership while we were scanning.
+                if lease.renew():
+                    try:
+                        lease.check()
+                    except RuntimeError:
+                        pass
+                    else:
+                        # Chunk the eviction: a single DEL carrying every
+                        # victim grows with the deployment and can blow the
+                        # broker's argument-size limit.
+                        for start in range(
+                            0, len(victims), self._CAP_PRUNE_DELETE_CHUNK
+                        ):
+                            client.delete(
+                                *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
+                            )
+                        pruned = len(victims)
+            # Charge the evictions against this cycle's running count, then
+            # start a fresh cycle once the cursor has walked the namespace.
+            self._cap_cycle_deleted += pruned
+            if done:
+                self._cap_cycle_keys = 0
+                self._cap_cycle_deleted = 0
         except Exception as prune_error:
             import utils.logger as logger
 
@@ -729,30 +765,46 @@ class ValkeyStorage(RateLimitStorage):
             return
         try:
             keys = await self._acap_scan_keys(client, f"{self._key_prefix}:*")
-            if len(keys) <= self.MAX_BUCKET_KEYS:
-                return
-            # Async counterpart: bounded inspection prefix plus bounded DELs.
-            inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
-            scored = []
-            for key in inspected:
-                try:
-                    scored.append((int(await client.attl(key)), key))
-                except Exception:
-                    scored.append((-1, key))
-            scored.sort(key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1]))
-            excess = min(len(keys) - self.MAX_BUCKET_KEYS, len(inspected))
-            victims = [key for _, key in scored[:excess]]
-            # Re-validate ownership before mutating the shared keyspace.
-            if not await lease.arenew():
-                return
-            try:
-                lease.check()
-            except RuntimeError:
-                return
-            for start in range(0, len(victims), self._CAP_PRUNE_DELETE_CHUNK):
-                await client.adelete(
-                    *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
+            # See the blocking form: one tick is only a slice of the keyspace,
+            # so the cap decision uses the running lower bound of the whole
+            # scan cycle, never this tick's page count.
+            done = self._scan_cursor_done(self._cap_scan_cursor)
+            self._cap_cycle_keys += len(keys)
+            excess = (
+                self._cap_cycle_keys - self._cap_cycle_deleted - self.MAX_BUCKET_KEYS
+            )
+            pruned = 0
+            if excess > 0:
+                # Async counterpart: bounded inspection prefix plus bounded DELs.
+                inspected = keys[: self._CAP_PRUNE_INSPECT_LIMIT]
+                scored = []
+                for key in inspected:
+                    try:
+                        scored.append((int(await client.attl(key)), key))
+                    except Exception:
+                        scored.append((-1, key))
+                scored.sort(
+                    key=lambda pair: (pair[0] if pair[0] >= 0 else 10**9, pair[1])
                 )
+                victims = [key for _, key in scored[: min(excess, len(inspected))]]
+                # Re-validate ownership before mutating the shared keyspace.
+                if await lease.arenew():
+                    try:
+                        lease.check()
+                    except RuntimeError:
+                        pass
+                    else:
+                        for start in range(
+                            0, len(victims), self._CAP_PRUNE_DELETE_CHUNK
+                        ):
+                            await client.adelete(
+                                *victims[start : start + self._CAP_PRUNE_DELETE_CHUNK]
+                            )
+                        pruned = len(victims)
+            self._cap_cycle_deleted += pruned
+            if done:
+                self._cap_cycle_keys = 0
+                self._cap_cycle_deleted = 0
         except Exception as prune_error:
             import utils.logger as logger
 

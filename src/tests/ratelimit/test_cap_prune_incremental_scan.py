@@ -184,3 +184,76 @@ def test_async_scan_is_bounded_per_tick_and_resumes(monkeypatch):
     assert ValkeyStorage._scan_cursor_done(storage._cap_scan_cursor)
     assert seen == set(client.keys)
     assert ticks > 1
+
+
+# A cap larger than one bounded tick (8 pages x 200 keys = 1600) is the
+# production shape: the shared keyspace never fits in a single scan tick. The
+# old check compared that one tick's page count against the cap, so with the
+# 50000 default it could never trip and the cap was silently unenforced on any
+# real (paged) client. The prune must use the running total of the scan cycle.
+OVER_CAP_TOTAL = 5200
+OVER_CAP_LIMIT = 5000
+
+
+class _OverCapPagedValkey(_PagedValkey):
+    """Paged stub that records evictions and actually shrinks on delete."""
+
+    def __init__(self, total: int) -> None:
+        super().__init__(total)
+        self.deleted: list[str] = []
+
+    def delete(self, *keys):
+        removed = 0
+        for key in keys:
+            if key in self.keys:
+                self.keys.remove(key)
+                self.deleted.append(key)
+                removed += 1
+        return removed
+
+
+class _AsyncOverCapPagedValkey(_AsyncPagedValkey):
+    def __init__(self, total: int) -> None:
+        super().__init__(total)
+        self.deleted: list[str] = []
+
+    async def adelete(self, *keys):
+        removed = 0
+        for key in keys:
+            if key in self.keys:
+                self.keys.remove(key)
+                self.deleted.append(key)
+                removed += 1
+        return removed
+
+
+def _wire_over_cap(monkeypatch, client):
+    monkeypatch.setattr(valkey_module, "get_client", lambda: client)
+    monkeypatch.setattr(valkey_module, "is_available", lambda: True)
+    monkeypatch.setattr(ValkeyStorage, "_CAP_CHECK_INTERVAL", 0)
+    monkeypatch.setattr(ValkeyStorage, "MAX_BUCKET_KEYS", OVER_CAP_LIMIT)
+
+
+def test_paged_keyspace_over_cap_is_pruned_across_ticks(monkeypatch):
+    """REGRESSION: the cap must trip even when one tick cannot see it all."""
+    client = _OverCapPagedValkey(OVER_CAP_TOTAL)
+    _wire_over_cap(monkeypatch, client)
+    storage = ValkeyStorage()
+
+    for _ in range(6):
+        storage._maybe_enforce_key_cap(client)
+
+    assert client.deleted, "a keyspace over the cap was never pruned"
+    assert len(client.keys) == OVER_CAP_LIMIT
+
+
+def test_async_paged_keyspace_over_cap_is_pruned_across_ticks(monkeypatch):
+    client = _AsyncOverCapPagedValkey(OVER_CAP_TOTAL)
+    _wire_over_cap(monkeypatch, client)
+    storage = ValkeyStorage()
+
+    for _ in range(6):
+        asyncio.run(storage._amaybe_enforce_key_cap(client))
+
+    assert client.deleted, "a keyspace over the cap was never pruned"
+    assert len(client.keys) == OVER_CAP_LIMIT
