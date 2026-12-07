@@ -78,18 +78,23 @@ class AuthenticationMiddleware:
         if "state" not in scope:
             scope["state"] = {}
 
-        # 1. Check for Internal Service / Self-Test Authentication (HTTP only for now)
-        if scope["type"] == "http":
-            # Create request from scope ONLY to avoid consuming the 'receive' stream
-            request = Request(scope)
-            path = scope.get("path", "")
-            # SECURITY: AuthenticationMiddleware runs before routing, so
-            # scope["route"] is absent here. _safe_log_path still fails closed
-            # for credential-bearing paths (webhook token, invite code, push
-            # token) by masking the secret segment. Use this for ALL path
-            # logs below; never interpolate the raw resolved ``path``.
-            log_path = _safe_log_path(scope, path)
+        # Both HTTP stages below (the self-test probe, then bearer/cookie
+        # resolution) inspect the same scope. Build the Request wrapper and the
+        # sanitized log path once: a second Request rebuilt its Headers from
+        # the raw header list, and _safe_log_path rescanned the path segments
+        # for a byte-identical answer. Request(scope) never consumes 'receive'.
+        #
+        # SECURITY: AuthenticationMiddleware runs before routing, so
+        # scope["route"] is absent here. _safe_log_path still fails closed
+        # for credential-bearing paths (webhook token, invite code, push
+        # token) by masking the secret segment. Use this for ALL path
+        # logs below; never interpolate the raw resolved ``path``.
+        request = Request(scope) if scope["type"] == "http" else None
+        path = scope.get("path", "")
+        log_path = _safe_log_path(scope, path) if request is not None else ""
 
+        # 1. Check for Internal Service / Self-Test Authentication (HTTP only for now)
+        if request is not None:
             # Use centralized self-test validation which enforces:
             # 1. Request originates from localhost (127.0.0.1 or ::1)
             # 2. X-Plexichat-Internal-Secret matches via hmac.compare_digest
@@ -154,16 +159,7 @@ class AuthenticationMiddleware:
 
         # 2. Extract and Verify Bearer Token (HTTP only)
         # WebSockets handle their own auth during the handshake or via subprotocol
-        if scope["type"] == "http":
-            request = Request(scope)
-            path = scope.get("path", "")
-            # SECURITY: AuthenticationMiddleware runs before routing, so
-            # scope["route"] is absent here. _safe_log_path still fails closed
-            # for credential-bearing paths (webhook token, invite code, push
-            # token) by masking the secret segment. Use this for ALL path
-            # logs below; never interpolate the raw resolved ``path``.
-            log_path = _safe_log_path(scope, path)
-
+        if request is not None:
             # Derived routing policy (prefix, public endpoints, docs path) is
             # static until configuration changes. Build it once and cache it
             # with safe invalidation instead of rebuilding per request. The
