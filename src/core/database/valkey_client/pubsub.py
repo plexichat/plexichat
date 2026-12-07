@@ -158,6 +158,46 @@ class PubSubMixin(ValkeyClientBase):
             )
         return accepted
 
+    def inherit_subscriptions_from(self, previous: Any) -> int:
+        """Carry tracked channels over from a retired client.
+
+        A process-wide singleton reset (broker error) or a fork re-init builds
+        a NEW client object; the registry -- the documented source of truth for
+        restoring subscriptions -- lives on the old one. Without this handoff
+        the fresh client has nothing to re-apply, so a worker that subscribed
+        once at startup stays deaf to cross-worker events after the broker
+        returns. Channels are only recorded here: the retired handle stays
+        recorded as their owner so the next ``connect``/``subscribe``
+        re-applies the whole set to a live handle (and retries if the restore
+        failed). Returns the number of channels newly carried.
+        """
+        self._ensure_subscription_state()
+        source = getattr(previous, "_subscriptions", None)
+        if not source:
+            return 0
+        source_lock = getattr(previous, "_subscription_lock", None)
+        if source_lock is None:
+            channels = list(source.keys())
+            previous_owner = getattr(previous, "_subscription_client", None)
+        else:
+            with source_lock:
+                channels = list(source.keys())
+                previous_owner = getattr(previous, "_subscription_client", None)
+        added = 0
+        with self._subscription_lock:
+            for channel in channels:
+                if len(self._subscriptions) >= self._MAX_SUBSCRIPTIONS:
+                    break
+                if channel not in self._subscriptions:
+                    self._subscriptions[channel] = None
+                    added += 1
+            # The tracked channels were last applied to the retired handle,
+            # never to this one. Keeping that owner (rather than clearing it)
+            # makes the next subscribe() retry the restore if connect() could
+            # not re-establish them.
+            self._subscription_client = previous_owner
+        return added
+
     def _refresh_if_client_changed(self, client: Any) -> None:
         """Re-apply tracked channels if the client handle was replaced.
 

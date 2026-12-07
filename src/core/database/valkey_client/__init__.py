@@ -105,6 +105,21 @@ def reset_client(client: Optional[ValkeyClient] = None) -> Optional[ValkeyClient
         if callable(invalidate):
             invalidate()
         fresh = ValkeyClient()
+        # The retired client still owns the tracked cross-worker channels;
+        # hand them to the replacement so its reconnect hook can restore them
+        # instead of leaving every worker deaf after the broker returns.
+        inherit = getattr(fresh, "inherit_subscriptions_from", None)
+        if callable(inherit):
+            try:
+                carried = inherit(current)
+            except Exception as e:
+                logger.debug(f"Valkey subscription handoff failed: {e}")
+            else:
+                if carried:
+                    logger.info(
+                        f"Carried {carried} pub/sub subscription(s) to the "
+                        "fresh Valkey client"
+                    )
         _default_client = fresh
 
     # Broker I/O stays outside the lock: a slow/hung reconnect must not stop
@@ -154,6 +169,14 @@ def _ensure_worker_local_client() -> Optional[ValkeyClient]:
             detach()
 
         fresh = ValkeyClient()
+        # The inherited registry was built in the parent; each child must
+        # re-establish those cross-worker subscriptions on its own handle.
+        inherit = getattr(fresh, "inherit_subscriptions_from", None)
+        if callable(inherit):
+            try:
+                inherit(client)
+            except Exception as e:
+                logger.debug(f"Valkey subscription handoff after fork failed: {e}")
         _default_client = fresh
     if fresh.enabled:
         try:
