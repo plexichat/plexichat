@@ -456,14 +456,23 @@ async def gateway_endpoint(websocket: WebSocket) -> None:
         # tabs closing concurrently both counted each other, both observed
         # count > 1 and neither marked the user offline. Removing first makes
         # the last real disconnect always see a zero remaining count.
+        #
+        # Capture the identified identity BEFORE the state transition.
+        # ``is_authenticated`` requires ``state == READY``, so evaluating it
+        # after ``set_disconnected()`` (or after ``_close_connection`` already
+        # set DISCONNECTING on a timeout/protocol close) was ALWAYS false:
+        # voice cleanup and the offline presence transition never ran for any
+        # disconnect. ``user_id`` is only ever set by a successful
+        # IDENTIFY/RESUME, so it is the durable fact the cleanup needs.
+        disconnect_user_id = connection.user_id
         connection.set_disconnected()
         session_manager.remove_connection(connection_id)
 
         # Clean up voice connection when WebSocket disconnects
-        if connection.is_authenticated and connection.user_id:
-            await _cleanup_voice_connection(connection.user_id)
+        if disconnect_user_id:
+            await _cleanup_voice_connection(disconnect_user_id)
             await _dispatch_offline_presence(
-                connection.user_id,
+                disconnect_user_id,
                 presence_module,
                 dispatcher,
                 session_manager=session_manager,
