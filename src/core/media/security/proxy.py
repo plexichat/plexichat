@@ -367,9 +367,18 @@ class ExternalProxy:
             # longer be read (for example an entry written before a system-key
             # rotation) is a miss, not a client error. Drop the unusable entry
             # and fetch the source again once.
+            #
+            # SECURITY: ``url`` is caller-supplied and routinely a signed URL
+            # whose query string carries a bearer secret (``?sig=``,
+            # ``?token=``, provider signature params). The route-level failure
+            # handlers already redact it; this inner fallback used to write it
+            # verbatim to the log sink (CWE-532). Keep scheme/host/path for
+            # correlation and drop userinfo/query/fragment.
+            from src.core.webhooks.url_safety import redact_url
+
             logger.warning(
                 "proxy cache read failed for %s; evicting and refetching: %s",
-                url,
+                redact_url(url),
                 exc,
             )
             self.invalidate(url)
