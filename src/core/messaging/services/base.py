@@ -209,6 +209,17 @@ def decode_cached_service_value(raw: Any) -> Optional[Any]:
     return value
 
 
+#: Hard ceiling on how long a value may live in the process-local mirror.
+#: ``_cache`` is an L0 in front of the shared Valkey tier: a sibling worker's
+#: invalidation deletes the shared key but cannot reach this process's dict, so
+#: a local entry is authoritative only to itself until it expires. Keep that
+#: window short (matching the per-instance query cache) while the shared entry
+#: keeps the full ``_cache_ttl``. Without the cap a participant removal on
+#: worker A left worker B's ``is_participant`` verdict cached as True for the
+#: whole 60s shared TTL, so a removed member kept access to the conversation.
+LOCAL_CACHE_TTL_SECONDS = 1.0
+
+
 class BaseService:
     """Base class for all services."""
 
@@ -233,7 +244,11 @@ class BaseService:
         valkey_cfg = config.get("valkey") or config.get("redis") or {}
         max_cache = cache_max_size or valkey_cfg.get("cache_max_items", 1000)
         self._cache: CappedDict = CappedDict(max_size=max_cache)
-        self._cache_ttl = 60.0  # 60 second cache TTL
+        self._cache_ttl = 60.0  # shared-tier TTL
+        # The process-local mirror cannot be invalidated by a sibling worker,
+        # so it expires much sooner than the shared entry (see
+        # LOCAL_CACHE_TTL_SECONDS). Same-worker invalidation is still eager.
+        self._local_cache_ttl = min(self._cache_ttl, LOCAL_CACHE_TTL_SECONDS)
 
         # Snowflake ID generation. The machine id must be unique per replica
         # or scaled workers mint identical IDs in the same millisecond.
@@ -370,8 +385,18 @@ class BaseService:
         return default
 
     def _cache_set(self, key: Any, value: Any) -> None:
-        """Set value in cache (Local memory and Valkey)."""
-        self._cache[key] = (value, (self._get_timestamp() / 1000.0) + self._cache_ttl)
+        """Set value in cache (Local memory and Valkey).
+
+        The local mirror is written with the short ``_local_cache_ttl`` while
+        the shared copy keeps the full ``_cache_ttl``: another worker can only
+        invalidate the shared key, never this dict, so the local copy must
+        expire quickly on its own.
+        """
+        self._cache[key] = (
+            value,
+            (self._get_timestamp() / 1000.0)
+            + getattr(self, "_local_cache_ttl", LOCAL_CACHE_TTL_SECONDS),
+        )
 
         from src.core.database import cache_set, valkey_available
 
