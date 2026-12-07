@@ -113,19 +113,45 @@ class AuthenticationMixin(SessionMixin, PasswordMixin):
         password_hash = encryption.hash_password(password)
         admin_id = encryption.generate_snowflake_id()
         now = int(time.time())
-        db.execute(
-            """INSERT INTO admin_users (id, username, password_hash, email, created_at, must_setup_otp)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+        # ``admin.setup()`` runs in every worker, so two workers can reach this
+        # bootstrap at the same time on a fresh install. The insert is an
+        # atomic create-if-absent (username is UNIQUE): the loser must not
+        # abort its worker's startup, overwrite the credential file with a
+        # password that was never stored, or seed roles for a row that lost.
+        inserted = db.insert_or_ignore(
+            "admin_users",
+            [
+                "id",
+                "username",
+                "password_hash",
+                "email",
+                "created_at",
+                "must_setup_otp",
+            ],
             (admin_id, "admin", password_hash, "admin@example.com", now, 1),
         )
-        _sync_password_to_auth_users(db, "admin", password_hash)
-        _save_admin_credentials(password)
+        if inserted:
+            _sync_password_to_auth_users(db, "admin", password_hash)
+            _save_admin_credentials(password)
 
+            import utils.logger as logger
+
+            logger.info("Created admin user with random password using Argon2id")
+        else:
+            # Another worker won the insert between our existence check and
+            # this write: converge on the surviving row so the role seed and
+            # later reads use the id that actually exists.
+            survivor = db.fetch_one(
+                "SELECT id FROM admin_users WHERE username = ?", ("admin",)
+            )
+            if not survivor:
+                raise RuntimeError("Failed to seed the admin user")
+            admin_id = survivor.get("id") if isinstance(survivor, dict) else survivor[0]
+
+        # Idempotent and safe from every worker: keeps the built-in account
+        # tied to the system roles even if the winning worker died between its
+        # insert and the role seed.
         _seed_default_admin_roles(db, admin_id, now)
-
-        import utils.logger as logger
-
-        logger.info("Created admin user with random password using Argon2id")
 
     def authenticate_admin(
         self, username: str, password: str, ip: str = "unknown"
