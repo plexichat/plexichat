@@ -327,6 +327,10 @@ class PresenceMixin(PresenceManagerBase):
             "SELECT last_seen FROM pres_presence WHERE user_id = ?", (user_id,)
         )
         if row and (now - row["last_seen"]) < 30000:
+            # Even when the DB write is throttled, the heartbeat is the only
+            # periodic signal that can repair a shared online index which lost
+            # this member (broker flush/eviction, sibling startup sweep).
+            self._reconcile_online_membership(user_id)
             return self._reseed_presence_cache(user_id)
 
         # Ensure a presence record exists (e.g. freshly registered users) so
@@ -337,15 +341,9 @@ class PresenceMixin(PresenceManagerBase):
             (now, now, user_id),
         )
 
-        if valkey_available():
-            try:
-                client = get_valkey_client()
-                if client and client.sismember("presence:online_users", str(user_id)):
-                    client.expire(
-                        "presence:online_users", self._presence_timeout_ms // 1000
-                    )
-            except Exception as cache_error:
-                logger.debug(f"presence online-set remove failed: {cache_error}")
+        # Re-assert shared-index membership, not just its TTL: a live member
+        # missing from the set would otherwise stay missing forever.
+        self._reconcile_online_membership(user_id)
 
         # CORRECTNESS FIX: periodically evict stale members from the Valkey
         # online-users set so ghost entries cannot survive indefinitely just

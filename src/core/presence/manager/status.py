@@ -47,6 +47,50 @@ class StatusMixin(PresenceManagerBase):
     # online-users set. Class-level so it throttles once per process.
     _online_set_revalidated_at: int = 0
 
+    #: Statuses that make a user discoverable through the shared online index.
+    _ONLINE_INDEX_STATUSES = (UserStatus.ONLINE, UserStatus.IDLE, UserStatus.DND)
+
+    def _reconcile_online_membership(self, user_id: int) -> None:
+        """Keep ``presence:online_users`` truthful for one connected user.
+
+        The shared online index is written only on a status *transition*
+        (``_update_valkey_presence``), while its whole-key TTL is extended by
+        any member's heartbeat. A member can therefore vanish from the index
+        without an OFFLINE transition -- broker restart/flush, key eviction
+        under memory pressure, a bounded ghost prune racing the heartbeat, or
+        a sibling worker's startup sweep -- and a still-connected user would
+        never be re-added: the old heartbeat path only called ``EXPIRE`` when
+        ``SISMEMBER`` was already true. Online friend/member queries then
+        omit that user indefinitely even though their connection is healthy.
+
+        A heartbeat is the one periodic signal every connection sends, so
+        reconcile the index against the authoritative persisted status here:
+        extend the TTL when the member is present, re-add it for a live
+        status, and drop it for invisible/offline. Bounded to one membership
+        probe (plus one status read only on the repair path).
+        """
+        if not valkey_available():
+            return
+        client = get_valkey_client()
+        if not client:
+            return
+        key = "presence:online_users"
+        member = str(user_id)
+        ttl = self._presence_timeout_ms // 1000
+        try:
+            if client.sismember(key, member):
+                client.expire(key, ttl)
+                return
+            if self.get_status(user_id) in self._ONLINE_INDEX_STATUSES:
+                client.sadd(key, member)
+                client.expire(key, ttl)
+            else:
+                # A heartbeat must never keep an invisible/offline user
+                # discoverable through the shared index.
+                client.srem(key, member)
+        except Exception as e:
+            logger.debug(f"Presence online-index reconciliation failed: {e}")
+
     def _update_valkey_presence(self, user_id: int, status: str) -> None:
         """Update online users set in Valkey for high-speed lookups."""
         if not valkey_available():
