@@ -28,6 +28,15 @@ _DEFAULT_MAX_THUMBNAILS_PER_MINUTE = 60
 
 _MISSING = object()
 
+# Namespace for the upload / thumbnail counters below. It MUST be identical in
+# every process of a deployment: in any multi-worker or multi-node deployment
+# the limiter storage is shared (Valkey, or the database), so a per-process
+# prefix would give each worker its own bucket and multiply every user's
+# effective budget by the worker count. Keys are already scoped by user and
+# window, and the rest of the shared limiter keys (e.g.
+# ``media:proxy:user:<id>``) use the same flat namespace.
+MEDIA_RATE_LIMIT_PREFIX = "media"
+
 
 def _configured_int(config: dict, key: str, default: int) -> int:
     """Return ``int(config[key])`` or ``default`` when the key is absent.
@@ -44,6 +53,10 @@ def _configured_int(config: dict, key: str, default: int) -> int:
 
 class _RateLimitMixin:
     """Rate-limit check / update / status methods mixed into MediaManager."""
+
+    # Class-level, not per instance: every worker must count into the same
+    # shared buckets (see MEDIA_RATE_LIMIT_PREFIX).
+    _rl_prefix = MEDIA_RATE_LIMIT_PREFIX
 
     def _ensure_ratelimit_setup(self) -> None:
         if ratelimit.is_setup():
