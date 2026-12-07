@@ -426,6 +426,16 @@ class RolePermissionMixin(RoleHandlerProtocol):
                 role_ids = []
                 role_overrides = []
                 member_override = None
+            elif base_perms.get("administrator"):
+                # An administrator's base set already grants every permission
+                # and ``apply_channel_overrides`` ignores channel overrides
+                # entirely for it (returning the full vocabulary). Hydrating
+                # them here -- a chunked role-override scan plus a
+                # member-override read per channel -- was discarded work on
+                # every cold channel-scoped resolution. Skip both reads; the
+                # call below still yields the identical full permission map.
+                role_overrides = []
+                member_override = None
             else:
                 role_ids = [r["id"] for r in role_rows]
                 role_overrides = []
@@ -475,9 +485,9 @@ class RolePermissionMixin(RoleHandlerProtocol):
                     dict(member_override_row) if member_override_row else None
                 )
 
-                result = apply_channel_overrides(
-                    base_perms, role_overrides, member_override
-                )
+            result = apply_channel_overrides(
+                base_perms, role_overrides, member_override
+            )
 
         # 4. Check for timeout. Channel overrides (if any) were already applied
         #    above; here we only revoke the interaction permissions of a timed-out
