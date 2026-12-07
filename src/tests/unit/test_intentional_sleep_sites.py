@@ -117,10 +117,6 @@ INTENTIONAL_SLEEPS: dict[str, tuple[int, str]] = {
         1,
         "let the bounded blacklist plan TTL expire so the remote change is observed",
     ),
-    "embeds/test_link_preview_inflight_coalescing.py": (
-        3,
-        "hold the leader fetch open long enough for the followers to join it",
-    ),
     "features/test_report_evidence_url_fanout_perf.py": (
         1,
         "synthetic per-URL latency in the stubbed check so fan-out overlap is measurable",
