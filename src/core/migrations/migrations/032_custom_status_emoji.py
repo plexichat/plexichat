@@ -17,7 +17,7 @@ from src.core.security.hardening import require_identifier
 
 
 TABLE = "pres_custom_status"
-COLUMN = ("emoji", "TEXT")
+COLUMN = "emoji"
 
 
 def _is_duplicate_column_error(exc: Exception) -> bool:
@@ -30,26 +30,25 @@ def _is_duplicate_column_error(exc: Exception) -> bool:
 def up(db):
     """Add ``pres_custom_status.emoji`` when it is not present yet."""
     column_exists = getattr(db, "column_exists", None)
-    name, definition = COLUMN
-    if column_exists is not None and column_exists(TABLE, name):
-        logger.info("Migration 032: %s.%s already present", TABLE, name)
+    if column_exists is not None and column_exists(TABLE, COLUMN):
+        logger.info("Migration 032: %s.%s already present", TABLE, COLUMN)
         return
     table_ident = require_identifier(TABLE, "table name")
-    column_ident = require_identifier(name, "column name")
+    column_ident = require_identifier(COLUMN, "column name")
     try:
-        db.execute(f"ALTER TABLE {table_ident} ADD COLUMN {column_ident} {definition}")
+        db.execute(f"ALTER TABLE {table_ident} ADD COLUMN {column_ident} TEXT")
     except Exception as e:  # pragma: no cover - concurrent migration
         if not _is_duplicate_column_error(e):
             raise
-        logger.info("Migration 032: %s.%s already present", TABLE, name)
+        logger.info("Migration 032: %s.%s already present", TABLE, COLUMN)
         return
-    logger.info("Migration 032: added %s.%s column", TABLE, name)
+    logger.info("Migration 032: added %s.%s column", TABLE, COLUMN)
 
 
 def down(db):
     """Drop the emoji column (reversible; the emoji is decorative)."""
     table_ident = require_identifier(TABLE, "table name")
-    column_ident = require_identifier(COLUMN[0], "column name")
+    column_ident = require_identifier(COLUMN, "column name")
     try:
         db.execute(f"ALTER TABLE {table_ident} DROP COLUMN {column_ident}")
     except Exception as e:  # pragma: no cover - defensive
