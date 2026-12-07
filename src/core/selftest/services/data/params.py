@@ -99,6 +99,14 @@ class ParamValueMixin(DataGeneratorBase):
                 val = str(
                     getattr(self.ctx, "test_fourth_user_id", None) or _gen_snowflake()
                 )
+            elif path.rstrip("/").endswith("/note"):
+                # A private note about yourself is rejected by design (400), so
+                # the note routes always target another account.
+                val = (
+                    str(self.ctx.test_other_user_id)
+                    if self.ctx.test_other_user_id
+                    else _gen_snowflake()
+                )
             else:
                 val = str(self.ctx.test_user_id)
         elif name_low in ("conversation_id", "conversationid"):
