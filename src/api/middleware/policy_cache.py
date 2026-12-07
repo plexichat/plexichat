@@ -114,6 +114,11 @@ def _build_policy() -> StaticPolicy:
         f"{prefix}/auth/password-reset/confirm",
         f"{prefix}/status",
         f"{prefix}/health",
+        # Public QR rendering: the handler never reads request.state.user and
+        # carries a strict per-IP cap. Resolving an attached bearer token here
+        # keyed that cap per account, so rotating throwaway accounts multiplied
+        # the brute-force/DoS budget (same class as the auth routes above).
+        f"{prefix}/qr",
         f"{prefix}/capabilities",
         f"{prefix}/version",
         f"{prefix}/auth/password-requirements",

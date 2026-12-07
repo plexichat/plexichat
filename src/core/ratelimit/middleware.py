@@ -181,6 +181,11 @@ def _resolve_api_prefix() -> str:
 
 # Common routes for fast lookup (without regex)
 COMMON_ROUTES = {
+    # Public, anonymous, CPU-heavy QR rendering. Its strict per-IP cap lives
+    # under the prefix-relative key "GET /qr"; an unknown path keeps the
+    # "/api/v1" prefix, so without this entry the lookup missed and the looser
+    # generic default silently replaced the configured cap.
+    "/api/v1/qr": "GET /qr",
     "/api/v1/auth/login": "POST /auth/login",
     "/api/v1/auth/register": "POST /auth/register",
     "/api/v1/auth/2fa": "POST /auth/2fa",
