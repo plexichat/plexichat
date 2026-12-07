@@ -111,6 +111,13 @@ CREATE INDEX IF NOT EXISTS idx_media_files_quota_usage
 -- media_files by filename. Without this index each of those lookups scanned
 -- the whole table, which only grows (soft-deleted rows are retained).
 CREATE INDEX IF NOT EXISTS idx_media_files_filename ON media_files(filename);
+-- Deduplication and reference canonicalisation resolve media rows by checksum:
+-- attachment creation maps a client-supplied checksum back to the uploaded
+-- media object, account erasure probes which of a user's checksums another
+-- user still owns, and the reference-guard triggers join on it. media_files
+-- only grows (soft-deleted rows are retained), so every unindexed equality
+-- probe scanned the whole table.
+CREATE INDEX IF NOT EXISTS idx_media_files_checksum ON media_files(checksum);
 CREATE INDEX IF NOT EXISTS idx_media_files_content_type ON media_files(content_type);
 CREATE INDEX IF NOT EXISTS idx_media_files_storage_backend ON media_files(storage_backend);
 CREATE INDEX IF NOT EXISTS idx_media_files_scan_status ON media_files(scan_status);
