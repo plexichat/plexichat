@@ -145,10 +145,14 @@ class TestTokenValidation:
         result = auth_manager.login(test_user.username, "TestPass123!")
 
         parts = result.token.split(".")
-        if len(parts) >= 2:
-            secret = parts[-1]
-            for char in secret:
-                assert char.isalnum() or char in ["-", "_"]
+        # A session token is exactly "<id>.<secret>": skipping the checks on a
+        # malformed token (or an empty secret) would let this test pass without
+        # checking a single character.
+        assert len(parts) == 2
+        secret = parts[-1]
+        assert secret, "token secret must not be empty"
+        for char in secret:
+            assert char.isalnum() or char in ["-", "_"]
 
     def test_token_rate_limiting(self, auth_manager):
         """Test that invalid tokens are consistently rejected."""
