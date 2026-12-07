@@ -481,7 +481,7 @@ class MessageRepository(BaseRepository[Message]):
         updated_at: int,
         content_index: Optional[str] = None,
         mark_edited: bool = True,
-    ) -> bool:
+    ) -> Optional[Dict[str, Any]]:
         """Atomically apply an edit only while the stored revision is unchanged.
 
         Compare-and-swap counterpart of :meth:`update_content`. The revision
@@ -489,13 +489,18 @@ class MessageRepository(BaseRepository[Message]):
         of the same edit cannot both win: the first advances the revision and
         the second fails the WHERE, failing closed before recording history or
         emitting a second MESSAGE_UPDATE.
+
+        Returns the post-update row (``RETURNING *``) when the swap applied,
+        else ``None``. The row is authoritative for the write that just landed,
+        so callers hydrate from it instead of paying a follow-up ``SELECT *``
+        reload (and the conversation-id probe that reload used to need).
         """
         existing = self._fetch_one(
             "SELECT content, updated_at, edited_at FROM msg_messages WHERE id = ?",
             (msg_id,),
         )
         if existing is None:
-            return False
+            return None
         content_changed = existing["content"] != content
         prior_revision = max(
             int(existing.get("updated_at") or 0),
@@ -514,7 +519,8 @@ class MessageRepository(BaseRepository[Message]):
                    edited_at = CASE WHEN ? THEN ? ELSE edited_at END
                WHERE id = ?
                  AND COALESCE(NULLIF(edited_at, 0), updated_at) = ?
-                 AND COALESCE(deleted, 0) = 0""",
+                 AND COALESCE(deleted, 0) = 0
+               RETURNING *""",
             (
                 content,
                 raise_edited,
@@ -528,17 +534,28 @@ class MessageRepository(BaseRepository[Message]):
             ),
         )
         try:
-            changed = int(getattr(cursor, "rowcount", 0) or 0)
+            raw_rows = cursor.fetchall()
+            columns = [column[0] for column in (cursor.description or [])]
         finally:
-            close = getattr(cursor, "close", None)
-            if callable(close):
-                close()
-        if changed > 0:
-            cid = self._get_conv_id(msg_id)
-            if cid:
-                self.invalidate_conversation_cache(cid)
-            return True
-        return False
+            try:
+                close = getattr(cursor, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                # A RETURNING statement keeps its pooled connection until the
+                # rows are consumed (execution.execute skips the early release
+                # for it), so hand it back explicitly, as the webhook claim does.
+                release = getattr(self._db, "_release_conn", None)
+                if callable(release):
+                    release()
+        if not raw_rows:
+            return None
+        row = raw_rows[0]
+        updated = dict(row) if hasattr(row, "keys") else dict(zip(columns, row))
+        cid = updated.get("conversation_id")
+        if cid:
+            self.invalidate_conversation_cache(cid)
+        return updated
 
     def update_metadata(
         self,
