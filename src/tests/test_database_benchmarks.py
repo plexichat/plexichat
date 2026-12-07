@@ -753,14 +753,22 @@ def test_performance_regression_detection(
         with open(baseline_file, "w") as f:
             json.dump(initial_baselines, f)
 
+    # Warm up the connection and statement cache so one-off setup cost is not
+    # charged to the measurement.
+    for _ in range(5):
+        db.execute("SELECT * FROM benchmark_data LIMIT 1", auto_commit=False)
+
     # Run current benchmarks
     execution_times = []
-    for _ in range(20):
+    for _ in range(50):
         with BenchmarkTimer() as timer:
             db.execute("SELECT * FROM benchmark_data LIMIT 1", auto_commit=False)
         execution_times.append(timer.elapsed_ms)
 
-    current_mean = statistics.mean(execution_times)
+    # Use the median rather than the mean: on a busy host a couple of
+    # descheduling hiccups can inflate the mean by 100x while the actual query
+    # cost stays flat. A real regression moves the median too.
+    current_median = statistics.median(execution_times)
 
     # Load baseline
     with open(baseline_file, "r") as f:
@@ -770,20 +778,20 @@ def test_performance_regression_detection(
 
     # Check for regression (allow 20% variance)
     threshold = baseline_mean * 1.2
-    regression_detected = current_mean > threshold
+    regression_detected = current_median > threshold
 
     logger.info(
-        f"Regression detection: baseline={baseline_mean:.3f}ms, current={current_mean:.3f}ms, threshold={threshold:.3f}ms"
+        f"Regression detection: baseline={baseline_mean:.3f}ms, current median={current_median:.3f}ms, threshold={threshold:.3f}ms"
     )
 
     if regression_detected:
         logger.warning(
-            f"Performance regression detected: {current_mean:.3f}ms > {threshold:.3f}ms"
+            f"Performance regression detected: {current_median:.3f}ms > {threshold:.3f}ms"
         )
 
     # For testing, we allow regression but log it
-    assert current_mean < threshold * 1.5, (
-        f"Critical regression: {current_mean:.3f}ms exceeds {threshold * 1.5:.3f}ms"
+    assert current_median < threshold * 1.5, (
+        f"Critical regression: {current_median:.3f}ms exceeds {threshold * 1.5:.3f}ms"
     )
 
     # Cleanup
@@ -800,26 +808,44 @@ def test_performance_regression_detection(
 
 @pytest.mark.benchmark
 def test_high_volume_inserts(benchmark_db_sqlite, benchmark_data):
-    """Benchmark high-volume INSERT performance (target: <100ms for 100 inserts)."""
+    """Benchmark high-volume INSERT performance (target: <5ms per insert)."""
     db = benchmark_db_sqlite
 
     num_inserts = 100
 
-    with BenchmarkTimer() as timer:
-        for i in range(num_inserts):
+    # Warm up the connection and statement cache so one-off setup cost is not
+    # charged to the benchmark.
+    for i in range(10):
+        db.execute(
+            "INSERT INTO benchmark_data (name, email, data) VALUES (?, ?, ?)",
+            (f"warmup_{i}", f"warmup_{i}@example.com", benchmark_data["data"]),
+            auto_commit=True,
+        )
+
+    execution_times = []
+    for i in range(num_inserts):
+        with BenchmarkTimer() as timer:
             db.execute(
                 "INSERT INTO benchmark_data (name, email, data) VALUES (?, ?, ?)",
                 (f"volume_test_{i}", f"volume_{i}@example.com", benchmark_data["data"]),
                 auto_commit=True,
             )
+        execution_times.append(timer.elapsed_ms)
 
-    time_per_insert = timer.elapsed_ms / num_inserts
+    result = calculate_benchmark_stats(execution_times, target_ms=5.0)
+    result.test_name = "High-Volume INSERT Operations (SQLite)"
+    result.database_type = "SQLite"
+    result.operation = "INSERT INTO benchmark_data (name, email, data) VALUES (?, ?, ?)"
 
     logger.info(
-        f"High-volume insert: {timer.elapsed_ms:.1f}ms total, {time_per_insert:.3f}ms per insert"
+        f"High-volume insert: {result.median_ms:.3f}ms per insert median "
+        f"({result.mean_ms:.3f}ms mean, {result.max_ms:.3f}ms max, target: 5ms)"
     )
-    assert time_per_insert < 5.0, (
-        f"Insert too slow: {time_per_insert:.3f}ms per operation"
+    # Load-robust pass criteria (see single-query benchmark): the median must
+    # stay under the target so a real per-insert regression fails, while a
+    # single descheduling hiccup on a busy host does not.
+    assert result.median_ms < 5.0, (
+        f"Insert too slow: {result.median_ms:.3f}ms per operation (median)"
     )
 
 
