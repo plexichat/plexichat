@@ -85,6 +85,37 @@ async def _require_roles_manage(
         raise
 
 
+def _require_role_in_server(
+    servers_mod, role_id: int, server_id: int, user_id: int
+) -> None:
+    """Fail closed unless ``role_id`` actually belongs to ``server_id``.
+
+    The role-mutation routes authorize ``roles.manage`` against the server in
+    the URL, but the core ``update_role``/``delete_role`` primitives take only
+    a role id and re-authorize against the *role's* server.  A manager of two
+    servers could therefore present server A in the path while mutating a role
+    owned by server B: the mutation itself is authorized in B, but the route
+    then labels the result with A's id and broadcasts ``GUILD_ROLE_UPDATE`` /
+    ``GUILD_ROLE_DELETE`` for A with B's role object -- leaking B's role name,
+    colour and permission bitmask to every member of A and poisoning A's
+    client-side role cache with a role that does not exist there.
+
+    Bind the id to the path server before any mutation, treating a foreign
+    role exactly like a missing one (404), the same URL-server binding the
+    emoji detail/update/delete routes enforce.
+    """
+    try:
+        role = servers_mod.get_role(role_id, user_id)
+        role_server_id = int(role.server_id) if role is not None else None
+    except (TypeError, ValueError):
+        role_server_id = None
+    if role_server_id != server_id:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": {"code": 404, "message": "Role not found"}},
+        )
+
+
 def _invalidate_roles_listing_cache() -> None:
     """Drop cached role listings and permission-derived channel visibility.
 
@@ -327,6 +358,7 @@ async def update_role(
             )
 
         servers_mod.require_permission(current_user.user_id, sid, "roles.manage")
+        _require_role_in_server(servers_mod, rid, sid, current_user.user_id)
         update_data = body.model_dump(exclude_unset=True)
         role = servers_mod.update_role(current_user.user_id, rid, **update_data)
         emit_guild_role_update(sid, role_to_dict(role, sid))
@@ -411,6 +443,7 @@ async def delete_role(
             )
 
         servers_mod.require_permission(current_user.user_id, sid, "roles.manage")
+        _require_role_in_server(servers_mod, rid, sid, current_user.user_id)
         servers_mod.delete_role(current_user.user_id, rid)
         emit_guild_role_delete(sid, rid)
         _invalidate_roles_listing_cache()
