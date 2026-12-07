@@ -36,7 +36,6 @@ from src.bootstrap.utilities import setup_utilities
 from src.bootstrap.app import create_application
 from src.cli.migrate_db import handle_migrate_db
 from src.cli.migrate_kek import handle_migrate_kek
-from src.cli.selftest import handle_selftest
 from src.runtime_paths import (
     harden_loaded_config,
     logs_base_dir,
@@ -627,6 +626,11 @@ def _cmd_migrate_kek(args: argparse.Namespace) -> None:
 
 
 def _cmd_self_test(args: argparse.Namespace) -> None:
+    # Imported here, not at module scope: src.cli.selftest pulls in uvicorn
+    # and requests (~1.6s cold on this box), and every other subcommand would
+    # pay that before it even parses its arguments. Only self-test needs it.
+    from src.cli.selftest import handle_selftest
+
     status_only = getattr(args, "status", False)
     base_url = getattr(args, "base_url", None)
     purge_residue = getattr(args, "purge_residue", False)
