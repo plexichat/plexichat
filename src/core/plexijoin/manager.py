@@ -61,17 +61,17 @@ _TRAFFIC_BATCH_SIZE = 64
 _CONNECTION_LOOKUP_CHUNK_SIZE = 500
 
 
-def _parse_connection_cursor(before: Any) -> Tuple[int, int]:
-    """Return ``(created_at, id)`` for a keyset cursor, or raise."""
+def _parse_keyset_cursor(before: Any, kind: str) -> Tuple[int, int]:
+    """Return ``(sort_key, id)`` for a keyset cursor, or raise."""
     if not isinstance(before, str) or len(before) > 64:
-        raise HardeningViolation("invalid connection cursor")
+        raise HardeningViolation(f"invalid {kind} cursor")
     parts = before.split(":")
     if len(parts) != 2 or not all(_CURSOR_PART.fullmatch(p) for p in parts):
-        raise HardeningViolation("invalid connection cursor")
-    created_at, row_id = int(parts[0]), int(parts[1])
-    if created_at > _MAX_CURSOR_COMPONENT or row_id > _MAX_CURSOR_COMPONENT:
-        raise HardeningViolation("invalid connection cursor")
-    return created_at, row_id
+        raise HardeningViolation(f"invalid {kind} cursor")
+    sort_key, row_id = int(parts[0]), int(parts[1])
+    if sort_key > _MAX_CURSOR_COMPONENT or row_id > _MAX_CURSOR_COMPONENT:
+        raise HardeningViolation(f"invalid {kind} cursor")
+    return sort_key, row_id
 
 
 logger.addFilter(SanitizingFilter())
@@ -313,7 +313,7 @@ class PlexiJoinManager:
         params: List[Any] = []
         cursor = None
         if before is not None:
-            cursor = _parse_connection_cursor(before)
+            cursor = _parse_keyset_cursor(before, "connection")
 
         if status:
             where = " WHERE status = ?"
@@ -640,26 +640,59 @@ class PlexiJoinManager:
         status: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
+        *,
+        before: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List inbound federation requests."""
+        """List inbound federation requests.
+
+        ``before`` is an opt-in keyset cursor: the ``"<requested_at>:<id>"``
+        pair of the last row a caller saw. It replaces the OFFSET walk with a
+        single tuple-range seek on the ``(requested_at, id)`` index, so page
+        depth does not change the cost. The OFFSET contract is untouched when
+        it is None; both branches order by ``(requested_at, id)`` so a page
+        boundary is deterministic even when several rows share a timestamp.
+        """
         page, per_page = bound_pagination(page, per_page)
-        query = "SELECT * FROM plexijoin_inbound_requests"
-        params = []
+        where = ""
+        params: List[Any] = []
+        cursor = None
+        if before is not None:
+            cursor = _parse_keyset_cursor(before, "request")
 
         if status:
-            query += " WHERE status = ?"
+            where = " WHERE status = ?"
             params.append(status)
 
-        query += " ORDER BY requested_at DESC"
+        # Count the rows directly. The old code wrapped the full
+        # ``SELECT ... ORDER BY requested_at DESC`` page query in a derived
+        # table, so every page paid for the same ordered scan twice just to
+        # produce the total. The ORDER BY belongs on the page query only.
+        total = self.db.fetch_one(
+            "SELECT COUNT(*) AS total FROM plexijoin_inbound_requests" + where,
+            params,
+        )["total"]
 
-        # Alias required on PostgreSQL; see ``list_connections``.
-        count_query = f"SELECT COUNT(*) as total FROM ({query}) AS sub"
-        total = self.db.fetch_one(count_query, params)["total"]
-
-        query += " LIMIT ? OFFSET ?"
-        params.extend([per_page, (page - 1) * per_page])
-
-        requests = self.db.fetch_all(query, params)
+        if cursor is not None:
+            # Tuple comparison matches the ``(requested_at, id)`` index, so
+            # the seek lands directly on the continuation point.
+            query = (
+                "SELECT * FROM plexijoin_inbound_requests"
+                + (where + " AND " if where else " WHERE ")
+                + "(requested_at, id) < (?, ?)"
+                + " ORDER BY requested_at DESC, id DESC LIMIT ?"
+            )
+            requests = self.db.fetch_all(
+                query, [*params, cursor[0], cursor[1], per_page]
+            )
+        else:
+            query = (
+                "SELECT * FROM plexijoin_inbound_requests"
+                + where
+                + " ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?"
+            )
+            requests = self.db.fetch_all(
+                query, [*params, per_page, (page - 1) * per_page]
+            )
 
         return {
             "requests": requests,
