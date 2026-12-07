@@ -211,3 +211,27 @@ class TestScrubRemoteExport:
         cancel_request(request_id, user.id)
 
         assert backend.deleted == [path]
+
+    def test_cancel_does_not_scrub_path_outside_the_export_root(
+        self, dsar_env, tmp_path
+    ):
+        """Cancel must confine the stored path before scrubbing it.
+
+        ``dsar_requests.storage_path`` is shared-table input and the scrub's
+        legacy local fallback removes absolute paths verbatim, so an
+        unconfined cancel could delete an arbitrary host file (or another
+        subject's export). The download and expiry paths already apply the
+        confinement + request-id binding rule.
+        """
+        from src.core.dsar import cancel_request
+
+        db, user = dsar_env
+        victim = tmp_path / "victim.json"
+        victim.write_text('{"secret": true}')
+        request_id = _insert_request(
+            db, user.id, backend="local", path=str(victim), status="approved"
+        )
+
+        cancel_request(request_id, user.id)
+
+        assert victim.exists(), "cancel deleted a file outside the export root"

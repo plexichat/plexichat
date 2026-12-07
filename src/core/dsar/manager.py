@@ -308,7 +308,21 @@ class DSARManager:
         # ``cancelled`` while the export stayed on disk forever —
         # users have a GDPR right to deletion and an undeleted file
         # is an active compliance breach.
-        self._scrub_export_files(request)
+        #
+        # ``storage_path`` is untrusted (table shared with other workers) and
+        # the scrub's legacy absolute-path fallback removes the stored path
+        # verbatim. Apply the same confinement + request-id binding the
+        # download and expiry paths apply BEFORE deleting anything: a cancel
+        # must never become an arbitrary host-file delete or remove another
+        # subject's export.
+        if self._download_export_path_is_safe(request):
+            self._scrub_export_files(request)
+        else:
+            logger.warning(
+                f"DSAR: refusing to scrub export for cancelled request "
+                f"{request_id}: storage_path escapes the export root or is "
+                f"not bound to this request id"
+            )
 
         self._db.execute(
             "UPDATE dsar_requests SET status = 'cancelled' WHERE id = ?",
