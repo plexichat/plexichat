@@ -1324,6 +1324,12 @@ class GatewayDispatcher:
             connection.session_id,
             after_sequence,
         )
+        # Stop at the sequence captured when the session was resumed. Frames
+        # recorded after that point were fanned out live on this connection
+        # (``resume_session`` seeds its sequence counter with the same mark),
+        # so replaying them would put the identical ``s`` on the wire twice.
+        # ``None`` for direct replay callers that never resumed.
+        ceiling = getattr(connection, "resume_replay_ceiling", None)
 
         count = 0
         # Per-replay memo of scope verdicts. One RESUME replays up to
@@ -1340,6 +1346,16 @@ class GatewayDispatcher:
         # fail-closed stays fail-closed for the whole burst.
         scope_cache: Dict[Tuple[Optional[int], Optional[int]], bool] = {}
         for event_payload in events:
+            # A frame above the resume mark was already delivered live on this
+            # connection; never replay it a second time.
+            if ceiling is not None:
+                event_sequence = event_payload.get("s")
+                if (
+                    isinstance(event_sequence, int)
+                    and not isinstance(event_sequence, bool)
+                    and event_sequence > ceiling
+                ):
+                    continue
             # Strip the private replay-scope marker before it can cross the
             # wire, and re-check the resuming principal's CURRENT access to
             # the event's channel/conversation. Membership/permission can be

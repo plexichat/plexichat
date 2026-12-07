@@ -1853,6 +1853,12 @@ class SessionManager:
         session.prune_replay_events_for_intents(resume_intents)
         connection.set_identified(session.user_id, session_id, resume_intents)
         connection.sequence = session.sequence
+        # Everything already recorded in the replay buffer is at or below this
+        # mark and is eligible for RESUME replay. A frame fanned out live on
+        # this connection after the resume gets a strictly higher sequence, so
+        # the replay must stop at the mark instead of re-sending it (the same
+        # frame would reach the client twice: once live, once from the buffer).
+        connection.resume_replay_ceiling = session.sequence
 
         # Valkey I/O outside the lock. The NEW connection id must be
         # registered immediately: without this, get_user_connection_count
