@@ -95,8 +95,11 @@ and the connection stays open (see `IGNORED_OPCODES` in
 | `26` | `VOICE_QUALITY` | Quality hint: `quality`, `channel_id`. |
 
 These are handled in [`handlers/voice.py`](../../src/api/websocket/handlers/voice.py).
-`VOICE_SPEAKING` is deliberately not subject to the per-opcode inbound ceiling
-because it is a high-frequency media keepalive.
+`VOICE_SPEAKING` is absent from the base `INBOUND_RATE_LIMITS` table, but
+[`src/api/websocket/__init__.py`](../../src/api/websocket/__init__.py) registers
+a generous 200/10 s flood guard for it at package init: each frame refreshes the
+signaling idle clock and fans out to channel members, so the idle sweeper alone
+does not bound it.
 
 ### Typing indicators
 
