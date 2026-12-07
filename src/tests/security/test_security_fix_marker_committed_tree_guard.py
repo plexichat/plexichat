@@ -613,6 +613,21 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "guard's distinctive violation message in its committed blob."
         ),
     ),
+    CommittedFixMarker(
+        key="ae1adb8a-fbe5e33b-permission-batch-committed-pin",
+        path="src/tests/security/test_security_fix_marker_committed_tree_guard.py",
+        marker=(
+            '        key="fbe5e33b-permission-batch-nonmember-override-fail-closed",\n'
+            '        path="src/core/servers/handlers/roles/permissions.py",'
+        ),
+        why=(
+            "ae1adb8a is a test-only guard change: it pinned fbe5e33b's "
+            "get_permissions_batch membership fail-closed guard in this "
+            "committed-tree registry. Pinned by the distinctive registry "
+            "key+path lines it introduced, so a stale staged copy of this "
+            "guard that drops the fbe5e33b pin is caught by name."
+        ),
+    ),
     # --- N987 reflog audit: three more empty-reflog private-index commits ---
     # Two (0752a44f, 7eaf64f0) are byte-identical re-landings of the cd9bcf44
     # edit unwired-server fail-closed gate: all three commits carry the same
