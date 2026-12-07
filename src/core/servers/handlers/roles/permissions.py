@@ -251,6 +251,21 @@ class RolePermissionMixin(RoleHandlerProtocol):
         if not channel_ids:
             return {}
 
+        # Membership is the outer boundary of every channel-scoped override:
+        # the single-channel resolver returns {} for a user who is neither a
+        # member nor the owner BEFORE it applies any override. This set-based
+        # sibling used to skip that boundary, resolving an empty base map for a
+        # removed member and then still applying their member-targeted
+        # srv_channel_overrides rows by channel id. A member override outlives
+        # the membership (kick/leave deletes srv_members and srv_member_roles,
+        # not the override), so a removed member kept the private channel's
+        # channels.view grant -- and the batch re-warmed the shared
+        # perms:{user}:{server}:{channel} tier with it, feeding the bypass back
+        # to the single-channel resolver. Fail closed exactly like
+        # get_permissions: no membership (or ownership) -> no permissions.
+        if not self.manager._is_member(server_id, user_id):
+            return {}
+
         # 1. Base permissions: resolved once for the whole batch.
         base_perms = self.get_permissions(user_id, server_id)
 
