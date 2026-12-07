@@ -119,7 +119,14 @@ def test_other_user_cannot_download_owner_workbook_file(owner_workbook):
             workbook_id=str(_WORKBOOK_ID),
             current_user=_token(_OWNER_ID + 1),
         )
-    assert exc.value.status_code == 403
+    # A foreign workbook must answer exactly like a missing one: the shared
+    # PlexiSum error mapper maps SumPermissionError to 404 so the status line
+    # cannot be used as a cross-tenant existence oracle (see
+    # test_sum_workbook_byid_existence_oracle.py). The security property is the
+    # refusal itself: the manager raises before any workbook bytes are returned.
+    assert exc.value.status_code == 404
+    assert exc.value.detail == {"error": {"code": 404, "message": "Not found"}}
+    assert owner_workbook not in str(exc.value.detail)
 
 
 @pytest.mark.parametrize(
