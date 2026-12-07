@@ -553,20 +553,40 @@ class TestDsarHardening:
         with pytest.raises(PermissionError):
             cancel_request(req["id"], u2.id)
 
-    def test_expired_export_scrubs_file_and_marks_expired(self, dsar_env, tmp_path):
+    def test_expired_export_scrubs_file_and_marks_expired(
+        self, dsar_env, tmp_path, monkeypatch
+    ):
+        import utils.config as config
         from src.core.dsar import get_export_file
 
         db, u1, _u2, _admin = dsar_env
-        f = tmp_path / "dsar-exp.json"
-        f.write_text('{"pii": true}')
+        # The expiry scrub confines ``storage_path`` to the configured export
+        # root before deleting it (it must never unlink an arbitrary host
+        # file), so mint a real in-store artifact instead of a bare temp file.
+        export_root = tmp_path / "exports" / "dsar"
+        export_root.mkdir(parents=True)
+        real_get = config.get
+        monkeypatch.setattr(
+            config,
+            "get",
+            lambda key, default=None: (
+                {"local_path": str(export_root)}
+                if key == "dsar"
+                else real_get(key, default)
+            ),
+        )
         now = int(time.time())
         rid = int(time.time_ns() % 10**12) + 9002
+        rel_path = f"dsar/2026/12/dsar_{rid}.json"
+        f = export_root / rel_path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{"pii": true}')
         db.execute(
             """INSERT INTO dsar_requests
                (id, user_id, status, requested_at, completed_at, expires_at,
                 format, storage_backend, storage_path, checksum, file_size_bytes)
                VALUES (?, ?, 'ready', ?, ?, ?, 'json', 'local', ?, 'x', 5)""",
-            (rid, u1.id, now, now, now - 10, str(f)),
+            (rid, u1.id, now, now, now - 10, rel_path),
         )
         assert get_export_file(rid, u1.id) is None
         row = db.fetch_one("SELECT status FROM dsar_requests WHERE id = ?", (rid,))
