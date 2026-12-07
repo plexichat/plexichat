@@ -381,6 +381,16 @@ class ImageProcessor:
             source_img = self._Image.open(io.BytesIO(image_data))
             self._validate_image_dimensions(source_img, len(image_data))
 
+            # Decode the source at the largest requested scale, not at full
+            # resolution. ``thumbnail()`` can ask the JPEG decoder for a
+            # reduced-size decode (``draft``) only while the image is still
+            # lazy; the per-size ``copy()`` below loads the image, so without
+            # this every upload decoded the full-size frame once and then
+            # resized it down for each thumbnail. ``draft`` is a no-op for
+            # formats other than JPEG/MPO, so their behaviour is unchanged.
+            largest = max(size for size, _key in misses)
+            source_img.draft(None, (largest, largest))
+
             # Prepare image for JPEG if needed (transparency handle)
             if output_format == "JPEG":
                 source_img = self._prepare_for_jpeg(source_img)
