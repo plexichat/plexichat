@@ -68,6 +68,40 @@ class TestFairAcquisition:
             for thread in threads:
                 thread.join(timeout=3)
 
+    def test_late_arrival_cannot_bypass_queued_waiter(self):
+        """A caller that never queued must not steal a returned connection.
+
+        Interleaving reproduced: waiter B is parked in the FIFO queue, a
+        connection is returned (so one is available and ``notify_all`` fires),
+        and a late arrival C grabs the condition lock before B is scheduled.
+        C registered no token because a connection was available when it
+        arrived, and the old head check treated "no token" as "head" -- so C
+        consumed the connection and B stayed parked. Under sustained load the
+        same pattern (a busy thread re-taking its own just-returned
+        connection) starves queued waiters until they time out.
+        """
+        pool = ConnectionPool(lambda: _Conn(), min_size=0, max_size=1, label="test")
+        held = pool.get_connection(timeout=1)
+        head = object()
+        with pool._condition:
+            pool._wait_queue.append(head)  # B, parked first
+            pool._available.append(held)  # a connection was just returned
+        try:
+            # C is a late arrival: it must wait its turn, not take B's turn.
+            with pytest.raises(TimeoutError):
+                pool.get_connection(timeout=0.05)
+        finally:
+            with pool._condition:
+                if head in pool._wait_queue:
+                    pool._wait_queue.remove(head)
+                if held in pool._available:
+                    pool._available.remove(held)
+            pool.return_connection(held)
+
+        # Once the queue drains, acquisition works normally again.
+        assert pool.get_connection(timeout=0.5) is held
+        pool.return_connection(held)
+
     def test_timed_out_waiter_leaves_no_queue_slot(self):
         pool = ConnectionPool(lambda: _Conn(), min_size=0, max_size=1)
         first = pool.get_connection(timeout=1)
