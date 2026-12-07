@@ -151,6 +151,19 @@ class PlexichatServer:
             except Exception as e:
                 logger.error(f"Error closing database: {e}")
 
+        # Release the Snowflake node-id lease BEFORE the Valkey handle closes.
+        # The atexit fallback runs after cleanup, when the client is already
+        # closed; release() fails closed there and the slot stays leased for
+        # its full TTL, blocking a sibling worker from claiming it.
+        try:
+            from src.core.database.valkey_node_id import release_all
+
+            released = release_all()
+            if released:
+                logger.info(f"Released {released} Snowflake node-id lease(s)")
+        except Exception as e:
+            logger.debug(f"Error releasing Snowflake node-id leases: {e}")
+
         # Close the blocking Valkey handle off the loop (the async handle was
         # already closed by the app lifespan while its loop was still alive).
         try:
