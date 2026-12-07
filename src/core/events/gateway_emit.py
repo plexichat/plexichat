@@ -968,22 +968,81 @@ def emit_guild_role_delete(server_id: int, role_id: int) -> None:
 # --------------------------------------------------------------------------
 # Server bans
 # --------------------------------------------------------------------------
+def _ban_event_recipients(server_id: int) -> List[int]:
+    """Audience for GUILD_BAN_ADD / GUILD_BAN_REMOVE: members who may read bans.
+
+    A ban record is moderation data: the REST ban list is gated on
+    ``members.ban`` or the dedicated ``bans.view`` grant (see
+    ``core.servers.handlers.members.bans.get_bans``), and GUILD_BAN_ADD also
+    carries the moderator-supplied ``reason``. Dispatching with only a
+    ``server_id`` lets the router widen the frame to every member holding the
+    (default-on) GUILD_BANS intent, disclosing who was sanctioned and why.
+    Resolve an explicit audience with the same permission pair the REST list
+    enforces. Fail closed to nobody when the permission source is unavailable:
+    an explicit empty ``user_ids`` list is never widened by the router.
+    """
+    sid = _coerce_scope_id(server_id)
+    if sid is None:
+        return []
+    try:
+        import src.api as api
+
+        servers = api.get_servers()
+    except Exception:
+        servers = None
+    if servers is None:
+        return []
+    has_permission = getattr(servers, "has_permission", None)
+    if not callable(has_permission):
+        return []
+    try:
+        member_ids = servers.get_member_user_ids(sid) or []
+    except Exception:
+        member_ids = []
+
+    recipients: List[int] = []
+    seen: set = set()
+    for uid in member_ids:
+        # Only genuine ints from the raw member projection are principals.
+        if type(uid) is not int or uid in seen:
+            continue
+        allowed = False
+        try:
+            allowed = bool(has_permission(uid, sid, "members.ban")) or bool(
+                has_permission(uid, sid, "bans.view")
+            )
+        except Exception:
+            allowed = False
+        if allowed:
+            seen.add(uid)
+            recipients.append(uid)
+    return recipients
+
+
 @_non_raising
 def emit_guild_ban_add(
     server_id: int, user_id: int, reason: Optional[str] = None
 ) -> None:
+    # The frame carries the moderator's reason: scope it to members who can
+    # actually read bans instead of letting the router fan it out to everyone.
+    recipients = _ban_event_recipients(server_id)
     _emit(
         EventType.GUILD_BAN_ADD,
         {"guild_id": str(server_id), "user_id": str(user_id), "reason": reason},
+        user_ids=recipients,
         server_id=server_id,
     )
 
 
 @_non_raising
 def emit_guild_ban_remove(server_id: int, user_id: int) -> None:
+    # Who was unbanned is the same moderation record; reuse the ban-list
+    # audience rather than broadcasting it to every member.
+    recipients = _ban_event_recipients(server_id)
     _emit(
         EventType.GUILD_BAN_REMOVE,
         {"guild_id": str(server_id), "user_id": str(user_id)},
+        user_ids=recipients,
         server_id=server_id,
     )
 
