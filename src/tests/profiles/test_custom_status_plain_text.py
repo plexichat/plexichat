@@ -45,7 +45,9 @@ def test_status_text_validator_rejects_markup(value):
         validate_status_text(value)
 
 
-@pytest.mark.parametrize("value", ["<svg/onload=alert(1)>", "<script>alert(1)</script>"])
+@pytest.mark.parametrize(
+    "value", ["<svg/onload=alert(1)>", "<script>alert(1)</script>"]
+)
 def test_emoji_validator_rejects_markup(value):
     from src.core.presence.validation import validate_emoji
 

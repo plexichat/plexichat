@@ -21,7 +21,9 @@ def _load_migration():
 
 
 def _columns(db):
-    return {row["name"] for row in db.fetch_all("PRAGMA table_info(pres_custom_status)")}
+    return {
+        row["name"] for row in db.fetch_all("PRAGMA table_info(pres_custom_status)")
+    }
 
 
 def _insert_status(db, user_id, text, emoji=None):

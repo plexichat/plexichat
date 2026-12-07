@@ -10,8 +10,6 @@ short-circuit: an owner/administrator resolution must not touch
 ``srv_channel_overrides`` at all, and must still return the full vocabulary.
 """
 
-import pytest
-
 from src.core.database.cache.base import mem_cache_clear_pattern
 
 

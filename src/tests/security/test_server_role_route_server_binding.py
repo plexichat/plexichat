@@ -97,9 +97,7 @@ def test_update_role_rejects_role_owned_by_another_server(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
-            roles_routes.update_role(
-                str(SERVER_A), str(ROLE_ID), _Body(), _Token()
-            )
+            roles_routes.update_role(str(SERVER_A), str(ROLE_ID), _Body(), _Token())
         )
 
     assert exc.value.status_code == 404
@@ -141,9 +139,7 @@ def test_update_role_fails_closed_on_malformed_role_server_id(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         asyncio.run(
-            roles_routes.update_role(
-                str(SERVER_A), str(ROLE_ID), _Body(), _Token()
-            )
+            roles_routes.update_role(str(SERVER_A), str(ROLE_ID), _Body(), _Token())
         )
 
     assert exc.value.status_code == 404

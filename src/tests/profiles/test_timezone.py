@@ -150,9 +150,7 @@ def _stored_timezone(db, user_id):
 
 
 @pytest.mark.parametrize("url", [PROFILE_UPDATE_URL, USER_UPDATE_URL])
-def test_valid_timezone_round_trips_and_empty_clears(
-    test_client, user_token, db, url
-):
+def test_valid_timezone_round_trips_and_empty_clears(test_client, user_token, db, url):
     user, token = user_token
 
     resp = test_client.patch(
