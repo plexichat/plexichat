@@ -47,6 +47,7 @@ _KEYS = [
 # Repeated many times: keys recur across every payload in a fan-out.
 _PROBE_KEYS = _KEYS * 40  # 800 classifications per pass
 _REPS = 100  # 80,000 classifications per timed pass
+_ROUNDS = 5  # timed passes per path; the best (least-disturbed) one is compared
 
 
 def _uncached_is_id_field(key: str) -> bool:
@@ -79,21 +80,33 @@ def test_memoized_classification_is_faster_than_recomputing():
 
     gc_was_enabled = gc.isenabled()
     gc.disable()
+    ref_samples = []
+    cached_samples = []
     try:
-        t0 = time.perf_counter()
-        for _ in range(_REPS):
-            for key in _PROBE_KEYS:
-                _uncached_is_id_field(key)
-        t_ref = time.perf_counter() - t0
+        # Alternate the two paths round by round and keep the best sample of
+        # each. A single wall-clock sample is dominated by one scheduler
+        # stall on a loaded CI box (a ~200ms deschedule over a ~12ms loop
+        # inverted this ratio 10x in a full-suite run), while best-of-N is
+        # stable: the memoized path measured 0.32-0.44 of the reference
+        # across 20 trials under load, single samples spiked to 0.86.
+        for _ in range(_ROUNDS):
+            t0 = time.perf_counter()
+            for _ in range(_REPS):
+                for key in _PROBE_KEYS:
+                    _uncached_is_id_field(key)
+            ref_samples.append(time.perf_counter() - t0)
 
-        t0 = time.perf_counter()
-        for _ in range(_REPS):
-            for key in _PROBE_KEYS:
-                is_id_field(key)
-        t_cached = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            for _ in range(_REPS):
+                for key in _PROBE_KEYS:
+                    is_id_field(key)
+            cached_samples.append(time.perf_counter() - t0)
     finally:
         if gc_was_enabled:
             gc.enable()
+
+    t_ref = min(ref_samples)
+    t_cached = min(cached_samples)
 
     # The uncached path pays 4 endswith probes per call; the memoized path is
     # a dict lookup. Require a clear (>25%) win, robust to scheduler noise.
