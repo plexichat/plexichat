@@ -6,6 +6,7 @@ from typing import Optional, List
 from pydantic import BaseModel, Field, ConfigDict
 from .common import SnowflakeID
 from .messages import MessageResponse
+from src.core.search.services.saved_searches import SavedSearchesService
 
 
 class UserSearchResultResponse(BaseModel):
@@ -72,3 +73,30 @@ class ServerSearchPageResponse(BaseModel):
 
     results: List[ServerSearchResultResponse]
     next_cursor: Optional[str] = None
+
+
+class SavedSearchCreateRequest(BaseModel):
+    """Body for saving the current message search.
+
+    ``scope`` is one of the scopes the search modal offers: ``channel``,
+    ``server`` or ``global``. The service validates membership so an unknown
+    scope answers 400 instead of being stored.
+    """
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=SavedSearchesService.MAX_NAME_LENGTH,
+        description="Display name for the saved search",
+    )
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=SavedSearchesService.MAX_QUERY_LENGTH,
+        description="Search query text",
+    )
+    scope: str = Field(
+        default=SavedSearchesService.DEFAULT_SCOPE,
+        max_length=16,
+        description="Search scope: channel, server or global",
+    )

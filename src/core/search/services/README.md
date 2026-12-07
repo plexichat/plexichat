@@ -22,21 +22,23 @@ The service enforces these rules on every write:
 | Query required | Non-empty after trimming | `ValueError: Query cannot be empty` |
 | Name length | At most 100 characters | `ValueError: Name cannot exceed 100 characters` |
 | Query length | At most 500 characters | `ValueError: Query cannot exceed 500 characters` |
-| Per-user quota | At most 50 saved searches | `ValueError: Maximum saved searches limit reached (50)` |
-| Update requires a field | At least one of `name` or `query` | `ValueError: Either name or query must be provided` |
+| Scope | One of `channel`, `server`, `global` (defaults to `global`) | `ValueError: Scope must be one of: ...` |
+| Duplicate name | Saving an existing name refreshes that row's query and scope | No error; the same row is returned |
+| Per-user quota | At most 50 saved searches | `SavedSearchLimitError: Maximum saved searches limit reached (50)` |
+| Update requires a field | At least one of `name`, `query` or `scope` | `ValueError: Either name, query or scope must be provided` |
 | Target must exist | Row with matching `id` and `user_id` | `ValueError: Saved search not found` |
 
-The per-user quota is checked via `SavedSearchesRepository.count()` in `saved_searches.py:54` before insertion.
+The per-user quota is checked via `SavedSearchesRepository.count()` before insertion; a duplicate name updates the existing row and does not consume quota.
 
 ### Methods
 
 | Method | Description |
 |--------|-------------|
-| `create_search(user_id, name, query)` (`saved_searches.py:21`) | Validate, generate an ID and timestamp, insert the row, and return the created record. Raises `ValueError` or `RuntimeError` on failure. |
-| `get_search(search_id, user_id)` (`saved_searches.py:75`) | Return one saved search or `None` if not found. |
-| `get_all_searches(user_id)` (`saved_searches.py:92`) | Return all saved searches for a user, newest first. |
-| `update_search(search_id, user_id, name, query)` (`saved_searches.py:104`) | Validate the new values, verify ownership, update the row, and return the updated record. |
-| `delete_search(search_id, user_id)` (`saved_searches.py:154`) | Delete the row and return `True`. |
+| `create_search(user_id, name, query, scope=None)` | Validate, refresh a same-named row or insert a new one, and return the record. Raises `SavedSearchLimitError`, `ValueError` or `RuntimeError` on failure. |
+| `get_search(search_id, user_id)` | Return one saved search or `None` if not found. |
+| `get_all_searches(user_id)` | Return all saved searches for a user, newest first. |
+| `update_search(search_id, user_id, name, query, scope)` | Validate the new values, verify ownership, update the row, and return the updated record. |
+| `delete_search(search_id, user_id)` | Delete the row and return `True` only if it existed for that owner. |
 
 ### Usage
 
