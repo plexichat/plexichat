@@ -8,7 +8,7 @@ rate limited via the route rate-limit config ("POST /auth/verify-email",
 "POST /auth/resend-verification").
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from src.core.security.hardening import reject_control_characters
@@ -93,7 +93,9 @@ async def verify_email(body: VerifyEmailRequest) -> SuccessResponse:
         500: {"model": ErrorResponse, "description": "Internal server error"},
     },
 )
-async def resend_verification(body: ResendVerificationRequest) -> SuccessResponse:
+async def resend_verification(
+    body: ResendVerificationRequest, background_tasks: BackgroundTasks
+) -> SuccessResponse:
     """Request a fresh verification email.
 
     Enumeration-safe: the response is identical whether or not the address
@@ -108,12 +110,18 @@ async def resend_verification(body: ResendVerificationRequest) -> SuccessRespons
             detail={"error": {"code": 500, "message": "Auth module not available"}},
         )
 
-    try:
-        auth.resend_verification(body.email.strip())
-    except Exception as e:
-        # Never leak address state through the response; log for operators.
-        logger.warning(f"Verification resend failed for a requested address: {e}")
+    def _resend(email_str: str) -> None:
+        # Runs AFTER the response has been sent. An existing unverified
+        # address pays for a throttle query, token mint, DB writes and a
+        # synchronous SMTP send, while a missing/verified address only pays
+        # the dummy KDF; inline, that difference was measurable even though
+        # the body is uniform. Deferred, every request answers at once.
+        try:
+            auth.resend_verification(email_str)
+        except Exception as e:  # noqa: BLE001 - never leak address state
+            logger.warning(f"Verification resend failed for a requested address: {e}")
 
+    background_tasks.add_task(_resend, body.email.strip())
     return SuccessResponse(
         success=True,
         message=(
