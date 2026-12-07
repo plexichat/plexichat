@@ -51,7 +51,19 @@ class DatabaseTransactionMixin:
         conn = self._get_conn()
         if self.transaction_depth == 0:
             if self.type == "sqlite":
-                conn.execute("BEGIN")
+                # IMMEDIATE takes the write lock at BEGIN, where the busy
+                # handler (busy_timeout) applies. A deferred BEGIN that reads
+                # first and writes later cannot upgrade its snapshot once a
+                # sibling writer has committed: SQLite returns SQLITE_BUSY
+                # immediately and never invokes the busy handler, so even a
+                # 5s busy_timeout could not save such a transaction.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except Exception:
+                    # A failed BEGIN opened no transaction; hand the pooled
+                    # connection back instead of pinning it to this thread.
+                    self._release_conn()
+                    raise
             self.in_transaction = True
             self.transaction_depth = 1
             # Protect the just-opened transaction from idle reclaim even if it

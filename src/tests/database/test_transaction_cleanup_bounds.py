@@ -38,7 +38,7 @@ class _FakeConn:
     def execute(self, sql, *args, **kwargs):
         statement = str(sql).strip().upper()
         self.executed.append(statement)
-        if statement == "BEGIN":
+        if statement in ("BEGIN", "BEGIN IMMEDIATE"):
             self.in_transaction = True
         elif statement == "COMMIT":
             if self.commit_error is not None:
