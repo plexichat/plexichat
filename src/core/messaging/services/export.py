@@ -252,31 +252,48 @@ class TranscriptExportService(BaseService):
 
             # RATE LIMIT next, enforced BEFORE any generation work or file
             # creation so a rate-limited caller never produces an untracked
-            # plaintext file on disk. ID allocation, the count check, and
-            # the pending placeholder reservation all commit under ONE
-            # lock hold, so concurrent bursts cannot each pass the check
-            # before the others are recorded and cannot pick the same ID
-            # between generation and reservation (TOCTOU closed).
+            # plaintext file on disk.
+            #
+            # MULTI-WORKER: the budget must be spent in the SHARED limiter.
+            # Counting this process's ``_exports`` registry was a per-worker
+            # counter: the registry is hydrated from disk at most once, so a
+            # sibling worker's later exports are never observed and every
+            # worker got its own full hourly quota -- N x the configured limit
+            # under ``--scale backend=N``. ``check_rate_limit`` performs one
+            # atomic INCR+EXPIRE in the shared store, so the cap holds across
+            # the fleet. A limiter that cannot answer fails CLOSED rather than
+            # handing out an unbounded quota.
             min_interval = export_config.get("rate_limit", {}).get(
                 "requests_per_hour", 5
             )
-            self._hydrate()
+            try:
+                hourly_limit = int(min_interval)
+            except (TypeError, ValueError):
+                hourly_limit = 5
+            allowed = False
+            if hourly_limit > 0:
+                try:
+                    from src.core.database import check_rate_limit
+
+                    allowed, _remaining = check_rate_limit(
+                        f"transcript_export:{user_id}",
+                        min(hourly_limit, 1_000_000),
+                        3600,
+                    )
+                except Exception as exc:
+                    logger.error(f"Transcript export rate limiter failed: {exc}")
+                    allowed = False
+            # A non-positive configured limit keeps the old block-everything
+            # semantics instead of being silently widened to one per hour.
             with self._lock:
-                recent_count = sum(
-                    1
-                    for e in self._exports.values()
-                    if e.get("user_id") == str(user_id)
-                    and (e.get("created_at") or 0) > now - 3600
-                )
-                if recent_count >= min_interval:
+                export_id = self._new_export_id()
+                if not allowed:
                     rate_limited = True
                     # Untracked ID for the response only: never inserted,
                     # so a limited caller consumes no slot and leaves no
                     # entry behind.
-                    export_id = self._new_export_id()
                 else:
                     rate_limited = False
-                    export_id = self._new_export_id()
                     self._exports[export_id] = {
                         "export_id": export_id,
                         "user_id": str(user_id),
