@@ -58,15 +58,35 @@ class StateMixin(VoiceProtocol):
             raise UserNotInChannelError(f"User {user_id} is not in a voice channel")
 
         now = self._get_timestamp()
-        mute_val = 1 if deafened else state.self_mute
-        self._db.execute(
-            "UPDATE voice_states SET self_deaf = ?, self_mute = ?, last_activity = ? WHERE user_id = ?",
-            (1 if deafened else 0, mute_val, now, user_id),
-        )
+        # Deafen implies mute, but undeafen must NOT rewrite self_mute: the
+        # cached ``state`` above may predate a mute applied by a sibling
+        # worker (the lookup cache is per process, the row is shared), and
+        # writing its self_mute back would silently undo that mute. Only the
+        # deafen branch forces mute; the undeafen branch touches self_deaf
+        # alone so the shared mute bit is preserved whatever it is.
+        if deafened:
+            cursor = self._db.execute(
+                "UPDATE voice_states SET self_deaf = 1, self_mute = 1, "
+                "last_activity = ? WHERE user_id = ?",
+                (now, user_id),
+            )
+        else:
+            cursor = self._db.execute(
+                "UPDATE voice_states SET self_deaf = 0, last_activity = ? "
+                "WHERE user_id = ?",
+                (now, user_id),
+            )
         self._invalidate_voice_state(user_id)
 
+        # The row may have been removed by a sibling between the cached read
+        # and this write: report the documented membership error instead of
+        # asserting on the reloaded state.
+        if getattr(cursor, "rowcount", 1) == 0:
+            raise UserNotInChannelError(f"User {user_id} is not in a voice channel")
+
         result = self.get_voice_state(user_id)
-        assert result is not None
+        if result is None:
+            raise UserNotInChannelError(f"User {user_id} is not in a voice channel")
         return result
 
     def set_streaming(self, user_id: SnowflakeID, streaming: bool) -> VoiceState:
