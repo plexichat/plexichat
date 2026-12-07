@@ -226,3 +226,46 @@ class TestSignedAttachmentAccess:
         resp = test_client.get(signed.url)
 
         assert resp.status_code == 401, resp.text
+
+    def test_uid_bound_signature_denies_when_access_check_errors(
+        self,
+        attachment_media_dir,
+        test_client,
+        db,
+        media_manager,
+        auth_manager,
+        monkeypatch,
+    ):
+        """An errored per-file access check must deny, never grant.
+
+        For a uid-bound signature the per-file check is the *only*
+        authorization applied after the HMAC verifies (``is_signed`` skips
+        the bearer-auth and IDOR blocks below). The check used to sit in a
+        broad ``except Exception`` that merely logged, so a transient DB
+        error inside ``check_file_access`` left ``is_signed`` True and served
+        the file to a caller whose access may have been revoked. Fail closed:
+        an exception from the check is a denial, exactly like ``False``.
+        """
+        user, token = _register_and_login(auth_manager)
+        filename, file_id = _upload_attachment(media_manager, db, user.id)
+
+        signed = media_manager.sign_url(
+            file_id,
+            user_id=user.id,
+            url=f"{ATTACHMENTS_URL}/{filename}",
+            expires_in=600,
+        )
+
+        from src.core.media.manager import MediaManager
+
+        def _raise(*_args, **_kwargs):
+            raise RuntimeError("media metadata store unavailable")
+
+        # The attachment route resolves the manager instance through
+        # ``src.api.get_media()``, so patch the class method rather than the
+        # module-level convenience wrapper.
+        monkeypatch.setattr(MediaManager, "check_file_access", _raise)
+
+        resp = test_client.get(signed.url, headers={"Authorization": f"Bearer {token}"})
+
+        assert resp.status_code == 403, resp.text

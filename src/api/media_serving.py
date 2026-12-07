@@ -404,27 +404,23 @@ def register_attachment_route(app: FastAPI) -> None:
                     # unexpired URL. Intentionally public assets carry no
                     # uid and keep working anonymously.
                     signed_uid_raw = _signed_uid_from_query(request.url.query)
-                    if (
-                        is_signed
-                        and signed_uid_raw
-                        and current_user_id is not None
-                        and int(signed_uid_raw) == int(current_user_id)
-                    ):
+                    if signed_uid_raw:
+                        # verify_url() already proved that current_user_id
+                        # matches the signed uid. Re-derive the match here with
+                        # the same first-value query semantics, and fail closed
+                        # if the two ever disagree: the comparison below is
+                        # what decides whether the per-file check runs at all.
                         try:
-                            admin_mod = api_module.get_admin()
-                            privileged = False
-                            if admin_mod and token:
-                                privileged = _admin_session_is_authoritative(
-                                    token, admin_mod
-                                )
-                        except Exception:
-                            privileged = False
-                        if not privileged and not media.check_file_access(
-                            filename, int(current_user_id)
-                        ):
+                            uid_matches = current_user_id is not None and int(
+                                signed_uid_raw
+                            ) == int(current_user_id)
+                        except (TypeError, ValueError):
+                            uid_matches = False
+                        if not uid_matches:
                             logger.warning(
-                                f"Signed URL uid match but per-file access denied: "
-                                f"file={filename}, user={current_user_id}"
+                                f"Signed URL uid mismatch after verification: "
+                                f"file={filename}, signed_uid={signed_uid_raw}, "
+                                f"current_user={current_user_id}"
                             )
                             raise HTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
@@ -435,6 +431,56 @@ def register_attachment_route(app: FastAPI) -> None:
                                     }
                                 },
                             )
+
+                        try:
+                            admin_mod = api_module.get_admin()
+                            privileged = bool(
+                                admin_mod
+                                and token
+                                and _admin_session_is_authoritative(token, admin_mod)
+                            )
+                        except Exception:
+                            privileged = False
+
+                        if not privileged:
+                            # SECURITY (fail closed): for a uid-bound
+                            # signature this check is the ONLY authorization
+                            # applied after the HMAC verifies -- ``is_signed``
+                            # skips both the bearer-auth and the IDOR blocks
+                            # below. It used to run inside the broad handler
+                            # that only logs, so a transient database error
+                            # (locked/timeout) left ``is_signed`` True and
+                            # served the file to a caller whose access may
+                            # have been revoked. An exception is a denial,
+                            # exactly like a False return.
+                            try:
+                                access_granted = bool(
+                                    media.check_file_access(
+                                        filename, int(current_user_id)
+                                    )
+                                )
+                            except Exception as access_error:
+                                logger.warning(
+                                    f"Signed URL per-file access check errored; "
+                                    f"denying: file={filename}, "
+                                    f"user={current_user_id}: {access_error}"
+                                )
+                                access_granted = False
+
+                            if not access_granted:
+                                logger.warning(
+                                    f"Signed URL uid match but per-file access denied: "
+                                    f"file={filename}, user={current_user_id}"
+                                )
+                                raise HTTPException(
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                    detail={
+                                        "error": {
+                                            "code": 403,
+                                            "message": "Access denied to this file",
+                                        }
+                                    },
+                                )
                     logger.debug(f"Access granted via signed URL: {filename}")
             except HTTPException:
                 raise
