@@ -742,6 +742,30 @@ COMMITTED_FIX_MARKERS: tuple[CommittedFixMarker, ...] = (
             "stale staged copy restoring the bare return is caught."
         ),
     ),
+    # fbe5e33b (private-index CAS land, lane S65): get_permissions_batch
+    # applied member-targeted channel overrides by channel id for a user who
+    # was no longer a member, so a kicked member kept a private channel's
+    # channels.view grant and the batch re-warmed the shared
+    # perms:{user}:{server}:{channel} tier with it. The reflog enumeration
+    # surfaces this land through a worktree-creation HEAD entry, so pin the
+    # membership fail-closed guard it introduced.
+    CommittedFixMarker(
+        key="fbe5e33b-permission-batch-nonmember-override-fail-closed",
+        path="src/core/servers/handlers/roles/permissions.py",
+        marker=(
+            "        # get_permissions: no membership (or ownership) -> no permissions.\n"
+            "        if not self.manager._is_member(server_id, user_id):\n"
+            "            return {}"
+        ),
+        why=(
+            "fbe5e33b: get_permissions_batch mirrors the single-channel "
+            "membership boundary before applying channel overrides; a stale "
+            "staged copy skips it for a removed member and re-applies their "
+            "member-targeted srv_channel_overrides rows by channel id, keeping "
+            "the private channel's channels.view grant and re-warming the "
+            "shared perms:{user}:{server}:{channel} tier with it"
+        ),
+    ),
     CommittedFixMarker(
         key="ced42c1a-assign-role-owner-recheck",
         path="src/core/servers/handlers/roles/assignments.py",
