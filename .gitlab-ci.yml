@@ -162,9 +162,10 @@ supplychain:config_drift:
     - if: '$RUN_LIVE_SMOKE != "1"'
   # The check parses the committed config, and the slim image carries no
   # third-party packages: without PyYAML the job died on
-  # ``ModuleNotFoundError: No module named 'yaml'`` before checking anything.
+  # ``ModuleNotFoundError: No module named 'yaml'`` before checking anything,
+  # and the config snapshot pulls in utils.logger, which needs zstandard.
   before_script:
-    - pip install --no-cache-dir "pyyaml==6.0.3"
+    - pip install --no-cache-dir "pyyaml==6.0.3" "zstandard==0.25.0"
   script:
     - python .ci/tooling/check_config_drift.py
   allow_failure: false

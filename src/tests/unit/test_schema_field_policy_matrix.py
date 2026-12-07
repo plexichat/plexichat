@@ -61,8 +61,6 @@ POLICY_MATRIX_BASELINE = frozenset(
         # the ui_text policy rejects as HTML metacharacters. Each of these is
         # length-capped, control-character-rejected by its service, and escaped
         # when rendered, so UIText would refuse ordinary sentences.
-        "src.api.routes.features.snippets.SnippetCreateRequest.name",
-        "src.api.routes.features.snippets.SnippetUpdateRequest.name",
     }
 )
 

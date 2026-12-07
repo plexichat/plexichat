@@ -8,9 +8,10 @@ somebody else answers the same 404 as a missing one.
 from typing import Optional
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import src.api as api
+from src.core.security.hardening import HardeningViolation, reject_control_characters
 from src.api.middleware.authentication import get_current_user, TokenInfo
 from src.api.schemas.common import ErrorResponse
 from src.api.routes.users.helpers import require_user_token
@@ -33,6 +34,17 @@ class SnippetCreateRequest(BaseModel):
         max_length=SnippetService.MAX_NAME_LENGTH,
         description="Short display name for the snippet",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        # Control-character gate only: a snippet name is free text and
+        # legitimately contains apostrophes, which the ui_text policy rejects.
+        try:
+            return reject_control_characters(value, "name")
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
+
     content: str = Field(
         ...,
         min_length=1,
@@ -48,6 +60,18 @@ class SnippetUpdateRequest(BaseModel):
         max_length=SnippetService.MAX_NAME_LENGTH,
         description="New display name",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: Optional[str]) -> Optional[str]:
+        # Same control-character gate as creation; None means "leave as is".
+        if value is None:
+            return value
+        try:
+            return reject_control_characters(value, "name")
+        except HardeningViolation as exc:
+            raise ValueError(str(exc)) from exc
+
     content: Optional[str] = Field(
         None,
         min_length=1,

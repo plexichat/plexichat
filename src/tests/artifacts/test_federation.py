@@ -182,7 +182,7 @@ class _ScriptedClient:
     def __exit__(self, *a):
         return False
 
-    def post(self, url, content=None, headers=None, extensions=None):
+    def post(self, url, content=None, headers=None, extensions=None, **kwargs):
         self.calls.append(
             {
                 "url": url,
