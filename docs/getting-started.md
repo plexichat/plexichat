@@ -91,7 +91,7 @@ It writes to `~/.plexichat/config/config.yaml` (preferred) or `<repo>/config/con
 | `valkey.enabled` | `false` | Enable for multi-worker deployments |
 | `docs.path` | `/docs/api` | Narrative documentation portal |
 | `api.docs_url` / `redoc_url` / `openapi_url` | `/docs` / `/redoc` / `/openapi.json` | Interactive and machine-readable API docs |
-| `tls.enabled` | `false` | TLS certificate paths default to `~/.plexichat/certs/` |
+| `tls.enabled` | `false` | TLS certificate paths default to `$XDG_CONFIG_HOME/plexichat/certs/` (`~/.plexichat/config/certs/` for a legacy install) |
 | `admin_ui.path` | `/admin` | Admin UI mount path |
 
 These values come from `src/config_defaults.py`.
