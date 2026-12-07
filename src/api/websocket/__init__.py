@@ -322,6 +322,44 @@ def _get_worker_id() -> str:
     return "unknown"
 
 
+# Attributes a pub/sub message object may expose its payload under.
+# ``glide_sync.PubSubMsg`` (the object the listener's dedicated client
+# returns) uses ``message``; older wrappers and test doubles used
+# ``payload``. ``str(msg)`` is only a last resort for a bare value: for a
+# PubSubMsg it is the dataclass repr, not the payload, and feeding that repr
+# to the bounded envelope decoder silently dropped EVERY cross-worker event.
+_PUBSUB_PAYLOAD_ATTRS = ("message", "payload")
+
+
+def _pubsub_message_text(msg: Any) -> Optional[str]:
+    """Return the UTF-8 payload text of one pub/sub message, or ``None``.
+
+    Fail closed on an undecodable payload: the caller skips the message
+    rather than handing the envelope decoder a non-JSON repr.
+    """
+    for attr in _PUBSUB_PAYLOAD_ATTRS:
+        raw = getattr(msg, attr, None)
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            try:
+                return bytes(raw).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        if isinstance(raw, str):
+            return raw
+    if isinstance(msg, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(msg).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(msg, str):
+        return msg
+    if msg is None:
+        return None
+    # Preserve the historical behaviour for custom message objects that only
+    # define ``__str__``; the decoder still rejects a non-JSON result.
+    return str(msg)
+
+
 # Resource ids that identify one piece of state on the bus. The ordering key
 # deliberately omits the event type: a delayed ARTIFACT_DELETE must be compared
 # with a newer ARTIFACT_CREATE for the SAME artifact, not filed under a
@@ -542,11 +580,17 @@ async def _cross_worker_poll_loop() -> None:
             while not _cross_worker_stop.is_set():
                 msg = pubsub_client.try_get_pubsub_message()
                 if msg is not None:
-                    try:
-                        raw = msg.payload if hasattr(msg, "payload") else str(msg)
-                        await _handle_cross_worker_message(raw)
-                    except Exception:
-                        logger.debug("Cross-worker: failed to handle message")
+                    # GLIDE's PubSubMsg carries the payload in ``message``;
+                    # reading only ``payload`` (or falling back to the repr)
+                    # made the bounded envelope decoder reject every event.
+                    raw = _pubsub_message_text(msg)
+                    if raw is None:
+                        logger.debug("Cross-worker: unreadable pub/sub payload")
+                    else:
+                        try:
+                            await _handle_cross_worker_message(raw)
+                        except Exception:
+                            logger.debug("Cross-worker: failed to handle message")
                 else:
                     await asyncio.sleep(_POLL_INTERVAL_SEC)
 
