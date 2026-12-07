@@ -1425,6 +1425,7 @@
     "src/tests/migrations/test_003_srv_members_is_temporary.py": 1,
     "src/tests/migrations/test_032_custom_status_emoji.py": 0,
     "src/tests/migrations/test_emergency_override_single_use.py": 0,
+    "src/tests/migrations/test_fresh_upgrade_and_series_integrity.py": 1,
     "src/tests/migrations/test_m3_depends_gate.py": 0,
     "src/tests/migrations/test_m5_sql_safety.py": 1,
     "src/tests/migrations/test_manager.py": 0,
