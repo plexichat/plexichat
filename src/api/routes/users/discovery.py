@@ -78,6 +78,52 @@ def _normalized_username(raw: object) -> str:
     return cleaned
 
 
+def _blocked_between(viewer_id: int, target_id: int) -> bool:
+    """Whether a two-way block hides ``target_id`` from ``viewer_id``.
+
+    Mirrors the profile read gate (``features.profiles._is_blocked_between``)
+    and the core user search filter: the union of "I blocked them" and "they
+    blocked me" is a hard visibility deny. Exact-username discovery resolves
+    accounts through ``auth.get_user_by_username`` directly, so without this
+    gate it stayed the one user-lookup path that surfaced a blocked
+    counterparty.
+
+    Fails closed when the authoritative lookup errors (no proof of an
+    unblocked pair = deny). A deployment with no relationships module keeps
+    the previous behaviour because there is no block source to consult.
+    """
+    relationships = api.get_relationships()
+    if not relationships:
+        return False
+    # The relationships facade is importable before it is configured; an
+    # unconfigured module is "no block source", not a failed lookup. A
+    # configured module that errors below still fails closed.
+    available = getattr(relationships, "is_setup", None)
+    if callable(available):
+        try:
+            if not available():
+                return False
+        except Exception as e:
+            logger.debug(f"Block source availability check failed: {e}")
+            return True
+    checker = getattr(relationships, "is_blocked_by_either", None)
+    if callable(checker):
+        try:
+            return bool(checker(viewer_id, target_id))
+        except Exception as e:
+            logger.debug(f"Block lookup failed for {viewer_id}/{target_id}: {e}")
+            return True
+    # Minimal/alternate relationship objects may only expose the block sets.
+    lookup = getattr(relationships, "get_all_blocked_ids", None)
+    if callable(lookup):
+        try:
+            return int(target_id) in {int(uid) for uid in lookup(viewer_id)}
+        except Exception as e:
+            logger.debug(f"Block-set lookup failed for {viewer_id}: {e}")
+            return True
+    return False
+
+
 class DiscoveryMixin:
     async def search_user_by_username(
         self,
@@ -117,6 +163,19 @@ class DiscoveryMixin:
         try:
             user = auth.get_user_by_username(username)
             if not user:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": 404, "message": "User not found"}},
+                )
+            # A two-way block is a hard visibility deny, exactly as it is in
+            # the core user search and profile read gates. Answer with the
+            # same generic 404 as a missing account so this endpoint cannot be
+            # used as a block-status oracle.
+            if _blocked_between(current_user.user_id, int(user.id)):
+                logger.debug(
+                    f"User {current_user.user_id} searched a blocked user; "
+                    "returning generic not-found"
+                )
                 raise HTTPException(
                     status_code=404,
                     detail={"error": {"code": 404, "message": "User not found"}},
