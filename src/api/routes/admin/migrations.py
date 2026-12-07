@@ -650,27 +650,37 @@ async def run_migration(
                 detail=f"Cannot run migration: {can_run_reason}",
             )
 
-        # Run migration
-        result = manager.apply_migration(version, dry_run=body.dry_run)
-
         # Running a migration is one of the most destructive admin actions.
         # A logger line is not a durable, queryable audit row: record the
-        # execution in the shared admin audit sink. The actor is the admin
-        # resolved by the permission gate (validated session), never a value
-        # supplied by the caller.
-        log_admin_mutation(
+        # attempt in the shared admin audit sink BEFORE executing. The actor
+        # is the admin resolved by the permission gate (validated session),
+        # never a value supplied by the caller. Audit first and fail closed:
+        # log_admin_mutation reports a failed write through its return value,
+        # and a migration that mutated the schema without an audit row (or
+        # crashed half-way with none) is exactly the "mutated-but-un-audited"
+        # state the database router already refuses. This also leaves a row
+        # when apply_migration raises.
+        audited = log_admin_mutation(
             request,
             admin_user,
             "migrations.run",
             "migration",
             int(version),
-            {
-                "version": version,
-                "dry_run": body.dry_run,
-                "success": bool(result.get("success")),
-                "execution_time_ms": result.get("execution_time_ms"),
-            },
+            {"version": version, "dry_run": body.dry_run},
         )
+        if not audited:
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Audit log write failed; migration refused",
+                    }
+                },
+            )
+
+        # Run migration
+        result = manager.apply_migration(version, dry_run=body.dry_run)
 
         logger.info(
             f"Migration {version} executed by admin {admin_user} (dry_run={body.dry_run})"
@@ -741,11 +751,11 @@ async def rollback_migration(
                 detail="Cannot rollback irreversible migration",
             )
 
-        result = manager.rollback_migration(version)
-
-        # Rollback is equally destructive and must leave the same durable
-        # trail. Bind the actor to the permission-gated admin id.
-        log_admin_mutation(
+        # Same fail-closed audit as run_migration: a rollback is equally
+        # destructive, so the durable row is written before the schema changes
+        # and a failed audit write refuses the rollback. Bind the actor to the
+        # permission-gated admin id.
+        audited = log_admin_mutation(
             request,
             admin_user,
             "migrations.rollback",
@@ -753,6 +763,18 @@ async def rollback_migration(
             int(version),
             {"version": version},
         )
+        if not audited:
+            raise HTTPException(
+                status_code=http_status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": {
+                        "code": 500,
+                        "message": "Audit log write failed; migration refused",
+                    }
+                },
+            )
+
+        result = manager.rollback_migration(version)
 
         logger.info(f"Migration {version} rolled back by admin {admin_user}")
 
