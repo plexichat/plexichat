@@ -111,14 +111,30 @@ class MessageRepository(BaseRepository[Message]):
         )
 
     def get_batch_by_ids(self, msg_ids: List[SnowflakeID]) -> List[Dict[str, Any]]:
-        """Get multiple messages by ID."""
+        """Get multiple messages by ID (bounded IN chunks).
+
+        Callers hand this an arbitrary id list (the status/reader batch
+        services forward their request ids straight through), so one
+        ``IN (?,?,...)`` statement could exceed the SQLite/PostgreSQL
+        bind-parameter ceiling. Split into ``_MAX_BULK_CHUNK`` slices: the
+        union of the per-chunk rows is the same result set as the single
+        statement because every id belongs to exactly one chunk.
+        """
         if not msg_ids:
             return []
-        in_clause, params = self._build_in_clause(msg_ids)
-        return self._fetch_all(
-            "SELECT * FROM msg_messages WHERE id IN {ids}".format(ids=in_clause),
-            params,
-        )
+        rows: List[Dict[str, Any]] = []
+        for start in range(0, len(msg_ids), _MAX_BULK_CHUNK):
+            chunk = msg_ids[start : start + _MAX_BULK_CHUNK]
+            in_clause, params = self._build_in_clause(chunk)
+            rows.extend(
+                self._fetch_all(
+                    "SELECT * FROM msg_messages WHERE id IN {ids}".format(
+                        ids=in_clause
+                    ),
+                    params,
+                )
+            )
+        return rows
 
     @cached(ttl=60, prefix="messages_list")
     def get_by_conversation(
