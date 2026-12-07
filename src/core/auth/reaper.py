@@ -19,6 +19,19 @@ from .gateway_revocation import close_user_gateway_connections
 # sweep (``DSARHarvester._expired_export_path_is_safe``) applies the same rule.
 _DSAR_EXPORT_NAME = re.compile(r"dsar_(\d+)\.(?:json|zip)\Z")
 
+# Stale auth-session rows are erased only after a grace window: revocation
+# paths capture the ids they just revoked and read them back to close gateway
+# sockets, so a concurrent sweep must never delete a row that a recent
+# revocation is still working with. Seven days also matches the default idle
+# session lifetime (``sessions.expire_hours: 168``), so a row whose expiry is
+# older than this cannot be a live credential under any default.
+_SESSION_CLEANUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+# Bound the work per harvest cycle. On a first run over a large backlog an
+# unbounded DELETE would hold the reaper (and its write lock) for an
+# unpredictable time; later cycles drain the rest.
+_SESSION_CLEANUP_BATCH = 500
+_SESSION_CLEANUP_MAX_BATCHES = 20
+
 
 def _dsar_export_path_is_bound_to_request(request: dict) -> bool:
     """False when the object name names a request other than this row's own.
@@ -276,6 +289,7 @@ class AccountReaper:
         # Clean up expired auth artifacts and Suite download tickets.
         self._cleanup_passkey_challenges()
         self._cleanup_ws_tickets()
+        self._cleanup_auth_sessions()
         self._cleanup_suite_tickets()
 
         # Find users ready for purge
@@ -356,6 +370,51 @@ class AccountReaper:
             # The table may not exist on older databases; pruning is
             # best-effort and expired tickets are rejected on read anyway.
             logger.debug(f"Reaper: WS ticket cleanup skipped: {e}")
+
+    def _cleanup_auth_sessions(self):
+        """Purge auth-session rows that can no longer authenticate.
+
+        ``auth_sessions`` gains a row per login and nothing ever removes them:
+        logout/revocation and the per-user session cap only set
+        ``revoked = 1``, so expired and revoked rows accumulate for the life
+        of the deployment, together with their encrypted IP/User-Agent. Every
+        consumer already rejects both states (the verifier, refresh, rotation
+        and gateway-ticket paths all re-check expiry and ``revoked``), so the
+        rows are dead weight -- and retaining personal data past its purpose
+        is exactly what the deletion machinery exists to avoid.
+
+        Only rows whose ``expires_at`` is already past the retention window
+        are removed. A row that is merely revoked keeps its (possibly future)
+        expiry until that passes, so a revocation in flight -- which reads the
+        ids back to close cross-worker sockets -- always still sees its rows.
+        """
+        try:
+            cutoff = int(time.time() * 1000) - _SESSION_CLEANUP_RETENTION_MS
+            removed_total = 0
+            for _ in range(_SESSION_CLEANUP_MAX_BATCHES):
+                result = self._db.execute(
+                    "DELETE FROM auth_sessions WHERE id IN ("
+                    "SELECT id FROM auth_sessions WHERE expires_at < ? "
+                    "ORDER BY id LIMIT ?)",
+                    (cutoff, _SESSION_CLEANUP_BATCH),
+                )
+                removed = getattr(result, "rowcount", 0) or 0
+                removed_total += removed
+                # A short batch means the backlog is drained.
+                if removed < _SESSION_CLEANUP_BATCH:
+                    break
+            if removed_total > 0:
+                # A warm ``token_verify`` verdict would otherwise keep a
+                # purged row authenticating for its short TTL: drop it after
+                # the write, like every other session-state change.
+                invalidate_pattern("token_verify:*")
+                logger.debug(
+                    f"Reaper: Cleaned up {removed_total} stale auth session(s)"
+                )
+        except Exception as e:
+            # Best-effort: stale rows are still rejected on read, so a failed
+            # sweep only costs space until the next cycle.
+            logger.debug(f"Reaper: auth session cleanup skipped: {e}")
 
     def _cleanup_suite_tickets(self):
         """Remove redeemed/expired PlexiStash tickets when Suite is installed."""
