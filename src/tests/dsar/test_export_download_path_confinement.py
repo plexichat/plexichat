@@ -110,3 +110,30 @@ def test_download_still_serves_in_store_export(export_env):
     result = _download(_row(rid, rel))
     assert result is not None
     assert result["storage_path"] == rel
+
+
+def test_expired_download_does_not_delete_path_outside_export_root(
+    export_env, tmp_path, monkeypatch
+):
+    """The expiry branch scrubs before the download getter's confinement check.
+
+    ``dsar_requests.storage_path`` is untrusted (shared table), and the
+    scrub's legacy absolute-path fallback removes whatever path the row
+    names. An expired row pointing outside the export root must not be
+    scrubbed from a download request.
+    """
+    from src.core.dsar.manager import DSARManager
+
+    victim = tmp_path / "victim.json"
+    victim.write_text("secret")
+    row = _row(9400000006, str(victim))
+    row["expires_at"] = int(time.time()) - 60
+
+    class _NoAudit:
+        def log_deletion_event(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(DSARManager, "_get_audit_log", lambda self: _NoAudit())
+
+    assert _download(row) is None
+    assert victim.exists()

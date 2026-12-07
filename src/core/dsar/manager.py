@@ -442,7 +442,21 @@ class DSARManager:
             # Expired DSAR exports accumulate forever on disk and
             # are a compliance time-bomb. We must scrub the file
             # atomically with the status flip.
-            self._scrub_export_files(request)
+            #
+            # ``storage_path`` is untrusted (shared table) and the scrub's
+            # legacy absolute-path fallback removes the stored path
+            # verbatim, so apply the same confinement + id-binding rule the
+            # download itself uses BEFORE deleting anything: an expired row
+            # must never turn a download request into deletion of an
+            # arbitrary host file or of another subject's export.
+            if self._download_export_path_is_safe(request):
+                self._scrub_export_files(request)
+            else:
+                logger.warning(
+                    f"DSAR: refusing to scrub expired export for request "
+                    f"{request_id}: storage_path escapes the export root or "
+                    f"is not bound to this request id"
+                )
             self._db.execute(
                 "UPDATE dsar_requests SET status = 'expired' WHERE id = ?",
                 (request_id,),
