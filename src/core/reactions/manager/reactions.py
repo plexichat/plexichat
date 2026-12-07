@@ -104,6 +104,26 @@ def _reactor_present(reactors, user_id) -> bool:
     return index < len(reactors) and reactors[index] == user_id
 
 
+def _parse_reactor_ids(aggregated) -> List[int]:
+    """Split a database-concatenated reactor id list into integers.
+
+    The grouped aggregate returns one text value per emoji group
+    (``GROUP_CONCAT`` on SQLite, ``STRING_AGG`` on PostgreSQL) rather than one
+    row per reactor.  Legacy non-numeric ids are skipped -- exactly what the
+    old per-row hydration did -- so a corrupt value can never become a viewer
+    identity.
+    """
+    if aggregated is None:
+        return []
+    parsed = []
+    for token in str(aggregated).split(","):
+        try:
+            parsed.append(int(token))
+        except (TypeError, ValueError):
+            continue
+    return parsed
+
+
 def _is_genuine_conversation_owner(owner_id, user_id) -> bool:
     """Only a genuine ``int`` owner id from the authoritative row proves ownership.
 
@@ -842,15 +862,27 @@ class ReactionOpsMixin(ReactionProtocol):
         (see :func:`_compact_reactor_ids`) rather than a list of Python ints:
         this is a 4-5x smaller footprint per reactor and lets every viewer's
         block/``me`` overlay binary-search instead of scanning every reactor.
+
+        The database groups the rows (one row per message/emoji group) and
+        concatenates each group's reactor ids, instead of shipping one row per
+        reactor through the driver: a page of 100 messages easily carries tens
+        of thousands of reaction rows but at most a few dozen groups per
+        message, and the per-row dict hydration dominated the load.
         """
         placeholders = ",".join("?" * len(message_ids))
+        reactor_ids = (
+            "STRING_AGG(CAST(r.user_id AS TEXT), ',')"
+            if getattr(self._db, "type", "") == "postgres"
+            else "GROUP_CONCAT(r.user_id)"
+        )
         query = f"""/* reaction_aggregate_base */
                     SELECT r.message_id, r.emoji, r.is_custom, r.custom_emoji_id, e.url,
-                           r.user_id
+                           {reactor_ids} AS reactor_ids
                     FROM react_reactions r
                     LEFT JOIN react_custom_emoji e ON r.custom_emoji_id = e.id
                     WHERE r.message_id IN ({placeholders})
-                    ORDER BY r.message_id, r.created_at, r.user_id"""
+                    GROUP BY r.message_id, r.emoji, r.is_custom, r.custom_emoji_id, e.url
+                    ORDER BY r.message_id, MIN(r.created_at)"""
 
         base: Dict[int, Dict[tuple, Dict[str, Any]]] = {mid: {} for mid in message_ids}
         for row in self._db.fetch_all(query, tuple(message_ids)):
@@ -864,29 +896,15 @@ class ReactionOpsMixin(ReactionProtocol):
                 row["custom_emoji_id"],
                 row.get("url"),
             )
-            entry = base[msg_id].get(key)
-            if entry is None:
-                entry = {
-                    "emoji": row["emoji"],
-                    "is_custom": bool(row["is_custom"]),
-                    "custom_emoji_id": row["custom_emoji_id"],
-                    "url": row.get("url"),
-                    "user_ids": [],
-                }
-                base[msg_id][key] = entry
-            # Reactor ids are stored as integers; tolerate legacy string ids
-            # the same way the two-way block comparison does, but never let a
-            # non-numeric value become a viewer identity below.
-            try:
-                uid = int(row["user_id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            entry["user_ids"].append(uid)
-        # Sort and compact once per page; every viewer overlay then binary
-        # searches these ids instead of re-scanning them.
-        for entries in base.values():
-            for entry in entries.values():
-                entry["user_ids"] = _compact_reactor_ids(entry["user_ids"])
+            base[msg_id][key] = {
+                "emoji": row["emoji"],
+                "is_custom": bool(row["is_custom"]),
+                "custom_emoji_id": row["custom_emoji_id"],
+                "url": row.get("url"),
+                "user_ids": _compact_reactor_ids(
+                    _parse_reactor_ids(row["reactor_ids"])
+                ),
+            }
         return base
 
     def get_reactions_batch(
