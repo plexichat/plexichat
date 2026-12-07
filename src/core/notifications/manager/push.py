@@ -259,27 +259,94 @@ class PushMixin(NotificationProtocol):
             )
             return []
 
-        allowed = []
-        for n in notifications:
-            sid = getattr(n, "server_id", None)
-            cid = getattr(n, "channel_id", None)
-            if sid is None or cid is None:
-                allowed.append(n)
-                continue
-            try:
-                if has_permission(n.user_id, sid, "channels.view", cid):
-                    allowed.append(n)
-                else:
-                    logger.debug(
-                        f"Suppressing push for {n.user_id}: no live "
-                        f"channels.view on channel {cid}"
+        # Live re-check N+1: a role/@everyone fan-out hands this filter up to
+        # PUSH_DELIVERY_BATCH_LIMIT notifications, and the loop below asked
+        # ``has_permission`` once per recipient -- on a cold permission
+        # snapshot each call re-reads the owner, member, role and override
+        # rows. The servers module already exposes a set-based resolver with
+        # documented verdict parity (the same helper the notification create
+        # and websocket fan-outs use), so group the scoped rows by
+        # (server, channel) and resolve each group in ONE bounded pass. A
+        # recipient whose verdict cannot be resolved stays excluded, exactly
+        # as the per-user fail-closed rule did.
+        bulk_view = getattr(servers, "get_channel_view_user_ids", None)
+        allowed_flags = [False] * len(notifications)
+        if callable(bulk_view):
+            groups: Dict[Any, list] = {}
+            for index, n in enumerate(notifications):
+                sid = getattr(n, "server_id", None)
+                cid = getattr(n, "channel_id", None)
+                if sid is None or cid is None:
+                    allowed_flags[index] = True
+                    continue
+                groups.setdefault((sid, cid), []).append((index, n))
+
+            for (sid, cid), entries in groups.items():
+                # Only genuine integer ids enter the bulk query; a bool/str
+                # recipient could be int-laundered onto another principal's
+                # verdict, so such an entry stays denied.
+                candidate_ids = []
+                seen_ids = set()
+                for _index, n in entries:
+                    uid = n.user_id
+                    if (
+                        isinstance(uid, int)
+                        and not isinstance(uid, bool)
+                        and uid not in seen_ids
+                    ):
+                        seen_ids.add(uid)
+                        candidate_ids.append(uid)
+                permitted = set()
+                if candidate_ids:
+                    try:
+                        raw = bulk_view(candidate_ids, sid, cid)
+                        permitted = {
+                            uid
+                            for uid in cast(Any, raw)
+                            if isinstance(uid, int) and not isinstance(uid, bool)
+                        }
+                    except Exception as e:
+                        # Fail closed for the whole group: without an
+                        # authoritative answer none of its recipients is
+                        # proven to still hold channels.view.
+                        logger.debug(
+                            "Batched push recipient access check failed for "
+                            f"channel {cid} (failing closed): {e}"
+                        )
+                        permitted = set()
+                for index, n in entries:
+                    uid = n.user_id
+                    if (
+                        isinstance(uid, int)
+                        and not isinstance(uid, bool)
+                        and uid in permitted
+                    ):
+                        allowed_flags[index] = True
+                    else:
+                        logger.debug(
+                            f"Suppressing push for {uid}: no live "
+                            f"channels.view on channel {cid}"
+                        )
+        else:
+            # Legacy/stub authority without the bulk API: keep the exact
+            # per-recipient gate.
+            for index, n in enumerate(notifications):
+                sid = getattr(n, "server_id", None)
+                cid = getattr(n, "channel_id", None)
+                if sid is None or cid is None:
+                    allowed_flags[index] = True
+                    continue
+                try:
+                    allowed_flags[index] = bool(
+                        has_permission(n.user_id, sid, "channels.view", cid)
                     )
-            except Exception as e:
-                logger.debug(
-                    f"Push recipient access check failed for "
-                    f"{getattr(n, 'user_id', '?')}: {e}"
-                )
-        return allowed
+                except Exception as e:
+                    logger.debug(
+                        f"Push recipient access check failed for "
+                        f"{getattr(n, 'user_id', '?')}: {e}"
+                    )
+
+        return [n for index, n in enumerate(notifications) if allowed_flags[index]]
 
     def _get_push_sender_names(self, author_ids) -> dict:
         """Resolve author display names for a batch in bounded IN reads."""
