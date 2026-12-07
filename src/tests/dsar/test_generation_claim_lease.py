@@ -91,8 +91,32 @@ class _GenerationDB:
             return _Cursor(0)
 
         if "set status = 'failed'" in text:
-            token = params[-1]
-            if self.row["status"] == "generating" and self.row["claim_token"] == token:
+            if "status in ('approved', 'pending')" in text:
+                # Harvest's outer failure handler: only an unclaimed queued
+                # row may be failed.
+                if (
+                    self.row["id"] == params[-1]
+                    and self.row["status"] in ("approved", "pending")
+                    and self.row.get("claim_token") is None
+                ):
+                    self.row.update(status="failed")
+                    return _Cursor(1)
+                return _Cursor(0)
+            if "claim_token" in text:
+                # Owner-guarded failure from the generation path: only the
+                # worker still holding the claim may resolve the row.
+                token = params[-1]
+                if (
+                    self.row["status"] == "generating"
+                    and self.row["claim_token"] == token
+                ):
+                    self.row.update(status="failed", claim_token=None)
+                    return _Cursor(1)
+                return _Cursor(0)
+            # Legacy unguarded failure handler in ``harvest``: it targets the
+            # row by id alone. Model that faithfully so a regression test can
+            # observe it clobbering a sibling's claim.
+            if self.row["id"] == params[-1]:
                 self.row.update(status="failed", claim_token=None)
                 return _Cursor(1)
             return _Cursor(0)
@@ -247,6 +271,32 @@ def test_late_worker_cannot_complete_a_reclaimed_row(monkeypatch):
         params[1] for sql, params in db.executed if "set status = 'generating'" in sql
     )
     assert _Generator.deleted == [f"exports/{late_token}.json"]
+
+
+def test_harvest_failure_handler_cannot_clobber_a_reclaimed_row(monkeypatch):
+    """The outer failure handler must not fail a sibling's live claim.
+
+    ``_process_request`` re-raises after its own token-guarded failure write,
+    so ``harvest``'s except block runs too. That handler used a bare
+    ``UPDATE ... WHERE id = ?``: a worker whose lease had lapsed could flip a
+    sibling's 'generating' row to 'failed', after which the sibling's
+    token-guarded completion matched nothing and the export it had just
+    produced was discarded. Only an unclaimed queued row may be failed.
+    """
+    db = _GenerationDB(_row(status="approved", claimed_at=None, claim_token=None))
+    harvester = _harvester(db)
+
+    def late_failure(request):
+        # This worker claimed, its lease lapsed and a sibling re-claimed the
+        # row under a fresh token while our collection was still running.
+        db.row.update(status="generating", claimed_at=NOW, claim_token="sibling-token")
+        raise RuntimeError("late worker failure")
+
+    monkeypatch.setattr(harvester, "_process_request", late_failure)
+    harvester.harvest()
+
+    assert db.row["status"] == "generating"
+    assert db.row["claim_token"] == "sibling-token"
 
 
 def test_manual_generation_claim_is_token_guarded(monkeypatch):

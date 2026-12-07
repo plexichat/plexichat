@@ -247,8 +247,17 @@ class DSARHarvester:
                     f"Harvester: Failed to process request {req.get('id')}: {e}",
                     exc_info=True,
                 )
+                # The row may already have been re-claimed by a sibling after
+                # this worker's lease lapsed (``_process_request`` re-raises
+                # after its own token-guarded failure write). A bare
+                # ``WHERE id = ?`` here would overwrite that live claim with
+                # 'failed': the sibling's token-guarded completion would then
+                # match nothing and its just-generated export would be
+                # discarded. Only fail a row nobody has claimed.
                 self._db.execute(
-                    "UPDATE dsar_requests SET status = 'failed', error_message = ? WHERE id = ?",
+                    "UPDATE dsar_requests SET status = 'failed', error_message = ? "
+                    "WHERE id = ? AND status IN ('approved', 'pending') "
+                    "AND claim_token IS NULL",
                     (str(e), req["id"]),
                 )
 
