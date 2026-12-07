@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Dict, Optional, Any
 import utils.logger as logger
 
 from ..exceptions import NotConnectedError
-from ..ice import parse_ice_candidate
 from ..models import SignalingState
 
 
@@ -32,11 +31,12 @@ class ICEMixin:
 
         Returns ``None`` when the connection is bound to a different channel
         (the caller's candidate is refused). Raises when there is no connection
-        at all. ``parse_ice_candidate`` raises on malformed input, so reaching
-        the state flip means we hold a VALID candidate — that is the signal to
-        move CONNECTING -> CONNECTED. (The old ``len(...) >= 1`` check was a
-        tautology: the candidate had just been appended above, so the condition
-        could never be false; it only looked like a gate.)
+        at all. ``add_candidate`` parses and validates the candidate exactly
+        once, so reaching the state flip means we hold a VALID candidate — that
+        is the signal to move CONNECTING -> CONNECTED. (The old
+        ``len(...) >= 1`` check was a tautology: the candidate had just been
+        appended above, so the condition could never be false; it only looked
+        like a gate.)
         """
         connection = self._connections.get(user_id)
         if not connection:
@@ -54,9 +54,11 @@ class ICEMixin:
             )
             return None
 
-        ice_candidate = parse_ice_candidate(candidate, sdp_mid, sdp_mline_index)
-
-        self._ice_manager.add_candidate(
+        # One parse for the whole path: ``add_candidate`` validates the raw
+        # string and returns the parsed object we record on the connection.
+        # This used to parse twice here (``parse_ice_candidate``) and twice
+        # again inside ``add_candidate`` -- four regex passes per candidate.
+        ice_candidate = self._ice_manager.add_candidate(
             connection.session_id, candidate, sdp_mid, sdp_mline_index
         )
         connection.ice_candidates.append(ice_candidate)

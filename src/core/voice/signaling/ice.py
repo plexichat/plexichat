@@ -84,6 +84,33 @@ def _has_control_chars(text: str) -> bool:
     )
 
 
+def _candidate_from_parsed(
+    parsed: Dict[str, Any],
+    candidate_str: str,
+    sdp_mid: Optional[str] = None,
+    sdp_mline_index: Optional[int] = None,
+) -> ICECandidate:
+    """Build an :class:`ICECandidate` from an already-parsed candidate.
+
+    Callers that must parse for validation can reuse that result instead of
+    re-running the regex over the same string (``to_candidate`` used to parse
+    a second time, and the manager path parsed four times per candidate).
+    """
+    if parsed.get("type") == "end-of-candidates":
+        return ICECandidate(
+            candidate="",
+            sdp_mid=sdp_mid,
+            sdp_mline_index=sdp_mline_index,
+        )
+
+    return ICECandidate(
+        candidate=candidate_str,
+        sdp_mid=sdp_mid,
+        sdp_mline_index=sdp_mline_index,
+        username_fragment=parsed.get("ufrag"),
+    )
+
+
 class ICECandidateParser:
     """Parser for ICE candidates."""
 
@@ -192,20 +219,7 @@ class ICECandidateParser:
             ICECandidate object
         """
         parsed = self.parse(candidate_str)
-
-        if parsed.get("type") == "end-of-candidates":
-            return ICECandidate(
-                candidate="",
-                sdp_mid=sdp_mid,
-                sdp_mline_index=sdp_mline_index,
-            )
-
-        return ICECandidate(
-            candidate=candidate_str,
-            sdp_mid=sdp_mid,
-            sdp_mline_index=sdp_mline_index,
-            username_fragment=parsed.get("ufrag"),
-        )
+        return _candidate_from_parsed(parsed, candidate_str, sdp_mid, sdp_mline_index)
 
 
 class ICECandidateValidator:
@@ -359,8 +373,6 @@ class ICECandidateManager:
         parsed = self._parser.parse(candidate_str)
         self._validator.validate(parsed)
 
-        candidate = self._parser.to_candidate(candidate_str, sdp_mid, sdp_mline_index)
-
         # SECURITY: trickle ICE lets a client stream candidates indefinitely.
         # Without a cap, a single session can grow ``_candidates`` without
         # bound (memory exhaustion) and ``get_best_candidate`` re-parses every
@@ -372,6 +384,11 @@ class ICECandidateManager:
                 f"(max {MAX_CANDIDATES_PER_SESSION})"
             )
 
+        # Reuse the parse that validation already required: ``to_candidate``
+        # would run the regex over the same string a second time.
+        candidate = _candidate_from_parsed(
+            parsed, candidate_str, sdp_mid, sdp_mline_index
+        )
         candidates.append(candidate)
         return candidate
 
@@ -424,7 +441,7 @@ def parse_ice_candidate(
     parsed = parser.parse(candidate_str)
     validator.validate(parsed)
 
-    return parser.to_candidate(candidate_str, sdp_mid, sdp_mline_index)
+    return _candidate_from_parsed(parsed, candidate_str, sdp_mid, sdp_mline_index)
 
 
 def validate_ice_candidate(candidate_str: str) -> bool:
