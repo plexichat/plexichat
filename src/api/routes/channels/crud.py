@@ -367,8 +367,6 @@ class ChannelCRUDMixin(ChannelBase):
 
         update_data = body.model_dump(exclude_unset=True)
         validate_channel_fields(update_data)
-        validate_channel_fields(update_data)
-        validate_channel_fields(update_data)
 
         servers_mod = api.get_servers()
         if not servers_mod:
