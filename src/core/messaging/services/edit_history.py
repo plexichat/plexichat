@@ -91,6 +91,7 @@ class EditHistoryService(BaseService):
         user_id: SnowflakeID,
         message_id: SnowflakeID,
         old_content: str,
+        validated_msg_row: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """
         Record a message edit in history.
@@ -99,6 +100,13 @@ class EditHistoryService(BaseService):
             user_id: ID of the user editing the message
             message_id: ID of the message being edited
             old_content: Previous content before edit
+            validated_msg_row: The message row, already fetched and authorized
+                (existence, not deleted, authorship, participation) by the
+                caller in this same request. ``edit_message`` passes its row
+                here: re-reading the row and re-probing participation was a
+                second round trip for the same verdict on every edit. The
+                default ``None`` keeps the standalone self-validating path,
+                and the cheap row-only checks below always run.
 
         Returns:
             True if recorded successfully
@@ -107,25 +115,36 @@ class EditHistoryService(BaseService):
             MessageNotFoundError: If message doesn't exist
             ConversationAccessDeniedError: If user not in conversation
         """
-        msg_row = self._message_repo.get_by_id(message_id)
-        if not msg_row:
-            raise MessageNotFoundError("Message not found")
+        if validated_msg_row is None:
+            msg_row = self._message_repo.get_by_id(message_id)
+            if not msg_row:
+                raise MessageNotFoundError("Message not found")
 
-        if msg_row["deleted"]:
-            raise MessageNotFoundError("Message not found")
+            if msg_row["deleted"]:
+                raise MessageNotFoundError("Message not found")
 
-        # Verify user can edit this message (author or moderator)
-        if msg_row["author_id"] != user_id:
-            # Could add moderator check here
-            raise ConversationAccessDeniedError("Cannot edit this message")
+            # Verify user can edit this message (author or moderator)
+            if msg_row["author_id"] != user_id:
+                # Could add moderator check here
+                raise ConversationAccessDeniedError("Cannot edit this message")
 
-        conversation_id = msg_row["conversation_id"]
+            conversation_id = msg_row["conversation_id"]
 
-        # Verify participant
-        if not self._participant_svc.is_participant(conversation_id, user_id):
-            raise ConversationAccessDeniedError(
-                "Not a participant in this conversation"
-            )
+            # Verify participant
+            if not self._participant_svc.is_participant(conversation_id, user_id):
+                raise ConversationAccessDeniedError(
+                    "Not a participant in this conversation"
+                )
+        else:
+            # The caller already resolved participation and the live channel
+            # view grant for this exact row; re-probing them here could only
+            # repeat the same reads. Keep the row-only invariants so a caller
+            # cannot record history for a deleted or foreign message.
+            msg_row = validated_msg_row
+            if not msg_row or msg_row.get("deleted"):
+                raise MessageNotFoundError("Message not found")
+            if msg_row.get("author_id") != user_id:
+                raise ConversationAccessDeniedError("Cannot edit this message")
 
         # Get current version number
         current_version = self._repo.get_latest_version(message_id) or 0

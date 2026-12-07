@@ -545,7 +545,13 @@ class EditDeleteMixin(BaseService, MessageServiceProtocol):
                     self._participant_svc,
                     encryption_enabled=get_encrypt_messages_default(),
                 )
-                history_svc.record_edit(user_id, message_id, prior_content)
+                # ``msg_row`` was just fetched and fully authorized above
+                # (existence, deletion, authorship, participation, live
+                # channel view). Hand it over instead of making record_edit
+                # repeat the row read and the participant probe.
+                history_svc.record_edit(
+                    user_id, message_id, prior_content, validated_msg_row=msg_row
+                )
             except Exception as exc:
                 logger.debug(f"Failed to record edit history for {message_id}: {exc}")
         # Rebuild the per-word search blind indexes for the new plaintext so
