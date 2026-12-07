@@ -18,12 +18,13 @@ import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
 from src.core.embeds.validator import sanitize_content
 from src.core.embeds.exceptions import EmbedSanitizationError
-from src.core.security.errors import OutboundUrlRejected
+from src.core.security.errors import OutboundUrlRejected, TextRejected
 from src.core.security.hardening import (
     HardeningViolation,
     reject_control_characters,
     require_http_url,
 )
+from src.core.security.policies import check_text
 
 # Bulk profile hydration (fan-out of friend/server/member lists) must never
 # bind an unbounded IN list: SQLite caps variables per statement and a giant
@@ -52,6 +53,23 @@ def _bounded_text(value: Any, field: str, maximum: int) -> str:
     if len(text) > maximum:
         raise HardeningViolation(f"{field} exceeds maximum length of {maximum}")
     return text
+
+
+def _plain_text(value: Any, field: str, maximum: int) -> str:
+    """Bound user text that is re-emitted verbatim and refuse markup.
+
+    ``custom_status_text`` / ``custom_status_emoji`` are served back by the
+    profile API (and mirrored to ``auth_users`` for presence), so length and
+    control characters alone are not enough: ``<img src=x onerror=...>`` would
+    be stored and handed to a client that renders it as HTML. The shared
+    ``ui_text`` policy is the same rule the presence REST schema applies to
+    the same field.
+    """
+    text = _bounded_text(value, field, maximum)
+    try:
+        return check_text("ui_text", text, field)
+    except TextRejected as exc:
+        raise HardeningViolation(str(exc)) from exc
 
 
 #: Punctuation a pronouns string may contain on top of letters: the slash in
@@ -625,7 +643,7 @@ class ProfileManager:
         elif text is None:
             new_text = None
         else:
-            stripped = _bounded_text(text, "custom_status", self.MAX_STATUS_LENGTH)
+            stripped = _plain_text(text, "custom_status", self.MAX_STATUS_LENGTH)
             new_text = stripped if stripped else None
 
         if emoji is _UNSET:
@@ -633,7 +651,7 @@ class ProfileManager:
         elif emoji is None:
             new_emoji = None
         else:
-            stripped = _bounded_text(
+            stripped = _plain_text(
                 emoji, "custom_status_emoji", self.MAX_STATUS_EMOJI_LENGTH
             )
             new_emoji = stripped if stripped else None

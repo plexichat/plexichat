@@ -13,7 +13,9 @@ import time
 from datetime import datetime, timezone
 from typing import Optional, Union
 
+from src.core.security.errors import TextRejected
 from src.core.security.hardening import HardeningViolation, reject_control_characters
+from src.core.security.policies import check_text
 
 from .models import UserStatus
 
@@ -39,6 +41,22 @@ MAX_CUSTOM_STATUS_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000
 MAX_EXPIRY_TOKEN_CHARS = 64
 
 
+def _reject_markup(text: str, field: str) -> str:
+    """Refuse HTML metacharacters in a value that is re-emitted to clients.
+
+    Custom-status text and emoji are rendered by profile/presence consumers, so
+    they are plain text, never markup. The REST presence schema already
+    enforces this through the ``ui_text`` policy, but the manager and the
+    WebSocket path only banned control characters -- ``<img onerror=...>`` was
+    persisted and broadcast verbatim. Apply the same policy at this shared
+    boundary so every entry point agrees on the invariant.
+    """
+    try:
+        return check_text("ui_text", text, field)
+    except TextRejected as exc:
+        raise HardeningViolation(str(exc)) from exc
+
+
 def validate_status(value: Union[UserStatus, str]) -> UserStatus:
     """Return the matching :class:`UserStatus`, refusing any other value."""
     if isinstance(value, UserStatus):
@@ -60,7 +78,7 @@ def validate_emoji(value: Optional[str]) -> Optional[str]:
         raise HardeningViolation("custom_emoji exceeds the length limit")
     if any(character.isspace() for character in text):
         raise HardeningViolation("custom_emoji must not contain whitespace")
-    return text
+    return _reject_markup(text, "custom_emoji")
 
 
 def validate_status_text(
@@ -77,7 +95,7 @@ def validate_status_text(
     text = reject_control_characters(str(value).strip(), "custom_status")
     if len(text) > maximum:
         raise HardeningViolation("custom_status exceeds the length limit")
-    return text
+    return _reject_markup(text, "custom_status")
 
 
 def resolve_custom_status_expiry(
