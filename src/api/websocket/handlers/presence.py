@@ -14,7 +14,6 @@ from starlette.concurrency import run_in_threadpool
 from src.api.websocket.boundaries import parse_snowflake, validate_presence_payload
 from src.api.websocket.connection import Connection
 from src.api.websocket.opcodes import GatewayCloseCode
-from src.core.events.recipient_cache import RecipientResolutionCache
 from src.core.presence.typing_audience import TypingAudienceCache
 from src.core.presence.validation import resolve_custom_status_expiry
 from src.core.security.hardening import HardeningViolation
@@ -49,12 +48,104 @@ _typing_audience_cache = TypingAudienceCache(
 # object itself is held in the key (not just id()) so its identity cannot be
 # recycled while the entry is warm. The two-way block filter still runs on
 # every read, so a warm list never widens visibility.
-_TYPING_DM_PARTICIPANTS_TTL_S = 1.0
+_TYPING_DM_PARTICIPANTS_TTL_S = 10.0
 _MAX_TYPING_DM_PARTICIPANTS = 4096
-_typing_dm_participants_cache = RecipientResolutionCache(
-    max_entries=_MAX_TYPING_DM_PARTICIPANTS,
-    ttl_seconds=_TYPING_DM_PARTICIPANTS_TTL_S,
-)
+
+
+class _TypingDmParticipantsCache:
+    """Bounded LRU of DM participant-id projections with per-entry expiry.
+
+    ``RecipientResolutionCache`` keys every entry by a shared wall-clock epoch
+    bucket. A keystroke burst is not aligned to that bucket: when it straddles
+    a boundary the first frame after it misses and reloads every participant
+    row -- the exact duplicate read this memo exists to remove. Here the window
+    starts when the entry is stored, so one burst pays one load wherever it
+    falls on the clock. Explicit invalidation
+    (``clear_typing_dm_participant_cache``) still drops entries immediately on
+    participant / block / membership writes; the TTL is the cross-worker
+    backstop, so it matches the typing-audience window.
+    """
+
+    __slots__ = (
+        "_max_entries",
+        "_ttl",
+        "_clock",
+        "_entries",
+        "_hits",
+        "_misses",
+        "_lock",
+    )
+
+    def __init__(
+        self,
+        max_entries: int = _MAX_TYPING_DM_PARTICIPANTS,
+        ttl_seconds: float = _TYPING_DM_PARTICIPANTS_TTL_S,
+        clock=None,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = float(ttl_seconds)
+        if self._ttl <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        self._clock = clock or time.monotonic
+        # key -> (stored_at, participant ids)
+        self._entries: "OrderedDict[tuple, Tuple[float, List[int]]]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def _expired(self, stored_at: float, now: float) -> bool:
+        return (now - stored_at) >= self._ttl
+
+    def get(self, parts: tuple) -> Optional[List[int]]:
+        """Return a copy of the cached ids for ``parts``, or ``None``."""
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(parts)
+            if entry is None:
+                self._misses += 1
+                return None
+            stored_at, value = entry
+            if self._expired(stored_at, now):
+                del self._entries[parts]
+                self._misses += 1
+                return None
+            self._hits += 1
+            self._entries.move_to_end(parts)
+            return list(value)
+
+    def put(self, parts: tuple, recipients: List[int]) -> None:
+        """Store ``recipients`` under ``parts`` for one TTL from now."""
+        now = self._clock()
+        stored = list(recipients)
+        with self._lock:
+            for key in [
+                k
+                for k, (stored_at, _value) in self._entries.items()
+                if self._expired(stored_at, now)
+            ]:
+                del self._entries[key]
+            self._entries[parts] = (now, stored)
+            self._entries.move_to_end(parts)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "size": len(self._entries),
+                "max_entries": self._max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+
+_typing_dm_participants_cache = _TypingDmParticipantsCache()
 
 
 def clear_typing_dm_participant_cache() -> None:

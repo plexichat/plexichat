@@ -112,6 +112,33 @@ async def test_dm_participant_rows_loaded_once_per_burst(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.websocket
+async def test_dm_participant_rows_survive_a_clock_bucket_boundary(monkeypatch):
+    """A burst that straddles a wall-clock bucket still pays one load.
+
+    The memo used a shared epoch key: the first frame after a bucket edge
+    missed and reloaded every participant row, so an unlucky burst paid twice.
+    The window is per entry now, so the boundary is invisible mid-burst.
+    """
+    messaging = _Messaging([ACTOR, OTHER])
+    dispatched = _wire(monkeypatch, messaging, _Relationships([]))
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 0.2  # eight frames span well over the old 1 s bucket
+        return clock[0]
+
+    monkeypatch.setattr(hp._typing_dm_participants_cache, "_clock", tick)
+    handler = hp.PresenceHandler(presence_module=_Presence())
+
+    for _ in range(8):
+        await handler.handle_typing_start(_conn(ACTOR), {"channel_id": str(DM)})
+
+    assert messaging.lookups == 1, messaging.lookups
+    assert len(dispatched) == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.websocket
 async def test_dm_participant_memo_is_per_actor(monkeypatch):
     """A different sender cannot reuse another actor's gated participant read."""
     messaging = _Messaging([ACTOR, OTHER])
