@@ -237,9 +237,14 @@ def _shared_read(cache_key: str) -> Tuple[bool, Any]:
     if client is None or not is_available():
         return False, None
     try:
-        raw = client.get(cache_key) if hasattr(client, "get") else None
-        if raw is not None:
+        if hasattr(client, "get"):
             # Raw text/bytes from GET: one parse under the pre-parse byte cap.
+            # A None here is a definitive miss: get_json reads through get()
+            # on the real client, so calling it afterwards would issue a
+            # second identical GET for every miss.
+            raw = client.get(cache_key)
+            if raw is None:
+                return False, None
             return True, decode_cached_value(raw)
         # get_json already decoded (and shape-checked) the canonical object;
         # only re-validate its shape here, never json.loads a decoded string.

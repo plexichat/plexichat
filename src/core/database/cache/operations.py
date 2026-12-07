@@ -117,11 +117,14 @@ def cache_get(key: str) -> Optional[Any]:
             # higher-level helper. The shared tier is written by any peer, so
             # nothing from it may reach reconstruct_object or local state
             # until it passes the bounded, fail-closed decoder.
-            raw = client.get(key) if hasattr(client, "get") else None
-            if raw is not None:
+            if hasattr(client, "get"):
                 # Raw text/bytes from GET: parse once under the byte ceiling.
-                had_value = True
-                bounded = decode_cached_value(raw)
+                # A None here is a definitive miss: get_json reads through
+                # get() on the real client, so calling it afterwards would
+                # issue a second identical GET for every miss.
+                raw = client.get(key)
+                had_value = raw is not None
+                bounded = decode_cached_value(raw) if had_value else None
             else:
                 # get_json already decoded the canonical object: only check
                 # its shape, never json.loads a decoded string value again.
