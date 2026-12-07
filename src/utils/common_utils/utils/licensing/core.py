@@ -41,8 +41,6 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
-from src.core.database.cache.request_local import coalesced_cache_get
-
 # The admin apply route validates the submitted license document (base64
 # decode + JSON parse) before handing the identical bytes to
 # ``apply_license_from_base64`` -> ``load_from_base64``, which parsed them
@@ -54,6 +52,14 @@ _LICENSE_DOCUMENT_PARSE_PREFIX = "license:document-parse:"
 
 def parse_license_document_for_request(decoded_bytes: bytes) -> Any:
     """JSON-decode one license document at most once per request."""
+    # Imported lazily: ``src.core.database.cache.request_local`` executes the
+    # ``src.core`` package initializer, which pulls database, auth and settings
+    # into memory. ``utils`` is imported by nearly every process (CLI
+    # subcommands, migrations, tests) and this helper only runs on an admin
+    # license apply, so a module-level import made every startup pay the whole
+    # application core for a function it never calls.
+    from src.core.database.cache.request_local import coalesced_cache_get
+
     digest = hashlib.sha256(decoded_bytes).hexdigest()
     return coalesced_cache_get(
         _LICENSE_DOCUMENT_PARSE_PREFIX + digest,
