@@ -699,6 +699,26 @@ def _mark_failed(
         retry_queue.mark_failure(record["id"], response_status, error)
 
 
+def _renew_claims(retry_queue: Any, records: List[Dict[str, Any]]) -> None:
+    """Best-effort owner-guarded renewal of unresolved claim leases.
+
+    A batch of slow endpoints can outlive ``CLAIM_LEASE_MS`` even though each
+    single delivery is bounded. Without renewal a sibling re-claims rows this
+    worker is still POSTing (duplicate deliveries) and the owner-guarded acks
+    for the rows it did deliver match nothing. Renewal is an optimization for
+    liveness, never correctness of the current POST, so any failure is logged
+    and the delivery continues. Queues without the method (legacy doubles)
+    keep the previous lease-expiry behaviour.
+    """
+    renew = getattr(retry_queue, "renew_claims", None)
+    if not callable(renew) or not records:
+        return
+    try:
+        renew([record.get("id") for record in records])
+    except Exception as exc:  # renewal must never abort delivery
+        logger.debug(f"Webhook claim lease renewal failed: {exc}")
+
+
 def _apply_outcome(
     retry_queue: Any,
     stats: Dict[str, int],
@@ -1137,7 +1157,11 @@ def process_due_retries(
         return stats
 
     if max_concurrency == 1 or len(due) == 1:
-        for record in due:
+        for index, record in enumerate(due):
+            # Keep the lease of every not-yet-resolved row alive: a slow
+            # record earlier in the batch must not let a sibling re-claim
+            # (and re-deliver) the rows queued behind it.
+            _renew_claims(retry_queue, due[index:])
             _apply_outcome(retry_queue, stats, record, _deliver_one(deliverer, record))
         return stats
 
@@ -1153,8 +1177,15 @@ def process_due_retries(
             pool.submit(_deliver_one, deliverer, record): i
             for i, record in enumerate(due)
         }
+        unresolved = {i: record for i, record in enumerate(due)}
         for future in as_completed(futures):
-            outcomes[futures[future]] = future.result()
+            index = futures[future]
+            outcomes[index] = future.result()
+            unresolved.pop(index, None)
+            # Acks run only after every POST finished, so without this the
+            # leases of a long batch could all lapse before any ack and every
+            # row would be re-delivered by a sibling.
+            _renew_claims(retry_queue, list(unresolved.values()))
 
     for record, outcome in zip(due, outcomes):
         _apply_outcome(retry_queue, stats, record, outcome)

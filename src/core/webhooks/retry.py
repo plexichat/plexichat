@@ -12,7 +12,7 @@ Provides reliable webhook delivery with:
 import json
 import secrets
 from collections import OrderedDict
-from typing import Optional, List, Dict, Any, Callable, cast
+from typing import Optional, List, Dict, Any, Callable, Iterable, cast
 
 import utils.logger as logger
 from src.core.base import timestamp_ms, generate_id
@@ -444,6 +444,61 @@ class WebhookRetryQueue:
                 f"Released suppressed webhook delivery {retry_id} for later re-check"
             )
         return changed == 1
+
+    # Maximum ids per lease-renewal statement. The IN list is bounded so a
+    # large claimed batch keeps the statement (and its parameter tuple) small.
+    CLAIM_RENEW_CHUNK = 500
+
+    def renew_claims(self, retry_ids: Iterable[int]) -> int:
+        """Extend the visibility lease of rows this worker still owns.
+
+        A claim's lease is what stops a sibling worker from re-claiming a row
+        while it is still being delivered. One delivery is bounded (per-request
+        HTTP timeout, at most ``MAX_REDIRECTS + 1`` hops), but a whole claimed
+        batch is not: slow or hanging endpoints keep a batch running far longer
+        than ``CLAIM_LEASE_MS``. Once the lease lapses a sibling re-claims rows
+        this worker is still POSTing -- duplicate deliveries -- and the
+        owner-guarded acks then match nothing, so successfully delivered rows
+        are never resolved either. The delivery loop renews its remaining
+        claims as the batch progresses; this is the owner-guarded write it
+        uses.
+
+        Only rows still ``delivering`` under THIS worker's token are touched,
+        so a lease already lost to a sibling is never extended. Returns the
+        number of rows renewed.
+        """
+        self._ensure_claim_columns()
+        ids: List[int] = []
+        for raw in retry_ids or ():
+            try:
+                rid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            ids.append(rid)
+            if len(ids) >= self.MAX_LIMIT:
+                break
+        if not ids:
+            return 0
+        now = self._get_timestamp()
+        lease_until = now + self.CLAIM_LEASE_MS
+        renewed = 0
+        for start in range(0, len(ids), self.CLAIM_RENEW_CHUNK):
+            chunk = ids[start : start + self.CLAIM_RENEW_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            result = self._db.execute(
+                f"""UPDATE webhook_retry_queue
+                    SET lease_expires_at = ?
+                    WHERE id IN ({placeholders})
+                      AND status = 'delivering'
+                      AND claimed_by = ?""",
+                (lease_until, *chunk, self._owner_id),
+            )
+            try:
+                changed = int(getattr(result, "rowcount", 0) or 0)
+            except (TypeError, ValueError):
+                changed = 0
+            renewed += max(0, changed)
+        return renewed
 
     def mark_failure(
         self,
