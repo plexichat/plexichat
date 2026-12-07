@@ -322,46 +322,74 @@ class MessageStatusService(BaseService):
             logger.debug(f"read-receipt channel lookup failed: {channel_error}")
 
         count = 0
-        if user_settings.read_receipts_enabled and channel_receipts_enabled:
-            # Pass last_read_id to avoid redundant updates
-            count = self._repo.batch_mark_read(
-                user_id,
+        # The participant position and the public read receipts are ONE
+        # read-state transition. SQLite runs with isolation_level=None, so the
+        # two repository writes used to autocommit separately: two fsync /
+        # commit boundaries on every ack, plus a window where the receipts had
+        # advanced but the participant's last-read position had not. Hold both
+        # in one transaction. The participant UPDATE runs first so the
+        # transaction takes the write lock before ``batch_mark_read``'s
+        # SELECT: a deferred read-then-write upgrade can fail with
+        # SQLITE_BUSY_SNAPSHOT when another worker commits in between. DB
+        # doubles without transaction control keep the legacy autocommit path.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
+        )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            # Update participant's last read position (always, for unread counts)
+            self._participant_repo.update_last_read(
                 conversation_id,
+                user_id,
                 target_msg_id,
                 now,
-                start_from_id=last_read_id,
+                auto_commit=not supports_txn,
             )
 
-            if count > 0:
-                # Invalidate reader IDs and status batch cache for ALL users
-                try:
-                    from src.core.database import invalidate_pattern
+            if user_settings.read_receipts_enabled and channel_receipts_enabled:
+                # Pass last_read_id to avoid redundant updates
+                count = self._repo.batch_mark_read(
+                    user_id,
+                    conversation_id,
+                    target_msg_id,
+                    now,
+                    auto_commit=not supports_txn,
+                    start_from_id=last_read_id,
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
 
-                    # Key format: msg_reader_ids:* and msg_status_batch:*
-                    invalidate_pattern("msg_reader_ids:*")
-                    invalidate_pattern("msg_status_batch:*")
+        if count > 0:
+            # Invalidate reader IDs and status batch cache for ALL users
+            try:
+                from src.core.database import invalidate_pattern
 
-                    # The recent-message list cache is keyed by conversation
-                    # and is the only per-conversation cache under ``msg:``
-                    # that a read ack must drop. The old
-                    # ``msg:obj:*:{conversation_id}:*`` call here could never
-                    # match a key: message objects are stored as
-                    # ``msg:obj:{message_id}`` with no conversation segment,
-                    # so every ack paid a full-keyspace KEYS scan for nothing.
-                    invalidate_pattern(f"msg:recent:{conversation_id}")
+                # Key format: msg_reader_ids:* and msg_status_batch:*
+                invalidate_pattern("msg_reader_ids:*")
+                invalidate_pattern("msg_status_batch:*")
 
-                    # ALSO invalidate the message list caches for the API
-                    # and internal repo
-                    self._message_repo.invalidate_conversation_cache(conversation_id)
-                except Exception as cache_error:
-                    import utils.logger as logger
+                # The recent-message list cache is keyed by conversation
+                # and is the only per-conversation cache under ``msg:``
+                # that a read ack must drop. The old
+                # ``msg:obj:*:{conversation_id}:*`` call here could never
+                # match a key: message objects are stored as
+                # ``msg:obj:{message_id}`` with no conversation segment,
+                # so every ack paid a full-keyspace KEYS scan for nothing.
+                invalidate_pattern(f"msg:recent:{conversation_id}")
 
-                    logger.debug(f"conversation cache invalidate failed: {cache_error}")
+                # ALSO invalidate the message list caches for the API
+                # and internal repo
+                self._message_repo.invalidate_conversation_cache(conversation_id)
+            except Exception as cache_error:
+                import utils.logger as logger
 
-        # Update participant's last read position (always, for unread counts)
-        self._participant_repo.update_last_read(
-            conversation_id, user_id, target_msg_id, now
-        )
+                logger.debug(f"conversation cache invalidate failed: {cache_error}")
 
         # Drop the cached /users/@me/unread counts so the badge reflects the
         # ack immediately instead of after the 10s TTL.
@@ -479,13 +507,43 @@ class MessageStatusService(BaseService):
             if user_settings.read_receipts_enabled and receipts_enabled:
                 ranges.append((conv, target, last_value))
 
-        if ranges:
-            counts.update(self._repo.batch_mark_read_bulk(user_id, ranges, now))
-
-        # Read position always advances, even when public receipts are off.
-        self._participant_repo.update_last_read_bulk(
-            [(conv, user_id, target, now) for conv, (target, _) in targets.items()]
+        # Both writes are ONE read-state transition: the receipt rows and the
+        # participant's last-read position advance together or not at all.
+        # SQLite runs with isolation_level=None, so without this they
+        # autocommitted separately (two fsync boundaries per bulk ack). The
+        # participant UPDATE runs first so the transaction takes the write
+        # lock before ``batch_mark_read_bulk``'s SELECT: a deferred
+        # read-then-write upgrade can fail with SQLITE_BUSY_SNAPSHOT when
+        # another worker commits in between. DB doubles without transaction
+        # control keep the legacy autocommit path.
+        supports_txn = all(
+            hasattr(self._db, method)
+            for method in ("begin_transaction", "commit", "rollback")
         )
+        if supports_txn:
+            self._db.begin_transaction()
+        try:
+            # Read position always advances, even when public receipts are off.
+            self._participant_repo.update_last_read_bulk(
+                [
+                    (conv, user_id, target, now)
+                    for conv, (target, _) in targets.items()
+                ],
+                auto_commit=not supports_txn,
+            )
+            if ranges:
+                counts.update(
+                    self._repo.batch_mark_read_bulk(
+                        user_id, ranges, now, auto_commit=not supports_txn
+                    )
+                )
+            if supports_txn:
+                self._db.commit()
+        except Exception:
+            if supports_txn:
+                self._db.rollback()
+            raise
+
         self._invalidate_bulk_read_cache(user_id, list(targets))
         return counts
 
