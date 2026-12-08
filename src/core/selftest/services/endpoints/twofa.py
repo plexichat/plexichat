@@ -355,35 +355,41 @@ class TwoFAMixin(EndpointTesterBase):
                 "label": "admin_2fa_regenerate",
             }
         )
+        # Keep the freshly minted single-use codes: the TOTP window is spent
+        # (see step 4) and a backup code has its own replay bookkeeping.
+        backup_codes = []
         if success:
+            try:
+                backup_codes = list(resp.json().get("backup_codes") or [])
+            except Exception:
+                backup_codes = []
             logger.info(f"Admin 2FA regenerate PASSED -> {resp.status_code}")
         else:
             logger.warning(
                 f"Admin 2FA regenerate -> {resp.status_code}: {resp.text[:200]}"
             )
 
-        # Step 4: Disable OTP. Same replay-safe pattern as user 2FA:
-        # previous-window code first (valid via +-1 drift window, never
-        # consumed), fresh current code as the boundary fallback.
+        # Step 4: Disable OTP. The admin guard claims a whole TOTP *window*
+        # (otp_last_used_at must be at or below the current window floor), so
+        # verify-otp milliseconds earlier spends the current, the previous and
+        # the next window alike: every TOTP code answers "Code already used".
+        # Use one of the single-use backup codes regenerated just above, which
+        # keeps its own bookkeeping, and keep TOTP only as a fallback for a
+        # rotate response this probe could not parse. One attempt only: every
+        # attempt charges the account-scoped password budget.
         logger.info("Testing POST /api/v1/admin/auth/2fa/disable...")
         disable_start = time.time()
+        disable_code = (
+            backup_codes[0] if backup_codes else self._get_totp_code(otp_secret, 30)
+        )
         resp = session.post(
             f"{self.ctx.base_url}/api/v1/admin/auth/2fa/disable",
             json={
                 "current_password": password,
-                "code": self._get_totp_code(otp_secret, -30),
+                "code": disable_code,
             },
             timeout=5,
         )
-        if resp.status_code in (400, 401):
-            resp = session.post(
-                f"{self.ctx.base_url}/api/v1/admin/auth/2fa/disable",
-                json={
-                    "current_password": password,
-                    "code": self._get_totp_code(otp_secret),
-                },
-                timeout=5,
-            )
         duration = (time.time() - disable_start) * 1000
         success = 200 <= resp.status_code < 300
         self.ctx.results.append(

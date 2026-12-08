@@ -283,6 +283,10 @@ class MemberCrudMixin:
                 user_id, server_id, "members.manage_nicknames"
             )
 
+        # Bound up front so the write-time re-derivation below can reference
+        # it from a branch the checker cannot tie to the guard above; the
+        # value is only ever consumed on paths that ran that guard.
+        owner_id: Optional[int] = None
         moderating_other = (
             user_id != member_user_id
             and user_id != 0

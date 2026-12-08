@@ -45,7 +45,7 @@ class _Client:
         type(self).instances += 1
         self.kwargs = kwargs
 
-    def post(self, url, json=None, headers=None):
+    def post(self, url, json=None, headers=None, **kwargs):
         type(self).posts.append(url)
         return _Response()
 

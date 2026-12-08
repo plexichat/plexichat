@@ -91,6 +91,14 @@ class PresenceManagerBase(BaseManager):
         """Evict stale members from the Valkey online-users set. Overridden by StatusMixin."""
         raise NotImplementedError
 
+    def _reconcile_online_membership(self, user_id: int) -> None:
+        """Repair one user's membership in the Valkey online index.
+
+        Called from ``PresenceMixin`` on every heartbeat; implemented by
+        ``StatusMixin``, which owns the online index.
+        """
+        raise NotImplementedError
+
     def __init__(
         self, db, auth_module=None, relationships_module=None, servers_module=None
     ):

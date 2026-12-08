@@ -98,6 +98,7 @@ class SelfTestContext:
         self.test_plexijoin_connection_id: Optional[int] = None
         self.test_plexijoin_request_id: Optional[int] = None
         self.test_plexijoin_deny_request_id: Optional[int] = None
+        self.test_snippet_id: Optional[int] = None
         self.test_stash_collection_id: Optional[str] = None
         self.test_stash_item_id: Optional[str] = None
         self.test_sum_workbook_id: Optional[str] = None

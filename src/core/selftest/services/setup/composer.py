@@ -80,6 +80,7 @@ class SetupService(
             self.create_test_sound()
             self.resolve_log_filename()
             self.create_test_settings()
+            self.create_test_snippet()
             self.create_test_application_and_bot()
             self.create_test_notification()
             self.create_test_reports()

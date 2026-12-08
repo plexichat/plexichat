@@ -102,6 +102,11 @@ class ValkeyClientBase:
         # resets so no thread can resurrect a dead handle (fail closed).
         self._handle_lock = threading.RLock()
         self._broken = False
+        # Reconnect backoff state: armed when a reconnect fails (see
+        # ``_arm_reconnect_cooldown``) and cleared once a replacement client
+        # connects. Held on the client so each instance backs off on its own.
+        self._reconnect_attempts = 0
+        self._reconnect_not_before = 0.0
         # GLIDE handles belong to the process that created them. Keep
         # the owner pid so a pre-fork singleton is never reused by a
         # child process (its sockets/pool would be shared).

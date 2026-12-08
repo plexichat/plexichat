@@ -99,6 +99,14 @@ class ParamValueMixin(DataGeneratorBase):
                 val = str(
                     getattr(self.ctx, "test_fourth_user_id", None) or _gen_snowflake()
                 )
+            elif path.rstrip("/").endswith("/note"):
+                # A private note about yourself is rejected by design (400), so
+                # the note routes always target another account.
+                val = (
+                    str(self.ctx.test_other_user_id)
+                    if self.ctx.test_other_user_id
+                    else _gen_snowflake()
+                )
             else:
                 val = str(self.ctx.test_user_id)
         elif name_low in ("conversation_id", "conversationid"):
@@ -191,6 +199,15 @@ class ParamValueMixin(DataGeneratorBase):
                 val = "smile"
         elif "sticker" in name_low:
             val = str(self.ctx.test_sticker_id or _gen_snowflake())
+        elif "snippet" in name_low:
+            # Snippet routes only ever resolve the caller's own library; a
+            # random snowflake belongs to nobody and answers the documented
+            # 404 "Snippet not found". Use the snippet seeded during setup.
+            val = (
+                str(self.ctx.test_snippet_id)
+                if self.ctx.test_snippet_id
+                else _gen_snowflake()
+            )
         elif "sound" in name_low:
             val = str(getattr(self.ctx, "test_soundboard_id", None) or _gen_snowflake())
         elif "application" in name_low or "app_id" in name_low:
