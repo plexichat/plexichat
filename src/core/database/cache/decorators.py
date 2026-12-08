@@ -637,11 +637,18 @@ def cached(
                 return acq, rel
             return None, None
 
-        def _reuse_if_published(cache_key: str) -> Any:
-            """Return a value another worker published, or the MISS sentinel."""
+        def _reuse_if_published(cache_key: str, gen: int) -> Any:
+            """Return a value another worker published, or the MISS sentinel.
+
+            The bounded shared copy is also written to this worker's L1 (never
+            back to the shared tier), so a refresh that adopts a sibling's
+            value leaves the local copy fresh instead of stale -- otherwise the
+            very next request would schedule another refresh.
+            """
             _, bounded = _shared_read(cache_key)
             if bounded is None:
                 return _CROSS_WORKER_MISS
+            _store(cache_key, bounded, gen, write_shared=False)
             _cache_stats["hits"] += 1
             logger.debug(f"CACHE HIT (cross-worker flight): {cache_key}")
             return reconstruct_object(bounded)
@@ -669,7 +676,7 @@ def cached(
                 # Bounded wait expired: another worker may have published while
                 # we queued. Reuse that value, else compute locally. Never serve
                 # an unbounded/oversized peer value (fail closed).
-                reused = _reuse_if_published(cache_key)
+                reused = _reuse_if_published(cache_key, gen)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
                 return await _plain_compute_async(
@@ -678,7 +685,7 @@ def cached(
             try:
                 # A leader that finished while we waited may have published
                 # already; reuse it instead of recomputing.
-                reused = _reuse_if_published(cache_key)
+                reused = _reuse_if_published(cache_key, gen)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
                 return await _plain_compute_async(
@@ -713,12 +720,12 @@ def cached(
                 logger.debug(f"Cross-worker claim failed for {cache_key}: {e}")
                 token = None
             if not token:
-                reused = _reuse_if_published(cache_key)
+                reused = _reuse_if_published(cache_key, gen)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
                 return _plain_compute_sync(cache_key, gen, call_args, call_kwargs)
             try:
-                reused = _reuse_if_published(cache_key)
+                reused = _reuse_if_published(cache_key, gen)
                 if reused is not _CROSS_WORKER_MISS:
                     return reused
                 return _plain_compute_sync(cache_key, gen, call_args, call_kwargs)
@@ -739,12 +746,23 @@ def cached(
             call_args: tuple,
             call_kwargs: dict,
         ) -> None:
-            """Leader compute for a shared async future (cold or refresh)."""
+            """Leader compute for a shared async future (cold or refresh).
+
+            A stale-while-revalidate refresh goes through the same fleet-wide
+            claim as a cold miss when ``cross_worker_flight`` is enabled:
+            otherwise every worker holding a stale L1 copy recomputes the key
+            at once, which is precisely the stampede the claim exists to stop.
+            """
             try:
-                async_func = cast(Callable[..., Awaitable[Any]], func)
-                result = await async_func(*call_args, **call_kwargs)
-                serializable = ensure_serializable(result)
-                _store(cache_key, serializable, gen)
+                if cross_worker_flight:
+                    result = await _cross_worker_compute_async(
+                        cache_key, gen, call_args, call_kwargs
+                    )
+                else:
+                    async_func = cast(Callable[..., Awaitable[Any]], func)
+                    result = await async_func(*call_args, **call_kwargs)
+                    serializable = ensure_serializable(result)
+                    _store(cache_key, serializable, gen)
                 if not fut.done():
                     fut.set_result(result)
             except asyncio.CancelledError:
@@ -869,9 +887,16 @@ def cached(
             call_kwargs: dict,
         ) -> None:
             try:
-                result = func(*call_args, **call_kwargs)
-                serializable = ensure_serializable(result)
-                _store(cache_key, serializable, gen)
+                if cross_worker_flight:
+                    # Same fleet-wide claim as the async refresh path: a
+                    # stale L1 copy must not make every worker recompute.
+                    result = _cross_worker_compute_sync(
+                        cache_key, gen, call_args, call_kwargs
+                    )
+                else:
+                    result = func(*call_args, **call_kwargs)
+                    serializable = ensure_serializable(result)
+                    _store(cache_key, serializable, gen)
                 flight.result = result
             except BaseException as exc:  # noqa: BLE001 - propagate to waiters
                 flight.error = exc
