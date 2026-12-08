@@ -267,6 +267,7 @@ def test_database_stopped_before_the_bridge_upgrades_over_it(tmp_path):
             "032",
             "033",
             "034",
+            "035",
         ]
         assert manager.tracker.get_applied_migrations() == _padded_versions()
 

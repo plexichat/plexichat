@@ -592,6 +592,11 @@ async def get_message_reports(
     status_filter: Optional[str] = Query(None, max_length=32),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1000000),
+    before: Optional[str] = Query(
+        None,
+        max_length=41,
+        description="Keyset cursor: 'reported_at:id' of the last row seen",
+    ),
 ):
     """Retrieve message reports for admin review."""
     check_host_restriction(request)
@@ -599,10 +604,18 @@ async def get_message_reports(
     reports = _get_reports_module()
 
     try:
+        # The legacy call shape is kept when no cursor is supplied, so
+        # existing callers and test doubles see the exact same arguments.
+        cursor = {"before": before} if isinstance(before, str) else {}
         return [
             _message_report_to_response(r)
-            for r in reports.get_message_reports(status_filter, limit, offset)
+            for r in reports.get_message_reports(status_filter, limit, offset, **cursor)
         ]
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(exc)}},
+        ) from exc
     except Exception as e:
         logger.error(f"Message reports error: {e}", exc_info=True)
         raise HTTPException(
@@ -828,6 +841,11 @@ async def get_user_reports(
     status_filter: Optional[str] = Query(None, max_length=32),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1000000),
+    before: Optional[str] = Query(
+        None,
+        max_length=41,
+        description="Keyset cursor: 'reported_at:id' of the last row seen",
+    ),
 ):
     """Retrieve user behavior reports for admin review."""
     check_host_restriction(request)
@@ -835,10 +853,17 @@ async def get_user_reports(
     reports = _get_reports_module()
 
     try:
+        # See get_message_reports: keep the legacy call shape without a cursor.
+        cursor = {"before": before} if isinstance(before, str) else {}
         return [
             _user_report_to_response(r)
-            for r in reports.get_user_reports(status_filter, limit, offset)
+            for r in reports.get_user_reports(status_filter, limit, offset, **cursor)
         ]
+    except HardeningViolation as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": {"code": 400, "message": str(exc)}},
+        ) from exc
     except Exception as e:
         logger.error(f"User reports error: {e}", exc_info=True)
         raise HTTPException(
