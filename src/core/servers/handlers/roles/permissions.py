@@ -586,8 +586,12 @@ class RolePermissionMixin(RoleHandlerProtocol):
         #    member on top of the resolved permission set. Reuse the single row
         #    loaded above (it may be a cached plain dict, so the helper
         #    normalizes before touching attributes) instead of fetching the
-        #    same member again.
-        _apply_timeout_restrictions(result, member, self.manager._get_timestamp)
+        #    same member again. The clock is optional: a manager without it
+        #    (or a member without a timeout) must not fail resolution, and a
+        #    pending timeout without a usable clock fails closed in the helper.
+        _apply_timeout_restrictions(
+            result, member, getattr(self.manager, "_get_timestamp", None)
+        )
 
         # 5. Cache result
         self.manager._cache_set(
