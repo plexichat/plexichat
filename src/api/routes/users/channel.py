@@ -11,7 +11,7 @@ from fastapi import HTTPException, Depends, Request
 import src.api as api
 import utils.logger as logger
 from src.api.middleware.authentication import get_current_user, TokenInfo
-from src.api.request_guards import MISSING_REQUEST
+from src.api.request_guards import MISSING_REQUEST, cross_site_state_change_blocked
 from src.api.schemas.channels import (
     DMChannelResponse,
     RecipientResponse,
@@ -36,19 +36,13 @@ class ChannelMixin:
         ``GET /@me/notes`` creates the caller's notes channel on first access,
         so it is a write behind a read verb. The session cookie is
         SameSite=Lax, which a top-level cross-site navigation STILL carries;
-        the middleware's cookie-CSRF gate skips GET entirely. ``Sec-Fetch-Site``
-        is set by the browser and cannot be forged by the attacking page, so
-        denying only the ``cross-site`` value closes that navigation path
-        while leaving same-origin fetches and non-browser clients (which send
-        no fetch metadata) untouched.
+        the middleware's cookie-CSRF gate skips GET entirely. Delegates to the
+        shared guard: ``Sec-Fetch-Site`` may only deny, and any presented
+        Origin/Referer must match the exact CORS allowlist, so a ``same-site``
+        sibling subdomain or a browser without fetch metadata cannot trigger
+        the write by navigation either.
         """
-        if request is None:
-            return False
-        try:
-            value = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        except Exception:
-            return False
-        return value == "cross-site"
+        return cross_site_state_change_blocked(request)
 
     async def get_notes_channel(
         self,
