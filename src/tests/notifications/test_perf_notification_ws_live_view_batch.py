@@ -232,6 +232,9 @@ class _CreatorHarness(notif_creator.NotificationCreatorMixin, notif_event.EventM
             commit=lambda: None,
             rollback=lambda: None,
             execute_many=lambda *a, **k: None,
+            # Post-insert ownership probe: model every attempted row as
+            # persisted so this test keeps asserting the full fan-out.
+            fetch_all=lambda sql, params=(): [{"id": i} for i in params],
         )
 
     def _generate_id(self):

@@ -33,6 +33,10 @@ class _FakeDB:
     def execute_many(self, sql, params, **kwargs):
         pass
 
+    def fetch_all(self, sql, params):
+        # Post-insert ownership probe: model every attempted row as persisted.
+        return [{"id": notif_id} for notif_id in params]
+
     def commit(self):
         pass
 
