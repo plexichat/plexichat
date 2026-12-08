@@ -204,6 +204,27 @@ class SumManagerSessions(SumManagerProtocol):
         if session is not None:
             session.last_access_ms = int(time.time() * 1000)
             if session.loaded_blob_revision == blob_revision:
+                # Another worker can append operations to the durable log
+                # without promoting a blob. The live connection is a
+                # snapshot of ``loaded_blob_revision + pending``; reusing it
+                # as a write base while it has holes lets the next local op
+                # apply on top of missing revisions, and a later flush would
+                # compact the missing operations away. Replay them first so
+                # the session always represents the current revision.
+                represented = int(session.loaded_blob_revision) + int(session.pending)
+                if current_revision > represented:
+                    try:
+                        self._replay_unflushed(
+                            session.connection, int(workbook_id), represented
+                        )
+                    except Exception:
+                        # A half-replayed connection must never be reused;
+                        # the durable log can rebuild it from the blob.
+                        SumManagerSessions._drop_session(int(workbook_id))
+                        raise
+                    session.pending = max(
+                        0, current_revision - int(session.loaded_blob_revision)
+                    )
                 return session.connection
             # Another writer promoted a newer blob; rebuild from it.
             SumManagerSessions._drop_session(int(workbook_id))
@@ -575,7 +596,12 @@ class SumManagerSessions(SumManagerProtocol):
                 "PlexiSum revision writes require a standalone transaction"
             )
         now = int(time.time() * 1000)
-        revision = self._current_revision(int(workbook_id))
+        # The snapshot represents exactly ``loaded_blob_revision + pending``.
+        # The workbook's global ``current_revision`` may be ahead when a
+        # sibling worker appended operations this session has not applied;
+        # labeling/compacting with that higher revision would delete durable
+        # operations the promoted blob does not contain (silent data loss).
+        revision = int(session.loaded_blob_revision) + int(session.pending)
         data = self._serialize_connection(session.connection)
         path, size, checksum = self._save_file(int(workbook_id), int(revision), data)
         try:
