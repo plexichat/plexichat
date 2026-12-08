@@ -882,7 +882,7 @@ class ReactionOpsMixin(ReactionProtocol):
                     LEFT JOIN react_custom_emoji e ON r.custom_emoji_id = e.id
                     WHERE r.message_id IN ({placeholders})
                     GROUP BY r.message_id, r.emoji, r.is_custom, r.custom_emoji_id, e.url
-                    ORDER BY r.message_id, MIN(r.created_at)"""
+                    ORDER BY r.message_id, MIN(r.created_at), MIN(r.id)"""
 
         base: Dict[int, Dict[tuple, Dict[str, Any]]] = {mid: {} for mid in message_ids}
         for row in self._db.fetch_all(query, tuple(message_ids)):
