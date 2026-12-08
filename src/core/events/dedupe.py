@@ -30,7 +30,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Union
 
 #: Hard ceiling for the cumulative observability counters.  A long-lived
 #: worker can ingest billions of events; the registry's ``_seen`` set is capped
@@ -98,7 +98,7 @@ class CrossWorkerDedupe:
         # Per-resource monotonic watermark for cross-worker deliveries.
         # This registry belongs to ONE worker instance, so the watermarks do
         # not leak between in-process peers. Bounded exactly like ``_seen``.
-        self._watermarks: "OrderedDict[str, int]" = OrderedDict()
+        self._watermarks: "OrderedDict[tuple[str, object], int]" = OrderedDict()
         self._stale_drops = 0
         self._stale_drops_saturated = False
         # Observability counters — surface via health/dashboards.  These are
@@ -198,7 +198,9 @@ class CrossWorkerDedupe:
             self._record_watermark_locked(key, _LEGACY_ORDER_TOKEN, version)
             return False
 
-    def filter_stale(self, key: str, version: object, recipients: object) -> list:
+    def filter_stale(
+        self, key: str, version: object, recipients: Optional[Iterable[Any]]
+    ) -> list:
         """Drop only the recipients that already received a newer ``version``.
 
         The ordering guard used to keep ONE watermark per resource for the

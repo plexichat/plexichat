@@ -16,7 +16,7 @@ Usage:
 import asyncio
 import math
 import threading
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import utils.logger as logger
 
@@ -463,7 +463,9 @@ async def _handle_cross_worker_message(raw_message: str) -> None:
     if order_key is not None:
         filter_stale = getattr(_cross_worker_dedupe, "filter_stale", None)
         if callable(filter_stale):
-            fresh_recipients = filter_stale(order_key, payload.get("ts"), user_ids)
+            fresh_recipients = cast(
+                list, filter_stale(order_key, payload.get("ts"), user_ids)
+            )
             if len(fresh_recipients) != len(user_ids):
                 logger.debug(
                     "Cross-worker: dropping stale delivery %s for %s (%d/%d recipients)",
