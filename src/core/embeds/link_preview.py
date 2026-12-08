@@ -386,6 +386,17 @@ class LinkPreviewService:
 
                 self._http_client = httpx.Client(
                     follow_redirects=False,  # We handle redirects manually for security
+                    # The request URL is rewritten to the SSRF-approved IP (see
+                    # _fetch_with_redirects). With httpx's default
+                    # trust_env=True, HTTP_PROXY/HTTPS_PROXY from the
+                    # environment would receive that pinned request instead:
+                    # the TCP connection lands on an authority the SSRF gate
+                    # never vetted, and a proxy can answer without forwarding.
+                    # Every other pinned transport (webhooks, federation,
+                    # artifacts, Web Push, static client) already disables env
+                    # trust; keep the embed fetcher aligned so the pin is the
+                    # only route to the network.
+                    trust_env=False,
                     timeout=httpx.Timeout(
                         self._config["timeout_seconds"],
                         connect=min(5, self._config["timeout_seconds"]),
