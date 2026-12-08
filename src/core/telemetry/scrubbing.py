@@ -198,14 +198,22 @@ def _strip_format_characters(text: str) -> str:
     return "".join(char for char in text if unicodedata.category(char) != "Cf")
 
 
-def _folded_scan_view(text: str) -> tuple[str, List[int]]:
+def _folded_scan_view(text: str) -> tuple[str, Optional[List[int]]]:
     """Fold confusables and drop format characters for inline matching.
 
     ``offsets[i]`` is the index in ``text`` of the i-th character of the view;
     a final sentinel maps the exclusive end of the view. A match on the view can
     therefore be translated back onto the original string so only the value span
     is replaced, preserving the caller's key spelling (including any ZWJ).
+
+    Returns ``None`` for the offsets of an ASCII string: every format (Cf)
+    character and every entry in the confusable table is non-ASCII, so the
+    folded view is the text itself and the caller can use match offsets
+    directly. This is the overwhelmingly common case for audit details, and
+    it avoids a per-character ``unicodedata.category``/``translate`` pass.
     """
+    if text.isascii():
+        return text, None
     chars: List[str] = []
     offsets: List[int] = []
     for index, char in enumerate(text):
@@ -267,15 +275,19 @@ def scrub_control_characters(value: Any) -> str:
 
 def _is_sensitive_key(key: Any) -> bool:
     name = str(key)
-    # NFKC folds compatibility spellings (fullwidth ``ｔｏｋｅｎ``), then the
-    # homoglyph table folds visually identical Cyrillic/Greek letters. Without
-    # these steps a confusable credential key never yields a sensitive token on
-    # the structured dict path and its value is written verbatim.
-    name = unicodedata.normalize("NFKC", name)
-    name = name.translate(_CONFUSABLE_TRANSLATION)
-    # A zero-width joiner (or any other format character) splits an otherwise
-    # sensitive word into harmless fragments for the ``[^a-z0-9]+`` tokeniser.
-    name = _strip_format_characters(name)
+    if not name.isascii():
+        # NFKC folds compatibility spellings (fullwidth ``ｔｏｋｅｎ``), then the
+        # homoglyph table folds visually identical Cyrillic/Greek letters. Without
+        # these steps a confusable credential key never yields a sensitive token on
+        # the structured dict path and its value is written verbatim.
+        name = unicodedata.normalize("NFKC", name)
+        name = name.translate(_CONFUSABLE_TRANSLATION)
+        # A zero-width joiner (or any other format character) splits an otherwise
+        # sensitive word into harmless fragments for the ``[^a-z0-9]+`` tokeniser.
+        name = _strip_format_characters(name)
+    # ASCII keys are already NFKC-normalised, untranslated and Cf-free: every
+    # table entry and every format character is non-ASCII, so the three passes
+    # above are identities and are skipped on the common audit-metadata path.
     lowered = name.lower()
     # These keys intentionally hold a non-secret digest (an audit-chain
     # integrity hash or a pseudonymised identifier hash) that must survive
@@ -293,10 +305,13 @@ def _is_sensitive_key(key: Any) -> bool:
         return True
     # Normalise camelCase/PascalCase/acronym keys before tokenising, otherwise
     # ``clientSecret`` / ``accessToken`` are single tokens that evade the set
-    # while their snake_case equivalents are redacted.
-    name = _CAMEL_ACRONYM_RE.sub(r"\1_\2", name)
-    name = _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", name)
-    lowered = name.lower()
+    # while their snake_case equivalents are redacted. Already-lower-case keys
+    # (the common snake_case audit metadata spelling) cannot contain a case
+    # transition, so both substitutions are skipped.
+    if name != lowered:
+        name = _CAMEL_ACRONYM_RE.sub(r"\1_\2", name)
+        name = _CAMEL_LOWER_UPPER_RE.sub(r"\1_\2", name)
+        lowered = name.lower()
     tokens = [token for token in _KEY_TOKENS.split(lowered) if token]
     return any(token in _SENSITIVE_TOKENS for token in tokens)
 
@@ -318,11 +333,17 @@ def _redact_confusable_inline_secrets(text: str) -> str:
             continue
         # Map the folded view's value span back onto the original text. The
         # end sentinel makes spans that swallowed stripped Cf characters cover
-        # them too, while the key and its emoji ZWJ stay untouched.
-        original_start = offsets[view_start]
-        original_end = (
-            offsets[view_end - 1] + 1 if view_end > view_start else offsets[view_end]
-        )
+        # them too, while the key and its emoji ZWJ stay untouched. ASCII text
+        # has no offsets (the view is the text), so the span is already exact.
+        if offsets is None:
+            original_start, original_end = view_start, view_end
+        else:
+            original_start = offsets[view_start]
+            original_end = (
+                offsets[view_end - 1] + 1
+                if view_end > view_start
+                else offsets[view_end]
+            )
         value_spans.append((original_start, original_end))
     for start, end in reversed(value_spans):
         text = text[:start] + REDACTED + text[end:]
@@ -363,8 +384,14 @@ def scrub_text(text: str, _budget: Optional[List[int]] = None) -> str:
     text = _PEM_RE.sub(REDACTED, text)
     text = _JWT_RE.sub(REDACTED, text)
     text = _NAMED_PREFIX_RE.sub(REDACTED, text)
-    text = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
-    text = _redact_confusable_inline_secrets(text)
+    text, inline_hits = _INLINE_SECRET_RE.subn(
+        lambda m: f"{m.group(1)}={REDACTED}", text
+    )
+    # For ASCII text the confusable pass scans exactly the string the
+    # substitution above just scanned. With no substitution the text is
+    # unchanged, so that second scan cannot match either; skip its cost.
+    if inline_hits or not text.isascii():
+        text = _redact_confusable_inline_secrets(text)
     return text
 
 
