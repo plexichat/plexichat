@@ -569,10 +569,20 @@ class MigrationManager:
             runner = MigrationRunner(self.db, self.tracker)
             runner.validate_migration_file(migration_file)
             module = runner.load_migration_module(migration_file)
-            runner.execute_migration_down(module, version)
 
-            # Mark as rolled back in tracker
-            self.tracker.record_rollback(version)
+            # down() and the history row share one transaction: committing
+            # the rollback first and recording it afterwards left the schema
+            # rolled back while the version still read "completed" on a
+            # crash/failure in between, so every later startup skipped it.
+            try:
+                runner.execute_migration_down(module, version, commit=False)
+
+                # Mark as rolled back in tracker
+                self.tracker.record_rollback(version)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
 
             # Invalidate cached migration status
             from src.core.database import invalidate_pattern
@@ -790,12 +800,14 @@ class MigrationManager:
                     migration.version, migration.name, migration.checksum
                 )
 
-            # Execute migration
+            # Execute migration. Real runs leave the transaction open so the
+            # success history row below commits atomically with the schema
+            # change (a dry run always rolls back and ignores the flag).
             runner = MigrationRunner(self.db, self.tracker, dry_run=dry_run)
             runner.validate_migration_file(migration.file_path)
             module = runner.load_migration_module(migration.file_path)
             result = runner.execute_migration_up(
-                module, migration.version, migration.name
+                module, migration.version, migration.name, commit=False
             )
 
             # Record success only on real runs
@@ -804,9 +816,20 @@ class MigrationManager:
                 if hasattr(module, "down"):
                     rollback_sql = "down() function available"
 
-                self.tracker.record_migration_success(
-                    migration.version, result["execution_time_ms"], rollback_sql
-                )
+                # Same transaction as the DDL: if this write (or the commit)
+                # fails, the schema change is rolled back with it. Committing
+                # the DDL first and recording the outcome afterwards left the
+                # migration applied but still pending on a crash/failure in
+                # between, so the next worker re-applied a migration that had
+                # already run.
+                try:
+                    self.tracker.record_migration_success(
+                        migration.version, result["execution_time_ms"], rollback_sql
+                    )
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                    raise
 
                 # Invalidate cached migration status so the admin dashboard
                 # reflects the change immediately.
