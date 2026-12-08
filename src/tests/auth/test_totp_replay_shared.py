@@ -253,3 +253,76 @@ class TestVerifyTotpPurposeIsolation:
             cache._used_codes.update(saved[0])
             cache._db = saved[1]
             cache._db_table_ready = saved[2]
+
+
+class _FakeSharedValkey:
+    """Minimal SET NX store shared by several replay-cache instances."""
+
+    def __init__(self, claims: dict):
+        self.claims = claims
+
+    def set_nx(self, key, value, ttl=None):
+        if key in self.claims:
+            return False
+        self.claims[key] = value
+        return True
+
+
+def _shared_cache(claims: dict):
+    """Force the shared (Valkey) claim path to use one in-process store."""
+    return (
+        patch(
+            "src.core.database.valkey_client.get_client",
+            return_value=_FakeSharedValkey(claims),
+        ),
+        patch("src.core.database.valkey_client.is_available", return_value=True),
+    )
+
+
+class TestTOTPReplayMixedBackends:
+    """The Valkey and database claims must agree when only one is reachable.
+
+    Workers in one deployment can disagree about Valkey availability during
+    an outage/failover, and the DB fallback exists for exactly that case. If
+    each backend keeps its own claim, a code consumed on the reachable one is
+    invisible to a sibling falling back to the other, and the replay is
+    accepted -- defeating the single-use guarantee across workers.
+    """
+
+    def test_valkey_claim_blocks_a_db_only_worker(self, db):
+        claims: dict = {}
+        valkey_worker = TOTPReplayCache(ttl_seconds=90)
+        db_worker = TOTPReplayCache(ttl_seconds=90)
+        valkey_worker.set_db(db)
+        db_worker.set_db(db)
+        client_patch, available_patch = _shared_cache(claims)
+        with client_patch, available_patch:
+            assert valkey_worker.check_and_mark(21, "123123", purpose="login") is True
+        with _no_shared_cache():
+            # The code was consumed through Valkey; a worker that can only
+            # reach the database must still see it as used.
+            assert db_worker.check_and_mark(21, "123123", purpose="login") is False
+
+    def test_db_claim_blocks_a_valkey_worker(self, db):
+        claims: dict = {}
+        db_worker = TOTPReplayCache(ttl_seconds=90)
+        valkey_worker = TOTPReplayCache(ttl_seconds=90)
+        db_worker.set_db(db)
+        valkey_worker.set_db(db)
+        with _no_shared_cache():
+            assert db_worker.check_and_mark(22, "456456", purpose="login") is True
+        client_patch, available_patch = _shared_cache(claims)
+        with client_patch, available_patch:
+            # The code was consumed through the database; a Valkey-backed
+            # worker must not accept it just because its own store is empty.
+            assert valkey_worker.check_and_mark(22, "456456", purpose="login") is False
+
+    def test_fresh_code_is_still_accepted(self, db):
+        claims: dict = {}
+        worker = TOTPReplayCache(ttl_seconds=90)
+        worker.set_db(db)
+        client_patch, available_patch = _shared_cache(claims)
+        with client_patch, available_patch:
+            assert worker.check_and_mark(23, "789789", purpose="login") is True
+        with _no_shared_cache():
+            assert worker.check_and_mark(23, "000111", purpose="login") is True

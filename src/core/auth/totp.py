@@ -284,16 +284,20 @@ class TOTPReplayCache:
         key = _replay_cache_key(user_id, code, purpose, acting_user_id)
         now = int(time.time())
 
-        # Prefer the shared cache so replay protection holds across workers.
+        # Claim in BOTH shared stores whenever they are reachable, not just the
+        # first one. They can disagree when only one is reachable from a given
+        # worker (Valkey outage/failover, or a DB hiccup): a code claimed in
+        # Valkey alone is invisible to a worker that fell back to the database,
+        # and vice versa, so each would accept the replay. Either store
+        # reporting a replay rejects; a win in one is mirrored into the other.
         shared = self._shared_cache_claim(key, ttl)
-        if shared is not None:
-            return shared
-
-        # No shared cache backend: fall back to the shared database so the
-        # claim is still cross-worker on deployments without Valkey.
+        if shared is False:
+            return False
         db_claim = self._db_cache_claim(key, ttl)
-        if db_claim is not None:
-            return db_claim
+        if db_claim is False:
+            return False
+        if shared is True or db_claim is True:
+            return True
 
         with self._lock:
             self._cleanup(now)
