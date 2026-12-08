@@ -16,7 +16,12 @@ from .helpers import (
     _create_otp_challenge,
     _verify_admin_password,
 )
-from .otp_mixin import _check_admin_otp_budget, _is_canonical_totp_code
+from .otp_mixin import (
+    _admin_totp_window_floor_ms,
+    _check_admin_otp_budget,
+    _conditional_update_consumed,
+    _is_canonical_totp_code,
+)
 from src.core.database.cache.request_local import coalesced_cache_get
 from src.core.security.secrets import constant_time_compare
 
@@ -91,7 +96,8 @@ class OTPSetupMixin:
             """
             UPDATE admin_users
             SET totp_secret = NULL, totp_secret_encrypted = ?, totp_enabled = 0, must_setup_otp = 1,
-                backup_codes = NULL, backup_codes_hash = NULL
+                backup_codes = NULL, backup_codes_hash = NULL,
+                otp_last_used_code = NULL, otp_last_used_at = NULL
             WHERE id = ?
             """,
             (encrypted_secret, admin_id),
@@ -197,10 +203,23 @@ class OTPSetupMixin:
             code, valid_window=1
         ):
             now_ms = int(time.time() * 1000)
+            # Same whole-window single-use claim as verify_otp: the exact-code
+            # CAS alone leaves the adjacent still-valid codes of this window
+            # live, and the secret/password verified above can rotate before
+            # this write.
             cursor = self._db.execute(
                 "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?)",
-                (code, now_ms, admin_id, code),
+                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
+                "AND COALESCE(totp_secret_encrypted, '') = ?",
+                (
+                    code,
+                    now_ms,
+                    admin_id,
+                    code,
+                    _admin_totp_window_floor_ms(now_ms),
+                    encrypted_secret or "",
+                ),
             )
             if getattr(cursor, "rowcount", 0) != 1:
                 return False, "Code already used — wait for next code"
@@ -293,15 +312,29 @@ class OTPSetupMixin:
             (admin_id,),
         )
 
-        self._db.execute(
+        password_hash = (
+            secret_row.get("password_hash")
+            if isinstance(secret_row, dict)
+            else (secret_row[2] if len(secret_row) > 2 else None)
+        )
+        # The disable is a credential transition authorized against a snapshot
+        # read earlier in this call. Re-assert the verified secret AND password
+        # in the write itself (the user-facing disable_2fa got the same CAS in
+        # SEC-128): a sibling worker rotating either credential in between must
+        # make this a no-op, not disable the NEW credential with a stale code.
+        cursor = self._db.execute(
             """
             UPDATE admin_users
             SET totp_enabled = 0, totp_secret = NULL, totp_secret_encrypted = NULL,
                 backup_codes = NULL, backup_codes_hash = NULL, must_setup_otp = 1
-            WHERE id = ?
+            WHERE id = ? AND totp_enabled = 1
+              AND COALESCE(totp_secret_encrypted, '') = ?
+              AND COALESCE(password_hash, '') = ?
             """,
-            (admin_id,),
+            (admin_id, encrypted_secret or "", password_hash or ""),
         )
+        if not _conditional_update_consumed(cursor):
+            return False, "OTP changed concurrently; retry"
         return True, "OTP disabled"
 
     def regenerate_backup_codes(
@@ -343,8 +376,21 @@ class OTPSetupMixin:
 
         backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
         hashed_codes = _hash_backup_codes(backup_codes)
-        self._db.execute(
-            "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ? WHERE id = ?",
-            (json.dumps(hashed_codes), admin_id),
+        password_hash = (
+            row.get("password_hash")
+            if isinstance(row, dict)
+            else (row[2] if len(row) > 2 else None)
         )
+        # Bind the recovery-code rewrite to the credential snapshot verified
+        # above (the user-facing regenerate_backup_codes got the same CAS in
+        # SEC-173): a concurrent password rotation or OTP disable must make
+        # this a no-op instead of minting fresh second factors under the new
+        # credential from an old authorization.
+        cursor = self._db.execute(
+            "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ? "
+            "WHERE id = ? AND totp_enabled = 1 AND COALESCE(password_hash, '') = ?",
+            (json.dumps(hashed_codes), admin_id, password_hash or ""),
+        )
+        if not _conditional_update_consumed(cursor):
+            return False, [], "OTP state changed concurrently; retry"
         return True, backup_codes, "Backup codes regenerated"

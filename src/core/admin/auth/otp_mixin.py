@@ -45,6 +45,43 @@ ADMIN_OTP_WINDOW_SECONDS = 900
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
+# pyotp is verified with valid_window=1 below, so the codes of three adjacent
+# 30-second steps are accepted at any instant. ``otp_last_used_code`` only
+# refuses the exact code already consumed: a different code from the same
+# window can authorize a second step-up (another login, or a login and a 2FA
+# disable) with one credential window. ``otp_last_used_at`` is written on every
+# successful use but was never read, so the accepted window was never consumed.
+# Treat one accepted window as one credential: refuse a claim while the previous
+# use is younger than the full window. Mirrors the whole-window claim of
+# ``src.core.auth.totp.verify_totp_code``.
+ADMIN_TOTP_INTERVAL_SECONDS = 30
+ADMIN_TOTP_VALID_WINDOW = 1
+ADMIN_TOTP_WINDOW_MS = (
+    (2 * ADMIN_TOTP_VALID_WINDOW + 1) * ADMIN_TOTP_INTERVAL_SECONDS * 1000
+)
+
+
+def _admin_totp_window_floor_ms(now_ms: int) -> int:
+    """Oldest ``otp_last_used_at`` value that still shares the accepted window."""
+    return int(now_ms) - ADMIN_TOTP_WINDOW_MS
+
+
+def _conditional_update_consumed(cursor: Any) -> bool:
+    """True only when a conditional UPDATE affirmatively matched one row.
+
+    A DB-API driver may report ``None`` or ``-1`` when it cannot determine the
+    affected-row count. Neither means "the row was updated", so a guard built
+    on ``rowcount == 0`` (or on truthiness) would let a stale OTP decision
+    overwrite a credential rotated between the verification read and the write.
+    ``bool`` is excluded explicitly because it is an ``int`` subclass but is
+    never a row count.
+    """
+    rowcount = getattr(cursor, "rowcount", None)
+    return (
+        isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount >= 1
+    )
+
+
 def _is_canonical_totp_code(code: Any) -> bool:
     """Whether ``code`` is an ASCII-digit TOTP code (fail closed otherwise)."""
     return isinstance(code, str) and bool(_ASCII_DIGITS_RE.fullmatch(code))
@@ -197,31 +234,52 @@ class OTPMixin(SessionMixin, PasswordMixin):
             return AdminLoginResult(success=False, error="Invalid OTP code")
 
         now_ms = int(time.time() * 1000)
+        # Single-use claim. The code CAS alone is not the whole credential: the
+        # same accepted window holds three codes, and the secret the code was
+        # verified against can be rotated by a sibling worker between the read
+        # above and this write. Consume the window and re-assert the verified
+        # secret so a stale decision can never claim a new credential.
         cursor = db.execute(
             "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ? "
-            "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?)",
-            (code, now_ms, admin_id, code),
+            "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+            "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
+            "AND COALESCE(totp_secret_encrypted, '') = ?",
+            (
+                code,
+                now_ms,
+                admin_id,
+                code,
+                _admin_totp_window_floor_ms(now_ms),
+                encrypted_secret or "",
+            ),
         )
         if getattr(cursor, "rowcount", 0) != 1:
             # Another request won the single-use claim with the same verified
-            # code: an authenticated replay. Revoke the derived admin session
-            # family just as the explicit reuse branch does.
+            # code (or the same window): an authenticated replay. Revoke the
+            # derived admin session family just as the explicit reuse branch
+            # does.
             _revoke_sessions_on_admin_otp_replay(db, admin_id)
             return AdminLoginResult(
                 success=False, error="Code already used — wait for next code"
             )
-        db.execute(
-            "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0 WHERE id = ?",
-            (admin_id,),
-        )
         from src.core.auth.totp import hash_backup_codes as _hash_backup_codes
 
         backup_codes = [secrets.token_hex(4).upper() for _ in range(10)]
         hashed_codes = _hash_backup_codes(backup_codes)
-        db.execute(
-            "UPDATE admin_users SET backup_codes = NULL, backup_codes_hash = ? WHERE id = ?",
-            (json.dumps(hashed_codes), admin_id),
+        # Enabling OTP and installing its recovery codes is ONE credential
+        # transition, bound to the exact secret snapshot verified above: a
+        # concurrent re-enrolment must not be enabled (or have its recovery
+        # codes replaced) by this stale decision.
+        cursor = db.execute(
+            "UPDATE admin_users SET totp_enabled = 1, must_setup_otp = 0, "
+            "backup_codes = NULL, backup_codes_hash = ? "
+            "WHERE id = ? AND COALESCE(totp_secret_encrypted, '') = ?",
+            (json.dumps(hashed_codes), admin_id, encrypted_secret or ""),
         )
+        if not _conditional_update_consumed(cursor):
+            return AdminLoginResult(
+                success=False, error="OTP setup changed concurrently; retry"
+            )
         _consume_otp_challenge(challenge_token)
 
         requires_password_change = self.check_password_change_required(admin_id)
@@ -323,8 +381,18 @@ class OTPMixin(SessionMixin, PasswordMixin):
             now_ms = int(time.time() * 1000)
             cursor = db.execute(
                 "UPDATE admin_users SET otp_last_used_code = ?, otp_last_used_at = ?, last_login = ? "
-                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?)",
-                (code, now_ms, now_ms, admin_id, code),
+                "WHERE id = ? AND (otp_last_used_code IS NULL OR otp_last_used_code <> ?) "
+                "AND (otp_last_used_at IS NULL OR otp_last_used_at <= ?) "
+                "AND totp_enabled = 1 AND COALESCE(totp_secret_encrypted, '') = ?",
+                (
+                    code,
+                    now_ms,
+                    now_ms,
+                    admin_id,
+                    code,
+                    _admin_totp_window_floor_ms(now_ms),
+                    encrypted_secret or "",
+                ),
             )
             if getattr(cursor, "rowcount", 0) != 1:
                 # Concurrent authenticated replay with the same verified code.
