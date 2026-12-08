@@ -583,6 +583,24 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
     if config.cors_allow_credentials:
         preflight_static_headers["Access-Control-Allow-Credentials"] = "true"
 
+    def _stamp_headers(headers, path: str):
+        """Apply the canonical response policy to perimeter-generated headers.
+
+        Reuse the same enforcement function the normal response path uses so
+        the perimeter replies and the handler responses cannot drift apart.
+        ``enforce_response_policy`` also re-validates the CORS headers against
+        the configured allowlist/credential policy.
+        """
+        from .middleware.response_policy import enforce_response_policy
+
+        return enforce_response_policy(
+            headers,
+            path=path,
+            api_prefix=config.api_prefix,
+            cors_origins=config.cors_origins,
+            cors_allow_credentials=config.cors_allow_credentials,
+        )
+
     def _stamp_preflight(response: Response, path: str) -> Response:
         """Apply the canonical response policy to a perimeter-generated reply.
 
@@ -590,24 +608,13 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
         so its locally generated 200/400 responses never traveled back out
         through the security-headers layer and escaped without CSP, HSTS,
         nosniff, framing or Referrer-Policy headers -- a security-header gap on
-        exactly the preflight path browsers hit first. Reuse the same
-        enforcement function the normal response path uses so the two cannot
-        drift apart. ``enforce_response_policy`` also re-validates the CORS
-        headers against the configured allowlist/credential policy.
+        exactly the preflight path browsers hit first.
         """
-        from .middleware.response_policy import enforce_response_policy
-
         # ``Response.headers`` is a read-only derived property in current
         # Starlette; the authoritative store is ``raw_headers``. Replacing the
         # raw list is enough for the response serializer to emit the stamped
         # headers (and for ``response.headers`` to reflect them).
-        response.raw_headers = enforce_response_policy(
-            response.raw_headers,
-            path=path,
-            api_prefix=config.api_prefix,
-            cors_origins=config.cors_origins,
-            cors_allow_credentials=config.cors_allow_credentials,
-        )
+        response.raw_headers = _stamp_headers(response.raw_headers, path)
         return response
 
     # Explicit OPTIONS preflight handler for local dev - catches any
@@ -641,6 +648,49 @@ def create_app(enable_rate_limiting: bool = True, enable_docs: bool = True) -> F
         allow_headers=config.cors_allow_headers,
         expose_headers=config.cors_expose_headers,
     )
+
+    # CORSMiddleware answers the REAL browser preflight (OPTIONS + Origin +
+    # Access-Control-Request-Method) itself, one layer outside
+    # SecurityHeadersMiddleware. Exactly like the inline preflight above, those
+    # replies never travel back out through the response policy, so the first
+    # response a browser sees from the API escaped without nosniff, framing,
+    # Referrer-Policy, CSP, HSTS or Permissions-Policy headers. The inline
+    # middleware only ever sees OPTIONS without a requested method; stamp the
+    # browser-facing preflight here, at the only layer that can observe it.
+    # Registered AFTER CORS, so this wrapper is outside it.
+    class CORSPreflightPolicyMiddleware:
+        """Stamp the canonical response policy on CORSMiddleware preflights."""
+
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http" or scope.get("method") != "OPTIONS":
+                await self.app(scope, receive, send)
+                return
+            names = {
+                name.lower()
+                for name, _value in scope.get("headers", ()) or ()
+                if isinstance(name, (bytes, bytearray))
+            }
+            if b"origin" not in names or b"access-control-request-method" not in names:
+                # Not a browser preflight: CORSPreflightMiddleware owns it and
+                # stamps its own reply already.
+                await self.app(scope, receive, send)
+                return
+            path = scope.get("path", "")
+
+            async def send_wrapper(message):
+                if message["type"] == "http.response.start":
+                    message = dict(message)
+                    message["headers"] = _stamp_headers(
+                        list(message.get("headers") or []), path
+                    )
+                await send(message)
+
+            await self.app(scope, receive, send_wrapper)
+
+    app.add_middleware(CORSPreflightPolicyMiddleware)
 
     # H3: IP blacklisting was implemented but NEVER registered, so blacklisted
     # IPs were not blocked at the perimeter at all. Registered outermost so a
